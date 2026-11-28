@@ -32,8 +32,15 @@ evidence. Validate its rooted target and display-path consistency, then anchor
 its relative suffix at the canonical registered root; configured aliases and `..`
 spellings must not change layout. Compute common source/auxiliary directories from the full scoped tip set before
 skipping already placed locations; a sibling's repoint cannot change retry layout.
-These paths drive lexical layout only, never byte access. Scanned original-source
-locations keep their existing rooted validation. A pre-upgrade retry could already
+Immutable reconstruction belongs only to first-version locations produced by the
+current scoped promotion batch; an input sidecar born in an earlier workflow
+keeps its current location even while promoting a later derived result. Ordinary
+workflow admission and source-root calculation keep the first version’s current
+rooted location and strict existing-file checks; they do not consult its former
+staging root. Within the batch, scanned originals retain strict validation too.
+Only a recordless original that is itself the matched promotion candidate may
+reuse its already validated optional source path before destination identity proof.
+The reconstructed paths drive lexical layout only, never byte access. A pre-upgrade retry could already
 have published under its reduced remaining-tip layout. Historical recovery checks
 exactly two derived candidates: the stable full-scope layout and the legacy
 remaining-scope layout. Deduplicate identical paths and require exactly one durable

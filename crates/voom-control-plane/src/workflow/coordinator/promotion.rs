@@ -15,7 +15,9 @@ use voom_core::{
 use voom_policy::{PolicyInputSetDraft, TargetRef};
 use voom_store::repo::execution::workflow_summaries::FilePhaseSummary;
 use voom_store::repo::media::artifacts::CommitPlacementState;
-use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo, FileVersionRepo};
+use voom_store::repo::media::identity::{
+    FileLocation, FileLocationAddress, FileLocationRepo, FileVersionRepo,
+};
 
 use crate::ControlPlane;
 use crate::artifact::fs::{
@@ -695,14 +697,19 @@ impl ControlPlane {
                 &artifact.provider_relative_locator,
             )
             .await?;
+            let pair = dirs.pair_for(&current);
             let source_dir = self
-                .asset_source_path(artifact.asset_id)
+                .scoped_promotion_source_path(
+                    &artifact,
+                    location_ids,
+                    pair.map(|_| current.as_path()),
+                )
                 .await?
                 .and_then(|path| path.parent().map(Path::to_path_buf));
             if let Some(dir) = &source_dir {
                 source_dirs.push(dir.clone());
             }
-            let Some((working_dir, output_dir)) = dirs.pair_for(&current) else {
+            let Some((working_dir, output_dir)) = pair else {
                 // Only a matched source can use historical destination proof.
                 // Preserve the old liveness requirement for every skipped tip.
                 canonical_existing_file_no_symlink(&current).await?;
@@ -891,14 +898,57 @@ impl ControlPlane {
         Ok(location_ids)
     }
 
-    /// The directory of an asset's original scanned source: the earliest
-    /// `file_version`'s first local-path location. `None` when the asset has no
-    /// such location (it then promotes flat). A committed original sidecar uses
-    /// its immutable commit target so placement cannot change retry layout.
+    /// Ordinary workflow inputs use the first version's current live rooted
+    /// location, including its existing-file and current-root checks.
     pub(super) async fn asset_source_path(
         &self,
         asset_id: FileAssetId,
     ) -> Result<Option<PathBuf>, VoomError> {
+        let Some(location) = self.first_rooted_asset_location(asset_id).await? else {
+            return Ok(None);
+        };
+        crate::operation_source::resolve_rooted_existing_path(self, "workflow source", &location)
+            .await
+            .map(Some)
+    }
+
+    /// Only locations produced by this scoped batch supply immutable sidecar
+    /// layout; an input born in an earlier workflow keeps its current path. A missing
+    /// recordless original is accepted only when it is the matched candidate
+    /// whose destination will receive the bounded historical identity proof.
+    async fn scoped_promotion_source_path(
+        &self,
+        artifact: &WorkingDirArtifact,
+        scoped_location_ids: &[FileLocationId],
+        matched_current: Option<&Path>,
+    ) -> Result<Option<PathBuf>, VoomError> {
+        let Some(location) = self.first_rooted_asset_location(artifact.asset_id).await? else {
+            return Ok(None);
+        };
+        if scoped_location_ids.contains(&location.id)
+            && let Some(record) = self
+                .artifacts
+                .get_commit_record_by_result_location(location.id)
+                .await?
+        {
+            return crate::operation_source::resolve_original_promotion_path(self, &record)
+                .await
+                .map(Some);
+        }
+        if location.id == artifact.location_id
+            && let Some(current) = matched_current
+        {
+            return Ok(Some(current.to_path_buf()));
+        }
+        crate::operation_source::resolve_rooted_existing_path(self, "workflow source", &location)
+            .await
+            .map(Some)
+    }
+
+    async fn first_rooted_asset_location(
+        &self,
+        asset_id: FileAssetId,
+    ) -> Result<Option<FileLocation>, VoomError> {
         let versions = self.identity.list_file_versions_by_asset(asset_id).await?;
         let Some(first) = versions.first() else {
             return Ok(None);
@@ -907,29 +957,9 @@ impl ControlPlane {
             .identity
             .list_file_locations_by_version(first.id)
             .await?;
-        for location in locations {
-            if matches!(location.address, FileLocationAddress::Rooted { .. }) {
-                if let Some(record) = self
-                    .artifacts
-                    .get_commit_record_by_result_location(location.id)
-                    .await?
-                {
-                    return crate::operation_source::resolve_original_promotion_path(self, &record)
-                        .await
-                        .map(Some);
-                }
-                let (root, locator) = location.rooted_address()?;
-                return crate::operation_source::resolve_root_relative_promotion_path(
-                    self,
-                    "workflow source",
-                    root,
-                    locator,
-                )
-                .await
-                .map(Some);
-            }
-        }
-        Ok(None)
+        Ok(locations
+            .into_iter()
+            .find(|location| matches!(location.address, FileLocationAddress::Rooted { .. })))
     }
 
     /// Move a terminal artifact into `dest_dir`, repoint its location, and mark

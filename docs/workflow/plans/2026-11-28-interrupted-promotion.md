@@ -1,6 +1,6 @@
 # Interrupted promotion implementation
 
-Expected implementation size: 1450–1600 changed lines (M) — promotion state branches,
+Expected implementation size: 1650–1800 changed lines (M) — promotion state branches,
 shared canonicalization, and fault/retry, stable multi-output layout, and filesystem trust regressions.
 The earlier range undercounted complete fixtures and retained-source test updates;
 the measured implementation remains within the same components and contracts.
@@ -12,6 +12,9 @@ The operator-authorized five-finding settlement adds canonical rooted commit evi
 unmatched-tip liveness, nested-root aliases, search-only parent identity, and
 nonblocking optional cleanup regressions. This is a factual forecast correction;
 the same production and sibling-test surfaces and two-candidate bound apply.
+The subsequent authorized caller correction restores strict ordinary input lookup
+and limits immutable evidence and matched recordless absence to the scoped batch;
+its admission, retirement and scanned-original regressions use the same test surface.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map

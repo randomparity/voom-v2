@@ -1228,7 +1228,10 @@ async fn promotion_classifies_a_missing_original_commit_root_as_corruption() {
     let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
     sqlx::query("UPDATE artifact_commit_records SET report = json_set(report, '$.rooted_target.storage_root_id', 42) WHERE result_file_location_id = ?")
         .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(&cp.pool).await.unwrap();
-    let error = cp.asset_source_path(artifact.asset_id).await.unwrap_err();
+    let error = promote_scoped(&cp, tmp.path(), &artifact)
+        .await
+        .0
+        .unwrap_err();
     assert!(matches!(error, VoomError::Database { .. }), "{error}");
     assert!(
         source.exists(),
@@ -1675,4 +1678,153 @@ fn promotion_parent_identity_needs_search_permission_only() {
         matches!(result, Err(VoomError::Config(message)) if message.contains("same entry")),
         "metadata identity must reject the same entry without opening its directory for reading"
     );
+}
+
+async fn derived_result(
+    cp: &ControlPlane,
+    original: &WorkingDirArtifact,
+    path: &Path,
+) -> WorkingDirArtifact {
+    use voom_store::repo::media::identity::{NewFileLocation, NewFileVersion, ProducedBy};
+    use voom_store::test_support::{TEST_STORAGE_ROOT_ID, test_relative_locator};
+    let original_location = cp
+        .identity
+        .get_file_location(original.location_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let derived = cp
+        .create_file_version(NewFileVersion {
+            file_asset_id: original.asset_id,
+            content_hash: terminal_hash(),
+            size_bytes: 14,
+            produced_by: ProducedBy::Remux,
+            produced_from_version_id: Some(original_location.file_version_id),
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    write(path, b"terminal bytes").await;
+    let locator = test_relative_locator(&path.display().to_string());
+    let location = cp
+        .create_file_location(NewFileLocation {
+            file_version_id: derived.id,
+            storage_root_id: TEST_STORAGE_ROOT_ID,
+            provider_relative_locator: locator.clone(),
+            proof: None,
+            observed_at: T0,
+        })
+        .await
+        .unwrap();
+    WorkingDirArtifact {
+        location_id: location.id,
+        asset_id: original.asset_id,
+        storage_root_id: TEST_STORAGE_ROOT_ID,
+        provider_relative_locator: locator,
+        epoch: location.epoch,
+    }
+}
+
+#[tokio::test]
+async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirement() {
+    use voom_core::{LibraryId, NodeId, ProviderLocator, StorageProviderKind};
+    use voom_store::repo::library::library_roots::{
+        HiddenFilePolicy, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
+    };
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    use voom_store::test_support::TEST_STORAGE_ROOT_ID;
+    let (cp, _db, tmp) = placement_fixture().await;
+    let working = tmp.path().join("working");
+    let staging = cp
+        .create_library_root(NewLibraryRoot {
+            library_id: LibraryId(9_000_001),
+            owner_node_id: NodeId(9_000_001),
+            provider_kind: StorageProviderKind::LocalFilesystem,
+            provider_locator: ProviderLocator::new(working.display().to_string()).unwrap(),
+            display_locator: working.display().to_string(),
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            extension_allowlist: Vec::new(),
+            scan_mode: LibraryScanMode::ManualRecursive,
+            symlink_policy: SymlinkPolicy::Reject,
+            hidden_file_policy: HiddenFilePolicy::Ignore,
+            max_depth: None,
+            stability_seconds: 0,
+            debounce_seconds: 0,
+            default_output_root_id: Some(TEST_STORAGE_ROOT_ID),
+            default_staging_root_id: None,
+            default_backup_root_id: None,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    cp.activate_library_root(staging.id, "staging".to_owned())
+        .await
+        .unwrap();
+    let source = working.join("out.mka");
+    let mut artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
+    // Shape the immutable evidence and original result address like an owner
+    // commit into S; publication then moves the live address to separate root O.
+    sqlx::query("UPDATE artifact_commit_records SET report = json_set(report, '$.rooted_target.storage_root_id', ?, '$.rooted_target.provider_relative_locator', 'out.mka') WHERE result_file_location_id = ?")
+        .bind(i64::try_from(staging.id.0).unwrap()).bind(i64::try_from(artifact.location_id.0).unwrap())
+        .execute(&cp.pool).await.unwrap();
+    sqlx::query("UPDATE file_locations SET storage_root_id = ?, provider_relative_locator = 'out.mka' WHERE id = ?")
+        .bind(i64::try_from(staging.id.0).unwrap()).bind(i64::try_from(artifact.location_id.0).unwrap())
+        .execute(&cp.pool).await.unwrap();
+    artifact.storage_root_id = staging.id;
+    artifact.provider_relative_locator =
+        ProviderRelativeLocator::new("out.mka".to_owned()).unwrap();
+    let output = tmp.path().join("output");
+    cp.promote_artifact(&artifact, &source, &output, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        cp.asset_source_path(artifact.asset_id).await.unwrap(),
+        Some(output.join("out.mka")),
+        "ordinary workflow layout must follow the current input even while S is active"
+    );
+    cp.retire_library_root(staging.id).await.unwrap();
+    assert_eq!(
+        cp.asset_source_path(artifact.asset_id).await.unwrap(),
+        Some(output.join("out.mka")),
+        "a placed sidecar must remain selectable after its former staging root retires"
+    );
+    let next_working = tmp.path().join("next-working");
+    tokio::fs::create_dir(&next_working).await.unwrap();
+    let next = derived_result(&cp, &artifact, &next_working.join("next.mka")).await;
+    let next_output = tmp.path().join("next-output");
+    let plan = PromotionPlan {
+        pairs: vec![crate::cases::policy::compliance::PromotionPair {
+            working_dir: next_working,
+            output_dir: next_output.clone(),
+        }],
+    };
+    cp.promote_terminal_artifacts(&plan, &[next.location_id], &output, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read(next_output.join("next.mka")).await.unwrap(),
+        b"terminal bytes",
+        "later batch output must use the current input and never reopen its earlier staging root"
+    );
+}
+
+#[tokio::test]
+async fn ordinary_promotion_layout_refuses_a_missing_scanned_original_with_a_live_derived_tip() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let original_path = tmp.path().join("working/original.mkv");
+    let original = recordless_result(&cp, &original_path).await;
+    let path = tmp.path().join("working/derived.mkv");
+    let artifact = derived_result(&cp, &original, &path).await;
+    tokio::fs::remove_file(&original_path).await.unwrap();
+    cp.asset_source_path(original.asset_id).await.unwrap_err();
+    promote_scoped(&cp, tmp.path(), &artifact)
+        .await
+        .0
+        .unwrap_err();
+    assert!(
+        path.exists(),
+        "the derived tip must not hide loss of the scanned original"
+    );
+    assert!(!tmp.path().join("output/derived.mkv").exists());
 }
