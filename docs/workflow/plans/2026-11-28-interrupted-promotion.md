@@ -1,0 +1,55 @@
+# Interrupted promotion implementation
+
+Expected implementation size: 300–550 changed lines (M) — promotion state branches,
+shared canonicalization, and focused fault/retry, stable multi-output layout, and filesystem trust regressions.
+Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
+
+## File map
+
+- `artifact/fs.rs`: shared path validation; add promotion-only optional-leaf validation.
+- `operation_source.rs`: rooted path/address checks; route promotion paths through the
+  optional-leaf helper, keeping strict new-leaf staging and other operations unchanged; validate the raw
+  rooted output directory before creating parents.
+- `workflow/coordinator/promotion.rs`: transitional publication and placement; retain
+  sources until commit, verify historical absent-source destinations, fail closed.
+- Matching sibling tests: contract regressions; docs/spec/ADR 0138: approved decision.
+No ownership transition or direct caller migration; #528 removes the exception later.
+
+## One coupled implementation task
+
+1. Extend the placement fault test with entrypoint retry; reproduce rejection before
+   fixing source and target resolution. Add historical missing-source identity fixtures.
+2. Introduce the optional-leaf validator and rooted promotion path resolver. Output
+   target resolution accepts existing regular destinations for proof classification.
+3. Recover original sidecar layout from validated immutable commit target paths and
+   include already placed scoped siblings in common-directory calculations. Add
+   a partially placed two-sidecar regression for both historical and retained-source retries.
+4. Retain sources in low-level publication. Reject source inspection errors and unsafe
+   file types; keep byte equality for source-present retries. Add historical verification
+   in orchestration using durable location/version and existing observer only on NotFound.
+5. Reject equal source/destination entries and multiply linked copy temps before
+   truncation; unsupported link-count inspection fails closed. Reclaim the historical
+   location-specific partial under the existing lock before the metadata attempt.
+6. Commit address/placement together, then best-effort source removal. Update low-level
+   tests to express retained-source publication, not premature deletion.
+
+Verification inventory:
+
+- focused-test C1: promotion_test.rs historical recovery entrypoint case; expected red
+  source-unavailable/new-leaf refusal; green `cargo test -p voom-control-plane promotion`.
+- focused-test C2/C4: placement_failure_rolls_back_the_address_repoint extended retry;
+  expected red premature source deletion; same green command plus existing contention tests.
+- focused-test C3: historical mismatched bytes, directory/symlink targets, non-NotFound
+  source inspection errors, raw output-directory aliases/escapes, equal entries,
+  foreign-linked partial sentinel, and rooted containment fixtures; expected red unsafe adoption or
+  unavailable historical handling; green promotion and operation_source sibling suites.
+- task-test-not-applicable: human-readable spec/plan/ADR; no executable consumer checks
+  their prose semantics. Existing ADR-index guard validates the coupled index structurally.
+
+## Guardrails and handoff
+
+Use Cast: task branches share the same publication/recovery contract. Focused tests,
+`just fmt`, hooks, and final `just ci`. Independent full-branch gauntlet and security
+reviews follow. BASE_BRANCH main; branch feat/resumable-promotion-688. Claim q688-f933551b.
+No deferrals or open findings at design entry. Required final state is reviewed exact-head
+MERGE-READY; leave merge and cleanup to the campaign operator.
