@@ -1,6 +1,6 @@
 # Container worker budgets implementation plan
 
-Expected implementation size: 450–950 changed lines (L).
+Expected implementation size: 650–1200 changed lines (L).
 Authority: #907 WORK:SCOPE q907-a5edf49d; operator decision: “Use per-worker configuration so one node can mix native and container workers”.
 BASE_BRANCH: main; branch: feat/container-worker-budgets-907. Guardrails: focused cargo tests,
 `just acceptance-bootstrap-selftest`, `just container-unit-check`, `just fmt`, `just lint`,
@@ -11,6 +11,7 @@ No deferrals. No new retries. No migrations or manifest edits.
 
 Files: worker-protocol `src/startup.rs`, `src/startup_test.rs`.
 Interfaces: new `MediaToolProfile` (Default, Deserialize, Copy, Eq), `as_str(self)`,
+`parse(value: Option<&std::ffi::OsStr>, name: &'static str) -> Result<Self, WorkerStartupError>`,
 `from_env(name: &'static str) -> Result<Self, WorkerStartupError>`,
 `command_timeout(self, native: Duration) -> Duration`; shared `CONTAINER_MEDIA_COMMAND_TIMEOUT`;
 `ffmpeg_startup_timeout(ffmpeg: MediaToolProfile, ffprobe: MediaToolProfile, native: Duration) -> Duration`;
@@ -39,11 +40,16 @@ Files: ffmpeg-worker `src/preflight.rs`, `src/preflight_test.rs` and preflight/p
 ffprobe-worker `src/ffprobe.rs`, `src/ffprobe_test.rs`.
 Interfaces: task 1 policy; existing `FfprobeConfig::from_process_env/from_env_pairs` and
 `preflight_with_paths` public signatures remain. FfprobeConfig stores the selected execution
-bound. Preflight's five commands receive selected per-tool timeouts via command_output_within;
+bound. Only preflight_from_process_env reads selectors; preflight_with_paths remains native.
+The selected private runner carries typed FFmpeg profile separately from both clock Durations.
+Preflight's five commands receive selected per-tool timeouts via command_output_within;
 accelerator-specific command_output keeps the original 15-second bound.
 Verification: Mode: focused-test. ffmpeg optional-help timeout returns an error naming
 `muxer=matroska`; successful help missing the option returns pcm_wavex=false; native exit
-failure keeps its warning. ffprobe env-pairs select native/container version and probe limits.
+failure keeps its warning. Both mixed orientations of a nonzero help exit pin FFmpeg-owned error policy.
+ffprobe env-pairs select native/container version and probe limits, reject unknown/non-Unicode
+values after a binary pair before spawning, and a verbose failing version child retains its
+exit diagnostic within a short injected timeout.
 Red: a timed-out help command returns a ready capability report; green:
 `cargo test -p voom-ffmpeg-worker --lib preflight` and
 `cargo test -p voom-ffprobe-worker --lib ffprobe`.
@@ -54,12 +60,15 @@ before command_text loses its kind; propagate TimedOut and container failure, re
 native non-timeout warning fallback. Reject container+accelerator before probing hardware.
 In FfprobeConfig, parse both bin and profile from provided pairs without reading ambient
 state, then supply profile.command_timeout(FFPROBE_VERSION_TIMEOUT) to version detection and
-profile.command_timeout(30s) to run_ffprobe_json. Existing timeout diagnostics keep their labels.
+profile.command_timeout(30s) to run_ffprobe_json. Drain version stdout/stderr concurrently
+with child polling; detach drain threads on timeout, retain existing kill/reap diagnostics,
+and bound displayed exit diagnostics. Existing timeout diagnostics keep their labels.
 
 ## Task 3 — carry typed profiles through node and local startup
 
 Files: node-agent `src/config.rs`, `src/config_test.rs`, `src/child.rs`, `src/child_test.rs`,
-and immediate test fixture constructors that need default fields; control-plane
+`src/runtime.rs`, `src/runtime_test.rs`, and immediate fixture constructors that need default
+fields; control-plane
 `src/local_worker.rs` and its sibling tests.
 Interfaces: WorkerDependencyPaths adds default-native `ffmpeg_profile`, `ffprobe_profile`;
 ChildSpec already owns WorkerDependencyPaths and remains the typed transport. No intermediate
@@ -68,20 +77,32 @@ and carries them to spawn and finish_startup.
 Verification: Mode: focused-test. Parse default, mixed and invalid dependency profiles;
 reject container without path and container+accelerator; spawn two real test children whose
 returned observation proves native/container selectors are independent across env_clear.
-Check selected startup helpers with native accelerator contracts unchanged. Red: parsed
+Check selected startup helpers with native accelerator contracts unchanged. Local capture
+tests verify invalid selectors leave stale rows untouched, captured mixed selectors override
+conflicting ambient values at spawn, and unrelated mkvtoolnix ignores media selectors.
+A real held initial startup receives a stop, reaps pending and started siblings, then calls
+normal deactivation before its short test stop bound. Red: parsed
 profile fields rejected or child sees no selector; green:
 `cargo test -p voom-node-agent --lib` and
 `cargo test -p voom-control-plane --lib local_worker`.
-Implementation: use profile.as_str() for the two explicit child env entries; choose FFmpeg
+Implementation: use profile.as_str() beside each present media dependency path only; choose FFmpeg
 readiness when ffmpeg_bin exists, ffprobe readiness when only ffprobe_bin exists; unrelated
 workers retain STARTUP_TIMEOUT. Add profile validation beside validate_dependency_path.
 For local FFmpeg launch, read only the two narrow selectors, reject container acceleration,
-then override inherited selector values explicitly on WorkerCommand before spawning and
+before recovery/self-heal. Then push captured typed profile strings into the production
+WorkerCommand.env vector before spawning (its fluent env builder is test-only), and
 select the captured readiness duration. Generic bundled artifact verification remains 5s.
+ChildSupervisor adds start_all_until(specs, stop_future) -> Result<Option<Vec<RunningChild>>, ChildError>.
+It broadcasts startup cancellation to launch tasks, joins their killed/reaped results, and
+uses shutdown_all for completed siblings. The existing start_all uses a never-ready stop.
+The runtime passes its first-signal future, then invokes finish_shutdown_lifecycle with
+Graceful exit and ForceEnabled signal phase on cancellation; ordinary startup failure keeps
+its current path. No change to launcher-owned setup/cleanup.
 
 ## Task 4 — align harness callers and document the contract
 
-Files: scripts/acceptance-bootstrap.py and its selftest, scripts/issue-786-copied-audio-regression.py,
+Files: scripts/acceptance-bootstrap.py, its shell adapter and selftest,
+containers/ffmpeg/worker_check.py and engine-free runner test, scripts/issue-786-copied-audio-regression.py,
 CLI tests/support/real_owner_audio.py, node-agent tests/container_audio.rs, test-support
 src/launcher.rs and launcher_test.rs, containers/ffmpeg/README.md and runtime_test.py as needed,
 operator runbook, ADR0137 and its index row.
@@ -92,13 +113,18 @@ execution900; TOML parser asserts per-worker dependency profile assignment; shor
 wait relationships compared against runtime.OPERATION_TIMEOUT/HARNESS_COMMAND_TIMEOUT;
 `just acceptance-bootstrap-selftest`, `just container-unit-check`,
 `cargo test -p voom-test-support --lib launcher`.
+Clock-controlled test spends provisioning time and asserts a full new readiness phase.
+The shell adapter waits for both maximum phases plus polling margin. Direct-runner tests
+inspect the environment actually passed to exact Rust test executables under conflicting
+ambient profiles. Smoke subprocess spy proves fixture generation stays on the native tool.
 Red: parser rejects new arguments, or execution still60; green: commands above pass.
 Implementation: emit profile fields only for a worker's present media dependencies; PCM
 callers explicitly request container ffprobe and their actual FFmpeg profile, including
 negative native cases. Test-support worker readiness adds margin beyond production455.
 Mode: task-test-not-applicable for prose: operator/ADR explanations have no executable reader
 of wording; executable contract proof comes from the tests above, no prose snapshots.
-Rollback: native is the default configuration, no DB state migration or launcher change.
+Rollback: restore native executable paths and native profiles together; remove profile TOML
+fields before binary downgrade. No DB state migration or launcher policy change.
 
 ## Final verification and handoff
 

@@ -24,12 +24,16 @@ A short container command has a 90-second worker limit (60 launcher plus 30 comm
 Container FFmpeg readiness encloses four selected FFmpeg probes and one selected ffprobe
 probe plus 5 coordination seconds; container ffprobe readiness encloses its version probe
 plus 5. Native and accelerator deadlines remain unchanged. Container acceleration is
-rejected because the container media tools support CPU execution only.
+rejected: the tools support CPU execution only, and even a container ffprobe replaces a
+15-second stage with 90 seconds beyond the preserved backend aggregate budget.
 
 A muxer-help timeout fails preflight, rather than being classified as unsupported PCM.
 Container probe failures preserve launcher diagnostics. Successful help without the option
 continues to mean unsupported; native non-timeout optional failures retain warning/fallback.
-The acceptance harness bounds whole execution separately from short administrative calls.
+The standalone version reader drains output while polling to preserve verbose failures.
+Initial startup cancellation runs child cleanup before normal node deactivation. The
+acceptance harness budgets provisioning and post-spawn readiness separately and bounds whole
+execution separately from short administrative calls.
 No retries or launcher setup/cleanup changes are introduced.
 
 ## Consequences
