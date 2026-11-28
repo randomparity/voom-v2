@@ -203,7 +203,8 @@ def regression(args, root):
     bootstrap = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bootstrap)
     arguments = ["serve", "--workdir", str(root / "stack"), "--staging", str(stage),
-                 "--output", str(output), "--bin-dir", str(args.bin_dir)]
+                 "--output", str(output), "--bin-dir", str(args.bin_dir),
+                 "--ffmpeg-profile", "container", "--ffprobe-profile", "container"]
     for input_source in sources.values():
         arguments += ["--input", str(input_source.parent)]
     previous_directory = Path.cwd()
@@ -220,7 +221,7 @@ def regression(args, root):
         os.chdir(rejected / "staging")
         arguments = ["serve", "--workdir", str(rejected / "stack"), "--input", str(source.parent),
                      "--staging", str(rejected / "staging"), "--output", str(rejected / "output"),
-                     "--bin-dir", str(args.bin_dir)]
+                     "--bin-dir", str(args.bin_dir), "--ffprobe-profile", "container"]
         with bootstrap.Bootstrap(bootstrap.parser().parse_args(arguments)) as stack:
             negative(stack, source, rejected / "staging", rejected / "output", rejected,
                      native["ffmpeg"], tools["ffprobe_bin"])

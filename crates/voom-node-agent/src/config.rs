@@ -6,6 +6,7 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use voom_core::{ArtifactAccessMode, NodeId, OperationKind, VoomError};
 use voom_worker_protocol::VideoAcceleratorDescriptor;
+use voom_worker_protocol::startup::MediaToolProfile;
 /// Upper bound for the agent's poll interval, kept at half of the control
 /// plane's `COMMIT_CONVERGENCE_TIMEOUT` (`Duration::from_secs(10)` in
 /// voom-control-plane `artifact/commit`). voom-node-agent only depends on
@@ -66,6 +67,10 @@ pub struct WorkerConfig {
 #[serde(deny_unknown_fields)]
 pub struct WorkerDependencyPaths {
     #[serde(default)]
+    pub ffmpeg_profile: MediaToolProfile,
+    #[serde(default)]
+    pub ffprobe_profile: MediaToolProfile,
+    #[serde(default)]
     pub mkvmerge_bin: Option<PathBuf>,
     #[serde(default)]
     pub ffmpeg_bin: Option<PathBuf>,
@@ -75,10 +80,19 @@ pub struct WorkerDependencyPaths {
     pub nvidia_smi_bin: Option<PathBuf>,
 }
 
+impl WorkerDependencyPaths {
+    pub(crate) fn has_container_media(&self) -> bool {
+        self.ffmpeg_profile == MediaToolProfile::Container
+            || self.ffprobe_profile == MediaToolProfile::Container
+    }
+}
+
 impl std::fmt::Debug for WorkerDependencyPaths {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("WorkerDependencyPaths")
+            .field("ffmpeg_profile", &self.ffmpeg_profile)
+            .field("ffprobe_profile", &self.ffprobe_profile)
             .field(
                 "mkvmerge_bin",
                 &self.mkvmerge_bin.as_ref().map(|_| "[CONFIGURED]"),
@@ -277,6 +291,32 @@ impl WorkerConfig {
     }
 
     fn validate_dependencies(&self) -> Result<(), VoomError> {
+        for (field, profile, path) in [
+            (
+                "ffmpeg_profile",
+                self.dependencies.ffmpeg_profile,
+                self.dependencies.ffmpeg_bin.as_ref(),
+            ),
+            (
+                "ffprobe_profile",
+                self.dependencies.ffprobe_profile,
+                self.dependencies.ffprobe_bin.as_ref(),
+            ),
+        ] {
+            if profile == MediaToolProfile::Container && path.is_none() {
+                return Err(config_error(format!(
+                    "worker {:?} dependencies.{field} requires its media binary path",
+                    self.name
+                )));
+            }
+        }
+        if self.dependencies.has_container_media() && self.accelerator.is_some() {
+            return Err(config_error(format!(
+                "worker {:?} container media profiles exceed the preserved native accelerator startup budgets",
+                self.name
+            )));
+        }
+
         validate_dependency_path(
             &self.name,
             "mkvmerge_bin",

@@ -28,7 +28,36 @@ acceptance_start() {
   python3 "$repo_root/scripts/acceptance-bootstrap.py" serve --workdir "$directory" "$@" \
     <&7 7<&- 9>&- >"$acceptance_ready" 2>"$directory/bootstrap.stderr" &
   acceptance_pid=$!
-  local deadline=$((SECONDS + 510))
+  local previous="" argument key profile ffmpeg_profile=native ffprobe_profile=native startup_wait=510
+  for argument in "$@"; do
+    case "$previous" in
+      ffmpeg) ffmpeg_profile=$argument; previous=""; continue ;;
+      ffprobe) ffprobe_profile=$argument; previous=""; continue ;;
+    esac
+    key=${argument%%=*}
+    profile=""
+    # argparse accepts these unambiguous prefixes; retain its last-value precedence.
+    if [[ "$key" == --ffmpeg-p* && --ffmpeg-profile == "$key"* ]]; then
+      profile=ffmpeg
+    elif [[ "$key" == --ffp* && --ffprobe-profile == "$key"* ]]; then
+      profile=ffprobe
+    fi
+    if [[ -n "$profile" ]]; then
+      if [[ "$argument" == *=* ]]; then
+        case "$profile" in
+          ffmpeg) ffmpeg_profile=${argument#*=} ;;
+          ffprobe) ffprobe_profile=${argument#*=} ;;
+        esac
+      else
+        previous=$profile
+      fi
+    fi
+  done
+  if [[ "$ffmpeg_profile" == container || "$ffprobe_profile" == container ]]; then
+    # Two phases, each capped at 900 seconds by the Python parser, plus polling margin.
+    startup_wait=1810
+  fi
+  local deadline=$((SECONDS + startup_wait))
   until jq -e '.status == "ready"' "$acceptance_ready" >/dev/null 2>&1; do
     if ! kill -0 "$acceptance_pid" 2>/dev/null || ((SECONDS >= deadline)); then
       kill -TERM "$acceptance_pid" 2>/dev/null || :

@@ -31,6 +31,10 @@ use voom_worker_protocol::{
     VideoAcceleratorDescriptor, vaapi_hardware_token,
 };
 
+use voom_worker_protocol::startup::{
+    FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, MediaToolProfile, ffmpeg_startup_timeout,
+};
+
 use crate::ControlPlane;
 use crate::cases::policy::compliance::runtime_metadata;
 use crate::worker_process::{WorkerCommand, bundled_worker_command_from, random_hex_128};
@@ -255,6 +259,23 @@ impl ControlPlane {
         accelerator: Option<LocalVideoAcceleratorConfig>,
     ) -> Result<RunningLocalWorker, VoomError> {
         validate_local_worker_config(kind, accelerator.as_ref())?;
+        let profiles = read_local_media_profiles(kind)?;
+        if (accelerator.is_some()
+            || [
+                "VOOM_NVIDIA_DEVICE",
+                "VOOM_VAAPI_DEVICE",
+                "VOOM_VIDEOTOOLBOX_RESOURCE_ID",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some()))
+            && (profiles.0 == MediaToolProfile::Container
+                || profiles.1 == MediaToolProfile::Container)
+        {
+            return Err(VoomError::Config(
+                "container media profiles exceed the preserved native accelerator startup budgets"
+                    .to_owned(),
+            ));
+        }
         let accelerator = resolve_local_accelerator(accelerator).await?;
         if let Some(accelerator) = &accelerator {
             self.recover_accelerator_claim(accelerator).await?;
@@ -262,13 +283,21 @@ impl ControlPlane {
             self.self_heal_stale_workers(kind).await?;
         }
 
+        let startup_timeout = local_startup_timeout(kind, profiles, accelerator.as_ref());
         let secret = random_hex_128();
         let (worker, child) = self
-            .register_spawn_and_claim(kind, &secret, accelerator.as_ref())
+            .register_spawn_and_claim(kind, &secret, accelerator.as_ref(), profiles)
             .await?;
 
         match self
-            .finish_startup(kind, worker.id, &secret, child, accelerator.as_ref())
+            .finish_startup(
+                kind,
+                worker.id,
+                &secret,
+                child,
+                accelerator.as_ref(),
+                startup_timeout,
+            )
             .await
         {
             Ok(running) => Ok(running),
@@ -514,6 +543,7 @@ impl ControlPlane {
         kind: LocalWorkerKind,
         secret: &str,
         accelerator: Option<&ResolvedLocalVideoAcceleratorConfig>,
+        profiles: (MediaToolProfile, MediaToolProfile),
     ) -> Result<(voom_store::repo::execution::workers::Worker, Child), VoomError> {
         let mut tx =
             begin_write_first(&self.pool, "local_worker: register_spawn_and_claim").await?;
@@ -528,12 +558,15 @@ impl ControlPlane {
                 },
             )
             .await?;
-        let command = bundled_worker_command_from(
+        let mut command = bundled_worker_command_from(
             None,
             std::env::current_exe(),
             kind.binary(),
             |command, _worker_dir| command,
         );
+        if kind == LocalWorkerKind::Ffmpeg {
+            configure_local_media_profiles(&mut command, profiles);
+        }
         let mut child = spawn_worker(command, worker.id, secret, accelerator)?;
         if let Some(accelerator) = accelerator {
             let claim = (|| {
@@ -571,21 +604,12 @@ impl ControlPlane {
         secret: &str,
         mut child: Child,
         accelerator: Option<&ResolvedLocalVideoAcceleratorConfig>,
+        startup_timeout: Duration,
     ) -> Result<RunningLocalWorker, VoomError> {
         let startup = async {
             let stdin = child.stdin.take().ok_or_else(|| {
                 VoomError::WorkerCrash("local worker missing stdin pipe".to_owned())
             })?;
-            // Per backend, not "accelerated vs not": VideoToolbox's readiness graph
-            // is a different length from the Linux backends' fixed ADR 0049 §9 bound.
-            let startup_timeout = match accelerator {
-                Some(ResolvedLocalVideoAcceleratorConfig::VideoToolbox(_)) => {
-                    VIDEOTOOLBOX_STARTUP_TIMEOUT
-                }
-                Some(ResolvedLocalVideoAcceleratorConfig::Nvidia(_)) => NVIDIA_STARTUP_TIMEOUT,
-                Some(ResolvedLocalVideoAcceleratorConfig::Vaapi(_)) => VAAPI_STARTUP_TIMEOUT,
-                None => STARTUP_TIMEOUT,
-            };
             let bound = read_bound(&mut child, startup_timeout).await?;
             validate_bound_accelerator(bound.accelerator.as_ref(), accelerator)?;
             self.record_local_worker_registry(
@@ -693,6 +717,48 @@ async fn endpoint_refuses_connections(endpoint: SocketAddr) -> bool {
         timeout(SELF_HEAL_CONNECT_TIMEOUT, TcpStream::connect(endpoint)).await,
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused
     )
+}
+
+fn read_local_media_profiles(
+    kind: LocalWorkerKind,
+) -> Result<(MediaToolProfile, MediaToolProfile), VoomError> {
+    if kind != LocalWorkerKind::Ffmpeg {
+        return Ok((MediaToolProfile::Native, MediaToolProfile::Native));
+    }
+    Ok((
+        MediaToolProfile::from_env(FFMPEG_PROFILE_ENV)
+            .map_err(|error| VoomError::Config(error.to_string()))?,
+        MediaToolProfile::from_env(FFPROBE_PROFILE_ENV)
+            .map_err(|error| VoomError::Config(error.to_string()))?,
+    ))
+}
+
+fn configure_local_media_profiles(
+    command: &mut WorkerCommand,
+    profiles: (MediaToolProfile, MediaToolProfile),
+) {
+    command
+        .env
+        .push((FFMPEG_PROFILE_ENV.into(), profiles.0.as_str().into()));
+    command
+        .env
+        .push((FFPROBE_PROFILE_ENV.into(), profiles.1.as_str().into()));
+}
+
+fn local_startup_timeout(
+    kind: LocalWorkerKind,
+    profiles: (MediaToolProfile, MediaToolProfile),
+    accelerator: Option<&ResolvedLocalVideoAcceleratorConfig>,
+) -> Duration {
+    match accelerator {
+        Some(ResolvedLocalVideoAcceleratorConfig::VideoToolbox(_)) => VIDEOTOOLBOX_STARTUP_TIMEOUT,
+        Some(ResolvedLocalVideoAcceleratorConfig::Nvidia(_)) => NVIDIA_STARTUP_TIMEOUT,
+        Some(ResolvedLocalVideoAcceleratorConfig::Vaapi(_)) => VAAPI_STARTUP_TIMEOUT,
+        None if kind == LocalWorkerKind::Ffmpeg => {
+            ffmpeg_startup_timeout(profiles.0, profiles.1, STARTUP_TIMEOUT)
+        }
+        None => STARTUP_TIMEOUT,
+    }
 }
 
 fn spawn_worker(

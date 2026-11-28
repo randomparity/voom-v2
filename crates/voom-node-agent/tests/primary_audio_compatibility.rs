@@ -77,6 +77,7 @@ fn owner_config(
                 ffprobe_bin: matches!(name, "voom-ffmpeg-worker" | "voom-ffprobe-worker")
                     .then(|| media::dependency("ffprobe")),
                 nvidia_smi_bin: None,
+                ..voom_node_agent::config::WorkerDependencyPaths::default()
             },
             accelerator: None,
             max_parallel: 1,

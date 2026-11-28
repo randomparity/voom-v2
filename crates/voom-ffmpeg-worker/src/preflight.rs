@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 mod nvidia;
@@ -18,12 +19,14 @@ pub use videotoolbox::{
     VideoToolboxPreflight, VideoToolboxPreflightConfig, preflight_with_videotoolbox,
 };
 
+use voom_worker_protocol::startup::{FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, MediaToolProfile};
+
 use nvidia::validate_nvidia_uuid;
 use vaapi::{VAAPI_HEVC_ENCODER, vaapi_config_from_env_values};
 
 use process::{
-    command_output, command_text, first_output_line, parse_token, require_executable_file,
-    resolve_binary,
+    PROBE_TIMEOUT, command_output_within, command_text, first_output_line, parse_token,
+    require_executable_file, resolve_binary,
 };
 
 const NVIDIA_DEVICE_ENV: &str = "VOOM_NVIDIA_DEVICE";
@@ -138,6 +141,19 @@ pub fn preflight_from_process_env() -> Result<FfmpegPreflight, FfmpegPreflightEr
     let nvidia = nvidia_config_from_process_env()?;
     let vaapi = vaapi_config_from_process_env()?;
     let videotoolbox = videotoolbox_config_from_process_env()?;
+    let ffmpeg_profile = MediaToolProfile::from_env(FFMPEG_PROFILE_ENV)
+        .map_err(|error| FfmpegPreflightError::Failed(error.to_string()))?;
+    let ffprobe_profile = MediaToolProfile::from_env(FFPROBE_PROFILE_ENV)
+        .map_err(|error| FfmpegPreflightError::Failed(error.to_string()))?;
+    if (ffmpeg_profile == MediaToolProfile::Container
+        || ffprobe_profile == MediaToolProfile::Container)
+        && (nvidia.is_some() || vaapi.is_some() || videotoolbox.is_some())
+    {
+        return Err(FfmpegPreflightError::Failed(
+            "container media profiles exceed the preserved native accelerator startup budgets"
+                .to_owned(),
+        ));
+    }
     // One worker binds one accelerator (ADR 0049 §5), so a second configured backend
     // is a supervisor error rather than a preference to resolve here. The tuple match
     // means a fourth backend cannot be added without deciding this rule again.
@@ -147,7 +163,12 @@ pub fn preflight_from_process_env() -> Result<FfmpegPreflight, FfmpegPreflightEr
         (None, None, Some(config)) => {
             preflight_with_videotoolbox(&ffmpeg_path, &ffprobe_path, &config)
         }
-        (None, None, None) => preflight_with_paths(&ffmpeg_path, &ffprobe_path),
+        (None, None, None) => preflight_with_selected_paths(
+            &ffmpeg_path,
+            &ffprobe_path,
+            ffmpeg_profile,
+            ffprobe_profile,
+        ),
         _ => Err(FfmpegPreflightError::Failed(
             "NVIDIA, VAAPI, and VideoToolbox configurations are mutually exclusive; one worker \
              binds one accelerator, so run one worker per device"
@@ -246,31 +267,58 @@ pub fn preflight_with_paths(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
 ) -> Result<FfmpegPreflight, FfmpegPreflightError> {
+    preflight_with_selected_paths(
+        ffmpeg_path,
+        ffprobe_path,
+        MediaToolProfile::Native,
+        MediaToolProfile::Native,
+    )
+}
+
+fn preflight_with_selected_paths(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    ffmpeg_profile: MediaToolProfile,
+    ffprobe_profile: MediaToolProfile,
+) -> Result<FfmpegPreflight, FfmpegPreflightError> {
+    preflight_with_timeouts(
+        ffmpeg_path,
+        ffprobe_path,
+        ffmpeg_profile,
+        ffmpeg_profile.command_timeout(PROBE_TIMEOUT),
+        ffprobe_profile.command_timeout(PROBE_TIMEOUT),
+    )
+}
+
+fn preflight_with_timeouts(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    ffmpeg_profile: MediaToolProfile,
+    ffmpeg_timeout: Duration,
+    ffprobe_timeout: Duration,
+) -> Result<FfmpegPreflight, FfmpegPreflightError> {
     require_executable_file("ffmpeg", ffmpeg_path)?;
     require_executable_file("ffprobe", ffprobe_path)?;
 
     let ffmpeg_version = first_output_line(
         "ffmpeg -hide_banner -version",
-        command_output(
-            Command::new(ffmpeg_path)
-                .arg("-hide_banner")
-                .arg("-version"),
+        command_output_within(
+            Command::new(ffmpeg_path).args(["-hide_banner", "-version"]),
+            ffmpeg_timeout,
         ),
     )?;
     let ffprobe_version = first_output_line(
         "ffprobe -hide_banner -version",
-        command_output(
-            Command::new(ffprobe_path)
-                .arg("-hide_banner")
-                .arg("-version"),
+        command_output_within(
+            Command::new(ffprobe_path).args(["-hide_banner", "-version"]),
+            ffprobe_timeout,
         ),
     )?;
     let encoders = command_text(
         "ffmpeg -hide_banner -encoders",
-        command_output(
-            Command::new(ffmpeg_path)
-                .arg("-hide_banner")
-                .arg("-encoders"),
+        command_output_within(
+            Command::new(ffmpeg_path).args(["-hide_banner", "-encoders"]),
+            ffmpeg_timeout,
         ),
     )?;
     let hevc_encoder = parse_token(&encoders, "libx265").ok_or_else(|| {
@@ -292,24 +340,25 @@ pub fn preflight_with_paths(
     let alac_encoder = parse_token(&encoders, "alac").unwrap_or_default();
     let pcm_s16le_encoder = parse_token(&encoders, "pcm_s16le").unwrap_or_default();
     let pcm_s24le_encoder = parse_token(&encoders, "pcm_s24le").unwrap_or_default();
-    #[expect(
-        clippy::print_stderr,
-        reason = "the worker has no tracing subscriber and optional probe failures must be observable"
-    )]
-    let matroska_help = command_text(
-        "ffmpeg -hide_banner -h muxer=matroska",
-        command_output(Command::new(ffmpeg_path).args(["-hide_banner", "-h", "muxer=matroska"])),
-    )
-    .inspect_err(|error| eprintln!("optional PCM capability probe failed: {error}"));
+    let matroska_help = optional_matroska_help(
+        command_output_within(
+            Command::new(ffmpeg_path).args(["-hide_banner", "-h", "muxer=matroska"]),
+            ffmpeg_timeout,
+        ),
+        ffmpeg_profile,
+    )?;
     let pcm_wavex = matroska_help
         .as_ref()
-        .is_ok_and(|help| has_pcm_wavex_option(help));
+        .is_some_and(|help| has_pcm_wavex_option(help));
     let audio_duration = matroska_help
         .as_ref()
-        .is_ok_and(|help| has_audio_duration_option(help));
+        .is_some_and(|help| has_audio_duration_option(help));
     let muxers = command_text(
         "ffmpeg -hide_banner -muxers",
-        command_output(Command::new(ffmpeg_path).arg("-hide_banner").arg("-muxers")),
+        command_output_within(
+            Command::new(ffmpeg_path).args(["-hide_banner", "-muxers"]),
+            ffmpeg_timeout,
+        ),
     )?;
     let matroska_muxer = parse_token(&muxers, "matroska").ok_or_else(|| {
         FfmpegPreflightError::Failed("ffmpeg does not advertise required matroska muxer".to_owned())
@@ -346,6 +395,28 @@ pub fn preflight_with_paths(
         vaapi: None,
         videotoolbox: None,
     })
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "native optional failures retain their observable fallback"
+)]
+fn optional_matroska_help(
+    output: std::io::Result<std::process::Output>,
+    profile: MediaToolProfile,
+) -> Result<Option<String>, FfmpegPreflightError> {
+    let required = profile == MediaToolProfile::Container
+        || output
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+    match command_text("ffmpeg -hide_banner -h muxer=matroska", output) {
+        Ok(help) => Ok(Some(help)),
+        Err(error) if required => Err(error),
+        Err(error) => {
+            eprintln!("optional PCM capability probe failed: {error}");
+            Ok(None)
+        }
+    }
 }
 
 fn vaapi_config_from_process_env() -> Result<Option<VaapiPreflightConfig>, FfmpegPreflightError> {

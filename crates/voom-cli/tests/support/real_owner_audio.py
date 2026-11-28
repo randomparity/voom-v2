@@ -417,7 +417,8 @@ def acceptance(args, root):
     bootstrap = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bootstrap)
     setup = ["serve", "--workdir", str(root / "stack"), "--staging", str(stage),
-             "--output", str(output), "--bin-dir", str(args.bin_dir)]
+             "--output", str(output), "--bin-dir", str(args.bin_dir),
+             "--ffmpeg-profile", "container", "--ffprobe-profile", "container"]
     for source in sources + negative_sources:
         setup += ["--input", str(source.parent)]
     configuration = bootstrap.parser().parse_args(setup)
@@ -442,7 +443,8 @@ def acceptance(args, root):
         absent_setup = ["serve", "--workdir", str(root / "absent-stack"), "--staging", str(stage),
                         "--output", str(output), "--input", str(missing_encoder.parent),
                         "--bin-dir", str(args.bin_dir), "--ffmpeg-bin",
-                        str(without_flac_encoder(root, tools["ffmpeg_bin"]))]
+                        str(without_flac_encoder(root, tools["ffmpeg_bin"])),
+                        "--ffmpeg-profile", "container", "--ffprobe-profile", "container"]
         with bootstrap.Bootstrap(bootstrap.parser().parse_args(absent_setup)) as stack:
             execute_negative(stack, missing_encoder, "flac", None,
                              "encoder `flac` is not available", stage, output,

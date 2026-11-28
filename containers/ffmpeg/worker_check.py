@@ -38,7 +38,8 @@ def main():
             cwd=stage, stdout=subprocess.PIPE, check=True)
         paths = json.loads(installed.stdout)
         env = {**os.environ, "VOOM_FFMPEG_BIN": paths["ffmpeg_bin"],
-               "VOOM_FFPROBE_BIN": paths["ffprobe_bin"], "VOOM_TEST_PREBUILT_WORKERS": "1"}
+               "VOOM_FFPROBE_BIN": paths["ffprobe_bin"], "VOOM_TEST_PREBUILT_WORKERS": "1",
+               "VOOM_FFMPEG_PROFILE": "container", "VOOM_FFPROBE_PROFILE": "container"}
         env.pop("VOOM_MEDIA_CONTAINER_CONFIG", None)
         subprocess.run(["cargo", "build", "-p", "voom-ffprobe-worker",
                         "--bin", "voom-ffprobe-worker"], cwd=repository, env=env, check=True)

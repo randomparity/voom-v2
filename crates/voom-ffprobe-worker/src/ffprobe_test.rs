@@ -358,6 +358,7 @@ fn configured_ffprobe(path: &Path) -> Option<FfprobeConfig> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigErrorKind {
+    Profile,
     Io,
     Timeout,
     Exit,
@@ -366,6 +367,7 @@ enum ConfigErrorKind {
 
 const fn config_error_kind(error: &FfprobeConfigError) -> ConfigErrorKind {
     match error {
+        FfprobeConfigError::Profile(_) => ConfigErrorKind::Profile,
         FfprobeConfigError::Io {
             binary: _,
             operation: _,
@@ -449,6 +451,7 @@ async fn option_like_probe_path_is_rejected_before_spawn() {
     let config = FfprobeConfig {
         ffprobe_bin: dir.path().join("missing-ffprobe").into_os_string(),
         provider_version: "test".to_owned(),
+        probe_timeout: FFPROBE_TIMEOUT,
     };
     for path in ["-clip.mkv", "-"] {
         let err = run_ffprobe_json(Path::new(path), &config)
@@ -466,6 +469,7 @@ async fn non_option_like_probe_paths_reach_the_spawn_boundary() {
     let config = FfprobeConfig {
         ffprobe_bin: dir.path().join("missing-ffprobe").into_os_string(),
         provider_version: "test".to_owned(),
+        probe_timeout: FFPROBE_TIMEOUT,
     };
     for path in ["clip.mkv", "./-clip.mkv", "/media/-clip.mkv"] {
         let err = run_ffprobe_json(Path::new(path), &config)
@@ -474,4 +478,157 @@ async fn non_option_like_probe_paths_reach_the_spawn_boundary() {
         assert_eq!(err.error_code(), ErrorCode::ExternalSystemUnavailable);
         assert_eq!(err.payload()["stage"], "spawn");
     }
+}
+
+#[test]
+fn invalid_profile_after_binary_is_rejected_before_dependency_execution() {
+    for value in ["", "Container", "guess"] {
+        let error = FfprobeConfig::from_env_pairs([
+            (FFPROBE_BIN_ENV, OsStr::new("/missing-ffprobe")),
+            ("VOOM_FFPROBE_PROFILE", OsStr::new(value)),
+        ])
+        .expect_err("an invalid selector must precede any spawn attempt");
+        assert!(
+            error.to_string().contains("VOOM_FFPROBE_PROFILE"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn verbose_version_failure_is_drained_before_classification() {
+    let temp = tempfile::tempdir().expect("temporary helper directory");
+    let binary = write_executable(
+        temp.path(),
+        "#!/bin/sh\nawk 'BEGIN {for (i=0;i<32768;i++) print \"engine diagnostic padding\"}' >&2\nprintf 'specific engine failure' >&2\nexit 125\n",
+    );
+    let error = FfprobeConfig::from_bin_with_version_timeout(
+        binary.into_os_string(),
+        Duration::from_secs(1),
+    )
+    .expect_err("verbose engine failure must remain an exit error");
+    assert!(
+        matches!(&error, FfprobeConfigError::Exit { stderr, .. } if stderr.contains("specific engine failure") && stderr.contains("[truncated]") && stderr.len() < 4200),
+        "expected an exit diagnostic instead of a false timeout: {error}"
+    );
+}
+
+#[test]
+fn version_prefix_truncation_preserves_only_complete_tokens() {
+    let temp = tempfile::tempdir().expect("temporary version fixture");
+    for (version, valid) in [
+        ("7.1 Copyright ", true),
+        ("7.1\n", true),
+        (&"x".repeat(5000), false),
+    ] {
+        let script = format!(
+            "#!/bin/sh\nprintf 'ffprobe version {version}'\nawk 'BEGIN {{for(i=0;i<5000;i++) printf \"x\"}}'\n"
+        );
+        let binary = write_executable(temp.path(), &script);
+        let result = FfprobeConfig::from_bin_with_version_timeout(
+            binary.into_os_string(),
+            Duration::from_secs(1),
+        );
+        if valid {
+            assert_eq!(
+                result
+                    .expect("complete token survives banner truncation")
+                    .provider_version(),
+                "7.1"
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(FfprobeConfigError::MalformedVersion { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn version_output_retention_is_bounded_while_draining() {
+    let input = vec![b'x'; 100_000];
+    let receiver = drain_version_pipe(Some(std::io::Cursor::new(input)), true);
+    let retained = receiver
+        .recv()
+        .expect("drain result")
+        .expect("drain output");
+    assert!(
+        retained.bytes.len() <= 4096,
+        "draining must not retain the entire diagnostic stream"
+    );
+}
+
+#[test]
+fn successful_version_exit_still_waits_for_eof_under_its_deadline() {
+    let temp = tempfile::tempdir().expect("temporary version fixture");
+    let binary = write_executable(
+        temp.path(),
+        "#!/bin/sh\nprintf 'ffprobe version helper\\n'\nsleep 1 >&2 &\nexit 0\n",
+    );
+    let started = std::time::Instant::now();
+    let result = FfprobeConfig::from_bin_with_version_timeout(
+        binary.into_os_string(),
+        Duration::from_millis(50),
+    );
+    assert!(matches!(result, Err(FfprobeConfigError::Timeout { .. })));
+    assert!(started.elapsed() < Duration::from_millis(800));
+}
+
+#[test]
+fn ffprobe_configuration_keeps_each_instances_selected_probe_budget() {
+    let temp = tempfile::tempdir().expect("temporary profile fixtures");
+    let binary = write_fake_ffprobe(temp.path(), "printf '{}\\n'\n");
+    for (profile, seconds) in [("native", 30), ("container", 90)] {
+        let config = FfprobeConfig::from_env_pairs([
+            (FFPROBE_BIN_ENV, binary.as_os_str()),
+            (FFPROBE_PROFILE_ENV, OsStr::new(profile)),
+        ])
+        .expect("valid independently selected profile");
+        assert_eq!(config.probe_timeout, Duration::from_secs(seconds));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_ffprobe_profile_is_rejected_before_dependency_execution() {
+    use std::os::unix::ffi::OsStrExt;
+    let error = FfprobeConfig::from_env_pairs([
+        (FFPROBE_BIN_ENV, OsStr::new("/missing-ffprobe")),
+        (FFPROBE_PROFILE_ENV, OsStr::from_bytes(&[0xff])),
+    ])
+    .expect_err("non-Unicode selectors cannot silently become native");
+    assert!(matches!(
+        error,
+        FfprobeConfigError::Profile(WorkerStartupError::InvalidUnicodeEnv { .. })
+    ));
+}
+
+#[test]
+fn container_version_probe_outlasts_the_native_version_deadline() {
+    // Timing is the contract here: the container version command must survive beyond
+    // the native four-second deadline, while the native instance still fails promptly.
+    let temp = tempfile::tempdir().expect("temporary slow version helper");
+    let binary = write_executable(
+        temp.path(),
+        "#!/bin/sh\n/bin/sleep 5\nprintf 'ffprobe version slow-helper\\n'\n",
+    );
+    std::thread::scope(|scope| {
+        let native = scope.spawn(|| {
+            FfprobeConfig::from_env_pairs([
+                (FFPROBE_BIN_ENV, binary.as_os_str()),
+                (FFPROBE_PROFILE_ENV, OsStr::new("native")),
+            ])
+        });
+        let container = FfprobeConfig::from_env_pairs([
+            (FFPROBE_BIN_ENV, binary.as_os_str()),
+            (FFPROBE_PROFILE_ENV, OsStr::new("container")),
+        ])
+        .expect("the configured container version probe must get its selected bound");
+        assert_eq!(container.provider_version(), "slow-helper");
+        assert!(matches!(
+            native.join().expect("native probe thread"),
+            Err(FfprobeConfigError::Timeout { .. })
+        ));
+    });
 }
