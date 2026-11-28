@@ -440,3 +440,31 @@ async fn escaped_promotion_parent_is_not_created() {
     );
     assert!(!dirs[1].join("new-parent").exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promotion_output_accepts_configured_alias_beneath_its_canonical_root() {
+    let (cp, _db) = crate::cases::cp().await;
+    let (_tmp, dirs) = sibling_dirs(&["real"]);
+    let alias = dirs[0].join("alias");
+    std::os::unix::fs::symlink(&dirs[0], &alias).unwrap();
+    let library_id = library(&cp, "nested-output-alias").await;
+    let root = active_root(&cp, library_id, &alias, "nested-output-alias").await;
+    set_defaults(&cp, root, None, Some(root)).await;
+    for create in [true, false] {
+        let (_, _, resolved) = resolve_output_target(
+            &cp,
+            "promotion",
+            root,
+            &alias.join("nested/out.mkv"),
+            create,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, dirs[0].join("nested/out.mkv"));
+    }
+    std::os::unix::fs::symlink(&dirs[0], dirs[0].join("unsafe")).unwrap();
+    resolve_output_target(&cp, "promotion", root, &alias.join("unsafe/out.mkv"), true)
+        .await
+        .unwrap_err();
+}

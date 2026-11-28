@@ -157,19 +157,40 @@ fn reject_same_promotion_entry(
     } else if source_present {
         let source_parent = current.parent().unwrap_or_else(|| Path::new("."));
         let dest_parent = dest.parent().unwrap_or_else(|| Path::new("."));
-        let source_directory = Handle::from_path(source_parent).map_err(|error| {
-            VoomError::ArtifactUnavailable(format!(
-                "identify promotion source directory {}: {error}",
-                source_parent.display()
-            ))
-        })?;
-        let dest_directory = Handle::from_path(dest_parent).map_err(|error| {
-            VoomError::ArtifactUnavailable(format!(
-                "identify promotion output directory {}: {error}",
-                dest_parent.display()
-            ))
-        })?;
-        source_directory == dest_directory
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source_directory = std::fs::metadata(source_parent).map_err(|error| {
+                VoomError::ArtifactUnavailable(format!(
+                    "identify promotion source directory {}: {error}",
+                    source_parent.display()
+                ))
+            })?;
+            let dest_directory = std::fs::metadata(dest_parent).map_err(|error| {
+                VoomError::ArtifactUnavailable(format!(
+                    "identify promotion output directory {}: {error}",
+                    dest_parent.display()
+                ))
+            })?;
+            (source_directory.dev(), source_directory.ino())
+                == (dest_directory.dev(), dest_directory.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let source_directory = Handle::from_path(source_parent).map_err(|error| {
+                VoomError::ArtifactUnavailable(format!(
+                    "identify promotion source directory {}: {error}",
+                    source_parent.display()
+                ))
+            })?;
+            let dest_directory = Handle::from_path(dest_parent).map_err(|error| {
+                VoomError::ArtifactUnavailable(format!(
+                    "identify promotion output directory {}: {error}",
+                    dest_parent.display()
+                ))
+            })?;
+            source_directory == dest_directory
+        }
     } else {
         false
     };
@@ -374,6 +395,10 @@ impl PromotionTempOwnership {
                 display_path.display()
             ))
         })?;
+        Self::validate_locked(path, file).await
+    }
+
+    async fn validate_locked(path: &Path, file: File) -> Result<Option<Self>, VoomError> {
         let path_metadata = match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -481,7 +506,14 @@ async fn remove_existing_promotion_temp(temp: &Path) -> Result<(), VoomError> {
 
 /// Historical recovery proves the destination, not ownership of arbitrary
 /// partial bytes. Only its same-inode sibling can be reclaimed safely.
-async fn remove_associated_promotion_temp(temp: &Path, dest: &Path) -> Result<(), VoomError> {
+async fn remove_associated_promotion_temp(temp: &Path, dest: &Path) {
+    if let Err(error) = try_remove_associated_promotion_temp(temp, dest).await {
+        tracing::warn!(temp = %temp.display(), error = %error,
+            "leaving an optional historical partial after inspection or cleanup failed");
+    }
+}
+
+async fn try_remove_associated_promotion_temp(temp: &Path, dest: &Path) -> Result<(), VoomError> {
     match tokio::fs::symlink_metadata(temp).await {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Ok(()),
@@ -516,7 +548,12 @@ async fn remove_associated_promotion_temp(temp: &Path, dest: &Path) -> Result<()
     if owned != destination {
         return Ok(());
     }
-    let Some(_ownership) = PromotionTempOwnership::lock_and_validate(temp, file).await? else {
+    if let Err(error) = file.try_lock() {
+        tracing::warn!(temp = %temp.display(), error = %error,
+            "leaving a busy or un-lockable optional historical partial alone");
+        return Ok(());
+    }
+    let Some(_ownership) = PromotionTempOwnership::validate_locked(temp, file).await? else {
         return Ok(());
     };
     let destination = Handle::from_path(dest).map_err(|error| {
@@ -666,6 +703,9 @@ impl ControlPlane {
                 source_dirs.push(dir.clone());
             }
             let Some((working_dir, output_dir)) = dirs.pair_for(&current) else {
+                // Only a matched source can use historical destination proof.
+                // Preserve the old liveness requirement for every skipped tip.
+                canonical_existing_file_no_symlink(&current).await?;
                 self.warn_if_staged_tip_is_skipped(&artifact, &current)
                     .await;
                 continue;
@@ -874,19 +914,9 @@ impl ControlPlane {
                     .get_commit_record_by_result_location(location.id)
                     .await?
                 {
-                    let path = PathBuf::from(record.target_path);
-                    if !path.is_absolute()
-                        || path.file_name().is_none()
-                        || path.components().any(|component| {
-                            matches!(component, Component::ParentDir | Component::CurDir)
-                        })
-                    {
-                        return Err(VoomError::database(format!(
-                            "commit record {} has an invalid original promotion path",
-                            record.id
-                        )));
-                    }
-                    return Ok(Some(path));
+                    return crate::operation_source::resolve_original_promotion_path(self, &record)
+                        .await
+                        .map(Some);
                 }
                 let (root, locator) = location.rooted_address()?;
                 return crate::operation_source::resolve_root_relative_promotion_path(
@@ -979,7 +1009,7 @@ impl ControlPlane {
                 &promotion_temp_path(&target.2, artifact.location_id)?,
                 &target.2,
             )
-            .await?;
+            .await;
         }
         let (target_storage_root_id, target_relative_locator, _) = target;
         let mut tx = begin_write_first(&self.pool, "promotion: promote_artifact").await?;

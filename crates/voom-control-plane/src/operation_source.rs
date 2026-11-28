@@ -214,6 +214,59 @@ pub(crate) async fn resolve_root_relative_promotion_path(
     Ok(path)
 }
 
+/// Read immutable rooted commit evidence in the same canonical coordinates as
+/// working directories. The old display path may retain a configured root alias.
+pub(crate) async fn resolve_original_promotion_path(
+    cp: &ControlPlane,
+    record: &voom_store::repo::media::artifacts::ArtifactCommitRecord,
+) -> Result<PathBuf, VoomError> {
+    let invalid = || {
+        VoomError::database(format!(
+            "commit record {} has invalid original promotion evidence",
+            record.id
+        ))
+    };
+    let rooted = record
+        .report
+        .get("rooted_target")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(invalid)?;
+    if rooted.len() != 2 {
+        return Err(invalid());
+    }
+    let root_id = rooted
+        .get("storage_root_id")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id > 0 && *id <= i64::MAX.unsigned_abs())
+        .ok_or_else(invalid)?;
+    let locator = rooted
+        .get("provider_relative_locator")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(invalid)?;
+    let locator = ProviderRelativeLocator::parse_database(
+        "artifact_commit_records.report.rooted_target.provider_relative_locator",
+        locator,
+    )?;
+    let root_id = StorageRootId(root_id);
+    let root = library_root(cp, root_id)
+        .await
+        .map_err(|error| match error {
+            VoomError::NotFound(_) => invalid(),
+            other => other,
+        })?;
+    let canonical = require_local_root_path(cp, "workflow original promotion", root_id).await?;
+    let original = std::path::absolute(&record.target_path).map_err(|_| invalid())?;
+    let configured = std::path::absolute(Path::new(root.provider_locator.as_str()))
+        .map_err(|_| invalid())?
+        .join(locator.as_str());
+    let anchored = canonical.join(locator.as_str());
+    let original = normalize_promotion_path(&original);
+    if original != normalize_promotion_path(&configured) && original != anchored {
+        return Err(invalid());
+    }
+    resolve_root_relative_promotion_path(cp, "workflow original promotion", root_id, &locator).await
+}
+
 /// Resolve a pre-promotion commit target inside the staging root that
 /// `destination_root` resolves for the source root (ADR 0097).
 ///
@@ -349,9 +402,7 @@ async fn prepare_promotion_target(
     {
         configured_root = normalized_root;
     }
-    let anchored = if absolute.starts_with(root) {
-        absolute
-    } else if let Ok(relative) = absolute.strip_prefix(&configured_root) {
+    let anchored = if let Ok(relative) = absolute.strip_prefix(&configured_root) {
         root.join(relative)
     } else {
         absolute

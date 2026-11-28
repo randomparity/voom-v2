@@ -28,8 +28,9 @@ as path equality; canonical spelling alone does not remove bind-mount aliases. P
 strictly new-leaf. Keep root availability, owner, library, and containment checks.
 
 Reconstruct sidecar source layout from the earliest version's immutable commit
-target path, validating its absolute normal-component shape as persisted data.
-Compute common source/auxiliary directories from the full scoped tip set before
+evidence. Validate its rooted target and display-path consistency, then anchor
+its relative suffix at the canonical registered root; configured aliases and `..`
+spellings must not change layout. Compute common source/auxiliary directories from the full scoped tip set before
 skipping already placed locations; a sibling's repoint cannot change retry layout.
 These paths drive lexical layout only, never byte access. Scanned original-source
 locations keep their existing rooted validation. A pre-upgrade retry could already
@@ -52,13 +53,18 @@ unrelated partial. Cleanup failure leaves an associated partial with a warning.
 This happens before the metadata transaction. Source-present copies
 retain their existing reserved-name reclamation contract with the new single-link
 truncate guard; a general temp-ownership redesign is explicitly excluded.
-Uninspectable optional historical partials are preserved with a warning. A derived
+Uninspectable optional historical partials are preserved with a warning throughout
+identity inspection, locking and cleanup. Historical cleanup uses a nonblocking
+lock; busy associated partials remain intact. Unix parent identity uses metadata
+so a search-only directory does not require a read-open. A derived
 temp name that cannot exist is treated as absent during source-present cleanup;
 actual copy-temp creation errors remain fatal.
 No other source inspection error enters recovery. Working-directory discovery
 propagates non-NotFound errors before candidate selection; unused absent operation
 directories remain layout placeholders and do not cause filesystem writes. A
-scoped staged tip under a removed working directory still reaches identity proof. Hashing is limited to this
+scoped staged tip under a removed working directory still reaches identity proof.
+Unmatched scoped tips retain the existing-file check before the skip policy, so
+a missing already-placed output cannot silently terminalize successfully. Hashing is limited to this
 historical branch and removed with #528, as explicitly authorized.
 
 Address repoint and `placed` remain one caller-owned write-first transaction for

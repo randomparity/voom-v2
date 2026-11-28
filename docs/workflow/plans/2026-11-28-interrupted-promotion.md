@@ -1,6 +1,6 @@
 # Interrupted promotion implementation
 
-Expected implementation size: 1200–1350 changed lines (M) — promotion state branches,
+Expected implementation size: 1450–1600 changed lines (M) — promotion state branches,
 shared canonicalization, and fault/retry, stable multi-output layout, and filesystem trust regressions.
 The earlier range undercounted complete fixtures and retained-source test updates;
 the measured implementation remains within the same components and contracts.
@@ -8,6 +8,10 @@ The final audit cuts add read-only probing and reused-source guard fixtures;
 these narrow historical behavior within the corrected forecast. The branch review
 adds parent-identity, removed-directory, legal-name and absent-ancestor regressions;
 this remains the same approved components and the optional filesystem sibling tests.
+The operator-authorized five-finding settlement adds canonical rooted commit evidence,
+unmatched-tip liveness, nested-root aliases, search-only parent identity, and
+nonblocking optional cleanup regressions. This is a factual forecast correction;
+the same production and sibling-test surfaces and two-candidate bound apply.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map

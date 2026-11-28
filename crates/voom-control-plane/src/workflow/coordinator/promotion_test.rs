@@ -1220,6 +1220,22 @@ async fn promotion_rejects_corrupt_original_sidecar_path() {
     assert!(!tmp.path().join("output/out.mkv").exists());
 }
 
+#[tokio::test]
+async fn promotion_classifies_a_missing_original_commit_root_as_corruption() {
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    let (cp, _db, tmp) = placement_fixture().await;
+    let source = tmp.path().join("working/out.mkv");
+    let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
+    sqlx::query("UPDATE artifact_commit_records SET report = json_set(report, '$.rooted_target.storage_root_id', 42) WHERE result_file_location_id = ?")
+        .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(&cp.pool).await.unwrap();
+    let error = cp.asset_source_path(artifact.asset_id).await.unwrap_err();
+    assert!(matches!(error, VoomError::Database { .. }), "{error}");
+    assert!(
+        source.exists(),
+        "corrupt commit evidence must not publish bytes"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn historical_promotion_rejects_nonregular_destinations() {
@@ -1516,4 +1532,147 @@ async fn promotion_handles_a_legal_basename_with_an_unrepresentable_temp_name() 
         );
         assert!(!source.exists());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_root() {
+    use crate::cases::policy::compliance::PromotionPair;
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    use voom_store::test_support::TEST_STORAGE_ROOT_ID;
+    for dot_parent in [false, true] {
+        let (cp, _db, tmp) = placement_fixture().await;
+        let alias = tmp.path().join("root-alias");
+        std::os::unix::fs::symlink("/", &alias).unwrap();
+        let configured = if dot_parent { alias.join("..") } else { alias };
+        sqlx::query("UPDATE library_roots SET provider_locator = ? WHERE id = ?")
+            .bind(configured.display().to_string())
+            .bind(i64::try_from(TEST_STORAGE_ROOT_ID.0).unwrap())
+            .execute(&cp.pool)
+            .await
+            .unwrap();
+        let working = tmp.path().join("working");
+        let output = tmp.path().join("output");
+        let mut ids = Vec::new();
+        for (operation, name) in [("one", "a.mka"), ("two", "b.mka")] {
+            let source = working.join(operation).join(name);
+            tokio::fs::create_dir_all(source.parent().unwrap())
+                .await
+                .unwrap();
+            let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
+            let producer_path = configured.join(source.strip_prefix("/").unwrap());
+            sqlx::query("UPDATE artifact_commit_records SET target_path = ? WHERE result_file_location_id = ?")
+                .bind(producer_path.display().to_string()).bind(i64::try_from(artifact.location_id.0).unwrap())
+                .execute(&cp.pool).await.unwrap();
+            let dest = output.join(operation).join(name);
+            tokio::fs::create_dir_all(dest.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::rename(&source, &dest).await.unwrap();
+            ids.push(artifact.location_id);
+        }
+        let plan = PromotionPlan {
+            pairs: vec![PromotionPair {
+                working_dir: working,
+                output_dir: output.clone(),
+            }],
+        };
+        cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
+            .await
+            .unwrap();
+        for (operation, name) in [("one", "a.mka"), ("two", "b.mka")] {
+            assert_eq!(
+                tokio::fs::read(output.join(operation).join(name))
+                    .await
+                    .unwrap(),
+                b"terminal bytes"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn promotion_refuses_a_missing_already_placed_scoped_sibling() {
+    use crate::cases::policy::compliance::PromotionPair;
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let working = tmp.path().join("working");
+    let first_path = working.join("a.mka");
+    let first = committed_result(&cp, &first_path, CommitPlacementIntent::Staged).await;
+    let second = committed_result(&cp, &working.join("b.mka"), CommitPlacementIntent::Staged).await;
+    let output = tmp.path().join("output");
+    cp.promote_artifact(&first, &first_path, &output, None)
+        .await
+        .unwrap();
+    tokio::fs::remove_file(output.join("a.mka")).await.unwrap();
+    let plan = PromotionPlan {
+        pairs: vec![PromotionPair {
+            working_dir: working,
+            output_dir: output,
+        }],
+    };
+    cp.promote_terminal_artifacts(
+        &plan,
+        &[first.location_id, second.location_id],
+        tmp.path(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        placement_of(&cp, second.location_id).await,
+        Some(CommitPlacementState::Staged),
+        "a missing output must prevent successful terminalization"
+    );
+}
+
+#[tokio::test]
+async fn historical_promotion_preserves_a_busy_associated_partial() {
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let source = tmp.path().join("working/out.mkv");
+    let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
+    let output = tmp.path().join("output");
+    tokio::fs::create_dir(&output).await.unwrap();
+    let dest = output.join("out.mkv");
+    tokio::fs::rename(&source, &dest).await.unwrap();
+    let partial = promotion_temp_path(&dest, artifact.location_id).unwrap();
+    tokio::fs::hard_link(&dest, &partial).await.unwrap();
+    let reader = File::open(&dest).unwrap();
+    reader.lock_shared().unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        cp.promote_artifact(&artifact, &source, &output, None),
+    )
+    .await;
+    drop(reader);
+    result.unwrap().unwrap();
+    assert!(
+        partial.exists(),
+        "optional cleanup must preserve a busy associated partial"
+    );
+    assert_eq!(
+        placement_of(&cp, artifact.location_id).await,
+        Some(CommitPlacementState::Placed)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn promotion_parent_identity_needs_search_permission_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = tmp.path().join("searchable");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let result = reject_same_promotion_entry(
+        &parent.join("out.mkv"),
+        &parent.join("../searchable/out.mkv"),
+        true,
+    );
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(result, Err(VoomError::Config(message)) if message.contains("same entry")),
+        "metadata identity must reject the same entry without opening its directory for reading"
+    );
 }
