@@ -49,6 +49,15 @@ Operators selecting container launchers must also select their profiles. Default
 existing configurations. A container worker may legitimately need 455 seconds to become ready;
 enclosing acceptance waits must account for that bound. No durable schema changes are needed.
 
+Byte retention remains bounded specifically for the standalone version reader. FFmpeg
+preflight still captures complete capability listings and launcher diagnostics, and ordinary
+ffprobe execution captures raw JSON before ADR 0122's normalized snapshot cap. These buffers
+remain uncapped. The longer container windows can increase host-memory exposure to a noisy
+launcher or extensive media metadata. The security review records both as medium residual
+resource limitations. A raw-output quota would need separate accepted-input semantics:
+oversized capability listings must fail explicitly, and raw metadata omitted by normalization
+must still allow otherwise valid snapshots. This change retains the existing input behavior.
+
 ## Considered & rejected
 
 - **Raise every timeout.** judgment: obscures native and accelerator contracts and increases
