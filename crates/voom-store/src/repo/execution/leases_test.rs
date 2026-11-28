@@ -111,6 +111,51 @@ async fn make_worker_eligible(
 }
 
 #[tokio::test]
+async fn offset_eligibility_acquisition_preserves_exact_instant_boundaries() {
+    for (timestamp, due) in [
+        ("1970-01-01T04:00:00+05:00", true),
+        ("1970-01-01T05:00:00+05:00", true),
+        ("1970-01-01T00:00:00Z", true),
+        ("1969-12-31T21:00:00-03:00", true),
+        ("1970-01-01T00:00:00.000000001Z", false),
+        ("1969-12-31T21:00:00.000000001-03:00", false),
+    ] {
+        let (pool, tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = tickets.get(ticket_id).await.unwrap().unwrap();
+        let result = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: T0,
+            })
+            .await;
+        assert_eq!(result.is_ok(), due, "{timestamp}: {result:?}");
+        let after = tickets.get(ticket_id).await.unwrap().unwrap();
+        if due {
+            assert_eq!(after.state, TicketState::Leased);
+            assert_eq!(after.attempt, 1);
+        } else {
+            assert!(matches!(result, Err(VoomError::Conflict(_))));
+            assert_eq!(after.state, TicketState::Ready);
+            assert_eq!(after.attempt, before.attempt);
+            assert_eq!(after.epoch, before.epoch);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn keyset_list_is_newest_first_filters_and_pages() {
     let (pool, trepo, wrepo, lrepo, tid, wid, _tmp) = setup().await;
     wrepo

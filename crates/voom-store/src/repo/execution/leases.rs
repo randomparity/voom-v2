@@ -412,12 +412,19 @@ impl SqliteLeaseRepo {
             )));
         }
         let operation = normalized.matching_token();
+        // The ticket was decoded inside this transaction; compare the instant
+        // here rather than comparing its persisted offset text in the update.
+        if ticket.next_eligible_at > input.now {
+            return Ok(LeaseAcquireOutcome::TicketNotReady {
+                ticket_id: input.ticket_id,
+            });
+        }
         let now_str = iso8601(input.now)?;
         let res = sqlx::query(
             "UPDATE tickets \
              SET state = 'leased', state_changed_at = ?, attempt = attempt + 1, \
                  epoch = epoch + 1 \
-             WHERE id = ? AND state = 'ready' AND next_eligible_at <= ? \
+             WHERE id = ? AND state = 'ready' \
                    AND attempt < max_attempts \
                    AND (job_id IS NULL OR EXISTS ( \
                        SELECT 1 FROM jobs \
@@ -429,7 +436,6 @@ impl SqliteLeaseRepo {
             input.ticket_id.0,
             concat!(module_path!(), ": ", stringify!(input.ticket_id.0)),
         )?)
-        .bind(&now_str)
         .execute(&mut **tx)
         .await
         .map_err(|e| VoomError::database_context("tickets transition to leased", e))?;
@@ -463,8 +469,7 @@ impl SqliteLeaseRepo {
             ));
         }
 
-        let expires = input.now + input.ttl;
-        let expires_str = iso8601(expires)?;
+        let expires_str = iso8601(input.now + input.ttl)?;
         let res2 = sqlx::query(
             "INSERT INTO leases \
              (ticket_id, worker_id, state, acquired_at, expires_at, \

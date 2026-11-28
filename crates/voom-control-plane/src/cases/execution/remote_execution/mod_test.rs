@@ -485,6 +485,37 @@ async fn remote_lease_mutation_fences_precede_replay_reservation() {
 }
 
 #[tokio::test]
+async fn remote_acquire_positive_offset_is_due_on_first_pull() {
+    let fixture = remote_fixture(&[(OP, vec!["shared_mount"])], &[OP], &[]).await;
+    let due = fixture.ready_ticket(OP).await;
+    let future = fixture.ready_ticket_with_priority(OP, 100).await;
+    for (ticket_id, timestamp) in [
+        (due, "1970-01-01T04:00:00+05:00"),
+        (future, "1969-12-31T21:00:00.000000001-03:00"),
+    ] {
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+    }
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("offset-first-pull", "offset-hash"))
+        .await
+        .unwrap();
+    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
+        panic!("expected due positive-offset ticket on first pull, got {outcome:?}");
+    };
+    assert_eq!(dispatch.ticket_id, due);
+    let future = fixture.cp.tickets().get(future).await.unwrap().unwrap();
+    assert_eq!(future.state, TicketState::Ready);
+    assert_eq!(future.attempt, 0);
+    assert_eq!(count(&fixture.cp, EventKind::LeaseAcquired).await, 1);
+}
+
+#[tokio::test]
 async fn remote_acquire_returns_idle_when_no_ready_work() {
     let fixture = remote_fixture(&[(OP, vec!["shared_mount"])], &[OP], &[]).await;
 

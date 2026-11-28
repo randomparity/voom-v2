@@ -1129,8 +1129,7 @@ impl SqliteTicketRepo {
     ///
     /// # Errors
     ///
-    /// Returns [`VoomError::Database`] if the query or row decoding fails, and
-    /// [`VoomError::Internal`] if the supplied timestamp cannot be encoded.
+    /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn ready_for_operations_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -1145,17 +1144,12 @@ impl SqliteTicketRepo {
             return Ok(Vec::new());
         }
 
-        let ts = iso8601(now)?;
         let mut query = QueryBuilder::new(
             "SELECT id, job_id, kind, state, priority, payload, result, attempt, \
                     max_attempts, next_eligible_at, created_at, state_changed_at, epoch \
              FROM tickets \
              WHERE state = 'ready' \
-               AND next_eligible_at <= ",
-        );
-        query.push_bind(ts);
-        query.push(
-            " AND attempt < max_attempts \
+               AND attempt < max_attempts \
                AND (job_id IS NULL OR EXISTS ( \
                    SELECT 1 FROM jobs \
                    WHERE jobs.id = tickets.job_id AND jobs.state = 'open' \
@@ -1174,7 +1168,18 @@ impl SqliteTicketRepo {
             .fetch_all(&mut **tx)
             .await
             .map_err(|e| VoomError::database_context("tickets next_ready_for_operations", e))?;
-        rows.iter().map(row_to_ticket).collect()
+        let mut tickets = Vec::new();
+        for row in &rows {
+            let eligible_at: &str = row
+                .try_get("next_eligible_at")
+                .map_err(|e| map_row_err("tickets", e))?;
+            // Compare instants without SQLite's fractional-second rounding.
+            // Decode other fields only for due rows, as the old query did.
+            if parse_iso8601(eligible_at)? <= now {
+                tickets.push(row_to_ticket(row)?);
+            }
+        }
+        Ok(tickets)
     }
 
     /// Return the highest-priority eligible ticket for the requested operations.

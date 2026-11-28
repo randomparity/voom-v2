@@ -218,6 +218,55 @@ async fn create_starts_in_pending_state() {
 }
 
 #[tokio::test]
+async fn offset_eligibility_candidates_preserve_exact_instant_boundaries() {
+    let fixture = ticket_fixture().await;
+    let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
+    for (timestamp, due) in [
+        ("1970-01-01T05:00:29+05:00", true),
+        ("1970-01-01T05:00:30+05:00", true),
+        ("1970-01-01T00:00:30Z", true),
+        ("1969-12-31T21:00:30-03:00", true),
+        ("1970-01-01T00:00:29.999999999Z", true),
+        ("1970-01-01T00:00:30.000000001Z", false),
+        ("1969-12-31T21:00:30.000000001-03:00", false),
+    ] {
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(i64::try_from(ticket.id.0).unwrap())
+            .execute(&fixture.repo.pool)
+            .await
+            .unwrap();
+        let selected = fixture
+            .repo
+            .next_ready_for_operations(&[ticket_op("transcode_video")], fixture.now)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.map(|row| row.id),
+            due.then_some(ticket.id),
+            "{timestamp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn offset_eligibility_future_rows_do_not_decode_unrelated_corruption() {
+    let fixture = ticket_fixture().await;
+    let due = fixture.ready_ticket("transcode_video", 0, 0).await;
+    let future = fixture.ready_ticket("transcode_video", 10, 0).await;
+    sqlx::query("UPDATE tickets SET next_eligible_at = '1970-01-02T00:00:00Z', created_at = 'corrupt' WHERE id = ?")
+        .bind(i64::try_from(future.id.0).unwrap())
+        .execute(&fixture.repo.pool).await.unwrap();
+    let selected = fixture
+        .repo
+        .next_ready_for_operations(&[ticket_op("transcode_video")], fixture.now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.id, due.id);
+}
+
+#[tokio::test]
 async fn next_ready_for_operations_orders_by_priority_next_eligible_and_ticket_id() {
     let fixture = ticket_fixture().await;
     let low = fixture.ready_ticket("transcode_video", 1, 10).await;
