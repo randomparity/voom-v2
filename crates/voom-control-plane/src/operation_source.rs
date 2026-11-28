@@ -4,14 +4,17 @@
 //! local-path, snapshot, and canonicalization invariants stay in one place.
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use voom_core::{FileLocationId, FileVersionId, ProviderRelativeLocator, StorageRootId, VoomError};
 use voom_store::repo::library::library_roots::{EffectiveLibraryRoot, LibraryRoot};
 use voom_store::repo::media::identity::{FileLocation, FileLocationAddress, FileLocationRepo};
 
 use crate::ControlPlane;
-use crate::artifact::fs::{canonical_existing_file_no_symlink, canonical_new_leaf_no_symlink};
+use crate::artifact::fs::{
+    canonical_existing_file_no_symlink, canonical_new_leaf_no_symlink,
+    canonical_promotion_leaf_no_symlink, reject_symlink_components,
+};
 use crate::workflow::plan::binding::media_dispatch::DestinationRole;
 use crate::workflow::plan::envelope::destination_root;
 
@@ -196,6 +199,21 @@ pub(crate) async fn resolve_root_relative_existing_path(
     Ok(canonical)
 }
 
+/// Promotion alone can resolve an absent leaf, so historical publication can be
+/// verified at its destination. Other source consumers still require live bytes.
+pub(crate) async fn resolve_root_relative_promotion_path(
+    cp: &ControlPlane,
+    operation_label: &'static str,
+    storage_root_id: StorageRootId,
+    relative_locator: &ProviderRelativeLocator,
+) -> Result<PathBuf, VoomError> {
+    let root_path = require_local_root_path(cp, operation_label, storage_root_id).await?;
+    let path =
+        canonical_promotion_leaf_no_symlink(root_path.join(relative_locator.as_str())).await?;
+    require_contained(operation_label, storage_root_id, &root_path, &path)?;
+    Ok(path)
+}
+
 /// Resolve a pre-promotion commit target inside the staging root that
 /// `destination_root` resolves for the source root (ADR 0097).
 ///
@@ -218,6 +236,7 @@ pub(crate) async fn resolve_pre_promotion_target(
         &source,
         staging_root_id,
         requested_target,
+        false,
     )
     .await
 }
@@ -226,12 +245,14 @@ pub(crate) async fn resolve_pre_promotion_target(
 /// `storage_root_id` itself (ADR 0097).
 ///
 /// There is no fallback to `storage_root_id`: an unconfigured output default
-/// fails closed with the command that configures one.
+/// fails closed with the command that configures one. Only new publication may
+/// create parents; historical probes resolve missing candidates without writes.
 pub(crate) async fn resolve_output_target(
     cp: &ControlPlane,
     operation_label: &'static str,
     storage_root_id: StorageRootId,
     requested_target: &std::path::Path,
+    create_parents: bool,
 ) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
     let root = library_root(cp, storage_root_id).await?;
     let output_root_id = root.default_output_root_id.ok_or_else(|| {
@@ -248,6 +269,7 @@ pub(crate) async fn resolve_output_target(
         &root,
         output_root_id,
         requested_target,
+        create_parents,
     )
     .await
 }
@@ -259,6 +281,7 @@ async fn resolve_target_in_root(
     naming: &LibraryRoot,
     target_storage_root_id: StorageRootId,
     requested_target: &std::path::Path,
+    create_parents: bool,
 ) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
     let target = cp
         .effective_library_root(target_storage_root_id)
@@ -275,13 +298,105 @@ async fn resolve_target_in_root(
         )));
     }
     let root_path = require_effective_local_root_path(cp, operation_label, &target).await?;
-    let canonical_target = canonical_new_leaf_no_symlink(requested_target).await?;
+    let canonical_target = if role == DestinationRole::Output {
+        prepare_promotion_target(
+            operation_label,
+            target_storage_root_id,
+            &root_path,
+            Path::new(target.root.provider_locator.as_str()),
+            requested_target,
+            create_parents,
+        )
+        .await?
+    } else {
+        canonical_new_leaf_no_symlink(requested_target).await?
+    };
     rooted_target_address(
         operation_label,
         target_storage_root_id,
         &root_path,
         canonical_target,
     )
+}
+
+/// Validate the raw rooted directory before creating parents or erasing aliases.
+async fn prepare_promotion_target(
+    operation_label: &'static str,
+    storage_root_id: StorageRootId,
+    root: &Path,
+    configured_root: &Path,
+    requested: &Path,
+    create_parents: bool,
+) -> Result<PathBuf, VoomError> {
+    let absolute = std::path::absolute(requested).map_err(|error| {
+        VoomError::Config(format!(
+            "resolve promotion target {}: {error}",
+            requested.display()
+        ))
+    })?;
+    let mut configured_root = std::path::absolute(configured_root).map_err(|error| {
+        VoomError::Config(format!("resolve configured promotion root: {error}"))
+    })?;
+    let normalized_root = normalize_promotion_path(&configured_root);
+    // A relative provider locator can contain `..`. Preserve configured aliases,
+    // but only substitute a normalized spelling that resolves to this same root.
+    if normalized_root != configured_root
+        && tokio::fs::canonicalize(&normalized_root)
+            .await
+            .ok()
+            .as_deref()
+            == Some(root)
+    {
+        configured_root = normalized_root;
+    }
+    let anchored = if absolute.starts_with(root) {
+        absolute
+    } else if let Ok(relative) = absolute.strip_prefix(&configured_root) {
+        root.join(relative)
+    } else {
+        absolute
+    };
+    reject_symlink_components(&anchored).await?;
+    let normalized = normalize_promotion_path(&anchored);
+    require_contained(operation_label, storage_root_id, root, &normalized)?;
+    reject_symlink_components(&normalized).await?;
+    if create_parents {
+        let parent = normalized
+            .parent()
+            .ok_or_else(|| VoomError::Config("promotion target has no parent".to_owned()))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            VoomError::Config(format!(
+                "create promotion output directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    } else {
+        match tokio::fs::symlink_metadata(&normalized).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(normalized),
+            Err(error) => {
+                return Err(VoomError::ArtifactUnavailable(format!(
+                    "cannot inspect historical promotion target {}: {error}",
+                    normalized.display()
+                )));
+            }
+        }
+    }
+    canonical_promotion_leaf_no_symlink(normalized).await
+}
+
+fn normalize_promotion_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 async fn library_root(

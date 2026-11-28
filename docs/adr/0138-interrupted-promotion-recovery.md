@@ -18,7 +18,8 @@ Keep the source until the address and `placed` transaction commits. Existing
 regular destinations require byte equality while the source exists. For historical
 source-absent interruptions only, use the existing observer to compare destination
 size and Blake3 hash with the location's durable file-version identity before
-repointing. Absence means `NotFound`, never another I/O failure. Preserve rooted
+repointing. Check only the stable full-scope and legacy remaining-scope destinations,
+requiring a unique identity match. Absence means `NotFound`, never another I/O failure. Preserve rooted
 containment, symlink rejection, no-replace publication, and transaction atomicity.
 
 This exception adds no new byte-ownership role. Remove this control-plane
@@ -31,6 +32,10 @@ before best-effort source cleanup can leave an orphan in the working directory;
 the durable location already points at the placed output. Historical recovery
 pays a full destination read and refuses missing or mismatched identity evidence.
 Derive retry layout from the full scoped set and immutable commit target paths.
+Historical temp cleanup requires same-inode proof with the verified destination;
+unassociated partials remain intact. Historical candidate probes create no
+filesystem paths and historical adoption does not remove a reused source pathname. Source-present copies retain their reserved
+namespace contract with a single-link guard before truncation.
 No new durable state or schema is introduced.
 
 ## Considered & rejected

@@ -1,7 +1,11 @@
 # Interrupted promotion implementation
 
-Expected implementation size: 300–550 changed lines (M) — promotion state branches,
-shared canonicalization, and focused fault/retry, stable multi-output layout, and filesystem trust regressions.
+Expected implementation size: 650–1100 changed lines (M) — promotion state branches,
+shared canonicalization, and fault/retry, stable multi-output layout, and filesystem trust regressions.
+The earlier range undercounted complete fixtures and retained-source test updates;
+the measured implementation remains within the same components and contracts.
+The final audit cuts add read-only probing and reused-source guard fixtures;
+these narrow historical behavior within the corrected forecast.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map
@@ -29,7 +33,12 @@ No ownership transition or direct caller migration; #528 removes the exception l
    in orchestration using durable location/version and existing observer only on NotFound.
 5. Reject equal source/destination entries and multiply linked copy temps before
    truncation; unsupported link-count inspection fails closed. Reclaim the historical
-   location-specific partial under the existing lock before the metadata attempt.
+   location-specific partial only with locked same-inode proof against the verified
+   destination. Use noncreating read-only inspection before locking an associated
+   partial; preserve unassociated partials. Historical probes create no directories
+   and never unlink a source pathname that was absent at entry. Keep source-present reserved
+   namespace semantics. Derive stable and legacy historical candidates and require a
+   unique identity match; propagate unexpected working-directory discovery failures.
 6. Commit address/placement together, then best-effort source removal. Update low-level
    tests to express retained-source publication, not premature deletion.
 
@@ -41,7 +50,8 @@ Verification inventory:
   expected red premature source deletion; same green command plus existing contention tests.
 - focused-test C3: historical mismatched bytes, directory/symlink targets, non-NotFound
   source inspection errors, raw output-directory aliases/escapes, equal entries,
-  foreign-linked partial sentinel, and rooted containment fixtures; expected red unsafe adoption or
+  foreign-linked partial sentinel, associated/unassociated historical partials,
+  stable/legacy ambiguity, working-directory ENOTDIR and rooted containment fixtures; expected red unsafe adoption or
   unavailable historical handling; green promotion and operation_source sibling suites.
 - task-test-not-applicable: human-readable spec/plan/ADR; no executable consumer checks
   their prose semantics. Existing ADR-index guard validates the coupled index structurally.

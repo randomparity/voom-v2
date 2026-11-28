@@ -126,6 +126,7 @@ async fn output_target_rejects_cross_library_default_root_as_corrupt_storage() {
         "test artifact",
         source_root.id,
         &target_dir.path().join("output.mkv"),
+        true,
     )
     .await
     .unwrap_err();
@@ -215,7 +216,7 @@ async fn output_target_rejects_a_target_outside_the_resolved_root() {
     set_defaults(&cp, root.id, None, Some(root.id)).await;
 
     let target = outside_dir.join("output.mkv");
-    let error = resolve_output_target(&cp, "test artifact", root.id, &target)
+    let error = resolve_output_target(&cp, "test artifact", root.id, &target, true)
         .await
         .unwrap_err();
 
@@ -344,7 +345,7 @@ async fn output_target_without_output_default_fails_closed() {
     let library_id = library(&cp, "no-output-default").await;
     let root = active_root(&cp, library_id, &dirs[0], "root").await;
 
-    let error = resolve_output_target(&cp, "test promotion", root, &dirs[0].join("out.mkv"))
+    let error = resolve_output_target(&cp, "test promotion", root, &dirs[0].join("out.mkv"), true)
         .await
         .unwrap_err();
 
@@ -390,4 +391,52 @@ async fn pre_promotion_target_rejects_cross_library_staging_root() {
         error.to_string().contains("default staging root"),
         "got: {error}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn output_recovery_accepts_configured_alias_but_staging_stays_add_only() {
+    let (cp, _db) = crate::cases::cp().await;
+    let (tmp, dirs) = sibling_dirs(&["real"]);
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&dirs[0], &alias).unwrap();
+    let current_dir = std::env::current_dir().unwrap();
+    let workspace = current_dir.parent().unwrap().parent().unwrap();
+    let relative_alias = PathBuf::from("../..").join(alias.strip_prefix(workspace).unwrap());
+    let library_id = library(&cp, "promotion-output-alias").await;
+    let root = active_root(&cp, library_id, &relative_alias, "promotion-output-alias").await;
+    set_defaults(&cp, root, Some(root), Some(root)).await;
+    let target = dirs[0].join("already-published");
+    std::fs::write(&target, b"published").unwrap();
+    let (_, _, resolved) = resolve_output_target(
+        &cp,
+        "promotion",
+        root,
+        &alias.join("already-published"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved, target);
+    resolve_pre_promotion_target(&cp, "staging", root, &target)
+        .await
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn escaped_promotion_parent_is_not_created() {
+    let (cp, _db) = crate::cases::cp().await;
+    let (_tmp, dirs) = sibling_dirs(&["root", "outside"]);
+    let library_id = library(&cp, "promotion-no-escape").await;
+    let root = active_root(&cp, library_id, &dirs[0], "promotion-no-escape").await;
+    set_defaults(&cp, root, None, Some(root)).await;
+    let requested = dirs[0].join("../outside/new-parent/out.mkv");
+    let error = resolve_output_target(&cp, "promotion", root, &requested, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("path escaped storage root"),
+        "{error}"
+    );
+    assert!(!dirs[1].join("new-parent").exists());
 }

@@ -73,6 +73,24 @@ pub async fn canonical_existing_file_no_symlink(
     })
 }
 
+/// Promotion may resume with either an absent source leaf or a published target.
+/// This resolves paths only; callers must prove ownership before adopting bytes.
+pub(crate) async fn canonical_promotion_leaf_no_symlink(
+    path: impl AsRef<Path>,
+) -> Result<PathBuf, VoomError> {
+    let path = path.as_ref();
+    match fs::symlink_metadata(path).await {
+        Ok(_) => canonical_existing_file_no_symlink(path).await,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            canonical_new_leaf_no_symlink(path).await
+        }
+        Err(error) => Err(config(format!(
+            "cannot inspect promotion path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
 pub async fn canonical_new_leaf_no_symlink(path: impl AsRef<Path>) -> Result<PathBuf, VoomError> {
     let path = path.as_ref();
     let file_name = path.file_name().ok_or_else(|| {
@@ -686,7 +704,7 @@ fn local_file_key(metadata: &std::fs::Metadata) -> String {
     format!("unix:{}:{}", metadata.dev(), metadata.ino())
 }
 
-async fn reject_symlink_components(path: &Path) -> Result<(), VoomError> {
+pub(crate) async fn reject_symlink_components(path: &Path) -> Result<(), VoomError> {
     let mut current = PathBuf::new();
     for component in path.components() {
         match component {

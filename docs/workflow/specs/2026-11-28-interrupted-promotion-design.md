@@ -8,7 +8,7 @@ recovery. The old low-level recovery also confuses source I/O failure with absen
 
 ## Scope and authority
 
-[#688 scope](https://github.com/randomparity/voom-v2/issues/688#issuecomment-7234791139)
+[#688 scope](https://github.com/randomparity/voom-v2/issues/688#issuecomment-7234971592)
 freezes C1–C4 and the explicit historical hashing exception; ADR 0138 records the
 choice. No node migration (#528), two-host acceptance (#425), retirement policy
 (#678), commit-intent changes (#684), manifests, or migrations are included.
@@ -31,20 +31,35 @@ target path, validating its absolute normal-component shape as persisted data.
 Compute common source/auxiliary directories from the full scoped tip set before
 skipping already placed locations; a sibling's repoint cannot change retry layout.
 These paths drive lexical layout only, never byte access. Scanned original-source
-locations keep their existing rooted validation.
+locations keep their existing rooted validation. A pre-upgrade retry could already
+have published under its reduced remaining-tip layout. Historical recovery checks
+exactly two derived candidates: the stable full-scope layout and the legacy
+remaining-scope layout. Deduplicate identical paths and require exactly one durable
+size/hash match; zero or multiple matches fail closed without repointing. No
+filesystem search is introduced. Historical probes do not create missing candidate
+parents. Source-present publications use the stable layout.
 
 Low-level publication retains the source, including byte-equal existing-target
 retries and copy fallback. It rejects missing sources and nonregular/symlink
 sources or targets rather than inferring ownership. The orchestration layer alone
 handles historical `NotFound`: load the location's file version and compare size
 and hash through the existing regular-file observer before adopting the destination.
-Verified historical adoption also reclaims the existing location-specific copy
-temp under its existing lock before attempting the metadata transaction.
-No other source inspection error enters recovery. Hashing is limited to this
+Verified historical adoption reclaims a location-specific partial only when its
+locked open handle is the same inode as the verified destination; otherwise leave
+it intact. Inspect a potential association read-only without creating or locking an
+unrelated partial. Cleanup failure leaves an associated partial with a warning.
+This happens before the metadata transaction. Source-present copies
+retain their existing reserved-name reclamation contract with the new single-link
+truncate guard; a general temp-ownership redesign is explicitly excluded.
+No other source inspection error enters recovery. Working-directory discovery
+propagates non-NotFound errors before candidate selection; unused absent operation
+directories retain their existing skip behavior. Hashing is limited to this
 historical branch and removed with #528, as explicitly authorized.
 
-Address repoint and `placed` remain one caller-owned write-first transaction.
-Only after its commit succeeds does best-effort source cleanup run. Keep existing
+Address repoint and `placed` remain one caller-owned write-first transaction for
+results with commit records; recordless results retain address-only updates.
+Only after its commit succeeds does best-effort source cleanup run, and only for
+source-present publication; historical adoption retained no source to remove. Keep existing
 copy-temp locking and no-replace publication. Before truncating a recovered temp,
 require its open handle to have a single hard link; refuse destructive restart on
 platforms without the supported link-count proof. Concurrent stale attempts cannot
@@ -71,6 +86,12 @@ continues to warn and leaves an orphan rather than rolling back a committed addr
   source (existing bounded cleanup policy); hostile concurrent filesystem mutation
   after path validation remains the existing TOCTOU class, not a sandbox guarantee;
   interrupted metadata transactions remain errors until a retry is requested.
+  Source-present copy temps retain the promoter-owned reserved namespace from
+  spec `promotion-cross-fs-resume-recovery-257`, D1; planting an unrelated single-link
+  file inside that reserved namespace is outside this retained contract, as approved
+  in the scope continuation. Ordinary multiply linked aliases still fail closed.
+  Historical recovery leaves unassociated partials intact rather than claiming ownership;
+  failed cleanup of a proven associated partial can leave its hard link with a warning.
 - Covered elsewhere: node-owned byte execution #528; two-host acceptance #425;
   retirement policy #678; commit-intent recovery #684. No automatic recovery of a
   lost destination or corrupt/mismatched durable identity is promised.
@@ -90,6 +111,7 @@ continues to warn and leaves an orphan rather than rolling back a committed addr
 ## Validation
 
 Focused sibling tests exercise fault/retry through the real promotion entrypoint,
-historical matching/mismatching targets, source I/O errors, and symlink/directory
-refusal. Existing no-replace and temp-lock tests cover publication contention.
+historical matching/mismatching and ambiguous stable/legacy targets, source and
+working-directory I/O errors, symlink/directory refusal, and associated versus
+unassociated historical partials. Existing no-replace and temp-lock tests cover publication contention.
 Run focused promotion/path tests, repository hooks, and `just ci`; require hosted CI.
