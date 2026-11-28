@@ -380,6 +380,11 @@ class BudgetTests(unittest.TestCase):
                             re.MULTILINE)
         self.assertIsNotNone(seconds, "launcher.rs must declare LAUNCHER_COMMAND_SECONDS")
         self.assertEqual(int(seconds.group(1)), runtime.HARNESS_COMMAND_TIMEOUT)
+        startup = (Path(__file__).resolve().parents[2] / "crates" / "voom-worker-protocol" /
+                   "src" / "startup.rs").read_text()
+        worker = re.search(r"pub const CONTAINER_MEDIA_COMMAND_TIMEOUT: Duration\s*=\s*Duration::from_secs\((\d+)\);", startup)
+        self.assertIsNotNone(worker, "startup policy must declare the container command bound")
+        self.assertEqual(int(worker.group(1)), runtime.HARNESS_COMMAND_TIMEOUT)
 
     def test_engine_timeout_names_command_and_budget_without_endpoint(self):
         cases = [(["docker", "--host", self.ENDPOINT, "create", "--name", "owned"],

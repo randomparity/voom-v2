@@ -132,6 +132,154 @@ class BootstrapTests(unittest.TestCase):
                 decoded = tomllib.loads(config)
                 self.assertEqual(decoded["workers"][3]["accelerator"], descriptor)
 
+    def test_execution_timeout_matches_selected_launcher_profiles(self):
+        self.args.execution_timeout = None
+        self.args.ffprobe_profile = "native"
+        completed = subprocess.CompletedProcess([], 0, '{"status":"ok","data":{}}', "")
+        for profile in ["native", "container"]:
+            self.args.ffmpeg_profile = profile
+            for arguments, expected in [
+                (("health",), 60), (("scan", "--root", "1", "--no-wait"), 60),
+                (("scan", "--root", "1"), 900 if profile == "container" else 60),
+                (("compliance", "execute"), 900 if profile == "container" else 60),
+            ]:
+                with self.subTest(profile=profile, arguments=arguments):
+                    with patch.object(bootstrap.subprocess, "run", return_value=completed) as run:
+                        self.stack.voom(*arguments)
+                    self.assertEqual(run.call_args.kwargs["timeout"], expected)
+
+    def test_profiles_are_written_only_to_workers_with_the_matching_dependency(self):
+        self.args.ffmpeg_profile = "native"
+        self.args.ffprobe_profile = "container"
+        self.stack.node_id = 1
+        with patch.object(bootstrap.shutil, "which", side_effect=lambda name: f"/fixture/{name}"):
+            config = tomllib.loads(self.stack.configuration(Path(self.temp.name) / "token", "http://127.0.0.1:1"))
+        workers = {worker["name"]: worker for worker in config["workers"]}
+        self.assertNotIn("dependencies", workers["scan"])
+        self.assertNotIn("ffmpeg_profile", workers["probe"]["dependencies"])
+        self.assertEqual(workers["probe"]["dependencies"]["ffprobe_profile"], "container")
+        self.assertEqual(workers["ffmpeg"]["dependencies"]["ffmpeg_profile"], "native")
+        self.assertEqual(workers["ffmpeg"]["dependencies"]["ffprobe_profile"], "container")
+        self.assertNotIn("ffprobe_profile", workers["remux"]["dependencies"])
+
+    def test_container_readiness_receives_a_fresh_phase_after_provisioning(self):
+        for profile, expected in [("native", 500), ("container", 600)]:
+            with self.subTest(profile=profile):
+                args = bootstrap.parser().parse_args(["serve", "--workdir", str(Path(self.temp.name) / profile), "--ffprobe-profile", profile])
+                stack = bootstrap.Bootstrap(args)
+                self.addCleanup(stack.close)
+                clock = [0]
+                registered = {"data": {"node": {"id": 1}, "token": TOKEN, "library_id": 1}}
+                def provision():
+                    clock[0] = 100
+                with (patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0]),
+                      patch.object(stack, "voom", return_value=registered),
+                      patch.object(stack, "configure_roots", side_effect=provision),
+                      patch.object(stack, "launch"), patch.object(stack, "wait_api", return_value="http://127.0.0.1:1"),
+                      patch.object(stack, "configuration", return_value=""),
+                      patch.object(stack, "wait_ready", return_value={}) as ready):
+                    stack.start()
+                self.assertEqual(ready.call_args.args[0], expected)
+                self.assertEqual(stack.startup_deadline, expected)
+
+    def test_pre_ready_container_close_encloses_queued_startup(self):
+        from unittest.mock import Mock
+        for profile, ready, expected in [("native", False, 45), ("container", True, 45), ("container", False, 545)]:
+            with self.subTest(profile=profile, ready=ready):
+                args = bootstrap.parser().parse_args(["serve", "--workdir", str(Path(self.temp.name) / f"close-{profile}-{ready}"), "--ffmpeg-profile", profile])
+                stack = bootstrap.Bootstrap(args)
+                stack.ready = ready
+                process = Mock()
+                process.poll.return_value = None
+                process.wait.side_effect = [subprocess.TimeoutExpired("node", expected), 0]
+                stack.children = [("voom-node-agent", process)]
+                stack.close()
+                self.assertEqual(process.method_calls, [unittest.mock.call.poll(), unittest.mock.call.terminate(), unittest.mock.call.wait(timeout=expected), unittest.mock.call.kill(), unittest.mock.call.wait(timeout=5)])
+
+    def test_container_ready_poll_cannot_accept_a_late_receipt(self):
+        self.args.ffprobe_profile = "container"
+        self.stack.startup_deadline = 3
+        self.stack.node_id = 1
+        self.stack.library_id = 1
+        self.stack.roots = [{"root_id": 2}]
+        responses = [
+            {"status": "ok", "data": {"roots": [{"root_id": 2, "effectively_available": True}]}},
+            {"status": "ok", "data": {"workers": [{"id": n, "node_id": 1} for n in range(6)]}},
+        ]
+        clock = [2.8]
+        timeouts = []
+        def run(_command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            result = responses.pop(0)
+            clock[0] += 0.15
+            return subprocess.CompletedProcess([], 0, json.dumps(result), "")
+        with (patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(bootstrap.subprocess, "run", side_effect=run), self.assertRaises(RuntimeError)):
+            self.stack.wait_ready(3)
+        self.assertFalse(self.stack.ready)
+        self.assertAlmostEqual(timeouts[0], 0.2)
+        self.assertAlmostEqual(timeouts[1], 0.05)
+        self.assertFalse((self.workdir / "ready.json").exists())
+
+    def test_shell_adapter_encloses_every_accepted_container_profile_spelling(self):
+        script = r'''
+repo_root=$1
+shift
+source "$repo_root/scripts/acceptance-bootstrap.sh"
+python3() { printf '{"status":"ready","node_id":1}\n'; cat >/dev/null; }
+polls=0
+jq() {
+  if [[ "$1" == -er ]]; then printf '1\n'; return 0; fi
+  if ((polls++ == 0)); then SECONDS=$((SECONDS + 600)); return 1; fi
+  return 0
+}
+acceptance_start "$@" || exit 1
+acceptance_stop
+'''
+        cases = [[], ["--ffmpeg-prof=container", "--ffmpeg-profile", "native"],
+                 ["--ffp", "container", "--ffprobe-profile=native"],
+                 ["--ffmpeg-profile=native", "--ffmpeg-p", "container"]]
+        for full, shortest in [("--ffmpeg-profile", "--ffmpeg-p"), ("--ffprobe-profile", "--ffp")]:
+            for length in range(len(shortest), len(full) + 1):
+                prefix = full[:length]
+                cases.extend([[prefix, "container"], [prefix + "=container"]])
+        for index, flags in enumerate(cases):
+            with self.subTest(flags=flags):
+                parsed = bootstrap.parser().parse_args(["serve", "--workdir", str(self.workdir), *flags])
+                expected = 0 if "container" in (parsed.ffmpeg_profile, parsed.ffprobe_profile) else 1
+                directory = Path(self.temp.name) / f"adapter-{index}"
+                result = subprocess.run(["bash", "-c", script, "adapter", str(Path(__file__).resolve().parents[1]), str(directory), *flags], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_explicit_execution_override_and_invalid_durations(self):
+        self.args.execution_timeout = 120
+        completed = subprocess.CompletedProcess([], 0, '{"status":"ok","data":{}}', "")
+        with patch.object(bootstrap.subprocess, "run", return_value=completed) as run:
+            self.stack.voom("compliance", "execute")
+        self.assertEqual(run.call_args.kwargs["timeout"], 120)
+        for value in ["nan", "inf", "0", "901"]:
+            with self.assertRaises(bootstrap.argparse.ArgumentTypeError):
+                bootstrap.seconds(value)
+
+    def test_container_smoke_uses_host_native_fixture_generator(self):
+        self.args.workdir = Path(self.temp.name) / "smoke"
+        self.args.ffmpeg_bin = Path("/fixture/container-ffmpeg")
+        self.args.ffmpeg_profile = "container"
+        with (patch.object(bootstrap.shutil, "which", return_value="/fixture/native-ffmpeg"),
+              patch.object(bootstrap.subprocess, "run") as run,
+              patch.object(bootstrap, "Bootstrap") as stack_class,
+              patch("builtins.print")):
+            stack = stack_class.return_value.__enter__.return_value
+            stack.roots = [{"role": "input", "root_id": 1}]
+            stack.node_id = 1
+            stack.voom.side_effect = [
+                {"data": {"status": "succeeded", "observation_count": 1}},
+                {"data": {"input_set": {"included_count": 1, "input_set_id": 1}}},
+            ]
+            bootstrap.smoke(self.args)
+        self.assertEqual(run.call_args.args[0][0], "/fixture/native-ffmpeg")
+        self.assertEqual(self.args.ffmpeg_bin, Path("/fixture/container-ffmpeg"))
+
     def test_cancelled_setup_does_not_start_another_cli_process(self):
         self.stack.stopping = True
         completed = subprocess.CompletedProcess([], 0, '{"status":"ok","data":{}}', "")

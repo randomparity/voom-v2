@@ -20,7 +20,7 @@ from pathlib import Path
 def seconds(value):
     parsed = float(value)
     if not math.isfinite(parsed) or not 0 < parsed <= 900:
-        raise argparse.ArgumentTypeError("startup timeout must be within (0, 900] seconds")
+        raise argparse.ArgumentTypeError("timeout must be within (0, 900] seconds")
     return parsed
 
 
@@ -38,6 +38,9 @@ def parser():
     result.add_argument("--accelerator-json", type=Path)
     result.add_argument("--ffmpeg-bin", type=Path)
     result.add_argument("--startup-timeout", type=seconds, default=500.0)
+    result.add_argument("--ffmpeg-profile", choices=["native", "container"], default="native")
+    result.add_argument("--ffprobe-profile", choices=["native", "container"], default="native")
+    result.add_argument("--execution-timeout", type=seconds)
     return result
 
 
@@ -93,12 +96,27 @@ class Bootstrap:
     def request_stop(self, _signal, _frame):
         self.stopping = True
 
+    def has_container_media(self):
+        return "container" in (self.args.ffmpeg_profile, self.args.ffprobe_profile)
+
     def voom(self, *arguments, record=True):
         self.require_alive()
         command = [str(self.bin_dir / "voom"), "--database-url", self.url, *map(str, arguments)]
         registration = arguments[:2] == ("node", "register")
+        waited_execution = arguments[:2] == ("compliance", "execute") or (
+            arguments[:1] == ("scan",) and "--no-wait" not in arguments
+        )
+        execution_timeout = self.args.execution_timeout
+        if execution_timeout is None:
+            execution_timeout = 900 if self.has_container_media() else 60
+        cli_timeout = execution_timeout if waited_execution else 60
+        if self.has_container_media() and not self.ready and self.startup_deadline is not None:
+            remaining = self.startup_deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("timed out waiting for acceptance activation")
+            cli_timeout = min(cli_timeout, remaining)
         result = subprocess.run(
-            command, env=self.env, capture_output=True, text=True, timeout=60, check=False
+            command, env=self.env, capture_output=True, text=True, timeout=cli_timeout, check=False
         )
         self.counter += 1
         try:
@@ -278,6 +296,8 @@ class Bootstrap:
                 lines += [
                     "[workers.dependencies]",
                     *[f"{tool}_bin = {quote(tools[tool])}" for tool in dependencies],
+                    *[f"{tool}_profile = {quote(getattr(self.args, tool + '_profile'))}"
+                      for tool in dependencies if tool in ("ffmpeg", "ffprobe")],
                 ]
             if name == "ffmpeg" and accelerator:
                 lines.append("[workers.accelerator]")
@@ -360,6 +380,8 @@ class Bootstrap:
                 all(root["root_id"] in active_roots for root in self.roots)
                 and len(active_workers) == 6
             ):
+                if self.has_container_media():
+                    self.require_alive()
                 self.ready = True
                 receipt = {
                     "status": "ready",
@@ -415,6 +437,10 @@ class Bootstrap:
         descriptor = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as config:
             config.write(self.configuration(credential, base_url))
+        if self.has_container_media():
+            self.require_alive()
+            deadline = time.monotonic() + self.args.startup_timeout
+            self.startup_deadline = deadline
         self.launch("voom-node-agent", ["--config", str(config_path)])
         self.receipt = self.wait_ready(deadline)
 
@@ -429,7 +455,15 @@ class Bootstrap:
                 if process.poll() is None:
                     process.terminate()
                 try:
-                    code = process.wait(timeout=45)
+                    close_timeout = 45
+                    if name == "voom-node-agent" and not self.ready and self.has_container_media():
+                        # Startup queues SIGTERM. Allow selected probes plus two startup
+                        # coordination round trips before the existing shutdown tail.
+                        selected_startup = 4 * (90 if self.args.ffmpeg_profile == "container" else 15)
+                        selected_startup += 90 if self.args.ffprobe_profile == "container" else 15
+                        selected_startup += 5 + 20
+                        close_timeout += max(self.args.startup_timeout, selected_startup)
+                    code = process.wait(timeout=close_timeout)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     code = process.wait(timeout=5)
@@ -451,7 +485,8 @@ def smoke(args):
     args.workdir.mkdir(parents=True, exist_ok=True, mode=0o700)
     source = args.workdir / "input"
     source.mkdir(mode=0o700)
-    ffmpeg = args.ffmpeg_bin or shutil.which("ffmpeg")
+    # Fixture creation is host-native; the selected container path is for workers.
+    ffmpeg = (args.ffmpeg_bin if args.ffmpeg_profile == "native" else None) or shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("smoke requires ffmpeg on the owner host")
     subprocess.run(

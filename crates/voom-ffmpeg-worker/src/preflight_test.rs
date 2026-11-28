@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::process::command_output;
 use super::*;
 
 #[test]
@@ -366,5 +367,56 @@ fn duration_mux_capability_requires_an_exact_boolean_option_row() {
         "error: -preserve_audio_duration <boolean>",
     ] {
         assert!(!has_audio_duration_option(help));
+    }
+}
+
+#[test]
+fn pcm_help_timeout_fails_preflight_instead_of_removing_capabilities() {
+    let temp = tempfile::tempdir().unwrap();
+    let ffmpeg = fake_ffmpeg_all_encoders(temp.path());
+    let script = std::fs::read_to_string(&ffmpeg)
+        .unwrap()
+        .replace("  *) exit 2 ;;", "  *) exec sleep 60 ;;");
+    voom_test_support::executable::write_executable(&ffmpeg, &script).unwrap();
+    let error = preflight_with_timeouts(
+        &ffmpeg,
+        &fake_ffprobe(temp.path()),
+        MediaToolProfile::Native,
+        Duration::from_millis(250),
+        PROBE_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("muxer=matroska"), "{error}");
+    assert!(error.to_string().contains("exceeded"), "{error}");
+}
+
+#[test]
+fn mixed_tool_profiles_keep_pcm_help_policy_with_ffmpeg() {
+    for (ffmpeg_profile, ffprobe_profile, fails) in [
+        (MediaToolProfile::Native, MediaToolProfile::Container, false),
+        (MediaToolProfile::Container, MediaToolProfile::Native, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ffmpeg = fake_ffmpeg_all_encoders(temp.path());
+        let script = std::fs::read_to_string(&ffmpeg).unwrap().replace(
+            "  *) exit 2 ;;",
+            "  *) echo 'engine help diagnostic' >&2; exit 23 ;;",
+        );
+        voom_test_support::executable::write_executable(&ffmpeg, &script).unwrap();
+        let result = preflight_with_selected_paths(
+            &ffmpeg,
+            &fake_ffprobe(temp.path()),
+            ffmpeg_profile,
+            ffprobe_profile,
+        );
+        if fails {
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("status 23") && message.contains("engine help diagnostic"),
+                "{message}"
+            );
+        } else {
+            assert!(!result.unwrap().pcm_wavex);
+        }
     }
 }

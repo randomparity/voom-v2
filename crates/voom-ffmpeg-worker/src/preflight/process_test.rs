@@ -71,3 +71,19 @@ fn wait_child_output_times_out_promptly_when_a_grandchild_holds_the_pipe() {
     assert!(error.to_string().contains("stuck probe exceeded"));
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn successful_child_exit_cannot_escape_the_output_deadline() {
+    let child = Command::new("/bin/sh")
+        .args(["-c", "sleep 1 & exit 0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let error = wait_child_output_io(child, Duration::from_millis(50), "muxer help").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("muxer help exceeded"));
+    assert!(started.elapsed() < Duration::from_millis(800));
+}

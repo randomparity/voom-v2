@@ -90,10 +90,13 @@ by that worker as `VOOM_FFMPEG_BIN`, `VOOM_FFPROBE_BIN`, and `VOOM_NVIDIA_SMI_BI
 
 For the optional PCM container profile, [install private paired tools](../../containers/ffmpeg/README.md#verify-and-opt-in)
 as the worker account and put the returned absolute paths in `ffmpeg_bin` and
-`ffprobe_bin`. The installation captures the explicit engine context and copies
+`ffprobe_bin`, and set `ffmpeg_profile = "container"` and `ffprobe_profile = "container"`
+beside the corresponding paths in that worker's dependencies. Profiles default to `native`;
+each worker and each tool can select independently, so native and container workers can
+share a node. The installation captures the explicit engine context and copies
 its runtime/configuration outside all media grants. Raw checkout launchers depend
 on environment the agent intentionally clears; they are not deployment paths.
-The agent's environment isolation and dependency schema remain unchanged.
+The agent explicitly injects only the profiles for that worker's declared dependencies.
 
 A worker declaring `remux` requires `mkvmerge_bin`; the agent injects its absolute
 path as `VOOM_MKVMERGE_BIN`. Existing remux configurations must add this dependency
@@ -286,6 +289,12 @@ agent is still starting children — an accelerator worker's probe alone can tak
 queued and acted on once startup finishes, and the sum below starts from there. Size the stop
 timeout for a stop issued during steady state, and expect a stop issued seconds after a start to
 need longer.
+
+A worker using both container media tools can spend up to 455 seconds in its initial
+preflight before readiness; a standalone container ffprobe worker has 95 seconds. A queued
+stop waits for that startup before the shutdown tail begins. The acceptance bootstrap gives
+pre-ready container nodes an enclosing startup-plus-shutdown close allowance; its native and
+already-ready close waits retain the existing 45 seconds.
 
 **Configure the supervisor stop timeout to at least 45 seconds.** The node agent accepts
 `shutdown_grace_seconds` from 1 through 18. Its bounded shutdown tail is

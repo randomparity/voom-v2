@@ -32,6 +32,12 @@ fn child_spec(name: &str, id: u64, operation: OperationKind) -> ChildSpec {
             operations: vec![operation],
             artifact_access: vec![ArtifactAccessMode::SharedMount],
             dependencies: WorkerDependencyPaths {
+                ffmpeg_profile: if operation == OperationKind::TranscodeAudio {
+                    voom_worker_protocol::startup::MediaToolProfile::Container
+                } else {
+                    voom_worker_protocol::startup::MediaToolProfile::Native
+                },
+                ffprobe_profile: voom_worker_protocol::startup::MediaToolProfile::Container,
                 ffmpeg_bin: (operation == OperationKind::TranscodeAudio)
                     .then(|| dependency("VOOM_FFMPEG_BIN")),
                 ffprobe_bin: Some(dependency("VOOM_FFPROBE_BIN")),

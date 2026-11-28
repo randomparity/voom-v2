@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -7,7 +7,8 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use voom_core::{ErrorCode, FailureClass};
-use voom_worker_protocol::{FFPROBE_VERSION_TIMEOUT, bounded_error_diagnostic};
+use voom_worker_protocol::startup::{FFPROBE_PROFILE_ENV, MediaToolProfile};
+use voom_worker_protocol::{FFPROBE_VERSION_TIMEOUT, WorkerStartupError, bounded_error_diagnostic};
 
 pub const FFPROBE_BIN_ENV: &str = "VOOM_FFPROBE_BIN";
 const DEFAULT_FFPROBE_BIN: &str = "ffprobe";
@@ -17,13 +18,12 @@ const FFPROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct FfprobeConfig {
     ffprobe_bin: OsString,
     provider_version: String,
+    probe_timeout: Duration,
 }
 
 impl FfprobeConfig {
     pub fn from_process_env() -> Result<Self, FfprobeConfigError> {
-        let ffprobe_bin = std::env::var_os(FFPROBE_BIN_ENV)
-            .unwrap_or_else(|| OsString::from(DEFAULT_FFPROBE_BIN));
-        Self::from_bin(ffprobe_bin)
+        Self::from_env_pairs(std::env::vars_os())
     }
 
     pub fn from_env_pairs<K, V>(
@@ -33,30 +33,40 @@ impl FfprobeConfig {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let ffprobe_bin = pairs
-            .into_iter()
-            .find_map(|(key, value)| {
-                if key.as_ref() == OsStr::new(FFPROBE_BIN_ENV) {
-                    Some(value.as_ref().to_os_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| OsString::from(DEFAULT_FFPROBE_BIN));
-        Self::from_bin(ffprobe_bin)
+        let mut ffprobe_bin = None;
+        let mut profile = None;
+        for (key, value) in pairs {
+            if key.as_ref() == OsStr::new(FFPROBE_BIN_ENV) && ffprobe_bin.is_none() {
+                ffprobe_bin = Some(value.as_ref().to_os_string());
+            } else if key.as_ref() == OsStr::new(FFPROBE_PROFILE_ENV) && profile.is_none() {
+                profile = Some(value.as_ref().to_os_string());
+            }
+        }
+        let profile = MediaToolProfile::parse(profile.as_deref(), FFPROBE_PROFILE_ENV)?;
+        Self::from_bin_with_timeouts(
+            ffprobe_bin.unwrap_or_else(|| OsString::from(DEFAULT_FFPROBE_BIN)),
+            profile.command_timeout(FFPROBE_VERSION_TIMEOUT),
+            profile.command_timeout(FFPROBE_TIMEOUT),
+        )
     }
 
-    fn from_bin(ffprobe_bin: OsString) -> Result<Self, FfprobeConfigError> {
-        Self::from_bin_with_version_timeout(ffprobe_bin, FFPROBE_VERSION_TIMEOUT)
-    }
-
+    #[cfg(test)]
     fn from_bin_with_version_timeout(
         ffprobe_bin: OsString,
         version_timeout: Duration,
     ) -> Result<Self, FfprobeConfigError> {
+        Self::from_bin_with_timeouts(ffprobe_bin, version_timeout, FFPROBE_TIMEOUT)
+    }
+
+    fn from_bin_with_timeouts(
+        ffprobe_bin: OsString,
+        version_timeout: Duration,
+        probe_timeout: Duration,
+    ) -> Result<Self, FfprobeConfigError> {
         Ok(Self {
             provider_version: detect_ffprobe_version(&ffprobe_bin, version_timeout)?,
             ffprobe_bin,
+            probe_timeout,
         })
     }
 
@@ -72,6 +82,8 @@ impl FfprobeConfig {
 
 #[derive(Debug, Error)]
 pub enum FfprobeConfigError {
+    #[error(transparent)]
+    Profile(#[from] WorkerStartupError),
     #[error("ffprobe dependency {binary:?} failed during {operation}: {source}")]
     Io {
         binary: PathBuf,
@@ -200,12 +212,15 @@ pub async fn run_ffprobe_json(path: &Path, config: &FfprobeConfig) -> Result<Val
         .arg(path)
         .kill_on_drop(true);
 
-    let output = timeout(FFPROBE_TIMEOUT, command_output(&mut command))
+    let output = timeout(config.probe_timeout, command_output(&mut command))
         .await
         .map_err(|_| {
             external_system_unavailable(
                 "timeout",
-                format!("ffprobe exceeded {} seconds", FFPROBE_TIMEOUT.as_secs()),
+                format!(
+                    "ffprobe exceeded {} seconds",
+                    config.probe_timeout.as_secs()
+                ),
             )
         })?
         .map_err(|err| external_system_unavailable("spawn", err.to_string()))?;
@@ -267,6 +282,8 @@ fn detect_ffprobe_version(
         operation: "start version check",
         source,
     })?;
+    let stdout = drain_version_pipe(child.stdout.take(), false);
+    let stderr = drain_version_pipe(child.stderr.take(), true);
     loop {
         let status = child.try_wait().map_err(|source| FfprobeConfigError::Io {
             binary: binary.clone(),
@@ -274,26 +291,25 @@ fn detect_ffprobe_version(
             source,
         })?;
         if let Some(status) = status {
-            let output = child
-                .wait_with_output()
-                .map_err(|source| FfprobeConfigError::Io {
-                    binary: binary.clone(),
-                    operation: "collect version output",
-                    source,
-                })?;
+            let stdout = collect_version_pipe(&stdout, &binary, started, version_timeout)?;
+            let stderr = collect_version_pipe(&stderr, &binary, started, version_timeout)?;
             if !status.success() {
                 return Err(FfprobeConfigError::Exit {
                     binary,
                     status,
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                    stderr: stderr.diagnostic().trim().to_owned(),
                 });
             }
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let Some(version) = parse_ffprobe_version(stdout.lines().next().unwrap_or_default())
-            else {
+            let text = String::from_utf8_lossy(&stdout.bytes);
+            let first_line = text.lines().next().unwrap_or_default();
+            let token_complete = !stdout.truncated
+                || text
+                    .strip_prefix("ffprobe version ")
+                    .is_some_and(|tail| tail.trim_start().contains(char::is_whitespace));
+            let Some(version) = parse_ffprobe_version(first_line).filter(|_| token_complete) else {
                 return Err(FfprobeConfigError::MalformedVersion {
                     binary,
-                    output: stdout,
+                    output: stdout.diagnostic(),
                 });
             };
             return Ok(version);
@@ -319,6 +335,95 @@ fn detect_ffprobe_version(
             });
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+const VERSION_OUTPUT_LIMIT: usize = 4096;
+
+struct VersionOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl VersionOutput {
+    fn diagnostic(&self) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let diagnostic = bounded_error_diagnostic(&text);
+        if self.truncated {
+            format!("[truncated] {diagnostic}")
+        } else {
+            diagnostic
+        }
+    }
+}
+
+// Drain concurrently, retaining bounded evidence even if a descendant keeps logging.
+fn drain_version_pipe<R: Read + Send + 'static>(
+    stream: Option<R>,
+    retain_tail: bool,
+) -> std::sync::mpsc::Receiver<io::Result<VersionOutput>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = (|| {
+            let mut output = VersionOutput {
+                bytes: Vec::new(),
+                truncated: false,
+            };
+            if let Some(mut stream) = stream {
+                let mut chunk = [0; VERSION_OUTPUT_LIMIT];
+                loop {
+                    let count = match stream.read(&mut chunk) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        result => result?,
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    output.truncated |= output.bytes.len() + count > VERSION_OUTPUT_LIMIT;
+                    if retain_tail {
+                        output.bytes.extend_from_slice(&chunk[..count]);
+                        let excess = output.bytes.len().saturating_sub(VERSION_OUTPUT_LIMIT);
+                        output.bytes.drain(..excess);
+                    } else {
+                        let count = count.min(VERSION_OUTPUT_LIMIT - output.bytes.len());
+                        output.bytes.extend_from_slice(&chunk[..count]);
+                    }
+                }
+            }
+            Ok(output)
+        })();
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn collect_version_pipe(
+    receiver: &std::sync::mpsc::Receiver<io::Result<VersionOutput>>,
+    binary: &Path,
+    started: std::time::Instant,
+    version_timeout: Duration,
+) -> Result<VersionOutput, FfprobeConfigError> {
+    let result = receiver.recv_timeout(version_timeout.saturating_sub(started.elapsed()));
+    if started.elapsed() >= version_timeout {
+        return Err(FfprobeConfigError::Timeout {
+            binary: binary.to_path_buf(),
+            timeout: version_timeout,
+        });
+    }
+    match result {
+        Ok(Ok(output)) => Ok(output),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FfprobeConfigError::Timeout {
+            binary: binary.to_path_buf(),
+            timeout: version_timeout,
+        }),
+        result => Err(FfprobeConfigError::Io {
+            binary: binary.to_path_buf(),
+            operation: "collect version output",
+            source: match result {
+                Ok(Err(error)) => error,
+                _ => io::Error::other("version output reader stopped"),
+            },
+        }),
     }
 }
 

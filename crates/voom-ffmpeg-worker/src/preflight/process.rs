@@ -83,7 +83,11 @@ pub(super) fn command_text(
     output: std::io::Result<std::process::Output>,
 ) -> Result<String, FfmpegPreflightError> {
     let output = output.map_err(|err| {
-        FfmpegPreflightError::Failed(format!("{command_name} failed to start: {err}"))
+        FfmpegPreflightError::Failed(if err.kind() == io::ErrorKind::TimedOut {
+            format!("{command_name} timed out: {err}")
+        } else {
+            format!("{command_name} failed to start: {err}")
+        })
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -129,8 +133,8 @@ fn wait_child_output_io(mut child: Child, deadline: Duration, label: &str) -> io
         if let Some(status) = child.try_wait()? {
             return Ok(Output {
                 status,
-                stdout: join_drained(stdout)?,
-                stderr: join_drained(stderr)?,
+                stdout: collect_drained(stdout, started, deadline, label)?,
+                stderr: collect_drained(stderr, started, deadline, label)?,
             });
         }
         if started.elapsed() >= deadline {
@@ -258,27 +262,49 @@ pub(super) fn command_output_within(
     }
 }
 
-type DrainHandle = Option<thread::JoinHandle<io::Result<Vec<u8>>>>;
+type DrainHandle = Option<std::sync::mpsc::Receiver<io::Result<Vec<u8>>>>;
 
 fn drain_in_background<R>(stream: Option<R>) -> DrainHandle
 where
     R: Read + Send + 'static,
 {
     stream.map(|mut stream| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut buffer = Vec::new();
-            stream.read_to_end(&mut buffer).map(|_| buffer)
-        })
+            let _ = sender.send(stream.read_to_end(&mut buffer).map(|_| buffer));
+        });
+        receiver
     })
 }
 
-fn join_drained(handle: DrainHandle) -> io::Result<Vec<u8>> {
+fn collect_drained(
+    handle: DrainHandle,
+    started: std::time::Instant,
+    deadline: Duration,
+    label: &str,
+) -> io::Result<Vec<u8>> {
+    if started.elapsed() >= deadline {
+        return Err(output_timeout(label, deadline));
+    }
     match handle {
         None => Ok(Vec::new()),
-        Some(handle) => handle
-            .join()
-            .map_err(|_| io::Error::other("output drain thread panicked"))?,
+        Some(receiver) => match receiver.recv_timeout(deadline.saturating_sub(started.elapsed())) {
+            _ if started.elapsed() >= deadline => Err(output_timeout(label, deadline)),
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(output_timeout(label, deadline)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("output drain thread stopped"))
+            }
+        },
     }
+}
+
+fn output_timeout(label: &str, deadline: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("{label} exceeded {} seconds", deadline.as_secs()),
+    )
 }
 
 #[cfg(test)]

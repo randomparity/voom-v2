@@ -444,6 +444,7 @@ async fn delayed_worker_hung_version_probe_reports_inner_timeout_and_reaps() {
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .args(["-c", "sleep 1; exec \"$1\"", "delayed-worker", binary])
+        .env("VOOM_FFPROBE_PROFILE", "native")
         .env("VOOM_WORKER_ID", "7")
         .env("VOOM_WORKER_EPOCH", "3")
         .env("VOOM_WORKER_SECRET", "secret")

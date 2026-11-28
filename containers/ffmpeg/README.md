@@ -160,6 +160,66 @@ The installed tools retain their copied runtime/configuration after checkout
 removal, and exec the fixed host Python without changing PID, cwd or streams.
 Keep that Python installation and selected engine executable installed.
 
+Declare the launcher's timing profile independently for each media dependency:
+
+```toml
+[workers.dependencies]
+ffmpeg_bin = "/absolute/private-parent/media-tools-v1/ffmpeg"
+ffmpeg_profile = "container"
+ffprobe_bin = "/absolute/private-parent/media-tools-v1/ffprobe"
+ffprobe_profile = "container"
+```
+
+Both profiles default to `native`. One node can mix native and container workers;
+one worker can also use native FFmpeg with container ffprobe. For that worker,
+select `ffmpeg_profile = "native"` and `ffprobe_profile = "container"` alongside
+the corresponding executable paths. The node sends only each present tool's
+explicit selector across its cleared child environment. Unknown profiles,
+container profiles without their dependency paths, and container profiles on
+accelerated workers are rejected. Accelerator startup graphs retain native budgets.
+
+Direct workers and local `voom worker run-local` invocations use the same choices
+through `VOOM_FFMPEG_PROFILE` and `VOOM_FFPROBE_PROFILE`; set them to `container`
+alongside the installed binary overrides above. Local FFmpeg startup captures and
+validates these choices before self-heal or registration. Other local worker kinds
+retain their existing behavior.
+
+A short container dependency command gets 90 seconds, exceeding the launcher's
+60-second setup/cleanup/launch allowance. Software FFmpeg readiness encloses four
+FFmpeg commands, one ffprobe command and five seconds of coordination:
+
+| FFmpeg profile | ffprobe profile | FFmpeg readiness bound |
+|---|---|---|
+| native | native | existing 10 seconds |
+| container | native | 380 seconds |
+| native | container | 155 seconds |
+| container | container | 455 seconds |
+
+Standalone container ffprobe readiness gets 95 seconds; its version and media
+probes each get 90 seconds. Native version/probe limits remain 4/30 seconds.
+A muxer-help timeout fails worker preflight. Container help failures retain their
+command and diagnostic; successful help without the option means unsupported PCM.
+Native non-timeout optional-help failures retain their existing warning/fallback.
+No retry is added. Initial-startup signals remain queued until the entire child
+group finishes, including mixed nodes. The possible 455-second container startup
+wait precedes the existing shutdown tail; the 45-second steady-state stop floor
+does not bound a stop issued before readiness.
+
+When using `scripts/acceptance-bootstrap.py`, select each installed launcher with
+`--ffmpeg-profile container` and `--ffprobe-profile container`. Container-selected
+stacks receive a fresh readiness phase after provisioning and default to a
+900-second waited scan/compliance-execute subprocess ceiling. Native defaults
+remain unchanged; `--no-wait` scans and administrative calls keep 60 seconds.
+`--execution-timeout` explicitly selects a positive finite ceiling up to 900 seconds.
+This ceiling does not extend the CLI's internal scan polling limit. Smoke fixture
+generation requires native FFmpeg on the host PATH when workers select a container.
+
+To return to native execution, restore native executable paths together with native
+profiles. Before downgrading to an older node-agent binary, remove the new profile
+fields: older strict TOML readers reject them even when their value is `native`.
+No database migration is involved.
+
+
 The private shims capture `HOME`, a minimal PATH containing the selected engine's
 entry directory and system defaults, and explicitly set `DOCKER_CONFIG`,
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR` only when provided at install.
