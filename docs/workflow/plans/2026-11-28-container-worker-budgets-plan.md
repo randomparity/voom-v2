@@ -131,7 +131,14 @@ wait relationships compared against runtime.OPERATION_TIMEOUT/HARNESS_COMMAND_TI
 `just acceptance-bootstrap-selftest`, `just container-unit-check`,
 `cargo test -p voom-test-support --lib launcher`.
 Clock-controlled tests preserve the native single startup phase and grant container
-readiness a full new phase after provisioning. The shell adapter keeps 510 native; an
+readiness a full new phase after provisioning. Omitted startup-timeout uses 500 seconds for
+provisioning and a derived container readiness phase: selected child probes, 20 seconds of
+worker proofs, eight 30-second first-attempt calls (activation, heartbeat, six publications),
+two 60-second final CLI polls and one second of coordination. Both-container default is 836
+seconds; preserve explicit shorter waits and native 500. A sixth publication at 502 seconds
+must produce a ready receipt. Pin both native accelerator fixture selectors before per-case
+overrides and run its diagnostic tests with container selectors in the parent.
+The shell adapter keeps 510 native; an
 explicit container invocation gets both maximum phases plus polling margin. Cap container
 startup shutdown waits at a finite enclosing allowance: only a pre-ready container node gets
 max(configured startup phase, selected child readiness plus two 10-second worker proofs

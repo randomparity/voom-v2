@@ -38,7 +38,7 @@ def parser():
     result.add_argument("--accelerator-json", type=Path)
     # Preserve native abbreviations that predate the profile options.
     result.add_argument("--ffmpeg-bin", "--f", "--ff", "--ffm", "--ffmp", "--ffmpe", "--ffmpeg", "--ffmpeg-", type=Path)
-    result.add_argument("--startup-timeout", type=seconds, default=500.0)
+    result.add_argument("--startup-timeout", type=seconds)
     result.add_argument("--ffmpeg-profile", choices=["native", "container"], default="native")
     result.add_argument("--ffprobe-profile", choices=["native", "container"], default="native")
     result.add_argument("--execution-timeout", type=seconds)
@@ -99,6 +99,13 @@ class Bootstrap:
 
     def has_container_media(self):
         return "container" in (self.args.ffmpeg_profile, self.args.ffprobe_profile)
+
+    def selected_node_startup_timeout(self):
+        # Concurrent children: the FFmpeg worker has the longest selected probe graph.
+        selected = 4 * (90 if self.args.ffmpeg_profile == "container" else 15)
+        selected += 90 if self.args.ffprobe_profile == "container" else 15
+        # BOUND coordination, two worker proofs, heartbeat and six serial ready reports.
+        return selected + 5 + 2 * 10 + 7 * 30
 
     def voom(self, *arguments, record=True):
         self.require_alive()
@@ -401,7 +408,7 @@ class Bootstrap:
         )
 
     def start(self):
-        deadline = time.monotonic() + self.args.startup_timeout
+        deadline = time.monotonic() + (self.args.startup_timeout or 500)
         self.startup_deadline = deadline
         if not (self.workdir / "voom.db").exists():
             self.voom("init")
@@ -440,7 +447,11 @@ class Bootstrap:
             config.write(self.configuration(credential, base_url))
         if self.has_container_media():
             self.require_alive()
-            deadline = time.monotonic() + self.args.startup_timeout
+            readiness_timeout = self.args.startup_timeout
+            if readiness_timeout is None:
+                # Initial activation plus a final root/worker CLI poll (60s each).
+                readiness_timeout = self.selected_node_startup_timeout() + 30 + 2 * 60 + 1
+            deadline = time.monotonic() + readiness_timeout
             self.startup_deadline = deadline
         self.launch("voom-node-agent", ["--config", str(config_path)])
         self.receipt = self.wait_ready(deadline)
@@ -458,13 +469,8 @@ class Bootstrap:
                 try:
                     close_timeout = 45
                     if name == "voom-node-agent" and not self.ready and self.has_container_media():
-                        # Startup queues SIGTERM through child proofs and six serial
-                        # readiness reports. Include a successful first-attempt heartbeat
-                        # and reports (30s each), plus handshake/identity (10s each).
-                        selected_startup = 4 * (90 if self.args.ffmpeg_profile == "container" else 15)
-                        selected_startup += 90 if self.args.ffprobe_profile == "container" else 15
-                        selected_startup += 5 + 20 + 7 * 30
-                        close_timeout += max(self.args.startup_timeout, selected_startup)
+                        # Startup queues SIGTERM until child proofs and ready reports finish.
+                        close_timeout += max(self.args.startup_timeout or 500, self.selected_node_startup_timeout())
                     code = process.wait(timeout=close_timeout)
                 except subprocess.TimeoutExpired:
                     process.kill()

@@ -60,8 +60,12 @@ use that dependency. Its scan and compliance-execute waits use a bounded explici
 explicit per-invocation overrides are accepted. Scan --no-wait and administrative commands keep
 60 seconds. This is the subprocess ceiling, independent of the CLI scan polling cap.
 This is a harness bound, not a claim that arbitrary media jobs finish within it. For container-selected stacks only, provisioning and post-node-launch readiness receive
-separate startup-timeout phases (default
-500 seconds each, maximum 900 each). The second phase starts immediately before node launch,
+separate startup-timeout phases. Provisioning defaults to 500 seconds; post-launch readiness
+defaults to the selected concurrent child probe graph plus worker proofs, activation,
+heartbeat, six serial first-attempt readiness publications and a final two-command poll.
+That is 836 seconds for both container tools (761 for container FFmpeg only, 536 for container
+ffprobe only). Explicit startup-timeout values override both phases, including shorter values;
+the maximum remains 900 seconds. The second phase starts immediately before node launch,
 after checking that provisioning has not expired. The shell adapter encloses both maximum
 phases plus polling margin only for an explicit container invocation; native stacks retain
 the existing one-phase 500-second startup and 510-second adapter defaults. The adapter recognizes

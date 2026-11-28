@@ -59,6 +59,8 @@ fn run_process_env_probe(environment: &[(&str, &str)]) -> String {
         .arg("--nocapture")
         .env("VOOM_PREFLIGHT_ENV_PROBE", "1")
         .env("VOOM_PREFLIGHT_ENV_PROBE_OUTPUT", &result_path)
+        .env(FFMPEG_PROFILE_ENV, "native")
+        .env(FFPROBE_PROFILE_ENV, "native")
         .env_remove(NVIDIA_DEVICE_ENV)
         .env_remove(NVIDIA_MAX_SESSIONS_ENV)
         .env_remove(VAAPI_DEVICE_ENV)

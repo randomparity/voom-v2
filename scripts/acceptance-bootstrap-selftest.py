@@ -163,15 +163,18 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("ffprobe_profile", workers["remux"]["dependencies"])
 
     def test_container_readiness_receives_a_fresh_phase_after_provisioning(self):
-        for profile, expected in [("native", 500), ("container", 600)]:
-            with self.subTest(profile=profile):
-                args = bootstrap.parser().parse_args(["serve", "--workdir", str(Path(self.temp.name) / profile), "--ffprobe-profile", profile])
+        for profile, override, expected in [("native", None, 500), ("container", None, 636), ("container", "500", 600), ("container", "10", 15)]:
+            with self.subTest(profile=profile, override=override):
+                arguments = ["serve", "--workdir", str(Path(self.temp.name) / f"{profile}-{override}"), "--ffprobe-profile", profile]
+                if override is not None:
+                    arguments.extend(["--startup-timeout", override])
+                args = bootstrap.parser().parse_args(arguments)
                 stack = bootstrap.Bootstrap(args)
                 self.addCleanup(stack.close)
                 clock = [0]
                 registered = {"data": {"node": {"id": 1}, "token": TOKEN, "library_id": 1}}
                 def provision():
-                    clock[0] = 100
+                    clock[0] = 5 if override == "10" else 100
                 with (patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0]),
                       patch.object(stack, "voom", return_value=registered),
                       patch.object(stack, "configure_roots", side_effect=provision),
@@ -181,6 +184,36 @@ class BootstrapTests(unittest.TestCase):
                     stack.start()
                 self.assertEqual(ready.call_args.args[0], expected)
                 self.assertEqual(stack.startup_deadline, expected)
+
+    def test_default_container_readiness_accepts_a_sixth_publication_after_500_seconds(self):
+        self.args.ffmpeg_profile = "container"
+        self.args.ffprobe_profile = "container"
+        clock = [0]
+        registered = {"data": {"node": {"id": 1}, "token": TOKEN, "library_id": 1}}
+        original_wait_ready = self.stack.wait_ready
+        def ready(deadline):
+            clock[0] = 499
+            self.stack.roots = [{"root_id": 2}]
+            def poll(*arguments, **_kwargs):
+                if arguments[:3] == ("library", "root", "list"):
+                    return {"data": {"roots": [{"root_id": 2, "effectively_available": True}]}}
+                count = 6 if clock[0] >= 502 else 5
+                return {"data": {"workers": [{"id": n, "node_id": 1} for n in range(count)]}}
+            def advance(_seconds):
+                clock[0] += 3
+            with (patch.object(self.stack, "voom", side_effect=poll),
+                  patch.object(bootstrap.time, "sleep", side_effect=advance)):
+                return original_wait_ready(deadline)
+        with (patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(self.stack, "voom", return_value=registered),
+              patch.object(self.stack, "configure_roots"), patch.object(self.stack, "launch"),
+              patch.object(self.stack, "wait_api", return_value="http://127.0.0.1:1"),
+              patch.object(self.stack, "configuration", return_value=""),
+              patch.object(self.stack, "wait_ready", side_effect=ready)):
+            self.stack.start()
+        self.assertTrue(self.stack.ready)
+        self.assertEqual(len(self.stack.receipt["worker_ids"]), 6)
+        self.assertEqual(self.stack.startup_deadline, 836)
 
     def test_pre_ready_container_close_encloses_queued_startup(self):
         from unittest.mock import Mock
