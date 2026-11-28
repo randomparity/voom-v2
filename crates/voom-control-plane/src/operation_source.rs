@@ -393,22 +393,22 @@ async fn prepare_promotion_target(
             requested.display()
         ))
     })?;
-    let mut configured_root = std::path::absolute(configured_root).map_err(|error| {
+    let configured_root = std::path::absolute(configured_root).map_err(|error| {
         VoomError::Config(format!("resolve configured promotion root: {error}"))
     })?;
     let normalized_root = normalize_promotion_path(&configured_root);
-    // A relative provider locator can contain `..`. Preserve configured aliases,
-    // but only substitute a normalized spelling that resolves to this same root.
-    if normalized_root != configured_root
+    // The literal configured spelling is already trusted. A normalized spelling
+    // is only an alternate prefix after proving it resolves to that same root.
+    let anchored = if let Ok(relative) = absolute.strip_prefix(&configured_root) {
+        root.join(relative)
+    } else if normalized_root != configured_root
+        && let Ok(relative) = absolute.strip_prefix(&normalized_root)
         && tokio::fs::canonicalize(&normalized_root)
             .await
             .ok()
             .as_deref()
             == Some(root)
     {
-        configured_root = normalized_root;
-    }
-    let anchored = if let Ok(relative) = absolute.strip_prefix(&configured_root) {
         root.join(relative)
     } else {
         absolute

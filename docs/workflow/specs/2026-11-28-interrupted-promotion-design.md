@@ -102,6 +102,10 @@ continues to warn and leaves an orphan rather than rolling back a committed addr
 - C4: existing scoped chain-tip, no-replace, copy-temp contention, and retained-result
   guards continue to hold in the local single-owner deployments below.
 
+Configured output-root spellings retain their literal trusted prefix. A normalized
+alternate prefix is accepted only after resolving to the same canonical registered
+root; both creation modes keep descendant-symlink and containment checks.
+
 ## Failure model
 
 - Actors and deployments: local operators and concurrent resumes on a registered,

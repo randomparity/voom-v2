@@ -468,3 +468,73 @@ async fn promotion_output_accepts_configured_alias_beneath_its_canonical_root() 
         .await
         .unwrap_err();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promotion_output_keeps_literal_and_verified_normalized_alias_prefixes() {
+    let (cp, _db) = crate::cases::cp().await;
+    let (tmp, dirs) = sibling_dirs(&["real"]);
+    std::fs::create_dir(dirs[0].join("scratch")).unwrap();
+    let canonical = dirs[0].join("out");
+    std::fs::create_dir(&canonical).unwrap();
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&dirs[0], &alias).unwrap();
+    let literal = alias.join("scratch/../out");
+    let normalized = alias.join("out");
+    let library_id = library(&cp, "literal-output-prefix").await;
+    let root = active_root(&cp, library_id, &literal, "literal-output-prefix").await;
+    set_defaults(&cp, root, None, Some(root)).await;
+    std::fs::write(canonical.join("existing.mkv"), b"published").unwrap();
+    std::os::unix::fs::symlink(&canonical, canonical.join("unsafe")).unwrap();
+    for create in [false, true] {
+        let missing = if create {
+            "created/new.mkv"
+        } else {
+            "uncreated/new.mkv"
+        };
+        for prefix in [&literal, &normalized] {
+            for leaf in ["existing.mkv", missing] {
+                let (_, _, resolved) =
+                    resolve_output_target(&cp, "promotion", root, &prefix.join(leaf), create)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    resolved,
+                    canonical.join(leaf),
+                    "a trusted root spelling must not become a forbidden descendant alias"
+                );
+            }
+            assert_eq!(
+                canonical.join(missing).parent().unwrap().exists(),
+                create,
+                "historical probes must not create missing parents"
+            );
+            resolve_output_target(
+                &cp,
+                "promotion",
+                root,
+                &prefix.join("unsafe/new/out.mkv"),
+                create,
+            )
+            .await
+            .unwrap_err();
+            resolve_output_target(
+                &cp,
+                "promotion",
+                root,
+                &prefix.join("../escape/out.mkv"),
+                create,
+            )
+            .await
+            .unwrap_err();
+        }
+    }
+    assert!(
+        !canonical.join("new").exists(),
+        "descendant aliases must be rejected before creation"
+    );
+    assert!(
+        !dirs[0].join("escape").exists(),
+        "escaping parents must be rejected before creation"
+    );
+}

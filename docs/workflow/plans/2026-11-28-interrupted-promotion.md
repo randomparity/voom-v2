@@ -1,6 +1,6 @@
 # Interrupted promotion implementation
 
-Expected implementation size: 1800–1950 changed lines (M) — promotion state branches,
+Expected implementation size: 1950–2100 changed lines (M) — promotion state branches,
 shared canonicalization, and fault/retry, stable multi-output layout, and filesystem trust regressions.
 The earlier range undercounted complete fixtures and retained-source test updates;
 the measured implementation remains within the same components and contracts.
@@ -17,6 +17,8 @@ and limits immutable evidence and matched recordless absence to the scoped batch
 its admission, retirement and scanned-original regressions use the same test surface.
 The authorized layout settlement adds vacated-name preservation and mixed-operation
 first-pass/candidate-agreement regressions, retaining the same components and bounds.
+The literal/normalized configured-prefix matrix adds existing/missing leaves in both
+creation modes and verifies descendant and escape refusal on the updated main base.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map
@@ -73,6 +75,7 @@ Verification inventory:
 
 Use Cast: task branches share the same publication/recovery contract. Focused tests,
 `just fmt`, hooks, and final `just ci`. Independent full-branch gauntlet and security
-reviews follow. BASE_BRANCH main; branch feat/resumable-promotion-688. Claim q688-f933551b.
+reviews follow. Integrated main 7426534c before the final confirming review, preserving ADRs 0137
+and 0138 in the coupled index. BASE_BRANCH main; branch feat/resumable-promotion-688. Claim q688-f933551b.
 No deferrals or open findings at design entry. Required final state is reviewed exact-head
 MERGE-READY; leave merge and cleanup to the campaign operator.
