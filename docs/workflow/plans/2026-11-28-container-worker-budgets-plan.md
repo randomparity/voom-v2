@@ -134,9 +134,11 @@ Clock-controlled tests preserve the native single startup phase and grant contai
 readiness a full new phase after provisioning. Omitted startup-timeout uses 500 seconds for
 provisioning and a derived container readiness phase: selected child probes, 20 seconds of
 worker proofs, eight 30-second first-attempt calls (activation, heartbeat, six publications),
-two 60-second final CLI polls and one second of coordination. Both-container default is 836
+three 60-second CLI allowances (one in-flight snapshot and the final root/worker pair) and
+one second of coordination. Both-container default is 896
 seconds; preserve explicit shorter waits and native 500. A sixth publication at 502 seconds
-must produce a ready receipt. Pin both native accelerator fixture selectors before per-case
+must produce a ready receipt. A stale five-worker snapshot sampled before publication and
+returned afterward must leave time for the next root/worker pair. Pin both native accelerator fixture selectors before per-case
 overrides and run its diagnostic tests with container selectors in the parent.
 The shell adapter keeps 510 native; an
 explicit container invocation gets both maximum phases plus polling margin. Cap container

@@ -449,8 +449,8 @@ class Bootstrap:
             self.require_alive()
             readiness_timeout = self.args.startup_timeout
             if readiness_timeout is None:
-                # Initial activation plus a final root/worker CLI poll (60s each).
-                readiness_timeout = self.selected_node_startup_timeout() + 30 + 2 * 60 + 1
+                # Activation, an in-flight worker-list snapshot, then the final two CLI polls.
+                readiness_timeout = self.selected_node_startup_timeout() + 30 + 3 * 60 + 1
             deadline = time.monotonic() + readiness_timeout
             self.startup_deadline = deadline
         self.launch("voom-node-agent", ["--config", str(config_path)])

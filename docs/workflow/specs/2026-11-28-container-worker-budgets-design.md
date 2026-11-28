@@ -62,8 +62,8 @@ explicit per-invocation overrides are accepted. Scan --no-wait and administrativ
 This is a harness bound, not a claim that arbitrary media jobs finish within it. For container-selected stacks only, provisioning and post-node-launch readiness receive
 separate startup-timeout phases. Provisioning defaults to 500 seconds; post-launch readiness
 defaults to the selected concurrent child probe graph plus worker proofs, activation,
-heartbeat, six serial first-attempt readiness publications and a final two-command poll.
-That is 836 seconds for both container tools (761 for container FFmpeg only, 536 for container
+heartbeat, six serial first-attempt readiness publications and a final two-command poll plus any in-flight worker-list snapshot.
+That is 896 seconds for both container tools (821 for container FFmpeg only, 596 for container
 ffprobe only). Explicit startup-timeout values override both phases, including shorter values;
 the maximum remains 900 seconds. The second phase starts immediately before node launch,
 after checking that provisioning has not expired. The shell adapter encloses both maximum

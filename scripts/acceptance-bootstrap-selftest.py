@@ -163,7 +163,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("ffprobe_profile", workers["remux"]["dependencies"])
 
     def test_container_readiness_receives_a_fresh_phase_after_provisioning(self):
-        for profile, override, expected in [("native", None, 500), ("container", None, 636), ("container", "500", 600), ("container", "10", 15)]:
+        for profile, override, expected in [("native", None, 500), ("container", None, 696), ("container", "500", 600), ("container", "10", 15)]:
             with self.subTest(profile=profile, override=override):
                 arguments = ["serve", "--workdir", str(Path(self.temp.name) / f"{profile}-{override}"), "--ffprobe-profile", profile]
                 if override is not None:
@@ -213,7 +213,48 @@ class BootstrapTests(unittest.TestCase):
             self.stack.start()
         self.assertTrue(self.stack.ready)
         self.assertEqual(len(self.stack.receipt["worker_ids"]), 6)
-        self.assertEqual(self.stack.startup_deadline, 836)
+        self.assertEqual(self.stack.startup_deadline, 896)
+
+    def test_default_container_readiness_encloses_a_stale_in_flight_worker_snapshot(self):
+        self.args.ffmpeg_profile = self.args.ffprobe_profile = "container"
+        clock = [0]
+        registered = {"data": {"node": {"id": 1}, "token": TOKEN, "library_id": 1}}
+        original_wait_ready = self.stack.wait_ready
+        def ready(deadline):
+            clock[0] = 681
+            self.stack.roots = [{"root_id": 2}]
+            calls = []
+            def run(command, **kwargs):
+                duration = 1 if not calls else 55
+                if "root" in command:
+                    data = {"roots": [{"root_id": 2, "effectively_available": True}]}
+                else:
+                    # The first list samples five before publication but returns after it.
+                    count = 6 if clock[0] >= 690 else 5
+                    data = {"workers": [{"id": n, "node_id": 1} for n in range(count)]}
+                calls.append((clock[0], kwargs["timeout"]))
+                if duration > kwargs["timeout"]:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                clock[0] += duration
+                return subprocess.CompletedProcess(command, 0, json.dumps({"status": "ok", "data": data}), "")
+            def advance(seconds):
+                clock[0] += seconds
+            with (patch.object(self.stack, "voom", side_effect=bootstrap.Bootstrap.voom.__get__(self.stack)),
+                  patch.object(bootstrap.subprocess, "run", side_effect=run),
+                  patch.object(bootstrap.time, "sleep", side_effect=advance)):
+                receipt = original_wait_ready(deadline)
+            self.assertEqual(len(calls), 4)
+            self.assertTrue(all(timeout == 60 for _, timeout in calls))
+            return receipt
+        with (patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(self.stack, "voom", return_value=registered),
+              patch.object(self.stack, "configure_roots"), patch.object(self.stack, "launch"),
+              patch.object(self.stack, "wait_api", return_value="http://127.0.0.1:1"),
+              patch.object(self.stack, "configuration", return_value=""),
+              patch.object(self.stack, "wait_ready", side_effect=ready)):
+            self.stack.start()
+        self.assertTrue(self.stack.ready)
+        self.assertAlmostEqual(clock[0], 847.2)
 
     def test_pre_ready_container_close_encloses_queued_startup(self):
         from unittest.mock import Mock
