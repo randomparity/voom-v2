@@ -82,12 +82,54 @@ pub(crate) async fn canonical_promotion_leaf_no_symlink(
     match fs::symlink_metadata(path).await {
         Ok(_) => canonical_existing_file_no_symlink(path).await,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            canonical_new_leaf_no_symlink(path).await
+            reject_symlink_components(path).await?;
+            canonical_missing_promotion_path(path).await
         }
         Err(error) => Err(config(format!(
             "cannot inspect promotion path {}: {error}",
             path.display()
         ))),
+    }
+}
+
+/// Resolve a known missing promotion path through its existing ancestor without
+/// creating anything. Byte-path callers enforce their symlink policy first;
+/// working-directory discovery retains its existing canonical alias semantics.
+pub(crate) async fn canonical_missing_promotion_path(path: &Path) -> Result<PathBuf, VoomError> {
+    let mut ancestor = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(&ancestor).await {
+            Ok(mut canonical) => {
+                for component in missing.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let leaf = ancestor
+                    .file_name()
+                    .ok_or_else(|| {
+                        config(format!(
+                            "cannot resolve missing promotion path {}",
+                            path.display()
+                        ))
+                    })?
+                    .to_os_string();
+                missing.push(leaf);
+                ancestor = ancestor
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+            }
+            Err(error) => {
+                return Err(config(format!(
+                    "cannot resolve promotion path {}: {error}",
+                    path.display()
+                )));
+            }
+        }
     }
 }
 

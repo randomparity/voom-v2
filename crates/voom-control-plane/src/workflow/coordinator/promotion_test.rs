@@ -754,7 +754,7 @@ async fn recordless_result(cp: &ControlPlane, path: &Path) -> WorkingDirArtifact
             DiscoveredFile {
                 storage_root_id: voom_store::test_support::TEST_STORAGE_ROOT_ID,
                 provider_relative_locator: locator.clone(),
-                content_hash: "no-commit-record".to_owned(),
+                content_hash: format!("blake3:{}", blake3::hash(b"no commit record").to_hex()),
                 size_bytes: 16,
                 observed_at: time::OffsetDateTime::UNIX_EPOCH,
                 proof: None,
@@ -1060,6 +1060,10 @@ async fn historical_promotion_proves_destination_before_repointing() {
         } else {
             let error = result.unwrap_err();
             assert!(error.to_string().contains("identity"), "{error}");
+            assert!(
+                error.to_string().contains(&dest.display().to_string()),
+                "operators need the checked destination for manual reconciliation: {error}"
+            );
             assert_eq!(locator_of(&cp, artifact.location_id).await, before);
             assert_eq!(
                 placement_of(&cp, artifact.location_id).await,
@@ -1414,4 +1418,102 @@ async fn historical_recovery_does_not_unlink_a_reused_source_path() {
     task.await.unwrap().unwrap();
     assert_eq!(tokio::fs::read(path).await.unwrap(), b"new unrelated bytes");
     assert_eq!(tokio::fs::read(dest).await.unwrap(), b"terminal bytes");
+}
+
+#[tokio::test]
+async fn promotion_rejects_same_parent_identity_across_distinct_path_spellings() {
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let path = tmp.path().join("working/out.mkv");
+    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+    // A controlled alias at this internal boundary exercises the parent-identity
+    // guard without privileged bind mounts. Public canonicalization erases `..`
+    // aliases, but cannot erase the equivalent two-spelling bind-mount case.
+    let alias = tmp.path().join("working/../working/out.mkv");
+    cp.promote_artifact(&artifact, &alias, path.parent().unwrap(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(tokio::fs::read(path).await.unwrap(), b"terminal bytes");
+    assert_eq!(
+        placement_of(&cp, artifact.location_id).await,
+        Some(CommitPlacementState::Staged)
+    );
+}
+
+#[tokio::test]
+async fn promotion_recovers_a_used_missing_working_directory() {
+    use crate::cases::policy::compliance::PromotionPair;
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    for another_present in [false, true] {
+        let (cp, _db, tmp) = placement_fixture().await;
+        let working = tmp.path().join("working");
+        let path = working.join("out.mkv");
+        let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+        let output = tmp.path().join("output");
+        tokio::fs::create_dir(&output).await.unwrap();
+        let dest = output.join("out.mkv");
+        tokio::fs::rename(&path, &dest).await.unwrap();
+        // This unrelated input is fixture-only; real sidecar sources live outside
+        // the operation directory that the operator removes after publication.
+        tokio::fs::remove_file(path.with_extension("source"))
+            .await
+            .unwrap();
+        tokio::fs::remove_dir(&working).await.unwrap();
+        let other = tmp.path().join("unused");
+        if another_present {
+            tokio::fs::create_dir(&other).await.unwrap();
+        }
+        let plan = PromotionPlan {
+            pairs: vec![
+                PromotionPair {
+                    working_dir: working.clone(),
+                    output_dir: output.clone(),
+                },
+                PromotionPair {
+                    working_dir: other,
+                    output_dir: output,
+                },
+            ],
+        };
+        cp.promote_terminal_artifacts(&plan, &[artifact.location_id], tmp.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            placement_of(&cp, artifact.location_id).await,
+            Some(CommitPlacementState::Placed)
+        );
+        assert_eq!(
+            locator_of(&cp, artifact.location_id).await,
+            voom_store::test_support::test_relative_locator(&dest.display().to_string()).as_str()
+        );
+        assert_eq!(tokio::fs::read(dest).await.unwrap(), b"terminal bytes");
+        assert!(
+            !working.exists(),
+            "historical recovery must not recreate the working directory"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promotion_handles_a_legal_basename_with_an_unrepresentable_temp_name() {
+    for historical in [true, false] {
+        let (cp, _db, tmp) = placement_fixture().await;
+        let name = format!("{}.mkv", "x".repeat(236));
+        let source = tmp.path().join("working").join(&name);
+        let artifact = recordless_result(&cp, &source).await;
+        let output = tmp.path().join("output");
+        tokio::fs::create_dir(&output).await.unwrap();
+        let dest = output.join(&name);
+        if historical {
+            tokio::fs::rename(&source, &dest).await.unwrap();
+        }
+        promote_scoped(&cp, tmp.path(), &artifact).await.0.unwrap();
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"no commit record");
+        assert_eq!(
+            locator_of(&cp, artifact.location_id).await,
+            voom_store::test_support::test_relative_locator(&dest.display().to_string()).as_str()
+        );
+        assert!(!source.exists());
+    }
 }

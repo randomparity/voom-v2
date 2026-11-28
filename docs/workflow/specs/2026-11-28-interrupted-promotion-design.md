@@ -16,14 +16,15 @@ The existing transitional promotion owner stays in place; no caller moves owners
 
 ## Design
 
-Add a promotion-only canonicalization helper accepting an absent leaf or an
-existing regular file while rejecting symlink components and preserving canonical
-parent containment. Use it for promotion candidate resolution and original-source
+Add promotion-only canonicalization accepting absent leaves and ancestors or an
+existing regular file, rejecting byte-path symlinks and preserving canonical
+containment through the nearest existing ancestor without creating paths. Use it for promotion candidate resolution and original-source
 layout resolution, including historical missing paths. Output target resolution
 may accept an existing regular file. Resolve the configured output root before
 creating directories; anchor configured-root aliases at that canonical root and
 reject descendant symlinks and lexical escapes before creating parents. Reject
-source and destination naming the same entry. Pre-promotion staging resolution remains
+source and destination naming the same entry by parent filesystem identity as well
+as path equality; canonical spelling alone does not remove bind-mount aliases. Pre-promotion staging resolution remains
 strictly new-leaf. Keep root availability, owner, library, and containment checks.
 
 Reconstruct sidecar source layout from the earliest version's immutable commit
@@ -51,9 +52,13 @@ unrelated partial. Cleanup failure leaves an associated partial with a warning.
 This happens before the metadata transaction. Source-present copies
 retain their existing reserved-name reclamation contract with the new single-link
 truncate guard; a general temp-ownership redesign is explicitly excluded.
+Uninspectable optional historical partials are preserved with a warning. A derived
+temp name that cannot exist is treated as absent during source-present cleanup;
+actual copy-temp creation errors remain fatal.
 No other source inspection error enters recovery. Working-directory discovery
 propagates non-NotFound errors before candidate selection; unused absent operation
-directories retain their existing skip behavior. Hashing is limited to this
+directories remain layout placeholders and do not cause filesystem writes. A
+scoped staged tip under a removed working directory still reaches identity proof. Hashing is limited to this
 historical branch and removed with #528, as explicitly authorized.
 
 Address repoint and `placed` remain one caller-owned write-first transaction for
@@ -81,7 +86,13 @@ continues to warn and leaves an orphan rather than rolling back a committed addr
 - Actors and deployments: local operators and concurrent resumes on a registered,
   available local storage-owner root; Linux and macOS CI.
 - Invariants/assets: destination bytes are add-only; adoption requires identity proof;
-  address and placement are atomic; no path traverses a descendant symlink.
+  address and placement are atomic; no byte path traverses a descendant symlink.
+  Historical authority is exactly the two approved derived paths. For sidecars
+  under `work/first`, `work/sub/second`, `work/sub/deep/third`, two old partial
+  passes can publish the last result under `deep/third`, outside both the stable
+  `sub/deep/third` and remaining-tip flat layouts. This existing authority bound
+  implies a fail-closed no-match, with checked paths and IDs for manual reconciliation;
+  the coordinator performs no additional reads or search.
 - Accepted failure classes: post-commit crash or cleanup failure can leave an orphan
   source (existing bounded cleanup policy); hostile concurrent filesystem mutation
   after path validation remains the existing TOCTOU class, not a sandbox guarantee;

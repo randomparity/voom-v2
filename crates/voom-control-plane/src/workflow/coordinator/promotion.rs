@@ -18,14 +18,16 @@ use voom_store::repo::media::artifacts::CommitPlacementState;
 use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo, FileVersionRepo};
 
 use crate::ControlPlane;
-use crate::artifact::fs::{canonical_existing_file_no_symlink, observe_regular_file};
+use crate::artifact::fs::{
+    canonical_existing_file_no_symlink, canonical_missing_promotion_path, observe_regular_file,
+};
 use crate::cases::commit_tx;
 use crate::cases::policy::compliance::PromotionPlan;
 use crate::workflow::coordinator::finalize::WorkingDirArtifact;
 use voom_store::tx::begin_write_first;
 
-/// Canonicalized `(working dir, output dir)` pairs for a run. A working dir is
-/// absent when its operation produced nothing this run, so it is dropped.
+/// Canonicalized `(working dir, output dir)` pairs, retaining known missing
+/// suffixes for historical recovery without creating unused directories.
 struct ResolvedPromotionDirs {
     working_to_output: Vec<(PathBuf, PathBuf)>,
 }
@@ -49,13 +51,17 @@ impl ResolvedPromotionDirs {
     }
 }
 
-/// Canonicalize the promotion plan's working dirs that exist on disk.
+/// Resolve working-directory layout even after an operator removed an empty
+/// historical directory. Unused missing operations remain harmless scope entries.
 async fn resolve_promotion_dirs(plan: &PromotionPlan) -> Result<ResolvedPromotionDirs, VoomError> {
     let mut working_to_output = Vec::new();
     for pair in &plan.pairs {
         match tokio::fs::canonicalize(&pair.working_dir).await {
             Ok(canonical) => working_to_output.push((canonical, pair.output_dir.clone())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let canonical = canonical_missing_promotion_path(&pair.working_dir).await?;
+                working_to_output.push((canonical, pair.output_dir.clone()));
+            }
             Err(error) => {
                 return Err(VoomError::ArtifactUnavailable(format!(
                     "cannot resolve promotion working directory {}: {error}",
@@ -135,6 +141,42 @@ pub(super) fn ensure_unique_selected_branch_ids(
                  `{branch_id}`; phase-barrier summaries require a unique branch id per file"
             )));
         }
+    }
+    Ok(())
+}
+
+/// The basename is fixed by the source. Parent identity catches bind mounts,
+/// whose canonical path spellings remain different despite naming one entry.
+fn reject_same_promotion_entry(
+    current: &Path,
+    dest: &Path,
+    source_present: bool,
+) -> Result<(), VoomError> {
+    let same_entry = if current == dest {
+        true
+    } else if source_present {
+        let source_parent = current.parent().unwrap_or_else(|| Path::new("."));
+        let dest_parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        let source_directory = Handle::from_path(source_parent).map_err(|error| {
+            VoomError::ArtifactUnavailable(format!(
+                "identify promotion source directory {}: {error}",
+                source_parent.display()
+            ))
+        })?;
+        let dest_directory = Handle::from_path(dest_parent).map_err(|error| {
+            VoomError::ArtifactUnavailable(format!(
+                "identify promotion output directory {}: {error}",
+                dest_parent.display()
+            ))
+        })?;
+        source_directory == dest_directory
+    } else {
+        false
+    };
+    if same_entry {
+        return Err(VoomError::Config(
+            "promotion source and destination name the same entry".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -422,7 +464,14 @@ async fn remove_existing_promotion_temp(temp: &Path) -> Result<(), VoomError> {
             let _ownership = PromotionTempOwnership::acquire(temp).await?;
             remove_promotion_temp(temp).await
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(VoomError::Config(format!(
             "stat promotion temp {}: {error}",
             temp.display()
@@ -438,10 +487,9 @@ async fn remove_associated_promotion_temp(temp: &Path, dest: &Path) -> Result<()
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(VoomError::Config(format!(
-                "stat historical promotion temp {}: {error}",
-                temp.display()
-            )));
+            tracing::warn!(temp = %temp.display(), error = %error,
+                "leaving an uninspectable optional historical partial alone");
+            return Ok(());
         }
     }
     // Unproved partials are preserved, including unreadable or locked files.
@@ -906,11 +954,7 @@ impl ControlPlane {
                     .map_or("unset", CommitPlacementState::as_str),
             )));
         }
-        if current == target.2 {
-            return Err(VoomError::Config(
-                "promotion source and destination name the same entry".to_owned(),
-            ));
-        }
+        reject_same_promotion_entry(current, &target.2, source_present)?;
         if source_present {
             move_terminal_artifact(current, &target.2, artifact.location_id).await?;
         } else {
@@ -984,6 +1028,11 @@ impl ControlPlane {
                     location.file_version_id
                 ))
             })?;
+        let checked_paths = targets
+            .iter()
+            .map(|target| target.2.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut matched = None;
         for target in targets {
             let dest = &target.2;
@@ -1004,7 +1053,8 @@ impl ControlPlane {
             {
                 if matched.is_some() {
                     return Err(VoomError::Conflict(format!(
-                        "ambiguous historical promotion identity for file version {}",
+                        "ambiguous historical promotion identity for location {location_id}, \
+                         file version {}; checked [{checked_paths}]",
                         version.id
                     )));
                 }
@@ -1013,7 +1063,9 @@ impl ControlPlane {
         }
         matched.ok_or_else(|| {
             VoomError::Conflict(format!(
-                "promotion destination identity does not match file version {}",
+                "promotion destination identity does not match location {location_id}, \
+                 file version {}; checked only [{checked_paths}]; an earlier partial-batch \
+                 layout may require manual reconciliation",
                 version.id
             ))
         })

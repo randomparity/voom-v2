@@ -1,11 +1,13 @@
 # Interrupted promotion implementation
 
-Expected implementation size: 650–1100 changed lines (M) — promotion state branches,
+Expected implementation size: 1200–1350 changed lines (M) — promotion state branches,
 shared canonicalization, and fault/retry, stable multi-output layout, and filesystem trust regressions.
 The earlier range undercounted complete fixtures and retained-source test updates;
 the measured implementation remains within the same components and contracts.
 The final audit cuts add read-only probing and reused-source guard fixtures;
-these narrow historical behavior within the corrected forecast.
+these narrow historical behavior within the corrected forecast. The branch review
+adds parent-identity, removed-directory, legal-name and absent-ancestor regressions;
+this remains the same approved components and the optional filesystem sibling tests.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map
@@ -36,7 +38,9 @@ No ownership transition or direct caller migration; #528 removes the exception l
    location-specific partial only with locked same-inode proof against the verified
    destination. Use noncreating read-only inspection before locking an associated
    partial; preserve unassociated partials. Historical probes create no directories
-   and never unlink a source pathname that was absent at entry. Keep source-present reserved
+   and never unlink a source pathname that was absent at entry. Resolve absent
+   working-directory ancestors without creation, compare parent directory identity,
+   and preserve uninspectable optional historical partials with a warning. Keep source-present reserved
    namespace semantics. Derive stable and legacy historical candidates and require a
    unique identity match; propagate unexpected working-directory discovery failures.
 6. Commit address/placement together, then best-effort source removal. Update low-level

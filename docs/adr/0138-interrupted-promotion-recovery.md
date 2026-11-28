@@ -19,7 +19,9 @@ regular destinations require byte equality while the source exists. For historic
 source-absent interruptions only, use the existing observer to compare destination
 size and Blake3 hash with the location's durable file-version identity before
 repointing. Check only the stable full-scope and legacy remaining-scope destinations,
-requiring a unique identity match. Absence means `NotFound`, never another I/O failure. Preserve rooted
+requiring a unique identity match. Repeated pre-upgrade batch interruptions can
+leave another layout outside that bounded authority; such cases fail closed with
+candidate diagnostics for manual reconciliation, without additional reads or search. Absence means `NotFound`, never another I/O failure. Preserve rooted
 containment, symlink rejection, no-replace publication, and transaction atomicity.
 
 This exception adds no new byte-ownership role. Remove this control-plane
