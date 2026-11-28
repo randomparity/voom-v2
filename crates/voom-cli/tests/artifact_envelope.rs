@@ -305,6 +305,12 @@ struct ArtifactFixture {
 }
 
 async fn seed() -> Seeded {
+    let seeded = seed_without_commit_driver().await;
+    spawn_commit_driver(&seeded);
+    seeded
+}
+
+async fn seed_without_commit_driver() -> Seeded {
     let tmp = TempDatabase::new().unwrap();
     let url = sqlite_url_for(tmp.path());
     voom_store::init(&url).await.unwrap();
@@ -384,16 +390,14 @@ async fn seed() -> Seeded {
     )
     .await
     .unwrap()[0];
-    let seeded = Seeded {
+    Seeded {
         _tmp: tmp,
         root: root_dir,
         url: url.clone(),
         media,
         node_id: registered.node.id.0,
         source,
-    };
-    spawn_commit_driver(&seeded);
-    seeded
+    }
 }
 
 /// Background stand-in for the storage-owner agent (ADR 0074): flips the
@@ -863,4 +867,124 @@ fn replace_string(value: &mut Value, needle: &str, replacement: &str) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+#[tokio::test]
+async fn artifact_abort_intent_reports_one_success_envelope_with_failed_artifact() {
+    let seeded = seed_without_commit_driver().await;
+    let dir = artifact_tempdir(&seeded);
+    let artifact = create_verified_artifact(&seeded, dir.path(), "abandon").await;
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let cp = ControlPlane::open(&seeded.url)
+        .await
+        .unwrap()
+        .with_local_node_id(Some(voom_core::NodeId(seeded.node_id)));
+    let target = dir.path().join("abandoned.mp4");
+    let task_target = target.clone();
+    let handle = voom_core::ArtifactHandleId(artifact.artifact_handle_id);
+    // A prior failed attempt advances only the record sequence. The later
+    // operator reason must name its intent rather than accidentally using this ID.
+    sqlx::query("INSERT INTO artifact_commit_records (artifact_handle_id, source_file_version_id, verification_id, target_path, state, failure_class, error_code, message, report, started_at, finished_at, placement_intent) VALUES (?, ?, ?, ?, 'failed', 'commit_failure', 'DB_UNREACHABLE', 'prior fixture attempt', '{}', '2026-05-25T00:00:00Z', '2026-05-25T00:00:01Z', 'retained')")
+        .bind(i64::try_from(handle.0).unwrap())
+        .bind(i64::try_from(seeded.source.file_version_id.0).unwrap())
+        .bind(i64::try_from(artifact.verification_id.unwrap()).unwrap())
+        .bind(dir.path().join("prior-failed.mp4").to_str().unwrap())
+        .execute(&pool).await.unwrap();
+
+    let mut task = tokio::spawn(async move {
+        cp.commit_artifact(voom_control_plane::artifact::CommitArtifactInput {
+            artifact_handle_id: handle,
+            target_path: task_target,
+            placement_intent: voom_control_plane::artifact::CommitPlacementIntent::Retained,
+        })
+        .await
+    });
+    let (intent_id, record_id): (i64, i64) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(ids) = sqlx::query_as("SELECT id, commit_record_id FROM artifact_commit_intents WHERE artifact_handle_id = ?")
+                .bind(i64::try_from(handle.0).unwrap()).fetch_optional(&pool).await.unwrap() {
+                break ids;
+            }
+            assert!(!task.is_finished(), "prepare ended before an intent: {:?}", (&mut task).await);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_ne!(
+        intent_id, record_id,
+        "fixture must distinguish the two ID domains"
+    );
+    sqlx::query("UPDATE file_versions SET retired_at = '2026-11-27T00:00:00Z' WHERE id = ?")
+        .bind(i64::try_from(seeded.source.file_version_id.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = run(
+        artifact_command(&seeded).args([
+            "artifact",
+            "recover-commit",
+            "--artifact-handle-id",
+            &handle.0.to_string(),
+            "--abort-intent",
+            &intent_id.to_string(),
+        ]),
+        Some(0),
+    );
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["command"], "artifact.recover_commit");
+    assert_eq!(report["data"]["artifact"]["state"], "failed");
+    assert_eq!(report["data"]["artifact"]["commit_record_id"], record_id);
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM artifact_commit_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "aborted");
+    assert!(!target.exists());
+
+    // A fresh invocation must retain the evidence used after losing abort stdout.
+    let show = run(
+        artifact_command(&seeded).args([
+            "artifact",
+            "show",
+            "--artifact-handle-id",
+            &handle.0.to_string(),
+        ]),
+        Some(0),
+    );
+    let original = show["data"]["artifact"]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|commit| commit["id"] == record_id)
+        .unwrap();
+    assert_eq!(original["state"], "failed");
+    let reason = original["message"].as_str().unwrap();
+    assert!(reason.contains("operator"));
+    assert!(reason.contains("abandoned"));
+    assert!(reason.contains(&format!("intent {intent_id};")));
+}
+
+#[test]
+fn artifact_abort_intent_out_of_range_is_bad_args_before_database_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.sqlite");
+    let report = run(
+        Command::new(env!("CARGO_BIN_EXE_voom")).args([
+            "--database-url",
+            &sqlite_url_for(&missing),
+            "artifact",
+            "recover-commit",
+            "--artifact-handle-id",
+            "3",
+            "--abort-intent",
+            "9223372036854775808",
+        ]),
+        Some(1),
+    );
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["error"]["code"], "BAD_ARGS");
+    assert!(!missing.exists());
 }

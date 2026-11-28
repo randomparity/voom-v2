@@ -337,6 +337,88 @@ impl SqliteAudioExtractOperationRepo {
         Ok(attempt)
     }
 
+    /// Check every surviving extraction binding before single-intent abandonment.
+    ///
+    /// # Errors
+    /// Returns Database for corrupt IDs, missing parents or inconsistent bindings.
+    pub async fn has_extraction_binding_for_abort_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        commit_id: ArtifactCommitRecordId,
+        handle_id: ArtifactHandleId,
+        verification_id: ArtifactVerificationId,
+    ) -> Result<bool, VoomError> {
+        let rows = sqlx::query(
+            "SELECT output.id, output.operation_id, operation.id AS parent_id, \
+             output.commit_record_id, output.artifact_handle_id, output.verification_id \
+             FROM audio_extract_operation_outputs AS output \
+             LEFT JOIN audio_extract_operations AS operation ON operation.id = output.operation_id \
+             WHERE output.commit_record_id = ? OR output.artifact_handle_id = ? \
+                OR output.verification_id = ? ORDER BY output.id",
+        )
+        .bind(i64_from_u64(commit_id.0, "abort membership commit id")?)
+        .bind(i64_from_u64(handle_id.0, "abort membership handle id")?)
+        .bind(i64_from_u64(
+            verification_id.0,
+            "abort membership verification id",
+        )?)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|error| VoomError::database_context("abort extraction membership", error))?;
+        for row in &rows {
+            let id = u64_from_i64(
+                row.try_get("id").map_err(output_row_err)?,
+                "abort membership output id",
+            )?;
+            let operation = u64_from_i64(
+                row.try_get("operation_id").map_err(output_row_err)?,
+                "abort membership operation id",
+            )?;
+            let parent = optional_id(
+                row,
+                "parent_id",
+                "abort membership parent id",
+                std::convert::identity,
+            )?;
+            let commit = optional_id(
+                row,
+                "commit_record_id",
+                "abort membership commit id",
+                ArtifactCommitRecordId,
+            )?;
+            let handle = optional_id(
+                row,
+                "artifact_handle_id",
+                "abort membership handle id",
+                ArtifactHandleId,
+            )?;
+            let verification = optional_id(
+                row,
+                "verification_id",
+                "abort membership verification id",
+                ArtifactVerificationId,
+            )?;
+            if parent != Some(operation) {
+                return Err(VoomError::database(format!(
+                    "extraction output {id} references missing audio_extract_operations row"
+                )));
+            }
+            if commit != Some(commit_id)
+                || handle != Some(handle_id)
+                || verification != Some(verification_id)
+            {
+                return Err(VoomError::database(format!(
+                    "extraction output {id} has inconsistent abort membership bindings"
+                )));
+            }
+        }
+        if rows.len() > 1 {
+            return Err(VoomError::database(
+                "ambiguous abort extraction membership".to_owned(),
+            ));
+        }
+        Ok(!rows.is_empty())
+    }
+
     pub async fn operation_for_commit_in_tx(
         tx: &mut Transaction<'_, Sqlite>,
         commit_id: ArtifactCommitRecordId,
