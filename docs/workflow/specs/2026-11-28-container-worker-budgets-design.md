@@ -83,7 +83,8 @@ while children start is queued until startup finishes. Container FFmpeg can take
 before readiness; that wait precedes the existing shutdown tail. The 45-second steady-state
 stop floor does not apply to this pre-readiness phase. Cleanup ownership remains unchanged.
 A bootstrap closing a pre-ready container node waits for its configured startup phase or
-selected child readiness plus startup coordination, whichever is longer, followed by the
+selected child readiness plus handshake/identity and the initial heartbeat and six serial
+first-attempt readiness reports, whichever is longer, followed by the
 existing 45-second shutdown allowance before escalation. Native nodes, already-ready nodes
 and the API retain their existing 45-second close wait. This finite caller allowance covers
 healthy queued startup; it does not change node cancellation or guarantee cleanup under

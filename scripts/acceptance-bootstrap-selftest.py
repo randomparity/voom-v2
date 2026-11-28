@@ -184,9 +184,9 @@ class BootstrapTests(unittest.TestCase):
 
     def test_pre_ready_container_close_encloses_queued_startup(self):
         from unittest.mock import Mock
-        for profile, ready, expected in [("native", False, 45), ("container", True, 45), ("container", False, 545)]:
-            with self.subTest(profile=profile, ready=ready):
-                args = bootstrap.parser().parse_args(["serve", "--workdir", str(Path(self.temp.name) / f"close-{profile}-{ready}"), "--ffmpeg-profile", profile])
+        for profile, probe, ready, expected in [("native", "native", False, 45), ("container", "native", True, 45), ("container", "native", False, 655), ("container", "container", False, 730)]:
+            with self.subTest(profile=profile, probe=probe, ready=ready):
+                args = bootstrap.parser().parse_args(["serve", "--workdir", str(Path(self.temp.name) / f"close-{profile}-{probe}-{ready}"), "--ffmpeg-profile", profile, "--ffprobe-profile", probe])
                 stack = bootstrap.Bootstrap(args)
                 stack.ready = ready
                 process = Mock()
@@ -195,6 +195,32 @@ class BootstrapTests(unittest.TestCase):
                 stack.children = [("voom-node-agent", process)]
                 stack.close()
                 self.assertEqual(process.method_calls, [unittest.mock.call.poll(), unittest.mock.call.terminate(), unittest.mock.call.wait(timeout=expected), unittest.mock.call.kill(), unittest.mock.call.wait(timeout=5)])
+
+    def test_mixed_pre_ready_close_waits_through_serial_readiness_publication(self):
+        from unittest.mock import Mock
+        self.args.ffprobe_profile = "container"
+        self.args.startup_timeout = 10
+        process = Mock()
+        process.poll.return_value = None
+        # 67s outstanding probes + six successful 28s readiness reports + shutdown.
+        remaining = 67 + 6 * 28 + 45
+        def wait(timeout):
+            if not process.kill.called and timeout < remaining:
+                raise subprocess.TimeoutExpired("node", timeout)
+            return 0
+        process.wait.side_effect = wait
+        self.stack.children = [("voom-node-agent", process)]
+        self.stack.close()
+        process.kill.assert_not_called()
+
+    def test_native_ffmpeg_binary_abbreviations_remain_accepted(self):
+        option = "--ffmpeg-bin"
+        for length in range(3, len(option) + 1):
+            for flags in [[option[:length], "/usr/bin/ffmpeg"], [option[:length] + "=/usr/bin/ffmpeg"]]:
+                with self.subTest(flags=flags):
+                    args = bootstrap.parser().parse_args(["serve", "--workdir", str(self.workdir), *flags])
+                    self.assertEqual(args.ffmpeg_bin, Path("/usr/bin/ffmpeg"))
+                    self.assertEqual(args.ffmpeg_profile, "native")
 
     def test_container_ready_poll_cannot_accept_a_late_receipt(self):
         self.args.ffprobe_profile = "container"

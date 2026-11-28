@@ -134,7 +134,8 @@ Clock-controlled tests preserve the native single startup phase and grant contai
 readiness a full new phase after provisioning. The shell adapter keeps 510 native; an
 explicit container invocation gets both maximum phases plus polling margin. Cap container
 startup shutdown waits at a finite enclosing allowance: only a pre-ready container node gets
-max(configured startup phase, selected child readiness plus startup coordination) plus the
+max(configured startup phase, selected child readiness plus two 10-second worker proofs
+and seven 30-second first-attempt control-plane calls: heartbeat and six readiness reports) plus the
 existing 45-second shutdown tail. Keep native/ready nodes and API close at 45 seconds, then
 the existing forced-kill/reap path. Fake processes verify terminate/wait/escalation ordering.
 Match all unambiguous profile-flag abbreviations accepted by argparse, in split and equals

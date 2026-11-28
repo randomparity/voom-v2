@@ -36,7 +36,8 @@ def parser():
     )
     result.add_argument("--bin-dir", type=Path, default=default_target / "debug")
     result.add_argument("--accelerator-json", type=Path)
-    result.add_argument("--ffmpeg-bin", type=Path)
+    # Preserve native abbreviations that predate the profile options.
+    result.add_argument("--ffmpeg-bin", "--f", "--ff", "--ffm", "--ffmp", "--ffmpe", "--ffmpeg", "--ffmpeg-", type=Path)
     result.add_argument("--startup-timeout", type=seconds, default=500.0)
     result.add_argument("--ffmpeg-profile", choices=["native", "container"], default="native")
     result.add_argument("--ffprobe-profile", choices=["native", "container"], default="native")
@@ -457,11 +458,12 @@ class Bootstrap:
                 try:
                     close_timeout = 45
                     if name == "voom-node-agent" and not self.ready and self.has_container_media():
-                        # Startup queues SIGTERM. Allow selected probes plus two startup
-                        # coordination round trips before the existing shutdown tail.
+                        # Startup queues SIGTERM through child proofs and six serial
+                        # readiness reports. Include a successful first-attempt heartbeat
+                        # and reports (30s each), plus handshake/identity (10s each).
                         selected_startup = 4 * (90 if self.args.ffmpeg_profile == "container" else 15)
                         selected_startup += 90 if self.args.ffprobe_profile == "container" else 15
-                        selected_startup += 5 + 20
+                        selected_startup += 5 + 20 + 7 * 30
                         close_timeout += max(self.args.startup_timeout, selected_startup)
                     code = process.wait(timeout=close_timeout)
                 except subprocess.TimeoutExpired:
