@@ -31,6 +31,170 @@ use crate::artifact::commit::{CommitArtifactInput, CommitArtifactReport};
 use crate::cases::commit_tx;
 use voom_store::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
+pub(super) async fn abort_commit(
+    cp: &ControlPlane,
+    artifact_handle_id: voom_core::ArtifactHandleId,
+    intent_id: voom_core::ids::ArtifactCommitIntentId,
+) -> Result<CommitArtifactReport, VoomError> {
+    // Serialize the receipt checks with every node journal writer. The named
+    // generation is never replaced with whichever intent currently owns the handle.
+    let mut tx = begin_read_then_write(&cp.pool, "recovery: abort_commit").await?;
+    let intent = cp
+        .artifact_commit_intents
+        .require_intent_in_tx(&mut tx, intent_id)
+        .await?;
+    let record = cp
+        .artifacts
+        .get_commit_record_in_tx(&mut tx, intent.commit_record_id)
+        .await?
+        .ok_or_else(|| VoomError::database("abort commit record missing".to_owned()))?;
+    let location = cp
+        .identity
+        .get_file_location_in_tx(&mut tx, intent.staging_location_id)
+        .await?
+        .ok_or_else(|| VoomError::database("abort staging location missing".to_owned()))?;
+    let prepared_address = validate_abort_staging(&record, &intent, &location)?;
+    if record.artifact_handle_id != intent.artifact_handle_id
+        || record.source_file_version_id != intent.source_file_version_id
+        || record.verification_id != intent.verification_id
+    {
+        return Err(VoomError::database(
+            "abort commit record differs from its intent".to_owned(),
+        ));
+    }
+    let group = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(&mut tx, record.id, record.artifact_handle_id, record.verification_id).await?;
+    if intent.artifact_handle_id != artifact_handle_id
+        || group
+        || !matches!(
+            record.state,
+            ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
+        )
+        || !matches!(
+            intent.state,
+            ArtifactCommitIntentState::Pending | ArtifactCommitIntentState::Authorized
+        )
+        || intent.receipt.is_some()
+        || intent.supplemental_receipt.is_some()
+    {
+        return Err(VoomError::Conflict(format!(
+            "intent {intent_id} is not a receiptless pending or authorized standalone commit for artifact_handle {artifact_handle_id}"
+        )));
+    }
+    // Prepare and authorize are the only pre-journal transitions (epochs
+    // zero and one). A surviving later epoch contradicts a missing receipt.
+    let pre_journal_epoch = u64::from(intent.state == ArtifactCommitIntentState::Authorized);
+    if intent.intent_epoch != pre_journal_epoch {
+        return Err(VoomError::database(format!(
+            "receiptless intent {intent_id} has epoch {} instead of {pre_journal_epoch}",
+            intent.intent_epoch
+        )));
+    }
+    if location.retired_at.is_none() && location.epoch != intent.staging_location_epoch {
+        return Err(VoomError::Conflict(format!(
+            "intent {intent_id} staging location epoch changed"
+        )));
+    }
+    if location.retired_at.is_some() {
+        guard_retired_staging_in_tx(&mut tx, &intent, &prepared_address).await?;
+    }
+    let now = cp.clock().now();
+    cp.artifact_commit_intents
+        .mark_aborted_in_tx(&mut tx, intent_id, now)
+        .await?;
+    let failed = cp.artifacts.mark_commit_failed_in_tx(&mut tx, record.id, ArtifactCommitFailure {
+        failure_class: FailureClass::CommitFailure,
+        error_code: ErrorCode::CommitFailure,
+        message: format!("operator abandoned receiptless commit intent {intent_id}; no successor prepared"),
+        finished_at: now,
+    }).await?;
+    if location.retired_at.is_none() {
+        cp.identity
+            .retire_file_location_in_tx(&mut tx, location.id, now, intent.staging_location_epoch)
+            .await?;
+    }
+    commit_tx(tx).await?;
+    Ok(super::finalize::report_from_record(
+        &failed,
+        std::path::Path::new(&failed.target_path),
+        None,
+    ))
+}
+
+fn validate_abort_staging(
+    record: &ArtifactCommitRecord,
+    intent: &ArtifactCommitIntent,
+    location: &voom_store::repo::media::identity::FileLocation,
+) -> Result<(voom_core::StorageRootId, voom_core::ProviderRelativeLocator), VoomError> {
+    let address = &record.report["staging_rooted_address"];
+    let root = address["storage_root_id"]
+        .as_u64()
+        .filter(|id| *id > 0 && i64::try_from(*id).is_ok())
+        .ok_or_else(|| VoomError::database("abort prepared staging root invalid".to_owned()))?;
+    let locator = address["provider_relative_locator"]
+        .as_str()
+        .ok_or_else(|| VoomError::database("abort prepared staging locator missing".to_owned()))?;
+    let locator = voom_core::ProviderRelativeLocator::new(locator.to_owned())
+        .map_err(|error| VoomError::database_context("abort prepared staging locator", error))?;
+    let (actual_root, actual_locator) = location
+        .rooted_address()
+        .map_err(|error| VoomError::database_context("abort staging address", error))?;
+    if location.file_version_id != intent.source_file_version_id
+        || actual_root != voom_core::StorageRootId(root)
+        || actual_locator != &locator
+    {
+        return Err(VoomError::database(
+            "abort staging differs from prepared identity".to_owned(),
+        ));
+    }
+    if location.proof_kind.is_some() || location.proof_value.is_some() {
+        return Err(VoomError::database(format!(
+            "intent {} staging proof contradicts its proofless preparation",
+            intent.id
+        )));
+    }
+    if location.retired_at.is_some() && location.epoch <= intent.staging_location_epoch {
+        return Err(VoomError::database(format!(
+            "intent {} retired staging epoch did not advance",
+            intent.id
+        )));
+    }
+    // Direct retirement advances only the epoch; an address update also
+    // advances it before retirement and may legitimately change observation time.
+    let unchanged_observation_epoch = intent
+        .staging_location_epoch
+        .checked_add(u64::from(location.retired_at.is_some()));
+    if Some(location.epoch) == unchanged_observation_epoch
+        && location.observed_at != intent.requested_at
+    {
+        return Err(VoomError::database(format!(
+            "intent {} staging observation differs from its preparation",
+            intent.id
+        )));
+    }
+    Ok((voom_core::StorageRootId(root), locator))
+}
+
+async fn guard_retired_staging_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    intent: &ArtifactCommitIntent,
+    prepared_address: &(voom_core::StorageRootId, voom_core::ProviderRelativeLocator),
+) -> Result<(), VoomError> {
+    let live =
+        voom_store::repo::media::identity::SqliteIdentityRepo::find_live_file_location_at_in_tx(
+            tx,
+            prepared_address.0,
+            &prepared_address.1,
+        )
+        .await?;
+    if live.is_some_and(|live| live.file_version_id == intent.source_file_version_id) {
+        return Err(VoomError::database(format!(
+            "intent {} retired staging pin has a live replacement at its prepared address",
+            intent.id
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn recover_commit(
     cp: &ControlPlane,
     artifact_handle_id: voom_core::ArtifactHandleId,

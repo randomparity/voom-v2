@@ -159,3 +159,47 @@ fn scan_parse_contract_is_root_plus_optional_no_wait() {
         "Scan { root: 7, no_wait: true }"
     );
 }
+
+#[test]
+fn abort_intent_selects_a_named_generation_without_changing_normal_recovery() {
+    assert_eq!(
+        parsed_command(&[
+            "voom",
+            "artifact",
+            "recover-commit",
+            "--artifact-handle-id",
+            "3"
+        ]),
+        "Artifact(RecoverCommit { artifact_handle_id: 3, abort_intent: None })"
+    );
+    for id in [7, i64::MAX.unsigned_abs()] {
+        assert_eq!(
+            parsed_command(&[
+                "voom",
+                "artifact",
+                "recover-commit",
+                "--artifact-handle-id",
+                "3",
+                "--abort-intent",
+                &id.to_string()
+            ]),
+            format!(
+                "Artifact(RecoverCommit {{ artifact_handle_id: 3, abort_intent: Some({id}) }})"
+            )
+        );
+    }
+    for invalid in ["invalid", "9223372036854775808"] {
+        assert!(
+            Cli::try_parse_from([
+                "voom",
+                "artifact",
+                "recover-commit",
+                "--artifact-handle-id",
+                "3",
+                "--abort-intent",
+                invalid
+            ])
+            .is_err()
+        );
+    }
+}
