@@ -188,7 +188,12 @@ async fn probe_child_receives_only_its_explicit_ffprobe_dependency() {
     assert!(!record.env.contains_key("VOOM_FFMPEG_BIN"));
     assert!(!record.env.contains_key("VOOM_NVIDIA_SMI_BIN"));
     assert!(!record.env.contains_key("PATH"));
-    assert_eq!(record.env.len(), 5, "unexpected child environment size");
+    assert_eq!(
+        record.env.get(FFPROBE_PROFILE_ENV).map(String::as_str),
+        Some("native")
+    );
+    assert!(!record.env.contains_key(FFMPEG_PROFILE_ENV));
+    assert_eq!(record.env.len(), 6, "unexpected child environment size");
 
     supervisor.shutdown_all(children).await.unwrap();
     server.stop().await;
@@ -215,6 +220,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
         ffmpeg_bin: Some(fixture.write_dependency("ffmpeg")),
         ffprobe_bin: Some(fixture.write_dependency("ffprobe")),
         nvidia_smi_bin: Some(fixture.write_dependency("nvidia-smi")),
+        ..WorkerDependencyPaths::default()
     };
     let supervisor = ChildSupervisor::with_timeouts(
         Duration::from_secs(1),
@@ -885,4 +891,61 @@ async fn a_child_that_cannot_be_reaped_is_abandoned_at_the_bound() {
         error.to_string().contains("reap after kill"),
         "error must name the unreaped child: {error}"
     );
+}
+
+#[tokio::test]
+async fn mixed_workers_receive_independent_explicit_profiles() {
+    use voom_worker_protocol::startup::MediaToolProfile;
+    let native_credentials = credentials(71, 1, "native-profile-secret");
+    let container_credentials = credentials(72, 1, "container-profile-secret");
+    let native_server = identity_server(native_credentials.clone()).await;
+    let container_server = identity_server(container_credentials.clone()).await;
+    let native = NativeChildFixture::new(native_server.bound());
+    let container = NativeChildFixture::new(container_server.bound());
+    let native_spec = native.spec_for(
+        "native-probe",
+        native_credentials,
+        &[],
+        vec![OperationKind::ProbeFile],
+        WorkerDependencyPaths {
+            ffprobe_bin: Some(native.write_dependency("ffprobe")),
+            ..WorkerDependencyPaths::default()
+        },
+    );
+    let container_spec = container.spec_for(
+        "container-probe",
+        container_credentials,
+        &[],
+        vec![OperationKind::ProbeFile],
+        WorkerDependencyPaths {
+            ffprobe_bin: Some(container.write_dependency("ffprobe")),
+            ffprobe_profile: MediaToolProfile::Container,
+            ..WorkerDependencyPaths::default()
+        },
+    );
+    assert_eq!(
+        StartupDeadline::BackendSpecific.timeout_for(&native_spec),
+        STARTUP_TIMEOUT
+    );
+    assert_eq!(
+        StartupDeadline::BackendSpecific.timeout_for(&container_spec),
+        Duration::from_secs(95)
+    );
+    let supervisor = ChildSupervisor::new(Duration::from_millis(200), Duration::from_secs(1));
+    let children = supervisor
+        .start_all(vec![native_spec, container_spec])
+        .await
+        .unwrap();
+    for (fixture, expected) in [(&native, "native"), (&container, "container")] {
+        let environment = fixture.record().env;
+        assert_eq!(
+            environment.get(FFPROBE_PROFILE_ENV).map(String::as_str),
+            Some(expected)
+        );
+        assert!(!environment.contains_key(FFMPEG_PROFILE_ENV));
+        assert_eq!(environment.len(), 6);
+    }
+    supervisor.shutdown_all(children).await.unwrap();
+    native_server.stop().await;
+    container_server.stop().await;
 }

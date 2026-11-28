@@ -786,3 +786,79 @@ async fn retire_unless_peer_retired_surfaces_a_conflict_on_a_live_row() {
         WorkerStatus::Registered
     );
 }
+
+#[tokio::test]
+async fn invalid_local_media_profile_precedes_self_heal_and_registration() {
+    const CHILD: &str = "VOOM_TEST_LOCAL_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for scenario in ["invalid", "inherited-accelerator"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+            .args(["--exact", "local_worker::tests::invalid_local_media_profile_precedes_self_heal_and_registration", "--nocapture"])
+            .env(CHILD, scenario).env("VOOM_FFMPEG_PROFILE", "invalid").env("VOOM_FFPROBE_PROFILE", "native")
+            .env_remove("VOOM_NVIDIA_DEVICE").env_remove("VOOM_VAAPI_DEVICE").env_remove("VOOM_VIDEOTOOLBOX_RESOURCE_ID");
+            if scenario == "inherited-accelerator" {
+                command
+                    .env("VOOM_FFMPEG_PROFILE", "native")
+                    .env("VOOM_FFPROBE_PROFILE", "container")
+                    .env(
+                        "VOOM_NVIDIA_DEVICE",
+                        "GPU-00000000-0000-0000-0000-000000000001",
+                    );
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "isolated profile regression failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+    let (cp, _tmp) = crate::cases::cp().await;
+    let stale = register_local_row(
+        &cp,
+        LocalWorkerKind::Ffmpeg,
+        cp.clock().now(),
+        Some(closed_endpoint()),
+    )
+    .await;
+    let result = cp.start_local_worker(LocalWorkerKind::Ffmpeg).await;
+    assert!(
+        matches!(result, Err(ref error) if error.error_code() == voom_core::ErrorCode::ConfigInvalid),
+        "selector must be rejected as configuration before starting a worker"
+    );
+    assert_ne!(
+        worker_status(&cp, stale.id).await,
+        WorkerStatus::Retired,
+        "invalid configuration must leave a stale predecessor untouched"
+    );
+    assert_eq!(
+        super::read_local_media_profiles(LocalWorkerKind::Mkvtoolnix).unwrap(),
+        (
+            voom_worker_protocol::startup::MediaToolProfile::Native,
+            voom_worker_protocol::startup::MediaToolProfile::Native
+        )
+    );
+    let profiles = (
+        voom_worker_protocol::startup::MediaToolProfile::Container,
+        voom_worker_protocol::startup::MediaToolProfile::Native,
+    );
+    assert_eq!(
+        super::local_startup_timeout(LocalWorkerKind::Ffmpeg, profiles, None),
+        Duration::from_secs(380)
+    );
+    let mut command = crate::worker_process::WorkerCommand::new("/bin/sh");
+    command.args = vec![
+        "-c".into(),
+        r#"printf '%s\n%s\n' "$VOOM_FFMPEG_PROFILE" "$VOOM_FFPROBE_PROFILE""#.into(),
+    ];
+    super::configure_local_media_profiles(&mut command, profiles);
+    let child = super::spawn_worker(command, WorkerId(77), "profile-fixture-secret", None).unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "container\nnative\n"
+    );
+}

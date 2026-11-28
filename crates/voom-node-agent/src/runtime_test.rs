@@ -633,6 +633,60 @@ async fn max_parallel_reserves_before_acquire_and_never_over_acquires() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn mixed_media_startup_queues_stop_until_both_children_are_ready() {
+    use voom_worker_protocol::startup::MediaToolProfile;
+
+    let native = ProcessWorkerFixture::new();
+    let container = ProcessWorkerFixture::new();
+    let mut native_worker = native.worker(1);
+    native_worker.dependencies.ffprobe_bin = Some(PathBuf::from("/bin/true"));
+    let mut container_worker = container.worker(1);
+    container_worker.name = "container-probe".to_owned();
+    container_worker.dependencies.ffprobe_bin = Some(PathBuf::from("/bin/true"));
+    container_worker.dependencies.ffprobe_profile = MediaToolProfile::Container;
+    let mut config = loaded_config_with_worker(native_worker);
+    config.config.workers.push(container_worker);
+    let control = Arc::new(FakeControlPlane::default());
+    let runtime = AgentRuntime::with_client(config, control.clone());
+    let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+    let mut running = tokio::spawn(async move { runtime.run_with_shutdowns(signal_rx).await });
+    wait_for_process_starts(&native, 1).await;
+    wait_for_process_starts(&container, 1).await;
+    signal_tx.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut running)
+            .await
+            .is_err(),
+        "initial stop must remain queued while either child is starting"
+    );
+    assert!(native.process_is_alive() && container.process_is_alive());
+    assert_eq!(control.deactivate_started_count.load(Ordering::SeqCst), 0);
+    let native_server = native.start_pending_server().await;
+    let container_server = container.start_pending_server_with_id(WorkerId(15)).await;
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        control
+            .events
+            .lock()
+            .await
+            .iter()
+            .filter(|event| event.as_str() == "readiness:ready")
+            .count(),
+        2
+    );
+    assert_eq!(control.deactivate_started_count.load(Ordering::SeqCst), 1);
+    assert!(native.has_exited() && container.has_exited());
+    assert!(!native.process_is_alive() && !container.process_is_alive());
+    native_server.stop().await;
+    container_server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn child_crash_restarts_only_after_every_held_lease_settles() {
     let fixture = ProcessWorkerFixture::new();
     let control = Arc::new(FakeControlPlane::default());
@@ -1576,11 +1630,14 @@ impl ControlPlaneApi for FakeControlPlane {
             node_epoch: 1,
             incarnation_id,
             heartbeat_ttl_seconds: 6,
-            workers: vec![ActivatedWorker {
-                logical_name: "echo".to_owned(),
-                worker_id: WorkerId(14),
-                worker_epoch: 1,
-            }],
+            workers: (14..)
+                .zip(body["workers"].as_array().unwrap())
+                .map(|(id, worker)| ActivatedWorker {
+                    logical_name: worker["logical_name"].as_str().unwrap().to_owned(),
+                    worker_id: WorkerId(id),
+                    worker_epoch: 1,
+                })
+                .collect(),
         })
     }
 
@@ -1999,6 +2056,10 @@ printf 'exited\n' > "$4"
     }
 
     async fn start_pending_server(&self) -> PendingWorkerServer {
+        self.start_pending_server_with_id(WorkerId(14)).await
+    }
+
+    async fn start_pending_server_with_id(&self, worker_id: WorkerId) -> PendingWorkerServer {
         let secret = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(secret) = std::fs::read_to_string(&self.secret) {
@@ -2020,7 +2081,7 @@ printf 'exited\n' > "$4"
         });
         let running = HttpServer::new(
             WorkerCredentials {
-                worker_id: WorkerId(14),
+                worker_id,
                 worker_epoch: 1,
                 secret: SecretString::from(secret),
             },

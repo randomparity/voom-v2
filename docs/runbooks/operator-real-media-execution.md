@@ -721,3 +721,9 @@ terminating envelope. This contract is enforced end-to-end by
 For opt-in PCM16/24 in Matroska, build and configure the paired
 [container FFmpeg tools](../../containers/ffmpeg/README.md). The storage-owning
 worker runs the containers; source/staging roots stay on that owner.
+
+Container launchers also need explicit per-worker `dependencies.ffmpeg_profile`
+and `dependencies.ffprobe_profile` values of `container`. Both default to `native`,
+so native and container workers can share one node. Direct/local worker invocations
+select the equivalent `VOOM_FFMPEG_PROFILE` and `VOOM_FFPROBE_PROFILE` overrides.
+See the container tools guide for the mixed-tool readiness bounds and downgrade steps.
