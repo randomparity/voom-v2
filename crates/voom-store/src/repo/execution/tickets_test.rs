@@ -218,6 +218,180 @@ async fn create_starts_in_pending_state() {
 }
 
 #[tokio::test]
+async fn offset_eligibility_fractional_deadlines_use_ceiling_and_preserve_leap_seconds() {
+    let fixture = ticket_fixture().await;
+    let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
+    for (stored, deadline) in [
+        ("1970-01-01T05:00.33+05:00", "1970-01-01T00:00:19.8Z"),
+        ("1970-01-01T05,0055+05:00", "1970-01-01T00:00:19.8Z"),
+        (
+            "1970-01-01T00:00:00.0000000004Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ),
+        (
+            "1970-01-01T00:00.00000000001Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ),
+        ("2016-12-31T23:59:60.25Z", "2016-12-31T23:59:59.999999999Z"),
+        (
+            "9999-12-31T23:59.999999999999+01:00",
+            "9999-12-31T23:00:00Z",
+        ),
+        ("9999-12-31T22:59.999999999999Z", "9999-12-31T23:00:00Z"),
+        (
+            "9999-12-31T23:59.999999999999-01:00",
+            "9999-12-31T23:00:00-02:00",
+        ),
+    ] {
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(stored)
+            .bind(i64::try_from(ticket.id.0).unwrap())
+            .execute(&fixture.repo.pool)
+            .await
+            .unwrap();
+        let deadline = parse_iso8601(deadline).unwrap();
+        assert!(
+            fixture
+                .repo
+                .next_ready_for_operations(
+                    &[ticket_op("transcode_video")],
+                    deadline - Duration::nanoseconds(1)
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "early: {stored}"
+        );
+        let selected = fixture
+            .repo
+            .next_ready_for_operations(&[ticket_op("transcode_video")], deadline)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.id, ticket.id, "due: {stored}");
+        assert_eq!(selected.next_eligible_at, deadline, "decoded: {stored}");
+    }
+}
+
+#[tokio::test]
+async fn offset_eligibility_readers_preserve_invalid_clock_errors() {
+    let fixture = ticket_fixture().await;
+    let job = SqliteJobRepo::new(fixture.repo.pool.clone())
+        .create(sample_job())
+        .await
+        .unwrap();
+    let now = fixture
+        .now
+        .to_offset(time::UtcOffset::from_hms(0, 0, 1).unwrap());
+    assert!(matches!(
+        fixture
+            .repo
+            .next_ready_for_operations(&[ticket_op("transcode_video")], now)
+            .await,
+        Err(VoomError::Internal(_))
+    ));
+    assert!(matches!(
+        fixture
+            .repo
+            .ready_workflow_tickets(job.id, "wf", now, 0)
+            .await,
+        Err(VoomError::Internal(_))
+    ));
+    assert!(matches!(
+        fixture.repo.retry_eligible_at(job.id, "wf", now).await,
+        Err(VoomError::Internal(_))
+    ));
+}
+
+#[tokio::test]
+async fn offset_eligibility_rejects_genuinely_out_of_range_storage() {
+    let fixture = ticket_fixture().await;
+    let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
+    sqlx::query("UPDATE tickets SET next_eligible_at = '+010000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(i64::try_from(ticket.id.0).unwrap())
+        .execute(&fixture.repo.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.repo.get(ticket.id).await,
+        Err(VoomError::Database { .. })
+    ));
+}
+
+#[tokio::test]
+async fn offset_eligibility_local_selection_applies_limit_after_filtering() {
+    let fixture = ticket_fixture().await;
+    let job = SqliteJobRepo::new(fixture.repo.pool.clone())
+        .create(sample_job())
+        .await
+        .unwrap();
+    let due =
+        create_workflow_ticket(&fixture.repo, job.id, "wf", "a", "due", TicketState::Ready).await;
+    let future = create_workflow_ticket(
+        &fixture.repo,
+        job.id,
+        "wf",
+        "b",
+        "future",
+        TicketState::Ready,
+    )
+    .await;
+    sqlx::query("UPDATE tickets SET next_eligible_at = '1969-12-31T21:00:00.000000001-03:00', priority = 100 WHERE id = ?")
+        .bind(i64::try_from(future.id.0).unwrap()).execute(&fixture.repo.pool).await.unwrap();
+    let selected = fixture
+        .repo
+        .ready_workflow_tickets(job.id, "wf", OffsetDateTime::UNIX_EPOCH, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        selected.iter().map(|ticket| ticket.id).collect::<Vec<_>>(),
+        vec![due.id]
+    );
+    assert_eq!(
+        fixture
+            .repo
+            .retry_eligible_at(job.id, "wf", OffsetDateTime::UNIX_EPOCH)
+            .await
+            .unwrap(),
+        Some(OffsetDateTime::UNIX_EPOCH + Duration::nanoseconds(1))
+    );
+}
+
+#[tokio::test]
+async fn offset_eligibility_pre_lease_retry_accepts_due_positive_offset() {
+    let fixture = ticket_fixture().await;
+    let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
+    sqlx::query("UPDATE tickets SET next_eligible_at = '1970-01-01T05:00:30+05:00' WHERE id = ?")
+        .bind(i64::try_from(ticket.id.0).unwrap())
+        .execute(&fixture.repo.pool)
+        .await
+        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(&fixture.repo.pool, "test: offset retry")
+        .await
+        .unwrap();
+    let retry = fixture
+        .repo
+        .transition_ready_before_lease_failure_in_tx(
+            &mut tx,
+            ticket.id,
+            0,
+            1,
+            PreLeaseFailureTransition::RetryAt(fixture.now + Duration::seconds(10)),
+            fixture.now,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(retry.state, TicketState::Ready);
+    assert_eq!(retry.attempt, 1);
+    let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(&fixture.repo.pool)
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+}
+
+#[tokio::test]
 async fn offset_eligibility_candidates_preserve_exact_instant_boundaries() {
     let fixture = ticket_fixture().await;
     let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;

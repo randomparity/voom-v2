@@ -412,6 +412,7 @@ impl SqliteLeaseRepo {
             )));
         }
         let operation = normalized.matching_token();
+        let now_str = iso8601(input.now)?;
         // The ticket was decoded inside this transaction; compare the instant
         // here rather than comparing its persisted offset text in the update.
         if ticket.next_eligible_at > input.now {
@@ -419,7 +420,6 @@ impl SqliteLeaseRepo {
                 ticket_id: input.ticket_id,
             });
         }
-        let now_str = iso8601(input.now)?;
         let res = sqlx::query(
             "UPDATE tickets \
              SET state = 'leased', state_changed_at = ?, attempt = attempt + 1, \
