@@ -1,0 +1,110 @@
+# Container worker budgets implementation plan
+
+Expected implementation size: 450–950 changed lines (L).
+Authority: #907 WORK:SCOPE q907-a5edf49d; operator decision: “Use per-worker configuration so one node can mix native and container workers”.
+BASE_BRANCH: main; branch: feat/container-worker-budgets-907. Guardrails: focused cargo tests,
+`just acceptance-bootstrap-selftest`, `just container-unit-check`, `just fmt`, `just lint`,
+`just check-adr-index`, required precommit hooks and final `just ci`.
+No deferrals. No new retries. No migrations or manifest edits.
+
+## Task 1 — shared selected launcher budgets
+
+Files: worker-protocol `src/startup.rs`, `src/startup_test.rs`.
+Interfaces: new `MediaToolProfile` (Default, Deserialize, Copy, Eq), `as_str(self)`,
+`from_env(name: &'static str) -> Result<Self, WorkerStartupError>`,
+`command_timeout(self, native: Duration) -> Duration`; shared `CONTAINER_MEDIA_COMMAND_TIMEOUT`;
+`ffmpeg_startup_timeout(ffmpeg: MediaToolProfile, ffprobe: MediaToolProfile, native: Duration) -> Duration`;
+`ffprobe_startup_timeout(profile: MediaToolProfile, native: Duration) -> Duration`.
+Consumers use `voom_worker_protocol::startup` without new crate dependencies or root exports.
+Verification: Mode: focused-test. `startup_test.rs` parsing/default/native/mixed budget cases;
+red: old code lacks profile policy and cannot enclose the launcher bound;
+green: `cargo test -p voom-worker-protocol --lib startup`.
+Implementation:
+```rust
+pub const CONTAINER_MEDIA_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaToolProfile { #[default] Native, Container }
+// Native maps to caller's existing bound; Container maps to 90 seconds.
+// FFmpeg readiness = 4*selected FFmpeg preflight + selected ffprobe preflight + 5s
+// only if either tool is container; both-native returns the caller's native bound.
+// ffprobe readiness = selected version probe + 5s for container, native otherwise.
+```
+Keep the original exported ffprobe native constants intact. Invalid/non-Unicode selectors
+return WorkerStartupError with the variable name and actionable native/container vocabulary.
+
+## Task 2 — workers consume selected bounds and preserve failures
+
+Files: ffmpeg-worker `src/preflight.rs`, `src/preflight_test.rs` and preflight/process.rs/tests;
+ffprobe-worker `src/ffprobe.rs`, `src/ffprobe_test.rs`.
+Interfaces: task 1 policy; existing `FfprobeConfig::from_process_env/from_env_pairs` and
+`preflight_with_paths` public signatures remain. FfprobeConfig stores the selected execution
+bound. Preflight's five commands receive selected per-tool timeouts via command_output_within;
+accelerator-specific command_output keeps the original 15-second bound.
+Verification: Mode: focused-test. ffmpeg optional-help timeout returns an error naming
+`muxer=matroska`; successful help missing the option returns pcm_wavex=false; native exit
+failure keeps its warning. ffprobe env-pairs select native/container version and probe limits.
+Red: a timed-out help command returns a ready capability report; green:
+`cargo test -p voom-ffmpeg-worker --lib preflight` and
+`cargo test -p voom-ffprobe-worker --lib ffprobe`.
+Implementation: introduce a private preflight runner accepting the two explicit command
+Durations so a real shell fixture can time out at milliseconds in a test, while the public
+entry point supplies the selected profile policy. Inspect the raw optional-help I/O error
+before command_text loses its kind; propagate TimedOut and container failure, retain the
+native non-timeout warning fallback. Reject container+accelerator before probing hardware.
+In FfprobeConfig, parse both bin and profile from provided pairs without reading ambient
+state, then supply profile.command_timeout(FFPROBE_VERSION_TIMEOUT) to version detection and
+profile.command_timeout(30s) to run_ffprobe_json. Existing timeout diagnostics keep their labels.
+
+## Task 3 — carry typed profiles through node and local startup
+
+Files: node-agent `src/config.rs`, `src/config_test.rs`, `src/child.rs`, `src/child_test.rs`,
+and immediate test fixture constructors that need default fields; control-plane
+`src/local_worker.rs` and its sibling tests.
+Interfaces: WorkerDependencyPaths adds default-native `ffmpeg_profile`, `ffprobe_profile`;
+ChildSpec already owns WorkerDependencyPaths and remains the typed transport. No intermediate
+primitive profile reconstruction. Local startup captures task 1 profiles before registration
+and carries them to spawn and finish_startup.
+Verification: Mode: focused-test. Parse default, mixed and invalid dependency profiles;
+reject container without path and container+accelerator; spawn two real test children whose
+returned observation proves native/container selectors are independent across env_clear.
+Check selected startup helpers with native accelerator contracts unchanged. Red: parsed
+profile fields rejected or child sees no selector; green:
+`cargo test -p voom-node-agent --lib` and
+`cargo test -p voom-control-plane --lib local_worker`.
+Implementation: use profile.as_str() for the two explicit child env entries; choose FFmpeg
+readiness when ffmpeg_bin exists, ffprobe readiness when only ffprobe_bin exists; unrelated
+workers retain STARTUP_TIMEOUT. Add profile validation beside validate_dependency_path.
+For local FFmpeg launch, read only the two narrow selectors, reject container acceleration,
+then override inherited selector values explicitly on WorkerCommand before spawning and
+select the captured readiness duration. Generic bundled artifact verification remains 5s.
+
+## Task 4 — align harness callers and document the contract
+
+Files: scripts/acceptance-bootstrap.py and its selftest, scripts/issue-786-copied-audio-regression.py,
+CLI tests/support/real_owner_audio.py, node-agent tests/container_audio.rs, test-support
+src/launcher.rs and launcher_test.rs, containers/ffmpeg/README.md and runtime_test.py as needed,
+operator runbook, ADR0137 and its index row.
+Interfaces: parser flags `--ffmpeg-profile`, `--ffprobe-profile` with native/container choices,
+`--execution-timeout` (positive finite bounded seconds; default900) for scan/compliance execute.
+Verification: Mode: focused-test. Bootstrap mocked subprocess asserts admin60 and selected
+execution900; TOML parser asserts per-worker dependency profile assignment; short-operation
+wait relationships compared against runtime.OPERATION_TIMEOUT/HARNESS_COMMAND_TIMEOUT;
+`just acceptance-bootstrap-selftest`, `just container-unit-check`,
+`cargo test -p voom-test-support --lib launcher`.
+Red: parser rejects new arguments, or execution still60; green: commands above pass.
+Implementation: emit profile fields only for a worker's present media dependencies; PCM
+callers explicitly request container ffprobe and their actual FFmpeg profile, including
+negative native cases. Test-support worker readiness adds margin beyond production455.
+Mode: task-test-not-applicable for prose: operator/ADR explanations have no executable reader
+of wording; executable contract proof comes from the tests above, no prose snapshots.
+Rollback: native is the default configuration, no DB state migration or launcher change.
+
+## Final verification and handoff
+
+Run focused evidence after each task, assembled relevant suites, then required hooks. Run
+fresh independent whole-branch review with frozen failure model, disposition findings, run
+security review because configuration parsing and child environment boundaries change,
+simplify and verify the final candidate with `just ci`. Preserve every review disposition.
+Create a PR with Closes #907, drive exact-head CI green, publish required review annotation,
+then report MERGE-READY without merging or deleting the worktree.
