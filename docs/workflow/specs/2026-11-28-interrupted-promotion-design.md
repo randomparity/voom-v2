@@ -30,8 +30,13 @@ strictly new-leaf. Keep root availability, owner, library, and containment check
 Reconstruct sidecar source layout from the earliest version's immutable commit
 evidence. Validate its rooted target and display-path consistency, then anchor
 its relative suffix at the canonical registered root; configured aliases and `..`
-spellings must not change layout. Compute common source/auxiliary directories from the full scoped tip set before
+spellings must not change layout. Do not inspect the vacated leaf: it may now name
+an unrelated directory. Actual source and destination byte paths retain their guards. Compute common source/auxiliary directories from the full scoped tip set before
 skipping already placed locations; a sibling's repoint cannot change retry layout.
+An auxiliary source contributes only when it belongs to that artifact's own
+working directory. For an already-placed tip, reconstruct its working-directory
+association from its own immutable terminal commit target. A primary original
+under a different operation cannot change first-pass sidecar destinations.
 Immutable reconstruction belongs only to first-version locations produced by the
 current scoped promotion batch; an input sidecar born in an earlier workflow
 keeps its current location even while promoting a later derived result. Ordinary
@@ -40,6 +45,9 @@ rooted location and strict existing-file checks; they do not consult its former
 staging root. Within the batch, scanned originals retain strict validation too.
 Only a recordless original that is itself the matched promotion candidate may
 reuse its already validated optional source path before destination identity proof.
+When no scoped tip still matches a working directory, validate the current placed
+files and retain skip diagnostics, then return without reconstructing historical
+layout. Such a completed batch does not depend on its former staging root.
 The reconstructed paths drive lexical layout only, never byte access. A pre-upgrade retry could already
 have published under its reduced remaining-tip layout. Historical recovery checks
 exactly two derived candidates: the stable full-scope layout and the legacy

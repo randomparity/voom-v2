@@ -1088,12 +1088,8 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
         tokio::fs::create_dir_all(working.join("two"))
             .await
             .unwrap();
-        let first = committed_result(
-            &cp,
-            &working.join("one/a.mka"),
-            CommitPlacementIntent::Staged,
-        )
-        .await;
+        let first_path = working.join("one/a.mka");
+        let first = committed_result(&cp, &first_path, CommitPlacementIntent::Staged).await;
         let source = working.join("two/b.mka");
         let second = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
         sqlx::query(&format!("CREATE TRIGGER test_refuse_second BEFORE UPDATE OF placement_state ON artifact_commit_records WHEN NEW.placement_state = 'placed' AND NEW.result_file_location_id = {} BEGIN SELECT RAISE(ABORT, 'test refuses second'); END", second.location_id.0))
@@ -1110,6 +1106,7 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
             .await
             .unwrap_err();
         assert!(output.join("one/a.mka").exists());
+        tokio::fs::create_dir(&first_path).await.unwrap();
         let dest = output.join("two/b.mka");
         assert!(dest.exists());
         if historical && source.exists() {
@@ -1132,6 +1129,10 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
         );
         assert_eq!(tokio::fs::read(dest).await.unwrap(), b"terminal bytes");
         assert!(!source.exists());
+        assert!(
+            first_path.is_dir(),
+            "immutable layout must preserve a vacated name reused as a directory"
+        );
     }
 }
 
@@ -1789,6 +1790,15 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
         Some(output.join("out.mka")),
         "a placed sidecar must remain selectable after its former staging root retires"
     );
+    let resumed = PromotionPlan {
+        pairs: vec![crate::cases::policy::compliance::PromotionPair {
+            working_dir: working.clone(),
+            output_dir: output.clone(),
+        }],
+    };
+    cp.promote_terminal_artifacts(&resumed, &[artifact.location_id], tmp.path(), None)
+        .await
+        .unwrap();
     let next_working = tmp.path().join("next-working");
     tokio::fs::create_dir(&next_working).await.unwrap();
     let next = derived_result(&cp, &artifact, &next_working.join("next.mka")).await;
@@ -1827,4 +1837,90 @@ async fn ordinary_promotion_layout_refuses_a_missing_scanned_original_with_a_liv
         "the derived tip must not hide loss of the scanned original"
     );
     assert!(!tmp.path().join("output/derived.mkv").exists());
+}
+
+#[tokio::test]
+async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candidate_agreement() {
+    use crate::cases::policy::compliance::PromotionPair;
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    for historical in [false, true] {
+        let (cp, _db, tmp) = placement_fixture().await;
+        let committed = tmp.path().join(".committed");
+        let transcode = committed.join("transcode");
+        let remux = committed.join("remux");
+        let audio = committed.join("audio");
+        for dir in [&transcode, &remux, &audio.join("lang")] {
+            tokio::fs::create_dir_all(dir).await.unwrap();
+        }
+        let input = recordless_result(&cp, &transcode.join("input.mkv")).await;
+        let primary_path = remux.join("video.mkv");
+        let primary = derived_result(&cp, &input, &primary_path).await;
+        let audio_path = audio.join("lang/sound.mka");
+        let sidecar = committed_result(&cp, &audio_path, CommitPlacementIntent::Staged).await;
+        let output = tmp.path().join("mixed-output");
+        let unrelated = output.join("audio/lang/sound.mka");
+        if historical {
+            tokio::fs::create_dir_all(unrelated.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::rename(&primary_path, output.join("video.mkv"))
+                .await
+                .unwrap();
+            tokio::fs::rename(&audio_path, output.join("sound.mka"))
+                .await
+                .unwrap();
+            // This copy is outside the two equal base-layout candidates. If the
+            // full-scope layout drifts, it becomes a false ambiguity instead.
+            write(&unrelated, b"terminal bytes").await;
+        }
+        let plan = PromotionPlan {
+            pairs: vec![
+                PromotionPair {
+                    working_dir: transcode.clone(),
+                    output_dir: output.clone(),
+                },
+                PromotionPair {
+                    working_dir: remux,
+                    output_dir: output.clone(),
+                },
+                PromotionPair {
+                    working_dir: audio,
+                    output_dir: output.clone(),
+                },
+            ],
+        };
+        cp.promote_terminal_artifacts(
+            &plan,
+            &[primary.location_id, sidecar.location_id],
+            &transcode,
+            Some(&transcode),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tokio::fs::read(output.join("sound.mka")).await.unwrap(),
+            b"terminal bytes",
+            "a primary's original under another operation is not an auxiliary contributor"
+        );
+        assert_eq!(
+            locator_of(&cp, sidecar.location_id).await,
+            voom_store::test_support::test_relative_locator(
+                &output.join("sound.mka").display().to_string()
+            )
+            .as_str(),
+            "both historical candidates must agree on the base destination"
+        );
+        assert_eq!(
+            tokio::fs::read(output.join("video.mkv")).await.unwrap(),
+            b"terminal bytes"
+        );
+        if historical {
+            assert_eq!(tokio::fs::read(unrelated).await.unwrap(), b"terminal bytes");
+        } else {
+            assert!(
+                !unrelated.exists(),
+                "first-pass layout must match the pre-upgrade publisher"
+            );
+        }
+    }
 }

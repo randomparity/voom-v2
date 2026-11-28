@@ -264,7 +264,13 @@ pub(crate) async fn resolve_original_promotion_path(
     if original != normalize_promotion_path(&configured) && original != anchored {
         return Err(invalid());
     }
-    resolve_root_relative_promotion_path(cp, "workflow original promotion", root_id, &locator).await
+    require_contained(
+        "workflow original promotion",
+        root_id,
+        &canonical,
+        &anchored,
+    )?;
+    Ok(anchored)
 }
 
 /// Resolve a pre-promotion commit target inside the staging root that
