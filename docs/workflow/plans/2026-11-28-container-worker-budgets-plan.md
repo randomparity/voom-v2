@@ -1,6 +1,9 @@
 # Container worker budgets implementation plan
 
-Expected implementation size: 650–1200 changed lines (L).
+Expected implementation size: 1100–1700 changed lines (L).
+The original upper estimate undercounted expanded Rust formatting, fault-path regressions,
+and immediate strict fixture constructors. The observed implementation is about 1,400 changed
+lines across the same approved components; no scope or design denominator changes.
 Authority: #907 WORK:SCOPE q907-a5edf49d; operator decision: “Use per-worker configuration so one node can mix native and container workers”.
 BASE_BRANCH: main; branch: feat/container-worker-budgets-907. Guardrails: focused cargo tests,
 `just acceptance-bootstrap-selftest`, `just container-unit-check`, `just fmt`, `just lint`,
@@ -62,12 +65,22 @@ In FfprobeConfig, parse both bin and profile from provided pairs without reading
 state, then supply profile.command_timeout(FFPROBE_VERSION_TIMEOUT) to version detection and
 profile.command_timeout(30s) to run_ffprobe_json. Drain version stdout/stderr concurrently
 with child polling; detach drain threads on timeout, retain existing kill/reap diagnostics,
-and bound displayed exit diagnostics. Existing timeout diagnostics keep their labels.
+and bound retained bytes while continuing to drain: stdout prefix for version parsing and
+stderr tail for the final diagnostic, with a truncation marker. Accept a version token whose
+end is proven by retained whitespace or actual EOF; reject only a token whose end is unknown
+because truncation cuts it. Test both sides of the delimiter and retained size independently
+of verbose input size and preserve the final error. Add a zero-exit version helper whose
+descendant holds stderr past the injected deadline, asserting timeout before descendant exit.
+Existing timeout diagnostics keep their labels. The FFmpeg process helper also keeps the
+same absolute deadline through output EOF after child exit; a zero-exit muxer helper with a
+descendant-held pipe must yield its labeled timeout, not an empty success.
+Pin VOOM_FFPROBE_PROFILE=native in tests/probe_worker.rs delayed/hung native fixture and run
+that focused integration test from a parent configured with the container selector.
 
 ## Task 3 — carry typed profiles through node and local startup
 
 Files: node-agent `src/config.rs`, `src/config_test.rs`, `src/child.rs`, `src/child_test.rs`,
-`src/runtime.rs`, `src/runtime_test.rs`, and immediate fixture constructors that need default
+`src/runtime_test.rs` (production runtime unchanged), and immediate fixture constructors that need default
 fields; control-plane
 `src/local_worker.rs` and its sibling tests.
 Interfaces: WorkerDependencyPaths adds default-native `ffmpeg_profile`, `ffprobe_profile`;
@@ -80,8 +93,8 @@ returned observation proves native/container selectors are independent across en
 Check selected startup helpers with native accelerator contracts unchanged. Local capture
 tests verify invalid selectors leave stale rows untouched, captured mixed selectors override
 conflicting ambient values at spawn, and unrelated mkvtoolnix ignores media selectors.
-A real held initial startup receives a stop, reaps pending and started siblings, then calls
-normal deactivation before its short test stop bound. Red: parsed
+A real mixed native/container group receives a stop while held before readiness, preserves
+the queued signal, then completes startup and normal deactivation once released. Red: parsed
 profile fields rejected or child sees no selector; green:
 `cargo test -p voom-node-agent --lib` and
 `cargo test -p voom-control-plane --lib local_worker`.
@@ -89,19 +102,18 @@ Implementation: use profile.as_str() beside each present media dependency path o
 readiness when ffmpeg_bin exists, ffprobe readiness when only ffprobe_bin exists; unrelated
 workers retain STARTUP_TIMEOUT. Add profile validation beside validate_dependency_path.
 For local FFmpeg launch, read only the two narrow selectors, reject container acceleration,
-before recovery/self-heal. Then push captured typed profile strings into the production
+before recovery/self-heal. For container selection also reject an inherited NVIDIA, VAAPI
+or VideoToolbox device selector before recovery/self-heal; do not silently clear it. Test
+that public entry with no explicit accelerator argument and a stale predecessor. Then push
+captured typed profile strings into the production
 WorkerCommand.env vector before spawning (its fluent env builder is test-only), and
 select the captured readiness duration. Generic bundled artifact verification remains 5s.
-ChildSupervisor adds start_all_cancellable(specs, watch::Receiver<bool>) with the same
-Result<Vec<RunningChild>, ChildError> result as start_all. It joins cancelled launch tasks,
-uses existing reap_within on pending-child cancellation and shutdown_all for completed siblings.
-The runtime selects this only for a node with container-selected media, pins startup and
-races its first signal. On stop it broadcasts cancellation and calls a stop helper that
-stops the heartbeat and wraps startup cleanup, sibling shutdown and existing graceful
-deactivate_or_second_signal in run_shutdown_tail_within using the published tail budget.
-The helper is generic over the pending startup future so a stalled cleanup is injectable.
-ForceEnabled signal phase preserves second-signal handling. Ordinary all-native startup and
-failure ordering keep their original path. No change to launcher-owned setup/cleanup.
+Initial startup's published queued-signal behavior stays unchanged, including mixed nodes.
+No runtime production changes are authorized for cancellation. Extend the runtime fixture
+activation bindings and identity-server IDs so a real native/container child pair can be held
+before readiness, receive SIGTERM, then finish startup and normal deactivation in order.
+Document the container pre-readiness wait separately from the unchanged shutdown tail.
+
 
 ## Task 4 — align harness callers and document the contract
 
@@ -112,18 +124,27 @@ src/launcher.rs and launcher_test.rs, containers/ffmpeg/README.md and runtime_te
 operator runbook, ADR0137 and its index row.
 Interfaces: parser flags `--ffmpeg-profile`, `--ffprobe-profile` with native/container choices,
 `--execution-timeout` (positive finite bounded seconds) for waited scan/compliance execute.
-When omitted, default900 only for container-selected stacks and60 for native stacks;
+When omitted, default 900 only for container-selected stacks and 60 for native stacks;
 explicit overrides remain independent of profile.
-Verification: Mode: focused-test. Bootstrap mocked subprocess asserts admin60, native execution60 and container execution900; TOML parser asserts per-worker dependency profile assignment; short-operation
+Verification: Mode: focused-test. Bootstrap mocked subprocess asserts admin 60, native execution 60 and container execution 900; TOML parser asserts per-worker dependency profile assignment; short-operation
 wait relationships compared against runtime.OPERATION_TIMEOUT/HARNESS_COMMAND_TIMEOUT;
 `just acceptance-bootstrap-selftest`, `just container-unit-check`,
 `cargo test -p voom-test-support --lib launcher`.
 Clock-controlled tests preserve the native single startup phase and grant container
-readiness a full new phase after provisioning. The shell adapter keeps510 native; an
-explicit container invocation gets both maximum phases plus polling margin. Direct-runner tests
+readiness a full new phase after provisioning. The shell adapter keeps 510 native; an
+explicit container invocation gets both maximum phases plus polling margin. Cap container
+startup shutdown waits at a finite enclosing allowance: only a pre-ready container node gets
+max(configured startup phase, selected child readiness plus startup coordination) plus the
+existing 45-second shutdown tail. Keep native/ready nodes and API close at 45 seconds, then
+the existing forced-kill/reap path. Fake processes verify terminate/wait/escalation ordering.
+Match all unambiguous profile-flag abbreviations accepted by argparse, in split and equals
+forms with last-value precedence, without changing existing native option grammar. Exercise
+the real shell adapter's enclosing timer without launching a stack. Cap container
+startup subprocesses at the remaining phase time and reject a ready response crossing expiry;
+exercise both polls and the final receipt with the controlled clock. Direct-runner tests
 inspect the environment actually passed to exact Rust test executables under conflicting
 ambient profiles. Smoke subprocess spy proves fixture generation stays on the native tool.
-Red: parser rejects new arguments, or container execution still60; green: commands above pass.
+Red: parser rejects new arguments, or container execution still 60; green: commands above pass.
 Implementation: emit profile fields only for a worker's present media dependencies; PCM
 callers explicitly request container ffprobe and their actual FFmpeg profile, including
 negative native cases. Test-support worker readiness adds margin beyond production455.

@@ -21,7 +21,8 @@ ChildSpec retains these typed values through supervision. The node explicitly su
 `VOOM_FFMPEG_PROFILE` and `VOOM_FFPROBE_PROFILE` alongside the existing dependency paths,
 including explicit native values, only for present dependencies. Workers parse these narrow process-boundary selectors.
 Local control-plane FFmpeg startup parses the same selectors from its process environment,
-validates before recovery, self-heal or durable registration, and supplies the captured values explicitly to its child;
+validates before recovery, self-heal or durable registration, including a container profile
+conflicting with an inherited accelerator selector, and supplies the captured values explicitly to its child;
 this local entry point starts one worker per invocation. Non-media bundled processes retain
 their native startup bounds: the generic worker_process launch path currently serves only
 artifact verification, so it gains no unrelated container allowance.
@@ -35,12 +36,16 @@ Native supervisor defaults stay 10 seconds (node/local) and 5 seconds (generic b
 Existing NVIDIA/VAAPI/VideoToolbox contracts stay authoritative and unchanged.
 
 For optional Matroska help, an I/O timeout fails preflight with the complete command label
-and timeout. A container command failure also fails preflight, retaining launcher stderr.
+and timeout. The command deadline includes output EOF after direct-child exit; a descendant
+holding a pipe cannot turn an expired probe into a successful empty help response. A container command failure also fails preflight, retaining launcher stderr.
 A successful help response without the option means unsupported PCM. A native non-timeout
 failure retains its existing observable optional-capability fallback for compatibility.
 The standalone ffprobe version reader drains stdout/stderr while the child runs so verbose
-launcher diagnostics cannot fill a pipe and turn an exit into a false timeout. Error display
-is bounded; timeout still terminates/reaps the child and does not wait for descendant pipes.
+launcher diagnostics cannot fill a pipe and turn an exit into a false timeout. Retain only
+a bounded stdout prefix for the version line and a bounded stderr tail, marking truncation,
+while continuing to drain. The absolute version deadline also covers descendant-held EOF
+after a successful direct-child exit. Timeout still terminates/reaps the child and does not
+wait for descendant pipes.
 No retry is added; existing ETXTBSY handling is unchanged.
 
 Path-only FFmpeg preflight APIs retain native policy. Only the process-environment entry
@@ -59,24 +64,31 @@ separate startup-timeout phases (default
 500 seconds each, maximum 900 each). The second phase starts immediately before node launch,
 after checking that provisioning has not expired. The shell adapter encloses both maximum
 phases plus polling margin only for an explicit container invocation; native stacks retain
-the existing one-phase 500-second startup and 510-second adapter defaults. A controlled clock
+the existing one-phase 500-second startup and 510-second adapter defaults. The adapter recognizes
+every unambiguous profile-flag abbreviation accepted by argparse, including split and equals
+forms and last-value precedence; existing native argument grammar stays unchanged. A controlled clock
 test proves provisioning cannot spend the
-455-second all-container readiness allowance. Related
+455-second all-container readiness allowance. During container startup, administrative
+subprocesses receive at most the remaining phase time, and expiry is checked before accepting
+a ready receipt. Native polling behavior is retained. Related
 PCM callers select container profiles, including mixed native FFmpeg/container ffprobe cases.
 Test-support readiness receives coordination margin so it encloses production readiness.
 The direct container-worker-check runner also explicitly selects both installed profiles,
 overriding ambient values. Bootstrap smoke generates its fixture with host-native FFmpeg
 (native explicit overrides retained; container worker overrides use host PATH for fixtures).
 
-On a node with at least one container-selected media dependency, initial startup races
-pending child launches against shutdown. Native-only groups retain existing signal/failure
-ordering. A stop cancels pending
-startup, terminates/reaps those children, gracefully shuts down already started siblings,
-and invokes the existing normal deactivation path. Cancelled pending children use the
-existing bounded reap helper. The existing whole shutdown-tail backstop starts at the first
-stop and encloses pending cleanup, sibling shutdown and deactivation, including injected
-stalled cleanup. This direct startup dependency preserves
-the supported stop window while allowing long preflight; it does not change launcher cleanup.
+Initial-startup signal and failure ordering stays unchanged on native, container and mixed
+nodes. As documented in the node-agent runbook's Stop and upgrade section, a signal received
+while children start is queued until startup finishes. Container FFmpeg can take 455 seconds
+before readiness; that wait precedes the existing shutdown tail. The 45-second steady-state
+stop floor does not apply to this pre-readiness phase. Cleanup ownership remains unchanged.
+A bootstrap closing a pre-ready container node waits for its configured startup phase or
+selected child readiness plus startup coordination, whichever is longer, followed by the
+existing 45-second shutdown allowance before escalation. Native nodes, already-ready nodes
+and the API retain their existing 45-second close wait. This finite caller allowance covers
+healthy queued startup; it does not change node cancellation or guarantee cleanup under
+arbitrarily stalled infrastructure.
+A mixed-node test verifies that queued stop does not preempt native or container startup.
 
 ## Success
 
@@ -100,7 +112,8 @@ the supported stop window while allowing long preflight; it does not change laun
    A native non-timeout optional-help failure retains the existing warning/fallback contract.
 4. Covered elsewhere: launcher setup/cleanup and verify_pcm waits (#897/#908); NDJSON (#492);
    commit orchestration (#684); existing process drain/reap guards cover OS cleanup mechanics.
-   Initial-stop cancellation and node deactivation are explicitly covered by this change.
+   Initial startup retains the published queued-signal contract; its possible container wait
+   is documented rather than changing sibling lifecycle policy.
 
 ## Validation and rollback
 
@@ -108,8 +121,9 @@ Focused tests cover profile parsing/defaults, per-command and readiness arithmet
 bounds, mixed child environment propagation, invalid/accelerated config, muxer timeout versus
 unsupported output, ffprobe selected deadlines, bootstrap command waits and generated config.
 Run relevant crate tests, bootstrap/container selftests, required hooks, and `just ci`.
-Clock-controlled phase tests, a verbose failing version child and a held initial preflight
-stopped before readiness cover the identified degraded paths. No Docker engine is needed for these deterministic regressions; real container acceptance is
+Clock-controlled phase tests, descendant-held muxer output, a verbose failing version child,
+and a mixed-node stop queued until readiness cover the identified degraded paths. Native
+integration fixtures explicitly select native timing even under a container parent selector. No Docker engine is needed for these deterministic regressions; real container acceptance is
 reported separately if unavailable. Rollback to native deployment restores native executable paths together with native profile
 selection. A binary downgrade also removes the new TOML fields, because the old reader denies
 unknown fields. No storage changes occur.

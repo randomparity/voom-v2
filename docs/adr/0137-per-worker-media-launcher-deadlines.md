@@ -27,15 +27,19 @@ plus 5. Native and accelerator deadlines remain unchanged. Container acceleratio
 rejected: the tools support CPU execution only, and even a container ffprobe replaces a
 15-second stage with 90 seconds beyond the preserved backend aggregate budget.
 
-A muxer-help timeout fails preflight, rather than being classified as unsupported PCM.
+A muxer-help timeout, including waiting for descendant-held output after child exit, fails preflight, rather than being classified as unsupported PCM.
 Container probe failures preserve launcher diagnostics. Successful help without the option
 continues to mean unsupported; native non-timeout optional failures retain warning/fallback.
-The standalone version reader drains output while polling to preserve verbose failures.
-Initial startup cancellation on a mixed/container node runs bounded child cleanup before
-normal node deactivation under the existing whole shutdown backstop. Native-only startup
-ordering is unchanged. For container-selected stacks the acceptance harness budgets
+The standalone version reader drains output while polling, retains a bounded version prefix
+and diagnostic tail, and keeps its deadline through output EOF to preserve verbose failures.
+Initial-startup signals remain queued until the child group finishes, including mixed nodes;
+the possible 455-second container pre-readiness wait precedes the unchanged shutdown tail.
+For container-selected stacks the acceptance harness budgets
 provisioning and post-spawn readiness separately and bounds whole execution separately from
 administrative calls. Native harness defaults remain unchanged.
+The pre-ready container close wait encloses pending startup and the existing shutdown tail;
+native and already-ready close waits remain unchanged. Shell and Python profile arguments
+select the same enclosing startup allowance.
 No retries or launcher setup/cleanup changes are introduced.
 
 ## Consequences
