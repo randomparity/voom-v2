@@ -31,9 +31,11 @@ A muxer-help timeout fails preflight, rather than being classified as unsupporte
 Container probe failures preserve launcher diagnostics. Successful help without the option
 continues to mean unsupported; native non-timeout optional failures retain warning/fallback.
 The standalone version reader drains output while polling to preserve verbose failures.
-Initial startup cancellation runs child cleanup before normal node deactivation. The
-acceptance harness budgets provisioning and post-spawn readiness separately and bounds whole
-execution separately from short administrative calls.
+Initial startup cancellation on a mixed/container node runs bounded child cleanup before
+normal node deactivation under the existing whole shutdown backstop. Native-only startup
+ordering is unchanged. For container-selected stacks the acceptance harness budgets
+provisioning and post-spawn readiness separately and bounds whole execution separately from
+administrative calls. Native harness defaults remain unchanged.
 No retries or launcher setup/cleanup changes are introduced.
 
 ## Consequences

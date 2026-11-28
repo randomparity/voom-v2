@@ -51,12 +51,16 @@ dependency execution. Semantic policy travels separately from test clock duratio
 
 The bootstrap gets per-launcher profile flags and writes each profile into only workers that
 use that dependency. Its scan and compliance-execute waits use a bounded explicit CLI timeout
-(default 900 seconds) instead of 60; scan --no-wait and short administrative commands keep
+(default 900 seconds for a container-selected stack, otherwise native 60 seconds);
+explicit per-invocation overrides are accepted. Scan --no-wait and administrative commands keep
 60 seconds. This is the subprocess ceiling, independent of the CLI scan polling cap.
-This is a harness bound, not a claim that arbitrary media jobs finish within it. Provisioning and post-node-launch readiness receive separate startup-timeout phases (default
+This is a harness bound, not a claim that arbitrary media jobs finish within it. For container-selected stacks only, provisioning and post-node-launch readiness receive
+separate startup-timeout phases (default
 500 seconds each, maximum 900 each). The second phase starts immediately before node launch,
 after checking that provisioning has not expired. The shell adapter encloses both maximum
-phases plus polling margin. A controlled clock test proves provisioning cannot spend the
+phases plus polling margin only for an explicit container invocation; native stacks retain
+the existing one-phase 500-second startup and 510-second adapter defaults. A controlled clock
+test proves provisioning cannot spend the
 455-second all-container readiness allowance. Related
 PCM callers select container profiles, including mixed native FFmpeg/container ffprobe cases.
 Test-support readiness receives coordination margin so it encloses production readiness.
@@ -64,9 +68,14 @@ The direct container-worker-check runner also explicitly selects both installed 
 overriding ambient values. Bootstrap smoke generates its fixture with host-native FFmpeg
 (native explicit overrides retained; container worker overrides use host PATH for fixtures).
 
-Initial node startup races pending child launches against shutdown. A stop cancels pending
+On a node with at least one container-selected media dependency, initial startup races
+pending child launches against shutdown. Native-only groups retain existing signal/failure
+ordering. A stop cancels pending
 startup, terminates/reaps those children, gracefully shuts down already started siblings,
-and invokes the existing normal deactivation path. This direct startup dependency preserves
+and invokes the existing normal deactivation path. Cancelled pending children use the
+existing bounded reap helper. The existing whole shutdown-tail backstop starts at the first
+stop and encloses pending cleanup, sibling shutdown and deactivation, including injected
+stalled cleanup. This direct startup dependency preserves
 the supported stop window while allowing long preflight; it does not change launcher cleanup.
 
 ## Success
