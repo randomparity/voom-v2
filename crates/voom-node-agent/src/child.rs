@@ -18,6 +18,9 @@ use voom_worker_protocol::{
 };
 
 use crate::config::{WorkerConfig, WorkerDependencyPaths};
+use voom_worker_protocol::startup::{
+    FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, ffmpeg_startup_timeout, ffprobe_startup_timeout,
+};
 
 const READINESS_LIMIT_BYTES: usize = 4 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -278,6 +281,23 @@ impl StartupDeadline {
             },
         }
     }
+    fn timeout_for(self, spec: &ChildSpec) -> Duration {
+        let native = self.timeout(spec.accelerator.as_ref());
+        if !matches!(self, Self::BackendSpecific) || spec.accelerator.is_some() {
+            return native;
+        }
+        if spec.dependencies.ffmpeg_bin.is_some() {
+            ffmpeg_startup_timeout(
+                spec.dependencies.ffmpeg_profile,
+                spec.dependencies.ffprobe_profile,
+                native,
+            )
+        } else if spec.dependencies.ffprobe_bin.is_some() {
+            ffprobe_startup_timeout(spec.dependencies.ffprobe_profile, native)
+        } else {
+            native
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -324,7 +344,7 @@ impl ChildSupervisor {
         let child_count = specs.len();
         let mut launches = JoinSet::new();
         for (index, spec) in specs.into_iter().enumerate() {
-            let timeout = self.startup_deadline.timeout(spec.accelerator.as_ref());
+            let timeout = self.startup_deadline.timeout_for(&spec);
             launches.spawn(async move { (index, launch(spec, timeout).await) });
         }
 
@@ -358,7 +378,7 @@ impl ChildSupervisor {
     ///
     /// Returns [`ChildErrorKind::RestartExhausted`] on the third consecutive failed startup.
     pub async fn restart(&mut self, spec: &ChildSpec) -> Result<RunningChild, ChildError> {
-        let startup_timeout = self.startup_deadline.timeout(spec.accelerator.as_ref());
+        let startup_timeout = self.startup_deadline.timeout_for(spec);
         match launch(spec.clone(), startup_timeout).await {
             Ok(child) => {
                 self.restart_failures.insert(spec.logical_name.clone(), 0);
@@ -540,6 +560,12 @@ fn apply_dependency_environment(command: &mut Command, dependencies: &WorkerDepe
         if let Some(path) = path {
             command.env(name, path.as_os_str());
         }
+    }
+    if dependencies.ffmpeg_bin.is_some() {
+        command.env(FFMPEG_PROFILE_ENV, dependencies.ffmpeg_profile.as_str());
+    }
+    if dependencies.ffprobe_bin.is_some() {
+        command.env(FFPROBE_PROFILE_ENV, dependencies.ffprobe_profile.as_str());
     }
 }
 

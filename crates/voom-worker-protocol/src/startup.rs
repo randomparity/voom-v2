@@ -25,6 +25,97 @@ pub const FFPROBE_STARTUP_COORDINATION_SECONDS: u64 = 5;
 pub const FFPROBE_STARTUP_TIMEOUT: Duration =
     Duration::from_secs(FFPROBE_VERSION_TIMEOUT.as_secs() + FFPROBE_STARTUP_COORDINATION_SECONDS);
 
+/// Selects the timeout contract of one media dependency, independently per worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaToolProfile {
+    #[default]
+    Native,
+    Container,
+}
+
+pub const FFMPEG_PROFILE_ENV: &str = "VOOM_FFMPEG_PROFILE";
+pub const FFPROBE_PROFILE_ENV: &str = "VOOM_FFPROBE_PROFILE";
+/// Launcher setup/cleanup/launch allowance (60s) plus a short media command (30s).
+/// Pinned against containers/ffmpeg/runtime.py by its relationship test.
+pub const CONTAINER_MEDIA_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
+
+impl MediaToolProfile {
+    pub fn parse(
+        value: Option<&std::ffi::OsStr>,
+        name: &'static str,
+    ) -> Result<Self, WorkerStartupError> {
+        let Some(value) = value else {
+            return Ok(Self::Native);
+        };
+        let value = value
+            .to_str()
+            .ok_or(WorkerStartupError::InvalidUnicodeEnv { name })?;
+        match value {
+            "native" => Ok(Self::Native),
+            "container" => Ok(Self::Container),
+            _ => Err(WorkerStartupError::dependency(format!(
+                "{name} must be native or container"
+            ))),
+        }
+    }
+
+    pub fn from_env(name: &'static str) -> Result<Self, WorkerStartupError> {
+        Self::parse(std::env::var_os(name).as_deref(), name)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Container => "container",
+        }
+    }
+
+    #[must_use]
+    pub const fn command_timeout(self, native: Duration) -> Duration {
+        match self {
+            Self::Native => native,
+            Self::Container => CONTAINER_MEDIA_COMMAND_TIMEOUT,
+        }
+    }
+}
+
+/// Container-selected startup encloses four `FFmpeg` probes and one ffprobe probe.
+/// Keep the native-only caller's existing readiness contract intact.
+#[must_use]
+pub const fn ffmpeg_startup_timeout(
+    ffmpeg: MediaToolProfile,
+    ffprobe: MediaToolProfile,
+    native: Duration,
+) -> Duration {
+    if matches!(
+        (ffmpeg, ffprobe),
+        (MediaToolProfile::Native, MediaToolProfile::Native)
+    ) {
+        return native;
+    }
+    Duration::from_secs(
+        4 * ffmpeg
+            .command_timeout(crate::VIDEOTOOLBOX_PROBE_TIMEOUT)
+            .as_secs()
+            + ffprobe
+                .command_timeout(crate::VIDEOTOOLBOX_PROBE_TIMEOUT)
+                .as_secs()
+            + FFPROBE_STARTUP_COORDINATION_SECONDS,
+    )
+}
+
+#[must_use]
+pub const fn ffprobe_startup_timeout(profile: MediaToolProfile, native: Duration) -> Duration {
+    match profile {
+        MediaToolProfile::Native => native,
+        MediaToolProfile::Container => Duration::from_secs(
+            CONTAINER_MEDIA_COMMAND_TIMEOUT.as_secs() + FFPROBE_STARTUP_COORDINATION_SECONDS,
+        ),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum WorkerStartupError {
     #[error("{name} not set")]

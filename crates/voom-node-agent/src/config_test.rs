@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 use voom_core::VoomError;
 
-use super::AgentConfig;
+use super::{AgentConfig, WorkerDependencyPaths};
 
 #[test]
 fn config_remux_requires_explicit_mkvmerge_dependency() {
@@ -679,4 +679,43 @@ fn root_activation_config_rejects_zero_duplicate_and_oversized_bindings() {
     assert!(config.validate().is_err());
     config.storage_roots.pop();
     config.validate().unwrap();
+}
+
+#[test]
+fn dependency_profiles_accept_mixed_native_and_container_tools() {
+    let parsed = toml::from_str::<WorkerDependencyPaths>(
+        "ffmpeg_profile = 'native'\nffprobe_profile = 'container'\n",
+    );
+    assert!(
+        parsed.is_ok(),
+        "typed dependency profiles must deserialize: {parsed:?}"
+    );
+    assert!(toml::from_str::<WorkerDependencyPaths>("ffmpeg_profile = 'automatic'").is_err());
+}
+
+#[test]
+fn container_profiles_require_paths_and_preserve_accelerator_startup_contracts() {
+    use voom_worker_protocol::startup::MediaToolProfile;
+    let fixture = ConfigFixture::new("token");
+    let mut config: AgentConfig = toml::from_str(&fixture.document).unwrap();
+    let worker = &mut config.workers[0];
+    worker.dependencies.ffprobe_profile = MediaToolProfile::Container;
+    let error = worker.validate_dependencies().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ffprobe_profile requires its media binary path")
+    );
+    worker.dependencies.ffprobe_bin = Some(fixture.write_dependency("ffprobe", true));
+    worker.operations = vec![voom_core::OperationKind::ProbeFile];
+    worker.validate_dependencies().unwrap();
+    let descriptor = serde_json::json!({"backend":"vaapi","pci_address":"0000:f4:00.0", "device_name":"GPU", "driver_version":"driver", "encoders":["hevc_vaapi"],"decoders":[],"max_sessions":1});
+    worker.accelerator = Some(serde_json::from_value(descriptor).unwrap());
+    assert!(
+        worker
+            .validate_dependencies()
+            .unwrap_err()
+            .to_string()
+            .contains("accelerator startup budgets")
+    );
 }
