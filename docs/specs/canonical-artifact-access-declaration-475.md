@@ -482,14 +482,15 @@ source fails at render instead of producing an undeclared ticket. Those arms are
 only from the `#[cfg(test)]` demo plan, whose fixtures supply a synthetic source.
 
 The write intent is a `storage_root` entry rather than a `planned_artifact` entry because
-no artifact handle exists at render time. **That entry names the source root, not the
-destination root.** An earlier draft of this paragraph said "the target root is what is
-knowable", which implied the opposite and was wrong: selecting a distinct output root
-from the source root's `default_output_root_id` is `artifact_target_root`'s job, and this
-slice does not do it. So when an operator has set `default_output_root_id` to a second
-root, the declared write names a root the ticket never writes and names nothing for the
-root it does. #484 owns closing that; #476 must not read the entry as a destination. See
-the ADR 0069 consequence of the same name for why it was not closed here.
+no artifact handle exists at render time. This slice named the source root in that
+entry. ADR 0147 (#484) later moved it to the root the ticket actually writes. That root is
+resolved once per ticket through `destination_root` for the operation's role: staging
+for `remux`, `transcode_video`, `transcode_audio`, `extract_audio`, `edit_tracks` and
+`commit_artifact`, and backup for `back_up_file`. The resolved root is carried in
+`rendered_payload.destination_storage_root_id`. After ADR 0097 and #625, a pre-promotion
+commit address resolves through `resolve_pre_promotion_target` (staging) and promotion
+resolves through `resolve_output_target` (output, fail-closed). No output-producing ticket
+writes the output root.
 
 `insert_policy_file_source` (`binding.rs:323-331`) currently writes `source_location_id`
 only when `PolicyFileSource.location_id` is `Some`, which `resolve_policy_file_source`

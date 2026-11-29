@@ -182,13 +182,21 @@ marker. So editing that mapping invalidates every in-flight persisted ticket for
 affected operations, with the same symptom as above: an undecodable row, no possible
 backfill, and a drain required.
 
-That edit is already scheduled. Closing #484 adds a second `storage_root` entry naming
-the true destination root on the seven output-producing operations — `remux`,
-`transcode_video`, `transcode_audio`, `extract_audio`, `edit_tracks`, `back_up_file`,
-and `commit_artifact` — which invalidates every such ticket written by this release.
-Adding an entry is cheap in the *vocabulary* and not cheap in the *stored rows*,
-because the equality check binds the list rather than any single entry. Plan the same
-quiesce-and-drain into that deployment.
+The release that closes #484 makes that edit (ADR 0147). The change covers the seven
+output-producing operations: `remux`, `transcode_video`, `transcode_audio`,
+`extract_audio`, `edit_tracks`, `back_up_file`, and `commit_artifact`. Their `write`
+entry moves from the source root to the root the ticket writes into, which is staging, or
+the backup root for `back_up_file`. Their rendered payload also gains a required
+`rendered_payload.destination_storage_root_id`. Every such ticket written by an earlier
+release lacks that key, so the new binary cannot decode it. The row never recorded the
+destination, so no backfill is possible. Quiesce and drain those seven operations before
+the swap. Until #486 lands, the drain is mandatory rather than advisable, and an
+undrained row is not limited to one failed run:
+- The executor aborts the row's workflow run.
+- Remote acquisition fails every acquire that reaches an undrained ticket of a
+  node-local-dispatch kind.
+- Owner-local admission lets an undrained `edit_tracks` or `commit_artifact` ticket
+  through without the owner check.
 
 The alternative — a declaration schema version plus a reader tolerant of older
 mappings — is deliberately not taken. It is more machinery than the risk warrants and

@@ -127,3 +127,11 @@ Resolution is covered by:
 ## Migration
 
 No database schema changes required. This is read-only resolution of existing tables (`library_roots`, `file_locations`, `node_incarnations`, `artifact_handles`, `artifact_locations`).
+
+## Later decision: declared destination root
+
+ADR 0147 (#484) retires constraint 1 under Context. The `write` entry of the seven
+output-producing operations now names the root the ticket writes, so resolution may read it
+as the destination. A staging or backup root owned by a different node now surfaces as
+`MixedOwner`. Constraint 3, the breadth of a root-addressed entry, is unchanged. This
+record's resolution decision is untouched.

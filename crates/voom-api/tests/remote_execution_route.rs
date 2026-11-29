@@ -1222,6 +1222,7 @@ async fn canonical_worker_acquires_namespaced_workflow() {
             "source_file_version_id": version_id,
             "source_storage_root_id": root.id.0,
             "source_location_id": location_id,
+            "destination_storage_root_id": root.id.0,
             "media_dispatch": {
                 "operation": "transcode_video", "schema": voom_core::PROTOCOL_VERSION,
                 "source": {"storage_root_id": root.id.0, "provider_relative_locator": "movie.mkv"},
