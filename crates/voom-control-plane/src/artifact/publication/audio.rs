@@ -734,14 +734,12 @@ pub(super) async fn resolve_in_tx(
             Ok(Some(AdmittedAudio::Extraction(record, claim)))
         }
         MediaDispatch::TranscodeAudio(dispatch) if dispatch.settings.add_track => {
-            let (record, claim) =
+            let Some((record, claim)) =
                 SqliteAudioSynthesisOperationRepo::claimed_for_lease_in_tx(tx, context.lease_id)
                     .await?
-                    .ok_or_else(|| {
-                        VoomError::database(
-                            "synthesis completion has no admitted operation".to_owned(),
-                        )
-                    })?;
+            else {
+                return Err(unclaimed_synthesis_completion(tx, context.lease_id).await);
+            };
             let attempt = SqliteAudioSynthesisOperationRepo::get_dispatch_attempt_in_tx(
                 tx,
                 record.operation.id,
@@ -771,6 +769,24 @@ pub(super) async fn resolve_in_tx(
             Ok(Some(AdmittedAudio::Synthesis(Box::new(record), claim)))
         }
         _ => Ok(None),
+    }
+}
+
+/// The refusal for a synthesis completion whose lease claims no producer: a
+/// conflict when abandonment superseded its generation (#936), else corruption.
+async fn unclaimed_synthesis_completion(
+    tx: &mut Transaction<'_, Sqlite>,
+    lease_id: voom_core::LeaseId,
+) -> VoomError {
+    match SqliteAudioSynthesisOperationRepo::lease_attempt_superseded_in_tx(tx, lease_id).await {
+        Ok(true) => VoomError::Conflict(
+            "synthesis completion's generation was abandoned; a retry admits a fresh generation"
+                .to_owned(),
+        ),
+        Ok(false) => {
+            VoomError::database("synthesis completion has no admitted operation".to_owned())
+        }
+        Err(error) => error,
     }
 }
 

@@ -2366,3 +2366,103 @@ fn into_lease_result_preserves_the_legacy_error_classification_for_changed_gates
         "expected NoEligibleWorker, got {capacity:?}"
     );
 }
+
+/// Latest instant the timestamp type can represent.
+fn latest_instant() -> OffsetDateTime {
+    time::PrimitiveDateTime::MAX.assume_utc()
+}
+
+#[tokio::test]
+async fn acquire_with_unrepresentable_expiry_errors_without_writing() {
+    let (pool, trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let before = trepo.get(tid).await.unwrap().unwrap();
+
+    let error = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: latest_instant() - T0 + Duration::nanoseconds(1),
+            now: T0,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    let after = trepo.get(tid).await.unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.attempt, before.attempt);
+    assert_eq!(after.epoch, before.epoch);
+}
+
+#[tokio::test]
+async fn acquire_with_expiry_at_latest_instant_succeeds() {
+    let (_pool, trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: latest_instant() - T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(lease.expires_at, latest_instant());
+    assert_eq!(trepo.get(tid).await.unwrap().unwrap().attempt, 1);
+}
+
+#[tokio::test]
+async fn heartbeat_with_unrepresentable_expiry_errors_without_writing() {
+    let (_pool, _trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    let error = lrepo
+        .heartbeat(
+            lease.id,
+            latest_instant() - T0 + Duration::nanoseconds(1),
+            T0,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let persisted = lrepo.get(lease.id).await.unwrap().unwrap();
+    assert_eq!(persisted.expires_at, lease.expires_at);
+    assert_eq!(persisted.last_heartbeat_at, lease.last_heartbeat_at);
+    assert_eq!(persisted.epoch, lease.epoch);
+}
+
+#[tokio::test]
+async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
+    let (_pool, _trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    let beat = lrepo
+        .heartbeat(lease.id, latest_instant() - T0, T0)
+        .await
+        .unwrap();
+
+    assert_eq!(beat.expires_at, latest_instant());
+}

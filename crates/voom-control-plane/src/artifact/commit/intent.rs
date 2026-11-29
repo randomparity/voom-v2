@@ -26,7 +26,9 @@ use voom_store::repo::media::artifact_commit_intents::{
     CommitExpectedFacts, CommitObservedFacts, CommitReceipt, MismatchedReceipt,
     OutcomeUnknownReceipt,
 };
-use voom_store::repo::media::artifacts::{ArtifactCommitFailure, ArtifactCommitRecord};
+use voom_store::repo::media::artifacts::{
+    ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
+};
 
 use crate::ControlPlane;
 use crate::artifact::commit::finalize;
@@ -477,7 +479,8 @@ impl ControlPlane {
     /// Authorize a pending commit intent for the requesting storage owner
     /// (spec step 2): revalidate ownership, liveness, pinned epochs and the
     /// lineage safety gate, then transition `pending -> authorized`, minting
-    /// the one-time fence. Drift aborts the still-pending intent fail-closed.
+    /// the one-time fence. A refusal settles the still-pending attempt: intent
+    /// aborted, record failed and unchanged staging retired (#928).
     ///
     /// # Errors
     /// Authentication/liveness errors, `Conflict` on any drift or non-pending
@@ -521,13 +524,12 @@ impl ControlPlane {
             CaseReservation::Fresh { mut tx, replay_key } => {
                 let outcome = match authorize_pending_mutation(self, &mut tx, &input, now).await {
                     Ok(outcome) => outcome,
-                    // Any authorization failure is drift evidence: the
-                    // still-pending intent aborts fail-closed (authorized
-                    // intents are never touched here — a duplicate authorize
-                    // is not drift against a live fence, G2).
+                    // A refusal settles the still-pending attempt it leaves
+                    // behind (#928); authorized intents are never touched — a
+                    // duplicate authorize is not drift against a live fence (G2).
                     Err(err) => {
                         if is_remote_replayable_error(&err) {
-                            abort_pending_on_drift(self, &mut tx, input.intent_id, now).await;
+                            settle_refused_authorization(self, &mut tx, &input, now, &err).await;
                             return Err(store_case_error(
                                 self,
                                 tx,
@@ -540,15 +542,9 @@ impl ControlPlane {
                         }
                         // Transient drift (e.g. `BlockedByUseLease`) is not
                         // replay-stored: the reservation rolls back, but the
-                        // fail-closed abort must persist.
+                        // settlement must persist.
                         drop(tx);
-                        let mut abort_tx = begin_read_then_write(
-                            &self.pool,
-                            "intent: remote_authorize_commit_intent",
-                        )
-                        .await?;
-                        abort_pending_on_drift(self, &mut abort_tx, input.intent_id, now).await;
-                        commit_tx(abort_tx).await?;
+                        settle_refused_authorization_alone(self, &input, now, &err).await;
                         return Err(err);
                     }
                 };
@@ -1138,29 +1134,151 @@ async fn authorize_pending_mutation(
     Ok(authorize_outcome(&authorized, &staging_address))
 }
 
-/// Abort a still-pending intent fail-closed after an authorization drift.
-/// Authorized intents are never touched here — a duplicate authorize is not
-/// drift evidence against a live fence (G2).
-pub(super) async fn abort_pending_on_drift(
+/// Settle a non-replayable refusal in its own immediate transaction. Failing to
+/// open or commit it is logged; the caller still reports the refusal.
+async fn settle_refused_authorization_alone(
+    cp: &ControlPlane,
+    input: &RemoteCommitAuthorizeInput,
+    now: time::OffsetDateTime,
+    refusal: &VoomError,
+) {
+    let settled = async {
+        let mut tx =
+            begin_read_then_write(&cp.pool, "intent: remote_authorize_commit_intent").await?;
+        settle_refused_authorization(cp, &mut tx, input, now, refusal).await;
+        commit_tx(tx).await
+    }
+    .await;
+    if let Err(error) = settled {
+        tracing::warn!(intent_id = %input.intent_id, %error, %refusal,
+            "authorization drift settlement transaction failed; the intent stays pending");
+    }
+}
+
+/// Settle what a refused authorization leaves behind (#928). Storage faults are
+/// not drift and settle nothing. A refused settlement rolls back to its
+/// savepoint; the caller keeps reporting the original refusal.
+async fn settle_refused_authorization(
     cp: &ControlPlane,
     tx: &mut sqlx::Transaction<'_, Sqlite>,
-    intent_id: ArtifactCommitIntentId,
+    input: &RemoteCommitAuthorizeInput,
     now: time::OffsetDateTime,
+    refusal: &VoomError,
 ) {
-    let Ok(intent) = cp
-        .artifact_commit_intents
-        .require_intent_in_tx(tx, intent_id)
-        .await
-    else {
-        return;
+    use voom_core::ErrorCode::{
+        DbDirtyMigration, DbPartialSchema, DbSchemaTooNew, DbUninitialized, DbUnreachable, Internal,
     };
-    if intent.state != ArtifactCommitIntentState::Pending {
+    if matches!(
+        refusal.error_code(),
+        DbUnreachable
+            | DbUninitialized
+            | DbPartialSchema
+            | DbDirtyMigration
+            | DbSchemaTooNew
+            | Internal
+    ) {
         return;
     }
-    let _ = cp
+    let settled = async {
+        let mut settlement =
+            voom_store::tx::begin_savepoint(tx, "authorization drift settlement").await?;
+        if let Err(error) =
+            settle_pending_on_drift_in_tx(cp, &mut settlement, input, now, refusal).await
+        {
+            settlement.rollback().await.map_err(|rollback| {
+                VoomError::database_context("authorization drift settlement rollback", rollback)
+            })?;
+            return Err(error);
+        }
+        commit_tx(settlement).await
+    }
+    .await;
+    if let Err(error) = settled {
+        tracing::warn!(intent_id = %input.intent_id, %error, %refusal,
+            "authorization drift settlement refused; the intent stays pending");
+    }
+}
+
+/// Validate and settle the pending attempt named by a refused authorization:
+/// ADR 0139 scope, bound target root and owner evidence are read in the same
+/// transaction that aborts the intent, fails its record and retires its
+/// unchanged staging pin.
+pub(super) async fn settle_pending_on_drift_in_tx(
+    cp: &ControlPlane,
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    input: &RemoteCommitAuthorizeInput,
+    now: time::OffsetDateTime,
+    refusal: &VoomError,
+) -> Result<(), VoomError> {
+    use super::recovery::{
+        guard_retired_staging_in_tx, read_receiptless_scope_in_tx, settle_receiptless_in_tx,
+    };
+    let intent = match cp
         .artifact_commit_intents
-        .mark_aborted_in_tx(tx, intent_id, now)
-        .await;
+        .require_intent_in_tx(tx, input.intent_id)
+        .await
+    {
+        Err(VoomError::NotFound(_)) => return Ok(()),
+        intent => intent?,
+    };
+    if intent.state != ArtifactCommitIntentState::Pending {
+        return Ok(());
+    }
+    let root = cp
+        .libraries
+        .get_library_root_in_tx(tx, intent.target_storage_root_id)
+        .await?
+        .ok_or_else(|| {
+            VoomError::database(format!("commit intent {} target root missing", intent.id))
+        })?;
+    if input.node_id != intent.owner_node_id && root.owner_node_id != Some(input.node_id) {
+        return Ok(());
+    }
+    let scope = read_receiptless_scope_in_tx(cp, tx, &intent).await?;
+    if intent.receipt.is_some()
+        || intent.supplemental_receipt.is_some()
+        || intent.intent_epoch != 0
+        || scope.record.state != ArtifactCommitState::Pending
+    {
+        return Err(VoomError::database(format!(
+            "pending commit intent {} contradicts its receiptless pending record",
+            intent.id
+        )));
+    }
+    if scope.extraction_member {
+        // Extraction-group abandonment (#927) owns the record and staging.
+        cp.artifact_commit_intents
+            .mark_aborted_in_tx(tx, intent.id, now)
+            .await?;
+        return Ok(());
+    }
+    if scope.location.retired_at.is_some() {
+        guard_retired_staging_in_tx(tx, &intent, &scope.prepared_address).await?;
+    }
+    crate::artifact::publication::validate_verification_evidence_in_tx(
+        cp,
+        tx,
+        intent.verification_id,
+        scope.record.id,
+    )
+    .await?;
+    settle_receiptless_in_tx(
+        cp,
+        tx,
+        &intent,
+        &scope,
+        ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: format!(
+                "authorization refused pending commit intent {}: {refusal}",
+                intent.id
+            ),
+            finished_at: now,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn require_pending_intent_in_tx(
