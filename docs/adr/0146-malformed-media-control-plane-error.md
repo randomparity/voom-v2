@@ -31,8 +31,9 @@ paragraph; the class, its retry partition, wire string and worker classification
 - Readers of the returned error: CLI envelopes (`voom policy compliance`) emit
   `MALFORMED_MEDIA`; the API route keeps HTTP 500; the executor's fallback class
   (`failure_class_for_error`) becomes `MalformedMedia` instead of `WorkerCrash`.
-- `VoomError::error_code` is the only exhaustive `VoomError` match (`rg -n
-  "VoomError::WorkerRetired\b" crates`, 0182ec65); others keep their catch-alls, including
+- `VoomError::error_code` is the only exhaustive `VoomError` match: an exhaustive match
+  elsewhere must name `VoomError::WorkerRetired`, and `rg -n "VoomError::WorkerRetired\b"
+  crates` finds it only in tests (0182ec65). Others keep their catch-alls, including
   `policy_verify::verification_error`, which still maps unlisted codes to `VERIFICATION_FAILURE`.
 - The exhaustive `FailureClass` match is deliberate: the catch-all is what hid this gap.
 
