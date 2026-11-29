@@ -185,7 +185,7 @@ Several behaviors are deliberate and documented in `docs/adr/` + `docs/specs/voo
 - **`connect()` vs `init()` are separate.** `voom_store::connect` opens an existing DB and **never creates files or directories**. Only `voom init` (the CLI command) calls `voom_store::init`, which is the sole path that creates databases and applies migrations. `ControlPlane::open` wraps `connect` — read-side code paths must never migrate. (`docs/adr/0003`.)
 - **Tickets route work; events record facts.** Durable ticket/lease rows are the only mechanism that schedules execution. Events are append-only facts for audit/UI/metrics — they do not claim, lease, or trigger work directly. (`docs/adr/0001`.)
 - **All providers are out-of-process workers.** No in-process fast path. `voom-worker-protocol` marks and enforces the HTTP/NDJSON contract boundary. (`docs/adr/0002`.)
-- **Stack is tokio + sqlx + axum, async-first.** Blocking code is the exception. Migrations are embedded via `sqlx::migrate!` against `migrations/`.
+- **Stack is tokio + sqlx + axum, async-first.** Blocking code is the exception. `crates/voom-store/src/migrator.rs` embeds SQL from `migrations/` and registers each logical migration at its physical version.
 
 ### Durable payload schema-evolution contract (audit M4, ADR 0013)
 

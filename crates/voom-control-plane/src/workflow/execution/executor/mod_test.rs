@@ -54,6 +54,61 @@ use voom_plan::TargetRef;
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
 #[tokio::test]
+async fn offset_eligibility_executor_waits_and_dispatches_at_the_deadline() {
+    let fixture = ExecutorFixture::with_ready_tickets(1).await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    executor
+        .create_root_tickets(&fixture.plan, &workflow_id, job_id, T0)
+        .await
+        .unwrap();
+    let ticket = executor
+        .ready_workflow_tickets(job_id, &workflow_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    sqlx::query(
+        "UPDATE tickets SET next_eligible_at = '1969-12-31T21:00:00.000000001-03:00' WHERE id = ?",
+    )
+    .bind(i64::try_from(ticket.id.0).unwrap())
+    .execute(&fixture.cp.pool)
+    .await
+    .unwrap();
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    assert!(
+        !state.has_fatal_error(),
+        "a future ticket must not fail its workflow"
+    );
+    assert_eq!(fixture.lease_count().await, 0);
+    assert_eq!(
+        executor
+            .retry_delay(job_id, &workflow_id, T0)
+            .await
+            .unwrap(),
+        Some(Duration::from_nanos(1))
+    );
+    fixture.clock.advance(time::Duration::nanoseconds(1));
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    assert!(!state.has_fatal_error());
+    state.drain_active(&executor, &invocation).await;
+    assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
+    assert_eq!(fixture.job_state(job_id).await, "open");
+}
+
+#[tokio::test]
 async fn retry_on_database_locked_retries_locked_errors_until_success() {
     let attempts = AtomicU32::new(0);
 

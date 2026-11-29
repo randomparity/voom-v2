@@ -1491,6 +1491,19 @@ enum BatchLedgerCorruption {
     RequestHash,
     ObservationCount,
     CumulativeCount,
+    PublicationMark,
+}
+
+#[tokio::test]
+async fn null_publication_mark_is_a_database_error() {
+    let (pool, _tmp) = fresh_pool().await;
+    let row = sqlx::query("SELECT NULL AS published_at_acceptance")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let error = super::validate_publication_mark(&row).unwrap_err();
+    assert!(matches!(error, VoomError::Database { .. }));
+    assert!(error.to_string().contains("published_at_acceptance"));
 }
 
 async fn assert_batch_replay_rejects_corruption(case: BatchLedgerCorruption) {
@@ -1512,7 +1525,7 @@ async fn assert_batch_replay_rejects_corruption(case: BatchLedgerCorruption) {
     )
     .await
     .unwrap();
-    let input = batch(session.id, 0, 'a', vec![observation("corrupt.mkv")]);
+    let mut input = batch(session.id, 0, 'a', vec![observation("corrupt.mkv")]);
     repo.accepted_batch_in_tx(&mut tx, input.clone())
         .await
         .unwrap();
@@ -1521,6 +1534,11 @@ async fn assert_batch_replay_rejects_corruption(case: BatchLedgerCorruption) {
     with_check_constraints_disabled(&pool, |connection| {
         Box::pin(async move {
             match case {
+                BatchLedgerCorruption::PublicationMark => {
+                    sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance = 2")
+                        .execute(connection)
+                        .await
+                }
                 BatchLedgerCorruption::RequestHash => {
                     sqlx::query("UPDATE scan_observation_batches SET request_hash = 'invalid'")
                         .execute(connection)
@@ -1544,8 +1562,18 @@ async fn assert_batch_replay_rejects_corruption(case: BatchLedgerCorruption) {
     .await
     .unwrap();
     let mut tx = pool.begin().await.unwrap();
+    if matches!(case, BatchLedgerCorruption::PublicationMark) {
+        input.request_hash = "b".repeat(64);
+        let next = batch(session.id, 1, 'c', vec![observation("next.mkv")]);
+        let error = repo.accepted_batch_in_tx(&mut tx, next).await.unwrap_err();
+        assert!(matches!(error, VoomError::Database { .. }));
+        assert!(error.to_string().contains("published_at_acceptance"));
+    }
     let error = repo.accepted_batch_in_tx(&mut tx, input).await.unwrap_err();
     assert!(matches!(error, VoomError::Database { .. }));
+    if matches!(case, BatchLedgerCorruption::PublicationMark) {
+        assert!(error.to_string().contains("published_at_acceptance"));
+    }
 }
 
 #[tokio::test]
@@ -1554,6 +1582,7 @@ async fn batch_replay_validates_the_stored_hash_and_outcome_before_returning_it(
         BatchLedgerCorruption::RequestHash,
         BatchLedgerCorruption::ObservationCount,
         BatchLedgerCorruption::CumulativeCount,
+        BatchLedgerCorruption::PublicationMark,
     ] {
         assert_batch_replay_rejects_corruption(case).await;
     }
@@ -2431,6 +2460,7 @@ enum CompletionLedgerCorruption {
     ResidualRowsWithResetCounters,
     BatchAndSessionCountsExceedActual,
     InvalidObservationLocator,
+    PublicationMark,
 }
 
 async fn corrupt_completion_ledger(
@@ -2466,6 +2496,22 @@ async fn corrupt_completion_ledger(
                 .await
                 .unwrap();
         }
+        CompletionLedgerCorruption::PublicationMark => {
+            remove_batch_update_guard(pool).await;
+            with_check_constraints_disabled(pool, |connection| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "UPDATE scan_observation_batches SET published_at_acceptance = 2
+                         WHERE scan_session_id = ?",
+                    )
+                    .bind(session_id)
+                    .execute(connection)
+                    .await
+                })
+            })
+            .await
+            .unwrap();
+        }
         CompletionLedgerCorruption::InvalidObservationLocator => {
             with_check_constraints_disabled(pool, |connection| {
                 Box::pin(async move {
@@ -2486,7 +2532,8 @@ async fn corrupt_completion_ledger(
 
 fn corrupted_completion_watermark(case: CompletionLedgerCorruption) -> (Option<u64>, u64) {
     match case {
-        CompletionLedgerCorruption::ResidualRowsWithResetCounters => (None, 0),
+        CompletionLedgerCorruption::ResidualRowsWithResetCounters
+        | CompletionLedgerCorruption::PublicationMark => (None, 0),
         CompletionLedgerCorruption::BatchAndSessionCountsExceedActual => (Some(0), 2),
         CompletionLedgerCorruption::InvalidObservationLocator => (Some(0), 1),
     }
@@ -2543,6 +2590,9 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
         .await
         .unwrap_err();
     assert!(matches!(error, VoomError::Database { .. }));
+    if matches!(case, CompletionLedgerCorruption::PublicationMark) {
+        assert!(error.to_string().contains("published_at_acceptance"));
+    }
     let state: (String, Option<String>, i64) = sqlx::query_as(
         "SELECT status, terminal_at, retired_location_count FROM scan_sessions WHERE id = ?",
     )
@@ -2576,6 +2626,7 @@ async fn completion_rejects_incoherent_or_invalid_persisted_traversal_evidence()
         CompletionLedgerCorruption::ResidualRowsWithResetCounters,
         CompletionLedgerCorruption::BatchAndSessionCountsExceedActual,
         CompletionLedgerCorruption::InvalidObservationLocator,
+        CompletionLedgerCorruption::PublicationMark,
     ] {
         assert_completion_rejects_ledger_corruption(case).await;
     }

@@ -143,14 +143,14 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 3);
+    assert_eq!(report.migrations_applied, 4);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 /// Seed one commit record with its own handle, staging location, and
@@ -275,7 +275,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 1);
+    assert_eq!(report.migrations_applied, 2);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -301,4 +301,88 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     .await
     .unwrap();
     assert_eq!(index, 1);
+}
+
+#[tokio::test]
+async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publication() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 7).await;
+    crate::test_support::seed_test_storage_root(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO node_incarnations
+             (incarnation_id, node_id, status, started_at, last_seen_at)
+         VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 9000001, 'active',
+                 '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+         INSERT INTO scan_sessions
+             (id, storage_root_id, root_epoch, owner_node_id, owner_incarnation_id, status,
+              idle_timeout_seconds, progress_deadline_at, requested_at, started_at,
+              next_sequence, batch_count, observation_count)
+         VALUES (1, 9000001, 1, 9000001, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'running',
+                 300, '1970-01-01T00:05:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:01Z',
+                 1, 1, 1);
+         INSERT INTO scan_observation_batches
+             (scan_session_id, sequence, request_hash, observation_count, accepted_at,
+              cumulative_observation_count)
+         VALUES (1, 0, printf('%064x', 1), 1, '1970-01-01T00:00:02Z', 1);
+         INSERT INTO scan_observations
+             (scan_session_id, batch_sequence, ordinal, provider_relative_locator,
+              provider_object_identity, size_bytes, modified_at, stability_started_at,
+              stability_confirmed_at)
+         VALUES (1, 0, 0, 'one.mkv', 'one', 1, '1970-01-01T00:00:00Z',
+                 '1970-01-01T00:00:00Z', '1970-01-01T00:00:01Z');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 1);
+    let repeat = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(repeat.migrations_applied, 0);
+    let legacy: (String, String, i64) = sqlx::query_as(
+        "SELECT b.request_hash, o.provider_relative_locator, b.published_at_acceptance
+         FROM scan_observation_batches b JOIN scan_observations o
+         ON o.scan_session_id = b.scan_session_id AND o.batch_sequence = b.sequence
+         WHERE b.scan_session_id = 1 AND b.sequence = 0 AND o.ordinal = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy, (format!("{:064x}", 1), "one.mkv".to_owned(), 0));
+
+    sqlx::query(
+        "UPDATE scan_sessions SET next_sequence = 2, batch_count = 2, observation_count = 2
+         WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let insert = "INSERT INTO scan_observation_batches
+        (scan_session_id, sequence, previous_sequence, request_hash, observation_count,
+         accepted_at, cumulative_observation_count, published_at_acceptance)
+        VALUES (1, 1, 0, printf('%064x', 2), 1, '1970-01-01T00:00:03Z', 2, ?)";
+    let error = sqlx::query(insert)
+        .bind(2)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("CHECK constraint failed"));
+    sqlx::query(insert).bind(1).execute(&pool).await.unwrap();
+    for sql in [
+        "UPDATE scan_observation_batches SET published_at_acceptance = 0 WHERE sequence = 1",
+        "DELETE FROM scan_observation_batches WHERE sequence = 1",
+    ] {
+        let error = sqlx::query(sql).execute(&pool).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("scan observation batch rows are immutable")
+        );
+    }
 }
