@@ -10,9 +10,11 @@ completion resolution; one ordering change in the publication waiter.
 
 Tech stack: Rust 2024, sqlx/SQLite, tokio tests.
 
-Expected implementation size: 230–320 changed lines (M) — two store functions (~70),
-three control-plane edits (~20), one store test (~15), four commit tests plus a fixture
-helper (~90), one publication test with its synthesis fixture (~110).
+Expected implementation size: 300–380 changed lines (M) — counted from this plan's listings:
+two store functions (~75), three control-plane edits (~25), one store test (~15), four
+commit tests plus fixture helpers (~110), one publication test with its synthesis fixture
+(~130). Above the 250-line M denominator because the publication fixture has no existing
+synthesis admission helper to reuse.
 
 ## Global Constraints
 
@@ -42,7 +44,7 @@ helper (~90), one publication test with its synthesis fixture (~110).
 ## Task 1 — Store transition and superseded-lease query
 
 Verification:
-- Contract: unbound verification → `Ok(false)`, no write. Mode: focused-test.
+- Contract: unbound verification → `Ok(())`, no write. Mode: focused-test.
   Test `reset_abandoned_ignores_an_unbound_verification` in
   `audio_synthesis_operations_test.rs`; red: does not compile (function missing);
   green: `cargo test -p voom-store reset_abandoned_ignores_an_unbound_verification`.
@@ -58,7 +60,7 @@ pub async fn reset_abandoned_in_tx(
     verification_id: ArtifactVerificationId,
     artifact_handle_id: ArtifactHandleId,
     source_file_version_id: FileVersionId,
-) -> Result<bool, VoomError>;
+) -> Result<(), VoomError>;
 pub async fn lease_attempt_superseded_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     lease_id: LeaseId,
@@ -75,7 +77,7 @@ async fn reset_abandoned_ignores_an_unbound_verification() {
     let mut tx = crate::tx::begin_read_then_write(&fixture.pool, "test: reset unbound")
         .await
         .unwrap();
-    let reset = SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
+    SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
         &mut tx,
         ArtifactVerificationId(1),
         ArtifactHandleId(1),
@@ -84,7 +86,11 @@ async fn reset_abandoned_ignores_an_unbound_verification() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    assert!(!reset, "a commit with no synthesis producer has nothing to reconcile");
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audio_synthesis_operations")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0, "a commit with no synthesis producer has nothing to reconcile");
 }
 ```
 
@@ -93,7 +99,7 @@ async fn reset_abandoned_ignores_an_unbound_verification() {
 
 ```rust
 /// Return the producer bound to an abandoned receiptless commit to `planned` at its
-/// next dispatch generation (#936). `Ok(false)` when no producer is bound to the
+/// next dispatch generation (#936). No write when no producer is bound to the
 /// verification; any shape other than an exactly staged, terminally dispatched
 /// producer contradicts a pending commit and is a database error.
 pub async fn reset_abandoned_in_tx(
@@ -101,9 +107,9 @@ pub async fn reset_abandoned_in_tx(
     verification_id: ArtifactVerificationId,
     artifact_handle_id: ArtifactHandleId,
     source_file_version_id: FileVersionId,
-) -> Result<bool, VoomError> {
+) -> Result<(), VoomError> {
     let Some(record) = Self::for_verification_in_tx(tx, verification_id).await? else {
-        return Ok(false);
+        return Ok(());
     };
     let operation = &record.operation;
     let attempt =
@@ -130,7 +136,7 @@ pub async fn reset_abandoned_in_tx(
         VoomError::database("synthesis dispatch generation overflow".to_owned())
     })?;
     let id = i64_from_u64(operation.id, "abandoned synthesis operation")?;
-    let cleared = sqlx::query(
+    sqlx::query(
         "UPDATE audio_synthesis_companions SET result_provider_stream_index = NULL, \
          codec = NULL, channels = NULL, language = NULL, title = NULL, \
          disposition_default = NULL, disposition_forced = NULL, \
@@ -140,11 +146,6 @@ pub async fn reset_abandoned_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| VoomError::database_context("reset abandoned synthesis companions", error))?;
-    if u64::try_from(record.companions.len()).ok() != Some(cleared.rows_affected()) {
-        return Err(VoomError::database(
-            "abandoned synthesis companion set changed".to_owned(),
-        ));
-    }
     let result = sqlx::query(
         "UPDATE audio_synthesis_operations SET state = 'planned', dispatch_generation = ?, \
          claim_lease_id = NULL, claim_token = NULL, claim_expires_at = NULL, \
@@ -161,12 +162,12 @@ pub async fn reset_abandoned_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| VoomError::database_context("reset abandoned synthesis operation", error))?;
-    require_one_update(result.rows_affected(), "abandoned synthesis operation")?;
-    Ok(true)
+    require_one_update(result.rows_affected(), "abandoned synthesis operation")
 }
 
-/// Whether `lease_id` dispatched a producer generation that has since been
-/// superseded: its completion lost the producer rather than finding corruption.
+/// Whether `lease_id` dispatched a terminal producer generation that has since been
+/// superseded by abandonment: its completion lost the producer rather than finding
+/// corruption. Quarantined or active attempts are excluded: their outcome is unknown.
 pub async fn lease_attempt_superseded_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     lease_id: LeaseId,
@@ -174,7 +175,7 @@ pub async fn lease_attempt_superseded_in_tx(
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM audio_synthesis_dispatch_attempts attempt \
          JOIN audio_synthesis_operations operation ON operation.id = attempt.operation_id \
-         WHERE attempt.dispatch_lease_id = ? \
+         WHERE attempt.dispatch_lease_id = ? AND attempt.status = 'terminal' \
            AND attempt.generation < operation.dispatch_generation)",
     )
     .bind(i64_from_u64(lease_id.0, "superseded synthesis lease")?)
@@ -200,7 +201,11 @@ green with `cargo test -p voom-control-plane --all-features <name>`):
   before and after; it bites if the hook runs before the receipt gates — verify by moving
   the call to the top of `abort_commit` temporarily and observing red).
 - `drift_settlement_returns_the_staged_synthesis_producer_to_a_fresh_generation` — red
-  before the hook.
+  before the hook. It drives `settle_receiptless_in_tx` directly: the drift entry
+  `settle_pending_on_drift_in_tx` first validates genuine owner evidence, which a local
+  fixture verification bound to a producer cannot carry, and it reaches the producer only
+  through this same unconditional call (`intent.rs`), whose removal the existing
+  `authorize_refusal_settles_and_releases_the_slot` catches.
 
 Interfaces consumed: `reset_abandoned_in_tx` (Task 1); `read_receiptless_scope_in_tx`,
 `settle_receiptless_in_tx` (existing, `pub(super)` in `recovery.rs`).

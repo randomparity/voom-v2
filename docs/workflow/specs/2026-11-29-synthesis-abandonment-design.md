@@ -29,9 +29,9 @@ bound to that verification and is not reset. `abort_prepared_after_hook_failure`
 local-commit test hook and has no owner-media producer.
 
 Store transition `SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(tx,
-verification_id, artifact_handle_id, source_file_version_id) -> Result<bool, _>`:
+verification_id, artifact_handle_id, source_file_version_id) -> Result<(), _>`:
 
-- No producer bound to `verification_id` → `Ok(false)` (not a synthesis commit).
+- No producer bound to `verification_id` → no write (not a synthesis commit).
 - The bound producer must be `staged`, carry the same handle and source version, have
   no `commit_record_id`, result identity or lineage, and have a `terminal` dispatch
   attempt at its current generation whose `staging_path` equals the producer's. Any
@@ -42,12 +42,14 @@ verification_id, artifact_handle_id, source_file_version_id) -> Result<bool, _>`
   `dispatch_generation = generation + 1` (checked; overflow is a database error), and
   clear the claim, staging, expected facts, worker result, handle, location,
   verification and probe columns, compare-and-set on `(id, 'staged', generation,
-  verification_id)`. Return `Ok(true)`.
+  verification_id)`.
 
 The old generation's attempt row stays `terminal` as the durable history; its retained
 staged bytes and staging pin outcome are unchanged from ADR 0139. Admission's existing
 gate then admits a fresh generation (`planned`, no attempt at the new generation) with
 a new directory `generation-<n+1>`; a second request for that generation still refuses.
+Admission runs once per acquired lease (`remote_acquire`), so a retry always arrives on a
+new lease and a new dispatch idempotency key.
 
 ### Readers of the superseded lease
 
@@ -58,9 +60,10 @@ must report the abandonment as a conflict rather than corruption:
   `guard_binding_in_tx`; a stopped publication returns the existing
   "owner media publication stopped" conflict.
 - `resolve_in_tx` (synthesis branch): when no producer is claimed for the lease but a
-  dispatch attempt of that lease sits below its producer's current generation
+  `terminal` dispatch attempt of that lease sits below its producer's current generation
   (`SqliteAudioSynthesisOperationRepo::lease_attempt_superseded_in_tx`), return a
-  conflict. Otherwise the existing database error stands.
+  conflict. Quarantined or active attempts of an advanced generation keep the existing
+  database error, so their ambiguity is not reported as a completed abandonment.
 
 ### Considered and rejected
 
@@ -86,7 +89,9 @@ An ADR was not written: the dispatch assigned no ADR number. This section is the
    abandoned generation; a producer is `staged` only while its commit can still apply.
 3. Accepted: retained staged bytes of the abandoned generation are not deleted (ADR 0139
    retains prepared artifacts). A corrupt producer blocks abandonment with a database
-   error rather than settling partially.
+   error rather than settling partially. The waiter's stopped-state check now precedes
+   the binding guard for extraction commits too: a stopped commit reports the stop even
+   when its binding is also corrupt; the stop is terminal for that waiter either way.
 4. Covered elsewhere: extraction-group abandonment (#927); drift slot release (#928);
    ambiguous-attempt resolution tooling (none, operator-approved exclusion).
 
@@ -102,7 +107,7 @@ An ADR was not written: the dispatch assigned no ADR number. This section is the
 
 ## Validation
 
-- focused-test (store): an unbound verification returns `false` and writes nothing —
+- focused-test (store): an unbound verification succeeds and writes nothing —
   `audio_synthesis_operations_test.rs`.
 - focused-test (Success 1, 3): `abort_commit` reset with every cleared column and the
   retained terminal attempt; rollback of intent, record and producer on a contradictory
