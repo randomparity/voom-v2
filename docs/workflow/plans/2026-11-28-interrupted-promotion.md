@@ -22,6 +22,9 @@ creation modes and verifies descendant and escape refusal on the updated main ba
 The final path-validation correction uses ordinary negative-path fixtures for
 unresolved traversal and unused NotFound discovery, including retained current-tip
 validation when every unused pair is skipped. No exploit demonstration is used.
+The security settlement adds no-follow and existing-only partial-open guards,
+pre-creation placement eligibility, and metadata-size rejection before hashing.
+The same components and two historical candidates apply.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map

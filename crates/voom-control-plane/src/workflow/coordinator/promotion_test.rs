@@ -721,7 +721,7 @@ async fn promotion_refuses_a_retained_result_before_moving_bytes() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
     let path = tmp.path().join("working/out.mkv");
-    let dest_dir = tmp.path().join("output");
+    let dest_dir = tmp.path().join("output/not-created/nested");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Retained).await;
     let before = locator_of(&cp, artifact.location_id).await;
 
@@ -732,6 +732,10 @@ async fn promotion_refuses_a_retained_result_before_moving_bytes() {
 
     assert_eq!(error.error_code(), voom_core::ErrorCode::Conflict);
     assert!(path.exists(), "a retained result's bytes must not move");
+    assert!(
+        !dest_dir.exists(),
+        "ineligible placement must not create output parents"
+    );
     assert!(!dest_dir.join("out.mkv").exists());
     assert_eq!(locator_of(&cp, artifact.location_id).await, before);
     assert_eq!(
@@ -1022,7 +1026,12 @@ async fn resumed_promotion_of_a_placed_tip_is_silent() {
 #[tokio::test]
 async fn historical_promotion_proves_destination_before_repointing() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
-    for matches in [true, false] {
+    for foreign in [
+        None,
+        Some(b"foreign! bytes".as_slice()),
+        Some(b"short".as_slice()),
+    ] {
+        let matches = foreign.is_none();
         let (cp, _db, tmp) = placement_fixture().await;
         let path = tmp.path().join("working/out.mkv");
         let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
@@ -1039,7 +1048,7 @@ async fn historical_promotion_proves_destination_before_repointing() {
             permissions.set_readonly(true);
             std::fs::set_permissions(&dest, permissions).unwrap();
         } else {
-            write(&dest, b"foreign! bytes").await;
+            write(&dest, foreign.unwrap()).await;
         }
         let (result, _) = promote_scoped(&cp, tmp.path(), &artifact).await;
         if matches {
@@ -1069,7 +1078,7 @@ async fn historical_promotion_proves_destination_before_repointing() {
                 placement_of(&cp, artifact.location_id).await,
                 Some(CommitPlacementState::Staged)
             );
-            assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"foreign! bytes");
+            assert_eq!(tokio::fs::read(&dest).await.unwrap(), foreign.unwrap());
             assert!(temp.exists(), "unproved adoption must not reclaim evidence");
         }
     }
@@ -2007,4 +2016,43 @@ async fn promotion_checks_current_tips_when_unused_notfound_pairs_leave_no_resol
         "current artifact validation must remain visible: {error}"
     );
     assert!(!tmp.path().join("output").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promotion_temp_open_refuses_a_benign_symlink_in_both_modes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let target = tmp.path().join("regular");
+    let link = tmp.path().join("partial");
+    write(&target, b"preserved").await;
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for create in [false, true] {
+        assert!(
+            open_promotion_temp_file(&link, create).is_err(),
+            "temp ownership must reject a symlink before acquiring its referent"
+        );
+    }
+    assert!(remove_existing_promotion_temp(&link).await.is_err());
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), b"preserved");
+    assert!(
+        tokio::fs::symlink_metadata(&link)
+            .await
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn existing_promotion_temp_open_never_creates_a_missing_partial() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let partial = tmp.path().join("missing.partial");
+    assert_eq!(
+        open_promotion_temp_file(&partial, false)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    remove_existing_promotion_temp(&partial).await.unwrap();
+    assert!(!partial.exists(), "cleanup cannot allocate a new partial");
 }

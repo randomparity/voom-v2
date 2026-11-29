@@ -113,6 +113,12 @@ Configured output-root spellings retain their literal trusted prefix. A normaliz
 alternate prefix is accepted only after resolving to the same canonical registered
 root; both creation modes keep descendant-symlink and containment checks.
 
+Security guard settlement: placement eligibility is checked before output-parent
+creation. Reserved partials are opened without following leaf symlinks, and
+cleanup opens existing files only. Unsupported no-follow platforms fail closed.
+Historical verification rejects a metadata-size mismatch before hashing, retaining
+regular-file validation and the observed size/hash comparison for compatible files.
+
 ## Failure model
 
 - Actors and deployments: local operators and concurrent resumes on a registered,

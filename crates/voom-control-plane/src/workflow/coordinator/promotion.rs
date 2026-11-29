@@ -469,15 +469,29 @@ impl PromotionTempOwnership {
 }
 
 fn open_promotion_temp(path: &Path) -> Result<File, VoomError> {
+    open_promotion_temp_file(path, true).map_err(|error| {
+        VoomError::Config(format!("open promotion temp {}: {error}", path.display()))
+    })
+}
+
+#[cfg(unix)]
+fn open_promotion_temp_file(path: &Path, create: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
-        .create(true)
+        .create(create)
         .truncate(false)
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| {
-            VoomError::Config(format!("open promotion temp {}: {error}", path.display()))
-        })
+}
+
+#[cfg(not(unix))]
+fn open_promotion_temp_file(_path: &Path, _create: bool) -> std::io::Result<File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cannot open promotion temp without following symlinks",
+    ))
 }
 
 async fn remove_promotion_temp(temp: &Path) -> Result<(), VoomError> {
@@ -493,10 +507,25 @@ async fn remove_promotion_temp(temp: &Path) -> Result<(), VoomError> {
 
 async fn remove_existing_promotion_temp(temp: &Path) -> Result<(), VoomError> {
     match tokio::fs::symlink_metadata(temp).await {
-        Ok(_) => {
-            let _ownership = PromotionTempOwnership::acquire(temp).await?;
-            remove_promotion_temp(temp).await
-        }
+        Ok(metadata) if metadata.is_file() => loop {
+            let file = match open_promotion_temp_file(temp, false) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(VoomError::Config(format!(
+                        "open existing promotion temp {}: {error}",
+                        temp.display()
+                    )));
+                }
+            };
+            if let Some(_ownership) = PromotionTempOwnership::lock_and_validate(temp, file).await? {
+                return remove_promotion_temp(temp).await;
+            }
+        },
+        Ok(_) => Err(VoomError::Config(format!(
+            "promotion temp is not a regular file: {}",
+            temp.display()
+        ))),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1048,14 +1077,6 @@ impl ControlPlane {
             }
         };
         let dest = dest_dir.join(file_name);
-        let mut target = crate::operation_source::resolve_output_target(
-            self,
-            "workflow promotion",
-            artifact.storage_root_id,
-            &dest,
-            source_present,
-        )
-        .await?;
         let record = self
             .artifacts
             .get_commit_record_by_result_location(artifact.location_id)
@@ -1073,6 +1094,14 @@ impl ControlPlane {
                     .map_or("unset", CommitPlacementState::as_str),
             )));
         }
+        let mut target = crate::operation_source::resolve_output_target(
+            self,
+            "workflow promotion",
+            artifact.storage_root_id,
+            &dest,
+            source_present,
+        )
+        .await?;
         reject_same_promotion_entry(current, &target.2, source_present)?;
         if source_present {
             move_terminal_artifact(current, &target.2, artifact.location_id).await?;
@@ -1155,8 +1184,8 @@ impl ControlPlane {
         let mut matched = None;
         for target in targets {
             let dest = &target.2;
-            match tokio::fs::symlink_metadata(dest).await {
-                Ok(_) => {}
+            let metadata = match tokio::fs::symlink_metadata(dest).await {
+                Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(VoomError::ArtifactUnavailable(format!(
@@ -1164,8 +1193,11 @@ impl ControlPlane {
                         dest.display()
                     )));
                 }
-            }
+            };
             canonical_existing_file_no_symlink(dest).await?;
+            if metadata.len() != version.size_bytes {
+                continue;
+            }
             let observed = observe_regular_file(dest).await?;
             if observed.size_bytes == version.size_bytes
                 && observed.content_hash == version.content_hash
