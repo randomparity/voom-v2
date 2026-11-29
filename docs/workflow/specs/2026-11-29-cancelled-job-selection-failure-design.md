@@ -42,6 +42,11 @@ still rewrites the ticket's history after the cancellation.
    `finish_isolated_failure` with `VoomError::UserCancellation` — the same error class and
    `IsolatedTicket` disposition the existing capacity, accelerator and external-lease waits use
    when they observe a cancelled job. The job stays `cancelled`; `fail_job` is not called.
+   The drain is new relative to those waits (which return and drop the join set, aborting any
+   in-flight dispatch task mid-lease): it is chosen because the charter excludes cancelling
+   in-flight leased work, so that work finishes and settles its own lease. Consequence: the
+   cancelled run returns only after its in-flight dispatches end (bounded by their lease TTL
+   and dispatch timing).
 5. **Test seam.** A `#[cfg(test)]` option `pre_lease_record_sync:
    Option<CapacityDeferredTestSync>` holds `try_spawn_dispatch` once between the selection
    failure and the record call, so a test commits the cancellation in exactly that window.
@@ -79,8 +84,9 @@ would select, guard and repeat without waiting.
 - Open job and job-less ticket: the existing retry/terminal tests pass with `Recorded`.
 - Executor regression with the seam: cancel between selection and recording → run returns
   `UserCancellation`, `job_failed == false`, job `cancelled`, `failure_count == 0`, ticket
-  `ready` at attempt 0, and the ticket's event history is exactly `ticket.created`,
-  `ticket.ready`.
+  `ready` at attempt 0, and that ticket's ordered event kinds are exactly
+  [`ticket.created`, `ticket.ready`]. A sibling ticket already in flight when the guard fires
+  is drained to `succeeded` with no held lease left.
 
 ## Validation
 
@@ -89,5 +95,5 @@ would select, guard and repeat without waiting.
 | `SqliteJobRepo::get_in_tx` | focused-test | `jobs_test.rs::get_in_tx_observes_state_inside_the_transaction` |
 | guard + writer, cancelled | focused-test | `tickets_test.rs::pre_lease_failure_after_job_cancellation_preserves_ticket_history` |
 | guard, open job | focused-test | `tickets_test.rs::pre_lease_failure_for_an_open_job_still_records` |
-| caller + run exit | focused-test | `mod_test.rs::cancellation_between_selection_and_record_preserves_ticket_history` |
+| caller + run exit + drain | focused-test | `mod_test.rs::cancellation_between_selection_and_record_preserves_ticket_history` |
 | public type nameable | focused-test | existing `tests/capability_api.rs` |

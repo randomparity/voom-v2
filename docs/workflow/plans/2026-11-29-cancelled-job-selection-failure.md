@@ -80,9 +80,15 @@ Verification:
   `fn recorded(outcome: PreLeaseFailureOutcome) -> (Ticket, bool)` that panics on
   `JobCancelled`.
 
+Ordering note: the crate's test target compiles only once `spawn.rs` stops reading
+`outcome.terminal`, so this task also applies the `spawn.rs` mapping from Task 3 step 2
+(the `SpawnOutcome::JobCancelled` variant and its `dispatch_ready_tickets` arm in `mod.rs`,
+which only sets the flag). Red is observed as the cancelled test failing after the enum and
+mapping compile but before the guard is inserted (step 4).
+
 Steps:
 1. Write both tests and the helper; migrate existing `outcome.ticket`/`outcome.terminal` uses.
-   Confirm red.
+   Add `JobState` to the `voom_store::repo::execution::jobs` imports in `tickets.rs`.
 2. Replace the struct with the enum, documenting each variant.
 3. Add the helper:
    ```rust
@@ -121,13 +127,20 @@ and `WorkflowExecutorOptions::pre_lease_record_sync: Option<CapacityDeferredTest
 
 Verification: `focused-test` —
 `mod_test.rs::cancellation_between_selection_and_record_preserves_ticket_history`:
-`ExecutorFixture::without_workers(1)`, set `pre_lease_record_sync`, spawn
+`ExecutorFixture::without_workers(0)` with a plan of two `simple_operation_node`s —
+`hash-active` (`HashFile`) then `identify-unserved` (`IdentifyMedia`),
+`max_in_flight_dispatches: 4` — and one `HashFile` worker (`FakeBehavior::Success`, capacity
+1) so the hash ticket is in flight when the identify ticket fails selection. Set
+`pre_lease_record_sync`, spawn
 `submit_and_run_invocation_in_job(job_id, "selection-cancel", plan, AbortJob)` for a job from
 `open_workflow_job`, await `observed` (5 s timeout), `cancel_job`, notify `resume`; assert
 error code `UserCancellation`, `!job_failed`, `summary.failure_count == 0`, job `cancelled`,
-ticket `ready` with attempt 0, `ticket_event_count` of `ticket.created` and `ticket.ready`
-1 each and of `ticket.failed_retriable`/`ticket.failed_terminal` 0, `event_count("job.failed")`
-0. Red: the run fails with `NoEligibleWorker` and a terminal ticket. Green:
+`event_count("job.failed")` 0; the identify ticket `ready` with attempt 0 and its ordered
+event kinds (`SELECT kind FROM events WHERE subject_type='ticket' AND subject_id=? ORDER BY
+id`) exactly `["ticket.created", "ticket.ready"]`; the hash ticket `succeeded` (drained) and
+`held_lease_count() == 0`. Red (after Task 2, before step 3 below): the run never returns
+because the flag is ignored and dispatch re-enters; bound the await with a 10 s timeout so
+red is a timeout panic. Green:
 `cargo test -p voom-control-plane cancellation_between_selection_and_record`.
 
 Steps:
