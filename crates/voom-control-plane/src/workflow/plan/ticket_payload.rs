@@ -55,6 +55,7 @@ impl WorkflowTicketPayload {
         let timing = EffectiveTiming::for_test(25, 10);
         let mut rendered_payload = rendered_payload;
         let mut declared_artifact_access = None;
+        let envelope_root = parent_envelope_output(&rendered_payload).map(|(root, _)| root.0);
         if operation.is_byte_touching()
             && let Some(object) = rendered_payload.as_object_mut()
         {
@@ -71,8 +72,6 @@ impl WorkflowTicketPayload {
                 .unwrap_or(7);
             object.insert("source_storage_root_id".to_owned(), json!(root));
             object.insert("source_location_id".to_owned(), json!(location));
-            let envelope_root =
-                parent_envelope_output(&Value::Object(object.clone())).map(|(root, _)| root.0);
             let destination = destination_role(operation).map(|_| {
                 StorageRootId(
                     object
