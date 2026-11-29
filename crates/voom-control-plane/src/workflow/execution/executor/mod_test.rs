@@ -54,6 +54,61 @@ use voom_plan::TargetRef;
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
 #[tokio::test]
+async fn offset_eligibility_executor_waits_and_dispatches_at_the_deadline() {
+    let fixture = ExecutorFixture::with_ready_tickets(1).await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    executor
+        .create_root_tickets(&fixture.plan, &workflow_id, job_id, T0)
+        .await
+        .unwrap();
+    let ticket = executor
+        .ready_workflow_tickets(job_id, &workflow_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    sqlx::query(
+        "UPDATE tickets SET next_eligible_at = '1969-12-31T21:00:00.000000001-03:00' WHERE id = ?",
+    )
+    .bind(i64::try_from(ticket.id.0).unwrap())
+    .execute(&fixture.cp.pool)
+    .await
+    .unwrap();
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    assert!(
+        !state.has_fatal_error(),
+        "a future ticket must not fail its workflow"
+    );
+    assert_eq!(fixture.lease_count().await, 0);
+    assert_eq!(
+        executor
+            .retry_delay(job_id, &workflow_id, T0)
+            .await
+            .unwrap(),
+        Some(Duration::from_nanos(1))
+    );
+    fixture.clock.advance(time::Duration::nanoseconds(1));
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    assert!(!state.has_fatal_error());
+    state.drain_active(&executor, &invocation).await;
+    assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
+    assert_eq!(fixture.job_state(job_id).await, "open");
+}
+
+#[tokio::test]
 async fn retry_on_database_locked_retries_locked_errors_until_success() {
     let attempts = AtomicU32::new(0);
 
@@ -4259,4 +4314,59 @@ async fn heartbeat_cancellation_preserves_partial_frame() {
     result.unwrap();
     assert_eq!(fixture.held_lease_count().await, 0);
     assert_eq!(fixture.ticket_state(ticket_id).await, "succeeded");
+}
+
+/// Corrupt input must reach the workflow caller as `MALFORMED_MEDIA` with the
+/// worker's diagnostic, not `INTERNAL` (#935, ADR 0146).
+#[tokio::test]
+async fn malformed_media_error_frame_preserves_code_and_message() {
+    let fixture = ExecutorFixture::with_ready_tickets(0).await;
+    let (ticket_id, lease_id) = fixture
+        .create_heartbeat_test_lease(fixture.worker_id())
+        .await;
+    let frame = ProgressFrame::Error {
+        lease_id,
+        seq: 0,
+        emitted_at: T0,
+        class: FailureClass::MalformedMedia,
+        code: ErrorCode::MalformedMedia,
+        message: "Invalid data found when processing input".to_owned(),
+        payload: None,
+    };
+    let mut bytes = serde_json::to_vec(&frame).unwrap();
+    bytes.push(b'\n');
+    let (input, mut output) = tokio::io::duplex(4096);
+    output.write_all(&bytes).await.unwrap();
+    output.shutdown().await.unwrap();
+    let dispatch = DispatchStream {
+        response: OperationResponse {
+            lease_id,
+            accepted_at: T0,
+        },
+        frames: NdjsonReader::new(
+            Box::pin(input) as Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+            lease_id,
+        ),
+    };
+    let options = WorkflowExecutorOptions::for_tests();
+    let error = crate::workflow::execution::dispatch::consume_dispatch_stream(
+        &fixture.cp,
+        lease_id,
+        OperationKind::HashFile,
+        dispatch,
+        options.dispatch_options().stream_options(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code(), "MALFORMED_MEDIA");
+    assert_eq!(
+        error.to_string(),
+        "malformed media: Invalid data found when processing input"
+    );
+    assert_eq!(fixture.held_lease_count().await, 0);
+    assert_eq!(fixture.ticket_state(ticket_id).await, "failed");
+    let executor = fixture.executor_with_options(options);
+    let class = executor.ticket_failure_class(ticket_id).await.unwrap();
+    assert_eq!(class, Some(FailureClass::MalformedMedia));
 }

@@ -645,3 +645,28 @@ async fn compatibility_reuse_rejects_corrupt_canonical_lineage() {
         "corrupt canonical evidence cannot create another operation"
     );
 }
+
+#[tokio::test]
+async fn reset_abandoned_ignores_an_unbound_verification() {
+    let fixture = fixture().await;
+    let mut tx = crate::tx::begin_read_then_write(&fixture.pool, "test: reset unbound")
+        .await
+        .unwrap();
+    SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
+        &mut tx,
+        ArtifactVerificationId(1),
+        ArtifactHandleId(1),
+        fixture.source_file_version_id,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audio_synthesis_operations")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        operations, 0,
+        "a commit with no synthesis producer has nothing to reconcile"
+    );
+}

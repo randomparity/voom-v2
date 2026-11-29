@@ -375,3 +375,29 @@ fn make_dir_symlink(target: &Path, link: &Path) {
 fn make_dir_symlink(target: &Path, link: &Path) {
     std::os::windows::fs::symlink_dir(target, link).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_promotion_ancestors_resolve_without_creation_or_symlink_traversal() {
+    let dir = artifact_tempdir();
+    let root = dir.path().canonicalize().unwrap();
+    let missing = root.join("removed/operation/result.bin");
+    assert_eq!(
+        canonical_promotion_leaf_no_symlink(&missing).await.unwrap(),
+        missing
+    );
+    assert!(!root.join("removed").exists());
+
+    let real = root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = root.join("alias");
+    make_dir_symlink(&real, &alias);
+    let error = canonical_promotion_leaf_no_symlink(alias.join("removed/result.bin"))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("must not traverse a symlink"),
+        "{error}"
+    );
+    assert!(!real.join("removed").exists());
+}

@@ -111,6 +111,139 @@ async fn make_worker_eligible(
 }
 
 #[tokio::test]
+async fn offset_eligibility_acquisition_uses_exact_fractional_deadlines() {
+    for (stored, deadline) in [
+        ("1970-01-01T05:00.33+05:00", "1970-01-01T00:00:19.8Z"),
+        ("1970-01-01T05,0055+05:00", "1970-01-01T00:00:19.8Z"),
+        (
+            "1970-01-01T00:00:00.0000000004Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ),
+        (
+            "1970-01-01T00:00.00000000001Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ),
+        ("2016-12-31T23:59:60.25Z", "2016-12-31T23:59:59.999999999Z"),
+        (
+            "9999-12-31T23:59.999999999999+01:00",
+            "9999-12-31T23:00:00Z",
+        ),
+        ("9999-12-31T22:59.999999999999Z", "9999-12-31T23:00:00Z"),
+        (
+            "9999-12-31T23:59.999999999999-01:00",
+            "9999-12-31T23:00:00-02:00",
+        ),
+        (
+            "9999-12-31T23:59.999999999999-24:00",
+            "9999-12-31T23:00:00-25:00",
+        ),
+        ("9999-12-31T23:00:00-25:00", "9999-12-31T23:00:00-25:00"),
+    ] {
+        let (pool, tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(stored)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let deadline = parse_iso8601(deadline).unwrap();
+        let before = tickets.get(ticket_id).await.unwrap().unwrap();
+        let early = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: deadline - Duration::nanoseconds(1),
+            })
+            .await;
+        assert!(
+            matches!(early, Err(VoomError::Conflict(_))),
+            "early: {stored}: {early:?}"
+        );
+        assert_eq!(
+            tickets.get(ticket_id).await.unwrap().unwrap().epoch,
+            before.epoch
+        );
+        let lease = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: deadline,
+            })
+            .await
+            .unwrap();
+        assert_eq!(lease.ticket_id, ticket_id);
+    }
+}
+
+#[tokio::test]
+async fn offset_eligibility_future_ticket_preserves_invalid_clock_error() {
+    let (pool, _tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+    sqlx::query("UPDATE tickets SET next_eligible_at = '1970-01-01T01:00:00Z' WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = T0.to_offset(time::UtcOffset::from_hms(0, 0, 1).unwrap());
+    let error = leases
+        .acquire(NewLease {
+            ticket_id,
+            worker_id,
+            ttl: Duration::seconds(60),
+            now,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VoomError::Internal(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn offset_eligibility_acquisition_preserves_exact_instant_boundaries() {
+    for (timestamp, due) in [
+        ("1970-01-01T04:00:00+05:00", true),
+        ("1970-01-01T05:00:00+05:00", true),
+        ("1970-01-01T00:00:00Z", true),
+        ("1969-12-31T21:00:00-03:00", true),
+        ("1970-01-01T00:00:00.000000001Z", false),
+        ("1969-12-31T21:00:00.000000001-03:00", false),
+    ] {
+        let (pool, tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = tickets.get(ticket_id).await.unwrap().unwrap();
+        let result = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: T0,
+            })
+            .await;
+        assert_eq!(result.is_ok(), due, "{timestamp}: {result:?}");
+        let after = tickets.get(ticket_id).await.unwrap().unwrap();
+        if due {
+            assert_eq!(after.state, TicketState::Leased);
+            assert_eq!(after.attempt, 1);
+        } else {
+            assert!(matches!(result, Err(VoomError::Conflict(_))));
+            assert_eq!(after.state, TicketState::Ready);
+            assert_eq!(after.attempt, before.attempt);
+            assert_eq!(after.epoch, before.epoch);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn keyset_list_is_newest_first_filters_and_pages() {
     let (pool, trepo, wrepo, lrepo, tid, wid, _tmp) = setup().await;
     wrepo
@@ -2232,4 +2365,104 @@ fn into_lease_result_preserves_the_legacy_error_classification_for_changed_gates
         matches!(capacity, VoomError::NoEligibleWorker(_)),
         "expected NoEligibleWorker, got {capacity:?}"
     );
+}
+
+/// Latest instant the timestamp type can represent.
+fn latest_instant() -> OffsetDateTime {
+    time::PrimitiveDateTime::MAX.assume_utc()
+}
+
+#[tokio::test]
+async fn acquire_with_unrepresentable_expiry_errors_without_writing() {
+    let (pool, trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let before = trepo.get(tid).await.unwrap().unwrap();
+
+    let error = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: latest_instant() - T0 + Duration::nanoseconds(1),
+            now: T0,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    let after = trepo.get(tid).await.unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.attempt, before.attempt);
+    assert_eq!(after.epoch, before.epoch);
+}
+
+#[tokio::test]
+async fn acquire_with_expiry_at_latest_instant_succeeds() {
+    let (_pool, trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: latest_instant() - T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(lease.expires_at, latest_instant());
+    assert_eq!(trepo.get(tid).await.unwrap().unwrap().attempt, 1);
+}
+
+#[tokio::test]
+async fn heartbeat_with_unrepresentable_expiry_errors_without_writing() {
+    let (_pool, _trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    let error = lrepo
+        .heartbeat(
+            lease.id,
+            latest_instant() - T0 + Duration::nanoseconds(1),
+            T0,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let persisted = lrepo.get(lease.id).await.unwrap().unwrap();
+    assert_eq!(persisted.expires_at, lease.expires_at);
+    assert_eq!(persisted.last_heartbeat_at, lease.last_heartbeat_at);
+    assert_eq!(persisted.epoch, lease.epoch);
+}
+
+#[tokio::test]
+async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
+    let (_pool, _trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    let beat = lrepo
+        .heartbeat(lease.id, latest_instant() - T0, T0)
+        .await
+        .unwrap();
+
+    assert_eq!(beat.expires_at, latest_instant());
 }

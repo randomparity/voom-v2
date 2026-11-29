@@ -1480,18 +1480,18 @@ async fn authorize_rejects_out_of_band_blocking_lease_and_aborts_intent() {
 }
 
 #[tokio::test]
-async fn authorize_rejects_wrong_node_and_aborts_intent() {
+async fn authorize_refusal_by_another_node_touches_nothing() {
     let (cp, _db, dir) = fixture().await;
     let wrong = install_second_remote_node(&cp).await;
     let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
-    let intent_id =
-        spawn_and_wait_pending_intent(&cp, staged.artifact_handle_id, dir.path().join("t.bin"))
-            .await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
 
-    let err = node_authorize(&cp, &wrong, intent_id).await.unwrap_err();
+    let err = node_authorize(&cp, &wrong, prepared.intent_id)
+        .await
+        .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::Conflict);
-    // Drift aborts the still-pending intent fail-closed.
-    assert_eq!(intent_state(&cp, intent_id).await, "aborted");
+    // A node that neither holds the pin nor owns the root cannot end the attempt.
+    assert_drift_settled(&cp, &prepared, ("pending", "pending", false)).await;
 }
 
 #[tokio::test]
@@ -1515,6 +1515,192 @@ async fn authorize_rejects_staging_location_epoch_bump_and_aborts_intent() {
     let err = node_authorize(&cp, &node, intent_id).await.unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::Conflict);
     assert_eq!(intent_state(&cp, intent_id).await, "aborted");
+    // The record is settled, but a pin at another epoch is not this intent's
+    // unchanged staging and stays live.
+    let record_id = latest_record_id(&cp, staged.artifact_handle_id).await;
+    assert_eq!(record_state(&cp, record_id).await, "failed");
+    let pin = intent_staging_location_id(&cp, intent_id).await;
+    assert!(!file_location_retired(&cp, pin).await);
+}
+
+#[tokio::test]
+async fn authorize_refusal_settles_and_releases_the_slot() {
+    for cause in ["reassigned-root", "blocking-lease", "retired-pin"] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let other = install_second_remote_node(&cp).await;
+        let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+        let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+        let undo = induce_refusal(&cp, cause, &other, &staged, &prepared).await;
+
+        let err = node_authorize(&cp, &node, prepared.intent_id)
+            .await
+            .unwrap_err();
+        let expected = if cause == "blocking-lease" {
+            ErrorCode::BlockedByUseLease
+        } else {
+            ErrorCode::Conflict
+        };
+        assert_eq!(err.error_code(), expected, "{cause}: {err}");
+        assert_drift_settled(&cp, &prepared, ("aborted", "failed", true)).await;
+
+        sqlx::raw_sql(undo)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let successor = prepare_for_abort(&cp, &staged, dir.path()).await;
+        assert_ne!(successor.record.id, prepared.record.id, "{cause}");
+        assert_eq!(intent_state(&cp, successor.intent_id).await, "pending");
+    }
+}
+
+#[tokio::test]
+async fn authorize_refusal_keeps_its_error_when_settlement_fails() {
+    for corruption in ["retirement-tripwire", "pending-epoch", "owner-probe"] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let other = install_second_remote_node(&cp).await;
+        let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+        let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+        induce_refusal(&cp, "reassigned-root", &other, &staged, &prepared).await;
+        let sql = match corruption {
+            "retirement-tripwire" => {
+                "CREATE TRIGGER fail_drift_retirement BEFORE UPDATE OF retired_at ON file_locations BEGIN SELECT RAISE(FAIL, 'drift retirement tripwire'); END"
+            }
+            "pending-epoch" => "UPDATE artifact_commit_intents SET intent_epoch = 1",
+            _ => {
+                "UPDATE artifact_verifications SET report = json_set(report, '$.owner_probe', json('{}'))"
+            }
+        };
+        sqlx::raw_sql(sql)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+
+        let err = node_authorize(&cp, &node, prepared.intent_id)
+            .await
+            .unwrap_err();
+        let expected = if corruption == "owner-probe" {
+            ErrorCode::DbUnreachable
+        } else {
+            ErrorCode::Conflict
+        };
+        assert_eq!(err.error_code(), expected, "{corruption}: {err}");
+        assert_drift_settled(&cp, &prepared, ("pending", "pending", false)).await;
+    }
+}
+
+#[tokio::test]
+async fn authorize_refusal_keeps_extraction_members_for_group_abandonment() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_extraction_member(&cp, &staged, &prepared, true).await;
+    let input = crate::artifact::commit::intent::RemoteCommitAuthorizeInput {
+        intent_id: prepared.intent_id,
+        node_id: node.node_id,
+        token: node.token.clone(),
+        incarnation_id: node.incarnation_id,
+        idempotency_key: unique_key("group-drift"),
+        request_hash: unique_key("group-drift-hash"),
+    };
+    let refusal = VoomError::Conflict("group member refused".to_owned());
+
+    // Settlement is driven directly: a genuine member carries owner evidence
+    // the authorization guard would otherwise demand first.
+    let mut tx = voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: group drift")
+        .await
+        .unwrap();
+    super::intent::settle_pending_on_drift_in_tx(&cp, &mut tx, &input, cp.clock().now(), &refusal)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Extraction-group abandonment (#927) owns the record and pin.
+    assert_drift_settled(&cp, &prepared, ("aborted", "pending", false)).await;
+}
+
+#[tokio::test]
+async fn replayed_authorize_refusal_returns_the_stored_error() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let other = install_second_remote_node(&cp).await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    let undo = induce_refusal(&cp, "reassigned-root", &other, &staged, &prepared).await;
+    let authorize = || {
+        cp.remote_authorize_commit_intent(
+            crate::artifact::commit::intent::RemoteCommitAuthorizeInput {
+                intent_id: prepared.intent_id,
+                node_id: node.node_id,
+                token: node.token.clone(),
+                incarnation_id: node.incarnation_id,
+                idempotency_key: "drift-refusal-replay".to_owned(),
+                request_hash: "drift-refusal-replay-hash".to_owned(),
+            },
+        )
+    };
+
+    let first = authorize().await.unwrap_err();
+    assert_drift_settled(&cp, &prepared, ("aborted", "failed", true)).await;
+    sqlx::raw_sql(undo)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let replayed = authorize().await.unwrap_err();
+    assert_eq!(replayed.error_code(), first.error_code());
+    assert_eq!(replayed.to_string(), first.to_string());
+    assert_drift_settled(&cp, &prepared, ("aborted", "failed", true)).await;
+}
+
+/// Make the owner's authorization refuse; returns SQL that removes the cause.
+async fn induce_refusal(
+    cp: &ControlPlane,
+    cause: &str,
+    other: &SimulatedOwnerNode,
+    staged: &VerifiedStage,
+    prepared: &PreparedCommit,
+) -> &'static str {
+    let (sql, undo) = match cause {
+        "reassigned-root" => (
+            format!(
+                "UPDATE library_roots SET owner_node_id = {} WHERE id = 9000001",
+                other.node_id.0
+            ),
+            "UPDATE library_roots SET owner_node_id = (SELECT owner_node_id FROM artifact_commit_intents ORDER BY id LIMIT 1) WHERE id = 9000001",
+        ),
+        "blocking-lease" => (
+            format!(
+                "INSERT INTO asset_use_leases (kind, scope_version_id, issuer_kind, issuer_ref, blocking_mode, ttl_bound, acquired_at, expires_at, clock_source) VALUES ('playback', {}, 'user', 'out-of-band', 'blocking', 1, '1970-01-01T00:00:00Z', '9999-01-01T00:00:00Z', 'control_plane')",
+                staged.source_file_version_id.0
+            ),
+            "DELETE FROM asset_use_leases",
+        ),
+        _ => (
+            format!(
+                "UPDATE file_locations SET epoch = epoch + 1, retired_at = '1970-01-01T00:00:01Z' WHERE id = {}",
+                prepared.finalize.staging_file_location.unwrap().0.0
+            ),
+            "SELECT 1",
+        ),
+    };
+    sqlx::raw_sql(&sql)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    undo
+}
+
+/// Assert (intent state, record state, staging pin retired).
+async fn assert_drift_settled(
+    cp: &ControlPlane,
+    prepared: &PreparedCommit,
+    (intent, record, retired): (&str, &str, bool),
+) {
+    assert_eq!(intent_state(cp, prepared.intent_id).await, intent);
+    assert_eq!(record_state(cp, prepared.record.id).await, record);
+    let pin = prepared.finalize.staging_file_location.unwrap().0;
+    assert_eq!(file_location_retired(cp, pin).await, retired);
 }
 
 #[tokio::test]
@@ -3115,23 +3301,7 @@ async fn abort_commit_preserves_extraction_members_with_missing_commit_binding()
         let (cp, _db, dir) = fixture().await;
         let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
         let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
-        sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
-            INSERT INTO media_variants (id, media_work_id, label, created_at) VALUES (900, 900, 'main', '1970-01-01T00:00:00Z');
-            INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at) VALUES (900, 900, 'Group', '1970-01-01T00:00:00Z');")
-            .execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (900, ?, '1970-01-01T00:00:00Z', '{}')")
-            .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id, state, created_at) VALUES (900, 'abort-group', ?, 900, 900, 'prepared', '1970-01-01T00:00:00Z')")
-            .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) VALUES (900, 0, 'audio-0', 0, 'external_audio', ?, ?, ?, ?, ?)")
-            .bind(&prepared.record.target_path)
-            .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
-            .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
-            .bind(i64::try_from(prepared.record.verification_id.0).unwrap())
-            .bind(if clear_commit { None } else { Some(i64::try_from(prepared.record.id.0).unwrap()) })
-            .execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path) VALUES (900, 1, 'audio-1', 1, 'external_audio', '/group-sibling')")
-            .execute(cp.pool_for_test()).await.unwrap();
+        bind_extraction_member(&cp, &staged, &prepared, !clear_commit).await;
         assert!(
             sqlx::query("PRAGMA foreign_key_check")
                 .fetch_all(cp.pool_for_test())
@@ -3200,4 +3370,211 @@ async fn abort_commit_preserves_applying_fence_when_its_receipt_was_lost() {
     assert_eq!(intent_state(&cp, prepared.intent_id).await, "authorized");
     assert_eq!(record_state(&cp, prepared.record.id).await, "pending");
     assert!(!file_location_retired(&cp, prepared.finalize.staging_file_location.unwrap().0).await);
+}
+
+/// Make `prepared` an extraction-operation member with one sibling output.
+async fn bind_extraction_member(
+    cp: &ControlPlane,
+    staged: &VerifiedStage,
+    prepared: &PreparedCommit,
+    bound: bool,
+) {
+    sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
+        INSERT INTO media_variants (id, media_work_id, label, created_at) VALUES (900, 900, 'main', '1970-01-01T00:00:00Z');
+        INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at) VALUES (900, 900, 'Group', '1970-01-01T00:00:00Z');")
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (900, ?, '1970-01-01T00:00:00Z', '{}')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id, state, created_at) VALUES (900, 'abort-group', ?, 900, 900, 'prepared', '1970-01-01T00:00:00Z')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) VALUES (900, 0, 'audio-0', 0, 'external_audio', ?, ?, ?, ?, ?)")
+        .bind(&prepared.record.target_path)
+        .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
+        .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
+        .bind(i64::try_from(prepared.record.verification_id.0).unwrap())
+        .bind(bound.then(|| i64::try_from(prepared.record.id.0).unwrap()))
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path) VALUES (900, 1, 'audio-1', 1, 'external_audio', '/group-sibling')")
+        .execute(cp.pool_for_test()).await.unwrap();
+}
+
+/// Bind a staged synthesis producer, its companion and its terminal generation-0
+/// attempt to the prepared commit's verification and handle.
+async fn bind_synthesis_producer(
+    cp: &ControlPlane,
+    staged: &VerifiedStage,
+    prepared: &PreparedCommit,
+) {
+    sqlx::raw_sql("INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at) VALUES (901, 'synth', 'synthetic', 'active', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) VALUES (901, 'synth', 'open', 0, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO tickets (id, job_id, kind, state, priority, payload, attempt, max_attempts, next_eligible_at, created_at, state_changed_at) VALUES (901, 901, 'synth', 'leased', 0, '{}', 1, 3, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO leases (id, ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds) VALUES (901, 901, 901, 'held', '1970-01-01T00:00:00Z', '9999-01-01T00:00:00Z', '1970-01-01T00:00:00Z', 3600);")
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (901, ?, '1970-01-01T00:00:00Z', '{}')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap())
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_synthesis_operations (id, operation_key, planned_operation_id, source_file_version_id, source_media_snapshot_id, target_codec, target_channels, container, target_path, state, dispatch_generation, claim_lease_id, claim_token, claim_expires_at, staging_path, expected_size_bytes, expected_checksum, worker_result, artifact_handle_id, artifact_location_id, verification_id, probe_worker_id, probe_payload, created_at) VALUES (901, 'abandoned-synthesis', 'node', ?, 901, 'aac', 2, 'mkv', '/abandoned-synthesis.mkv', 'staged', 0, 901, 'claim', '9999-01-01T00:00:00Z', '/g0/out.mkv', 1, 'hash', '{}', ?, ?, ?, 901, '{}', '1970-01-01T00:00:00Z')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap())
+        .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
+        .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
+        .bind(i64::try_from(prepared.record.verification_id.0).unwrap())
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::raw_sql("INSERT INTO audio_synthesis_companions (operation_id, ordinal, companion_id, source_snapshot_stream_id, source_provider_stream_index, result_snapshot_stream_id, result_provider_stream_index, codec, channels, disposition_default, disposition_forced, disposition_commentary, result_facts) VALUES (901, 0, 'companion', 'a-1', 1, 'companion', 2, 'aac', 2, 1, 0, 0, '{}');
+        INSERT INTO audio_synthesis_dispatch_attempts (operation_id, generation, dispatch_lease_id, worker_id, worker_epoch, idempotency_key, attempt_directory, staging_path, status, evidence_kind, evidence_at, created_at) VALUES (901, 0, 901, 901, 0, 'abandoned-synthesis-0', '/g0', '/g0/out.mkv', 'terminal', 'terminal_response', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');")
+        .execute(cp.pool_for_test()).await.unwrap();
+}
+
+/// (state, generation, any bound producer column still set, any companion result set)
+async fn synthesis_producer(cp: &ControlPlane) -> (String, i64, bool, bool) {
+    let (state, generation, bound): (String, i64, bool) = sqlx::query_as(
+        "SELECT state, dispatch_generation, COALESCE(claim_token, claim_lease_id, \
+         claim_expires_at, staging_path, expected_size_bytes, expected_checksum, worker_result, \
+         artifact_handle_id, artifact_location_id, verification_id, probe_worker_id, \
+         probe_payload) IS NOT NULL FROM audio_synthesis_operations WHERE id = 901",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    let results: bool = sqlx::query_scalar(
+        "SELECT COALESCE(result_provider_stream_index, codec, channels, language, title, \
+         disposition_default, disposition_forced, disposition_commentary, result_facts) \
+         IS NOT NULL FROM audio_synthesis_companions WHERE operation_id = 901",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    (state, generation, bound, results)
+}
+
+#[tokio::test]
+async fn abort_commit_returns_the_staged_synthesis_producer_to_a_fresh_generation() {
+    let (cp, _db, dir) = fixture().await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+
+    let report = cp
+        .abort_commit(staged.artifact_handle_id, prepared.intent_id)
+        .await
+        .unwrap();
+
+    assert_eq!(report.state, ArtifactCommitState::Failed);
+    // A retry of the same key must find a fresh, unclaimed generation with no
+    // write-once result left from the abandoned one.
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("planned".to_owned(), 1, false, false)
+    );
+    let attempt: String = sqlx::query_scalar(
+        "SELECT status FROM audio_synthesis_dispatch_attempts \
+         WHERE operation_id = 901 AND generation = 0",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(
+        attempt, "terminal",
+        "the abandoned generation stays as history"
+    );
+}
+
+#[tokio::test]
+async fn abort_commit_rolls_back_with_a_contradictory_synthesis_producer() {
+    let (cp, _db, dir) = fixture().await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+    // A staged producer whose encoder never reported terminal cannot belong to
+    // a commit that is safe to abandon.
+    sqlx::raw_sql(
+        "UPDATE audio_synthesis_dispatch_attempts \
+         SET status = 'active', evidence_kind = NULL, evidence_at = NULL",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+
+    let error = cp
+        .abort_commit(staged.artifact_handle_id, prepared.intent_id)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{error}");
+    assert_eq!(intent_state(&cp, prepared.intent_id).await, "pending");
+    assert_eq!(record_state(&cp, prepared.record.id).await, "pending");
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("staged".to_owned(), 0, true, true)
+    );
+}
+
+#[tokio::test]
+async fn abort_commit_keeps_an_ambiguous_synthesis_producer_staged() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    node_authorize(&cp, &node, prepared.intent_id)
+        .await
+        .unwrap();
+    node_report_applying(&cp, &node, prepared.intent_id)
+        .await
+        .unwrap();
+    // Bound after the fence: the owner-evidence guard would refuse a local
+    // verification that carries a synthesis producer.
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+
+    let error = cp
+        .abort_commit(staged.artifact_handle_id, prepared.intent_id)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::Conflict, "{error}");
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("staged".to_owned(), 0, true, true)
+    );
+}
+
+#[tokio::test]
+async fn drift_settlement_returns_the_staged_synthesis_producer_to_a_fresh_generation() {
+    let (cp, _db, dir) = fixture().await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+    let mut tx = voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: drift synthesis")
+        .await
+        .unwrap();
+    let intent = cp
+        .artifact_commit_intents
+        .require_intent_in_tx(&mut tx, prepared.intent_id)
+        .await
+        .unwrap();
+    let scope = super::recovery::read_receiptless_scope_in_tx(&cp, &mut tx, &intent)
+        .await
+        .unwrap();
+    // The drift entry validates genuine owner evidence first, which a local
+    // verification cannot carry; it reaches the producer only through this
+    // shared settlement, the same call operator abort makes.
+    super::recovery::settle_receiptless_in_tx(
+        &cp,
+        &mut tx,
+        &intent,
+        &scope,
+        ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: "authorization refused".to_owned(),
+            finished_at: cp.clock().now(),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(intent_state(&cp, prepared.intent_id).await, "aborted");
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("planned".to_owned(), 1, false, false)
+    );
 }
