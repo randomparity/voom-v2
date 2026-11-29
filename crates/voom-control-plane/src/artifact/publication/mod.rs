@@ -654,13 +654,15 @@ impl PendingMedia {
                     .ok_or_else(|| {
                         VoomError::database("waiting owner verification disappeared".to_owned())
                     })?;
-                audio::guard_binding_in_tx(&mut tx, &self.context, &verification, cp.clock().now())
-                    .await?;
+                // A stopped commit may already have released its audio producer
+                // (#936), so the stop is reported before the producer binding is read.
                 if matches!(record.state, voom_store::repo::media::artifacts::ArtifactCommitState::Failed | voom_store::repo::media::artifacts::ArtifactCommitState::RecoveryRequired)
                     || matches!(intent.state, voom_store::repo::media::artifact_commit_intents::ArtifactCommitIntentState::Aborted | voom_store::repo::media::artifact_commit_intents::ArtifactCommitIntentState::RecoveryRequired)
                 {
                     return Err(VoomError::Conflict("owner media publication stopped; prepared artifacts retained".to_owned()));
                 }
+                audio::guard_binding_in_tx(&mut tx, &self.context, &verification, cp.clock().now())
+                    .await?;
             }
             // Keep replay and held-lease checks in one snapshot: a later lease
             // read could mistake successful publication for lost authority.
