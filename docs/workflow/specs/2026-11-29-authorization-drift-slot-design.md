@@ -26,7 +26,10 @@ source check classifies a missing or mismatched source location together with li
 
 1. A refusal whose error code is a storage fault (`DbUnreachable`, `DbUninitialized`,
    `DbPartialSchema`, `DbDirtyMigration`, `DbSchemaTooNew`, `Internal`) settles nothing.
-   Every other refusal attempts settlement.
+   Every other refusal attempts settlement. Today `authorize_pending_mutation` refuses
+   with `Conflict`, `NotFound`, `ConfigInvalid`, `BlockedByUseLease` and the other
+   commit-gate codes; a refusal code added later settles by default, and the
+   settlement's own validation (items 4–9) still decides whether anything changes.
 2. Settlement runs inside the transaction that reports the refusal: the reservation
    transaction for replay-stored refusals (in a savepoint), or a new
    `begin_read_then_write` transaction for non-replayable refusals such as
@@ -66,7 +69,9 @@ source check classifies a missing or mismatched source location together with li
     pin's live address. While the pin is unchanged (live at the pinned epoch) or
     directly retired (retired at pinned epoch + 1), its address must equal the prepared
     address. The prepared root must equal the storage root of the dispatched output at
-    the associated index. Existing diagnostics (`owner verification intent missing`,
+    the associated index (a missing index or a non-mutation dispatch is a database
+    error). `audio::resolve_in_tx` rewrites only output locators, never roots, so the
+    persisted dispatch's roots are the staged roots. Existing diagnostics (`owner verification intent missing`,
     `staging pin missing`, `output association missing` / `ambiguous`) are kept, so
     committed reuse (`publication/reuse.rs`) reports the same errors.
 
@@ -80,9 +85,14 @@ source check classifies a missing or mismatched source location together with li
    staging pin retired, atomically; corruption is reported as a database error and
    never consumed as drift; publication evidence keeps its corruption checks.
 3. Accepted failure classes:
-   - A settlement refused by corruption leaves the slot occupied; the refusal is still
-     returned and an operator can inspect it with `abort_commit` (ADR 0139). Bounded:
-     corruption needs an operator anyway.
+   - A refused settlement (corruption, a live replacement, invalid owner evidence)
+     leaves the slot occupied until the cause is repaired; the refusal is still returned.
+     A later authorize retry re-runs settlement. `abort_commit` shares the same
+     validation, so it refuses the same inputs and reports the database error.
+   - A non-replayable refusal (`BlockedByUseLease`) settles in a second transaction; if
+     the lease ends in between, the commit still fails terminally. Bounded: the intent
+     was already aborted before this change, no bytes are touched, and a new prepare
+     re-pins the verified staging.
    - A pin moved after prepare is left live. Not reachable in production: no writer
      updates a staging pin's address (`update_file_location_address_in_tx` is used only
      for terminal result locations in `workflow/coordinator/promotion.rs`).

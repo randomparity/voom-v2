@@ -87,7 +87,9 @@ Steps:
    `mark_aborted_in_tx(tx, intent.id, failure.finished_at)`, `mark_commit_failed_in_tx`,
    then retire `scope.location` with `expected_epoch = intent.staging_location_epoch`
    only when `scope.location.retired_at.is_none() && scope.location.epoch ==
-   intent.staging_location_epoch`. `abort_commit` passes its existing abandonment failure.
+   intent.staging_location_epoch`. `abort_commit` passes its existing abandonment failure;
+   its earlier `Conflict` for a live pin at another epoch (recovery.rs:92-96) means the
+   added epoch condition never changes its behavior.
 4. Add the re-export to `commit/mod.rs`; run the green command; commit
    `refactor(commit): share receiptless abort validation and settlement`.
 
@@ -233,8 +235,10 @@ Steps:
    `staging_location_epoch + u64::from(retired)` require its rooted address to equal the
    prepared one (`owner verification staging pin differs from its prepared address`);
    match observed outputs by the prepared locator with their index; after decoding the
-   dispatch require `planned_outputs(&dispatch)?[index].storage_root_id ==` the prepared
-   root (`owner verification prepared root differs from its dispatched output`).
+   dispatch require `planned_outputs(&dispatch)` to be `Some` (database error
+   `persisted owner dispatch is not a mutation`) and
+   `outputs.get(index).map(|o| o.storage_root_id) == Some(prepared_root)` (database error
+   `owner verification prepared root differs from its dispatched output`).
 5. Run the green command and the node-agent suite; `just fmt-check`, `just lint`,
    `just source-checks`; commit `fix(publication): validate owner evidence through the
    prepared staging association`.
