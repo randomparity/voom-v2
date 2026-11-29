@@ -25,6 +25,8 @@ queries and input construction, and ends before the completion timer. Completion
 `complete_scan_session(input).await`; result unwrapping and every post-completion correctness
 assertion occur afterwards. A `SCAN_SESSION_SCALE ` prefixed JSON record appears after those
 assertions succeed. Its seconds fields are diagnostic values, with no timing assertions.
+Libtest can prepend the test name on that line: locate `SCAN_SESSION_SCALE ` anywhere
+on the line and decode the JSON suffix after the marker.
 
 The procedure was frozen in the [reviewed design](workflow/specs/2026-11-29-scan-session-performance-design.md)
 before capture. Precompile separately with the default debug/test profile:
