@@ -4,7 +4,7 @@ use std::time::Duration;
 #[cfg(test)]
 use serde_json::Value;
 use tokio::time::Instant;
-use voom_core::{ErrorCode, FailureClass, LeaseId, TicketId, VoomError, WorkerId};
+use voom_core::{FailureClass, LeaseId, TicketId, VoomError, WorkerId};
 use voom_store::repo::execution::tickets::Ticket;
 use voom_worker_protocol::{
     DispatchStream, NdjsonOutcome, OperationKind, OperationRequest, ProgressFrame, ProtocolError,
@@ -306,31 +306,30 @@ fn map_dispatch_setup_protocol_error(err: &ProtocolError) -> VoomError {
 }
 
 fn voom_error_for_failure_class(class: FailureClass, message: String) -> VoomError {
-    match class.into_error_code() {
-        ErrorCode::WorkerTimeout => VoomError::WorkerTimeout(message),
-        ErrorCode::WorkerCrash => VoomError::WorkerCrash(message),
-        ErrorCode::NoEligibleWorker => VoomError::NoEligibleWorker(message),
-        ErrorCode::ArtifactUnavailable => VoomError::ArtifactUnavailable(message),
-        ErrorCode::ArtifactChecksumMismatch => VoomError::ArtifactChecksumMismatch(message),
-        ErrorCode::ExternalSystemUnavailable => VoomError::ExternalSystemUnavailable(message),
-        ErrorCode::ExternalSystemRateLimited => VoomError::ExternalSystemRateLimited(message),
-        ErrorCode::VerificationFailure => VoomError::VerificationFailure(message),
-        ErrorCode::BackupFailure => VoomError::BackupFailure(message),
-        ErrorCode::CommitFailure => VoomError::CommitFailure(message),
-        ErrorCode::PolicyParseError => VoomError::PolicyParseError(message),
-        ErrorCode::PolicyValidationError => VoomError::PolicyValidationError(message),
-        ErrorCode::MissingCapability => VoomError::MissingCapability(message),
-        ErrorCode::MalformedWorkerResult => VoomError::MalformedWorkerResult(message),
-        ErrorCode::UserCancellation => VoomError::UserCancellation(message),
-        ErrorCode::StaleIdentityEvidence => VoomError::StaleIdentityEvidence(message),
-        ErrorCode::ClosureResolutionIncomplete => VoomError::ClosureResolutionIncomplete(message),
-        ErrorCode::BlockedByUseLease => VoomError::BlockedByUseLease(message),
-        ErrorCode::ApprovalRequired => VoomError::ApprovalRequired(message),
-        ErrorCode::PriorityPolicyConflict => VoomError::PriorityPolicyConflict(message),
-        ErrorCode::AmbiguousWorkerSelection => VoomError::AmbiguousWorkerSelection(message),
-        other => VoomError::Internal(format!(
-            "unsupported worker failure code {other:?}: {message}"
-        )),
+    use FailureClass as C;
+    match class {
+        C::WorkerTimeout | C::ProgressTimeout => VoomError::WorkerTimeout(message),
+        C::WorkerCrash => VoomError::WorkerCrash(message),
+        C::NoEligibleWorker => VoomError::NoEligibleWorker(message),
+        C::ArtifactUnavailable => VoomError::ArtifactUnavailable(message),
+        C::ArtifactChecksumMismatch => VoomError::ArtifactChecksumMismatch(message),
+        C::ExternalSystemUnavailable => VoomError::ExternalSystemUnavailable(message),
+        C::ExternalSystemRateLimited => VoomError::ExternalSystemRateLimited(message),
+        C::VerificationFailure => VoomError::VerificationFailure(message),
+        C::BackupFailure => VoomError::BackupFailure(message),
+        C::CommitFailure => VoomError::CommitFailure(message),
+        C::PolicyParseError => VoomError::PolicyParseError(message),
+        C::PolicyValidationError => VoomError::PolicyValidationError(message),
+        C::MissingCapability => VoomError::MissingCapability(message),
+        C::MalformedWorkerResult => VoomError::MalformedWorkerResult(message),
+        C::UserCancellation => VoomError::UserCancellation(message),
+        C::MalformedMedia => VoomError::MalformedMedia(message),
+        C::StaleIdentityEvidence => VoomError::StaleIdentityEvidence(message),
+        C::ClosureResolutionIncomplete => VoomError::ClosureResolutionIncomplete(message),
+        C::BlockedByActiveUseLease => VoomError::BlockedByUseLease(message),
+        C::ApprovalRequired => VoomError::ApprovalRequired(message),
+        C::PriorityPolicyConflict => VoomError::PriorityPolicyConflict(message),
+        C::AmbiguousWorkerSelection => VoomError::AmbiguousWorkerSelection(message),
     }
 }
 
@@ -377,3 +376,7 @@ fn duration_millis_u32(duration: Duration) -> u32 {
 fn sleep_until(deadline: Instant) -> Pin<Box<tokio::time::Sleep>> {
     Box::pin(tokio::time::sleep_until(deadline))
 }
+
+#[cfg(test)]
+#[path = "dispatch_test.rs"]
+mod tests;
