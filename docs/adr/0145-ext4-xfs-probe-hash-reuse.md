@@ -6,11 +6,13 @@ Accepted (2026-11-29). Amends the filesystem eligibility decision in ADR 0120.
 
 ## Context
 
-The #840 oracle and #890 production workers detected both the restored-mtime edit before
-the probe (O1) and the mid-read edit during the authoritative hash (O10) on native ext4
-and XFS. The unchanged fixture reused the owner hash. Each filesystem had one default
-format, one fixture and one measured Linux 7.3.3 configuration with multigrain timestamps.
-See the [production construction results](../media-evidence-baseline/rollout/README.md#ext4-and-xfs-guard-cases-890).
+The #840 oracle detected the restored-mtime edit before the probe (O1). Its O10 case
+repeated the stat comparison with an open reader. [Oracle results](../media-evidence-baseline/reuse/README.md#ext4-xfs-and-network-changetime-840)
+
+In #890, spike-built production workers reused the unchanged fixture and detected O1
+during the pre-probe check and O10 during the authoritative hash read on native ext4
+and XFS. Each filesystem had one default format, one fixture and one measured Linux
+7.3.3 configuration with multigrain timestamps. [Worker results](../media-evidence-baseline/rollout/README.md#ext4-and-xfs-guard-cases-890)
 
 ## Decision
 
@@ -35,6 +37,8 @@ output verification continue to use their full hashes.
 
 ## Considered & rejected
 
+- **Keep recomputing on ext4 and XFS.** judgment: the measured configurations passed
+  ADR 0120's admission checks, justifying the operator's option to avoid two full reads.
 - **Admit by ext magic alone.** verified: the Linux UAPI assigns the same magic to
   ext2, ext3 and ext4. [Linux filesystem magic](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/magic.h)
 - **Use the mount's filesystem name.** verified: the ext4 driver can mount a compatible
