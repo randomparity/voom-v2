@@ -327,7 +327,8 @@ impl SqliteLeaseRepo {
     ///
     /// # Errors
     ///
-    /// Returns [`VoomError::Config`] for a non-positive TTL,
+    /// Returns [`VoomError::Config`] for a non-positive TTL or an expiry past
+    /// the representable timestamp range,
     /// [`VoomError::NotFound`] when the ticket or worker is missing,
     /// [`VoomError::Conflict`] when ticket state or worker eligibility rejects
     /// acquisition, [`VoomError::Database`] for storage failures, and
@@ -343,12 +344,15 @@ impl SqliteLeaseRepo {
                 "ttl must be positive, got {ttl_secs}s"
             )));
         }
+        let expires_at = checked_expiry(input.now, input.ttl, "lease acquire")?;
 
         let mut savepoint = tx
             .begin()
             .await
             .map_err(|e| VoomError::database_context("lease acquire savepoint begin", e))?;
-        let result = self.acquire_guarded(&mut savepoint, &input, ttl_secs).await;
+        let result = self
+            .acquire_guarded(&mut savepoint, &input, ttl_secs, expires_at)
+            .await;
         match result {
             Ok(outcome @ LeaseAcquireOutcome::Acquired(_)) => {
                 savepoint.commit().await.map_err(|e| {
@@ -396,6 +400,7 @@ impl SqliteLeaseRepo {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         input: &NewLease,
         ttl_secs: i64,
+        expires_at: OffsetDateTime,
     ) -> Result<LeaseAcquireOutcome, VoomError> {
         let ticket = SqliteTicketRepo::new(self.pool.clone())
             .get_in_tx(tx, input.ticket_id)
@@ -469,7 +474,7 @@ impl SqliteLeaseRepo {
             ));
         }
 
-        let expires_str = iso8601(input.now + input.ttl)?;
+        let expires_str = iso8601(expires_at)?;
         let res2 = sqlx::query(
             "INSERT INTO leases \
              (ticket_id, worker_id, state, acquired_at, expires_at, \
@@ -522,7 +527,8 @@ impl SqliteLeaseRepo {
     ///
     /// # Errors
     ///
-    /// Returns [`VoomError::Conflict`] when the lease is missing or not held,
+    /// Returns [`VoomError::Config`] when `now + ttl` is not representable,
+    /// [`VoomError::Conflict`] when the lease is missing or not held,
     /// [`VoomError::Database`] for query or row-decoding failures, and
     /// [`VoomError::Internal`] if timestamps cannot be encoded or the updated
     /// row cannot be re-read.
@@ -533,8 +539,9 @@ impl SqliteLeaseRepo {
         ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
+        let expires_at = checked_expiry(now, ttl, "lease heartbeat")?;
         let now_str = iso8601(now)?;
-        let expires_str = iso8601(now + ttl)?;
+        let expires_str = iso8601(expires_at)?;
         // Clamp the deadline forward only. A heartbeat carrying a shorter TTL
         // than the lease's current deadline must never move expires_at
         // backwards — a shortened deadline could let expire_due reap a lease
@@ -1317,6 +1324,20 @@ async fn force_release_lease_in_tx(
         )));
     };
     Ok(lease)
+}
+
+/// `now + ttl`, rejected before any write when it leaves the timestamp range.
+fn checked_expiry(
+    now: OffsetDateTime,
+    ttl: Duration,
+    operation: &str,
+) -> Result<OffsetDateTime, VoomError> {
+    now.checked_add(ttl).ok_or_else(|| {
+        VoomError::Config(format!(
+            "{operation}: ttl {}s from {now} exceeds the representable timestamp range",
+            ttl.whole_seconds()
+        ))
+    })
 }
 
 const SELECT_LEASE_COLS: &str = "SELECT id, ticket_id, worker_id, state, acquired_at, expires_at, \
