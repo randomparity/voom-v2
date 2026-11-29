@@ -214,8 +214,8 @@ fn reject_same_promotion_entry(
 ///
 /// Existing regular destinations require source byte equality. Historical
 /// source-absent recovery is verified by the caller against durable identity.
-/// Publication retains the source until address/placement commit. Cross-filesystem
-/// placement uses a locked temp sibling, so the destination is never partial.
+/// Publication copies into an independent, locked temp sibling and retains the
+/// source until address/placement commit.
 async fn move_terminal_artifact(
     current: &Path,
     dest: &Path,
@@ -225,7 +225,7 @@ async fn move_terminal_artifact(
     match tokio::fs::symlink_metadata(dest).await {
         Ok(dest_meta) => {
             let destination = resolve_existing_destination(current, dest, &dest_meta).await?;
-            let temp_path = promotion_temp_path(dest, location_id)?;
+            let temp_path = source_present_temp_path(dest, location_id).await?;
             remove_existing_promotion_temp(&temp_path).await?;
             return Ok(destination);
         }
@@ -237,14 +237,7 @@ async fn move_terminal_artifact(
             )));
         }
     }
-    if let Ok(()) = tokio::fs::hard_link(current, dest).await {
-        let temp_path = promotion_temp_path(dest, location_id)?;
-        remove_existing_promotion_temp(&temp_path).await?;
-        return Ok(dest.to_path_buf());
-    }
-    // A failed hard link (typically cross-filesystem EXDEV) falls back to an
-    // atomic copy-into-place.
-    let temp_path = promotion_temp_path(dest, location_id)?;
+    let temp_path = source_present_temp_path(dest, location_id).await?;
     copy_terminal_artifact(current, dest, &temp_path).await
 }
 
@@ -253,20 +246,30 @@ async fn copy_terminal_artifact(
     dest: &Path,
     temp_path: &Path,
 ) -> Result<PathBuf, VoomError> {
-    let temp = PromotionTempOwnership::acquire(temp_path).await?;
-    let result = match tokio::fs::symlink_metadata(dest).await {
-        Ok(dest_meta) => resolve_existing_destination(current, dest, &dest_meta).await,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            copy_into_place(current, dest, &temp)
-                .await
-                .map(|()| dest.to_path_buf())
-        }
-        Err(error) => Err(VoomError::Config(format!(
-            "stat promotion destination {}: {error}",
-            dest.display()
-        ))),
+    let (temp, result) = loop {
+        let (temp, fresh) = PromotionTempOwnership::acquire(temp_path).await?;
+        let result = match tokio::fs::symlink_metadata(dest).await {
+            Ok(dest_meta) => resolve_existing_destination(current, dest, &dest_meta).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !fresh {
+                    // A former reader of this partial can retain its descriptor after chmod.
+                    // Detach it under the lock before writing any new source bytes.
+                    temp.require_single_link()?;
+                    remove_promotion_temp(temp_path).await?;
+                    continue;
+                }
+                copy_into_place(current, dest, &temp)
+                    .await
+                    .map(|()| dest.to_path_buf())
+            }
+            Err(error) => Err(VoomError::Config(format!(
+                "stat promotion destination {}: {error}",
+                dest.display()
+            ))),
+        };
+        break (temp, result);
     };
-    let cleanup = remove_promotion_temp(temp_path).await;
+    let cleanup = remove_promotion_temp(&temp.path).await;
     match result {
         Ok(destination) => {
             cleanup?;
@@ -293,11 +296,24 @@ async fn resolve_existing_destination(
     dest_meta: &std::fs::Metadata,
 ) -> Result<PathBuf, VoomError> {
     canonical_existing_file_no_symlink(current).await?;
+    if dest_meta.file_type().is_file()
+        && same_file::is_same_file(current, dest).map_err(|error| {
+            VoomError::Config(format!(
+                "identify promotion destination {}: {error}",
+                dest.display()
+            ))
+        })?
+    {
+        return Err(VoomError::Config(format!(
+            "promotion source and destination identify the same file: {}",
+            dest.display()
+        )));
+    }
     if dest_meta.file_type().is_file() && files_have_equal_contents(current, dest).await? {
         tracing::info!(
             source = %current.display(),
             destination = %dest.display(),
-            "recovered an interrupted cross-filesystem promotion; the source is \
+            "recovered an interrupted promotion; the source is \
              already copied to the destination"
         );
         return Ok(dest.to_path_buf());
@@ -351,7 +367,7 @@ async fn files_have_equal_contents(a: &Path, b: &Path) -> Result<bool, VoomError
     Ok(true)
 }
 
-/// Durable hidden temp sibling for the copy fallback. The location id makes the
+/// Durable hidden temp sibling for publication. The location id makes the
 /// name stable across retries and distinct across artifacts, so resume reclaims
 /// an interrupted copy instead of allocating another full-size partial. The
 /// file also carries the exclusive lock that prevents concurrent resumes from
@@ -369,17 +385,41 @@ fn promotion_temp_path(dest: &Path, location_id: FileLocationId) -> Result<PathB
     Ok(dest.with_file_name(temp_name))
 }
 
+/// Keep the established reserved name whenever the filesystem can represent it.
+async fn source_present_temp_path(dest: &Path, id: FileLocationId) -> Result<PathBuf, VoomError> {
+    let path = promotion_temp_path(dest, id)?;
+    #[cfg(unix)]
+    if let Err(error) = tokio::fs::symlink_metadata(&path).await
+        && error.raw_os_error() == Some(libc::ENAMETOOLONG)
+    {
+        return Ok(dest.with_file_name(format!(".voom-promote.location-{}.partial", id.0)));
+    }
+    Ok(path)
+}
+
 struct PromotionTempOwnership {
     path: PathBuf,
     file: File,
 }
 
 impl PromotionTempOwnership {
-    async fn acquire(path: &Path) -> Result<Self, VoomError> {
+    async fn acquire(path: &Path) -> Result<(Self, bool), VoomError> {
+        let open_error =
+            |error| VoomError::Config(format!("open promotion temp {}: {error}", path.display()));
         loop {
-            let file = open_promotion_temp(path)?;
+            let (file, fresh) = match open_promotion_temp_file(path, true) {
+                Ok(file) => (file, true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match open_promotion_temp_file(path, false) {
+                        Ok(file) => (file, false),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(open_error(error)),
+                    }
+                }
+                Err(error) => return Err(open_error(error)),
+            };
             if let Some(ownership) = Self::lock_and_validate(path, file).await? {
-                return Ok(ownership);
+                return Ok((ownership, fresh));
             }
         }
     }
@@ -447,41 +487,36 @@ impl PromotionTempOwnership {
         }))
     }
 
-    fn restart_file(&self) -> std::io::Result<tokio::fs::File> {
+    fn require_single_link(&self) -> Result<(), VoomError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let file = self.file.try_clone()?;
-            if file.metadata()?.nlink() != 1 {
-                return Err(std::io::Error::other(
-                    "promotion temp must have a single hard link",
-                ));
+            let metadata = self.file.metadata().map_err(|error| {
+                VoomError::Config(format!(
+                    "stat owned promotion temp {}: {error}",
+                    self.path.display()
+                ))
+            })?;
+            if metadata.nlink() == 1 {
+                return Ok(());
             }
-            file.set_len(0)?;
-            Ok(tokio::fs::File::from_std(file))
         }
-        #[cfg(not(unix))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "cannot prove promotion temp has a single hard link",
-        ))
+        Err(VoomError::Config(format!(
+            "cannot prove promotion temp {} has a single hard link",
+            self.path.display()
+        )))
     }
-}
-
-fn open_promotion_temp(path: &Path) -> Result<File, VoomError> {
-    open_promotion_temp_file(path, true).map_err(|error| {
-        VoomError::Config(format!("open promotion temp {}: {error}", path.display()))
-    })
 }
 
 #[cfg(unix)]
 fn open_promotion_temp_file(path: &Path, create: bool) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
-        .create(create)
+        .create_new(create)
+        .mode(0o600)
         .truncate(false)
         .read(true)
-        .write(true)
+        .write(create)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
@@ -631,11 +666,31 @@ async fn copy_into_place(
     dest: &Path,
     temp: &PromotionTempOwnership,
 ) -> Result<(), VoomError> {
+    temp.require_single_link()?;
     let copy_result = async {
         let mut source = tokio::fs::File::open(current).await?;
-        let mut target = temp.restart_file()?;
+        let mut target = tokio::fs::File::from_std(temp.file.try_clone()?);
         tokio::io::copy(&mut source, &mut target).await?;
         target.flush().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let source_meta = source.metadata().await?;
+            let target_meta = target.metadata().await?;
+            let mut mode = source_meta.mode() & 0o777;
+            // Owner/group grants apply to those identities, not to an unrelated
+            // identity inherited in the output directory.
+            let other = mode & 0o007;
+            if source_meta.uid() != target_meta.uid() {
+                mode &= 0o077 | (other << 6);
+            }
+            if source_meta.gid() != target_meta.gid() {
+                mode &= 0o707 | (other << 3);
+            }
+            target
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .await?;
+        }
         target.sync_all().await
     }
     .await;

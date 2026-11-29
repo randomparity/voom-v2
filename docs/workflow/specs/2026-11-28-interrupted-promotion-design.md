@@ -56,8 +56,10 @@ size/hash match; zero or multiple matches fail closed without repointing. No
 filesystem search is introduced. Historical probes do not create missing candidate
 parents. Source-present publications use the stable layout.
 
-Low-level publication retains the source, including byte-equal existing-target
-retries and copy fallback. It rejects missing sources and nonregular/symlink
+Low-level publication copies into an independent inode and retains the source.
+Retry accepts an existing byte-equal regular output only when its inode is distinct
+from the source. A shared inode from an earlier publisher requires manual
+reconciliation before retry. It rejects missing sources and nonregular/symlink
 sources or targets rather than inferring ownership. The orchestration layer alone
 handles historical `NotFound`: load the location's file version and compare size
 and hash through the existing regular-file observer before adopting the destination.
@@ -66,14 +68,18 @@ locked open handle is the same inode as the verified destination; otherwise leav
 it intact. Inspect a potential association read-only without creating or locking an
 unrelated partial. Cleanup failure leaves an associated partial with a warning.
 This happens before the metadata transaction. Source-present copies
-retain their existing reserved-name reclamation contract with the new single-link
-truncate guard; a general temp-ownership redesign is explicitly excluded.
+reclaim a stale reserved name by locking and unlinking its single-link partial
+before allocating a fresh private file. Existing descriptors keep referring to
+the old partial. After copying, the publisher applies the source’s ordinary Unix
+mode bits, capping owner or group grants at the source’s other permissions where
+the respective identity differs. Special permission bits are excluded.
 Uninspectable optional historical partials are preserved with a warning throughout
 identity inspection, locking and cleanup. Historical cleanup uses a nonblocking
 lock; busy associated partials remain intact. Unix parent identity uses metadata
 so a search-only directory does not require a read-open. A derived
-temp name that cannot exist is treated as absent during source-present cleanup;
-actual copy-temp creation errors remain fatal.
+legacy temp name that exceeds the filesystem’s name limit selects the shorter
+reserved sibling `.voom-promote.location-<id>.partial` for source-present work.
+Other creation failures propagate.
 No other source inspection error enters recovery. Working-directory discovery
 propagates non-NotFound errors before candidate selection; unused absent operation
 directories remain layout placeholders and do not cause filesystem writes. A
@@ -86,9 +92,8 @@ Address repoint and `placed` remain one caller-owned write-first transaction for
 results with commit records; recordless results retain address-only updates.
 Only after its commit succeeds does best-effort source cleanup run, and only for
 source-present publication; historical adoption retained no source to remove. Keep existing
-copy-temp locking and no-replace publication. Before truncating a recovered temp,
-require its open handle to have a single hard link; refuse destructive restart on
-platforms without the supported link-count proof. Concurrent stale attempts cannot
+copy-temp locking and no-replace publication. Reclaim a recovered temp only after
+proving single-link ownership. Platforms without that proof fail closed. Concurrent stale attempts cannot
 commit a repoint with an old epoch; their exact failure stage is unspecified. Cleanup failure
 continues to warn and leaves an orphan rather than rolling back a committed address.
 
@@ -113,7 +118,7 @@ Configured output-root spellings retain their literal trusted prefix. A normaliz
 alternate prefix is accepted only after resolving to the same canonical registered
 root; both creation modes keep descendant-symlink and containment checks.
 
-Security guard settlement: placement eligibility is checked before output-parent
+Placement eligibility and durable locator syntax are checked before output-parent
 creation. Source-present reserved-partial acquisition uses no-follow opens, and
 its cleanup opens existing files only. Unsupported no-follow platforms fail closed
 for that opener. Historical cleanup instead uses metadata type checks, read-only

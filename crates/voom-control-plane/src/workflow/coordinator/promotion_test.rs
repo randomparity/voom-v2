@@ -181,6 +181,54 @@ async fn resumed_copy_retains_source_until_metadata_commit() {
 }
 
 #[tokio::test]
+async fn resumed_publication_requires_an_independent_output_inode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let dest = tmp.path().join("output");
+    write(&source, b"terminal bytes").await;
+    tokio::fs::hard_link(&source, &dest).await.unwrap();
+
+    let error = move_terminal_artifact(&source, &dest, FileLocationId(2))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "CONFIG_INVALID");
+    assert!(error.to_string().contains("same file"));
+    assert_eq!(tokio::fs::read(&source).await.unwrap(), b"terminal bytes");
+    assert!(dest.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copying_private_source_reclaims_old_partial_without_reusing_its_inode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let dest = tmp.path().join("output");
+    let id = FileLocationId(41);
+    let temp = promotion_temp_path(&dest, id).unwrap();
+    write(&source, b"terminal bytes").await;
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write(&temp, b"stale partial").await;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let old = Handle::from_path(&temp).unwrap();
+
+    move_terminal_artifact(&source, &dest, id).await.unwrap();
+
+    assert_ne!(old, Handle::from_path(&dest).unwrap());
+    assert_ne!(
+        Handle::from_path(&source).unwrap(),
+        Handle::from_path(&dest).unwrap()
+    );
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!temp.exists());
+}
+
+#[tokio::test]
 async fn genuine_collision_same_size_fails() {
     let tmp = tempfile::TempDir::new().unwrap();
     let current = tmp.path().join("Movie.work.mkv");
@@ -350,7 +398,7 @@ async fn stale_waiter_rejects_replaced_temp_path() {
     let temp = promotion_temp_path(&dest, FileLocationId(43)).unwrap();
     write(&temp, b"first-partial").await;
     let owner = PromotionTempOwnership::acquire(&temp).await.unwrap();
-    let stale_file = open_promotion_temp(&temp).unwrap();
+    let stale_file = open_promotion_temp_file(&temp, false).unwrap();
 
     tokio::fs::remove_file(&temp).await.unwrap();
     write(&temp, b"replacement-partial").await;
@@ -845,6 +893,21 @@ async fn placement_failure_rolls_back_the_address_repoint() {
         .execute(&cp.pool)
         .await
         .unwrap();
+    let dest = dest_dir.join("out.mkv");
+    assert!(!same_file::is_same_file(&path, &dest).unwrap());
+    write(&dest, b"edited content").await;
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), b"terminal bytes");
+    let error = promote_scoped(&cp, tmp.path(), &artifact)
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(error.code(), "CONFIG_INVALID");
+    assert_eq!(locator_of(&cp, artifact.location_id).await, before);
+    assert_eq!(
+        placement_of(&cp, artifact.location_id).await,
+        Some(CommitPlacementState::Staged)
+    );
+    write(&dest, b"terminal bytes").await;
     promote_scoped(&cp, tmp.path(), &artifact).await.0.unwrap();
     assert_eq!(
         placement_of(&cp, artifact.location_id).await,
