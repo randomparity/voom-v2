@@ -538,3 +538,48 @@ async fn promotion_output_keeps_literal_and_verified_normalized_alias_prefixes()
         "escaping parents must be rejected before creation"
     );
 }
+
+#[tokio::test]
+async fn promotion_output_refuses_parent_traversal_through_an_unresolved_descendant() {
+    let (cp, _db) = crate::cases::cp().await;
+    let (_tmp, dirs) = sibling_dirs(&["root"]);
+    let library_id = library(&cp, "unresolved-output-parent").await;
+    let root = active_root(&cp, library_id, &dirs[0], "unresolved-output-parent").await;
+    set_defaults(&cp, root, None, Some(root)).await;
+    std::fs::create_dir(dirs[0].join("existing")).unwrap();
+    for create in [false, true] {
+        for relative in [
+            "absent/../rejected/out.mkv",
+            "absent/child/../../rejected/out.mkv",
+        ] {
+            let error =
+                resolve_output_target(&cp, "promotion", root, &dirs[0].join(relative), create)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(error, VoomError::Config(_)), "{error}");
+        }
+        assert!(
+            !dirs[0].join("absent").exists(),
+            "invalid traversal must not create its missing prefix"
+        );
+        assert!(
+            !dirs[0].join("rejected").exists(),
+            "normalization must not publish a different destination"
+        );
+        let (_, _, valid) = resolve_output_target(
+            &cp,
+            "promotion",
+            root,
+            &dirs[0].join("existing/../accepted/out.mkv"),
+            create,
+        )
+        .await
+        .unwrap();
+        assert_eq!(valid, dirs[0].join("accepted/out.mkv"));
+        assert_eq!(
+            dirs[0].join("accepted").exists(),
+            create,
+            "ordinary existing-parent traversal retains its creation-mode contract"
+        );
+    }
+}

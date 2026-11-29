@@ -35,10 +35,6 @@ struct ResolvedPromotionDirs {
 }
 
 impl ResolvedPromotionDirs {
-    fn is_empty(&self) -> bool {
-        self.working_to_output.is_empty()
-    }
-
     /// The output dir for an artifact path, by longest working-dir prefix match.
     fn output_for(&self, path: &Path) -> Option<&Path> {
         self.pair_for(path).map(|(_, output)| output)
@@ -61,8 +57,10 @@ async fn resolve_promotion_dirs(plan: &PromotionPlan) -> Result<ResolvedPromotio
         match tokio::fs::canonicalize(&pair.working_dir).await {
             Ok(canonical) => working_to_output.push((canonical, pair.output_dir.clone())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let canonical = canonical_missing_promotion_path(&pair.working_dir).await?;
-                working_to_output.push((canonical, pair.output_dir.clone()));
+                if let Some(canonical) = canonical_missing_promotion_path(&pair.working_dir).await?
+                {
+                    working_to_output.push((canonical, pair.output_dir.clone()));
+                }
             }
             Err(error) => {
                 return Err(VoomError::ArtifactUnavailable(format!(
@@ -686,7 +684,7 @@ impl ControlPlane {
         branch_source_dir: Option<&Path>,
     ) -> Result<(), VoomError> {
         let dirs = resolve_promotion_dirs(plan).await?;
-        if dirs.is_empty() || location_ids.is_empty() {
+        if plan.pairs.is_empty() || location_ids.is_empty() {
             return Ok(());
         }
         let tips = self

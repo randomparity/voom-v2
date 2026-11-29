@@ -1924,3 +1924,81 @@ async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candida
         }
     }
 }
+
+#[tokio::test]
+async fn promotion_skips_an_unused_unresolved_notfound_directory_beside_a_valid_operation() {
+    use crate::cases::policy::compliance::PromotionPair;
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    for empty_scope in [true, false] {
+        let (cp, _db, tmp) = placement_fixture().await;
+        let source = tmp.path().join("working/out.mkv");
+        let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
+        let output = tmp.path().join("output");
+        let plan = PromotionPlan {
+            pairs: vec![
+                PromotionPair {
+                    working_dir: tmp.path().join("gone/../unused/.committed/audio"),
+                    output_dir: output.clone(),
+                },
+                PromotionPair {
+                    working_dir: tmp.path().join("working"),
+                    output_dir: output.clone(),
+                },
+            ],
+        };
+        let ids = if empty_scope {
+            Vec::new()
+        } else {
+            vec![artifact.location_id]
+        };
+        cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
+            .await
+            .unwrap();
+        assert!(!tmp.path().join("gone").exists());
+        assert!(
+            !tmp.path().join("unused").exists(),
+            "unused discovery must never create a directory"
+        );
+        if empty_scope {
+            assert!(source.exists());
+            assert_eq!(
+                placement_of(&cp, artifact.location_id).await,
+                Some(CommitPlacementState::Staged)
+            );
+        } else {
+            assert_eq!(
+                tokio::fs::read(output.join("out.mkv")).await.unwrap(),
+                b"terminal bytes"
+            );
+            assert_eq!(
+                placement_of(&cp, artifact.location_id).await,
+                Some(CommitPlacementState::Placed)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn promotion_checks_current_tips_when_unused_notfound_pairs_leave_no_resolved_directory() {
+    use crate::cases::policy::compliance::PromotionPair;
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    let (cp, _db, tmp) = placement_fixture().await;
+    let source = tmp.path().join("working/out.mkv");
+    let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
+    tokio::fs::remove_file(&source).await.unwrap();
+    let plan = PromotionPlan {
+        pairs: vec![PromotionPair {
+            working_dir: tmp.path().join("gone/../unused/.committed/audio"),
+            output_dir: tmp.path().join("output"),
+        }],
+    };
+    let error = cp
+        .promote_terminal_artifacts(&plan, &[artifact.location_id], tmp.path(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("out.mkv"),
+        "current artifact validation must remain visible: {error}"
+    );
+    assert!(!tmp.path().join("output").exists());
+}

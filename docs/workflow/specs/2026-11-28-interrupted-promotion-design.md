@@ -102,6 +102,13 @@ continues to warn and leaves an orphan rather than rolling back a committed addr
 - C4: existing scoped chain-tip, no-replace, copy-temp contention, and retained-result
   guards continue to hold in the local single-owner deployments below.
 
+After anchoring a trusted root prefix, refuse parent traversal through an
+unresolved descendant before normalization. Ordinary missing suffixes remain
+valid for creation and historical probing; existing-parent traversal keeps its
+prior behavior. Discovery skips a genuine unresolved `NotFound` directory spelling,
+propagates inspection errors and preserves current-tip checks when configured
+pairs are skipped. An explicitly empty promotion plan remains a no-op.
+
 Configured output-root spellings retain their literal trusted prefix. A normalized
 alternate prefix is accepted only after resolving to the same canonical registered
 root; both creation modes keep descendant-symlink and containment checks.
