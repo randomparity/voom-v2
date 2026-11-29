@@ -8,7 +8,7 @@ recovery. The old low-level recovery also confuses source I/O failure with absen
 
 ## Scope and authority
 
-[#688 scope](https://github.com/randomparity/voom-v2/issues/688#issuecomment-7234971592)
+[#688 scope](https://github.com/randomparity/voom-v2/issues/688#issuecomment-7256140337)
 freezes C1–C4 and the explicit historical hashing exception; ADR 0143 records the
 choice. No node migration (#528), two-host acceptance (#425), retirement policy
 (#678), commit-intent changes (#684), manifests, or migrations are included.

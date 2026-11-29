@@ -907,7 +907,7 @@ impl ControlPlane {
     ) -> Result<Vec<(WorkingDirArtifact, PathBuf)>, VoomError> {
         let mut tips = Vec::new();
         for artifact in self.working_dir_artifacts(location_ids).await? {
-            let current = crate::operation_source::resolve_root_relative_promotion_path(
+            let mut current = crate::operation_source::resolve_root_relative_promotion_path(
                 self,
                 "workflow promotion",
                 artifact.storage_root_id,
@@ -915,7 +915,13 @@ impl ControlPlane {
             )
             .await?;
             if dirs.pair_for(&current).is_none() {
-                canonical_existing_file_no_symlink(&current).await?;
+                current = crate::operation_source::resolve_root_relative_existing_path(
+                    self,
+                    "workflow promotion",
+                    artifact.storage_root_id,
+                    &artifact.provider_relative_locator,
+                )
+                .await?;
                 self.warn_if_staged_tip_is_skipped(&artifact, &current)
                     .await;
             }

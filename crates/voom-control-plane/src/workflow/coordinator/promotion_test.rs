@@ -1615,14 +1615,20 @@ async fn promotion_refuses_a_missing_already_placed_scoped_sibling() {
             output_dir: output,
         }],
     };
-    cp.promote_terminal_artifacts(
-        &plan,
-        &[first.location_id, second.location_id],
-        tmp.path(),
-        None,
-    )
-    .await
-    .unwrap_err();
+    let error = cp
+        .promote_terminal_artifacts(
+            &plan,
+            &[first.location_id, second.location_id],
+            tmp.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        "ARTIFACT_UNAVAILABLE",
+        "a missing placed output is unavailable data, not invalid configuration"
+    );
     assert_eq!(
         placement_of(&cp, second.location_id).await,
         Some(CommitPlacementState::Staged),
