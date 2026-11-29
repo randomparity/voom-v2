@@ -8,7 +8,7 @@ reconciles absence, all inside the completion savepoint. A binary must recognize
 schema before it can serve as the rollback target for batch-time publication.
 
 The operator approved draft A and the compatible completion-only floor. The frozen
-[scope](https://github.com/randomparity/voom-v2/issues/944#issuecomment-7257874171) includes
+[scope](https://github.com/randomparity/voom-v2/issues/944#issuecomment-7258312317) includes
 ADR 0144, the ledger and its immediate documentation and tests. #945 enables batch publication
 and proves both switches against the retained precursor. #946 owns cadence. The operator owns
 deployment and release publication.

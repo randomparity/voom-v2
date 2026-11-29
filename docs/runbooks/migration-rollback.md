@@ -20,9 +20,10 @@ physical versions 1–7 and returns `DB_SCHEMA_TOO_NEW` on the prepared database
    manifest in operator-controlled storage. Verify each executable with `sha256sum` (or
    `shasum -a 256` on macOS) against the manifest for that platform.
 3. To roll back the successor, stop writers and select the retained precursor pair on the existing
-   database. Run precursor `voom health`. Resume only with `current` and the expected migration
-   set. On any other result, stop and preserve the catalog for diagnosis. Do not run a down
-   migration, select a pre-0045 binary, or use the generic snapshot-restore procedure below.
+   database. Recheck the digests of **both selected executables** against the retained manifest.
+   Run precursor `voom health`. Resume only when both hashes match and health reports `current`
+   with the expected migration set. Otherwise keep writers stopped and preserve the catalog.
+   Do not run a down migration, select a pre-0045 binary, or restore an older snapshot.
 4. The precursor continues to publish on successful completion, including previously marked
    batches. Matching content retains its identity and prior snapshots. A marked observation
    can append a snapshot for the same version when the precursor completes its session.
