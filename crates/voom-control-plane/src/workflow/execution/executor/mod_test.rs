@@ -3055,7 +3055,7 @@ impl ExecutorFixture {
             rendered_payload,
             timing: EffectiveTiming::for_test(10, 1),
             source_file: None,
-            declared_artifact_access: declaration_for(operation, Some(&source)).unwrap(),
+            declared_artifact_access: declaration_for(operation, Some(&source), None).unwrap(),
         }
         .to_ticket_payload()
         .unwrap();
@@ -3870,6 +3870,7 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
     });
     rendered_payload["source_storage_root_id"] = json!(3_u64);
     rendered_payload["source_location_id"] = json!(7_u64);
+    rendered_payload["destination_storage_root_id"] = json!(3_u64);
     let source = TicketStorageSource::Location {
         storage_root_id: StorageRootId(3),
         file_location_id: FileLocationId(7),
@@ -3883,7 +3884,8 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
         rendered_payload,
         timing: EffectiveTiming::for_test(10, 1),
         source_file: None,
-        declared_artifact_access: declaration_for(operation, Some(&source)).unwrap(),
+        declared_artifact_access: declaration_for(operation, Some(&source), Some(StorageRootId(3)))
+            .unwrap(),
     }
     .to_ticket_payload()
     .unwrap();

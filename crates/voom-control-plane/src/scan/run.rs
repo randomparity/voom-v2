@@ -222,6 +222,7 @@ fn scan_run_ticket_payload(
     let declared_artifact_access = declaration_for(
         OperationKind::ScanLibrary,
         Some(&TicketStorageSource::Root { storage_root_id }),
+        None,
     )?
     .ok_or_else(|| VoomError::database("scan_library is byte-touching and must declare access"))?;
     WorkflowTicketPayload {
