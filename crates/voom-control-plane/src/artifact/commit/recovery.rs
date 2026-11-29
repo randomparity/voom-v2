@@ -43,28 +43,10 @@ pub(super) async fn abort_commit(
         .artifact_commit_intents
         .require_intent_in_tx(&mut tx, intent_id)
         .await?;
-    let record = cp
-        .artifacts
-        .get_commit_record_in_tx(&mut tx, intent.commit_record_id)
-        .await?
-        .ok_or_else(|| VoomError::database("abort commit record missing".to_owned()))?;
-    let location = cp
-        .identity
-        .get_file_location_in_tx(&mut tx, intent.staging_location_id)
-        .await?
-        .ok_or_else(|| VoomError::database("abort staging location missing".to_owned()))?;
-    let prepared_address = validate_abort_staging(&record, &intent, &location)?;
-    if record.artifact_handle_id != intent.artifact_handle_id
-        || record.source_file_version_id != intent.source_file_version_id
-        || record.verification_id != intent.verification_id
-    {
-        return Err(VoomError::database(
-            "abort commit record differs from its intent".to_owned(),
-        ));
-    }
-    let group = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(&mut tx, record.id, record.artifact_handle_id, record.verification_id).await?;
+    let scope = read_receiptless_scope_in_tx(cp, &mut tx, &intent).await?;
+    let (record, location) = (&scope.record, &scope.location);
     if intent.artifact_handle_id != artifact_handle_id
-        || group
+        || scope.extraction_member
         || !matches!(
             record.state,
             ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
@@ -95,23 +77,24 @@ pub(super) async fn abort_commit(
         )));
     }
     if location.retired_at.is_some() {
-        guard_retired_staging_in_tx(&mut tx, &intent, &prepared_address).await?;
+        guard_retired_staging_in_tx(&mut tx, &intent, &scope.prepared_address).await?;
     }
     let now = cp.clock().now();
-    cp.artifact_commit_intents
-        .mark_aborted_in_tx(&mut tx, intent_id, now)
-        .await?;
-    let failed = cp.artifacts.mark_commit_failed_in_tx(&mut tx, record.id, ArtifactCommitFailure {
-        failure_class: FailureClass::CommitFailure,
-        error_code: ErrorCode::CommitFailure,
-        message: format!("operator abandoned receiptless commit intent {intent_id}; no successor prepared"),
-        finished_at: now,
-    }).await?;
-    if location.retired_at.is_none() {
-        cp.identity
-            .retire_file_location_in_tx(&mut tx, location.id, now, intent.staging_location_epoch)
-            .await?;
-    }
+    let failed = settle_receiptless_in_tx(
+        cp,
+        &mut tx,
+        &intent,
+        &scope,
+        ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: format!(
+                "operator abandoned receiptless commit intent {intent_id}; no successor prepared"
+            ),
+            finished_at: now,
+        },
+    )
+    .await?;
     commit_tx(tx).await?;
     Ok(super::finalize::report_from_record(
         &failed,
@@ -120,26 +103,103 @@ pub(super) async fn abort_commit(
     ))
 }
 
-fn validate_abort_staging(
-    record: &ArtifactCommitRecord,
+/// The durable rows ADR 0139 validates for one receiptless standalone attempt.
+pub(super) struct ReceiptlessScope {
+    pub(super) record: ArtifactCommitRecord,
+    pub(super) location: voom_store::repo::media::identity::FileLocation,
+    pub(super) prepared_address: (voom_core::StorageRootId, voom_core::ProviderRelativeLocator),
+    pub(super) extraction_member: bool,
+}
+
+/// Read and validate the commit record, staging pin and extraction membership of
+/// `intent` (ADR 0139). Missing rows and contradictions are database errors.
+pub(super) async fn read_receiptless_scope_in_tx(
+    cp: &ControlPlane,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     intent: &ArtifactCommitIntent,
-    location: &voom_store::repo::media::identity::FileLocation,
+) -> Result<ReceiptlessScope, VoomError> {
+    let record = cp
+        .artifacts
+        .get_commit_record_in_tx(tx, intent.commit_record_id)
+        .await?
+        .ok_or_else(|| VoomError::database("abort commit record missing".to_owned()))?;
+    let location = cp
+        .identity
+        .get_file_location_in_tx(tx, intent.staging_location_id)
+        .await?
+        .ok_or_else(|| VoomError::database("abort staging location missing".to_owned()))?;
+    let prepared_address = validate_abort_staging(&record, intent, &location)?;
+    if record.artifact_handle_id != intent.artifact_handle_id
+        || record.source_file_version_id != intent.source_file_version_id
+        || record.verification_id != intent.verification_id
+    {
+        return Err(VoomError::database(
+            "abort commit record differs from its intent".to_owned(),
+        ));
+    }
+    let extraction_member = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(tx, record.id, record.artifact_handle_id, record.verification_id).await?;
+    Ok(ReceiptlessScope {
+        record,
+        location,
+        prepared_address,
+        extraction_member,
+    })
+}
+
+/// Abort `intent`, fail its record and retire its staging pin when that pin is
+/// still live at the intent's pinned epoch, in the caller's transaction.
+pub(super) async fn settle_receiptless_in_tx(
+    cp: &ControlPlane,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    intent: &ArtifactCommitIntent,
+    scope: &ReceiptlessScope,
+    failure: ArtifactCommitFailure,
+) -> Result<ArtifactCommitRecord, VoomError> {
+    let now = failure.finished_at;
+    cp.artifact_commit_intents
+        .mark_aborted_in_tx(tx, intent.id, now)
+        .await?;
+    let failed = cp
+        .artifacts
+        .mark_commit_failed_in_tx(tx, scope.record.id, failure)
+        .await?;
+    if scope.location.retired_at.is_none() && scope.location.epoch == intent.staging_location_epoch
+    {
+        cp.identity
+            .retire_file_location_in_tx(tx, scope.location.id, now, intent.staging_location_epoch)
+            .await?;
+    }
+    Ok(failed)
+}
+
+/// The staging rooted address written into the commit report at prepare.
+pub(crate) fn prepared_staging_address(
+    record: &ArtifactCommitRecord,
 ) -> Result<(voom_core::StorageRootId, voom_core::ProviderRelativeLocator), VoomError> {
     let address = &record.report["staging_rooted_address"];
     let root = address["storage_root_id"]
         .as_u64()
         .filter(|id| *id > 0 && i64::try_from(*id).is_ok())
-        .ok_or_else(|| VoomError::database("abort prepared staging root invalid".to_owned()))?;
+        .ok_or_else(|| VoomError::database("prepared staging root invalid".to_owned()))?;
     let locator = address["provider_relative_locator"]
         .as_str()
-        .ok_or_else(|| VoomError::database("abort prepared staging locator missing".to_owned()))?;
+        .ok_or_else(|| VoomError::database("prepared staging locator missing".to_owned()))?;
     let locator = voom_core::ProviderRelativeLocator::new(locator.to_owned())
-        .map_err(|error| VoomError::database_context("abort prepared staging locator", error))?;
+        .map_err(|error| VoomError::database_context("prepared staging locator", error))?;
+    Ok((voom_core::StorageRootId(root), locator))
+}
+
+fn validate_abort_staging(
+    record: &ArtifactCommitRecord,
+    intent: &ArtifactCommitIntent,
+    location: &voom_store::repo::media::identity::FileLocation,
+) -> Result<(voom_core::StorageRootId, voom_core::ProviderRelativeLocator), VoomError> {
+    let (root, locator) = prepared_staging_address(record)?;
     let (actual_root, actual_locator) = location
         .rooted_address()
         .map_err(|error| VoomError::database_context("abort staging address", error))?;
     if location.file_version_id != intent.source_file_version_id
-        || actual_root != voom_core::StorageRootId(root)
+        || actual_root != root
         || actual_locator != &locator
     {
         return Err(VoomError::database(
@@ -171,10 +231,10 @@ fn validate_abort_staging(
             intent.id
         )));
     }
-    Ok((voom_core::StorageRootId(root), locator))
+    Ok((root, locator))
 }
 
-async fn guard_retired_staging_in_tx(
+pub(super) async fn guard_retired_staging_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     intent: &ArtifactCommitIntent,
     prepared_address: &(voom_core::StorageRootId, voom_core::ProviderRelativeLocator),

@@ -315,6 +315,8 @@ pub enum VoomError {
     MissingCapability(String),
     #[error("malformed worker result: {0}")]
     MalformedWorkerResult(String),
+    #[error("malformed media: {0}")]
+    MalformedMedia(String),
     #[error("user cancellation: {0}")]
     UserCancellation(String),
     #[error("approval required: {0}")]
@@ -396,6 +398,7 @@ impl VoomError {
             Self::PolicyExecution(_) => ErrorCode::PolicyExecutionError,
             Self::MissingCapability(_) => ErrorCode::MissingCapability,
             Self::MalformedWorkerResult(_) => ErrorCode::MalformedWorkerResult,
+            Self::MalformedMedia(_) => ErrorCode::MalformedMedia,
             Self::UserCancellation(_) => ErrorCode::UserCancellation,
             Self::ApprovalRequired(_) => ErrorCode::ApprovalRequired,
             Self::PriorityPolicyConflict(_) => ErrorCode::PriorityPolicyConflict,
