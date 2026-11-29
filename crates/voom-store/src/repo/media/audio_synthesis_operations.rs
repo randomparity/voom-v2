@@ -672,6 +672,106 @@ impl SqliteAudioSynthesisOperationRepo {
         )
     }
 
+    /// Return the producer bound to an abandoned receiptless commit to `planned` at
+    /// its next dispatch generation (#936). No write when no producer is bound to the
+    /// verification; any shape other than an exactly staged, terminally dispatched
+    /// producer contradicts a pending commit and is a database error.
+    pub async fn reset_abandoned_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        verification_id: ArtifactVerificationId,
+        artifact_handle_id: ArtifactHandleId,
+        source_file_version_id: FileVersionId,
+    ) -> Result<(), VoomError> {
+        let Some(record) = Self::for_verification_in_tx(tx, verification_id).await? else {
+            return Ok(());
+        };
+        let operation = &record.operation;
+        let attempt =
+            Self::get_dispatch_attempt_in_tx(tx, operation.id, operation.dispatch_generation)
+                .await?;
+        let terminal = attempt.is_some_and(|attempt| {
+            attempt.status == AudioSynthesisDispatchAttemptStatus::Terminal
+                && operation.staging_path.as_ref() == Some(&attempt.staging_path)
+        });
+        if operation.state != AudioSynthesisOperationState::Staged
+            || operation.artifact_handle_id != Some(artifact_handle_id)
+            || operation.source_file_version_id != source_file_version_id
+            || operation.commit_record_id.is_some()
+            || operation.result_file_version_id.is_some()
+            || record
+                .companions
+                .iter()
+                .any(|companion| companion.lineage_id.is_some())
+            || !terminal
+        {
+            return Err(VoomError::database(format!(
+                "abandoned commit's synthesis producer {} is not exactly staged",
+                operation.operation_key
+            )));
+        }
+        let next = operation
+            .dispatch_generation
+            .checked_add(1)
+            .ok_or_else(|| {
+                VoomError::database("synthesis dispatch generation overflow".to_owned())
+            })?;
+        let id = i64_from_u64(operation.id, "abandoned synthesis operation")?;
+        sqlx::query(
+            "UPDATE audio_synthesis_companions SET result_provider_stream_index = NULL, \
+             codec = NULL, channels = NULL, language = NULL, title = NULL, \
+             disposition_default = NULL, disposition_forced = NULL, \
+             disposition_commentary = NULL, result_facts = NULL WHERE operation_id = ?",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            VoomError::database_context("reset abandoned synthesis companions", error)
+        })?;
+        let result = sqlx::query(
+            "UPDATE audio_synthesis_operations SET state = 'planned', dispatch_generation = ?, \
+             claim_lease_id = NULL, claim_token = NULL, claim_expires_at = NULL, \
+             staging_path = NULL, expected_size_bytes = NULL, expected_checksum = NULL, \
+             worker_result = NULL, artifact_handle_id = NULL, artifact_location_id = NULL, \
+             verification_id = NULL, probe_worker_id = NULL, probe_payload = NULL \
+             WHERE id = ? AND state = 'staged' AND dispatch_generation = ? \
+             AND verification_id = ?",
+        )
+        .bind(i64::from(next))
+        .bind(id)
+        .bind(i64::from(operation.dispatch_generation))
+        .bind(i64_from_u64(
+            verification_id.0,
+            "abandoned synthesis verification",
+        )?)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            VoomError::database_context("reset abandoned synthesis operation", error)
+        })?;
+        require_one_update(result.rows_affected(), "abandoned synthesis operation")
+    }
+
+    /// Whether `lease_id` dispatched a terminal producer generation that has since
+    /// been superseded by abandonment: its completion lost the producer rather than
+    /// finding corruption. Quarantined or active attempts are excluded because their
+    /// outcome is unknown.
+    pub async fn lease_attempt_superseded_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        lease_id: LeaseId,
+    ) -> Result<bool, VoomError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM audio_synthesis_dispatch_attempts attempt \
+             JOIN audio_synthesis_operations operation ON operation.id = attempt.operation_id \
+             WHERE attempt.dispatch_lease_id = ? AND attempt.status = 'terminal' \
+               AND attempt.generation < operation.dispatch_generation)",
+        )
+        .bind(i64_from_u64(lease_id.0, "superseded synthesis lease")?)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| VoomError::database_context("superseded synthesis lease", error))
+    }
+
     pub async fn acquire_claim(
         &self,
         claim: &NewAudioSynthesisClaim,
