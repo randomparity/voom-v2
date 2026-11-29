@@ -882,6 +882,30 @@ impl SqliteIdentityRepo {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
+
+    /// Resolve the live location at one rooted address in the caller's transaction.
+    ///
+    /// # Errors
+    /// Returns Database for query failures or malformed persisted location data.
+    pub async fn find_live_file_location_at_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        storage_root_id: StorageRootId,
+        provider_relative_locator: &ProviderRelativeLocator,
+    ) -> Result<Option<FileLocation>, VoomError> {
+        let row = sqlx::query(
+            "SELECT id, file_version_id, address_state, storage_root_id, \
+                    provider_relative_locator, legacy_kind, legacy_locator, proof_kind, proof_value, \
+                    observed_at, retired_at, retired_by_scan_session_id, epoch \
+             FROM file_locations WHERE storage_root_id = ? AND provider_relative_locator = ? \
+               AND address_state = 'rooted' AND retired_at IS NULL",
+        )
+        .bind(i64_from_u64(storage_root_id.0, "live location storage root")?)
+        .bind(provider_relative_locator.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| VoomError::database_context("live rooted location lookup", error))?;
+        row.as_ref().map(row_to_file_location).transpose()
+    }
 }
 
 impl Repository for SqliteIdentityRepo {}

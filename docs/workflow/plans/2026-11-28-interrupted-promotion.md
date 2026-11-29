@@ -29,7 +29,7 @@ Fixed design denominator: 250 changed lines (M), from #688's live scope assessme
   rooted output directory before creating parents.
 - `workflow/coordinator/promotion.rs`: transitional publication and placement; retain
   sources until commit, verify historical absent-source destinations, fail closed.
-- Matching sibling tests: contract regressions; docs/spec/ADR 0138: approved decision.
+- Matching sibling tests: contract regressions; docs/spec/ADR 0143: approved decision.
 No ownership transition or direct caller migration; #528 removes the exception later.
 
 ## One coupled implementation task
@@ -76,6 +76,6 @@ Verification inventory:
 Use Cast: task branches share the same publication/recovery contract. Focused tests,
 `just fmt`, hooks, and final `just ci`. Independent full-branch gauntlet and security
 reviews follow. Integrated main 7426534c before the final confirming review, preserving ADRs 0137
-and 0138 in the coupled index. BASE_BRANCH main; branch feat/resumable-promotion-688. Claim q688-f933551b.
+and 0143 in the coupled index. BASE_BRANCH main; branch feat/resumable-promotion-688. Claim q688-f933551b.
 No deferrals or open findings at design entry. Required final state is reviewed exact-head
 MERGE-READY; leave merge and cleanup to the campaign operator.

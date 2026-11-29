@@ -8,6 +8,7 @@ use voom_control_plane::artifact::{
     CommitPlacementIntent, CommitRecoveryReport, CommitSummary, PathFacts, PathObservation,
     RecoverySummary, VerificationSummary, VerifyArtifactInput, VerifyArtifactReport,
 };
+use voom_core::ids::ArtifactCommitIntentId;
 use voom_core::{ArtifactHandleId, ErrorCode};
 use voom_store::repo::media::artifacts::{ArtifactCommitState, ArtifactVerificationStatus};
 
@@ -229,9 +230,10 @@ pub async fn run(database_url: &str, local: Local, command: ArtifactCommand) -> 
             )
             .await
         }
-        ArtifactCommand::RecoverCommit { artifact_handle_id } => {
-            recover_commit(database_url, local, artifact_handle_id).await
-        }
+        ArtifactCommand::RecoverCommit {
+            artifact_handle_id,
+            abort_intent,
+        } => recover_commit(database_url, local, artifact_handle_id, abort_intent).await,
         ArtifactCommand::List {
             state,
             after_id,
@@ -336,15 +338,26 @@ async fn recover_commit(
     database_url: &str,
     local: Local,
     artifact_handle_id: u64,
+    abort_intent: Option<u64>,
 ) -> io::Result<i32> {
     let cp = match open_control_plane(COMMAND_RECOVER_COMMIT, database_url, &local).await? {
         Ok(cp) => cp,
         Err(code) => return Ok(code),
     };
-    match cp
-        .recover_commit(ArtifactHandleId(artifact_handle_id))
-        .await
-    {
+    let result = match abort_intent {
+        Some(intent_id) => {
+            cp.abort_commit(
+                ArtifactHandleId(artifact_handle_id),
+                ArtifactCommitIntentId(intent_id),
+            )
+            .await
+        }
+        None => {
+            cp.recover_commit(ArtifactHandleId(artifact_handle_id))
+                .await
+        }
+    };
+    match result {
         Ok(report) => emit_ok(
             COMMAND_RECOVER_COMMIT,
             ArtifactEnvelopeData {

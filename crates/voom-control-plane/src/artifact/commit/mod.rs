@@ -199,6 +199,20 @@ impl ControlPlane {
     ) -> Result<CommitArtifactReport, VoomError> {
         recovery::recover_commit(self, artifact_handle_id).await
     }
+
+    /// Abandon a named receiptless pending or authorized intent (ADR 0139).
+    /// Fails its record and retires its staging address without a successor.
+    ///
+    /// # Errors
+    /// Returns `Conflict` for another handle, unsafe evidence/state, staging
+    /// drift, or extraction-group membership; propagates durable data errors.
+    pub async fn abort_commit(
+        &self,
+        artifact_handle_id: ArtifactHandleId,
+        intent_id: ArtifactCommitIntentId,
+    ) -> Result<CommitArtifactReport, VoomError> {
+        recovery::abort_commit(self, artifact_handle_id, intent_id).await
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1,6 +1,8 @@
 use std::error::Error as _;
 use std::num::TryFromIntError;
 
+use sqlx::Acquire as _;
+
 use time::OffsetDateTime;
 use voom_core::{BundleId, FileVersionId, LeaseId, MediaSnapshotId, WorkerId};
 
@@ -801,4 +803,40 @@ async fn quarantined_dispatch_requires_expiry_and_exact_operator_acknowledgement
         .unwrap()
         .unwrap();
     assert_eq!(stored.status, AudioExtractDispatchAttemptStatus::Quiesced);
+}
+
+#[tokio::test]
+async fn abort_membership_rejects_orphaned_output() {
+    let fixture = fixture().await;
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    connection.close_on_drop();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    // A damaged membership must never become permission for single-intent abort.
+    sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) VALUES (999, 0, 'stream', 0, 'external_audio', '/orphan-output', 1, 1, 1, 42)")
+        .execute(&mut *connection).await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let mut tx = connection.begin().await.unwrap();
+    // Each surviving ID must independently prevent false standalone classification.
+    for (commit, handle, verification) in [(42, 1, 1), (42, 2, 2), (43, 1, 2), (43, 2, 1)] {
+        let error = SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(
+            &mut tx,
+            ArtifactCommitRecordId(commit),
+            ArtifactHandleId(handle),
+            ArtifactVerificationId(verification),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "DB_UNREACHABLE");
+        assert!(
+            error.to_string().contains("audio_extract_operations"),
+            "{error}"
+        );
+    }
+    tx.rollback().await.unwrap();
 }

@@ -1120,7 +1120,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Bounded historical exception (ADR 0138): remove with owner migration #528.
+    /// Bounded historical exception (ADR 0143): remove with owner migration #528.
     async fn verify_historical_promotion(
         &self,
         location_id: FileLocationId,

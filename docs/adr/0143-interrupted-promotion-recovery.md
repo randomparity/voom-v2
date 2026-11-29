@@ -1,4 +1,4 @@
-# ADR 0138: Recover interrupted terminal-artifact promotion
+# ADR 0143: Recover interrupted terminal-artifact promotion
 
 ## Status
 
