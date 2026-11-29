@@ -33,6 +33,7 @@ pub use voom_worker_protocol::{
     CommitGroupCompleteOutcome, CommitGroupProof, OpenCommitGroupMember,
 };
 mod recovery;
+pub(crate) use recovery::prepared_staging_address;
 
 /// Upper bound on how long [`ControlPlane::commit_artifact`] waits after the
 /// durable prepare for the fenced intent to reach a terminal state. Must
