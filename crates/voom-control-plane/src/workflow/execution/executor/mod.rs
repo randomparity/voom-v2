@@ -1202,7 +1202,8 @@ impl WorkflowExecutor {
     /// settlement pass and before the run concludes; `per_operation` counters
     /// are in-memory, so without this the partial summary contradicts the
     /// durable ticket. The run is already failing, so a settlement error
-    /// cannot replace the primary failure: it is attached to its source.
+    /// cannot replace the primary failure: it is attached to its source and the
+    /// failure becomes fatal, since the summary can no longer be trusted.
     async fn settle_failed_run(
         &self,
         state: &mut RunLoopState,
@@ -1217,6 +1218,7 @@ impl WorkflowExecutor {
             Err(settle_error) => {
                 error.source =
                     settlement_failure_source(invocation.job_id, error.source, &settle_error);
+                error.disposition = WorkflowFailureDisposition::Fatal;
             }
         }
         error
