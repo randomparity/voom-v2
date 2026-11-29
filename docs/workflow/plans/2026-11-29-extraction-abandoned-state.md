@@ -57,9 +57,11 @@ Verification:
     `sqlite_schema.sql`, then runs `init_on`.
   - It asserts `migrations_applied == 1`, a zero two-way `EXCEPT` difference for each table,
     unchanged child DDL, an empty `pragma_foreign_key_check`, and both indexes present.
+  - The seed also holds a `recovery_required` operation 9 with recovery columns.
   - CHECKs: abandoned with `finished_at` and no claim is accepted; abandoned without
-    `finished_at` is rejected; abandoned with a claim is rejected; `prepared` with
-    `finished_at` is rejected.
+    `finished_at` is rejected; abandoned with a claim is rejected. `planned`, `staged` and
+    `prepared` inserts with `finished_at` are rejected, and so is setting `finished_at` on
+    operation 9.
   - Deleting operation 7 still cascades to its outputs, attempts and paths.
   - Red before the migration exists: `migrations_applied` is 0. Red with the paths reinsertion
     removed: "audio_extract_dispatch_attempt_paths rows changed". Red with the claim CHECK
@@ -253,6 +255,9 @@ columns. `abandon(fixture, id, generation)` runs the method in a committed test 
   - With foreign keys off, the test binds output 0 to commit 42, then abandons the operation.
   - `operation_for_commit_in_tx` returns `Conflict` containing "is abandoned".
   - Forcing the row back to `prepared` without a claim yields `DB_UNREACHABLE`.
+  - An abandoned row that still holds a claim, written through
+    `test_support::with_check_constraints_disabled`, yields `DB_UNREACHABLE` with "still holds a
+    claim".
 - S6 corrupt state. Mode: `focused-test`. `unknown_persisted_state_is_a_database_error`: through
   `test_support::with_check_constraints_disabled` (the only sanctioned CHECK bypass, enforced by
   `just check-check-constraint-bypass`) it writes `abandoned_later`, and `get_exact_by_key`
@@ -265,7 +270,7 @@ Steps: write the tests and watch them fail, apply the diff below, then run the g
 
 ```diff
 diff --git a/crates/voom-store/src/repo/media/audio_extract_operations.rs b/crates/voom-store/src/repo/media/audio_extract_operations.rs
-index eac66b68..2aa3481c 100644
+index eac66b68..20d72511 100644
 --- a/crates/voom-store/src/repo/media/audio_extract_operations.rs
 +++ b/crates/voom-store/src/repo/media/audio_extract_operations.rs
 @@ -22,2 +22,4 @@ pub enum AudioExtractOperationState {
@@ -285,7 +290,7 @@ index eac66b68..2aa3481c 100644
 +        .fetch_optional(&mut **tx)
 +        .await
          .map_err(|error| VoomError::database_context("extraction commit association", error))?;
-@@ -437,6 +441,22 @@ impl SqliteAudioExtractOperationRepo {
+@@ -437,6 +441,27 @@ impl SqliteAudioExtractOperationRepo {
              .map_err(|error| map_row_err("audio_extract_operations", error))?;
 -        let lease: i64 = row
 +        let state: String = row
@@ -307,17 +312,24 @@ index eac66b68..2aa3481c 100644
 +                    "extraction operation {id} for commit {commit_id} has no claim"
 +                )));
 +            }
++            (Some(_), AudioExtractOperationState::Abandoned) => {
++                return Err(VoomError::database(format!(
++                    "abandoned extraction operation {id} still holds a claim"
++                )));
++            }
 +            (Some(lease), _) => u64_from_i64(lease, "extraction claim lease")?,
 +        };
          if lease == 0 {
-@@ -775,2 +795,45 @@ impl SqliteAudioExtractOperationRepo {
+@@ -775,2 +800,47 @@ impl SqliteAudioExtractOperationRepo {
 
 +    /// Abandon one stranded operation and release its claim (ADR 0148).
 +    ///
 +    /// Only a `prepared` or `recovery_required` row at exactly `expected_generation`
 +    /// becomes `abandoned`. No live claim is required: claim expiry is one way a
 +    /// group strands. The caller owns receipt and member validation and the
-+    /// transaction; this neither commits nor rolls it back.
++    /// transaction; this neither commits nor rolls it back. Releasing the claim
++    /// ends claim-based resolution of the group, so the caller must abort every
++    /// member intent and fail every member commit record in the same transaction.
 +    ///
 +    /// # Errors
 +    /// Returns `Conflict` when the row is missing, in another state, or at another
@@ -356,13 +368,13 @@ index eac66b68..2aa3481c 100644
 +    }
 +
      pub async fn create_planned(
-@@ -835,3 +898,4 @@ impl SqliteAudioExtractOperationRepo {
+@@ -835,3 +905,4 @@ impl SqliteAudioExtractOperationRepo {
               SET claim_lease_id = ?, claim_token = ?, claim_expires_at = ? \
 -             WHERE operation_key = ? AND dispatch_generation = ? AND state != 'committed' \
 +             WHERE operation_key = ? AND dispatch_generation = ? \
 +             AND state NOT IN ('committed', 'abandoned') \
               AND (claim_token IS NULL OR claim_expires_at <= ? \
-@@ -2452,2 +2516,3 @@ impl AudioExtractOperationState {
+@@ -2452,2 +2523,3 @@ impl AudioExtractOperationState {
              "committed" => Ok(Self::Committed),
 +            "abandoned" => Ok(Self::Abandoned),
              other => Err(VoomError::database(format!(

@@ -38,13 +38,17 @@ stamps `finished_at`, clears the recovery columns and releases the claim. A stal
 another state or a missing row is a `Conflict`. No live claim is required, because claim
 expiry is one of the ways a group strands. #959 owns the remaining validation, including
 receipts, member intents, records and staging, in the same `begin_read_then_write`
-transaction, and calls this method once per group.
+transaction, and calls this method once per group. Releasing the claim removes the store's
+claim-based resolution of the group. #959 must therefore abort every member intent and fail every
+member commit record in that same transaction, so that no open member reaches a claim-based
+reader.
 
 Readers treat `abandoned` as terminal:
 
 - `acquire_claim_in_tx` never re-claims an abandoned row.
 - `operation_for_commit_in_tx` reports a commit bound to an abandoned operation as a
-  `Conflict`. A missing claim on any other state remains a database error.
+  `Conflict`. A missing claim on any other state remains a database error, and so does a claim
+  held by an abandoned row.
 - An unknown stored state is still a database error.
 
 ## Consequences
