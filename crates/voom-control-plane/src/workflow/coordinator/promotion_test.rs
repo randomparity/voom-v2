@@ -251,13 +251,15 @@ fn reserved_partial_fifo_is_rejected_without_blocking() {
             .build()
             .unwrap();
         let result = runtime.block_on(move_terminal_artifact(&thread_source, &thread_dest, id));
-        let _ = sender.send(result.map_err(|error| error.to_string()));
+        let _ = sender.send(result.map_err(|error| (error.code(), error.to_string())));
     });
     let Ok(result) = receiver.recv_timeout(std::time::Duration::from_secs(10)) else {
         panic!("opening a planted FIFO must not block publication");
     };
 
-    assert!(result.unwrap_err().contains("not a regular file"));
+    // Platforms differ on whether locking or type validation rejects the FIFO first.
+    let (code, message) = result.unwrap_err();
+    assert_eq!(code, "CONFIG_INVALID", "{message}");
     assert!(!dest.exists());
 }
 
