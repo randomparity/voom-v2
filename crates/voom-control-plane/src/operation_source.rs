@@ -378,12 +378,13 @@ async fn resolve_target_in_root(
     } else {
         canonical_new_leaf_no_symlink(requested_target).await?
     };
-    rooted_target_address(
+    let locator = rooted_target_locator(
         operation_label,
         target_storage_root_id,
         &root_path,
-        canonical_target,
-    )
+        &canonical_target,
+    )?;
+    Ok((target_storage_root_id, locator, canonical_target))
 }
 
 /// Validate the raw rooted directory before creating parents or erasing aliases.
@@ -423,7 +424,7 @@ async fn prepare_promotion_target(
     };
     reject_symlink_components(&anchored).await?;
     let normalized = normalize_promotion_path(&anchored);
-    require_contained(operation_label, storage_root_id, root, &normalized)?;
+    rooted_target_locator(operation_label, storage_root_id, root, &normalized)?;
     reject_symlink_components(&normalized).await?;
     if create_parents {
         let parent = normalized
@@ -474,17 +475,17 @@ async fn library_root(
         .ok_or_else(|| VoomError::NotFound(format!("storage root {storage_root_id}")))
 }
 
-fn rooted_target_address(
+fn rooted_target_locator(
     operation_label: &'static str,
     target_storage_root_id: StorageRootId,
-    root_path: &std::path::Path,
-    canonical_target: PathBuf,
-) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
+    root_path: &Path,
+    canonical_target: &Path,
+) -> Result<ProviderRelativeLocator, VoomError> {
     require_contained(
         operation_label,
         target_storage_root_id,
         root_path,
-        &canonical_target,
+        canonical_target,
     )?;
     let relative = canonical_target.strip_prefix(root_path).map_err(|_| {
         VoomError::Config(format!(
@@ -497,11 +498,7 @@ fn rooted_target_address(
             canonical_target.display()
         ))
     })?;
-    Ok((
-        target_storage_root_id,
-        ProviderRelativeLocator::new(relative.to_owned())?,
-        canonical_target,
-    ))
+    ProviderRelativeLocator::new(relative.to_owned())
 }
 
 async fn require_local_root_path(

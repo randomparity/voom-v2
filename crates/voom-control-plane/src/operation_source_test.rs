@@ -221,7 +221,7 @@ async fn output_target_rejects_a_target_outside_the_resolved_root() {
         .unwrap_err();
 
     // Discriminate on "path escaped", not on "escaped storage root":
-    // `rooted_target_address` rejects an escape a second time when
+    // `rooted_target_locator` rejects an escape a second time when
     // `strip_prefix` fails, with "target escaped ...", so the looser substring
     // would not notice `require_contained` being disabled. Match a substring
     // rather than the whole rendered string, so the message can later name the
@@ -247,6 +247,30 @@ async fn output_target_rejects_a_target_outside_the_resolved_root() {
         )),
         "got: {error}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_output_locator_leaves_all_missing_parents_absent() {
+    let (cp, _db) = crate::cases::cp().await;
+    let (_parent, dirs) = sibling_dirs(&["output"]);
+    let library_id = library(&cp, "invalid-output-locator").await;
+    let root = active_root(&cp, library_id, &dirs[0], "output").await;
+    set_defaults(&cp, root, None, Some(root)).await;
+    let missing = dirs[0].join("missing");
+    let target = missing.join(r"invalid\component").join("movie.mkv");
+
+    let error = resolve_output_target(&cp, "promotion", root, &target, true)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "CONFIG_INVALID");
+    assert!(
+        error
+            .to_string()
+            .contains("provider-relative locator invalid")
+    );
+    assert!(!missing.exists());
 }
 
 /// ADR 0097: a commit (pre-promotion) address is contained by the staging root,
