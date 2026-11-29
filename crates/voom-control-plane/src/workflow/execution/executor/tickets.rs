@@ -15,7 +15,7 @@ use crate::cases::commit_tx;
 use crate::operation_source::{require_live_rooted, select_location};
 use crate::workflow::execution::executor::{PlannedLineageGuard, WorkflowExecutor};
 use crate::workflow::execution::timing::{EffectiveTiming, seeded_timing};
-use crate::workflow::plan::access_declaration::{TicketStorageSource, declaration_for};
+use crate::workflow::plan::access_declaration::{TicketStorageSource, declare};
 use crate::workflow::plan::binding::{
     BindingError, BranchContext, PolicyFileSource, render_default_payload,
     render_default_payload_with_fan_out, render_policy_extract_audio_payload,
@@ -168,6 +168,19 @@ impl WorkflowExecutor {
         );
         let mut rendered_payload =
             Self::render_root_payload(plan, node, &branch, policy_source, timing)?;
+        // Resolved once (ADR 0147) and handed to both the envelope and the
+        // declaration, so the two cannot name different roots.
+        let destination = match branch.storage_source {
+            Some(source) => {
+                envelope::ticket_destination(
+                    &self.control_plane,
+                    operation,
+                    source.storage_root_id(),
+                )
+                .await?
+            }
+            None => None,
+        };
         // ADR 0075 flip: byte-touching media tickets whose planning inputs are
         // fully derivable carry a handle-shaped dispatch envelope and route to
         // their storage owner's agent instead of the bundled adapters.
@@ -179,13 +192,19 @@ impl WorkflowExecutor {
                 operation,
                 source,
                 node.operation_payload(),
+                destination,
             )
             .await?
             && let Some(object) = rendered_payload.as_object_mut()
         {
             object.insert("media_dispatch".to_owned(), media_dispatch);
         }
-        let declared_artifact_access = declaration_for(operation, branch.storage_source.as_ref())?;
+        let declared_artifact_access = declare(
+            operation,
+            branch.storage_source.as_ref(),
+            destination,
+            &mut rendered_payload,
+        )?;
         let payload = WorkflowTicketPayload {
             workflow_id: workflow_id.to_owned(),
             plan_id: plan.id.clone(),
@@ -330,3 +349,7 @@ pub(super) fn all_dependencies_succeeded(
         .iter()
         .all(|dependency| succeeded.contains(dependency))
 }
+
+#[cfg(test)]
+#[path = "tickets_test.rs"]
+mod tests;

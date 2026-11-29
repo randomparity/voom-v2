@@ -15,7 +15,7 @@ use voom_store::repo::execution::tickets::{
     NewTicket, SqliteTicketRepo, Ticket, TicketState, WorkflowTicketIdentity,
 };
 
-use super::access_declaration::{TicketStorageSource, declaration_for};
+use super::access_declaration::{TicketStorageSource, declare};
 use super::binding::{BranchContext, render_default_payload};
 use super::envelope;
 use super::model::{OperationNode, WorkflowPlan};
@@ -220,10 +220,15 @@ pub(crate) async fn expand_backup_completion(
     // ADR 0075: the verify child targets the backup's recorded staged output
     // with the facts the agent observed writing it, data-only off the parent's
     // released result.
+    // verify_artifact writes nothing, so its child envelope resolves no destination.
     let child_envelope = envelope::verify_child_envelope(
         &backup_payload.rendered_payload,
         backup_ticket.result.as_ref(),
-    )?;
+    )?
+    .map(|media_dispatch| envelope::ChildEnvelope {
+        media_dispatch,
+        destination: None,
+    });
     let spec = spec_for_branch(
         ctx,
         "verify",
@@ -263,22 +268,37 @@ async fn spec_for_branch(
     branch: &BranchContext,
     depends_on: TicketId,
     parent_ticket: &Ticket,
-    child_envelope: Option<&Value>,
+    child_envelope: Option<&envelope::ChildEnvelope>,
 ) -> Result<TicketSpec, VoomError> {
     let operation = operation_for_node(ctx.plan, node_id)?;
     let timing = timing(ctx, node_id, &branch.branch_id);
     let mut rendered_payload = render_default_payload(operation, branch, timing)
         .map_err(|e| VoomError::Config(format!("workflow payload binding: {e}")))?;
+    // Resolved once (ADR 0147): a precomputed child envelope already resolved
+    // the root it writes; otherwise resolve from the root this child reads.
+    let destination = match (child_envelope, branch.storage_source) {
+        (Some(child), _) => child.destination,
+        (None, Some(source)) => {
+            envelope::ticket_destination(ctx.control, operation, source.storage_root_id()).await?
+        }
+        (None, None) => None,
+    };
     // ADR 0075 flip: derivable children carry a handle-shaped dispatch
     // envelope so they route to their storage owner's agent. An explicitly
     // computed child envelope (transform->backup, backup->verify) takes
     // precedence over the generic derivable-input rendering.
     if operation.is_node_local_media_dispatch()
         && let Some(media_dispatch) = match child_envelope {
-            Some(envelope) => Some(envelope.clone()),
+            Some(child) => Some(child.media_dispatch.clone()),
             None => {
-                envelope::expansion_envelope(ctx.control, operation, branch, &rendered_payload)
-                    .await?
+                envelope::expansion_envelope(
+                    ctx.control,
+                    operation,
+                    branch,
+                    &rendered_payload,
+                    destination,
+                )
+                .await?
             }
         }
         && let Some(object) = rendered_payload.as_object_mut()
@@ -289,6 +309,12 @@ async fn spec_for_branch(
         .get("source_file_version_id")
         .and_then(Value::as_u64)
         .map(FileVersionId);
+    let declared_artifact_access = declare(
+        operation,
+        branch.storage_source.as_ref(),
+        destination,
+        &mut rendered_payload,
+    )?;
     let payload = WorkflowTicketPayload {
         workflow_id: ctx.workflow_id.to_owned(),
         plan_id: ctx.plan_id.to_owned(),
@@ -298,7 +324,7 @@ async fn spec_for_branch(
         rendered_payload,
         timing,
         source_file: branch.source_file.clone(),
-        declared_artifact_access: declaration_for(operation, branch.storage_source.as_ref())?,
+        declared_artifact_access,
     }
     .to_ticket_payload()
     .map_err(|e| VoomError::Config(format!("workflow ticket payload encode: {e}")))?;

@@ -6,7 +6,10 @@ use voom_core::{
 };
 
 use crate::workflow::execution::timing::EffectiveTiming;
-use crate::workflow::plan::access_declaration::{TicketStorageSource, declaration_for};
+use crate::workflow::plan::access_declaration::{
+    DESTINATION_KEY, TicketStorageSource, declaration_for, declare, destination_role,
+};
+use crate::workflow::plan::envelope::parent_envelope_output;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +40,9 @@ impl WorkflowTicketPayload {
     /// A byte-touching operation gets the fixture source stamped into
     /// `rendered_payload` and the matching canonical declaration, so callers
     /// testing something other than the access gate do not have to construct one.
+    /// An output-producing one also gets a destination: the caller's own
+    /// `destination_storage_root_id`, else its envelope's output root, else the
+    /// source root.
     #[must_use]
     pub fn new_for_test(
         workflow_id: &str,
@@ -65,11 +71,25 @@ impl WorkflowTicketPayload {
                 .unwrap_or(7);
             object.insert("source_storage_root_id".to_owned(), json!(root));
             object.insert("source_location_id".to_owned(), json!(location));
+            let envelope_root =
+                parent_envelope_output(&Value::Object(object.clone())).map(|(root, _)| root.0);
+            let destination = destination_role(operation).map(|_| {
+                StorageRootId(
+                    object
+                        .get(DESTINATION_KEY)
+                        .and_then(Value::as_u64)
+                        .or(envelope_root)
+                        .unwrap_or(root),
+                )
+            });
             let source = TicketStorageSource::Location {
                 storage_root_id: StorageRootId(root),
                 file_location_id: FileLocationId(location),
             };
-            declared_artifact_access = declaration_for(operation, Some(&source)).ok().flatten();
+            declared_artifact_access =
+                declare(operation, Some(&source), destination, &mut rendered_payload)
+                    .ok()
+                    .flatten();
         }
         Self {
             workflow_id: workflow_id.to_owned(),
@@ -164,7 +184,14 @@ impl WorkflowTicketPayload {
     /// any root and pass.
     fn validate_artifact_access(&self) -> Result<(), WorkflowTicketPayloadError> {
         let operation = self.operation.as_str();
+        let destination = self.rendered_destination()?;
         if !self.operation.is_byte_touching() {
+            if destination.is_some() {
+                return Err(WorkflowTicketPayloadError::new(format!(
+                    "operation {operation} is not byte-touching and must not carry \
+                     rendered_payload.{DESTINATION_KEY}"
+                )));
+            }
             return if self.declared_artifact_access.is_some() {
                 Err(WorkflowTicketPayloadError::new(format!(
                     "operation {operation} is not byte-touching and must not declare artifact access"
@@ -209,11 +236,23 @@ impl WorkflowTicketPayload {
             }
         };
 
-        let expected = declaration_for(self.operation, Some(&source)).map_err(|error| {
-            WorkflowTicketPayloadError::new(format!(
-                "canonical declaration for {operation}: {error}"
-            ))
-        })?;
+        // The envelope is what the agent actually writes into; a key that
+        // disagrees with it would make the declaration name the wrong root while
+        // every other rule here passes.
+        if let Some((envelope_root, _)) = parent_envelope_output(&self.rendered_payload)
+            && Some(envelope_root) != destination
+        {
+            return Err(WorkflowTicketPayloadError::new(format!(
+                "rendered_payload.{DESTINATION_KEY} does not match the media_dispatch output \
+                 root for {operation}"
+            )));
+        }
+        let expected =
+            declaration_for(self.operation, Some(&source), destination).map_err(|error| {
+                WorkflowTicketPayloadError::new(format!(
+                    "canonical declaration for {operation}: {error}"
+                ))
+            })?;
         if expected.as_ref() == Some(declared) {
             Ok(())
         } else {
@@ -221,6 +260,25 @@ impl WorkflowTicketPayload {
                 "declared_artifact_access does not match the canonical declaration for {operation}"
             )))
         }
+    }
+
+    /// The destination the renderer stamped. Present-but-unreadable is rejected
+    /// for the same reason as a malformed `source_location_id`: read as absent it
+    /// would select a different, still-legitimate declaration shape.
+    fn rendered_destination(&self) -> Result<Option<StorageRootId>, WorkflowTicketPayloadError> {
+        self.rendered_payload
+            .get(DESTINATION_KEY)
+            .map(|raw| {
+                raw.as_u64()
+                    .filter(|id| *id != 0)
+                    .map(StorageRootId)
+                    .ok_or_else(|| {
+                        WorkflowTicketPayloadError::new(format!(
+                            "rendered_payload.{DESTINATION_KEY} must be a non-zero integer"
+                        ))
+                    })
+            })
+            .transpose()
     }
 
     fn rendered_source_id(&self, field: &str) -> Option<u64> {
