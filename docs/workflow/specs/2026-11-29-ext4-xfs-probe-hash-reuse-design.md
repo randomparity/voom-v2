@@ -71,9 +71,9 @@ changes and default-off configuration. Keep the node runbook aligned with this p
 
 Use newly built production workers and separately named generated-fixture receipts.
 On default native ext4 and XFS require unchanged reuse, O1 `pre_probe_guard` and O10
-`hash_drift`, both with `ARTIFACT_CHECKSUM_MISMATCH`. Exercise real ext2 and ext3
-formats for fallback, including a legacy format mounted using the ext4 driver. Record
-the observed format and native mount type separately. Capture exact kernel release,
+`hash_drift`, both with `ARTIFACT_CHECKSUM_MISMATCH`. Exercise fallback with a real ext3-format image
+mounted using the ext4 driver. Record its format and native mount type separately.
+The selector table covers ext2/3-compatible flags. Capture exact kernel release,
 formatter/version/features, mount options, source size and hashes of both binaries.
 Record construction failures even if later diagnosed. The verdict concerns the
 observed guards on these configurations. No cold-cache or timing claim follows.
