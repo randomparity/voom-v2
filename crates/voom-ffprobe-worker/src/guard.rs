@@ -1,10 +1,8 @@
-//! Guarded reuse of the owner's content hash (ADR 0120 contracts 4 and 5).
+//! Guarded reuse of the owner's content hash (ADRs 0120 and 0145).
 //!
-//! With a guard, the probe reads no file bytes on btrfs and tmpfs: it compares
-//! size, mtime ns, ctime ns and the file key against the hash leg's facts
-//! before and after ffprobe, then echoes the expected hash. On any other
-//! filesystem it returns `None` and the caller recomputes the hash as before.
-//! The guard is compared, never stored or treated as a content hash.
+//! A reuse-listed scan probe compares size, mtime, ctime and file key before
+//! and after ffprobe. Matching facts let it echo the owner's hash. An
+//! indeterminate or unlisted filesystem takes the full recomputation path.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -19,15 +17,28 @@ use crate::ffprobe::{FfprobeConfig, FfprobeError, run_ffprobe_json};
 use crate::normalize_ffprobe_json;
 use crate::observe::{modified_at, open_regular_file};
 
-/// Filesystems whose ctime detected every constructed same-size edit (#798).
-fn reuse_listed(filesystem_type: i64) -> bool {
-    filesystem_type == libc::BTRFS_SUPER_MAGIC || filesystem_type == libc::TMPFS_MAGIC
+// Linux UAPI FS_EXTENT_FL: this inode uses an ext4 extent tree. Ext2 and
+// ext3 share ext4's filesystem magic but use block maps.
+const FS_EXTENT_FL: u32 = 0x0008_0000;
+
+fn reuse_listed(filesystem_type: i64, inode_flags: impl FnOnce() -> Option<u32>) -> bool {
+    match filesystem_type {
+        libc::BTRFS_SUPER_MAGIC | libc::TMPFS_MAGIC | libc::XFS_SUPER_MAGIC => true,
+        libc::EXT4_SUPER_MAGIC => inode_flags().is_some_and(|bits| bits & FS_EXTENT_FL != 0),
+        _ => false,
+    }
 }
 
-/// Whether the open file lives on a reuse-listed filesystem. A failed
-/// `fstatfs` counts as unlisted, so the probe falls back to re-hashing.
+/// Classify the opened file. Failed or ambiguous native queries select full hashing.
 pub(crate) fn on_reuse_listed_filesystem(file: impl std::os::fd::AsFd) -> bool {
-    rustix::fs::fstatfs(file).is_ok_and(|stat| reuse_listed(stat.f_type))
+    let fd = file.as_fd();
+    rustix::fs::fstatfs(fd).is_ok_and(|stat| {
+        reuse_listed(stat.f_type, || {
+            rustix::fs::ioctl_getflags(fd)
+                .ok()
+                .map(|flags| flags.bits())
+        })
+    })
 }
 
 /// The stat facts the guard compares.

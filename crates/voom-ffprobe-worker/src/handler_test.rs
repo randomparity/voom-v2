@@ -190,19 +190,17 @@ fn guarded_request(path: &std::path::Path) -> ProbeFileRequest {
 }
 
 #[cfg(target_os = "linux")]
-fn reuse_listed(dir: &std::path::Path) -> bool {
-    crate::guard::on_reuse_listed_filesystem(std::fs::File::open(dir).unwrap())
+fn reuse_listed(path: &std::path::Path) -> bool {
+    crate::guard::on_reuse_listed_filesystem(std::fs::File::open(path).unwrap())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reuse_listed(_dir: &std::path::Path) -> bool {
+fn reuse_listed(_path: &std::path::Path) -> bool {
     false
 }
 
-// G5: on the pinned test root a guarded probe follows the reuse list. Outside
-// it (ext4 on Linux CI, every macOS filesystem) the hash is recomputed: no
-// source, and a stale expected hash from before an mtime-restored edit fails
-// as today. On a listed root (btrfs developer hosts) the hash is reused.
+// G5: a guarded probe on the pinned test root follows the actual media inode's
+// eligibility. Recomputed evidence omits its source and detects a stale hash.
 #[cfg(unix)]
 #[tokio::test]
 async fn guarded_probe_follows_the_reuse_list_on_the_test_root() {
@@ -214,7 +212,7 @@ async fn guarded_probe_follows_the_reuse_list_on_the_test_root() {
 
     let result = Box::pin(probe_file(&request, &config)).await.unwrap();
 
-    if reuse_listed(dir.path()) {
+    if reuse_listed(&media) {
         assert_eq!(result.hash_source, Some(voom_core::HashSource::Reused));
         return;
     }
