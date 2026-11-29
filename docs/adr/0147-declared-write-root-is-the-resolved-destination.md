@@ -37,7 +37,8 @@ not the output root.
   today's single `[read, write]` entry.
 - `validate_artifact_access` requires `destination_storage_root_id` (non-zero) exactly for the
   seven operations, rejects it on every other operation, and compares the declaration against
-  `declaration_for(operation, source, destination)`.
+  `declaration_for(operation, source, destination)`. When the payload's `media_dispatch`
+  envelope names an output or destination root, that root must equal the key.
 
 ## Consequences
 
@@ -45,8 +46,17 @@ not the output root.
   refuses a ticket whose staging or backup root is owned by a different node (`MixedOwner`).
 - Wire break: every persisted ticket of the seven operations lacks the new key and becomes
   undecodable. There is no backfill, because the old row never recorded the destination. The
-  deployment quiesces and drains per `docs/release-process.md`. Until #486 lands, an undrained
-  ticket aborts its whole workflow run, so the drain is mandatory.
+  deployment quiesces and drains per `docs/release-process.md`. Until #486 lands, the drain is
+  mandatory, because the readers of an undrained row react in three ways:
+  - The executor aborts the ticket's workflow run.
+  - Remote acquisition fails every acquire that sees an undrained node-local-dispatch ticket.
+    `legacy_workflow_media_ticket` maps the decode error to a database error.
+  - The acquisition owner gate admits an undrained `edit_tracks` or `commit_artifact` ticket
+    without a gate check. `resolve_ticket_owner_locality_in_tx` treats a decode failure as "no
+    declaration".
+- The declaration records the destination at render time. `commit_artifact` resolves staging
+  again at prepare, so changing a staging default while such a ticket is in flight can make
+  the declared root and the root actually written differ.
 - Rendering the demo `edit_tracks` and `commit_artifact` children now requires a configured
   staging default. Before this change, only envelope operations required it.
 - The read entry of a transform's children still names the source root, not the staged-output
@@ -62,9 +72,12 @@ not the output root.
   DB-free gate async and DB-bound on every decode, and the decode would answer with
   current configuration rather than what the ticket was rendered against.
 - **Declare the output root (the issue's original criterion).** verified: `rg -n
-  "staging_destination|resolve_pre_promotion_target" crates/voom-control-plane/src` at
-  `0182ec65` shows that every output-producing ticket writes into staging or backup; output is
-  written only by promotion.
+  "resolve_output_target\(" crates/voom-control-plane/src` at `0182ec65` finds only one
+  non-test caller, `workflow/coordinator/promotion.rs:777`, so output is written only by
+  promotion. The envelopes stage through `staging_destination` (`envelope.rs`), and commit
+  stages through `resolve_pre_promotion_target` (`artifact/commit/prepare.rs:235`).
+  `edit_tracks` has no production writer; the staging role for it is a judgment that it
+  follows the other pre-promotion mutations.
 - **Name the output with a `planned_artifact` entry.** judgment: no artifact handle exists at
   render time (ADR 0069, D3).
 - **Do nothing and keep ADR 0070's caveat.** judgment: owner admission would then still pass

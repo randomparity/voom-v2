@@ -11,16 +11,21 @@ that value. `ticket_payload.rs` validates key and declaration together. Spec:
 
 Tech stack: Rust 2024, tokio, sqlx/SQLite, serde_json.
 
-Expected implementation size: 220–320 changed lines (M) — three code tasks over five source
-files plus their sibling tests and four prose edits.
+Expected implementation size: 250–360 changed lines (M) — two code tasks (one commit) over
+six source files, their sibling tests, about five fixture call sites, and four prose edits.
 
 ## Global Constraints
 
 - Unit tests live in sibling `<source>_test.rs` files (`just check-test-layout`).
 - Never pair tokio paused time with a real `SqlitePool`; tests use the pinned `.test-tmp`.
 - Clippy pedantic, no `unwrap`/`expect`/`panic` in production code (`just lint`).
-- Do not edit `executor/mod.rs`, `executor/expansion.rs`, or `executor/mod_test.rs`
-  (owned by sibling workers). `WorkflowTicketPayload::new_for_test` keeps its signature.
+- Do not edit `executor/mod.rs` or `executor/expansion.rs` (owned by sibling workers). In
+  `executor/mod_test.rs` the orchestrator approved exactly two call-site edits: the third
+  `declaration_for` argument (`None`) at ~3058 (`HashFile`), and
+  `rendered_payload["destination_storage_root_id"] = json!(3_u64)` plus
+  `declaration_for(operation, Some(&source), Some(StorageRootId(3)))` at ~3880-3886
+  (`TranscodeVideo`). Nothing else in that file changes.
+  `WorkflowTicketPayload::new_for_test` keeps its signature.
 - No SQL migration. No declaration schema version (excluded, ADR 0069).
 - Iteration: `cargo test -p voom-control-plane <filter>`, `just fmt-check`, `just lint`,
   `just source-checks`; final: one `just ci`.
@@ -109,12 +114,17 @@ Steps:
    `None` → `None`; `Some(v)` → `v.as_u64().filter(|id| *id != 0)` else error
    `"rendered_payload.destination_storage_root_id must be a non-zero integer"`. A
    non-byte-touching operation with a present key → error. Pass it to `declaration_for`.
+   Then, if `envelope::parent_envelope_output(&self.rendered_payload)` returns
+   `Some((root, _))` and `Some(root) != destination`, return the error
+   `"rendered_payload.destination_storage_root_id does not match the media_dispatch output root"`.
+   Add `decode_rejects_destination_disagreeing_with_envelope` to `ticket_payload_test.rs`.
 6. `new_for_test`: destination = existing key or `root` when `destination_role` is `Some`;
    call `declare` instead of `declaration_for`.
 7. `scan/run.rs`: add `None` argument. `expansion_test.rs:734,772` (hand-built payloads):
    pass `destination_role(operation).map(|_| source.storage_root_id())` through `declare`.
-8. Run green commands; `just fmt-check && just lint`; commit
-   `fix(workflow): declare the destination root as the write target`.
+8. Run the two focused green commands. Do not commit yet: the renderer call sites move in
+   Task 2, and the repository keeps every commit building, so Tasks 1 and 2 land as one
+   commit.
 
 ## Task 2 — single resolution on both render paths
 
@@ -130,8 +140,12 @@ pub(crate) async fn policy_envelope(cp, branch_id, op, source, operation_payload
     destination: Option<StorageRootId>) -> Result<Option<Value>, VoomError>;
 pub(crate) async fn expansion_envelope(cp, op, branch, rendered_payload,
     destination: Option<StorageRootId>) -> Result<Option<Value>, VoomError>;
+pub(crate) struct ChildEnvelope { pub media_dispatch: Value, pub destination: Option<StorageRootId> }
+// in expansion.rs; built by the two child-envelope callers:
 pub(crate) async fn backup_child_envelope(cp, branch_id, parent_rendered_payload)
-    -> Result<(Value, StorageRootId), VoomError>;
+    -> Result<Option<ChildEnvelope>, VoomError>; // destination = Some(backup root resolved once)
+// verify_child_envelope keeps its signature; expand_backup_completion wraps its Some(value)
+// as ChildEnvelope { media_dispatch: value, destination: None }.
 ```
 
 Verification:
@@ -156,8 +170,7 @@ Verification:
   `render_node_ticket`. It asserts the declaration write root, payload key and envelope
   `destination.storage_root_id` all equal 9_000_002 and the read entry names the source
   location. Red: write names `TEST_ROOT`. Green:
-  `cargo test -p voom-control-plane root_backup_ticket_declares_write`. The existing
-  same-root policy remux test in `executor/mod_test.rs` keeps exercising decode unchanged.
+  `cargo test -p voom-control-plane root_backup_ticket_declares_write`.
 
 Steps:
 
@@ -166,8 +179,11 @@ Steps:
    give `policy_envelope`/`expansion_envelope` a `destination` parameter and replace each
    `staging_destination(...)` / `destination_root(... Backup ...)` call with
    `required_destination(destination, operation)?` (a `Config` error naming the operation
-   when `None`). `audio_envelope` takes it too. `backup_child_envelope` returns the backup
-   root it resolved alongside the envelope. Delete `staging_destination` if unused.
+   when `None`). `audio_envelope` takes it too. `backup_child_envelope` resolves
+   `destination_root(Backup, staged_root)` once, renders with it, and maps
+   `binding_result(...)`'s `Option<Value>` to `ChildEnvelope { media_dispatch, destination:
+   Some(backup_root) }`. `ChildEnvelope` is defined in `envelope.rs` (so both modules see it).
+   Delete `staging_destination` if unused.
 3. `expansion.rs::spec_for_branch`: replace `child_envelope: Option<&Value>` with
    `child: Option<&ChildEnvelope>` where
    `struct ChildEnvelope { media_dispatch: Value, destination: Option<StorageRootId> }`.
@@ -176,9 +192,18 @@ Steps:
    a source. Pass it to `expansion_envelope` and `declare`.
 4. `executor/tickets.rs::render_node_ticket`: resolve once from
    `branch.storage_source` root; pass to `policy_envelope` and `declare`.
-5. Fix fixtures that now need a staging default (demo `issue`/`use-lease` children);
-   green the focused commands, then `cargo test -p voom-control-plane`; commit
-   `fix(workflow): resolve each ticket's destination once and share it`.
+5. Fixture sweep: `rg -n 'declared_artifact_access|declaration_for\(' crates --glob '*test*'
+   --glob 'tests/**'`. Update every hand-built payload of the seven operations so that it
+   carries the key, and set the key to the declared write root. Known payloads:
+   - `cases/execution/remote_execution/mod_test.rs:3208` (`back_up_file`);
+   - `voom-api/tests/remote_execution_route.rs:1235` (`transcode_video`);
+   - `expansion_test.rs:734,772`;
+   - the two approved `executor/mod_test.rs` call sites (Global Constraints).
+   Also seed staging defaults where demo `issue`/`use-lease` children now need them.
+6. Run the focused commands, then `cargo test -p voom-control-plane`,
+   `cargo test -p voom-api --test remote_execution_route`, `just fmt-check`, and `just lint`.
+   Commit Tasks 1 and 2 together as
+   `fix(workflow): declare the resolved destination root as the write target`.
 
 ## Task 3 — records and release guidance
 
@@ -195,4 +220,5 @@ Commit `docs: record the declared destination root`.
 
 ## Deferrals
 
-None at plan time.
+None. Follow-up candidates (not deferrals): acquire-gate decode pass-through,
+transform-children read root, summary undercount of undecodable tickets.

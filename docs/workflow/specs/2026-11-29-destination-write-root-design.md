@@ -42,7 +42,9 @@ twice: it claims a root the ticket never writes, and it omits the root the ticke
    non-zero integer; anything else is rejected. On a non-byte-touching operation, the key must
    be absent. On a byte-touching operation, the value is passed to `declaration_for`, whose
    role check rejects a missing destination on the seven operations and a present one on the
-   other five.
+   other five. When `media_dispatch` names an `output` or `destination` root, as read by
+   `envelope::parent_envelope_output`, that root must equal the key. This binds the key to the
+   envelope at decode time.
 
 ## Failure model
 
@@ -60,6 +62,15 @@ twice: it claims a root the ticket never writes, and it omits the root the ticke
      same transform.
    - The transform children's read entry still names the source root. It is unchanged and
      reported as a follow-up.
+   - The destination is recorded at render time. `commit_artifact` resolves staging again at
+     prepare, so changing a staging default mid-run can leave a stale declaration. This is
+     accepted: it requires an operator to reconfigure the system while tickets are in flight,
+     and the drain guidance covers configuration changes.
+   - Before the drain completes, the readers of an undrained row behave differently. The
+     executor aborts the run. Remote acquisition fails on node-local-dispatch kinds. The owner
+     gate admits `edit_tracks` and `commit_artifact` without checking them, because it treats
+     a decode failure as no declaration. This is accepted because the drain is mandatory.
+     The pass-through is reported as a follow-up.
 4. **Covered elsewhere.**
    - Per-ticket failure of undecodable tickets is owned by #486.
    - The drain-set guardrail is owned by #512.
@@ -76,8 +87,9 @@ twice: it claims a root the ticket never writes, and it omits the root the ticke
 - S3: A two-root test (staging default pointing to a second root) declares read on the source
   and write on the second root, for a root-rendered ticket and for an expansion-rendered
   ticket.
-- S4: A payload that is missing the key, carries a mismatched key, or places the key on a
-  non-output operation fails decode.
+- S4: Decode fails for a payload of the seven operations that has no key, a zero key, a key
+  that differs from the declaration, or a key that differs from the envelope's root. Decode
+  also fails when one of the other eight operations carries the key.
 - S5: ADR 0069 and ADR 0070 gain `Later decision` back-references. The
   `docs/release-process.md` #484 paragraph states that the drain is mandatory until #486
   lands. The 475 spec paragraph near line 488 is corrected.
