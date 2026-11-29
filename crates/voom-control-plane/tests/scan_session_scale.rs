@@ -4,6 +4,7 @@
 )]
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::json;
 use time::OffsetDateTime;
@@ -37,7 +38,12 @@ struct ScaleFixture {
 
 #[tokio::test]
 #[ignore = "opt-in 100,000-row functional diagnostic"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the opt-in diagnostic reports measured phases"
+)]
 async fn empty_scan_reconciles_100k() {
+    let fixture_started = Instant::now();
     let fixture = scale_fixture(0).await;
     load_locations(&fixture.pool, fixture.root_id).await;
     let requested = fixture
@@ -58,29 +64,46 @@ async fn empty_scan_reconciles_100k() {
         .await
         .unwrap();
 
-    let outcome = fixture
-        .cp
-        .complete_scan_session(RemoteScanCompleteInput {
-            node_id: fixture.node_id,
-            scan_session_id: requested.id,
-            incarnation_id: fixture.incarnation_id,
-            token: fixture.token.clone(),
-            idempotency_key: "scale-complete".to_owned(),
-            request_hash: "scale-complete-body".to_owned(),
-            last_sequence: None,
-            observation_count: 0,
-        })
-        .await
-        .unwrap();
+    let input = RemoteScanCompleteInput {
+        node_id: fixture.node_id,
+        scan_session_id: requested.id,
+        incarnation_id: fixture.incarnation_id,
+        token: fixture.token.clone(),
+        idempotency_key: "scale-complete".to_owned(),
+        request_hash: "scale-complete-body".to_owned(),
+        last_sequence: None,
+        observation_count: 0,
+    };
+    let fixture_preparation = fixture_started.elapsed();
+    let completion_started = Instant::now();
+    let outcome = fixture.cp.complete_scan_session(input).await;
+    let completion_elapsed = completion_started.elapsed();
+    let outcome = outcome.unwrap();
 
     assert_eq!(outcome.status, ScanSessionStatus::Succeeded);
     assert_eq!(outcome.retired_location_count, LOCATION_COUNT);
     assert_completion_counts(&fixture, requested.id).await;
+    println!(
+        "SCAN_SESSION_SCALE {}",
+        json!({
+            "case": "empty_scan_reconciles_100k",
+            "location_count": LOCATION_COUNT,
+            "batch_count": 0,
+            "observation_count": 0,
+            "fixture_preparation_seconds": fixture_preparation.as_secs_f64(),
+            "complete_scan_session_seconds": completion_elapsed.as_secs_f64(),
+        })
+    );
 }
 
 #[tokio::test]
 #[ignore = "opt-in 100,000-row functional diagnostic"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the opt-in diagnostic reports measured phases"
+)]
 async fn max_ledger_reconciles_100k() {
+    let fixture_started = Instant::now();
     let fixture = scale_fixture(1).await;
     load_locations(&fixture.pool, fixture.root_id).await;
     let requested = fixture
@@ -103,25 +126,37 @@ async fn max_ledger_reconciles_100k() {
     load_max_ledger(&fixture.pool, requested.id).await;
     let baseline = completion_baseline(&fixture.pool).await;
 
-    let outcome = fixture
-        .cp
-        .complete_scan_session(RemoteScanCompleteInput {
-            node_id: fixture.node_id,
-            scan_session_id: requested.id,
-            incarnation_id: fixture.incarnation_id,
-            token: fixture.token.clone(),
-            idempotency_key: "max-scale-complete".to_owned(),
-            request_hash: "max-scale-complete-body".to_owned(),
-            last_sequence: Some(LOCATION_COUNT - 1),
-            observation_count: LOCATION_COUNT,
-        })
-        .await
-        .unwrap();
+    let input = RemoteScanCompleteInput {
+        node_id: fixture.node_id,
+        scan_session_id: requested.id,
+        incarnation_id: fixture.incarnation_id,
+        token: fixture.token.clone(),
+        idempotency_key: "max-scale-complete".to_owned(),
+        request_hash: "max-scale-complete-body".to_owned(),
+        last_sequence: Some(LOCATION_COUNT - 1),
+        observation_count: LOCATION_COUNT,
+    };
+    let fixture_preparation = fixture_started.elapsed();
+    let completion_started = Instant::now();
+    let outcome = fixture.cp.complete_scan_session(input).await;
+    let completion_elapsed = completion_started.elapsed();
+    let outcome = outcome.unwrap();
 
     assert_eq!(outcome.status, ScanSessionStatus::Succeeded);
     assert_eq!(outcome.observation_count, LOCATION_COUNT);
     assert_eq!(outcome.retired_location_count, 0);
     assert_max_completion(&fixture, requested.id, baseline).await;
+    println!(
+        "SCAN_SESSION_SCALE {}",
+        json!({
+            "case": "max_ledger_reconciles_100k",
+            "location_count": LOCATION_COUNT,
+            "batch_count": LOCATION_COUNT,
+            "observation_count": LOCATION_COUNT,
+            "fixture_preparation_seconds": fixture_preparation.as_secs_f64(),
+            "complete_scan_session_seconds": completion_elapsed.as_secs_f64(),
+        })
+    );
 }
 
 #[tokio::test]

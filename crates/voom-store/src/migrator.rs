@@ -52,6 +52,10 @@ const MIGRATION_0043_SQL: &str =
 const MIGRATION_0044_SQL: &str =
     include_str!("../../../migrations/0044_commit_result_placement.sql");
 
+/// Migration 0045 (physical version 8): immutable batch publication mark (ADR 0144).
+const MIGRATION_0045_SQL: &str =
+    include_str!("../../../migrations/0045_scan_batch_publication.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -114,6 +118,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("commit_result_placement"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0044_SQL),
+            false,
+        ),
+        Migration::new(
+            8,
+            Cow::Borrowed("scan_batch_publication"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0045_SQL),
             false,
         ),
     ]),

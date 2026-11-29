@@ -991,7 +991,8 @@ const RETIRE_COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_ro
 
 const COMPLETION_LEDGER_PAGE_SIZE: i64 = 256;
 const COMPLETION_BATCH_PAGE_SQL: &str = "SELECT sequence, request_hash, observation_count, \
-     previous_sequence, accepted_at, cumulative_observation_count FROM scan_observation_batches \
+     previous_sequence, accepted_at, cumulative_observation_count, published_at_acceptance \
+     FROM scan_observation_batches \
      WHERE scan_session_id = ? AND (? IS NULL OR sequence > ?) \
      ORDER BY sequence ASC LIMIT ?";
 const COMPLETION_OBSERVATION_PAGE_SQL: &str = "SELECT batch_sequence, ordinal, \
@@ -1164,6 +1165,7 @@ fn validate_completion_batch_row(
     session: &ScanSession,
     summary: &mut CompletionLedgerSummary,
 ) -> Result<(), VoomError> {
+    validate_publication_mark(row)?;
     let request_hash = string_column(row, "request_hash")?;
     if !is_lowercase_sha256(&request_hash) {
         return Err(invalid_completion_ledger(
@@ -1942,7 +1944,7 @@ async fn batch_with_predecessor_in_tx(
 ) -> Result<Option<sqlx::sqlite::SqliteRow>, VoomError> {
     sqlx::query(
         "SELECT batch.request_hash, batch.observation_count, \
-         batch.cumulative_observation_count, batch.previous_sequence, \
+         batch.cumulative_observation_count, batch.previous_sequence, batch.published_at_acceptance, \
          predecessor.sequence AS predecessor_sequence, \
          predecessor.cumulative_observation_count AS predecessor_cumulative_observation_count \
          FROM scan_observation_batches AS batch \
@@ -1963,6 +1965,7 @@ fn validate_batch_link(
     session_id: ScanSessionId,
     sequence: u64,
 ) -> Result<ScanBatchOutcome, VoomError> {
+    validate_publication_mark(row)?;
     let outcome = batch_outcome_from_row(row, session_id, sequence)?;
     let previous = optional_u64_column(row, "previous_sequence")?;
     let predecessor_sequence = optional_u64_column(row, "predecessor_sequence")?;
@@ -1988,6 +1991,15 @@ fn validate_batch_link(
         return Err(invalid_batch_link(session_id, sequence));
     }
     Ok(outcome)
+}
+
+fn validate_publication_mark(row: &sqlx::sqlite::SqliteRow) -> Result<(), VoomError> {
+    match optional_u64_column(row, "published_at_acceptance")? {
+        Some(0 | 1) => Ok(()),
+        _ => Err(VoomError::database(
+            "scan_observation_batches.published_at_acceptance must be 0 or 1",
+        )),
+    }
 }
 
 fn invalid_batch_link(session_id: ScanSessionId, sequence: u64) -> VoomError {
