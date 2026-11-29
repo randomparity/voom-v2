@@ -185,13 +185,8 @@ pub(crate) async fn stage_in_tx(
     }
     let context = completion_context_in_tx(cp, tx, input, ticket, &payload).await?;
     let admitted_audio = audio::resolve_in_tx(cp, tx, &mut dispatch, &context).await?;
-    let outputs: Vec<MediaPlannedOutput> = match &dispatch {
-        MediaDispatch::Remux(d) => vec![d.output.clone()],
-        MediaDispatch::TranscodeVideo(d) => vec![d.output.clone()],
-        MediaDispatch::TranscodeAudio(d) => vec![d.output.clone()],
-        MediaDispatch::ExtractAudio(d) => d.outputs.iter().map(|o| o.output.clone()).collect(),
-        _ => return Err(malformed("unsupported mutation dispatch")),
-    };
+    let outputs =
+        planned_outputs(&dispatch).ok_or_else(|| malformed("unsupported mutation dispatch"))?;
     if let Some(pending) =
         existing_pending_in_tx(cp, tx, input, &context, admitted_audio.as_ref()).await?
     {
@@ -220,6 +215,18 @@ pub(crate) async fn stage_in_tx(
         audio::bind_in_tx(tx, audio, &raw, &audio_stages, now).await?;
     }
     Ok(Some(PendingMedia { context, commits }))
+}
+
+fn planned_outputs(dispatch: &MediaDispatch) -> Option<Vec<MediaPlannedOutput>> {
+    match dispatch {
+        MediaDispatch::Remux(d) => Some(vec![d.output.clone()]),
+        MediaDispatch::TranscodeVideo(d) => Some(vec![d.output.clone()]),
+        MediaDispatch::TranscodeAudio(d) => Some(vec![d.output.clone()]),
+        MediaDispatch::ExtractAudio(d) => {
+            Some(d.outputs.iter().map(|o| o.output.clone()).collect())
+        }
+        _ => None,
+    }
 }
 
 fn owner_worker_result(result: &Value) -> Option<Value> {
@@ -722,6 +729,7 @@ async fn read_owner_verification_in_tx(
     let context: RemoteMediaCompletionContext =
         decode_report(&verification.report, "remote_completion")?;
     context.validate()?;
+    validate_persisted_source_in_tx(cp, tx, &context).await?;
     let probe: OwnerProbeEvidence = decode_report(&verification.report, "owner_probe")?;
     if probe.worker_id.0 == 0 || i64::try_from(probe.worker_id.0).is_err() {
         return Err(VoomError::database(
@@ -753,6 +761,31 @@ async fn read_owner_verification_in_tx(
     validate_stored_completion_in_tx(cp, tx, &verification, commit_id, &context, &probe).await?;
     validate_owner_metadata_in_tx(tx, &verification, commit_id, &context).await?;
     Ok(Some((verification, context)))
+}
+
+/// Persisted owner evidence names one source version and one of its locations.
+/// A missing row or a broken relationship is corruption, reported before any
+/// liveness refusal can classify it as drift.
+async fn validate_persisted_source_in_tx(
+    cp: &ControlPlane,
+    tx: &mut Transaction<'_, Sqlite>,
+    context: &RemoteMediaCompletionContext,
+) -> Result<(), VoomError> {
+    let location = cp
+        .identity
+        .get_file_location_in_tx(tx, context.source_location_id)
+        .await?
+        .ok_or_else(|| VoomError::database("owner media source location missing".to_owned()))?;
+    cp.identity
+        .get_file_version_in_tx(tx, context.source_file_version_id)
+        .await?
+        .ok_or_else(|| VoomError::database("owner media source version missing".to_owned()))?;
+    if location.file_version_id != context.source_file_version_id {
+        return Err(VoomError::database(
+            "owner media source location belongs to another version".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_dispatch_key(
@@ -1567,29 +1600,8 @@ async fn validate_stored_completion_in_tx(
             ));
         }
     }
-    let intent = cp
-        .artifact_commit_intents
-        .get_by_commit_record_in_tx(tx, commit_id)
-        .await?
-        .ok_or_else(|| VoomError::database("owner verification intent missing".to_owned()))?;
-    let staging = cp
-        .identity
-        .get_file_location_in_tx(tx, intent.staging_location_id)
-        .await?
-        .ok_or_else(|| VoomError::database("owner verification staging pin missing".to_owned()))?;
-    let (_, relative) = staging.rooted_address()?;
-    let mut matching = observed
-        .outputs
-        .iter()
-        .filter(|output| &output.provider_relative_locator == relative);
-    let original = matching.next().ok_or_else(|| {
-        VoomError::database("owner verification output association missing".to_owned())
-    })?;
-    if matching.next().is_some() {
-        return Err(VoomError::database(
-            "owner verification output association ambiguous".to_owned(),
-        ));
-    }
+    let (index, prepared_root) = prepared_output_index_in_tx(cp, tx, commit_id, &observed).await?;
+    let original = &observed.outputs[index];
     let synthesis = voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo::for_verification_in_tx(tx, verification.id).await?;
     let compatibility = stored_compatibility_settings(&payload.rendered_payload)?;
     validate_original_probe(
@@ -1612,10 +1624,70 @@ async fn validate_stored_completion_in_tx(
             .ok_or_else(|| VoomError::database("persisted owner dispatch missing".to_owned()))?,
     )
     .map_err(|error| VoomError::database(format!("persisted owner dispatch: {error}")))?;
+    let planned = planned_outputs(&dispatch).ok_or_else(|| {
+        VoomError::database("persisted owner dispatch is not a mutation".to_owned())
+    })?;
+    if planned.get(index).map(|output| output.storage_root_id) != Some(prepared_root) {
+        return Err(VoomError::database(
+            "owner verification prepared root differs from its dispatched output".to_owned(),
+        ));
+    }
     validate_extract_result_in_tx(cp, tx, &dispatch, context, &raw)
         .await
         .map_err(|error| VoomError::database(format!("persisted extraction result: {error}")))?;
     validate_worker_input(&raw, &observed)
         .map_err(|error| VoomError::database(format!("persisted owner worker input: {error}")))?;
     Ok(())
+}
+
+/// Associate the commit with its observed output through the staging address
+/// written at prepare. Returns the output's index and the prepared root.
+async fn prepared_output_index_in_tx(
+    cp: &ControlPlane,
+    tx: &mut Transaction<'_, Sqlite>,
+    commit_id: voom_core::ids::ArtifactCommitRecordId,
+    observed: &OwnerObservedEvidence,
+) -> Result<(usize, voom_core::StorageRootId), VoomError> {
+    let intent = cp
+        .artifact_commit_intents
+        .get_by_commit_record_in_tx(tx, commit_id)
+        .await?
+        .ok_or_else(|| VoomError::database("owner verification intent missing".to_owned()))?;
+    let record = cp
+        .artifacts
+        .get_commit_record_in_tx(tx, commit_id)
+        .await?
+        .ok_or_else(|| VoomError::database("owner verification commit missing".to_owned()))?;
+    let (prepared_root, prepared_locator) =
+        crate::artifact::commit::prepared_staging_address(&record)?;
+    let staging = cp
+        .identity
+        .get_file_location_in_tx(tx, intent.staging_location_id)
+        .await?
+        .ok_or_else(|| VoomError::database("owner verification staging pin missing".to_owned()))?;
+    // An unchanged or directly retired pin still names its prepared address.
+    let direct_epoch = intent
+        .staging_location_epoch
+        .checked_add(u64::from(staging.retired_at.is_some()));
+    if Some(staging.epoch) == direct_epoch
+        && staging.rooted_address()? != (prepared_root, &prepared_locator)
+    {
+        return Err(VoomError::database(
+            "owner verification staging pin differs from its prepared address".to_owned(),
+        ));
+    }
+    let mut matching = observed
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| output.provider_relative_locator == prepared_locator);
+    let (index, _) = matching.next().ok_or_else(|| {
+        VoomError::database("owner verification output association missing".to_owned())
+    })?;
+    if matching.next().is_some() {
+        return Err(VoomError::database(
+            "owner verification output association ambiguous".to_owned(),
+        ));
+    }
+    Ok((index, prepared_root))
 }
