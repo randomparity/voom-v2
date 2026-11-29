@@ -114,8 +114,10 @@ alternate prefix is accepted only after resolving to the same canonical register
 root; both creation modes keep descendant-symlink and containment checks.
 
 Security guard settlement: placement eligibility is checked before output-parent
-creation. Reserved partials are opened without following leaf symlinks, and
-cleanup opens existing files only. Unsupported no-follow platforms fail closed.
+creation. Source-present reserved-partial acquisition uses no-follow opens, and
+its cleanup opens existing files only. Unsupported no-follow platforms fail closed
+for that opener. Historical cleanup instead uses metadata type checks, read-only
+inspection, a nonblocking lock and inode revalidation.
 Historical verification rejects a metadata-size mismatch before hashing, retaining
 regular-file validation and the observed size/hash comparison for compatible files.
 

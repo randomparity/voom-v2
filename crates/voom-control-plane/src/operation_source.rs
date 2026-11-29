@@ -208,8 +208,16 @@ pub(crate) async fn resolve_root_relative_promotion_path(
     relative_locator: &ProviderRelativeLocator,
 ) -> Result<PathBuf, VoomError> {
     let root_path = require_local_root_path(cp, operation_label, storage_root_id).await?;
-    let path =
-        canonical_promotion_leaf_no_symlink(root_path.join(relative_locator.as_str())).await?;
+    let source = root_path.join(relative_locator.as_str());
+    if let Err(error) = tokio::fs::symlink_metadata(&source).await
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(VoomError::ArtifactUnavailable(format!(
+            "cannot inspect {operation_label} source artifact {}: {error}",
+            source.display()
+        )));
+    }
+    let path = canonical_promotion_leaf_no_symlink(source).await?;
     require_contained(operation_label, storage_root_id, &root_path, &path)?;
     Ok(path)
 }

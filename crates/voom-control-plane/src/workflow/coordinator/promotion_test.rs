@@ -2056,3 +2056,24 @@ async fn existing_promotion_temp_open_never_creates_a_missing_partial() {
     remove_existing_promotion_temp(&partial).await.unwrap();
     assert!(!partial.exists(), "cleanup cannot allocate a new partial");
 }
+
+#[tokio::test]
+async fn scoped_promotion_preserves_source_io_error_classification() {
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    let (cp, _db, tmp) = placement_fixture().await;
+    let parent = tmp.path().join("working/nested");
+    let path = parent.join("out.mkv");
+    tokio::fs::create_dir_all(&parent).await.unwrap();
+    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+    tokio::fs::remove_file(&path).await.unwrap();
+    tokio::fs::remove_dir_all(&parent).await.unwrap();
+    write(&parent, b"ordinary non-directory ancestor").await;
+
+    let (result, _) = promote_scoped(&cp, tmp.path(), &artifact).await;
+    assert_eq!(
+        result.unwrap_err().error_code(),
+        voom_core::ErrorCode::ArtifactUnavailable,
+        "an inspection I/O failure remains an unavailable source, not invalid configuration"
+    );
+    assert!(!tmp.path().join("output/out.mkv").exists());
+}

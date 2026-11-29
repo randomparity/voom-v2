@@ -1,6 +1,6 @@
 # Interrupted promotion implementation
 
-Expected implementation size: 2100–2250 changed lines (M) — promotion state branches,
+Expected implementation size: 2250–2350 changed lines (M) — promotion state branches,
 shared canonicalization, and fault/retry, stable multi-output layout, and filesystem trust regressions.
 The earlier range undercounted complete fixtures and retained-source test updates;
 the measured implementation remains within the same components and contracts.
@@ -24,7 +24,9 @@ unresolved traversal and unused NotFound discovery, including retained current-t
 validation when every unused pair is skipped. No exploit demonstration is used.
 The security settlement adds no-follow and existing-only partial-open guards,
 pre-creation placement eligibility, and metadata-size rejection before hashing.
-The same components and two historical candidates apply.
+The same components and two historical candidates apply. The final source-I/O
+error-code regression brings the measured Rust change to 2264 lines; this
+factual range adjustment adds no scope or design denominator.
 Fixed design denominator: 250 changed lines (M), from #688's live scope assessment.
 
 ## File map
