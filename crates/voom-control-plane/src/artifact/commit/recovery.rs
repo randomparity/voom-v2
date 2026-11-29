@@ -20,6 +20,7 @@ use voom_store::repo::media::artifact_commit_intents::{
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
 };
+use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
 use voom_store::repo::media::identity::FileLocationRepo;
 
 use crate::ControlPlane;
@@ -146,8 +147,9 @@ pub(super) async fn read_receiptless_scope_in_tx(
     })
 }
 
-/// Abort `intent`, fail its record and retire its staging pin when that pin is
-/// still live at the intent's pinned epoch, in the caller's transaction.
+/// Abort `intent`, fail its record, return a bound synthesis producer to a fresh
+/// dispatch generation (#936) and retire its staging pin when that pin is still
+/// live at the intent's pinned epoch, in the caller's transaction.
 pub(super) async fn settle_receiptless_in_tx(
     cp: &ControlPlane,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -163,6 +165,13 @@ pub(super) async fn settle_receiptless_in_tx(
         .artifacts
         .mark_commit_failed_in_tx(tx, scope.record.id, failure)
         .await?;
+    SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
+        tx,
+        scope.record.verification_id,
+        scope.record.artifact_handle_id,
+        scope.record.source_file_version_id,
+    )
+    .await?;
     if scope.location.retired_at.is_none() && scope.location.epoch == intent.staging_location_epoch
     {
         cp.identity
