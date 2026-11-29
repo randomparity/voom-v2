@@ -574,6 +574,26 @@ fn workflow_failure_diagnostic(
     }
 }
 
+fn settlement_failure_source(
+    job_id: JobId,
+    source: VoomError,
+    settle_error: &VoomError,
+) -> VoomError {
+    let diagnostic = format!(
+        "{source}; settling owner-node completions for job {job_id} also failed: {settle_error}"
+    );
+    match source {
+        VoomError::Database {
+            source: database_source,
+            ..
+        } => VoomError::Database {
+            message: diagnostic,
+            source: database_source,
+        },
+        _ => VoomError::Internal(diagnostic),
+    }
+}
+
 impl WorkflowExecutor {
     async fn dispatch_ready_tickets(
         &self,
@@ -1159,23 +1179,69 @@ impl WorkflowExecutor {
         failure_mode: RunFailureMode,
         lineage_guard: Option<PlannedLineageGuard>,
     ) -> Result<WorkflowRunSummary, WorkflowRunError> {
-        let now = self.control_plane.clock().now();
         let mut state = RunLoopState::new(job_id, started.elapsed());
-        let control = &self.control_plane;
         let invocation = RunInvocation {
             job_id,
             workflow_id,
             plan: &plan,
             failure_mode,
         };
+        match self
+            .drive_run(&mut state, &invocation, started, lineage_guard)
+            .await
+        {
+            Ok(summary) => Ok(summary),
+            Err(error) => Err(self.settle_failed_run(&mut state, &invocation, error).await),
+        }
+    }
+
+    /// Settle ADR 0075 owner-node completions once more before a failed run
+    /// reports its summary (issue #561), as `conclude_run` does on success.
+    ///
+    /// A storage owner's agent can finish a ticket after the loop's last
+    /// settlement pass and before the run concludes; `per_operation` counters
+    /// are in-memory, so without this the partial summary contradicts the
+    /// durable ticket. The run is already failing, so a settlement error
+    /// cannot replace the primary failure: it is attached to its source.
+    async fn settle_failed_run(
+        &self,
+        state: &mut RunLoopState,
+        invocation: &RunInvocation<'_>,
+        mut error: WorkflowRunError,
+    ) -> WorkflowRunError {
+        if !state.dispatch_started {
+            return error;
+        }
+        match self.settle_node_local_completions(state, invocation).await {
+            Ok(_) => error.summary = state.summary.clone(),
+            Err(settle_error) => {
+                error.source =
+                    settlement_failure_source(invocation.job_id, error.source, &settle_error);
+            }
+        }
+        error
+    }
+
+    async fn drive_run(
+        &self,
+        state: &mut RunLoopState,
+        invocation: &RunInvocation<'_>,
+        started: Instant,
+        lineage_guard: Option<PlannedLineageGuard>,
+    ) -> Result<WorkflowRunSummary, WorkflowRunError> {
+        let now = self.control_plane.clock().now();
+        let control = &self.control_plane;
+        let job_id = invocation.job_id;
+        let workflow_id = invocation.workflow_id;
+        let plan = invocation.plan;
 
         let root_result = match lineage_guard {
             Some(guard) => {
-                self.create_guarded_root_tickets(&plan, workflow_id, job_id, now, &guard)
+                self.create_guarded_root_tickets(plan, workflow_id, job_id, now, &guard)
                     .await
             }
             None => {
-                self.create_root_tickets(&plan, workflow_id, job_id, now)
+                self.create_root_tickets(plan, workflow_id, job_id, now)
                     .await
             }
         };
@@ -1185,8 +1251,8 @@ impl WorkflowExecutor {
         state.dispatch_started = true;
 
         loop {
-            state.process_completed_dispatches(self, &invocation).await;
-            self.settle_node_local_step(&mut state, &invocation, started)
+            state.process_completed_dispatches(self, invocation).await;
+            self.settle_node_local_step(state, invocation, started)
                 .await?;
             #[cfg(test)]
             self.hold_after_node_local_settle().await;
@@ -1196,7 +1262,7 @@ impl WorkflowExecutor {
             }
             if let Some(source) = state.take_fatal_error() {
                 return Err(state
-                    .fail_after_drain(self, &invocation, source, started)
+                    .fail_after_drain(self, invocation, source, started)
                     .await);
             }
             let finished = match self.workflow_finished(job_id, workflow_id).await {
@@ -1207,12 +1273,12 @@ impl WorkflowExecutor {
             };
             if state.active_is_empty()
                 && finished
-                && let Some(summary) = self.conclude_run(&mut state, &invocation, started).await?
+                && let Some(summary) = self.conclude_run(state, invocation, started).await?
             {
                 return Ok(summary);
             }
 
-            let dispatch = self.dispatch_ready_tickets(&mut state, &invocation).await;
+            let dispatch = self.dispatch_ready_tickets(state, invocation).await;
             state.update_accelerator_waits(&dispatch);
             if let Some(hardware_token) = state
                 .timed_out_accelerator(self.options.queue.accelerator_unavailable_timeout)
@@ -1223,7 +1289,7 @@ impl WorkflowExecutor {
                     self.options.queue.accelerator_unavailable_timeout
                 ));
                 return Err(state
-                    .fail_after_drain(self, &invocation, source, started)
+                    .fail_after_drain(self, invocation, source, started)
                     .await);
             }
             if dispatch.made_progress {
@@ -1232,17 +1298,17 @@ impl WorkflowExecutor {
             }
 
             if state.active_is_empty() {
-                self.wait_or_fail_idle(&mut state, &invocation, dispatch, started)
+                self.wait_or_fail_idle(state, invocation, dispatch, started)
                     .await?;
                 continue;
             }
             state.reset_capacity_wait();
             if !state.accelerator_wait_started.is_empty() {
-                self.wait_for_accelerator_recovery(&mut state, job_id, started)
+                self.wait_for_accelerator_recovery(state, job_id, started)
                     .await?;
                 continue;
             }
-            state.wait_for_one(self, &invocation).await;
+            state.wait_for_one(self, invocation).await;
         }
     }
 }

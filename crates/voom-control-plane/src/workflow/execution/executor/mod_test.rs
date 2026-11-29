@@ -34,7 +34,7 @@ use super::super::leases::retry_on_database_locked;
 use super::{
     CapacityDeferredTestSync, DispatchIdentity, DispatchReadyOutcome, NodeLocalSettleTestSync,
     RunInvocation, RunLoopState, SpawnOutcome, WorkflowFailureDisposition, WorkflowIdleState,
-    workflow_failure_source,
+    settlement_failure_source, workflow_failure_source,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal};
 use crate::workflow::execution::executor::WorkflowExecutorOptions;
@@ -283,6 +283,25 @@ async fn fail_job_preserves_primary_database_source_when_transition_is_non_datab
             "marking the job failed also failed",
             "conflict",
             "cancelled",
+        ],
+    );
+}
+
+#[test]
+fn settlement_failure_is_attached_to_the_primary_failure_source() {
+    let error = settlement_failure_source(
+        JobId(42),
+        VoomError::database_context("primary workflow query", sqlx::Error::RowNotFound),
+        &VoomError::Conflict("settlement poll failed".to_owned()),
+    );
+
+    assert_sqlx_source(&error, "no rows returned");
+    assert_fragments_in_order(
+        &error.to_string(),
+        &[
+            "primary workflow query",
+            "settling owner-node completions for job",
+            "settlement poll failed",
         ],
     );
 }
@@ -3968,6 +3987,105 @@ async fn owner_node_success_landing_before_the_finished_check_is_counted() {
         summary.operation_count(OperationKind::Remux),
         1,
         "a success settled after the finished check must still reach the run summary"
+    );
+}
+
+#[tokio::test]
+async fn owner_node_success_landing_before_a_failure_conclusion_is_counted() {
+    // Issue #561. The failure conclusions (`fail_job`, `finish_isolated_failure`,
+    // `fail_after_drain`) report their summary without the settlement pass
+    // `conclude_run` runs (#545), so an owner-node success that lands after the
+    // loop's last settlement pass is missing from `per_operation` even though
+    // the ticket is durably succeeded. A second owner-node ticket stays held so
+    // the run cannot conclude through `conclude_run`; cancelling the job inside
+    // the window drives the cancellation exit of the externally-leased wait.
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    let (file_version_id, _location_id) = fixture.seed_local_source().await;
+    let snapshot_id = fixture.record_source_snapshot(file_version_id).await;
+    let mut plan = policy_remux_plan_for_snapshot(
+        TargetRef::FileVersion {
+            id: file_version_id,
+        },
+        snapshot_id,
+    );
+    let mut second = plan.nodes[0].clone();
+    second.id = "policy-node_remux_second".to_owned();
+    plan.nodes.push(second);
+    plan.fan_out.max_files = 2;
+    fixture.plan = plan;
+    fixture.seed_default_staging_root().await;
+    let agent_worker_id = fixture
+        .register_worker(
+            "owner-node-agent",
+            OperationKind::Remux,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.node_local_settle_sync = Some(NodeLocalSettleTestSync {
+        observed: Arc::clone(&observed),
+        resume: Arc::clone(&resume),
+        held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let executor = fixture.executor_with_options(options);
+    let job_id = fixture.open_workflow_job().await;
+    let plan = fixture.plan.clone();
+    let run = tokio::spawn(async move {
+        executor
+            .submit_and_run_invocation_in_job(
+                job_id,
+                "phase-0",
+                plan,
+                super::RunFailureMode::ContinueIndependent,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the run loop must reach its settlement hold"));
+    let ticket = fixture.first_workflow_ticket().await;
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id: ticket.id,
+            worker_id: agent_worker_id,
+            ttl: time::Duration::seconds(5),
+            now: fixture.cp.clock().now(),
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .release_lease(lease.id, json!({}), fixture.cp.clock().now())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .cancel_job(
+            job_id,
+            "operator cancelled workflow".to_owned(),
+            fixture.cp.clock().now(),
+        )
+        .await
+        .unwrap();
+    resume.notify_one();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap_or_else(|_| panic!("the cancelled run must conclude"))
+        .unwrap()
+        .err()
+        .unwrap_or_else(|| panic!("a cancelled run must fail"));
+    assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
+    assert_eq!(
+        error.summary.operation_count(OperationKind::Remux),
+        1,
+        "a success landing before a failure conclusion must reach the partial summary"
     );
 }
 
