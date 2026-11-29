@@ -28,7 +28,13 @@ paragraph; the class, its retry partition, wire string and worker classification
 - Callers receive `MALFORMED_MEDIA`, an existing public code; no code string changes.
 - The lease failure reason for such a frame reads `malformed media: <message>`; the persisted
   class was already `MalformedMedia`.
-- `VoomError::error_code` is the only exhaustive `VoomError` match; others keep their catch-alls.
+- Readers of the returned error: CLI envelopes (`voom policy compliance`) emit
+  `MALFORMED_MEDIA`; the API route keeps HTTP 500; the executor's fallback class
+  (`failure_class_for_error`) becomes `MalformedMedia` instead of `WorkerCrash`.
+- `VoomError::error_code` is the only exhaustive `VoomError` match (`rg -n
+  "VoomError::WorkerRetired\b" crates`, 0182ec65); others keep their catch-alls, including
+  `policy_verify::verification_error`, which still maps unlisted codes to `VERIFICATION_FAILURE`.
+- The exhaustive `FailureClass` match is deliberate: the catch-all is what hid this gap.
 
 ## Considered & rejected
 
