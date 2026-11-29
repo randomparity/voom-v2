@@ -6,6 +6,33 @@ only `MigrationType::Simple` migrations — there are no down steps, and sqlx's
 the database from a backup taken before the upgrade, then running the older binary
 against it.
 
+## Scan publication rollback floor (ADR 0144)
+
+For the batch-publication rollout, keep the database and its evidence in place. Both the
+completion-only precursor and its batch-publishing successor must recognize the exact migration
+set through logical 0045 (physical 8). The earlier binary through logical 0044 recognizes
+physical versions 1–7 and returns `DB_SCHEMA_TOO_NEW` on the prepared database.
+
+1. Stop the control plane and other writers. Install the precursor CLI and API together.
+   For an existing version-7 database run precursor `voom init` once, then `voom health`.
+   Verify `current` with migration count 8. A fresh precursor database also initializes to 8.
+2. Before installing the batch-publishing successor, retain the tested pair and its source/build
+   manifest in operator-controlled storage. Verify each executable with `sha256sum` (or
+   `shasum -a 256` on macOS) against the manifest for that platform.
+3. To roll back the successor, stop writers and select the retained precursor pair on the existing
+   database. Run precursor `voom health`. Resume only with `current` and the expected migration
+   set. On any other result, stop and preserve the catalog for diagnosis. Do not run a down
+   migration, select a pre-0045 binary, or use the generic snapshot-restore procedure below.
+4. The precursor continues to publish on successful completion, including previously marked
+   batches. Matching content retains its identity and prior snapshots. A marked observation
+   can append a snapshot for the same version when the precursor completes its session.
+
+The private Linux x86_64 verification build used source commit `4e3d6d5b9bd290a816723d87219b2707602f2c7d` (tree
+`af88ff84fcba0d722b57ce28af52367c2c3e6e93`), Rust/Cargo 1.95.0, and the locked release profile with default package features.
+Its `voom` SHA-256 is `8cd0af970905cd74e209f1c013f683df30178e500d36b79dd4fe8cf5200d81a8` and its `voom-api` SHA-256 is `ca461ccbb3203b00170a08d30c1a762511052d974f3dd443678e5c7bcb49303c`. The retained
+manifest includes the source archive and lockfile hashes. This pair is the tested precursor
+for #945; platform-specific distribution remains an operator release step.
+
 ## Upgrade ordering
 
 **Always upgrade the binary before the database.**
