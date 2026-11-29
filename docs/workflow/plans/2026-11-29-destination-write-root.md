@@ -141,7 +141,7 @@ pub(crate) async fn policy_envelope(cp, branch_id, op, source, operation_payload
 pub(crate) async fn expansion_envelope(cp, op, branch, rendered_payload,
     destination: Option<StorageRootId>) -> Result<Option<Value>, VoomError>;
 pub(crate) struct ChildEnvelope { pub media_dispatch: Value, pub destination: Option<StorageRootId> }
-// in expansion.rs; built by the two child-envelope callers:
+// defined in envelope.rs; built by the two child-envelope callers:
 pub(crate) async fn backup_child_envelope(cp, branch_id, parent_rendered_payload)
     -> Result<Option<ChildEnvelope>, VoomError>; // destination = Some(backup root resolved once)
 // verify_child_envelope keeps its signature; expand_backup_completion wraps its Some(value)
@@ -208,8 +208,12 @@ Steps:
 ## Task 3 — records and release guidance
 
 Files: `docs/adr/0069-*.md`, `docs/adr/0070-*.md` (append `## Later decision: declared
-destination root` naming ADR 0147 and #484), `docs/release-process.md` (#484 paragraph only:
-say the new key, the drain, mandatory until #486), `docs/specs/canonical-artifact-access-declaration-475.md`
+destination root` naming ADR 0147 and #484; it supersedes ADR 0069's write-entry consequence
+and ADR 0070 constraint 1 without editing their bodies), `docs/release-process.md` (only the
+paragraph beginning "That edit is already scheduled", ~line 185: replace "adds a second
+`storage_root` entry" with the moved write entry plus the new `destination_storage_root_id`
+key, keep the drain, state it is mandatory until #486 lands, and add one sentence naming the
+acquire-path reactions from ADR 0147 Consequences), `docs/specs/canonical-artifact-access-declaration-475.md`
 near line 488 (replace the `artifact_target_root` sentence with the staging/backup roles and
 ADR 0147).
 

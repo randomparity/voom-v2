@@ -44,7 +44,8 @@ twice: it claims a root the ticket never writes, and it omits the root the ticke
    role check rejects a missing destination on the seven operations and a present one on the
    other five. When `media_dispatch` names an `output` or `destination` root, as read by
    `envelope::parent_envelope_output`, that root must equal the key. This binds the key to the
-   envelope at decode time.
+   envelope at decode time. This serves completion criterion 1: the declaration and the
+   resolver cannot drift.
 
 ## Failure model
 
