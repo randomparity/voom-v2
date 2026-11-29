@@ -126,3 +126,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0132](0132-per-file-scan-publication.md) | Publish agreed scan evidence at batch acceptance | Proposed |
 | [0137](0137-per-worker-media-launcher-deadlines.md) | Per-worker media launcher deadlines | Accepted |
 | [0139](0139-operator-abort-receiptless-commit.md) | Operator abort of a named receiptless commit intent | Accepted |
+| [0144](0144-batch-time-scan-publication.md) | Publish verified scan evidence when its batch is accepted | Accepted |

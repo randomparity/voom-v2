@@ -35,9 +35,9 @@ pub enum SchemaState {
     },
 }
 
-/// Number of migrations this build ships, derived from the embedded MIGRATOR
-/// at runtime. No hand-maintained constant — adding a `migrations/000N_*.sql`
-/// file automatically bumps this without code changes.
+/// Number of migrations registered in the embedded `MIGRATOR`.
+/// Register each migration in `migrator.rs` at its physical version when
+/// adding its SQL file under `migrations/`.
 #[must_use]
 pub fn expected_migrations() -> u32 {
     u32::try_from(MIGRATOR.iter().count()).unwrap_or(u32::MAX)
