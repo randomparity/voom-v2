@@ -127,3 +127,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0137](0137-per-worker-media-launcher-deadlines.md) | Per-worker media launcher deadlines | Accepted |
 | [0139](0139-operator-abort-receiptless-commit.md) | Operator abort of a named receiptless commit intent | Accepted |
 | [0144](0144-batch-time-scan-publication.md) | Publish verified scan evidence when its batch is accepted | Accepted |
+| [0147](0147-declared-write-root-is-the-resolved-destination.md) | Byte-work declarations write to the resolved destination root | Accepted |
