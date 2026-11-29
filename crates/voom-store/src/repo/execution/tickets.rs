@@ -1349,14 +1349,21 @@ fn parse_eligibility(stored: &str) -> Result<OffsetDateTime, VoomError> {
         return Ok(deadline);
     }
     // Calendar overflow in the stored offset need not be an instant overflow.
-    // Addition is nonnegative, so the minimum typed offset gives the most headroom.
-    let offset = time::UtcOffset::from_hms(-23, -59, -59)
-        .map_err(|error| VoomError::database_context("ticket eligibility offset", error))?;
-    base.checked_to_offset(offset)
-        .and_then(|base| base.checked_add(delta))
-        .ok_or_else(|| {
-            VoomError::database("ticket eligibility deadline is out of range".to_owned())
-        })
+    // Pinned time supports offsets through -25:59:59. Prefer a whole-minute
+    // representation, then use the full range for nonnegative addition.
+    for seconds in [0, -59] {
+        let offset = time::UtcOffset::from_hms(-25, -59, seconds)
+            .map_err(|error| VoomError::database_context("ticket eligibility offset", error))?;
+        if let Some(deadline) = base
+            .checked_to_offset(offset)
+            .and_then(|base| base.checked_add(delta))
+        {
+            return Ok(deadline);
+        }
+    }
+    Err(VoomError::database(
+        "ticket eligibility deadline is out of range".to_owned(),
+    ))
 }
 
 fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {

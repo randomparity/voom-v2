@@ -242,6 +242,11 @@ async fn offset_eligibility_fractional_deadlines_use_ceiling_and_preserve_leap_s
             "9999-12-31T23:59.999999999999-01:00",
             "9999-12-31T23:00:00-02:00",
         ),
+        (
+            "9999-12-31T23:59.999999999999-24:00",
+            "9999-12-31T23:00:00-25:00",
+        ),
+        ("9999-12-31T23:00:00-25:00", "9999-12-31T23:00:00-25:00"),
     ] {
         sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
             .bind(stored)
@@ -271,6 +276,33 @@ async fn offset_eligibility_fractional_deadlines_use_ceiling_and_preserve_leap_s
         assert_eq!(selected.id, ticket.id, "due: {stored}");
         assert_eq!(selected.next_eligible_at, deadline, "decoded: {stored}");
     }
+}
+
+#[tokio::test]
+async fn offset_eligibility_full_offset_range_preserves_the_ceiled_instant() {
+    let fixture = ticket_fixture().await;
+    let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
+    sqlx::query(
+        "UPDATE tickets SET next_eligible_at = '9999-12-31T23:59.999999999999-25:59' WHERE id = ?",
+    )
+    .bind(i64::try_from(ticket.id.0).unwrap())
+    .execute(&fixture.repo.pool)
+    .await
+    .unwrap();
+    let base = parse_iso8601("9999-12-31T23:59:00-25:59").unwrap();
+    let decoded = fixture.repo.get(ticket.id).await.unwrap().unwrap();
+    assert_eq!(
+        decoded.next_eligible_at.unix_timestamp_nanos(),
+        base.unix_timestamp_nanos() + 60_000_000_000
+    );
+    assert!(
+        fixture
+            .repo
+            .next_ready_for_operations(&[ticket_op("transcode_video")], fixture.now)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -307,15 +339,21 @@ async fn offset_eligibility_readers_preserve_invalid_clock_errors() {
 async fn offset_eligibility_rejects_genuinely_out_of_range_storage() {
     let fixture = ticket_fixture().await;
     let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
-    sqlx::query("UPDATE tickets SET next_eligible_at = '+010000-01-01T00:00:00Z' WHERE id = ?")
-        .bind(i64::try_from(ticket.id.0).unwrap())
-        .execute(&fixture.repo.pool)
-        .await
-        .unwrap();
-    assert!(matches!(
-        fixture.repo.get(ticket.id).await,
-        Err(VoomError::Database { .. })
-    ));
+    for stored in ["+010000-01-01T00:00:00Z", "9999-12-31T23:59.99-26:00"] {
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(stored)
+            .bind(i64::try_from(ticket.id.0).unwrap())
+            .execute(&fixture.repo.pool)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                fixture.repo.get(ticket.id).await,
+                Err(VoomError::Database { .. })
+            ),
+            "{stored}"
+        );
+    }
 }
 
 #[tokio::test]

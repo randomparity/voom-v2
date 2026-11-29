@@ -133,6 +133,11 @@ async fn offset_eligibility_acquisition_uses_exact_fractional_deadlines() {
             "9999-12-31T23:59.999999999999-01:00",
             "9999-12-31T23:00:00-02:00",
         ),
+        (
+            "9999-12-31T23:59.999999999999-24:00",
+            "9999-12-31T23:00:00-25:00",
+        ),
+        ("9999-12-31T23:00:00-25:00", "9999-12-31T23:00:00-25:00"),
     ] {
         let (pool, tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
         sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
