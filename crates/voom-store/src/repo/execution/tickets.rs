@@ -12,6 +12,11 @@ use super::common::{
 };
 use crate::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
+// Keep the established indexed dispatch order; eligibility is compared as an instant.
+const WORKFLOW_READY_SCOPE_SQL: &str = "FROM tickets WHERE job_id = ? AND state = 'ready' \
+       AND json_extract(payload, '$.workflow_id') = ? \
+     ORDER BY priority DESC, next_eligible_at ASC, id ASC";
+
 /// Default backoff window: capped exponential with full jitter.
 const DEFAULT_BACKOFF_BASE_SECS: u64 = 5;
 const DEFAULT_BACKOFF_CAP_SECS: u64 = 300;
@@ -710,26 +715,31 @@ impl SqliteTicketRepo {
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let rows = sqlx::query(&format!(
-            "SELECT {TICKET_RETURNING_COLS} FROM tickets \
-             WHERE job_id = ? \
-               AND state = 'ready' \
-               AND next_eligible_at <= ? \
-               AND json_extract(payload, '$.workflow_id') = ? \
-             ORDER BY priority DESC, next_eligible_at ASC, id ASC \
-             LIMIT ?"
-        ))
-        .bind(i64_from_u64(
-            job_id.0,
-            concat!(module_path!(), ": ", stringify!(job_id.0)),
-        )?)
-        .bind(iso8601(now)?)
-        .bind(workflow_id)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("workflow ready tickets", e))?;
-        rows.iter().map(row_to_ticket).collect()
+        let job_id = i64_from_u64(job_id.0, "workflow ready job id")?;
+        let _ = iso8601(now)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = usize::try_from(limit)
+            .map_err(|error| VoomError::database_context("workflow ready limit", error))?;
+        let query = format!("SELECT {TICKET_RETURNING_COLS} {WORKFLOW_READY_SCOPE_SQL}");
+        let mut rows = sqlx::query(&query)
+            .bind(job_id)
+            .bind(workflow_id)
+            .fetch(&self.pool);
+        let mut tickets = Vec::new();
+        while let Some(row) = std::future::poll_fn(|context| rows.as_mut().poll_next(context)).await
+        {
+            let row =
+                row.map_err(|error| VoomError::database_context("workflow ready tickets", error))?;
+            if eligibility_from_row(&row)? <= now {
+                tickets.push(row_to_ticket(&row)?);
+                if tickets.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(tickets)
     }
 
     /// Return execution-state counts for one workflow.
@@ -899,23 +909,25 @@ impl SqliteTicketRepo {
         workflow_id: &str,
         now: OffsetDateTime,
     ) -> Result<Option<OffsetDateTime>, VoomError> {
-        let eligible_at: Option<String> = sqlx::query_scalar(
-            "SELECT MIN(next_eligible_at) FROM tickets \
-             WHERE job_id = ? \
-               AND state = 'ready' \
-               AND next_eligible_at > ? \
-               AND json_extract(payload, '$.workflow_id') = ?",
-        )
-        .bind(i64_from_u64(
-            job_id.0,
-            concat!(module_path!(), ": ", stringify!(job_id.0)),
-        )?)
-        .bind(iso8601(now)?)
-        .bind(workflow_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("workflow retry eligibility", e))?;
-        eligible_at.as_deref().map(parse_iso8601).transpose()
+        let job_id = i64_from_u64(job_id.0, "workflow retry job id")?;
+        let _ = iso8601(now)?;
+        let query = format!("SELECT next_eligible_at {WORKFLOW_READY_SCOPE_SQL}");
+        let mut rows = sqlx::query_scalar::<_, String>(&query)
+            .bind(job_id)
+            .bind(workflow_id)
+            .fetch(&self.pool);
+        let mut next = None;
+        while let Some(row) = std::future::poll_fn(|context| rows.as_mut().poll_next(context)).await
+        {
+            let row = row.map_err(|error| {
+                VoomError::database_context("workflow retry eligibility", error)
+            })?;
+            let at = parse_eligibility(&row)?;
+            if at > now && next.is_none_or(|existing| at < existing) {
+                next = Some(at);
+            }
+        }
+        Ok(next)
     }
 
     /// Find the unique ticket for one durable workflow phase identity.
@@ -995,6 +1007,7 @@ impl SqliteTicketRepo {
         transition: PreLeaseFailureTransition,
         now: OffsetDateTime,
     ) -> Result<Ticket, VoomError> {
+        let now_instant = now;
         let now = iso8601(now)?;
         let (state, next_eligible_at) = match transition {
             PreLeaseFailureTransition::Terminal => (TicketState::Failed.as_str(), None),
@@ -1002,10 +1015,23 @@ impl SqliteTicketRepo {
                 (TicketState::Ready.as_str(), Some(iso8601(at)?))
             }
         };
+        let current = self.get_in_tx(tx, ticket_id).await?.ok_or_else(|| {
+            VoomError::Conflict(format!(
+                "pre-lease failure rejected: ticket {ticket_id} changed concurrently"
+            ))
+        })?;
+        if current.state != TicketState::Ready
+            || current.attempt != previous_attempt
+            || current.next_eligible_at > now_instant
+        {
+            return Err(VoomError::Conflict(format!(
+                "pre-lease failure rejected: ticket {ticket_id} changed concurrently"
+            )));
+        }
         let row = sqlx::query(&format!(
             "UPDATE tickets SET state = ?, state_changed_at = ?, attempt = ?, \
              next_eligible_at = COALESCE(?, next_eligible_at), epoch = epoch + 1 \
-             WHERE id = ? AND state = 'ready' AND attempt = ? AND next_eligible_at <= ? \
+             WHERE id = ? AND state = 'ready' AND attempt = ? \
              RETURNING {TICKET_RETURNING_COLS}"
         ))
         .bind(state)
@@ -1017,7 +1043,6 @@ impl SqliteTicketRepo {
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),
         )?)
         .bind(i64::from(previous_attempt))
-        .bind(&now)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|e| VoomError::database_context("pre-lease ticket transition", e))?;
@@ -1145,17 +1170,13 @@ impl SqliteTicketRepo {
             return Ok(Vec::new());
         }
 
-        let ts = iso8601(now)?;
+        let _ = iso8601(now)?;
         let mut query = QueryBuilder::new(
             "SELECT id, job_id, kind, state, priority, payload, result, attempt, \
                     max_attempts, next_eligible_at, created_at, state_changed_at, epoch \
              FROM tickets \
              WHERE state = 'ready' \
-               AND next_eligible_at <= ",
-        );
-        query.push_bind(ts);
-        query.push(
-            " AND attempt < max_attempts \
+               AND attempt < max_attempts \
                AND (job_id IS NULL OR EXISTS ( \
                    SELECT 1 FROM jobs \
                    WHERE jobs.id = tickets.job_id AND jobs.state = 'open' \
@@ -1169,12 +1190,19 @@ impl SqliteTicketRepo {
         separated.push_unseparated(") ");
         query.push("ORDER BY priority DESC, next_eligible_at ASC, id ASC");
 
-        let rows = query
-            .build()
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| VoomError::database_context("tickets next_ready_for_operations", e))?;
-        rows.iter().map(row_to_ticket).collect()
+        let mut rows = query.build().fetch(&mut **tx);
+        let mut tickets = Vec::new();
+        while let Some(row) = std::future::poll_fn(|context| rows.as_mut().poll_next(context)).await
+        {
+            let row = row.map_err(|error| {
+                VoomError::database_context("tickets next_ready_for_operations", error)
+            })?;
+            // Decode other fields only for due rows, as the old query did.
+            if eligibility_from_row(&row)? <= now {
+                tickets.push(row_to_ticket(&row)?);
+            }
+        }
+        Ok(tickets)
     }
 
     /// Return the highest-priority eligible ticket for the requested operations.
@@ -1272,6 +1300,72 @@ async fn get_in_tx_inner(
     row.as_ref().map(row_to_ticket).transpose()
 }
 
+fn eligibility_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<OffsetDateTime, VoomError> {
+    let stored: &str = row
+        .try_get("next_eligible_at")
+        .map_err(|error| map_row_err("tickets", error))?;
+    parse_eligibility(stored)
+}
+
+/// Keep the ISO validator, but avoid its floating-point fraction conversion for deadlines.
+fn parse_eligibility(stored: &str) -> Result<OffsetDateTime, VoomError> {
+    let parsed = parse_iso8601(stored)?;
+    let Some((_, clock)) = stored.split_once('T') else {
+        return Ok(parsed);
+    };
+    let Some(decimal) = clock.find(['.', ',']) else {
+        return Ok(parsed);
+    };
+    let whole = &clock[..decimal];
+    let digits = whole.bytes().filter(u8::is_ascii_digit).count();
+    if digits == 6 && whole.ends_with("60") {
+        // Preserve time's validated leap-second normalization.
+        return Ok(parsed);
+    }
+    let (unit, minute, second) = match digits {
+        2 => (3_600_000_000_000_i64, 0, 0),
+        4 => (60_000_000_000_i64, parsed.minute(), 0),
+        6 => (1_000_000_000_i64, parsed.minute(), parsed.second()),
+        _ => return Ok(parsed),
+    };
+    let fraction = &clock[decimal + 1..];
+    let end = fraction
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(fraction.len());
+    let mut nanos = 0;
+    let mut round_up = false;
+    // Reverse decimal scaling needs no large power or unbounded integer. Each
+    // accumulator stays below the unit; retain a remainder to ceil exactly.
+    for digit in fraction[..end].bytes().rev() {
+        let scaled = i64::from(digit - b'0') * unit + nanos;
+        round_up |= scaled % 10 != 0;
+        nanos = scaled / 10;
+    }
+    let delta = Duration::nanoseconds(nanos + i64::from(round_up));
+    let time = time::Time::from_hms(parsed.hour(), minute, second)
+        .map_err(|error| VoomError::database_context("ticket eligibility time", error))?;
+    let base = parsed.replace_time(time);
+    if let Some(deadline) = base.checked_add(delta) {
+        return Ok(deadline);
+    }
+    // Calendar overflow in the stored offset need not be an instant overflow.
+    // Pinned time supports offsets through -25:59:59. Prefer a whole-minute
+    // representation, then use the full range for nonnegative addition.
+    for seconds in [0, -59] {
+        let offset = time::UtcOffset::from_hms(-25, -59, seconds)
+            .map_err(|error| VoomError::database_context("ticket eligibility offset", error))?;
+        if let Some(deadline) = base
+            .checked_to_offset(offset)
+            .and_then(|base| base.checked_add(delta))
+        {
+            return Ok(deadline);
+        }
+    }
+    Err(VoomError::database(
+        "ticket eligibility deadline is out of range".to_owned(),
+    ))
+}
+
 fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
     let id: i64 = row.try_get("id").map_err(|e| map_row_err("tickets", e))?;
     let job_id: Option<i64> = row
@@ -1329,7 +1423,7 @@ fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
         result: result_v,
         attempt: u32_from_i64(attempt)?,
         max_attempts: u32_from_i64(max_attempts)?,
-        next_eligible_at: parse_iso8601(&next_eligible)?,
+        next_eligible_at: parse_eligibility(&next_eligible)?,
         created_at: parse_iso8601(&created)?,
         state_changed_at: parse_iso8601(&state_changed)?,
         epoch: u64_from_i64(epoch, concat!(module_path!(), ": ", stringify!(epoch)))?,
