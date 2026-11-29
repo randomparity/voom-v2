@@ -1,72 +1,54 @@
 # Plan — Preserve MALFORMED_MEDIA on workflow worker error frames (#935)
 
-Goal: a terminal `MalformedMedia` worker error frame reaches the workflow caller as
-`MALFORMED_MEDIA` with the worker's message.
+Goal: a terminal `MalformedMedia` error frame reaches the workflow caller as `MALFORMED_MEDIA`
+with the worker's message. Architecture: a new `VoomError` variant in `voom-core` and an
+exhaustive `FailureClass` match in the control-plane frame conversion. Spec:
+[design](../specs/2026-11-29-malformed-media-workflow-error-design.md). Stack: Rust, tokio, sqlx.
 
-Architecture: add `VoomError::MalformedMedia` in `voom-core`, and make the control-plane
-frame conversion an exhaustive match on `FailureClass` so no class falls through to
-`Internal`. Spec: [design](../specs/2026-11-29-malformed-media-workflow-error-design.md);
-decision: [ADR 0146](../../adr/0146-malformed-media-control-plane-error.md).
-
-Tech stack: Rust workspace, tokio, sqlx/SQLite tests, `just` guardrails.
-
-Expected implementation size: 70–100 changed lines (S) — two production edits (~35 lines) and
-three focused tests (~55 lines) from the file map below.
+Expected implementation size: 75–100 changed lines (S) — two production edits (~35) and three
+tests (~55) from the file map.
 
 ## Global Constraints
 
 - Error `code` strings are public contract: add, never rename (AGENTS.md).
-- Unit tests live in sibling `<source>_test.rs` files linked with `#[path]` (ADR 0004).
+- Unit tests live in sibling `<source>_test.rs` files linked by `#[path]` (ADR 0004).
 - Never pair tokio paused time with a real `SqlitePool` (ADR 0012).
-- Workspace lints deny `unwrap`/`expect`/`panic` in production code; tests may use them as the
-  surrounding test files do.
-- Guardrails: `just fmt-check`, `just lint`, `just source-checks`; focused
-  `cargo test -p <crate> <name>`; one final `just ci`.
+- Guardrails: focused `cargo test -p <crate> <name>`, `just fmt-check`, `just lint`,
+  `just source-checks`; one final `just ci`.
 
 ## File map
 
-| File | Change | Owns after |
-|---|---|---|
-| `crates/voom-core/src/error.rs` | add variant + `error_code` arm | core error vocabulary (S3) |
-| `crates/voom-core/src/error_test.rs` | add S3 test | — |
-| `crates/voom-control-plane/src/workflow/execution/dispatch.rs` | rewrite `voom_error_for_failure_class`; add `#[path]` test module | frame-class to error conversion (S1, S4) |
-| `crates/voom-control-plane/src/workflow/execution/dispatch_test.rs` | new; S4 test | — |
-| `crates/voom-control-plane/src/workflow/execution/executor/mod_test.rs` | add S1/S2 test | — |
+- `crates/voom-core/src/error.rs` — variant and `error_code` arm (S3).
+- `crates/voom-core/src/error_test.rs` — S3 test.
+- `crates/voom-control-plane/src/workflow/execution/dispatch.rs` — exhaustive conversion and
+  `#[path]` test module (S1, S4); its only caller `handle_terminal_frame` needs no migration.
+- `crates/voom-control-plane/src/workflow/execution/dispatch_test.rs` — new; S4 test.
+- `crates/voom-control-plane/src/workflow/execution/executor/mod_test.rs` — S1/S2 test.
 
-No caller migration: `handle_terminal_frame` is the conversion's only caller. The removed
-`other => VoomError::Internal` arm is the obsolete path.
+## Task 1 — Variant, conversion, and regressions
 
-## Task 1 — Core variant and workflow conversion
-
-Fits: the whole change; one reviewable unit.
-
-**Interfaces.** Consumes `FailureClass` (`voom_core::taxonomy::failure`, `pub const ALL:
-&'static [Self]`, `pub const fn into_error_code(self) -> ErrorCode`). Produces
-`VoomError::MalformedMedia(String)` and the private
-`fn voom_error_for_failure_class(class: FailureClass, message: String) -> VoomError`.
-Existing test helpers used unchanged: `ExecutorFixture::with_ready_tickets(usize)`,
-`create_heartbeat_test_lease(&self, WorkerId) -> (TicketId, LeaseId)`, `worker_id()`,
-`held_lease_count()`, `ticket_state(TicketId) -> String`,
-`executor_with_options(WorkflowExecutorOptions)`, `WorkflowExecutor::ticket_failure_class`,
-and `crate::workflow::execution::dispatch::consume_dispatch_stream` (all in
-`executor/mod_test.rs` / `executor/errors.rs` / `dispatch.rs`).
+**Interfaces.** Consumes `FailureClass::ALL: &'static [FailureClass]` and
+`FailureClass::into_error_code(self) -> ErrorCode` (`crates/voom-core/src/taxonomy/failure.rs`);
+from `executor/mod_test.rs`: `ExecutorFixture::with_ready_tickets(usize)`,
+`create_heartbeat_test_lease(WorkerId) -> (TicketId, LeaseId)`, `worker_id()`,
+`held_lease_count() -> i64`, `ticket_state(TicketId) -> String`,
+`executor_with_options(WorkflowExecutorOptions) -> WorkflowExecutor`, `T0`; and
+`WorkflowExecutor::ticket_failure_class(TicketId)` (`executor/errors.rs`). Produces
+`VoomError::MalformedMedia(String)`.
 
 **Verification.**
 
-- S3 — `Mode: focused-test`. `malformed_media_error_code_string` in
-  `crates/voom-core/src/error_test.rs`. Red: compile error, no variant
-  `MalformedMedia` on `VoomError`. Green: `cargo test -p voom-core malformed_media_error_code_string`.
-- S4 — `Mode: focused-test`. `every_failure_class_maps_to_its_error_code` in
-  `dispatch_test.rs`. Red: assertion fails for `MalformedMedia` (got `Internal`). Green:
-  `cargo test -p voom-control-plane every_failure_class_maps_to_its_error_code`.
-- S1/S2 — `Mode: focused-test`. `malformed_media_error_frame_preserves_code_and_message` in
-  `executor/mod_test.rs`. Red: `left: "INTERNAL"` vs `right: "MALFORMED_MEDIA"`. Green:
-  `cargo test -p voom-control-plane malformed_media_error_frame_preserves_code_and_message`.
+- S3 `focused-test`: `malformed_media_error_code_string`; red: no variant `MalformedMedia`;
+  green: `cargo test -p voom-core malformed_media_error_code_string`.
+- S4 `focused-test`: `every_failure_class_maps_to_its_error_code`; red: `MalformedMedia` gives
+  `Internal`; green: `cargo test -p voom-control-plane every_failure_class_maps_to_its_error_code`.
+- S1/S2 `focused-test`: `malformed_media_error_frame_preserves_code_and_message`; red:
+  `left: "INTERNAL"`; green: `cargo test -p voom-control-plane malformed_media_error_frame`.
 
 ### Steps
 
-1. Add to `crates/voom-core/src/error_test.rs`, directly after
-   `ambiguous_worker_selection_error_code_string`:
+1. In `error_test.rs`, after `ambiguous_worker_selection_error_code_string`, add the test below;
+   run the S3 command and expect a compile error naming `MalformedMedia`.
 
    ```rust
    #[test]
@@ -78,23 +60,11 @@ and `crate::workflow::execution::dispatch::consume_dispatch_stream` (all in
    }
    ```
 
-   Run `cargo test -p voom-core malformed_media_error_code_string`; expect a compile error
-   naming `MalformedMedia`.
-2. In `crates/voom-core/src/error.rs`, after the `MalformedWorkerResult(String)` variant add:
-
-   ```rust
-   #[error("malformed media: {0}")]
-   MalformedMedia(String),
-   ```
-
-   and in `error_code` after `Self::MalformedWorkerResult(_) => ErrorCode::MalformedWorkerResult,`:
-
-   ```rust
-   Self::MalformedMedia(_) => ErrorCode::MalformedMedia,
-   ```
-
-   Re-run the step 1 command; expect `1 passed`.
-3. Create `crates/voom-control-plane/src/workflow/execution/dispatch_test.rs`:
+2. In `error.rs`, after `MalformedWorkerResult(String),` add
+   `#[error("malformed media: {0}")] MalformedMedia(String),` (attribute on its own line) and,
+   in `error_code`, `Self::MalformedMedia(_) => ErrorCode::MalformedMedia,`. S3 passes.
+3. Create `dispatch_test.rs` and link it from the bottom of `dispatch.rs` with
+   `#[cfg(test)] #[path = "dispatch_test.rs"] mod tests;`. Run S4; expect red.
 
    ```rust
    use super::*;
@@ -109,63 +79,50 @@ and `crate::workflow::execution::dispatch::consume_dispatch_stream` (all in
    }
    ```
 
-   and at the bottom of `dispatch.rs`:
-
-   ```rust
-   #[cfg(test)]
-   #[path = "dispatch_test.rs"]
-   mod tests;
-   ```
-
-   Run the S4 command; expect failure at `MalformedMedia` with left `Internal`.
-4. Replace `voom_error_for_failure_class` in `dispatch.rs` with:
+4. Replace `voom_error_for_failure_class` with the exhaustive match; drop `ErrorCode` from the
+   `voom_core` import if it becomes unused. S4 passes.
 
    ```rust
    fn voom_error_for_failure_class(class: FailureClass, message: String) -> VoomError {
+       use FailureClass as C;
        match class {
-           FailureClass::WorkerTimeout | FailureClass::ProgressTimeout => {
-               VoomError::WorkerTimeout(message)
-           }
-           FailureClass::WorkerCrash => VoomError::WorkerCrash(message),
-           FailureClass::NoEligibleWorker => VoomError::NoEligibleWorker(message),
-           FailureClass::ArtifactUnavailable => VoomError::ArtifactUnavailable(message),
-           FailureClass::ArtifactChecksumMismatch => VoomError::ArtifactChecksumMismatch(message),
-           FailureClass::ExternalSystemUnavailable => VoomError::ExternalSystemUnavailable(message),
-           FailureClass::ExternalSystemRateLimited => VoomError::ExternalSystemRateLimited(message),
-           FailureClass::VerificationFailure => VoomError::VerificationFailure(message),
-           FailureClass::BackupFailure => VoomError::BackupFailure(message),
-           FailureClass::CommitFailure => VoomError::CommitFailure(message),
-           FailureClass::PolicyParseError => VoomError::PolicyParseError(message),
-           FailureClass::PolicyValidationError => VoomError::PolicyValidationError(message),
-           FailureClass::MissingCapability => VoomError::MissingCapability(message),
-           FailureClass::MalformedWorkerResult => VoomError::MalformedWorkerResult(message),
-           FailureClass::UserCancellation => VoomError::UserCancellation(message),
-           FailureClass::MalformedMedia => VoomError::MalformedMedia(message),
-           FailureClass::StaleIdentityEvidence => VoomError::StaleIdentityEvidence(message),
-           FailureClass::ClosureResolutionIncomplete => {
-               VoomError::ClosureResolutionIncomplete(message)
-           }
-           FailureClass::BlockedByActiveUseLease => VoomError::BlockedByUseLease(message),
-           FailureClass::ApprovalRequired => VoomError::ApprovalRequired(message),
-           FailureClass::PriorityPolicyConflict => VoomError::PriorityPolicyConflict(message),
-           FailureClass::AmbiguousWorkerSelection => VoomError::AmbiguousWorkerSelection(message),
+           C::WorkerTimeout | C::ProgressTimeout => VoomError::WorkerTimeout(message),
+           C::WorkerCrash => VoomError::WorkerCrash(message),
+           C::NoEligibleWorker => VoomError::NoEligibleWorker(message),
+           C::ArtifactUnavailable => VoomError::ArtifactUnavailable(message),
+           C::ArtifactChecksumMismatch => VoomError::ArtifactChecksumMismatch(message),
+           C::ExternalSystemUnavailable => VoomError::ExternalSystemUnavailable(message),
+           C::ExternalSystemRateLimited => VoomError::ExternalSystemRateLimited(message),
+           C::VerificationFailure => VoomError::VerificationFailure(message),
+           C::BackupFailure => VoomError::BackupFailure(message),
+           C::CommitFailure => VoomError::CommitFailure(message),
+           C::PolicyParseError => VoomError::PolicyParseError(message),
+           C::PolicyValidationError => VoomError::PolicyValidationError(message),
+           C::MissingCapability => VoomError::MissingCapability(message),
+           C::MalformedWorkerResult => VoomError::MalformedWorkerResult(message),
+           C::UserCancellation => VoomError::UserCancellation(message),
+           C::MalformedMedia => VoomError::MalformedMedia(message),
+           C::StaleIdentityEvidence => VoomError::StaleIdentityEvidence(message),
+           C::ClosureResolutionIncomplete => VoomError::ClosureResolutionIncomplete(message),
+           C::BlockedByActiveUseLease => VoomError::BlockedByUseLease(message),
+           C::ApprovalRequired => VoomError::ApprovalRequired(message),
+           C::PriorityPolicyConflict => VoomError::PriorityPolicyConflict(message),
+           C::AmbiguousWorkerSelection => VoomError::AmbiguousWorkerSelection(message),
        }
    }
    ```
 
-   If `ErrorCode` is no longer used in `dispatch.rs`, drop it from the `voom_core` import.
-   Re-run the S4 command; expect `1 passed`.
-5. Add to `executor/mod_test.rs` after `heartbeat_cancellation_preserves_partial_frame`:
+5. In `executor/mod_test.rs`, after `heartbeat_cancellation_preserves_partial_frame`, add the
+   test below. Prove it bites: map `C::MalformedMedia` to `VoomError::Internal(message)`, run,
+   see `left: "INTERNAL"`, revert, run green.
 
    ```rust
-   /// A worker that rejects corrupt input must reach the workflow caller as
-   /// MALFORMED_MEDIA with its diagnostic, not as INTERNAL (#935, ADR 0146).
+   /// Corrupt input must reach the workflow caller as MALFORMED_MEDIA with the
+   /// worker's diagnostic, not INTERNAL (#935, ADR 0146).
    #[tokio::test]
    async fn malformed_media_error_frame_preserves_code_and_message() {
        let fixture = ExecutorFixture::with_ready_tickets(0).await;
-       let (ticket_id, lease_id) = fixture
-           .create_heartbeat_test_lease(fixture.worker_id())
-           .await;
+       let (ticket_id, lease_id) = fixture.create_heartbeat_test_lease(fixture.worker_id()).await;
        let frame = ProgressFrame::Error {
            lease_id,
            seq: 0,
@@ -181,50 +138,35 @@ and `crate::workflow::execution::dispatch::consume_dispatch_stream` (all in
        output.write_all(&bytes).await.unwrap();
        output.shutdown().await.unwrap();
        let dispatch = DispatchStream {
-           response: OperationResponse {
-               lease_id,
-               accepted_at: T0,
-           },
+           response: OperationResponse { lease_id, accepted_at: T0 },
            frames: NdjsonReader::new(
                Box::pin(input) as Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
                lease_id,
            ),
        };
-
+       let options = WorkflowExecutorOptions::for_tests();
        let error = crate::workflow::execution::dispatch::consume_dispatch_stream(
            &fixture.cp,
            lease_id,
            OperationKind::HashFile,
            dispatch,
-           WorkflowExecutorOptions::for_tests()
-               .dispatch_options()
-               .stream_options(),
+           options.dispatch_options().stream_options(),
        )
        .await
        .unwrap_err();
 
        assert_eq!(error.code(), "MALFORMED_MEDIA");
-       assert_eq!(
-           error.to_string(),
-           "malformed media: Invalid data found when processing input"
-       );
+       assert_eq!(error.to_string(), "malformed media: Invalid data found when processing input");
        assert_eq!(fixture.held_lease_count().await, 0);
        assert_eq!(fixture.ticket_state(ticket_id).await, "failed");
-       let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
-       assert_eq!(
-           executor.ticket_failure_class(ticket_id).await.unwrap(),
-           Some(FailureClass::MalformedMedia)
-       );
+       let executor = fixture.executor_with_options(options);
+       let class = executor.ticket_failure_class(ticket_id).await.unwrap();
+       assert_eq!(class, Some(FailureClass::MalformedMedia));
    }
    ```
 
-   Verify red by temporarily restoring the old `other => VoomError::Internal` behaviour for
-   `MalformedMedia` (map it to `VoomError::Internal(message)`), run the S1/S2 command and
-   observe `left: "INTERNAL"`; revert, re-run, expect `1 passed`.
-6. Run `just fmt-check`, `just lint`, `just source-checks`; all exit 0. Commit:
-   `fix(control-plane): preserve MALFORMED_MEDIA from worker error frames`.
+6. Run `just fmt` then `just fmt-check`, `just lint`, `just source-checks` (all exit 0) and
+   commit `fix(control-plane): preserve MALFORMED_MEDIA from worker error frames`.
 
-**Acceptance.** S1–S4 tests pass; no existing test changes; `rg -n "unsupported worker
-failure code" crates` returns nothing.
-
-**Rollback.** Revert the commit; no persisted shape changes.
+**Acceptance.** S1–S4 green; no existing test edited; `rg -n "unsupported worker failure code"
+crates` finds nothing. **Rollback.** Revert the commit; no persisted shape changes.
