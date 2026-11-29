@@ -517,7 +517,9 @@ fn open_promotion_temp_file(path: &Path, create: bool) -> std::io::Result<File> 
         .truncate(false)
         .read(true)
         .write(create)
-        .custom_flags(libc::O_NOFOLLOW)
+        // A read-only open of a planted FIFO would otherwise block until a writer
+        // appears; validation rejects the nonregular file once it is opened.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
 }
 

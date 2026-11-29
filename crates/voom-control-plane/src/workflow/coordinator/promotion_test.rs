@@ -228,6 +228,39 @@ async fn copying_private_source_reclaims_old_partial_without_reusing_its_inode()
     assert!(!temp.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn reserved_partial_fifo_is_rejected_without_blocking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let dest = tmp.path().join("output");
+    let id = FileLocationId(44);
+    let temp = promotion_temp_path(&dest, id).unwrap();
+    std::fs::write(&source, b"terminal bytes").unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&temp)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // A blocking open would pin its runtime thread, so observe it from outside.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (thread_source, thread_dest) = (source.clone(), dest.clone());
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(move_terminal_artifact(&thread_source, &thread_dest, id));
+        let _ = sender.send(result.map_err(|error| error.to_string()));
+    });
+    let Ok(result) = receiver.recv_timeout(std::time::Duration::from_secs(10)) else {
+        panic!("opening a planted FIFO must not block publication");
+    };
+
+    assert!(result.unwrap_err().contains("not a regular file"));
+    assert!(!dest.exists());
+}
+
 #[tokio::test]
 async fn genuine_collision_same_size_fails() {
     let tmp = tempfile::TempDir::new().unwrap();

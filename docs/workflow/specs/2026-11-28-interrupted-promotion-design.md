@@ -119,8 +119,8 @@ alternate prefix is accepted only after resolving to the same canonical register
 root; both creation modes keep descendant-symlink and containment checks.
 
 Placement eligibility and durable locator syntax are checked before output-parent
-creation. Source-present reserved-partial acquisition uses no-follow opens, and
-its cleanup opens existing files only. Unsupported no-follow platforms fail closed
+creation. Source-present reserved-partial acquisition uses no-follow, nonblocking
+opens, and its cleanup opens existing files only. Unsupported no-follow platforms fail closed
 for that opener. Historical cleanup instead uses metadata type checks, read-only
 inspection, a nonblocking lock and inode revalidation.
 Historical verification rejects a metadata-size mismatch before hashing, retaining
