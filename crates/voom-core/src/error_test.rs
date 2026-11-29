@@ -155,6 +155,14 @@ fn ambiguous_worker_selection_error_code_string() {
 }
 
 #[test]
+fn malformed_media_error_code_string() {
+    let e = VoomError::MalformedMedia("moov atom not found".to_owned());
+    assert_eq!(e.code(), "MALFORMED_MEDIA");
+    assert_eq!(e.error_code(), ErrorCode::MalformedMedia);
+    assert_eq!(e.to_string(), "malformed media: moov atom not found");
+}
+
+#[test]
 fn plan_generation_error_has_stable_public_code() {
     let err = VoomError::PlanGeneration("planner rejected empty input set".to_owned());
     assert_eq!(err.code(), "PLAN_GENERATION_ERROR");
