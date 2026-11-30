@@ -38,6 +38,13 @@ use crate::workflow::execution::operation_adapters::uses_bundled_policy_verifica
 use crate::workflow::execution::runtime::{WorkerRuntime, WorkerRuntimeRegistry};
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 
+/// Whether a node-local settlement pass expands newly succeeded tickets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettlementMode {
+    Expand,
+    CountOnly,
+}
+
 #[derive(Debug)]
 pub(super) enum SpawnOutcome {
     Spawned(Vec<String>),
@@ -300,6 +307,9 @@ impl WorkflowExecutor {
     /// ticket expands exactly as a locally dispatched one would; a failed one
     /// keeps its recorded failure class and follows the run's failure mode.
     ///
+    /// `SettlementMode::CountOnly` records outcomes without expanding: once the
+    /// job is terminal its children could never lease (issue #971).
+    ///
     /// Returns whether the pass folded at least one newly terminal ticket into
     /// the run, so the caller can re-evaluate a `workflow_finished` read the
     /// settlement may have invalidated by expanding one.
@@ -307,6 +317,7 @@ impl WorkflowExecutor {
         &self,
         state: &mut RunLoopState,
         invocation: &RunInvocation<'_>,
+        mode: SettlementMode,
     ) -> Result<bool, VoomError> {
         // Settlement is driven off durable state, not just the outstanding
         // map: an agent can complete a ticket between observation windows —
@@ -347,13 +358,15 @@ impl WorkflowExecutor {
             match ticket.state {
                 TicketState::Succeeded => {
                     state.summary.record_success(operation);
-                    self.expand_successful_ticket(
-                        invocation.plan,
-                        invocation.workflow_id,
-                        invocation.job_id,
-                        ticket_id,
-                    )
-                    .await?;
+                    if mode == SettlementMode::Expand {
+                        self.expand_successful_ticket(
+                            invocation.plan,
+                            invocation.workflow_id,
+                            invocation.job_id,
+                            ticket_id,
+                        )
+                        .await?;
+                    }
                 }
                 TicketState::Failed => {
                     let class = self
