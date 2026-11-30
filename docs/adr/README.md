@@ -132,3 +132,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0147](0147-declared-write-root-is-the-resolved-destination.md) | Byte-work declarations write to the resolved destination root | Accepted |
 | [0148](0148-terminal-abandoned-extraction-operation.md) | Terminal abandoned state for extraction operations | Accepted |
 | [0149](0149-lease-free-undecodable-ticket-failure.md) | Fail an undecodable ready workflow ticket without a lease | Accepted |
+| [0150](0150-reextract-after-abandoned-extraction.md) | Re-extract outputs after an abandoned extraction operation | Accepted |
