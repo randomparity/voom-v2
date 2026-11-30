@@ -13,7 +13,7 @@ async fn init_in_memory_applies_every_embedded_migration() {
     let pool = connect("sqlite::memory:").await.unwrap();
     let report = init_on(&pool).await.unwrap();
     assert!(!report.already_initialized);
-    assert_eq!(expected_migrations(), 9);
+    assert_eq!(expected_migrations(), 10);
     assert_eq!(report.migrations_applied, expected_migrations());
 }
 
@@ -644,9 +644,10 @@ async fn migration_0037_preserves_every_scheduler_decision_column_index_and_sequ
     let report = crate::init::init_on(&pool).await.unwrap();
     // 0037 (scheduling evidence), 0038 (commit intents), 0041 (observation
     // evidence), 0042 (media dispatch preflight), 0043 (commit-intent source
-    // handle), 0044 (commit result placement), 0045 (batch publication), and
-    // 0046 (extraction abandonment) on the base-schema-only database.
-    assert_eq!(report.migrations_applied, 8);
+    // handle), 0044 (commit result placement), 0045 (batch publication), 0046
+    // (extraction abandonment), and 0047 (extraction target release) on the
+    // base-schema-only database.
+    assert_eq!(report.migrations_applied, 9);
 
     // Every pre-existing column value survives, and the new column is NULL.
     let row = sqlx::query("SELECT * FROM scheduler_decisions WHERE id = 41")

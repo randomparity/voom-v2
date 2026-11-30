@@ -3,7 +3,8 @@
 //! workflow ticket carries a payload without the nested `media_dispatch`
 //! envelope, and must stay silent otherwise. Migration 0044 must backfill a
 //! placement for every populated commit record (ADR 0103). Migration 0046 must
-//! preserve every extraction ledger row (ADR 0148). Pattern follows the
+//! preserve every extraction ledger row (ADR 0148). Migration 0047 must
+//! release only abandoned extraction targets (ADR 0150). Pattern follows the
 //! migration-0037 guard tests in `init_test.rs`.
 
 use std::borrow::Cow;
@@ -144,14 +145,14 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 5);
+    assert_eq!(report.migrations_applied, 6);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 /// Seed one commit record with its own handle, staging location, and
@@ -276,7 +277,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 3);
+    assert_eq!(report.migrations_applied, 4);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -343,7 +344,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 2);
+    assert_eq!(upgrade.migrations_applied, 3);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     let legacy: (String, String, i64) = sqlx::query_as(
@@ -492,8 +493,8 @@ async fn migration_0046_preserves_extraction_ledger_and_admits_abandoned() {
         child_sql.push(table_sql(&pool, table).await);
     }
 
-    let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 1);
+    // Stop at 0046: migration 0047 then rebuilds the outputs table.
+    apply_through_version(&pool, 9).await;
 
     // Every ledger row survives byte-for-byte with its ID, and no child DDL moved.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&child_sql) {
@@ -609,4 +610,127 @@ async fn migration_0046_preserves_extraction_ledger_and_admits_abandoned() {
     .await
     .unwrap();
     assert_eq!(orphaned, 0);
+}
+
+/// An abandoned operation (only representable from physical version 9) whose
+/// output 100 holds `/t/c0.ogg`.
+const ABANDONED_SEED: &str = "
+INSERT INTO audio_extract_operations
+    (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id,
+     state, dispatch_generation, created_at, finished_at)
+VALUES (10, 'extract:abandoned', 1, 1, 1, 'abandoned', 1, '1970-01-01T00:00:00Z',
+        '1970-01-01T00:00:10Z');
+INSERT INTO audio_extract_operation_outputs
+    (id, operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index,
+     bundle_role, target_path)
+VALUES (100, 10, 0, 'stream-0', 0, 'external_audio', '/t/c0.ogg');
+";
+
+#[tokio::test]
+async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 9).await;
+    for seed in [EXTRACTION_LEDGER_SEED, ABANDONED_SEED] {
+        sqlx::raw_sql(seed).execute(&pool).await.unwrap();
+    }
+    let mut table_ddl = Vec::new();
+    for table in EXTRACTION_FAMILY {
+        sqlx::raw_sql(&format!(
+            "CREATE TABLE before_{table} AS SELECT * FROM {table}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        table_ddl.push(table_sql(&pool, table).await);
+    }
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 1);
+
+    // Every pre-existing column of every row survives with its ID.
+    for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
+        let columns: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT name FROM pragma_table_info('before_{table}') ORDER BY cid"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let columns = columns.join(", ");
+        let differing: i64 = sqlx::query_scalar(&format!(
+            "SELECT (SELECT COUNT(*) FROM (SELECT {columns} FROM {table} \
+                     EXCEPT SELECT * FROM before_{table})) \
+                  + (SELECT COUNT(*) FROM (SELECT * FROM before_{table} \
+                     EXCEPT SELECT {columns} FROM {table}))"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(differing, 0, "{table} rows changed across migration 0047");
+        if *table != "audio_extract_operation_outputs" {
+            assert_eq!(
+                &table_sql(&pool, table).await,
+                before_sql,
+                "{table} DDL changed"
+            );
+        }
+    }
+    let reserved: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, target_reserved FROM audio_extract_operation_outputs ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, vec![(70, 1), (71, 1), (80, 1), (100, 0)]);
+    let violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+
+    // A released target can be reserved again by a live operation; a reserved one cannot.
+    let output = "INSERT INTO audio_extract_operation_outputs
+        (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index,
+         bundle_role, target_path, target_reserved)
+        VALUES (9, ?, 'stream-0', 0, 'external_audio', ?, ?)";
+    sqlx::query(output)
+        .bind(0)
+        .bind("/t/c0.ogg")
+        .bind(1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let duplicate = sqlx::query(output)
+        .bind(1)
+        .bind("/t/a0.ogg")
+        .bind(1)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        duplicate.to_string().contains("UNIQUE constraint failed"),
+        "{duplicate}"
+    );
+
+    // Only an abandoned operation's outputs are released, and a release is final.
+    let released = "audio extraction output target released without an abandoned operation";
+    let error = sqlx::query(output)
+        .bind(2)
+        .bind("/t/d0.ogg")
+        .bind(0)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(released), "{error}");
+    for update in [
+        "UPDATE audio_extract_operation_outputs SET target_reserved = 0 WHERE id = 70",
+        "UPDATE audio_extract_operation_outputs SET target_reserved = 1 WHERE id = 100",
+    ] {
+        let error = sqlx::query(update).execute(&pool).await.unwrap_err();
+        assert!(error.to_string().contains(released), "{update}: {error}");
+    }
 }
