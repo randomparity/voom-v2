@@ -1105,6 +1105,117 @@ async fn dropped_active_dispatch_recovers_through_durable_lease_expiry() {
     assert_eq!(fixture.held_lease_count().await, 0);
 }
 
+/// Issue #937: the selector runs outside any transaction, so an operator's
+/// cancellation can commit after a worker selection fails and before the
+/// failure is recorded. The cancellation must win: the unserved ticket keeps its
+/// history exactly as cancellation found it, the run stops as a user
+/// cancellation instead of re-selecting, and work already in flight finishes on
+/// its own lease rather than being abandoned mid-lease.
+#[tokio::test]
+async fn cancellation_between_selection_and_record_preserves_ticket_history() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture.plan = WorkflowPlan {
+        id: "selection-cancel-test".to_owned(),
+        seed: 2,
+        nodes: vec![
+            simple_operation_node("hash-active", OperationKind::HashFile),
+            simple_operation_node("identify-unserved", OperationKind::IdentifyMedia),
+        ],
+        fan_out: crate::workflow::plan::model::FanOutPolicy { max_files: 2 },
+        concurrency: ConcurrencyPolicy {
+            max_in_flight_dispatches: 4,
+        },
+        timing: crate::workflow::plan::model::TimingPolicy {
+            base_duration_ms: 10,
+            jitter_ms: 0,
+        },
+    };
+    let hash_worker = fixture
+        .register_worker(
+            "hash-worker",
+            OperationKind::HashFile,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+    let job_id = fixture.open_workflow_job().await;
+    let sync = CapacityDeferredTestSync {
+        observed: Arc::new(tokio::sync::Notify::new()),
+        resume: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.pre_lease_record_sync = Some(sync.clone());
+    let executor = fixture.executor_with_options(options);
+    let plan = fixture.plan.clone();
+    let run = tokio::spawn(async move {
+        executor
+            .submit_and_run_invocation_in_job(
+                job_id,
+                "selection-cancel",
+                plan,
+                super::RunFailureMode::AbortJob,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), sync.observed.notified())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .cancel_job(job_id, "operator cancelled workflow".to_owned(), T0)
+        .await
+        .unwrap();
+    sync.resume.notify_one();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap_or_else(|_| panic!("a cancelled run must stop rather than re-select the ticket"))
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::UserCancellation);
+    assert!(!error.job_failed);
+    assert_eq!(error.summary.failure_count, 0);
+    assert_eq!(fixture.job_state(job_id).await, "cancelled");
+    assert_eq!(fixture.event_count("job.failed").await, 0);
+    let unserved = ticket_of_kind(&fixture, OperationKind::IdentifyMedia).await;
+    assert_eq!(unserved.state.as_str(), "ready");
+    assert_eq!(unserved.attempt, 0);
+    assert_eq!(
+        ticket_event_kinds(&fixture, unserved.id).await,
+        ["ticket.created", "ticket.ready"]
+    );
+    let drained = ticket_of_kind(&fixture, OperationKind::HashFile).await;
+    assert_eq!(drained.state.as_str(), "succeeded");
+    assert_eq!(fixture.worker_dispatch_count(hash_worker), 1);
+    assert_eq!(fixture.held_lease_count().await, 0);
+}
+
+async fn ticket_of_kind(fixture: &ExecutorFixture, operation: OperationKind) -> Ticket {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM tickets WHERE kind = ?")
+        .bind(workflow_ticket_op(operation).as_str())
+        .fetch_one(&fixture.cp.pool)
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .tickets
+        .get(TicketId(u64::try_from(id).unwrap()))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn ticket_event_kinds(fixture: &ExecutorFixture, ticket_id: TicketId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT kind FROM events WHERE subject_type = 'ticket' AND subject_id = ? ORDER BY event_id",
+    )
+    .bind(i64::try_from(ticket_id.0).unwrap())
+    .fetch_all(&fixture.cp.pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn no_eligible_worker_is_recorded_before_lease_dispatch() {
     let fixture = ExecutorFixture::without_workers(1).await;

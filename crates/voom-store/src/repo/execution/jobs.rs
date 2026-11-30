@@ -134,6 +134,27 @@ impl SqliteJobRepo {
         row.as_ref().map(row_to_job).transpose()
     }
 
+    /// Read a job inside the caller's transaction, so a guard and the write it
+    /// protects observe the same state.
+    pub async fn get_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: JobId,
+    ) -> Result<Option<Job>, VoomError> {
+        let row = sqlx::query(
+            "SELECT id, kind, state, priority, created_at, updated_at, epoch \
+             FROM jobs WHERE id = ?",
+        )
+        .bind(i64_from_u64(
+            id.0,
+            concat!(module_path!(), ": ", stringify!(id.0)),
+        )?)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| VoomError::database_context("jobs get_in_tx", e))?;
+        row.as_ref().map(row_to_job).transpose()
+    }
+
     /// Keyset-paginated inspection read for `voom job list` (ADR 0031). Orders
     /// strictly by `id` descending (newest first); `after_id` is an exclusive
     /// continuation token returning rows with `id < after_id`.
