@@ -571,6 +571,9 @@ impl SqliteAudioExtractOperationRepo {
         Ok(record)
     }
 
+    /// Read the operation stored at exactly `input.operation_key`, which may be
+    /// `abandoned`. Unlike `create_planned_in_tx`, this does not walk abandonment
+    /// epochs to a successor key (ADR 0150).
     pub async fn get_exact_by_key_in_tx(
         tx: &mut Transaction<'_, Sqlite>,
         input: &NewAudioExtractOperation,
