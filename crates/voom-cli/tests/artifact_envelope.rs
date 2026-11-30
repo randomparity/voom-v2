@@ -18,6 +18,10 @@ use voom_store::repo::library::libraries::{LibraryMediaKind, NewLibrary};
 use voom_store::repo::library::library_roots::{
     HiddenFilePolicy, LibraryRootUpdate, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
 };
+use voom_store::repo::media::audio_extract_operations::{
+    AudioExtractOperationState, NewAudioExtractOperation, NewAudioExtractOutput,
+    SqliteAudioExtractOperationRepo,
+};
 use voom_store::test_support::sqlite_url_for;
 use voom_test_support::TempDatabase;
 use voom_test_support::commit_node::SimulatedOwnerNode;
@@ -1258,6 +1262,87 @@ async fn artifact_abandon_extraction_group_refusals_change_nothing() {
         "artifact_abandon_extraction_group_refusals_change_nothing",
         Value::Array(vec![receipt_json, corrupt_json])
     );
+}
+
+/// The extraction request of the group `bind_group` seeds: operation 900's
+/// identity under `key`, with its outputs' streams, role and target paths.
+async fn group_request(
+    seeded: &Seeded,
+    key: &str,
+) -> (NewAudioExtractOperation, Vec<NewAudioExtractOutput>) {
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let targets: Vec<String> = sqlx::query_scalar(
+        "SELECT target_path FROM audio_extract_operation_outputs \
+         WHERE operation_id = 900 ORDER BY ordinal",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let outputs = (0_u32..)
+        .zip(targets)
+        .map(|(ordinal, target_path)| NewAudioExtractOutput {
+            output_id: None,
+            source_snapshot_stream_id: format!("audio-{ordinal}"),
+            source_provider_stream_index: ordinal,
+            bundle_role: "external_audio".to_owned(),
+            target_path,
+        })
+        .collect();
+    let operation = NewAudioExtractOperation {
+        operation_key: key.to_owned(),
+        operation_id: None,
+        source_file_version_id: seeded.source.file_version_id,
+        source_bundle_id: voom_core::BundleId(900),
+        source_media_snapshot_id: voom_core::MediaSnapshotId(900),
+    };
+    (operation, outputs)
+}
+
+#[tokio::test]
+async fn artifact_abandoned_extraction_can_be_planned_again() {
+    let seeded = seed_without_commit_driver().await;
+    let dir = artifact_tempdir(&seeded);
+    let group = prepare_group(&seeded, dir.path()).await;
+    bind_group(&seeded, &group).await;
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let repo = SqliteAudioExtractOperationRepo::new(pool.clone());
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+
+    // While the group is live, another plan over its targets is a typed conflict.
+    let (other, outputs) = group_request(&seeded, "re-plan-other-snapshot").await;
+    let refused = repo.create_planned(other, &outputs, now).await.unwrap_err();
+    assert_eq!(refused.code(), "CONFLICT", "{refused:?}");
+
+    // A retired source strands the group; the operator abandons it through the binary.
+    sqlx::query("UPDATE file_versions SET retired_at = '2026-11-27T00:00:00Z' WHERE id = ?")
+        .bind(i64::try_from(seeded.source.file_version_id.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let abandoned = abandon_group(&seeded, "900", "2", 0);
+    assert_eq!(abandoned["status"], "ok");
+
+    // The same extraction is planned again under a fresh key, with the same targets.
+    let (same, outputs) = group_request(&seeded, "abandon-group").await;
+    let replanned = repo.create_planned(same, &outputs, now).await.unwrap();
+    assert_eq!(
+        replanned.operation.operation_key,
+        "abandon-group#abandoned-1"
+    );
+    assert_eq!(
+        replanned.operation.state,
+        AudioExtractOperationState::Planned
+    );
+    let targets: Vec<_> = replanned
+        .outputs
+        .iter()
+        .map(|output| output.target_path.clone())
+        .collect();
+    let requested: Vec<_> = outputs
+        .iter()
+        .map(|output| output.target_path.clone())
+        .collect();
+    assert_eq!(targets, requested);
 }
 
 #[test]
