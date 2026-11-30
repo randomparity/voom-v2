@@ -15,7 +15,7 @@ use voom_store::repo::execution::tickets::{
     NewTicket, SqliteTicketRepo, Ticket, TicketState, WorkflowTicketIdentity,
 };
 
-use super::access_declaration::{TicketStorageSource, declare};
+use super::access_declaration::{DESTINATION_KEY, TicketStorageSource, declare};
 use super::binding::{BranchContext, render_default_payload};
 use super::envelope;
 use super::model::{OperationNode, WorkflowPlan};
@@ -169,14 +169,14 @@ pub(crate) async fn expand_transform_completion(
     let output_path = transform_result_output_path(transform_ticket)?;
     let transform_payload = parse_workflow_payload(transform_ticket)?;
     // These children operate on the transform's output, which has no
-    // file_locations row until commit creates one — so the root, not the
-    // parent's location, is what they can name.
+    // file_locations row until commit creates one — so the root it was staged
+    // in, not the parent's location or source root, is what they can name.
     let branch = BranchContext {
         branch_id: branch_id.to_owned(),
         path: output_path,
         probe_codec: None,
         storage_source: Some(TicketStorageSource::Root {
-            storage_root_id: parent_storage_root(&transform_payload)?,
+            storage_root_id: parent_destination_root(&transform_payload)?,
         }),
         source_file: transform_payload.source_file,
     };
@@ -236,9 +236,9 @@ pub(crate) async fn expand_backup_completion(
             branch_id: branch_id.to_owned(),
             path: local_backup_id,
             probe_codec: None,
-            // The verify child reads the backup artifact, not the parent's source.
+            // The verify child reads the backup artifact, so the backup root.
             storage_source: Some(TicketStorageSource::Root {
-                storage_root_id: parent_storage_root(&backup_payload)?,
+                storage_root_id: parent_destination_root(&backup_payload)?,
             }),
             source_file: backup_payload.source_file,
         },
@@ -546,6 +546,36 @@ fn parent_storage_root(payload: &WorkflowTicketPayload) -> Result<StorageRootId,
                 "parent ticket payload requires a non-zero source_storage_root_id".to_owned(),
             )
         })
+}
+
+/// The root a producing parent wrote its output to (ADR 0147), for a child that
+/// reads that output.
+///
+/// Read off the `destination_storage_root_id` the parent's renderer stamped. A
+/// parent envelope that names a different output root is a corrupt payload, not
+/// a choice between two roots: the declaration would name one root and the
+/// envelope the child dispatches against another.
+fn parent_destination_root(payload: &WorkflowTicketPayload) -> Result<StorageRootId, VoomError> {
+    let destination = payload
+        .rendered_payload
+        .get(DESTINATION_KEY)
+        .and_then(Value::as_u64)
+        .filter(|id| *id != 0)
+        .map(StorageRootId)
+        .ok_or_else(|| {
+            VoomError::Config(format!(
+                "parent ticket payload requires a non-zero {DESTINATION_KEY}"
+            ))
+        })?;
+    if let Some((envelope_root, _)) = envelope::parent_envelope_output(&payload.rendered_payload)
+        && envelope_root != destination
+    {
+        return Err(VoomError::Config(format!(
+            "parent ticket payload {DESTINATION_KEY} {destination} does not match its \
+             media_dispatch output root {envelope_root}"
+        )));
+    }
+    Ok(destination)
 }
 
 /// The parent's own source, for a child that operates on the same bytes.
