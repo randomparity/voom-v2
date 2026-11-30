@@ -11,7 +11,7 @@ use crate::cases::execution::remote_execution::{
 use crate::workflow::plan::artifact_access_resolution::{
     AccessResolution, AccessResolutionError, resolve_artifact_access,
 };
-use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
+use crate::workflow::plan::ticket_payload::{WorkflowTicketPayload, ticket_operation};
 use serde_json::{Value as JsonValue, json};
 use sqlx::{Sqlite, Transaction};
 use time::{Duration, OffsetDateTime};
@@ -234,6 +234,7 @@ impl ControlPlane {
                         .await?;
                 }
                 TicketLocality::NoDeclaration => gated.push(ticket),
+                TicketLocality::Undecodable => {}
             }
         }
         tickets = gated;
@@ -676,26 +677,35 @@ enum TicketLocality {
         fingerprint: String,
     },
     NoDeclaration,
+    /// A known namespaced workflow operation whose payload does not decode.
+    Undecodable,
 }
 
 /// Prove a ready ticket's declared artifact access resolves to the acquiring
 /// node as its single common owner, or produce stable locator-free rejection
 /// evidence.
 ///
-/// A ticket with no resolvable declaration is not byte work this gate owns:
-/// payload decoding already enforces a declaration on every byte-touching
-/// operation. A `DatabaseError` from resolution is *not* a rejection — it
-/// propagates and fails the acquire, because corruption is never an
-/// eligibility result.
+/// A ticket that is not a namespaced workflow operation, or whose decoded
+/// payload carries no declaration, is not byte work this gate owns: payload
+/// decoding enforces a declaration on every byte-touching operation. A
+/// namespaced workflow ticket whose payload fails to decode proves nothing
+/// about its owner, so it is `Undecodable` and never admitted; the local
+/// executor settles it terminally. A `DatabaseError` from resolution is *not*
+/// a rejection — it propagates and fails the acquire, because corruption is
+/// never an eligibility result.
 async fn resolve_ticket_owner_locality_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     ticket: &Ticket,
     node_id: NodeId,
 ) -> Result<TicketLocality, VoomError> {
     let declaration =
-        WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
-            .ok()
-            .and_then(|payload| payload.declared_artifact_access);
+        match WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone()) {
+            Ok(payload) => payload.declared_artifact_access,
+            Err(_) if ticket_operation(ticket.kind.as_str()).is_ok() => {
+                return Ok(TicketLocality::Undecodable);
+            }
+            Err(_) => None,
+        };
     let Some(declaration) = declaration else {
         return Ok(TicketLocality::NoDeclaration);
     };
