@@ -63,10 +63,11 @@ Verification:
   - Red: today the run fails `Internal` with "payload decode".
   - Green: `cargo test -p voom-control-plane undecodable_ticket_in_mixed_batch`.
 - Held-first: Mode: focused-test.
-  - Contract: under `AbortJob`, an in-flight sibling drains and expands before the job fails.
-  - Test: `undecodable_ticket_under_abort_job_drains_held_sibling_and_its_child`.
+  - Contract: in both modes, an in-flight sibling completes and expands. Under `AbortJob` this
+    happens through the drain, before the job fails.
+  - Test: `undecodable_ticket_with_held_sibling_keeps_sibling_and_child_in_both_modes`.
   - Red: today the error code is `Internal`.
-  - Green: `cargo test -p voom-control-plane undecodable_ticket_under_abort_job`.
+  - Green: `cargo test -p voom-control-plane undecodable_ticket_with_held_sibling`.
 - All-bad: Mode: focused-test.
   - Contract: a batch of only undecodable tickets terminates in both modes.
   - Test: `all_undecodable_batch_terminates_in_both_modes`. It replaces
@@ -112,16 +113,18 @@ Steps:
        - Zero leases for the malformed row.
        - Exactly one `terminal_failure` issue: `crate::cases::terminal_failure_issues`.
        - Two `succeeded` HashFile tickets.
-   - Held-first. Same fixture, with two differences:
+   - Held-first, one test looping over both modes with a fresh fixture each time. Same fixture as
+     the mixed batch, with two differences:
      - Register the hash worker with `FakeBehavior` slow enough to stay in flight. Reuse the
        existing `Success` with `base_duration_ms: 10`. The row is seeded at priority `-1`, so the
        root sibling orders first and is already spawned when the malformed row is settled.
-     - Use mode `AbortJob`.
-     - Assert:
-       - Code `MalformedTicketPayload`, `error.job_failed`.
-       - The root `a` ticket is `succeeded`.
-       - A ticket for node `b` exists. Its expansion ran during the drain.
+     - Assert in both modes:
+       - Code `MalformedTicketPayload`.
+       - The root `a` ticket is `succeeded`, and a ticket for node `b` exists, so its expansion
+         ran.
        - The malformed row is `failed`.
+     - Under `AbortJob`, also assert `error.job_failed`. Under `ContinueIndependent`, assert
+       `!error.job_failed` and that `b` is `succeeded`.
    - All-bad.
      - Plan `independent_hash_plan(0)`. Seed the row at priority 0. Loop over both modes, with a
        fresh fixture and job each iteration.
@@ -243,8 +246,9 @@ Acceptance: the five Verification entries are green, and no `parse_payload` erro
 Files: `expansion.rs`, `mod.rs`, `mod_test.rs`.
 
 Interfaces: `ready_workflow_tickets(&self, job_id: JobId, workflow_id: &str, held:
-&HashMap<TicketId, OperationKind>) -> Result<Vec<Ticket>, VoomError>`. The existing test at
-`mod_test.rs:67` passes `&HashMap::new()`.
+&HashMap<TicketId, OperationKind>) -> Result<Vec<Ticket>, VoomError>`. Every existing test caller
+passes `&HashMap::new()`: today they are `mod_test.rs` lines 67, 3411 and 4294. Re-grep
+`ready_workflow_tickets(` before committing.
 
 Verification:
 - Mode: focused-test.
@@ -364,8 +368,9 @@ error
 
 ## Task 4 — Release guidance
 
-File: `docs/release-process.md`, the paragraphs "What skipping the drain actually looks like" and
-"The signal is therefore a failed run…".
+File: `docs/release-process.md`. The paragraphs "What skipping the drain actually looks like" and
+"The signal is therefore a failed run…", and the #484 rights-table drain list ("Until #486
+lands…").
 
 Verification:
 - Mode: task-test-not-applicable.
@@ -382,8 +387,15 @@ Steps:
    - The ticket's own work, and the expansion children it would have produced, are lost.
    - The drain therefore stays required, and the window should be sized so that no ticket is
      missed.
-2. Remove the "#486 tracks…" sentence. Run `just fmt-check`, then commit as `docs(release): describe
-   per-ticket failure of an undrained ticket`.
+2. Remove the "#486 tracks…" sentence. In the rights-table list:
+   - Drop "Until #486 lands,".
+   - Replace the bullet "The executor aborts the row's workflow run." with "The executor fails the
+     row alone, and its work and expansion children are lost."
+   - Keep the remote-acquire and owner-local bullets.
+3. Check `rg -n '#486|aborts the' docs/release-process.md`. Expect no line that describes the
+   executor abort.
+4. Run `just fmt-check`, then commit as `docs(release): describe per-ticket failure of an
+   undrained ticket`.
 
 ## Deferrals
 

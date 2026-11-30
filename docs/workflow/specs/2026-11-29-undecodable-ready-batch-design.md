@@ -39,7 +39,9 @@ agents then cannot take the held work, so nothing moves.
      counting it.
    - `JobCancelled`: return `SpawnOutcome::JobCancelled` (the #937 path).
    - `Err`: propagate. The loop records it as fatal, as it records every `try_spawn_dispatch`
-     error.
+     error. That includes the writer's `Conflict`: the row changed under another writer between
+     the read and the write, which no named deployment produces, so it stays fail-loud rather
+     than being re-read.
 
    On `Failed` and `AlreadyFailed`, insert the id into `node_local_settled` so that node-local
    settlement never decodes the row. Otherwise a media-operation row would reach
@@ -59,7 +61,9 @@ agents then cannot take the held work, so nothing moves.
    error, the run returns that error with `WorkflowFailureDisposition::Fatal` and the job stays
    cancelled. Otherwise it returns `UserCancellation` as before, and the message names "a pre-lease
    ticket failure" so it covers both callers.
-6. **Release guidance** (`docs/release-process.md`, "What skipping the drain actually looks like").
+6. **Release guidance** (`docs/release-process.md`). This covers "What skipping the drain
+   actually looks like" and the #484 rights-table drain list ("Until #486 lands…", whose first
+   bullet says the executor aborts the run). The remote-acquire and owner-local bullets stay.
    An undrained ticket now fails alone, with a `malformed_ticket_payload` `terminal_failure` issue.
    Its siblings still run, but the ticket's own work and its expansion children are lost, so the
    drain stays required.
@@ -69,13 +73,11 @@ agents then cannot take the held work, so nothing moves.
 1. Actors and deployments
    - The bundled workflow executor on a local SQLite control plane, with node agents pulling
      ADR 0075 media work.
-   - Two executor passes over one job. The #956 writer serializes them (`AlreadyFailed`).
 2. Invariants and assets at stake
    - A decodable ticket is never failed. The writer re-decodes it.
    - A ticket's failure is counted once per run.
    - Cancellation wins over an unrecorded failure (#937).
    - A drain-time fatal error is never replaced by a cancellation.
-   - Within one pass, the executor reads each ready row of its workflow at most once.
 3. Accepted failure classes
    - A loop pass reads up to `held.len() + ready_batch_size` rows, where it read
      `ready_batch_size` before. This is bounded by the workflow's ready tickets. The remote
@@ -84,7 +86,9 @@ agents then cannot take the held work, so nothing moves.
      item 6 keeps the drain required.
    - A malformed failed row from a *previous* invocation that is not in this run's settled set
      still fails node-local settlement loudly. Invocation ids are unique per phase
-     (`coordinator/mod.rs`), so the case is not reachable.
+     (`coordinator/mod.rs`), and no deployment runs two executors over one workflow, so the case
+     is not reachable. `AlreadyFailed` is mapped for the same reason: it is defensive, not a
+     modeled actor.
 4. Covered elsewhere
    - The writer's guards, replay checks and contradictory-history (concluded lease) detection:
      #956 / ADR 0149. The executor propagates the writer's database errors, so a history that
@@ -100,8 +104,13 @@ Executor regressions, each in `executor/mod_test.rs`:
   `malformed_ticket_payload`, one `terminal_failure` issue and zero leases. Both chain siblings
   (root and its expansion child) succeed. The run ends `IsolatedTicket` with code
   `MALFORMED_TICKET_PAYLOAD`, and the job is not failed.
-- **Held-first, `AbortJob`.** A sibling already in flight succeeds and its expansion child is
-  created. Then the job fails with `MALFORMED_TICKET_PAYLOAD`.
+- **Held-first, both modes.** A sibling already in flight when the malformed row is settled
+  succeeds and its expansion child is created. Under `AbortJob` the job then fails with
+  `MALFORMED_TICKET_PAYLOAD`. Under `ContinueIndependent` the child also succeeds.
+- A backed-off sibling is not special-cased. Under `ContinueIndependent` the isolated error does
+  not stop the loop: `wait_or_fail_idle` sleeps on `retry_delay` until the sibling is eligible.
+  Under `AbortJob` it is abandoned exactly as for any other terminal ticket failure. No new test
+  is added; that path is unchanged.
 - **All-undecodable batch.** It terminates in both modes, inside a timeout.
 - **Hidden ticket.** With `ready_batch_size = 1` and a held node-local ticket ordered first, one
   `dispatch_ready_tickets` call fails the malformed row and returns.
