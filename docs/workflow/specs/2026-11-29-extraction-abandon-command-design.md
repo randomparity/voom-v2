@@ -8,8 +8,10 @@ ordering are settled there and are not changed here. No ADR, no migration.
 ## Problem
 
 `ControlPlane::abandon_extraction_group(operation_id: u64, expected_generation: u32)` exists,
-but no operator surface calls it. `voom artifact recover-commit` handles one artifact handle
-and refuses extraction-group members, so a stranded group has no operator exit.
+but no operator surface calls it. `voom artifact recover-commit` on a group member can only
+finish the whole group; when the group is not live or a member is unresolved it returns
+`CONFLICT` (`extraction recovery requires the entire live prepared operation`, or `extraction
+recovery has an unresolved member; no outputs published`), and the group has no operator exit.
 
 ## Design
 
@@ -34,7 +36,7 @@ adding codes would change the control plane, which #959 owns.
 | Case | Code | Message names |
 |---|---|---|
 | unknown operation | `NOT_FOUND` | the operation id |
-| stale generation, repeated abandonment, wrong state | `CONFLICT` | operation id and generation |
+| stale generation, repeated abandonment, wrong state | `CONFLICT` | operation id and the requested generation; one shared message, so the runbook's lookup (current state and generation) tells them apart |
 | receipt-bearing or otherwise ineligible member | `CONFLICT` | the member intent id |
 | live staging pin drifted | `CONFLICT` | the member intent id and "epoch changed" |
 | contradictory persisted state | `DB_UNREACHABLE` | the contradiction |
@@ -56,7 +58,8 @@ Rejected alternatives:
 
 1. **Actors and deployments:** a local operator running `voom` against the catalog database.
 2. **Invariants and assets at stake:**
-   - exactly one JSON envelope on stdout for every invocation (AGENTS.md CLI contract);
+   - exactly one JSON envelope on stdout for every handler outcome and for the clap range
+     errors S4 tests (AGENTS.md CLI contract; generic clap failures are `main.rs`'s);
    - a refusal leaves every member and the operation unchanged (held by #959's transaction).
 3. **Accepted failure classes:**
    - the operator must read the catalog directly to learn the arguments (no discovery surface;

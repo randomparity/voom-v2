@@ -155,9 +155,10 @@ impl From<ExtractionGroupAbandonment> for ExtractionGroupData {
 Verification: S5 — Mode: task-test-not-applicable. Changed surface: operator prose in
 `docs/runbooks/operator-node-agent.md`; no executable consumer reads it.
 
-Steps: add a subsection after the abandoned-drive search, stating that the command applies to
-an extraction group that `recover-commit` refuses (retired source, inactive root, expired
-claim) and that has no receipt-bearing member; giving the read-only lookup
+Steps: add a subsection after the abandoned-drive search, stating that the command applies when
+`recover-commit` on a member returns either `CONFLICT` message quoted in the spec's Problem and
+no member carries a receipt, and that the owning node agent should be stopped first; giving the
+read-only lookup
 
 ```sh
 sqlite3 -readonly <catalog.db> "SELECT o.id, o.dispatch_generation, o.state \
@@ -165,5 +166,6 @@ sqlite3 -readonly <catalog.db> "SELECT o.id, o.dispatch_generation, o.state \
   ON x.operation_id = o.id WHERE x.artifact_handle_id = <handle>;"
 ```
 
-the command line, and the spec's refusal table. Commit `docs(runbooks): document extraction
+the command line, the spec's refusal table, and that a shared stale/repeat `CONFLICT` is told
+apart by re-running the lookup (`abandoned` state means already done). Commit `docs(runbooks): document extraction
 group abandonment`.
