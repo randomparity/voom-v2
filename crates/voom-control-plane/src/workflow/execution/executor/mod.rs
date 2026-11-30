@@ -454,10 +454,11 @@ impl RunLoopState {
             .await
     }
 
-    /// End a run whose job was cancelled before a selection failure was
-    /// recorded (#937). In-flight dispatches are drained rather than dropped so
-    /// they finish and settle their own leases; the job is already cancelled,
-    /// so it is not failed.
+    /// End a run whose job was cancelled before a pre-lease ticket failure was
+    /// recorded (#937, #957). In-flight dispatches are drained rather than
+    /// dropped so they finish and settle their own leases; the job is already
+    /// cancelled, so it is not failed. A fatal error the drain records is
+    /// reported instead of the cancellation.
     async fn finish_cancelled_after_drain(
         &mut self,
         executor: &WorkflowExecutor,
@@ -469,12 +470,21 @@ impl RunLoopState {
             ..*invocation
         };
         self.drain_active(executor, &drain_invocation).await;
-        let source = VoomError::UserCancellation(format!(
-            "workflow {} cancelled before a pre-lease ticket failure was recorded",
-            invocation.job_id
-        ));
-        self.finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
-            .await
+        let fatal = self.take_fatal_error();
+        let drain_failed = fatal.is_some();
+        let source = fatal.unwrap_or_else(|| {
+            VoomError::UserCancellation(format!(
+                "workflow {} cancelled before a pre-lease ticket failure was recorded",
+                invocation.job_id
+            ))
+        });
+        let mut error = self
+            .finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
+            .await;
+        if drain_failed {
+            error.disposition = WorkflowFailureDisposition::Fatal;
+        }
+        error
     }
 
     async fn process_completed_dispatches(

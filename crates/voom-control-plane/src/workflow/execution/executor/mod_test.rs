@@ -1623,6 +1623,38 @@ async fn mismatched_completed_task_identity_is_a_contextual_fatal_error() {
     }
 }
 
+/// #957: when a cancelled run drains its in-flight work and that drain records
+/// a fatal error, the fatal error is what the run reports. Replacing it with a
+/// plain cancellation would hide a lifecycle failure behind an operator action.
+#[tokio::test]
+async fn fatal_drain_error_survives_cancellation() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: "cancelled-drain-failure",
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.active.spawn(async { successful_dispatch_outcome() });
+
+    let error = state
+        .finish_cancelled_after_drain(&executor, &invocation, std::time::Instant::now())
+        .await;
+
+    assert_eq!(error.source.error_code(), ErrorCode::Internal);
+    assert!(
+        error
+            .source
+            .to_string()
+            .contains("without a dispatch identity")
+    );
+    assert_eq!(error.disposition, WorkflowFailureDisposition::Fatal);
+    assert!(!error.job_failed);
+}
+
 #[tokio::test]
 async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
     let fixture = ExecutorFixture::without_workers(0).await;
