@@ -571,6 +571,9 @@ impl SqliteAudioExtractOperationRepo {
         Ok(record)
     }
 
+    /// Read the operation stored at exactly `input.operation_key`, which may be
+    /// `abandoned`. Unlike `create_planned_in_tx`, this does not walk abandonment
+    /// epochs to a successor key (ADR 0150).
     pub async fn get_exact_by_key_in_tx(
         tx: &mut Transaction<'_, Sqlite>,
         input: &NewAudioExtractOperation,
@@ -820,6 +823,7 @@ impl SqliteAudioExtractOperationRepo {
     /// transaction; this neither commits nor rolls it back. Releasing the claim
     /// ends claim-based resolution of the group, so the caller must abort every
     /// member intent and fail every member commit record in the same transaction.
+    /// The same write releases the operation's output target paths (ADR 0150).
     ///
     /// # Errors
     /// Returns `Conflict` when the row is missing, in another state, or at another
@@ -849,6 +853,19 @@ impl SqliteAudioExtractOperationRepo {
             VoomError::database_context("abandon audio extraction operation", error)
         })?;
         if result.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE audio_extract_operation_outputs SET target_reserved = 0 \
+                 WHERE operation_id = ?",
+            )
+            .bind(i64_from_u64(
+                operation_id,
+                "abandoned extraction operation id",
+            )?)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| {
+                VoomError::database_context("release abandoned extraction targets", error)
+            })?;
             return Ok(());
         }
         Err(VoomError::Conflict(format!(
@@ -873,9 +890,14 @@ impl SqliteAudioExtractOperationRepo {
 
     /// Create or exactly replay a planned extraction inside the caller's transaction.
     ///
+    /// An `abandoned` operation does not occupy its key: the plan moves to the next
+    /// abandonment epoch, `<key>#abandoned-<n>`, without comparing descriptors with
+    /// the abandoned row (ADR 0150). The returned record is therefore never abandoned.
+    ///
     /// # Errors
     /// Returns validation, replay-conflict, or database errors without committing
-    /// or rolling back the supplied transaction.
+    /// or rolling back the supplied transaction, and `Conflict` when a requested
+    /// target path is held by an operation that is not abandoned.
     pub async fn create_planned_in_tx(
         tx: &mut Transaction<'_, Sqlite>,
         input: &NewAudioExtractOperation,
@@ -883,11 +905,25 @@ impl SqliteAudioExtractOperationRepo {
         now: OffsetDateTime,
     ) -> Result<AudioExtractOperationRecord, VoomError> {
         validate_new_operation(input, outputs)?;
-        if let Some(existing) = load_record_by_key(tx, &input.operation_key).await? {
-            require_exact_replay(&existing, input, outputs)?;
-            return Ok(existing);
+        let mut epoch: u32 = 0;
+        loop {
+            let operation_key = abandonment_epoch_key(&input.operation_key, epoch);
+            let Some(existing) = load_record_by_key(tx, &operation_key).await? else {
+                require_unreserved_targets(tx, outputs).await?;
+                let planned = NewAudioExtractOperation {
+                    operation_key,
+                    ..input.clone()
+                };
+                return insert_planned(tx, &planned, outputs, now).await;
+            };
+            if existing.operation.state != AudioExtractOperationState::Abandoned {
+                require_exact_replay(&existing, input, outputs)?;
+                return Ok(existing);
+            }
+            epoch = epoch.checked_add(1).ok_or_else(|| {
+                VoomError::Internal("audio extraction abandonment epoch overflow".to_owned())
+            })?;
         }
-        insert_planned(tx, input, outputs, now).await
     }
 
     pub async fn acquire_claim(
@@ -2108,6 +2144,50 @@ async fn load_dispatch_attempt(
         paths,
         status: AudioExtractDispatchAttemptStatus::parse(&status)?,
     })
+}
+
+/// The operation key of `base` at abandonment epoch `epoch` (ADR 0150).
+fn abandonment_epoch_key(base: &str, epoch: u32) -> String {
+    if epoch == 0 {
+        base.to_owned()
+    } else {
+        format!("{base}#abandoned-{epoch}")
+    }
+}
+
+/// Refuse a plan whose target path a non-abandoned operation still reserves.
+async fn require_unreserved_targets(
+    tx: &mut Transaction<'_, Sqlite>,
+    outputs: &[NewAudioExtractOutput],
+) -> Result<(), VoomError> {
+    for output in outputs {
+        let holder = sqlx::query(
+            "SELECT operation.id, operation.state FROM audio_extract_operation_outputs output \
+             JOIN audio_extract_operations operation ON operation.id = output.operation_id \
+             WHERE output.target_path = ? AND output.target_reserved = 1",
+        )
+        .bind(&output.target_path)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| {
+            VoomError::database_context("audio extraction target reservation", error)
+        })?;
+        let Some(holder) = holder else {
+            continue;
+        };
+        let id = u64_from_i64(
+            holder.try_get("id").map_err(operation_row_err)?,
+            "audio_extract_operations.id",
+        )?;
+        let state: String = holder.try_get("state").map_err(operation_row_err)?;
+        AudioExtractOperationState::parse(&state)?;
+        return Err(VoomError::Conflict(format!(
+            "audio extraction target {} is held by extraction operation {id} ({state}); \
+             only an abandoned operation releases its targets",
+            output.target_path
+        )));
+    }
+    Ok(())
 }
 
 async fn insert_planned(

@@ -62,6 +62,13 @@ const MIGRATION_0045_SQL: &str =
 const MIGRATION_0046_SQL: &str =
     include_str!("../../../migrations/0046_extraction_operation_abandonment.sql");
 
+/// Migration 0047 (physical version 10): abandoned extraction operations
+/// release their output target paths (issue #973, ADR 0150). Rebuilds
+/// `audio_extract_operation_outputs` with a partial unique target index;
+/// see the file header.
+const MIGRATION_0047_SQL: &str =
+    include_str!("../../../migrations/0047_abandoned_extraction_target_release.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -138,6 +145,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("extraction_operation_abandonment"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0046_SQL),
+            false,
+        ),
+        Migration::new(
+            10,
+            Cow::Borrowed("abandoned_extraction_target_release"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0047_SQL),
             false,
         ),
     ]),

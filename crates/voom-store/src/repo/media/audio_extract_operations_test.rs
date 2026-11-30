@@ -894,6 +894,165 @@ async fn abandon(fixture: &Fixture, operation_id: u64, generation: u32) -> Resul
     result
 }
 
+async fn reserved_targets(fixture: &Fixture) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audio_extract_operation_outputs WHERE target_reserved = 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap()
+}
+
+/// Plan (or replay) `operation`, claim it at generation 0, mark it prepared and
+/// abandon it. Returns the abandoned operation's key.
+async fn abandon_planned(fixture: &Fixture, operation: NewAudioExtractOperation) -> String {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let record = fixture
+        .repo
+        .create_planned(operation, &outputs(), now)
+        .await
+        .unwrap();
+    let mut claim = fixture.claim(0, "live");
+    claim
+        .operation_key
+        .clone_from(&record.operation.operation_key);
+    fixture.repo.acquire_claim(&claim, now).await.unwrap();
+    sqlx::query("UPDATE audio_extract_operations SET state = 'prepared' WHERE id = ?")
+        .bind(i64::try_from(record.operation.id).unwrap())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    abandon(fixture, record.operation.id, 0).await.unwrap();
+    record.operation.operation_key
+}
+
+fn target_paths(record: &AudioExtractOperationRecord) -> Vec<String> {
+    record
+        .outputs
+        .iter()
+        .map(|output| output.target_path.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn replanning_an_abandoned_extraction_walks_to_a_fresh_key() {
+    let fixture = fixture().await;
+    let now = OffsetDateTime::UNIX_EPOCH;
+    assert_eq!(
+        abandon_planned(&fixture, fixture.operation()).await,
+        "extract:v1:key"
+    );
+
+    // The same extraction is admitted again under the next epoch, and retries replay it.
+    let replanned = fixture
+        .repo
+        .create_planned(fixture.operation(), &outputs(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        replanned.operation.operation_key,
+        "extract:v1:key#abandoned-1"
+    );
+    assert_eq!(
+        replanned.operation.state,
+        AudioExtractOperationState::Planned
+    );
+    assert_eq!(
+        target_paths(&replanned),
+        ["/committed/audio-1.ogg", "/committed/audio-2.ogg"]
+    );
+    let replay = fixture
+        .repo
+        .create_planned(fixture.operation(), &outputs(), now)
+        .await
+        .unwrap();
+    assert_eq!(replay, replanned);
+
+    assert_eq!(
+        abandon_planned(&fixture, fixture.operation()).await,
+        "extract:v1:key#abandoned-1"
+    );
+    let third = fixture
+        .repo
+        .create_planned(fixture.operation(), &outputs(), now)
+        .await
+        .unwrap();
+    assert_eq!(third.operation.operation_key, "extract:v1:key#abandoned-2");
+    assert_eq!(reserved_targets(&fixture).await, 2);
+
+    // A live successor is still exactly replayed: a drift under it is refused.
+    let mut drifted = outputs();
+    drifted[0].bundle_role = "external_audio".to_owned();
+    let error = fixture
+        .repo
+        .create_planned(fixture.operation(), &drifted, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VoomError::Config(_)), "{error:?}");
+
+    // An abandoned row is history: a re-plan that changes only fields outside the
+    // key hash walks past it.
+    abandon_planned(&fixture, fixture.operation()).await;
+    let changed = fixture
+        .repo
+        .create_planned(fixture.operation(), &drifted, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        changed.operation.operation_key,
+        "extract:v1:key#abandoned-3"
+    );
+    assert_eq!(changed.outputs[0].bundle_role, "external_audio");
+}
+
+#[tokio::test]
+async fn reserved_target_is_a_typed_conflict_until_its_holder_is_abandoned() {
+    let fixture = fixture().await;
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let holder = fixture
+        .repo
+        .create_planned(fixture.operation(), &outputs(), now)
+        .await
+        .unwrap();
+    let mut other = fixture.operation();
+    other.operation_key = "extract:v1:other-snapshot".to_owned();
+
+    let error = fixture
+        .repo
+        .create_planned(other.clone(), &outputs(), now)
+        .await
+        .unwrap_err();
+    let VoomError::Conflict(message) = &error else {
+        panic!("{error:?}")
+    };
+    assert!(message.contains("/committed/audio-1.ogg"), "{message}");
+    assert!(
+        message.contains(&format!(
+            "extraction operation {} (planned)",
+            holder.operation.id
+        )),
+        "{message}"
+    );
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audio_extract_operations")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 1, "a refused plan inserts nothing");
+
+    // Once the holder is abandoned, the other key is admitted over the same targets.
+    abandon_planned(&fixture, fixture.operation()).await;
+    let admitted = fixture
+        .repo
+        .create_planned(other, &outputs(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        admitted.operation.operation_key,
+        "extract:v1:other-snapshot"
+    );
+    assert_eq!(target_paths(&admitted), target_paths(&holder));
+}
+
 async fn operation_row(fixture: &Fixture) -> (String, Option<i64>, Option<String>, Option<String>) {
     sqlx::query_as(
         "SELECT state, claim_lease_id, finished_at, recovery_failure_class \
@@ -911,6 +1070,11 @@ async fn abandon_operation_releases_claim_at_exact_generation() {
         let id = force_claimed_state(&fixture, state, 3, "live").await;
 
         abandon(&fixture, id, 3).await.unwrap();
+        assert_eq!(
+            reserved_targets(&fixture).await,
+            0,
+            "{state} targets released"
+        );
 
         // The terminal row holds no claim or recovery evidence and reads back typed.
         assert_eq!(
@@ -945,6 +1109,7 @@ async fn abandon_operation_refuses_stale_generation_and_ineligible_states() {
         assert!(matches!(error, VoomError::Conflict(_)), "{error:?}");
     }
     assert_eq!(operation_row(&stale).await.0, "prepared");
+    assert_eq!(reserved_targets(&stale).await, 2);
 
     for state in ["planned", "staged", "committed"] {
         let fixture = fixture().await;
@@ -956,6 +1121,11 @@ async fn abandon_operation_refuses_stale_generation_and_ineligible_states() {
             "{state}: {error:?}"
         );
         assert_eq!(operation_row(&fixture).await, before, "{state} changed");
+        assert_eq!(
+            reserved_targets(&fixture).await,
+            2,
+            "{state} released targets"
+        );
     }
 
     let repeated = fixture().await;
