@@ -22,6 +22,7 @@ use voom_worker_protocol::{
 };
 
 use crate::cases::execution::tickets::PreLeaseFailureOutcome;
+use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 use crate::video_hardware::{candidate_accelerator_descriptor, historical_accelerator_descriptor};
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::selector_failure_class;
@@ -49,7 +50,7 @@ pub(super) enum SpawnOutcome {
     /// agent acquires it through the remote-lease flow, and the run loop waits
     /// for that externally owned progress.
     NodeLocalDispatched,
-    /// The ticket's parent job was cancelled before its selection failure was
+    /// The ticket's parent job was cancelled before its pre-lease failure was
     /// recorded, so the failure was not recorded and the run must stop.
     JobCancelled,
 }
@@ -125,10 +126,18 @@ impl WorkflowExecutor {
     pub(super) async fn try_spawn_dispatch(
         &self,
         state: &mut RunLoopState,
+        invocation: &RunInvocation<'_>,
         ticket: Ticket,
         accelerator_runtimes: &mut Option<WorkerRuntimeRegistry>,
     ) -> Result<SpawnOutcome, VoomError> {
-        let mut workflow_payload = parse_payload(&ticket)?;
+        let mut workflow_payload = match parse_payload(&ticket) {
+            Ok(payload) => payload,
+            Err(decode) => {
+                return self
+                    .settle_undecodable_ticket(state, invocation, ticket.id, &decode)
+                    .await;
+            }
+        };
         if let Some(outcome) = node_local_dispatch_outcome(state, ticket.id, &workflow_payload) {
             return Ok(outcome);
         }
@@ -244,6 +253,42 @@ impl WorkflowExecutor {
             return Ok(SpawnOutcome::PreLeaseTerminal(source));
         }
         Ok(SpawnOutcome::PreLeaseRetriable)
+    }
+
+    /// Fail an undecodable ready ticket terminally without a lease (#956,
+    /// ADR 0149) so the rest of its batch keeps dispatching (#957).
+    async fn settle_undecodable_ticket(
+        &self,
+        state: &mut RunLoopState,
+        invocation: &RunInvocation<'_>,
+        ticket_id: TicketId,
+        decode: &VoomError,
+    ) -> Result<SpawnOutcome, VoomError> {
+        #[cfg(test)]
+        if let Some(sync) = &self.options.pre_lease_record_sync {
+            sync.observed.notify_one();
+            sync.resume.notified().await;
+        }
+        let outcome = self
+            .control_plane
+            .fail_undecodable_workflow_ticket(
+                invocation.job_id,
+                invocation.workflow_id,
+                ticket_id,
+                self.control_plane.clock().now(),
+            )
+            .await?;
+        match outcome {
+            UndecodableTicketOutcome::JobCancelled { .. } => return Ok(SpawnOutcome::JobCancelled),
+            UndecodableTicketOutcome::Failed { .. } => state.summary.failure_count += 1,
+            UndecodableTicketOutcome::AlreadyFailed { .. } => {}
+        }
+        // Node-local settlement re-reads terminal media rows by their stored
+        // operation and decodes them; this row is already folded into the run.
+        state.node_local_settled.insert(ticket_id);
+        Ok(SpawnOutcome::PreLeaseTerminal(
+            VoomError::MalformedTicketPayload(format!("workflow ticket {ticket_id}: {decode}")),
+        ))
     }
 
     /// Poll the node-locally dispatched media tickets (ADR 0075) and settle
