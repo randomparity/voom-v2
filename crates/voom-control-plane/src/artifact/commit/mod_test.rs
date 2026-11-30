@@ -3814,6 +3814,38 @@ async fn abandon_extraction_group_releases_every_member_and_the_claim() {
     }
 }
 
+/// The group refusals that send the operator to `abandon-extraction-group` name the
+/// exact `--operation-id` and `--dispatch-generation` to pass. The full recovery path
+/// needs a complete owner-verification fixture that no control-plane test builds, so
+/// this pins the shared message builder both refusals call.
+#[test]
+fn extraction_group_refusal_names_operation_and_generation() {
+    use voom_store::repo::media::audio_extract_operations::{
+        AudioExtractOperation, AudioExtractOperationState,
+    };
+    let operation = AudioExtractOperation {
+        id: 900,
+        operation_key: "key".to_owned(),
+        operation_id: None,
+        source_file_version_id: voom_core::FileVersionId(1),
+        source_bundle_id: voom_core::BundleId(1),
+        source_media_snapshot_id: voom_core::MediaSnapshotId(1),
+        state: AudioExtractOperationState::Prepared,
+        dispatch_generation: 2,
+        worker_result: None,
+    };
+    let error = recovery::extraction_group_conflict(
+        "extraction recovery has an unresolved member; no outputs published",
+        &operation,
+    );
+    assert_eq!(error.error_code(), ErrorCode::Conflict);
+    assert_eq!(
+        error.to_string(),
+        "conflict: extraction recovery has an unresolved member; no outputs published \
+         (operation 900, generation 2)"
+    );
+}
+
 #[tokio::test]
 async fn abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_group() {
     let (cp, _db, dir) = fixture().await;

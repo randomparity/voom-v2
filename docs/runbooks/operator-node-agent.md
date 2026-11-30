@@ -377,8 +377,10 @@ for example because the source was retired, its root went inactive or the extrac
 expired — the group holds its members' commit slots until it is abandoned. Stop the node agent
 that owns the group's root first. Then:
 
-1. Look up the group's operation id, dispatch generation and state from any member's artifact
-   handle with a read-only query:
+1. Read the group's operation id and dispatch generation from the `recover-commit` refusal,
+   which ends `(operation <id>, generation <n>)`. To re-check a group's current state, or when
+   the refusal was recorded before the message named them, look it up from any member's
+   artifact handle with a read-only query:
 
    ```sh
    sqlite3 -readonly /var/lib/voom/voom.db \
