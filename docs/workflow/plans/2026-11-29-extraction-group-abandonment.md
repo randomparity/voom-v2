@@ -10,8 +10,10 @@ Spec: `docs/workflow/specs/2026-11-29-extraction-group-abandonment-design.md`.
 
 Tech stack: Rust, sqlx 0.8 (SQLite), tokio tests.
 
-Expected implementation size: 330–420 changed lines (M) — about 15 store lines, 110
-control-plane lines and 220–290 test lines across two test files.
+Expected implementation size: 600–680 changed lines (M) — about 15 store lines, 150
+control-plane lines and 440–500 test lines across two test files. Corrected after the build:
+the first estimate omitted the group fixture's literal SQL, its two-phase shape (below) and
+rustfmt's expansion of the bound queries; scope and design are unchanged.
 
 ## Global Constraints
 
@@ -116,9 +118,13 @@ error until step 3, then the named assertion):
 - S6 Mode: focused-test. `abandon_extraction_group_rolls_back_when_a_later_member_fails`: a
   `RAISE(FAIL)` trigger on member 1's record update; member 0 and the operation are unchanged.
 
-1. Add the fixture to `mod_test.rs`. It seeds a second staged artifact from the same source
-   version so both members share the operation's source, prepares each at its own target, and
-   binds both to operation 900 at generation 2 with a claim on lease 902:
+1. Add the fixture to `mod_test.rs` in two phases, because node authorization demands owner
+   completion evidence from a bound extraction member: `stranded_group(cp, dir)` seeds a second
+   staged artifact from the same source version (same bytes, as seeding requires), and prepares
+   each member at its own target, hiding member 0's live staging pin while member 1 prepares
+   (standalone prepare refuses a second live source location); tests then drive node evidence;
+   `bind_group(cp, &group, state)` binds both to operation 900 at generation 2 with a claim on
+   lease 902. The sketch below shows the combined shape:
 
 ```rust
 struct StrandedGroup {
