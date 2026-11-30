@@ -11,7 +11,8 @@ use voom_core::{
 
 use super::Repository;
 use super::common::{
-    i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u32_from_i64, u64_from_i64,
+    checked_expiry, i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json,
+    u32_from_i64, u64_from_i64,
 };
 use super::tickets::SqliteTicketRepo;
 use super::workers::{SqliteWorkerRepo, WorkerKind, WorkerOperationEligibility, WorkerStatus};
@@ -1358,20 +1359,6 @@ async fn force_release_lease_in_tx(
         )));
     };
     Ok(lease)
-}
-
-/// `now + ttl`, rejected before any write when it leaves the timestamp range.
-fn checked_expiry(
-    now: OffsetDateTime,
-    ttl: Duration,
-    operation: &str,
-) -> Result<OffsetDateTime, VoomError> {
-    now.checked_add(ttl).ok_or_else(|| {
-        VoomError::Config(format!(
-            "{operation}: ttl {}s from {now} exceeds the representable timestamp range",
-            ttl.whole_seconds()
-        ))
-    })
 }
 
 const SELECT_LEASE_COLS: &str = "SELECT id, ticket_id, worker_id, state, acquired_at, expires_at, \
