@@ -20,6 +20,8 @@ pub enum AudioExtractOperationState {
     Prepared,
     RecoveryRequired,
     Committed,
+    /// Terminal: an operator abandoned the operation and its claim was released (ADR 0148).
+    Abandoned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,21 +426,44 @@ impl SqliteAudioExtractOperationRepo {
         commit_id: ArtifactCommitRecordId,
     ) -> Result<Option<(AudioExtractOperationRecord, NewAudioExtractClaim)>, VoomError> {
         let row = sqlx::query(
-            "SELECT operation.id, operation.claim_lease_id FROM audio_extract_operation_outputs AS output \
+            "SELECT operation.id, operation.state, operation.claim_lease_id \
+             FROM audio_extract_operation_outputs AS output \
              JOIN audio_extract_operations AS operation ON operation.id = output.operation_id \
              WHERE output.commit_record_id = ?",
         )
         .bind(i64_from_u64(commit_id.0, "extraction commit association")?)
-        .fetch_optional(&mut **tx).await
+        .fetch_optional(&mut **tx)
+        .await
         .map_err(|error| VoomError::database_context("extraction commit association", error))?;
         let Some(row) = row else { return Ok(None) };
         let id: i64 = row
             .try_get("id")
             .map_err(|error| map_row_err("audio_extract_operations", error))?;
-        let lease: i64 = row
+        let state: String = row
+            .try_get("state")
+            .map_err(|error| map_row_err("audio_extract_operations", error))?;
+        let state = AudioExtractOperationState::parse(&state)?;
+        let lease: Option<i64> = row
             .try_get("claim_lease_id")
             .map_err(|error| map_row_err("audio_extract_operations", error))?;
-        let lease = u64_from_i64(lease, "extraction claim lease")?;
+        let lease = match (lease, state) {
+            (None, AudioExtractOperationState::Abandoned) => {
+                return Err(VoomError::Conflict(format!(
+                    "extraction operation {id} for commit {commit_id} is abandoned"
+                )));
+            }
+            (None, _) => {
+                return Err(VoomError::database(format!(
+                    "extraction operation {id} for commit {commit_id} has no claim"
+                )));
+            }
+            (Some(_), AudioExtractOperationState::Abandoned) => {
+                return Err(VoomError::database(format!(
+                    "abandoned extraction operation {id} still holds a claim"
+                )));
+            }
+            (Some(lease), _) => u64_from_i64(lease, "extraction claim lease")?,
+        };
         if lease == 0 {
             return Err(VoomError::database(
                 "extraction claim lease is zero".to_owned(),
@@ -773,6 +798,51 @@ impl SqliteAudioExtractOperationRepo {
         )
     }
 
+    /// Abandon one stranded operation and release its claim (ADR 0148).
+    ///
+    /// Only a `prepared` or `recovery_required` row at exactly `expected_generation`
+    /// becomes `abandoned`. No live claim is required: claim expiry is one way a
+    /// group strands. The caller owns receipt and member validation and the
+    /// transaction; this neither commits nor rolls it back. Releasing the claim
+    /// ends claim-based resolution of the group, so the caller must abort every
+    /// member intent and fail every member commit record in the same transaction.
+    ///
+    /// # Errors
+    /// Returns `Conflict` when the row is missing, in another state, or at another
+    /// generation, and a database error when the update fails.
+    pub async fn abandon_operation_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        operation_id: u64,
+        expected_generation: u32,
+        now: OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        let result = sqlx::query(
+            "UPDATE audio_extract_operations SET state = 'abandoned', finished_at = ?, \
+             claim_lease_id = NULL, claim_token = NULL, claim_expires_at = NULL, \
+             recovery_failure_class = NULL, recovery_error_code = NULL, recovery_message = NULL \
+             WHERE id = ? AND dispatch_generation = ? \
+             AND state IN ('prepared', 'recovery_required')",
+        )
+        .bind(iso8601(now)?)
+        .bind(i64_from_u64(
+            operation_id,
+            "abandoned extraction operation id",
+        )?)
+        .bind(i64::from(expected_generation))
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            VoomError::database_context("abandon audio extraction operation", error)
+        })?;
+        if result.rows_affected() == 1 {
+            return Ok(());
+        }
+        Err(VoomError::Conflict(format!(
+            "audio extraction operation {operation_id} is not prepared or recovery_required \
+             at generation {expected_generation}"
+        )))
+    }
+
     pub async fn create_planned(
         &self,
         input: NewAudioExtractOperation,
@@ -833,7 +903,8 @@ impl SqliteAudioExtractOperationRepo {
         let result = sqlx::query(
             "UPDATE audio_extract_operations \
              SET claim_lease_id = ?, claim_token = ?, claim_expires_at = ? \
-             WHERE operation_key = ? AND dispatch_generation = ? AND state != 'committed' \
+             WHERE operation_key = ? AND dispatch_generation = ? \
+             AND state NOT IN ('committed', 'abandoned') \
              AND (claim_token IS NULL OR claim_expires_at <= ? \
                   OR (claim_lease_id = ? AND claim_token = ?))",
         )
@@ -2450,6 +2521,7 @@ impl AudioExtractOperationState {
             "prepared" => Ok(Self::Prepared),
             "recovery_required" => Ok(Self::RecoveryRequired),
             "committed" => Ok(Self::Committed),
+            "abandoned" => Ok(Self::Abandoned),
             other => Err(VoomError::database(format!(
                 "audio_extract_operations.state {other:?} not in vocab"
             ))),
