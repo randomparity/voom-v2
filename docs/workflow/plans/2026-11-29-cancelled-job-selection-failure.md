@@ -137,7 +137,7 @@ Verification: `focused-test` —
 error code `UserCancellation`, `!job_failed`, `summary.failure_count == 0`, job `cancelled`,
 `event_count("job.failed")` 0; the identify ticket `ready` with attempt 0 and its ordered
 event kinds (`SELECT kind FROM events WHERE subject_type='ticket' AND subject_id=? ORDER BY
-id`) exactly `["ticket.created", "ticket.ready"]`; the hash ticket `succeeded` (drained) and
+event_id`) exactly `["ticket.created", "ticket.ready"]`; the hash ticket `succeeded` (drained) and
 `held_lease_count() == 0`. Red (after Task 2, before step 3 below): the run never returns
 because the flag is ignored and dispatch re-enters; bound the await with a 10 s timeout so
 red is a timeout panic. Green:
