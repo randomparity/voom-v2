@@ -515,15 +515,17 @@ async fn recover_extraction_group(
         )
         || claim.expires_at <= now
     {
-        return Err(VoomError::Conflict(
-            "extraction recovery requires the entire live prepared operation".to_owned(),
+        return Err(extraction_group_conflict(
+            "extraction recovery requires the entire live prepared operation",
+            &operation.operation,
         ));
     }
     let unresolved =
         classify_extraction_members_in_tx(cp, &mut tx, &operation, &members, now).await?;
     if unresolved {
-        let error = VoomError::Conflict(
-            "extraction recovery has an unresolved member; no outputs published".to_owned(),
+        let error = extraction_group_conflict(
+            "extraction recovery has an unresolved member; no outputs published",
+            &operation.operation,
         );
         mark_extraction_recovery_in_tx(
             cp,
@@ -562,6 +564,18 @@ async fn recover_extraction_group(
     };
     commit_tx(tx).await?;
     Ok(report)
+}
+
+/// A group refusal that names the `--operation-id` and `--dispatch-generation`
+/// `voom artifact abandon-extraction-group` takes, so the operator needs no catalog query.
+pub(super) fn extraction_group_conflict(
+    reason: &str,
+    operation: &voom_store::repo::media::audio_extract_operations::AudioExtractOperation,
+) -> VoomError {
+    VoomError::Conflict(format!(
+        "{reason} (operation {}, generation {})",
+        operation.id, operation.dispatch_generation
+    ))
 }
 
 async fn mark_extraction_recovery_in_tx(
