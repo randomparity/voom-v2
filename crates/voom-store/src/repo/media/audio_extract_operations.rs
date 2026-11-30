@@ -539,6 +539,20 @@ impl SqliteAudioExtractOperationRepo {
         Ok(decoded.pop())
     }
 
+    /// Read one operation and its ordered outputs by row id, claimed or not.
+    ///
+    /// # Errors
+    /// Returns a database error for a corrupt persisted row.
+    pub async fn get_by_id_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        operation_id: u64,
+    ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
+        let Ok(id) = i64::try_from(operation_id) else {
+            return Ok(None);
+        };
+        load_record_by_id(tx, id).await
+    }
+
     #[must_use]
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }

@@ -16,7 +16,7 @@ pub(crate) mod worker;
 
 pub use commit::{
     CommitArtifactCommandError, CommitArtifactInput, CommitArtifactPreMutationReport,
-    CommitArtifactReport, CommitRecoveryReport,
+    CommitArtifactReport, CommitRecoveryReport, ExtractionGroupAbandonment,
 };
 pub use inspect::{
     ArtifactDetail, ArtifactInspectionState, ArtifactListInput, ArtifactListPage, ArtifactSummary,
