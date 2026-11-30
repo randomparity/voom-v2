@@ -364,13 +364,9 @@ impl SqliteIssueRepo {
             }
         }
         match (tickets.as_slice(), leases.as_slice()) {
-            ([ticket], []) if *ticket == ticket_id.0 => Ok(Some(TerminalFailureProvenance {
+            ([ticket], [] | [_]) if *ticket == ticket_id.0 => Ok(Some(TerminalFailureProvenance {
                 issue_id,
-                lease_id: None,
-            })),
-            ([ticket], [lease]) if *ticket == ticket_id.0 => Ok(Some(TerminalFailureProvenance {
-                issue_id,
-                lease_id: Some(*lease),
+                lease_id: leases.first().copied(),
             })),
             _ => Err(corrupt()),
         }
