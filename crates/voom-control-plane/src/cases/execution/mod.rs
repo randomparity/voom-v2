@@ -12,6 +12,7 @@ pub(crate) mod jobs;
 pub(crate) mod leases;
 pub(crate) mod remote_execution;
 pub(crate) mod tickets;
+pub(crate) mod undecodable_tickets;
 
 impl ControlPlane {
     /// Open the one `terminal_failure` issue for a ticket's terminal

@@ -324,6 +324,7 @@ fn voom_error_for_failure_class(class: FailureClass, message: String) -> VoomErr
         C::MalformedWorkerResult => VoomError::MalformedWorkerResult(message),
         C::UserCancellation => VoomError::UserCancellation(message),
         C::MalformedMedia => VoomError::MalformedMedia(message),
+        C::MalformedTicketPayload => VoomError::MalformedTicketPayload(message),
         C::StaleIdentityEvidence => VoomError::StaleIdentityEvidence(message),
         C::ClosureResolutionIncomplete => VoomError::ClosureResolutionIncomplete(message),
         C::BlockedByActiveUseLease => VoomError::BlockedByUseLease(message),

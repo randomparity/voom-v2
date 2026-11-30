@@ -1,4 +1,4 @@
-use voom_control_plane::execution::PreLeaseFailureOutcome;
+use voom_control_plane::execution::{PreLeaseFailureOutcome, UndecodableTicketOutcome};
 use voom_control_plane::policy::{ArtifactVerificationView, BackupEvidence, ProgressCountsView};
 use voom_control_plane::transcode::ResolvedProfile;
 use voom_control_plane::workers::{LocalWorkerKind, RegisteredNode};
@@ -14,6 +14,7 @@ fn capability_contract_types_are_nameable_downstream() {
     fn assert_nameable<T>() {}
 
     assert_nameable::<PreLeaseFailureOutcome>();
+    assert_nameable::<UndecodableTicketOutcome>();
     assert_nameable::<ArtifactVerificationView>();
     assert_nameable::<BackupEvidence>();
     assert_nameable::<ProgressCountsView>();

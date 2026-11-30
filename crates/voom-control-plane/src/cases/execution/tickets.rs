@@ -3,7 +3,7 @@
 //! reports and emits one `ticket.ready` per row in the same transaction.
 
 use time::OffsetDateTime;
-use voom_core::{FailureClass, TicketId, VoomError};
+use voom_core::{FailureClass, IssueId, TicketId, VoomError};
 use voom_events::payload::{
     TicketCreatedPayload, TicketFailedRetriablePayload, TicketFailedTerminalPayload,
     TicketReadyPayload,
@@ -198,7 +198,7 @@ impl ControlPlane {
         Ok(PreLeaseFailureOutcome::Recorded { ticket, terminal })
     }
 
-    async fn transition_pre_lease_failure_ticket(
+    pub(super) async fn transition_pre_lease_failure_ticket(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         ticket: &Ticket,
@@ -228,7 +228,9 @@ impl ControlPlane {
             .await
     }
 
-    async fn emit_pre_lease_failure_event(
+    /// Append the pre-lease failure event; on the terminal branch, first open
+    /// the ticket-only `terminal_failure` issue and return its id.
+    pub(super) async fn emit_pre_lease_failure_event(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         ticket: &Ticket,
@@ -236,7 +238,7 @@ impl ControlPlane {
         reason: &str,
         class: FailureClass,
         now: OffsetDateTime,
-    ) -> Result<(), VoomError> {
+    ) -> Result<Option<IssueId>, VoomError> {
         if terminal {
             // No lease exists on the pre-lease selection-failure path.
             let issue_id = self
@@ -257,7 +259,8 @@ impl ControlPlane {
                     issue_id: Some(issue_id),
                 }),
             )
-            .await
+            .await?;
+            Ok(Some(issue_id))
         } else {
             append_event(
                 &self.events,
@@ -274,7 +277,8 @@ impl ControlPlane {
                     next_eligible_at: ticket.next_eligible_at,
                 }),
             )
-            .await
+            .await?;
+            Ok(None)
         }
     }
 }
@@ -305,7 +309,7 @@ impl ControlPlane {
         Ok(job.state == JobState::Cancelled)
     }
 
-    async fn require_no_held_lease(
+    pub(super) async fn require_no_held_lease(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         ticket_id: TicketId,

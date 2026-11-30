@@ -84,6 +84,7 @@ pub mod execution {
         RemoteWorkerReadinessInput, RemoteWorkerReadinessOutcome,
     };
     pub use crate::cases::execution::tickets::PreLeaseFailureOutcome;
+    pub use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 }
 pub mod artifact_commit {
     pub use crate::artifact::commit::intent::{

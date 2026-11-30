@@ -96,6 +96,9 @@ pub enum ErrorCode {
     /// The source media is structurally corrupt: the provider tool rejected the
     /// input bytes. Permanent — retrying the same file cannot succeed.
     MalformedMedia,
+    /// A stored ticket payload the control plane cannot decode. Permanent —
+    /// retrying the same row cannot succeed.
+    MalformedTicketPayload,
     /// A user/operator cancelled the work in progress.
     UserCancellation,
     /// An operator approval is required before progress can continue.
@@ -162,6 +165,7 @@ impl ErrorCode {
         Self::MissingCapability,
         Self::MalformedWorkerResult,
         Self::MalformedMedia,
+        Self::MalformedTicketPayload,
         Self::UserCancellation,
         Self::ApprovalRequired,
         Self::PriorityPolicyConflict,
@@ -212,6 +216,7 @@ impl ErrorCode {
             Self::MissingCapability => "MISSING_CAPABILITY",
             Self::MalformedWorkerResult => "MALFORMED_WORKER_RESULT",
             Self::MalformedMedia => "MALFORMED_MEDIA",
+            Self::MalformedTicketPayload => "MALFORMED_TICKET_PAYLOAD",
             Self::UserCancellation => "USER_CANCELLATION",
             Self::ApprovalRequired => "APPROVAL_REQUIRED",
             Self::PriorityPolicyConflict => "PRIORITY_POLICY_CONFLICT",
@@ -317,6 +322,8 @@ pub enum VoomError {
     MalformedWorkerResult(String),
     #[error("malformed media: {0}")]
     MalformedMedia(String),
+    #[error("malformed ticket payload: {0}")]
+    MalformedTicketPayload(String),
     #[error("user cancellation: {0}")]
     UserCancellation(String),
     #[error("approval required: {0}")]
@@ -399,6 +406,7 @@ impl VoomError {
             Self::MissingCapability(_) => ErrorCode::MissingCapability,
             Self::MalformedWorkerResult(_) => ErrorCode::MalformedWorkerResult,
             Self::MalformedMedia(_) => ErrorCode::MalformedMedia,
+            Self::MalformedTicketPayload(_) => ErrorCode::MalformedTicketPayload,
             Self::UserCancellation(_) => ErrorCode::UserCancellation,
             Self::ApprovalRequired(_) => ErrorCode::ApprovalRequired,
             Self::PriorityPolicyConflict(_) => ErrorCode::PriorityPolicyConflict,
