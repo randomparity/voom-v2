@@ -221,3 +221,34 @@ async fn cancel_terminal_job_reports_its_state_as_conflict() {
     };
     assert!(message.contains("succeeded"), "got: {message}");
 }
+
+#[tokio::test]
+async fn get_in_tx_observes_state_inside_the_transaction() {
+    let (pool, _tmp) = pool().await;
+    let repo = SqliteJobRepo::new(pool.clone());
+    let job = repo.create(sample_new_job()).await.unwrap();
+    let mut tx = crate::tx::begin_write_first(&pool, "jobs_test: get_in_tx")
+        .await
+        .unwrap();
+    repo.cancel_in_tx(&mut tx, job.id, OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+
+    let seen = repo
+        .get_in_tx(&mut tx, job.id)
+        .await
+        .unwrap()
+        .expect("present");
+
+    assert_eq!(
+        seen.state,
+        JobState::Cancelled,
+        "a guard reading inside its transaction must see that transaction's writes"
+    );
+    assert!(
+        repo.get_in_tx(&mut tx, JobId(job.id.0 + 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
