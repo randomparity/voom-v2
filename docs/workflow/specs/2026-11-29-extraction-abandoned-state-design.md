@@ -62,15 +62,19 @@ The remaining store readers already exclude abandoned rows, because each needs a
 matching claim or a specific non-terminal state. They are unchanged.
 
 **Caller post-condition (#959).** Releasing the claim makes the store unable to resolve the group
-through it. Three readers depend on that resolution:
+through it. Some control-plane readers resolve an open intent, or a pending or
+`recovery_required` commit record, through `operation_for_commit_in_tx`. Others resolve a lease
+through `claimed_for_lease_in_tx`. Today those are:
 
-- `remote_open_commit_intents` (`intent.rs`);
-- `resolve_in_tx` (`publication/audio.rs`);
-- completion resolution (`publication/mod.rs`).
+- `intent.rs`: remote open-intent listing, grouped-proof completion, `complete_mutation_inner`
+  and `converge_intent_in_tx`;
+- `recovery.rs`: `recover_commit` and `recover_extraction_group`;
+- `publication/mod.rs`: completion resolution and owner-metadata validation;
+- `publication/audio.rs`: lease resolution.
 
-Each would report a still-open member as a listing conflict or a database error. So in the same
-transaction, #959 must abort every member intent and fail every member commit record alongside
-`abandon_operation_in_tx`. The method's doc comment states this.
+Each of them would report a still-open member as a `Conflict` or a database error. So in the
+same transaction, #959 must abort every member intent and fail every member commit record
+alongside `abandon_operation_in_tx`. The method's doc comment states this.
 
 ## Failure model
 
