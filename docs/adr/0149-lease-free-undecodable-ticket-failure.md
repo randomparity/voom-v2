@@ -40,6 +40,9 @@ under ADR 0018. #957 will call that writer from the ready batch.
   registry, each gain one entry.
 - The writer depends on the workflow payload decoder. It is workflow-specific by design, and its
   scope check refuses other tickets.
+- A decode failure caused by payload version skew (a rollback without restoring the pre-upgrade
+  snapshot, which `docs/release-process.md` forbids) cannot be told apart from corruption. Once
+  #957 adopts the writer, it becomes a terminal failure instead of an aborted run.
 - The executor behavior is unchanged until #957 adopts the writer.
 
 ## Considered & rejected
@@ -47,10 +50,13 @@ under ADR 0018. #957 will call that writer from the ready batch.
 - **Reuse `MalformedWorkerResult`.** verified: its doc comment in
   `crates/voom-core/src/taxonomy/failure.rs` (6cc64910) defines it as a worker's own result
   being malformed, so the issue and event would blame a worker that never ran.
-- **Classify as `Internal` or reuse `record_pre_lease_ticket_failure`.** verified:
-  `pre_lease_failure_reason` (`cases/execution/tickets.rs`, 6cc64910) rejects every class except
-  the two selection classes. Widening it would mix retry scheduling with a payload defect that
-  is always terminal. `FailureClass` also has no `Internal` member.
+- **Widen `record_pre_lease_ticket_failure` to accept the class.** judgment: that generic
+  selection-failure writer would have to grow the workflow re-decode, the scope check, the
+  verified replay and the concluded-lease check, none of which apply to selection failures. The
+  new writer instead reuses its private transition and emit helpers, so the terminal write
+  sequence exists once.
+- **Classify as `Internal`.** verified: `FailureClass` has no `Internal` member
+  (`crates/voom-core/src/taxonomy/failure.rs`, 6cc64910).
 - **Trust the caller's decode error.** judgment: it would let any caller terminally fail a
   well-formed ticket, and the re-decode costs one in-memory parse.
 - **`Conflict` on an already-failed ticket.** judgment: a second executor pass would then have

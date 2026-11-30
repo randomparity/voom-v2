@@ -41,7 +41,7 @@ taxonomy, 70 for store reads and 120 for the writer, excluding tests.
 | `crates/voom-store/src/repo/issues.rs` (+`_test`) | `TerminalFailureProvenance` read |
 | `crates/voom-store/src/repo/audit/events.rs` (+`_test`) | `latest_ticket_failure_in_tx` |
 | `crates/voom-control-plane/src/cases/execution/undecodable_tickets.rs` (+`_test`), `mod.rs` | writer |
-| `crates/voom-control-plane/src/lib.rs`, `tests/capability_api.rs` | re-export + nameable check |
+| `crates/voom-control-plane/src/lib.rs`, `tests/capability_api.rs` | re-export + nameable check (the test is the re-export's proof; precedent `PreLeaseFailureOutcome`) |
 
 ## Task 1 — Taxonomy: `MalformedTicketPayload`
 
@@ -186,8 +186,11 @@ Steps:
 
 **Interfaces.**
 - Consumes Task 1's class and Task 2's three reads.
-- Consumes the existing `SqliteTicketRepo::transition_ready_before_lease_failure_in_tx`,
-  `ControlPlane::open_terminal_failure_issue_in_tx`, `ticket_job_cancelled_in_tx`,
+- Consumes the existing private helpers in `cases/execution/tickets.rs`, widened to
+  `pub(super)`: `transition_pre_lease_failure_ticket(tx, &Ticket, next_attempt: u32,
+  terminal: bool, now) -> Result<Ticket>`, `emit_pre_lease_failure_event(tx, &Ticket,
+  terminal: bool, reason: &str, FailureClass, now) -> Result<()>` and
+  `require_no_held_lease(tx, TicketId)`. It also consumes `ticket_job_cancelled_in_tx`,
   `SqliteLeaseRepo::has_held_for_ticket_in_tx`, `WorkflowTicketPayload::parse_ticket`,
   `append_event` and `commit_tx`.
 - Produces `UndecodableTicketOutcome` and `fail_undecodable_workflow_ticket` (signatures in the
@@ -199,7 +202,7 @@ command is `cargo test -p voom-control-plane undecodable`.
   - Test: `fails_an_undecodable_ticket_terminally_without_a_lease`.
   - Asserts: `Failed`, state `failed`, `attempt == 1`, zero leases, one terminal event whose
     class is `MalformedTicketPayload` and whose `issue_id` matches, and issue links
-    `[("ticket", id)]`.
+    `[("ticket", id)]`. A decodable sibling in the same job and workflow stays `ready`.
   - Red: compile error.
 - Contract: replay.
   - Test: `replay_returns_already_failed_and_writes_nothing`.
@@ -216,11 +219,22 @@ command is `cargo test -p voom-control-plane undecodable`.
   - Test: `ready_ticket_with_concluded_lease_is_database_error`.
   - Setup: insert a `released`/`released` lease row with raw SQL.
   - Asserts: `VoomError::Database` and the row is unchanged.
-- Contract: a failed ticket with bad evidence is corruption.
-  - Test: `failed_ticket_without_contained_evidence_is_database_error`.
-  - Cases: after a successful call, delete the terminal event; separately, insert a lease link
-    on the issue. Each must return `Database`. A ticket failed with `AmbiguousWorkerSelection`
-    through `record_pre_lease_ticket_failure` must return `Conflict`.
+- Contract: a failed ticket with bad evidence is corruption. The events table is append-only
+  (trigger `events_no_delete`), so every case seeds state with raw SQL or `append_in_tx`
+  instead of deleting events.
+  - Test: `failed_ticket_without_contained_evidence_is_database_error`. Each case below must
+    return `Database`:
+    - The ticket was moved to `failed` with a raw `UPDATE` and has no failure event.
+    - The latest failure event is retriable.
+    - The terminal event of this class has `issue_id: None`.
+    - The terminal event names an issue that does not exist.
+    - The event's issue id differs from the provenance issue id.
+    - After a successful call, a lease link is inserted on the issue.
+    - After a successful call, a `released`/`released` lease row is inserted.
+  - Test: `failed_by_another_class_is_conflict`. A ticket failed with
+    `AmbiguousWorkerSelection` through `record_pre_lease_ticket_failure` must return
+    `Conflict`.
+  - Test: `missing_ticket_is_not_found`.
 
 Steps:
 
@@ -234,7 +248,8 @@ Steps:
      "path": "/library/file-000.mkv"})).to_ticket_payload().unwrap()`.
    - Reuse the `cases::{cp, issue_link_targets, terminal_failure_issues}` helpers and the
      event-list pattern from `tickets_test.rs`.
-2. In `tickets.rs`, make `require_no_held_lease` `pub(super)`.
+2. In `tickets.rs`, make `require_no_held_lease`, `transition_pre_lease_failure_ticket` and
+   `emit_pre_lease_failure_event` `pub(super)`.
 3. Create `undecodable_tickets.rs`. `fail_undecodable_workflow_ticket` opens
    `begin_read_then_write(&self.pool, "tickets: fail_undecodable_workflow_ticket")`. It loads
    the ticket (`NotFound`), checks scope (`Conflict`) and decodes (`Conflict` if `Ok`). It then
@@ -246,10 +261,10 @@ Steps:
      3. `reject_concluded_lease` (`Database`).
      4. `ticket_job_cancelled_in_tx`, which returns `JobCancelled`.
      5. `attempt.checked_add(1)` (`Internal` on overflow).
-     6. The `Terminal` transition.
-     7. `open_terminal_failure_issue_in_tx(tx, id, None, MalformedTicketPayload, &reason, now)`.
-     8. `append_event(TicketFailedTerminal { ticket_id, attempt, max_attempts, reason, class,
-        issue_id: Some(issue_id) })`.
+     6. `transition_pre_lease_failure_ticket(tx, &ticket, next_attempt, true, now)`.
+     7. `emit_pre_lease_failure_event(tx, &failed, true, &reason, MalformedTicketPayload, now)`.
+     8. Read the issue id back through `terminal_failure_provenance_in_tx`; `None` is
+        `Internal`.
      9. `commit_tx`, which returns `Failed`.
    - `verify_contained_in_tx` reads the latest failure event and applies the design's replay
      rules (step 5). It then calls `reject_concluded_lease` and returns `AlreadyFailed`.
@@ -257,7 +272,7 @@ Steps:
      `pub use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;` to
      `lib.rs`, and `assert_nameable::<UndecodableTicketOutcome>()` to
      `tests/capability_api.rs`.
-4. Run `cargo test -p voom-control-plane undecodable` and expect all six tests to pass. Run
+4. Run `cargo test -p voom-control-plane undecodable` and expect all eight tests to pass. Run
    `just lint` and expect it to pass. Commit.
 5. Final gate: run `just ci` and expect exit 0.
 

@@ -70,10 +70,12 @@ Everything runs in one `begin_read_then_write` transaction, in this order:
    2. A concluded lease (success or terminal) is a database error, because a ready row cannot
       carry one.
    3. `ticket_job_cancelled_in_tx` true returns `JobCancelled` with nothing written (#937).
-   4. Otherwise, transition to `failed` with `attempt + 1`. Then open the ADR 0018 issue with
-      `lease_id: None` and append `ticket.failed_terminal` with the class, the reason
-      `workflow ticket payload could not be decoded before lease acquisition: <detail>`, and
-      `issue_id`. Commit and return `Failed`.
+   4. Otherwise, run the existing pre-lease helpers with `terminal = true`:
+      `transition_pre_lease_failure_ticket` (`attempt + 1`, `Terminal`) and
+      `emit_pre_lease_failure_event`. That opens the ticket-only ADR 0018 issue and appends
+      `ticket.failed_terminal` with the class and the reason
+      `workflow ticket payload could not be decoded before lease acquisition: <detail>`. Commit
+      and return `Failed`.
 5. `failed` (a replay, for example a second executor pass):
    1. Read the latest ticket failure event. None is a database error. A retriable event is a
       database error. A terminal event with another class is `Conflict`.
@@ -91,7 +93,8 @@ The outcome is re-exported beside `PreLeaseFailureOutcome` from `voom_control_pl
    - Two executor passes or processes over the same job, serialized by the writer reservation.
    - Test code calling the writer directly.
 2. Invariants and assets at stake
-   - A well-formed ticket is never failed. Step 3 re-decodes inside the transaction.
+   - A ticket well-formed to the running binary is never failed. Step 3 re-decodes inside the
+     transaction.
    - A ticket is never failed while leased or before it is eligible.
    - A cancelled job's ticket keeps its history.
    - The ticket transition, the issue and the event commit together or not at all.
@@ -102,6 +105,9 @@ The outcome is re-exported beside `PreLeaseFailureOutcome` from `voom_control_pl
    - An older binary that reads an event carrying the new class fails to decode it. This is
      bounded by the additive-only, binary-before-DB contract (ADR 0013); the project is
      pre-release.
+   - A decode failure caused by payload version skew is indistinguishable from corruption and
+     becomes terminal once #957 adopts the writer. This is bounded by the release-process rule
+     that a rollback across a payload change restores the pre-upgrade snapshot (ADR 0013).
    - A failed ticket whose failure predates terminal events reports as corruption on replay.
      It is not reachable: every current `failed` writer emits `ticket.failed_terminal`
      (`cases/execution/leases.rs`, `tickets.rs`).
@@ -116,7 +122,8 @@ The outcome is re-exported beside `PreLeaseFailureOutcome` from `voom_control_pl
 
 ## Success
 
-- Writer outcomes: a mixed scenario fails only the undecodable ticket.
+- Writer outcomes: a mixed scenario fails only the undecodable ticket, and a decodable sibling
+  stays `ready`.
 - It opens exactly one `terminal_failure` issue linked to the ticket only.
 - It appends one `ticket.failed_terminal` event with class `MalformedTicketPayload`.
 - It creates zero leases.
@@ -132,6 +139,7 @@ Unit tests in sibling `_test.rs` files:
 
 - The core taxonomy round-trips.
 - The three store reads, including corrupt link sets.
-- The writer: success, replay, cancellation first, and every refusal and corruption branch.
+- The writer: success, replay and cancellation first, plus each refusal and corruption branch
+  that steps 1–6 name.
 
 Then `just ci`.
