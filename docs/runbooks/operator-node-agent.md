@@ -368,6 +368,41 @@ The agent has no log output and the backstop error names no artifact, so this se
 whole detection path. Keep the candidate set small by not stopping an agent during a large
 commit when that is avoidable.
 
+**An extraction group that can never finish is released as a whole, never member by member.**
+The outputs of one audio extraction share one commit group. `recover-commit` on a member only
+ever finishes the entire group, and `--abort-intent` refuses group members. When `recover-commit`
+on a member keeps returning `CONFLICT` with `extraction recovery requires the entire live
+prepared operation` or `extraction recovery has an unresolved member; no outputs published` —
+for example because the source was retired, its root went inactive or the extraction's claim
+expired — the group holds its members' commit slots until it is abandoned. Stop the node agent
+that owns the group's root first. Then:
+
+1. Look up the group's operation id, dispatch generation and state from any member's artifact
+   handle with a read-only query:
+
+   ```sh
+   sqlite3 -readonly /var/lib/voom/voom.db \
+     "SELECT o.id, o.dispatch_generation, o.state FROM audio_extract_operations o
+      JOIN audio_extract_operation_outputs x ON x.operation_id = o.id
+      WHERE x.artifact_handle_id = <handle>;"
+   ```
+
+2. `voom artifact abandon-extraction-group --operation-id <id> --dispatch-generation <generation>`.
+   On success it aborts every member intent, fails every member commit, retires live staging
+   pins and marks the operation `abandoned`, in one transaction, and lists every member as
+   `failed`. The extraction's operation key cannot be dispatched again afterwards
+   ([ADR 0148](../adr/0148-terminal-abandoned-extraction-operation.md)).
+
+Every refusal changes nothing:
+
+| Error | Meaning | Next step |
+|---|---|---|
+| `NOT_FOUND` naming the operation | no such operation id | re-run the lookup |
+| `CONFLICT` "… is not a prepared or recovery_required group at generation N" | the generation is not current, or the group is not `prepared`/`recovery_required` | re-run the lookup: `abandoned` means it is already done, `committed` means it finished; otherwise retry with the current generation |
+| `CONFLICT` "extraction member intent N is not a receiptless …" | a member is already terminal or carries a node receipt, so it may have touched target bytes | this command never abandons such a group; it stays with `recover-commit` |
+| `CONFLICT` "… staging location epoch changed" | a member's staging file changed since prepare | investigate the staging file; not abandonable as is |
+| `DB_UNREACHABLE` | the catalog contradicts itself (for example an output with no commit) | stop and investigate the named rows; do not edit them to force abandonment |
+
 A signal that arrives while the agent is still retrying activation against an unreachable
 control plane stops it immediately and exits successfully. No child has started at that
 point; if an earlier activation attempt did land, heartbeat expiry reconciles it.
