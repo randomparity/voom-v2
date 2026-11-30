@@ -9,6 +9,7 @@ use voom_events::payload::{
     TicketReadyPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::tickets::{
     NewTicket, PreLeaseFailureTransition, Ticket, TicketState,
 };
@@ -25,10 +26,15 @@ pub(crate) struct MarkReadyTransactionObserver {
     pub(crate) release: tokio::sync::Notify,
 }
 
+/// What `record_pre_lease_ticket_failure` did with a selection failure.
 #[derive(Debug, Clone)]
-pub struct PreLeaseFailureOutcome {
-    pub ticket: Ticket,
-    pub terminal: bool,
+pub enum PreLeaseFailureOutcome {
+    /// The failure consumed an attempt: the ticket is retry-scheduled, or
+    /// terminally failed when `terminal`.
+    Recorded { ticket: Ticket, terminal: bool },
+    /// The ticket's parent job was already cancelled, so nothing was written;
+    /// `ticket` is the unchanged row.
+    JobCancelled { ticket: Ticket },
 }
 
 impl ControlPlane {
@@ -134,7 +140,9 @@ impl ControlPlane {
 
     /// Record a scheduler/selector failure that happened before a lease was
     /// created. Emits a ticket failure event only; lease-side events are
-    /// intentionally absent because no lease exists yet.
+    /// intentionally absent because no lease exists yet. When the ticket's
+    /// parent job is already cancelled, writes nothing and returns
+    /// [`PreLeaseFailureOutcome::JobCancelled`] (issue #937).
     ///
     /// # Errors
     /// Returns `NotFound` for a missing ticket, `Conflict` when the ticket is
@@ -148,8 +156,8 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<PreLeaseFailureOutcome, VoomError> {
         let reason = pre_lease_failure_reason(class)?;
-        // The ticket read and held-lease check below precede the failure
-        // write (ADR 0083).
+        // The ticket read, held-lease check and job-cancellation read below
+        // precede the failure write (ADR 0083).
         let mut tx =
             begin_read_then_write(&self.pool, "tickets: record_pre_lease_ticket_failure").await?;
         let ticket = self
@@ -170,6 +178,9 @@ impl ControlPlane {
                 ticket.next_eligible_at
             )));
         }
+        if self.ticket_job_cancelled_in_tx(&mut tx, &ticket).await? {
+            return Ok(PreLeaseFailureOutcome::JobCancelled { ticket });
+        }
 
         let next_attempt = ticket.attempt.checked_add(1).ok_or_else(|| {
             VoomError::Internal(format!(
@@ -184,7 +195,7 @@ impl ControlPlane {
         self.emit_pre_lease_failure_event(&mut tx, &ticket, terminal, reason, class, now)
             .await?;
         commit_tx(tx).await?;
-        Ok(PreLeaseFailureOutcome { ticket, terminal })
+        Ok(PreLeaseFailureOutcome::Recorded { ticket, terminal })
     }
 
     async fn transition_pre_lease_failure_ticket(
@@ -269,6 +280,31 @@ impl ControlPlane {
 }
 
 impl ControlPlane {
+    /// Whether `ticket`'s parent job is durably cancelled, read in the caller's
+    /// transaction so the answer holds until that transaction ends. A job-less
+    /// ticket has no job to cancel.
+    ///
+    /// # Errors
+    /// Returns a database error when the ticket names a job row that does not
+    /// exist (`tickets.job_id` is a foreign key, so that is corrupt storage),
+    /// and propagates read errors.
+    pub(crate) async fn ticket_job_cancelled_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        ticket: &Ticket,
+    ) -> Result<bool, VoomError> {
+        let Some(job_id) = ticket.job_id else {
+            return Ok(false);
+        };
+        let job = self.jobs.get_in_tx(tx, job_id).await?.ok_or_else(|| {
+            VoomError::database(format!(
+                "ticket {} references missing job {job_id}",
+                ticket.id
+            ))
+        })?;
+        Ok(job.state == JobState::Cancelled)
+    }
+
     async fn require_no_held_lease(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,

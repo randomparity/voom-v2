@@ -89,6 +89,10 @@ pub struct WorkflowExecutorOptions {
     pub(crate) capacity_deferred_sync: Option<CapacityDeferredTestSync>,
     #[cfg(test)]
     pub(crate) node_local_settle_sync: Option<NodeLocalSettleTestSync>,
+    /// Holds `try_spawn_dispatch` between a selection failure and its record
+    /// call, so a test can commit a job cancellation in that window (#937).
+    #[cfg(test)]
+    pub(crate) pre_lease_record_sync: Option<CapacityDeferredTestSync>,
 }
 
 #[cfg(test)]
@@ -137,6 +141,7 @@ impl WorkflowExecutorOptions {
             chaos: WorkflowChaosOptions::default(),
             capacity_deferred_sync: None,
             node_local_settle_sync: None,
+            pre_lease_record_sync: None,
         }
     }
 }
@@ -250,6 +255,7 @@ struct DispatchReadyOutcome {
     capacity_deferred: bool,
     accelerator_unavailable: HashSet<String>,
     recovered_accelerators: HashSet<String>,
+    job_cancelled: bool,
 }
 
 fn no_dispatchable_work(job_id: JobId) -> VoomError {
@@ -445,6 +451,29 @@ impl RunLoopState {
         self.drain_active(executor, &drain_invocation).await;
         let source = self.take_fatal_error().unwrap_or(source);
         self.fail_job(&executor.control_plane, invocation.job_id, source, started)
+            .await
+    }
+
+    /// End a run whose job was cancelled before a selection failure was
+    /// recorded (#937). In-flight dispatches are drained rather than dropped so
+    /// they finish and settle their own leases; the job is already cancelled,
+    /// so it is not failed.
+    async fn finish_cancelled_after_drain(
+        &mut self,
+        executor: &WorkflowExecutor,
+        invocation: &RunInvocation<'_>,
+        started: Instant,
+    ) -> WorkflowRunError {
+        let drain_invocation = RunInvocation {
+            failure_mode: RunFailureMode::ContinueIndependent,
+            ..*invocation
+        };
+        self.drain_active(executor, &drain_invocation).await;
+        let source = VoomError::UserCancellation(format!(
+            "workflow {} cancelled before a scheduler selection failure was recorded",
+            invocation.job_id
+        ));
+        self.finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
             .await
     }
 
@@ -652,6 +681,10 @@ impl WorkflowExecutor {
                     }
                     Ok(SpawnOutcome::AcceleratorUnavailable(hardware_tokens)) => {
                         outcome.accelerator_unavailable.extend(hardware_tokens);
+                    }
+                    Ok(SpawnOutcome::JobCancelled) => {
+                        outcome.job_cancelled = true;
+                        return outcome;
                     }
                     Ok(SpawnOutcome::NodeLocalDispatched) => {
                         // Externally owned execution (ADR 0075): the ticket
@@ -1281,6 +1314,11 @@ impl WorkflowExecutor {
             }
 
             let dispatch = self.dispatch_ready_tickets(state, invocation).await;
+            if dispatch.job_cancelled {
+                return Err(state
+                    .finish_cancelled_after_drain(self, invocation, started)
+                    .await);
+            }
             state.update_accelerator_waits(&dispatch);
             if let Some(hardware_token) = state
                 .timed_out_accelerator(self.options.queue.accelerator_unavailable_timeout)

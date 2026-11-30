@@ -21,6 +21,7 @@ use voom_worker_protocol::{
     vaapi_hardware_token,
 };
 
+use crate::cases::execution::tickets::PreLeaseFailureOutcome;
 use crate::video_hardware::{candidate_accelerator_descriptor, historical_accelerator_descriptor};
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::selector_failure_class;
@@ -48,6 +49,9 @@ pub(super) enum SpawnOutcome {
     /// agent acquires it through the remote-lease flow, and the run loop waits
     /// for that externally owned progress.
     NodeLocalDispatched,
+    /// The ticket's parent job was cancelled before its selection failure was
+    /// recorded, so the failure was not recorded and the run must stop.
+    JobCancelled,
 }
 
 struct DispatchTask {
@@ -154,20 +158,9 @@ impl WorkflowExecutor {
                 {
                     return Ok(SpawnOutcome::CapacityDeferred);
                 }
-                let class = selector_failure_class(&source)?;
-                let outcome = self
-                    .control_plane
-                    .record_pre_lease_ticket_failure(
-                        ticket.id,
-                        class,
-                        self.control_plane.clock().now(),
-                    )
-                    .await?;
-                state.summary.failure_count += u64::from(outcome.terminal);
-                if outcome.terminal {
-                    return Ok(SpawnOutcome::PreLeaseTerminal(source));
-                }
-                return Ok(SpawnOutcome::PreLeaseRetriable);
+                return self
+                    .record_selection_failure(state, ticket.id, source)
+                    .await;
             }
         };
         let selected_assignment = assignments.get(&worker_id);
@@ -222,6 +215,35 @@ impl WorkflowExecutor {
         };
         self.start_dispatch(state, ticket, workflow_payload, runtime, identity);
         Ok(SpawnOutcome::Spawned(recovery_tokens))
+    }
+
+    /// Record a worker-selection failure on its still-unleased ticket and map
+    /// the writer's outcome. A job cancelled before the record (#937) writes
+    /// nothing and stops the run instead of counting a failure.
+    async fn record_selection_failure(
+        &self,
+        state: &mut RunLoopState,
+        ticket_id: TicketId,
+        source: VoomError,
+    ) -> Result<SpawnOutcome, VoomError> {
+        let class = selector_failure_class(&source)?;
+        #[cfg(test)]
+        if let Some(sync) = &self.options.pre_lease_record_sync {
+            sync.observed.notify_one();
+            sync.resume.notified().await;
+        }
+        let outcome = self
+            .control_plane
+            .record_pre_lease_ticket_failure(ticket_id, class, self.control_plane.clock().now())
+            .await?;
+        let PreLeaseFailureOutcome::Recorded { terminal, .. } = outcome else {
+            return Ok(SpawnOutcome::JobCancelled);
+        };
+        state.summary.failure_count += u64::from(terminal);
+        if terminal {
+            return Ok(SpawnOutcome::PreLeaseTerminal(source));
+        }
+        Ok(SpawnOutcome::PreLeaseRetriable)
     }
 
     /// Poll the node-locally dispatched media tickets (ADR 0075) and settle
