@@ -50,7 +50,7 @@ pub(super) enum SpawnOutcome {
     /// agent acquires it through the remote-lease flow, and the run loop waits
     /// for that externally owned progress.
     NodeLocalDispatched,
-    /// The ticket's parent job was cancelled before its selection failure was
+    /// The ticket's parent job was cancelled before its pre-lease failure was
     /// recorded, so the failure was not recorded and the run must stop.
     JobCancelled,
 }
