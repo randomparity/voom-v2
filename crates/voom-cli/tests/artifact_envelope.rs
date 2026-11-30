@@ -990,13 +990,13 @@ fn artifact_abort_intent_out_of_range_is_bad_args_before_database_open() {
 }
 
 /// Two receiptless `pending` member commits of one source, in ordinal order.
-struct StrandedGroup {
+struct GroupMembers {
     handles: Vec<i64>,
     intents: Vec<i64>,
     records: Vec<i64>,
 }
 
-async fn prepare_group(seeded: &Seeded, dir: &Path) -> StrandedGroup {
+async fn prepare_group(seeded: &Seeded, dir: &Path) -> GroupMembers {
     let pool = voom_store::connect(&seeded.url).await.unwrap();
     let mut members: Vec<(ArtifactFixture, i64, i64, i64)> = Vec::new();
     for name in ["member0", "member1"] {
@@ -1010,7 +1010,7 @@ async fn prepare_group(seeded: &Seeded, dir: &Path) -> StrandedGroup {
         set_location_retired(&pool, hidden, None).await;
         members.push((artifact, intent, record, pin));
     }
-    StrandedGroup {
+    GroupMembers {
         handles: members
             .iter()
             .map(|member| i64::try_from(member.0.artifact_handle_id).unwrap())
@@ -1022,7 +1022,7 @@ async fn prepare_group(seeded: &Seeded, dir: &Path) -> StrandedGroup {
 
 /// Bind the members to extraction operation 900, `prepared` at dispatch
 /// generation 2 under a live claim, as an extraction worker would (#959 fixture).
-async fn bind_group(seeded: &Seeded, group: &StrandedGroup) {
+async fn bind_group(seeded: &Seeded, group: &GroupMembers) {
     let pool = voom_store::connect(&seeded.url).await.unwrap();
     let source = i64::try_from(seeded.source.file_version_id.0).unwrap();
     sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
@@ -1108,7 +1108,7 @@ async fn prepare_without_driver(
 }
 
 /// (intent states, record states, operation state) for the group, in ordinal order.
-async fn group_states(url: &str, group: &StrandedGroup) -> (Vec<String>, Vec<String>, String) {
+async fn group_states(url: &str, group: &GroupMembers) -> (Vec<String>, Vec<String>, String) {
     let pool = voom_store::connect(url).await.unwrap();
     let mut intents = Vec::new();
     let mut records = Vec::new();
