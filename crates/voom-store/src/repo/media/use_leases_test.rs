@@ -217,6 +217,95 @@ async fn acquire_against_retired_asset_is_conflict() {
     assert!(matches!(err, VoomError::Conflict(_)), "got {err:?}");
 }
 
+/// Latest instant the timestamp type can represent.
+fn latest_instant() -> time::OffsetDateTime {
+    time::PrimitiveDateTime::MAX.assume_utc()
+}
+
+fn playback_lease(asset: FileAssetId, ttl: Duration) -> NewUseLease {
+    NewUseLease {
+        kind: UseLeaseKind::Playback,
+        scope: LeaseScope::Asset(asset),
+        issuer_kind: IssuerKind::User,
+        issuer_ref: "alice".to_owned(),
+        blocking_mode: BlockingMode::Blocking,
+        ttl: Some(ttl),
+        acquired_at: T0,
+    }
+}
+
+#[tokio::test]
+async fn acquire_with_unrepresentable_expiry_errors_without_writing() {
+    let (pool, _tmp, asset) = pool_with_asset().await;
+    let repo = SqliteUseLeaseRepo::new(pool.clone());
+
+    let error = repo
+        .acquire(playback_lease(
+            asset,
+            latest_instant() - T0 + Duration::nanoseconds(1),
+        ))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM asset_use_leases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn acquire_with_expiry_at_latest_instant_succeeds() {
+    let (pool, _tmp, asset) = pool_with_asset().await;
+    let repo = SqliteUseLeaseRepo::new(pool);
+
+    let lease = repo
+        .acquire(playback_lease(asset, latest_instant() - T0))
+        .await
+        .unwrap();
+
+    assert_eq!(lease.expires_at, Some(latest_instant()));
+}
+
+#[tokio::test]
+async fn heartbeat_with_unrepresentable_expiry_errors_without_writing() {
+    let (pool, _tmp, asset) = pool_with_asset().await;
+    let repo = SqliteUseLeaseRepo::new(pool);
+    let lease = repo
+        .acquire(playback_lease(asset, Duration::seconds(60)))
+        .await
+        .unwrap();
+
+    let error = repo
+        .heartbeat(lease.id, latest_instant())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let persisted = repo.get(lease.id).await.unwrap().unwrap();
+    assert_eq!(persisted.expires_at, lease.expires_at);
+    assert_eq!(persisted.last_heartbeat_at, lease.last_heartbeat_at);
+    assert_eq!(persisted.epoch, lease.epoch);
+}
+
+#[tokio::test]
+async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
+    let (pool, _tmp, asset) = pool_with_asset().await;
+    let repo = SqliteUseLeaseRepo::new(pool);
+    let lease = repo
+        .acquire(playback_lease(asset, Duration::seconds(60)))
+        .await
+        .unwrap();
+
+    let beat = repo
+        .heartbeat(lease.id, latest_instant() - Duration::seconds(60))
+        .await
+        .unwrap();
+
+    assert_eq!(beat.expires_at, Some(latest_instant()));
+}
+
 // --- Task 7: heartbeat ---
 
 #[tokio::test]

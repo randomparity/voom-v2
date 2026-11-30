@@ -16,7 +16,9 @@ use voom_core::{BundleId, FileAssetId, FileLocationId, FileVersionId, UseLeaseId
 use super::Repository;
 use super::artifact_commit_intents::consult_artifact_intent_lock_in_tx;
 use super::commit_safety_gate::consult_pending_commit_lock_in_tx;
-use super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
+use super::common::{
+    checked_expiry, i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64,
+};
 use crate::tx::{begin_read_then_write, begin_write_first};
 
 // ============================================================================
@@ -679,7 +681,7 @@ impl SqliteUseLeaseRepo {
         })?;
         let anchor = existing.last_heartbeat_at.unwrap_or(existing.acquired_at);
         let ttl = original_expires - anchor;
-        let new_expires = now + ttl;
+        let new_expires = checked_expiry(now, ttl, "use-lease heartbeat")?;
 
         let new_expires_iso = iso8601(new_expires)?;
         let now_iso = iso8601(now)?;
@@ -1045,10 +1047,11 @@ async fn insert_use_lease_in_tx(
     let is_manual = matches!(input.kind, UseLeaseKind::ManualLock);
     let (sa, sb, sv, sl) = scope_bind_columns(input.scope)?;
     let acquired_iso = iso8601(input.acquired_at)?;
-    let expires_iso = input
+    let expires_at = input
         .ttl
-        .map(|ttl| iso8601(input.acquired_at + ttl))
+        .map(|ttl| checked_expiry(input.acquired_at, ttl, "use-lease acquire"))
         .transpose()?;
+    let expires_iso = expires_at.map(iso8601).transpose()?;
     let ttl_bound_int: i64 = i64::from(!is_manual);
     let res = sqlx::query(
         "INSERT INTO asset_use_leases ( \
@@ -1083,7 +1086,7 @@ async fn insert_use_lease_in_tx(
         blocking_mode: input.blocking_mode,
         ttl_bound: !is_manual,
         acquired_at: input.acquired_at,
-        expires_at: input.ttl.map(|ttl| input.acquired_at + ttl),
+        expires_at,
         last_heartbeat_at: None,
         release_reason: None,
         released_at: None,
