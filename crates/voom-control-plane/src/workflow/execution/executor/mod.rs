@@ -634,7 +634,11 @@ impl WorkflowExecutor {
         let max_in_flight = invocation.plan.concurrency.max_in_flight_dispatches;
         while state.has_dispatch_capacity(max_in_flight) {
             let tickets = match self
-                .ready_workflow_tickets(invocation.job_id, invocation.workflow_id)
+                .ready_workflow_tickets(
+                    invocation.job_id,
+                    invocation.workflow_id,
+                    &state.node_local_outstanding,
+                )
                 .await
             {
                 Ok(tickets) if tickets.is_empty() => break,
@@ -646,6 +650,7 @@ impl WorkflowExecutor {
                 }
             };
             let mut batch_made_progress = false;
+            let mut batch_held_new_work = false;
             for ticket in tickets {
                 if !state.has_dispatch_capacity(max_in_flight) {
                     break;
@@ -693,11 +698,14 @@ impl WorkflowExecutor {
                         // counting it would hot-spin the ready query. The run
                         // loop settles the ticket through
                         // `settle_node_local_completions`; `try_spawn_dispatch`
-                        // has already recorded it as outstanding.
+                        // has already recorded it as outstanding. A page that
+                        // only holds work still pages on, because the next
+                        // read skips it (#957).
+                        batch_held_new_work = true;
                     }
                 }
             }
-            if state.has_fatal_error() || !batch_made_progress {
+            if state.has_fatal_error() || !(batch_made_progress || batch_held_new_work) {
                 break;
             }
         }

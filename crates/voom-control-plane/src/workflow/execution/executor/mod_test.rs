@@ -64,7 +64,7 @@ async fn offset_eligibility_executor_waits_and_dispatches_at_the_deadline() {
         .await
         .unwrap();
     let ticket = executor
-        .ready_workflow_tickets(job_id, &workflow_id)
+        .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
         .await
         .unwrap()
         .pop()
@@ -1972,6 +1972,47 @@ async fn all_undecodable_batch_terminates_in_both_modes() {
     }
 }
 
+/// #957: node-local tickets stay `ready` while their owner's agent works, so a
+/// full page of them used to end the pass and hide every row behind it. An
+/// undecodable media row hidden there also fails every remote acquire, which
+/// stops the agents that would drain the page. One pass must reach it.
+#[tokio::test]
+async fn held_node_local_page_cannot_hide_an_undecodable_ticket() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}-hidden", job_id.0);
+    let held = fixture
+        .seed_node_local_ready_ticket(job_id, &workflow_id, 1)
+        .await;
+    let bad = fixture
+        .seed_malformed_ready_ticket(job_id, "hidden", 0)
+        .await;
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.queue.ready_batch_size = 1;
+    let executor = fixture.executor_with_options(options);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        executor.dispatch_ready_tickets(&mut state, &invocation),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fixture.ticket_state(bad.id).await, "failed");
+    assert!(state.node_local_outstanding.contains_key(&held));
+    assert_eq!(
+        state.isolated_error.map(|error| error.error_code()),
+        Some(ErrorCode::MalformedTicketPayload)
+    );
+}
+
 /// #957 with #937: a cancellation committed before the lease-free failure is
 /// written wins. The undecodable row keeps its history exactly as found and
 /// the run stops as a user cancellation.
@@ -3582,6 +3623,66 @@ impl ExecutorFixture {
         self.cp.tickets.get(ticket.id).await.unwrap().unwrap()
     }
 
+    /// A ready ticket carrying the ADR 0075 `media_dispatch` envelope, which
+    /// the bundled executor hands to its storage owner's agent and never leases.
+    async fn seed_node_local_ready_ticket(
+        &self,
+        job_id: JobId,
+        workflow_id: &str,
+        priority: i64,
+    ) -> TicketId {
+        let operation = OperationKind::TranscodeVideo;
+        let mut rendered_payload = json!({
+            "operation": operation_name(operation),
+            "branch_id": "root",
+            "duration_ms": 10_u64,
+            "progress_interval_ms": 1_u64,
+            "media_dispatch": {"operation": "transcode_video"},
+        });
+        rendered_payload["source_storage_root_id"] = json!(3_u64);
+        rendered_payload["source_location_id"] = json!(7_u64);
+        rendered_payload["destination_storage_root_id"] = json!(3_u64);
+        let source = TicketStorageSource::Location {
+            storage_root_id: StorageRootId(3),
+            file_location_id: FileLocationId(7),
+        };
+        let payload = WorkflowTicketPayload {
+            workflow_id: workflow_id.to_owned(),
+            plan_id: "executor-test-0".to_owned(),
+            node_id: "transcode".to_owned(),
+            branch_id: "root".to_owned(),
+            operation,
+            rendered_payload,
+            timing: EffectiveTiming::for_test(10, 1),
+            source_file: None,
+            declared_artifact_access: declaration_for(
+                operation,
+                Some(&source),
+                Some(StorageRootId(3)),
+            )
+            .unwrap(),
+        }
+        .to_ticket_payload()
+        .unwrap();
+        let ticket = self
+            .cp
+            .create_ticket(NewTicket {
+                job_id: Some(job_id),
+                kind: workflow_ticket_op(operation),
+                priority,
+                payload,
+                max_attempts: 1,
+                created_at: T0,
+            })
+            .await
+            .unwrap();
+        self.cp
+            .mark_ready_if_unblocked(ticket.id, T0)
+            .await
+            .unwrap();
+        ticket.id
+    }
+
     async fn other_job_ready_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ? AND state = 'ready'")
             .bind(i64::try_from(self.other_job_id.unwrap().0).unwrap())
@@ -3734,7 +3835,7 @@ impl ExecutorFixture {
             .await
             .unwrap();
         let tickets = executor
-            .ready_workflow_tickets(job_id, &workflow_id)
+            .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
             .await
             .unwrap();
         assert_eq!(tickets.len(), 1);
@@ -4629,7 +4730,7 @@ async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_
         .unwrap();
 
     let tickets = executor
-        .ready_workflow_tickets(job_id, &workflow_id)
+        .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
         .await
         .unwrap();
     assert_eq!(tickets.len(), 1);

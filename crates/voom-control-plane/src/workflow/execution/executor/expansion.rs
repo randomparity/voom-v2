@@ -2,9 +2,9 @@
 //! node ids, ticket existence, ready tickets, finished check) that drive the
 //! run loop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use voom_core::{JobId, TicketId, VoomError};
+use voom_core::{JobId, OperationKind, TicketId, VoomError};
 use voom_store::repo::execution::tickets::Ticket;
 
 use crate::cases::commit_tx;
@@ -139,21 +139,30 @@ impl WorkflowExecutor {
         Ok(exists)
     }
 
+    /// Read the next page of eligible ready tickets, skipping the ones in
+    /// `held`: tickets handed to their storage owner (ADR 0075) stay `ready`
+    /// while the agent works, and a page full of them would otherwise hide
+    /// every row behind it (#957).
     pub(super) async fn ready_workflow_tickets(
         &self,
         job_id: JobId,
         workflow_id: &str,
+        held: &HashMap<TicketId, OperationKind>,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let tickets = self
+        let page = self.options.queue.ready_batch_size;
+        let held_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+        let mut tickets = self
             .control_plane
             .tickets
             .ready_workflow_tickets(
                 job_id,
                 workflow_id,
                 self.control_plane.clock().now(),
-                self.options.queue.ready_batch_size,
+                page.saturating_add(held_count),
             )
             .await?;
+        tickets.retain(|ticket| !held.contains_key(&ticket.id));
+        tickets.truncate(usize::try_from(page).unwrap_or(usize::MAX));
         Ok(tickets)
     }
 
