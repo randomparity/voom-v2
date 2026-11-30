@@ -70,8 +70,10 @@ The signature does not change. `input.operation_key` is the base key.
 2. For epoch `0, 1, 2, ...`, take key `base` at epoch 0 and `format!("{base}#abandoned-{epoch}")`
    otherwise:
    - no row → leave the loop and insert at this key;
-   - a row → `require_exact_replay` against the request, with the key in the error. A row
-     that is not `abandoned` is returned as today. An `abandoned` row moves to the next epoch.
+   - an `abandoned` row → move to the next epoch without comparing descriptors. The row is
+     history, and fields outside the key hash (bundle role, stream index, output id) may
+     legitimately change in the re-plan;
+   - any other row → `require_exact_replay` against the request, then return it as today.
    Epoch overflow past `u32::MAX` is `VoomError::Internal`, and it cannot be reached in
    practice.
 3. Before the insert, for each requested `target_path`, read the reserved output that holds it
@@ -123,8 +125,9 @@ The record it returns is therefore never `abandoned`. Admission's non-planned ar
    abandonment releases none.
 4. After an abandonment, `create_planned_in_tx` with the same request plans a new operation at
    `<base>#abandoned-1` with the same targets, and replays it on retry. A second abandonment
-   leads to `#abandoned-2`. A drifted descriptor under an abandoned key is still a `Config`
-   error.
+   leads to `#abandoned-2`. A re-plan whose descriptor differs from the abandoned row only
+   outside the key hash is still planned. A drifted descriptor under a live successor key is
+   still a `Config` error.
 5. A request with a different key over a target held by a live operation returns `CONFLICT`
    that names the path and holder, and inserts nothing. After the holder is abandoned, the
    same request is planned.
@@ -142,5 +145,5 @@ The record it returns is therefore never `abandoned`. Admission's non-planned ar
 | S3 | focused-test | store `abandon_operation_releases_claim_at_exact_generation` (extended), `abandon_operation_refuses_stale_generation_and_ineligible_states` (extended) |
 | S4 | focused-test | store `replanning_an_abandoned_extraction_walks_to_a_fresh_key` |
 | S5 | focused-test | store `reserved_target_is_a_typed_conflict_until_its_holder_is_abandoned` |
-| S6 | focused-test | `artifact_envelope::artifact_abandoned_extraction_can_be_planned_again` |
+| S6 | focused-test | `artifact_envelope::artifact_abandoned_extraction_can_be_planned_again`: abandonment runs through the built binary and planning runs through `create_planned`, the store entry admission calls. No extraction-admission test fixture exists (`publication/audio_test.rs` covers only pure helpers), and admission is unchanged: it reads the key back from the returned record (`publication/audio.rs`, `admit_extraction_in_tx`). |
 | S7, ADR | task-test-not-applicable | prose; no executable consumer reads the runbook or ADR body (`just check-adr-index` checks only the index row) |

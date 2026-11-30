@@ -55,8 +55,9 @@ also stops at the first key whose row is in another state, and exactly replays t
 today. The walk is deterministic, so every retry of the same re-plan reaches the same
 successor. The walk is in the store because the store owns what an abandoned row reserves.
 Admission is unchanged. It never sees an abandoned row, so it never sends the "reconcile
-exact prior generation" text for an abandoned key. Exact replay still applies at each epoch,
-so a descriptor that drifts under a stored key is still a `Config` error.
+exact prior generation" text for an abandoned key. The walk does not compare descriptors with
+an abandoned row, because fields outside the key hash may change in a re-plan. A live row at a
+walked key is still exactly replayed, and a drift under it is still a `Config` error.
 
 **Remaining refusals are typed.** Before it inserts, `create_planned_in_tx` looks up every
 requested target path among reserved outputs. A hit is a `Conflict` that names the path and

@@ -69,7 +69,12 @@ depends on all of them.
 Steps:
 
 1. Create `migrations/0047_abandoned_extraction_target_release.sql`. It holds the spec's five
-   steps. The column list matches migration 0001 lines 1257–1330 exactly, except that the
+   steps in order: `CREATE TEMP TABLE _0047_lineage AS SELECT * FROM
+   audio_extract_output_lineage; DELETE FROM audio_extract_output_lineage;`, the new table and
+   copy, `DROP TABLE audio_extract_operation_outputs; ALTER TABLE
+   audio_extract_operation_outputs_0047_next RENAME TO audio_extract_operation_outputs;`, the
+   partial unique index and the triggers, and finally `INSERT INTO audio_extract_output_lineage
+   SELECT * FROM _0047_lineage; DROP TABLE _0047_lineage;`. The column list matches migration 0001 lines 1257–1330 exactly, except that the
    inline `UNIQUE` on `target_path` is dropped and `target_reserved` is appended. The copy is
    `INSERT INTO ..._0047_next (<25 columns>) SELECT <24 output columns>, CASE operation.state
    WHEN 'abandoned' THEN 0 ELSE 1 END FROM audio_extract_operation_outputs output JOIN
@@ -311,12 +316,20 @@ Steps:
        assert_eq!(third.operation.operation_key, "extract:v1:key#abandoned-2");
        assert_eq!(reserved_targets(&fixture).await, 2);
 
-       // Exact replay still guards every epoch's stored descriptor.
+       // A live successor is still exactly replayed: a drift under it is refused.
        let mut drifted = outputs();
        drifted[0].bundle_role = "external_audio".to_owned();
        let error = fixture.repo.create_planned(fixture.operation(), &drifted, now)
            .await.unwrap_err();
        assert!(matches!(error, VoomError::Config(_)), "{error:?}");
+
+       // An abandoned row is history: a re-plan that changes only fields outside the key
+       // hash walks past it.
+       abandon_planned(&fixture, fixture.operation()).await;
+       let changed = fixture.repo.create_planned(fixture.operation(), &drifted, now)
+           .await.unwrap();
+       assert_eq!(changed.operation.operation_key, "extract:v1:key#abandoned-3");
+       assert_eq!(changed.outputs[0].bundle_role, "external_audio");
    }
 
    #[tokio::test]
@@ -387,8 +400,8 @@ Steps:
            };
            return insert_planned(tx, &planned, outputs, now).await;
        };
-       require_exact_replay(&existing, input, outputs)?;
        if existing.operation.state != AudioExtractOperationState::Abandoned {
+           require_exact_replay(&existing, input, outputs)?;
            return Ok(existing);
        }
        epoch = epoch.checked_add(1).ok_or_else(|| {
