@@ -390,8 +390,9 @@ that owns the group's root first. Then:
 2. `voom artifact abandon-extraction-group --operation-id <id> --dispatch-generation <generation>`.
    On success it aborts every member intent, fails every member commit, retires live staging
    pins and marks the operation `abandoned`, in one transaction, and lists every member as
-   `failed`. The extraction's operation key cannot be dispatched again afterwards
-   ([ADR 0148](../adr/0148-terminal-abandoned-extraction-operation.md)).
+   `failed`. The abandoned operation releases its output target paths, so a later re-plan of
+   the same extraction is admitted as a new operation under a fresh key
+   ([ADR 0150](../adr/0150-reextract-after-abandoned-extraction.md)).
 
 Every refusal changes nothing:
 
