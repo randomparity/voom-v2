@@ -310,6 +310,73 @@ impl SqliteIssueRepo {
     }
 }
 
+/// Typed provenance of a ticket's `terminal_failure` issue: the issue and the
+/// lease it is linked to, if the failure happened under one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalFailureProvenance {
+    pub issue_id: IssueId,
+    pub lease_id: Option<LeaseId>,
+}
+
+impl SqliteIssueRepo {
+    /// Read the `terminal_failure` issue opened for `ticket_id` and its typed
+    /// links. `None` means no such issue exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::Database`] when the query fails or the links are
+    /// not what `open_terminal_failure_in_tx` writes: exactly one `ticket`
+    /// link naming this ticket, at most one `lease` link, and nothing else.
+    pub async fn terminal_failure_provenance_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        ticket_id: TicketId,
+    ) -> Result<Option<TerminalFailureProvenance>, VoomError> {
+        let Some(issue_id) =
+            select_terminal_failure_id(tx, &terminal_failure_dedupe_key(ticket_id)).await?
+        else {
+            return Ok(None);
+        };
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT link_type, target_type, target_id FROM issue_links \
+             WHERE issue_id = ? ORDER BY id",
+        )
+        .bind(i64_from_u64(
+            issue_id.0,
+            concat!(module_path!(), ": ", stringify!(issue_id.0)),
+        )?)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| VoomError::database_context("terminal_failure issue links", e))?;
+        let corrupt = || {
+            VoomError::database(format!(
+                "terminal_failure issue {issue_id} for ticket {ticket_id} has links {rows:?}"
+            ))
+        };
+        let mut tickets = Vec::new();
+        let mut leases = Vec::new();
+        for (link_type, target_type, target_id) in &rows {
+            let target = u64_from_i64(*target_id, concat!(module_path!(), ": target_id"))?;
+            match (link_type.as_str(), target_type.as_str()) {
+                ("ticket", "ticket") => tickets.push(target),
+                ("lease", "lease") => leases.push(LeaseId(target)),
+                _ => return Err(corrupt()),
+            }
+        }
+        match (tickets.as_slice(), leases.as_slice()) {
+            ([ticket], []) if *ticket == ticket_id.0 => Ok(Some(TerminalFailureProvenance {
+                issue_id,
+                lease_id: None,
+            })),
+            ([ticket], [lease]) if *ticket == ticket_id.0 => Ok(Some(TerminalFailureProvenance {
+                issue_id,
+                lease_id: Some(*lease),
+            })),
+            _ => Err(corrupt()),
+        }
+    }
+}
+
 fn terminal_failure_dedupe_key(ticket_id: TicketId) -> String {
     format!("terminal_failure:ticket:{}", ticket_id.0)
 }

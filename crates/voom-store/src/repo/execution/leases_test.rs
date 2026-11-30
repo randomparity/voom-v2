@@ -2466,3 +2466,68 @@ async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
 
     assert_eq!(beat.expires_at, latest_instant());
 }
+
+async fn insert_released_lease(
+    pool: &sqlx::SqlitePool,
+    ticket_id: TicketId,
+    worker_id: WorkerId,
+    state: &str,
+    reason: &str,
+) -> LeaseId {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO leases (ticket_id, worker_id, state, acquired_at, expires_at, \
+         last_heartbeat_at, ttl_seconds, release_reason, released_at) \
+         VALUES (?, ?, ?, '1970-01-01T00:00:00Z', '1970-01-01T00:01:00Z', \
+                 '1970-01-01T00:00:00Z', 60, ?, '1970-01-01T00:00:30Z') RETURNING id",
+    )
+    .bind(i64::try_from(ticket_id.0).unwrap())
+    .bind(i64::try_from(worker_id.0).unwrap())
+    .bind(state)
+    .bind(reason)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    LeaseId(u64::try_from(id).unwrap())
+}
+
+/// A ready ticket can legitimately carry retry, expiry and force-release
+/// history; only a success or terminal lease contradicts it (#956), so the
+/// read must report exactly those and ignore the rest.
+#[tokio::test]
+async fn concluded_lease_reports_success_or_terminal_history_only() {
+    let (pool, _tickets, _workers, lrepo, ticket_id, worker_id, _tmp) = setup().await;
+    insert_released_lease(&pool, ticket_id, worker_id, "released", "failed_retriable").await;
+    insert_released_lease(&pool, ticket_id, worker_id, "expired", "issuer_lost").await;
+    insert_released_lease(
+        &pool,
+        ticket_id,
+        worker_id,
+        "force_released",
+        "force_released",
+    )
+    .await;
+
+    let mut tx = pool.begin().await.unwrap();
+    let none = lrepo
+        .concluded_lease_for_ticket_in_tx(&mut tx, ticket_id)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(none, None);
+
+    let terminal =
+        insert_released_lease(&pool, ticket_id, worker_id, "released", "failed_terminal").await;
+    insert_released_lease(&pool, ticket_id, worker_id, "released", "released").await;
+    let mut tx = pool.begin().await.unwrap();
+    let found = lrepo
+        .concluded_lease_for_ticket_in_tx(&mut tx, ticket_id)
+        .await
+        .unwrap();
+    let other = lrepo
+        .concluded_lease_for_ticket_in_tx(&mut tx, TicketId(ticket_id.0 + 1))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(found, Some((terminal, ReleaseReason::FailedTerminal)));
+    assert_eq!(other, None);
+}

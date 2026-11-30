@@ -76,37 +76,58 @@ impl SqliteEventRepo {
         &self,
         ticket_id: TicketId,
     ) -> Result<Option<EventEnvelope>, VoomError> {
-        let row = sqlx::query(
-            "SELECT event_id, occurred_at, kind, subject_type, subject_id, trace_id, payload \
+        latest_ticket_failure_with(&self.pool, ticket_id).await
+    }
+
+    /// [`Self::latest_ticket_failure`] read in the caller's transaction, so it
+    /// sees that transaction's own writes and holds until it ends.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::latest_ticket_failure`].
+    pub async fn latest_ticket_failure_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        ticket_id: TicketId,
+    ) -> Result<Option<EventEnvelope>, VoomError> {
+        latest_ticket_failure_with(&mut **tx, ticket_id).await
+    }
+}
+
+async fn latest_ticket_failure_with<'e, E: sqlx::SqliteExecutor<'e>>(
+    executor: E,
+    ticket_id: TicketId,
+) -> Result<Option<EventEnvelope>, VoomError> {
+    let row = sqlx::query(
+        "SELECT event_id, occurred_at, kind, subject_type, subject_id, trace_id, payload \
              FROM events \
              WHERE kind IN ('ticket.failed_terminal', 'ticket.failed_retriable') \
                AND subject_type = 'ticket' \
                AND subject_id = ? \
              ORDER BY event_id DESC LIMIT 1",
-        )
-        .bind(i64_from_u64(
-            ticket_id.0,
-            concat!(module_path!(), ": ", stringify!(ticket_id.0)),
-        )?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("latest ticket failure event", e))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let event_id = event_row_id(&row)?;
-        let payload: String = row.try_get("payload").map_err(|error| {
-            VoomError::Internal(format!(
-                "workflow failure event {event_id} payload: {error}"
-            ))
-        })?;
-        let event = row_to_event(&row).map_err(|error| {
-            VoomError::Internal(format!(
-                "workflow failure event {event_id}: {error}; payload: {payload}"
-            ))
-        })?;
-        Ok(event.map(|event| event.envelope))
-    }
+    )
+    .bind(i64_from_u64(
+        ticket_id.0,
+        concat!(module_path!(), ": ", stringify!(ticket_id.0)),
+    )?)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| VoomError::database_context("latest ticket failure event", e))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let event_id = event_row_id(&row)?;
+    let payload: String = row.try_get("payload").map_err(|error| {
+        VoomError::Internal(format!(
+            "workflow failure event {event_id} payload: {error}"
+        ))
+    })?;
+    let event = row_to_event(&row).map_err(|error| {
+        VoomError::Internal(format!(
+            "workflow failure event {event_id}: {error}; payload: {payload}"
+        ))
+    })?;
+    Ok(event.map(|event| event.envelope))
 }
 
 impl Repository for SqliteEventRepo {}
