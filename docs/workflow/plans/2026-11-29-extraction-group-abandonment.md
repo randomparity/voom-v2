@@ -109,7 +109,8 @@ error until step 3, then the named assertion):
 - S3 Mode: focused-test. `abandon_extraction_group_refuses_any_member_receipt` over `applying`,
   `applied` and a supplemental `outcome_unknown`.
 - S4 Mode: focused-test. `abandon_extraction_group_reports_contradiction_before_receipt_refusal`:
-  member 0 `applying`, member 1 retired pin without an epoch advance → `DbUnreachable`.
+  member 0 `applying`; member 1 either a retired pin without an epoch advance, or `authorized`
+  with `intent_epoch = 2` and no receipt → `DbUnreachable` in both cases.
 - S5 Mode: focused-test. `abandon_extraction_group_rejects_corrupt_membership`: unbound output,
   and member 1 receipt nulled after `applying` (epoch 2 while `authorized`) → `DbUnreachable`.
 - S6 Mode: focused-test. `abandon_extraction_group_rolls_back_when_a_later_member_fails`: a
@@ -157,10 +158,26 @@ async fn stranded_group(cp: &ControlPlane, dir: &Path, state: &str) -> StrandedG
 }
 ```
 
-   The commented row list is executed with the literal `INSERT` statements of
-   `bind_extraction_member` and `bind_synthesis_producer` (ids 900 and 902), changing only the
-   ids, the operation's `state`, `dispatch_generation = 2`, claim columns
-   `(902, 'group-claim', '9999-01-01T00:00:00Z')`, and binding each output to its member.
+   The commented rows are literal SQL. Reuse `bind_extraction_member`'s first three
+   `media_works` / `media_variants` / `asset_bundles` statements and its `media_snapshots`
+   statement unchanged (id 900), and `bind_synthesis_producer`'s `workers` / `jobs` / `tickets` /
+   `leases` statement with every `901` replaced by `902`. Then:
+
+```sql
+INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id,
+  source_bundle_id, source_media_snapshot_id, state, dispatch_generation, claim_lease_id,
+  claim_token, claim_expires_at, recovery_failure_class, recovery_error_code, recovery_message,
+  created_at)
+VALUES (900, 'abandon-group', ?1, 900, 900, ?2, 2, 902, 'group-claim', '9999-01-01T00:00:00Z',
+  ?3, ?3, ?3, '1970-01-01T00:00:00Z');
+-- ?1 source version, ?2 state, ?3 'commit_failure' for recovery_required else NULL
+INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id,
+  source_provider_stream_index, bundle_role, target_path, artifact_handle_id,
+  artifact_location_id, verification_id, commit_record_id)
+VALUES (900, ?1, 'audio-' || ?1, ?1, 'external_audio', ?2, ?3, ?4, ?5, ?6);
+-- once per member: ordinal, record target_path, handle, artifact location, verification, record
+```
+
    Add `async fn operation_state(cp) -> (String, Option<i64>)` reading `state, claim_lease_id`
    for id 900.
 2. Write the six tests named above. S1 authorizes member 0 through `simulated_node` /
@@ -255,6 +272,7 @@ pub(super) async fn abandon_extraction_group(
         if scope.location.retired_at.is_some() {
             guard_retired_staging_in_tx(&mut tx, &intent, &scope.prepared_address).await?;
         }
+        require_pre_journal_epoch(&intent)?;
         members.push((intent, scope));
     }
     for (intent, scope) in &members {
@@ -289,32 +307,46 @@ pub(super) async fn abandon_extraction_group(
     })
 }
 
+/// A receiptless live intent sits at its pre-journal epoch: authorize and group
+/// recovery marking each bump it once. A later epoch contradicts a lost receipt.
+fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomError> {
+    let expected = match intent.state {
+        ArtifactCommitIntentState::Pending => 0,
+        ArtifactCommitIntentState::Authorized => 1,
+        ArtifactCommitIntentState::RecoveryRequired => 2,
+        ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted => return Ok(()),
+    };
+    if intent.receipt.is_none()
+        && intent.supplemental_receipt.is_none()
+        && intent.intent_epoch != expected
+    {
+        return Err(VoomError::database(format!(
+            "receiptless extraction intent {} has epoch {} instead of {expected}",
+            intent.id, intent.intent_epoch
+        )));
+    }
+    Ok(())
+}
+
 /// ADR 0139 eligibility for one group member. Group recovery marks a receiptless
-/// authorized member `recovery_required`, so that state is eligible at epoch 2.
+/// authorized member `recovery_required`, so that state is eligible.
 fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
 ) -> Result<(), VoomError> {
-    let pre_journal_epoch = match intent.state {
-        ArtifactCommitIntentState::Pending => Some(0),
-        ArtifactCommitIntentState::Authorized => Some(1),
-        ArtifactCommitIntentState::RecoveryRequired => Some(2),
-        ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted => None,
-    };
-    let Some(pre_journal_epoch) = pre_journal_epoch.filter(|_| {
-        matches!(scope.record.state, ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired)
-            && intent.receipt.is_none()
-            && intent.supplemental_receipt.is_none()
-    }) else {
+    if !matches!(scope.record.state, ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired)
+        || !matches!(
+            intent.state,
+            ArtifactCommitIntentState::Pending
+                | ArtifactCommitIntentState::Authorized
+                | ArtifactCommitIntentState::RecoveryRequired
+        )
+        || intent.receipt.is_some()
+        || intent.supplemental_receipt.is_some()
+    {
         return Err(VoomError::Conflict(format!(
             "extraction member intent {} is not a receiptless pending, authorized or \
              recovery_required commit", intent.id
-        )));
-    };
-    if intent.intent_epoch != pre_journal_epoch {
-        return Err(VoomError::database(format!(
-            "receiptless extraction intent {} has epoch {} instead of {pre_journal_epoch}",
-            intent.id, intent.intent_epoch
         )));
     }
     if scope.location.retired_at.is_none() && scope.location.epoch != intent.staging_location_epoch {

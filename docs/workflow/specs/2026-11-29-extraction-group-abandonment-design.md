@@ -42,13 +42,13 @@ Steps, in this order. A step's error drops the transaction, so nothing before it
    `read_receiptless_scope_in_tx` (ADR 0139: record/intent identity, prepared staging address,
    proof, retired-epoch advance, observation time, unique consistent extraction binding); a
    member record whose source version differs from the operation's → database error; a retired
-   pin → `guard_retired_staging_in_tx` (live replacement → database error).
+   pin → `guard_retired_staging_in_tx` (live replacement → database error); a receiptless intent
+   in `pending`, `authorized` or `recovery_required` whose epoch is not its pre-journal value —
+   0, 1 and 2 (authorize and group recovery marking each bump it once) → database error.
 3. **Eligibility (every member, ordinal order).** The record must be `pending` or
    `recovery_required`, the intent `pending`, `authorized` or `recovery_required`, and both
-   receipt columns NULL; otherwise `Conflict`. Then the intent epoch must equal its pre-journal
-   value — `pending` 0, `authorized` 1, receiptless `recovery_required` 2 (authorize and group
-   recovery marking each bump it once) — otherwise a database error. A live pin whose epoch
-   differs from the intent's → `Conflict`.
+   receipt columns NULL; otherwise `Conflict`. A live pin whose epoch differs from the
+   intent's → `Conflict`.
 4. **Mutation.** `abandon_operation_in_tx(tx, operation_id, expected_generation, now)`, then for
    each member `settle_receiptless_in_tx` with failure class and code `CommitFailure` and message
    `operator abandoned extraction group <id> at generation <g>; intent <i> aborted`. That helper
@@ -56,8 +56,8 @@ Steps, in this order. A step's error drops the transaction, so nothing before it
    and leaves a synthesis producer alone when none is bound to the member's verification.
 5. Commit and return the reports built by `finalize::report_from_record`.
 
-Steps 2 and 3 run as two full passes, so a contradiction in any member is reported before any
-member's eligibility refusal (ADR 0139 ordering, criterion 4). No event is emitted, matching
+Steps 2 and 3 run as two full passes, so every contradiction step 2 names, in any member, is
+reported before any member's eligibility refusal (ADR 0139 ordering, criterion 4). No event is emitted, matching
 `abort_commit`. Finalize and recovery code is untouched.
 
 **Receipt reading.** "Applied or ambiguous" is read as *any* receipt, original or supplemental:
@@ -79,7 +79,7 @@ resolution either. Abandoning such groups is a follow-up candidate, not this cha
    - group atomicity: every member and the operation change together or not at all;
    - a member that may have mutated target bytes (any receipt) is never failed by this path;
    - a stale generation never abandons a newer one;
-   - corrupt persisted state is a database error, never a refusal or a success.
+   - the contradictions step 2 names are database errors, never a refusal or a success.
 3. **Accepted failure classes:**
    - groups with a resolved-not-applied or mismatched receipt stay stranded (receipt reading above);
    - re-extracting an abandoned operation key is refused (ADR 0148 consequence);
@@ -102,8 +102,9 @@ resolution either. Abandoning such groups is a follow-up candidate, not this cha
    `Conflict` and `NotFound`; no row changes.
 3. A group where one member carries an `applying`, `applied` or supplemental receipt returns
    `Conflict` and no member changes.
-4. A group with one receipt-bearing member and another member whose retired pin did not advance
-   returns a database error, not `Conflict`.
+4. A group whose member 0 carries an `applying` receipt returns a database error, not `Conflict`,
+   when member 1's retired pin did not advance, and when member 1 is a receiptless `authorized`
+   intent at epoch 2.
 5. An unbound output and a receiptless intent at a journal epoch return database errors with no
    change.
 6. A failure while failing the second member's record rolls back the first member and the
