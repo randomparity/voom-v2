@@ -41,15 +41,26 @@ impl WorkflowExecutor {
         else {
             return Ok(None);
         };
+        let ticket_id = ticket.id;
         let workflow_payload =
-            WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload).map_err(
-                |e| {
-                    VoomError::Internal(format!(
-                        "workflow failed ticket {} payload decode: {e}",
-                        ticket.id
-                    ))
-                },
-            )?;
+            match WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    // #957: a ticket the executor contained through the
+                    // lease-free writer fails without decoding; any other
+                    // failed row that does not decode is corrupt.
+                    if self.ticket_failure_class(ticket_id).await?
+                        == Some(FailureClass::MalformedTicketPayload)
+                    {
+                        return Ok(Some(VoomError::MalformedTicketPayload(format!(
+                            "workflow ticket {ticket_id} failed"
+                        ))));
+                    }
+                    return Err(VoomError::Internal(format!(
+                        "workflow failed ticket {ticket_id} payload decode: {e}"
+                    )));
+                }
+            };
         Ok(Some(VoomError::Internal(format!(
             "workflow ticket {} failed",
             workflow_payload.node_id

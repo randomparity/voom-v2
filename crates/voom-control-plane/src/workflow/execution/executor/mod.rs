@@ -470,7 +470,7 @@ impl RunLoopState {
         };
         self.drain_active(executor, &drain_invocation).await;
         let source = VoomError::UserCancellation(format!(
-            "workflow {} cancelled before a scheduler selection failure was recorded",
+            "workflow {} cancelled before a pre-lease ticket failure was recorded",
             invocation.job_id
         ));
         self.finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
@@ -651,7 +651,7 @@ impl WorkflowExecutor {
                     break;
                 }
                 match self
-                    .try_spawn_dispatch(state, ticket, &mut accelerator_runtimes)
+                    .try_spawn_dispatch(state, invocation, ticket, &mut accelerator_runtimes)
                     .await
                 {
                     Ok(SpawnOutcome::PreLeaseTerminal(source)) => {
