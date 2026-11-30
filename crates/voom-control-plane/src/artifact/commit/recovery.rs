@@ -104,6 +104,153 @@ pub(super) async fn abort_commit(
     ))
 }
 
+/// Abandon one stranded extraction group (#959): fence the operation, read and
+/// contradiction-check every member, refuse any ineligible member, then abandon
+/// the operation and settle every member in this one transaction.
+pub(super) async fn abandon_extraction_group(
+    cp: &ControlPlane,
+    operation_id: u64,
+    expected_generation: u32,
+) -> Result<super::ExtractionGroupAbandonment, VoomError> {
+    use voom_store::repo::media::audio_extract_operations::{
+        AudioExtractOperationState, SqliteAudioExtractOperationRepo,
+    };
+    let mut tx = begin_read_then_write(&cp.pool, "recovery: abandon_extraction_group").await?;
+    let operation = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, operation_id)
+        .await?
+        .ok_or_else(|| VoomError::NotFound(format!("audio extraction operation {operation_id}")))?;
+    if operation.operation.dispatch_generation != expected_generation
+        || !matches!(
+            operation.operation.state,
+            AudioExtractOperationState::Prepared | AudioExtractOperationState::RecoveryRequired
+        )
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction operation {operation_id} is not a prepared or recovery_required group \
+             at generation {expected_generation}"
+        )));
+    }
+    if operation.outputs.is_empty() {
+        return Err(VoomError::database(format!(
+            "prepared extraction operation {operation_id} has no outputs"
+        )));
+    }
+    let mut members = Vec::with_capacity(operation.outputs.len());
+    for output in &operation.outputs {
+        let record_id = output.commit_record_id.ok_or_else(|| {
+            VoomError::database(format!("extraction output {} has no commit", output.id))
+        })?;
+        let intent = cp
+            .artifact_commit_intents
+            .get_by_commit_record_in_tx(&mut tx, record_id)
+            .await?
+            .ok_or_else(|| {
+                VoomError::database(format!("extraction commit {record_id} has no intent"))
+            })?;
+        let scope = read_receiptless_scope_in_tx(cp, &mut tx, &intent).await?;
+        if scope.record.source_file_version_id != operation.operation.source_file_version_id {
+            return Err(VoomError::database(format!(
+                "extraction commit {record_id} source differs from its operation"
+            )));
+        }
+        if scope.location.retired_at.is_some() {
+            guard_retired_staging_in_tx(&mut tx, &intent, &scope.prepared_address).await?;
+        }
+        require_pre_journal_epoch(&intent)?;
+        members.push((intent, scope));
+    }
+    for (intent, scope) in &members {
+        require_abandonable_member(intent, scope)?;
+    }
+    let now = cp.clock().now();
+    SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
+        &mut tx,
+        operation_id,
+        expected_generation,
+        now,
+    )
+    .await?;
+    let mut reports = Vec::with_capacity(members.len());
+    for (intent, scope) in &members {
+        let failure = ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: format!(
+                "operator abandoned extraction group {operation_id} at generation \
+                 {expected_generation}; intent {} aborted",
+                intent.id
+            ),
+            finished_at: now,
+        };
+        let failed = settle_receiptless_in_tx(cp, &mut tx, intent, scope, failure).await?;
+        reports.push(super::finalize::report_from_record(
+            &failed,
+            std::path::Path::new(&failed.target_path),
+            None,
+        ));
+    }
+    commit_tx(tx).await?;
+    Ok(super::ExtractionGroupAbandonment {
+        operation_id,
+        dispatch_generation: expected_generation,
+        members: reports,
+    })
+}
+
+/// A receiptless live intent sits at its pre-journal epoch: authorize and group
+/// recovery marking each bump it once. A later epoch contradicts a lost receipt.
+fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomError> {
+    let expected = match intent.state {
+        ArtifactCommitIntentState::Pending => 0,
+        ArtifactCommitIntentState::Authorized => 1,
+        ArtifactCommitIntentState::RecoveryRequired => 2,
+        ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted => return Ok(()),
+    };
+    if intent.receipt.is_none()
+        && intent.supplemental_receipt.is_none()
+        && intent.intent_epoch != expected
+    {
+        return Err(VoomError::database(format!(
+            "receiptless extraction intent {} has epoch {} instead of {expected}",
+            intent.id, intent.intent_epoch
+        )));
+    }
+    Ok(())
+}
+
+/// ADR 0139 eligibility for one group member. Group recovery marks a receiptless
+/// authorized member `recovery_required`, so that state is eligible.
+fn require_abandonable_member(
+    intent: &ArtifactCommitIntent,
+    scope: &ReceiptlessScope,
+) -> Result<(), VoomError> {
+    if !matches!(
+        scope.record.state,
+        ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
+    ) || !matches!(
+        intent.state,
+        ArtifactCommitIntentState::Pending
+            | ArtifactCommitIntentState::Authorized
+            | ArtifactCommitIntentState::RecoveryRequired
+    ) || intent.receipt.is_some()
+        || intent.supplemental_receipt.is_some()
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction member intent {} is not a receiptless pending, authorized or \
+             recovery_required commit",
+            intent.id
+        )));
+    }
+    if scope.location.retired_at.is_none() && scope.location.epoch != intent.staging_location_epoch
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction member intent {} staging location epoch changed",
+            intent.id
+        )));
+    }
+    Ok(())
+}
+
 /// The durable rows ADR 0139 validates for one receiptless standalone attempt.
 pub(super) struct ReceiptlessScope {
     pub(super) record: ArtifactCommitRecord,
