@@ -1256,9 +1256,11 @@ impl WorkflowExecutor {
     /// settlement pass and before the run concludes; `per_operation` counters
     /// are in-memory, so without this the partial summary contradicts the
     /// durable ticket. Settlement here only counts: the job is already
-    /// terminal, so expansion children could never lease (issue #971). The run is already failing, so a settlement error
-    /// cannot replace the primary failure: it is attached to its source and the
-    /// failure becomes fatal, since the summary can no longer be trusted.
+    /// terminal, so expansion children could never lease (issue #971).
+    ///
+    /// The run is already failing, so a settlement error cannot replace the
+    /// primary failure: it is attached to its source and the failure becomes
+    /// fatal, since the summary can no longer be trusted.
     async fn settle_failed_run(
         &self,
         state: &mut RunLoopState,
