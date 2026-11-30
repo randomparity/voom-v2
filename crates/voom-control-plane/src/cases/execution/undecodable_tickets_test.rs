@@ -352,6 +352,14 @@ async fn refuses_without_mutation() {
     })
     .await
     .unwrap();
+    // Acquiring moved the row to `leased`; put it back to `ready` under its
+    // still-held lease so the case reaches the held-lease guard rather than
+    // the generic not-ready refusal.
+    sqlx::query("UPDATE tickets SET state = 'ready' WHERE id = ?")
+        .bind(i64::try_from(leased.id.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
 
     let cases = [
         ("decodable payload", job_id, good.id, now()),
@@ -375,6 +383,9 @@ async fn refuses_without_mutation() {
             .unwrap_err();
 
         assert!(matches!(err, VoomError::Conflict(_)), "{label}: {err:?}");
+        if label == "held lease" {
+            assert!(err.to_string().contains("active lease"), "{err}");
+        }
         let after = cp.tickets().get(ticket_id).await.unwrap().unwrap();
         assert_eq!(after.state, before.state, "{label}");
         assert_eq!(after.epoch, before.epoch, "{label}");
