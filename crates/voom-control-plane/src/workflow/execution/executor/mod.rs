@@ -28,7 +28,7 @@ pub(crate) use config::{
     WorkflowTimingOptions,
 };
 pub(crate) use errors::{WorkflowFailureDisposition, WorkflowRunError};
-use spawn::SpawnOutcome;
+use spawn::{SettlementMode, SpawnOutcome};
 
 #[derive(Debug, Clone)]
 pub struct WorkflowExecutor {
@@ -731,7 +731,10 @@ impl WorkflowExecutor {
         invocation: &RunInvocation<'_>,
         started: Instant,
     ) -> Result<bool, WorkflowRunError> {
-        match self.settle_node_local_completions(state, invocation).await {
+        match self
+            .settle_node_local_completions(state, invocation, SettlementMode::Expand)
+            .await
+        {
             Ok(settled) => Ok(settled),
             Err(source) => Err(state
                 .fail_job(&self.control_plane, invocation.job_id, source, started)
@@ -1252,7 +1255,8 @@ impl WorkflowExecutor {
     /// A storage owner's agent can finish a ticket after the loop's last
     /// settlement pass and before the run concludes; `per_operation` counters
     /// are in-memory, so without this the partial summary contradicts the
-    /// durable ticket. The run is already failing, so a settlement error
+    /// durable ticket. Settlement here only counts: the job is already
+    /// terminal, so expansion children could never lease (issue #971). The run is already failing, so a settlement error
     /// cannot replace the primary failure: it is attached to its source and the
     /// failure becomes fatal, since the summary can no longer be trusted.
     async fn settle_failed_run(
@@ -1264,7 +1268,10 @@ impl WorkflowExecutor {
         if !state.dispatch_started {
             return error;
         }
-        match self.settle_node_local_completions(state, invocation).await {
+        match self
+            .settle_node_local_completions(state, invocation, SettlementMode::CountOnly)
+            .await
+        {
             Ok(_) => error.summary = state.summary.clone(),
             Err(settle_error) => {
                 error.source =
