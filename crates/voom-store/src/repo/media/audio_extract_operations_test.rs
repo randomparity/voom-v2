@@ -840,3 +840,258 @@ async fn abort_membership_rejects_orphaned_output() {
     }
     tx.rollback().await.unwrap();
 }
+
+/// Force the planned operation into `state` at `generation`, claimed under `token`.
+async fn force_claimed_state(fixture: &Fixture, state: &str, generation: u32, token: &str) -> u64 {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let record = fixture
+        .repo
+        .create_planned(fixture.operation(), &outputs(), now)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE audio_extract_operations SET dispatch_generation = ? WHERE id = ?")
+        .bind(i64::from(generation))
+        .bind(i64::try_from(record.operation.id).unwrap())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture
+        .repo
+        .acquire_claim(&fixture.claim(generation, token), now)
+        .await
+        .unwrap();
+    let (finished, recovery) = match state {
+        "committed" => (Some(NOW), None),
+        "recovery_required" => (None, Some("commit_failure")),
+        _ => (None, None),
+    };
+    sqlx::query(
+        "UPDATE audio_extract_operations SET state = ?, finished_at = ?, \
+         recovery_failure_class = ?, recovery_error_code = ?, recovery_message = ? WHERE id = ?",
+    )
+    .bind(state)
+    .bind(finished)
+    .bind(recovery)
+    .bind(recovery)
+    .bind(recovery)
+    .bind(i64::try_from(record.operation.id).unwrap())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    record.operation.id
+}
+
+async fn abandon(fixture: &Fixture, operation_id: u64, generation: u32) -> Result<(), VoomError> {
+    let mut tx = fixture.pool.begin().await.unwrap();
+    let result = SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
+        &mut tx,
+        operation_id,
+        generation,
+        OffsetDateTime::from_unix_timestamp(20).unwrap(),
+    )
+    .await;
+    tx.commit().await.unwrap();
+    result
+}
+
+async fn operation_row(fixture: &Fixture) -> (String, Option<i64>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT state, claim_lease_id, finished_at, recovery_failure_class \
+         FROM audio_extract_operations WHERE operation_key = 'extract:v1:key'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn abandon_operation_releases_claim_at_exact_generation() {
+    for state in ["prepared", "recovery_required"] {
+        let fixture = fixture().await;
+        let id = force_claimed_state(&fixture, state, 3, "live").await;
+
+        abandon(&fixture, id, 3).await.unwrap();
+
+        // The terminal row holds no claim or recovery evidence and reads back typed.
+        assert_eq!(
+            operation_row(&fixture).await,
+            (
+                "abandoned".to_owned(),
+                None,
+                Some("1970-01-01T00:00:20.000000000Z".to_owned()),
+                None
+            )
+        );
+        let record = fixture
+            .repo
+            .get_exact_by_key(&fixture.operation(), &outputs())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.operation.state,
+            AudioExtractOperationState::Abandoned
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandon_operation_refuses_stale_generation_and_ineligible_states() {
+    // A delayed abandonment must never terminate a newer generation's work.
+    let stale = fixture().await;
+    let id = force_claimed_state(&stale, "prepared", 3, "live").await;
+    for (target, generation) in [(id, 2), (id, 4), (id + 1, 3)] {
+        let error = abandon(&stale, target, generation).await.unwrap_err();
+        assert!(matches!(error, VoomError::Conflict(_)), "{error:?}");
+    }
+    assert_eq!(operation_row(&stale).await.0, "prepared");
+
+    for state in ["planned", "staged", "committed"] {
+        let fixture = fixture().await;
+        let id = force_claimed_state(&fixture, state, 0, "live").await;
+        let before = operation_row(&fixture).await;
+        let error = abandon(&fixture, id, 0).await.unwrap_err();
+        assert!(
+            matches!(error, VoomError::Conflict(_)),
+            "{state}: {error:?}"
+        );
+        assert_eq!(operation_row(&fixture).await, before, "{state} changed");
+    }
+
+    let repeated = fixture().await;
+    let id = force_claimed_state(&repeated, "prepared", 0, "live").await;
+    abandon(&repeated, id, 0).await.unwrap();
+    let error = abandon(&repeated, id, 0).await.unwrap_err();
+    assert!(matches!(error, VoomError::Conflict(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn abandoned_operation_cannot_be_reclaimed() {
+    let fixture = fixture().await;
+    let id = force_claimed_state(&fixture, "prepared", 0, "live").await;
+    abandon(&fixture, id, 0).await.unwrap();
+
+    // A released claim on a non-committed row is otherwise claimable.
+    let error = fixture
+        .repo
+        .acquire_claim(&fixture.claim(0, "late"), OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("claim is held or generation changed")
+    );
+    assert_eq!(operation_row(&fixture).await.1, None);
+}
+
+#[tokio::test]
+async fn commit_association_reports_abandoned_operation_as_conflict() {
+    let fixture = fixture().await;
+    let id = force_claimed_state(&fixture, "prepared", 0, "live").await;
+    let mut connection = fixture.pool.acquire().await.unwrap();
+    connection.close_on_drop();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE audio_extract_operation_outputs SET artifact_handle_id = 1, \
+         artifact_location_id = 1, verification_id = 1, commit_record_id = 42 \
+         WHERE operation_id = ? AND ordinal = 0",
+    )
+    .bind(i64::try_from(id).unwrap())
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let mut tx = connection.begin().await.unwrap();
+    SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
+        &mut tx,
+        id,
+        0,
+        OffsetDateTime::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
+
+    let error = SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(
+        &mut tx,
+        ArtifactCommitRecordId(42),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, VoomError::Conflict(_)), "{error:?}");
+    assert!(error.to_string().contains("is abandoned"), "{error}");
+
+    // A missing claim on a live state stays corruption, not a domain answer.
+    sqlx::query(
+        "UPDATE audio_extract_operations SET state = 'prepared', finished_at = NULL WHERE id = ?",
+    )
+    .bind(i64::try_from(id).unwrap())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let error = SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(
+        &mut tx,
+        ArtifactCommitRecordId(42),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "DB_UNREACHABLE", "{error:?}");
+    tx.rollback().await.unwrap();
+
+    // An abandoned row that still holds a claim violates the schema; it is corrupt.
+    crate::test_support::with_check_constraints_disabled(&fixture.pool, |connection| {
+        Box::pin(async move {
+            sqlx::query(
+                "UPDATE audio_extract_operations SET state = 'abandoned', finished_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(NOW)
+            .bind(i64::try_from(id).unwrap())
+            .execute(&mut *connection)
+            .await
+            .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+    let mut tx = fixture.pool.begin().await.unwrap();
+    let error = SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(
+        &mut tx,
+        ArtifactCommitRecordId(42),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "DB_UNREACHABLE", "{error:?}");
+    assert!(error.to_string().contains("still holds a claim"), "{error}");
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_persisted_state_is_a_database_error() {
+    let fixture = fixture().await;
+    force_claimed_state(&fixture, "planned", 0, "live").await;
+    crate::test_support::with_check_constraints_disabled(&fixture.pool, |connection| {
+        Box::pin(async move {
+            sqlx::query("UPDATE audio_extract_operations SET state = 'abandoned_later'")
+                .execute(&mut *connection)
+                .await
+                .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+
+    let error = fixture
+        .repo
+        .get_exact_by_key(&fixture.operation(), &outputs())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "DB_UNREACHABLE", "{error:?}");
+    assert!(error.to_string().contains("not in vocab"), "{error}");
+}
