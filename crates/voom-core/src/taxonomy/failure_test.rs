@@ -5,7 +5,7 @@ fn all_contains_every_failure_class_once() {
     use std::collections::HashSet;
 
     let all = FailureClass::ALL;
-    assert_eq!(all.len(), 23);
+    assert_eq!(all.len(), 24);
     let unique = all.iter().copied().collect::<HashSet<_>>();
     assert_eq!(unique.len(), all.len());
     assert!(unique.contains(&FailureClass::WorkerTimeout));
@@ -23,6 +23,7 @@ fn all_contains_every_failure_class_once() {
     assert!(unique.contains(&FailureClass::MissingCapability));
     assert!(unique.contains(&FailureClass::MalformedWorkerResult));
     assert!(unique.contains(&FailureClass::MalformedMedia));
+    assert!(unique.contains(&FailureClass::MalformedTicketPayload));
     assert!(unique.contains(&FailureClass::UserCancellation));
     assert!(unique.contains(&FailureClass::StaleIdentityEvidence));
     assert!(unique.contains(&FailureClass::ClosureResolutionIncomplete));
@@ -226,5 +227,32 @@ fn approval_required_still_maps_to_approval_required_error_code() {
     assert_eq!(
         FailureClass::ApprovalRequired.into_error_code(),
         ErrorCode::ApprovalRequired,
+    );
+}
+
+/// A stored ticket payload the control plane cannot decode is a permanent input
+/// defect (#956): non-retriable, and its wire string and error code round-trip
+/// 1:1 so a persisted `ticket.failed_terminal` event reads back as this class.
+#[test]
+fn malformed_ticket_payload_is_non_retriable_and_round_trips() {
+    let class = FailureClass::MalformedTicketPayload;
+    assert_eq!(class.as_str(), "malformed_ticket_payload");
+    assert_eq!(
+        FailureClass::from_wire_str("malformed_ticket_payload"),
+        Some(class)
+    );
+    assert_eq!(class.retry_class(), FailureRetryClass::NonRetriable);
+    assert_eq!(class.into_error_code(), ErrorCode::MalformedTicketPayload);
+    assert_eq!(
+        FailureClass::from_error_code(ErrorCode::MalformedTicketPayload),
+        Some(class)
+    );
+    assert_eq!(
+        ErrorCode::MalformedTicketPayload.as_str(),
+        "MALFORMED_TICKET_PAYLOAD"
+    );
+    assert_eq!(
+        crate::VoomError::MalformedTicketPayload("x".into()).error_code(),
+        ErrorCode::MalformedTicketPayload
     );
 }
