@@ -454,10 +454,11 @@ impl RunLoopState {
             .await
     }
 
-    /// End a run whose job was cancelled before a selection failure was
-    /// recorded (#937). In-flight dispatches are drained rather than dropped so
-    /// they finish and settle their own leases; the job is already cancelled,
-    /// so it is not failed.
+    /// End a run whose job was cancelled before a pre-lease ticket failure was
+    /// recorded (#937, #957). In-flight dispatches are drained rather than
+    /// dropped so they finish and settle their own leases; the job is already
+    /// cancelled, so it is not failed. A fatal error the drain records is
+    /// reported instead of the cancellation.
     async fn finish_cancelled_after_drain(
         &mut self,
         executor: &WorkflowExecutor,
@@ -469,12 +470,21 @@ impl RunLoopState {
             ..*invocation
         };
         self.drain_active(executor, &drain_invocation).await;
-        let source = VoomError::UserCancellation(format!(
-            "workflow {} cancelled before a scheduler selection failure was recorded",
-            invocation.job_id
-        ));
-        self.finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
-            .await
+        let fatal = self.take_fatal_error();
+        let drain_failed = fatal.is_some();
+        let source = fatal.unwrap_or_else(|| {
+            VoomError::UserCancellation(format!(
+                "workflow {} cancelled before a pre-lease ticket failure was recorded",
+                invocation.job_id
+            ))
+        });
+        let mut error = self
+            .finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
+            .await;
+        if drain_failed {
+            error.disposition = WorkflowFailureDisposition::Fatal;
+        }
+        error
     }
 
     async fn process_completed_dispatches(
@@ -634,7 +644,11 @@ impl WorkflowExecutor {
         let max_in_flight = invocation.plan.concurrency.max_in_flight_dispatches;
         while state.has_dispatch_capacity(max_in_flight) {
             let tickets = match self
-                .ready_workflow_tickets(invocation.job_id, invocation.workflow_id)
+                .ready_workflow_tickets(
+                    invocation.job_id,
+                    invocation.workflow_id,
+                    &state.node_local_outstanding,
+                )
                 .await
             {
                 Ok(tickets) if tickets.is_empty() => break,
@@ -646,12 +660,13 @@ impl WorkflowExecutor {
                 }
             };
             let mut batch_made_progress = false;
+            let mut batch_held_new_work = false;
             for ticket in tickets {
                 if !state.has_dispatch_capacity(max_in_flight) {
                     break;
                 }
                 match self
-                    .try_spawn_dispatch(state, ticket, &mut accelerator_runtimes)
+                    .try_spawn_dispatch(state, invocation, ticket, &mut accelerator_runtimes)
                     .await
                 {
                     Ok(SpawnOutcome::PreLeaseTerminal(source)) => {
@@ -693,11 +708,14 @@ impl WorkflowExecutor {
                         // counting it would hot-spin the ready query. The run
                         // loop settles the ticket through
                         // `settle_node_local_completions`; `try_spawn_dispatch`
-                        // has already recorded it as outstanding.
+                        // has already recorded it as outstanding. A page that
+                        // only holds work still pages on, because the next
+                        // read skips it (#957).
+                        batch_held_new_work = true;
                     }
                 }
             }
-            if state.has_fatal_error() || !batch_made_progress {
+            if state.has_fatal_error() || !(batch_made_progress || batch_held_new_work) {
                 break;
             }
         }
