@@ -108,13 +108,14 @@ error until step 3, then the named assertion):
 - S1 Mode: focused-test. `abandon_extraction_group_releases_every_member_and_the_claim`, over
   operation states `prepared` and `recovery_required`.
 - S2 Mode: focused-test. `abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_group`.
-- S3 Mode: focused-test. `abandon_extraction_group_refuses_any_member_receipt` over `applying`,
-  `applied` and a supplemental `outcome_unknown`.
+- S3 Mode: focused-test. `abandon_extraction_group_refuses_receipt_bearing_or_drifted_member`
+  over `applying`, `applied`, a supplemental `outcome_unknown` and a drifted live pin epoch.
 - S4 Mode: focused-test. `abandon_extraction_group_reports_contradiction_before_receipt_refusal`:
   member 0 `applying`; member 1 either a retired pin without an epoch advance, or `authorized`
   with `intent_epoch = 2` and no receipt → `DbUnreachable` in both cases.
 - S5 Mode: focused-test. `abandon_extraction_group_rejects_corrupt_membership`: unbound output,
-  and member 1 receipt nulled after `applying` (epoch 2 while `authorized`) → `DbUnreachable`.
+  no outputs, operation source moved to another file version, and member 1 receipt nulled after
+  `applying` (epoch 2 while `authorized`) → `DbUnreachable`.
 - S6 Mode: focused-test. `abandon_extraction_group_rolls_back_when_a_later_member_fails`: a
   `RAISE(FAIL)` trigger on member 1's record update; member 0 and the operation are unchanged.
 

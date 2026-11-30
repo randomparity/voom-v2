@@ -57,7 +57,8 @@ Steps, in this order. A step's error drops the transaction, so nothing before it
 5. Commit and return the reports built by `finalize::report_from_record`.
 
 Steps 2 and 3 run as two full passes, so every contradiction step 2 names, in any member, is
-reported before any member's eligibility refusal (ADR 0139 ordering, criterion 4). No event is emitted, matching
+reported before any member's eligibility refusal (ADR 0139 ordering, criterion 4). The step 1
+fence still comes first: a stale generation is a `Conflict` even over a corrupt member. No event is emitted, matching
 `abort_commit`. Finalize and recovery code is untouched.
 
 **Receipt reading.** "Applied or ambiguous" is read as *any* receipt, original or supplemental:
@@ -100,13 +101,13 @@ resolution either. Abandoning such groups is a follow-up candidate, not this cha
    `Conflict`.
 2. A stale generation (lower or higher), a repeated call and an unknown id return `Conflict`,
    `Conflict` and `NotFound`; no row changes.
-3. A group where one member carries an `applying`, `applied` or supplemental receipt returns
-   `Conflict` and no member changes.
+3. A group where one member carries an `applying`, `applied` or supplemental receipt, or whose
+   live pin epoch drifted from its intent, returns `Conflict` and no member changes.
 4. A group whose member 0 carries an `applying` receipt returns a database error, not `Conflict`,
    when member 1's retired pin did not advance, and when member 1 is a receiptless `authorized`
    intent at epoch 2.
-5. An unbound output and a receiptless intent at a journal epoch return database errors with no
-   change.
+5. An unbound output, an operation with no outputs, an operation whose source differs from its
+   members', and a receiptless intent at a journal epoch return database errors with no change.
 6. A failure while failing the second member's record rolls back the first member and the
    operation.
 7. `get_by_id_in_tx` returns the same record as the key reader, and `None` for an unknown or
@@ -118,7 +119,7 @@ resolution either. Abandoning such groups is a follow-up candidate, not this cha
 |---|---|---|
 | S1 | focused-test | `abandon_extraction_group_releases_every_member_and_the_claim` |
 | S2 | focused-test | `abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_group` |
-| S3 | focused-test | `abandon_extraction_group_refuses_any_member_receipt` |
+| S3 | focused-test | `abandon_extraction_group_refuses_receipt_bearing_or_drifted_member` |
 | S4 | focused-test | `abandon_extraction_group_reports_contradiction_before_receipt_refusal` |
 | S5 | focused-test | `abandon_extraction_group_rejects_corrupt_membership` |
 | S6 | focused-test | `abandon_extraction_group_rolls_back_when_a_later_member_fails` |

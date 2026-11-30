@@ -3850,8 +3850,8 @@ async fn abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_gr
 }
 
 #[tokio::test]
-async fn abandon_extraction_group_refuses_any_member_receipt() {
-    for receipt in ["applying", "applied", "supplemental"] {
+async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
+    for receipt in ["applying", "applied", "supplemental", "staging_drift"] {
         let (cp, _db, dir) = fixture().await;
         let node = simulated_node(&cp).await;
         let group = stranded_group(&cp, dir.path()).await;
@@ -3861,6 +3861,13 @@ async fn abandon_extraction_group_refuses_any_member_receipt() {
             "applying" => node_report_applying(&cp, &node, member).await.unwrap(),
             "applied" => set_receipt(&cp, member, "receipt",
                 r#"{"kind":"applied","observed":{"size_bytes":10,"content_hash":"hash"},"reported_at":"1970-01-01T00:00:00Z"}"#).await,
+            "staging_drift" => {
+                sqlx::query("UPDATE file_locations SET epoch = epoch + 1 WHERE id = ?")
+                    .bind(i64::try_from(group.prepared[1].finalize.staging_file_location.unwrap().0.0).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
             _ => {
                 // Only a recovery_required intent may carry a supplemental receipt.
                 let mut tx = voom_store::tx::begin_write_first(cp.pool_for_test(), "test: rr")
@@ -3952,16 +3959,17 @@ async fn abandon_extraction_group_reports_contradiction_before_receipt_refusal()
 
 #[tokio::test]
 async fn abandon_extraction_group_rejects_corrupt_membership() {
-    for corruption in ["unbound_output", "lost_receipt_epoch"] {
+    for corruption in [
+        "unbound_output",
+        "no_outputs",
+        "foreign_source",
+        "lost_receipt_epoch",
+    ] {
         let (cp, _db, dir) = fixture().await;
         let node = simulated_node(&cp).await;
         let group = stranded_group(&cp, dir.path()).await;
         let member = &group.prepared[1];
-        if corruption == "unbound_output" {
-            bind_group(&cp, &group, "prepared").await;
-            sqlx::query("UPDATE audio_extract_operation_outputs SET commit_record_id = NULL WHERE operation_id = 900 AND ordinal = 1")
-                .execute(cp.pool_for_test()).await.unwrap();
-        } else {
+        if corruption == "lost_receipt_epoch" {
             // An acknowledged `applying` journal cannot become proof of not-started.
             node_authorize(&cp, &node, member.intent_id).await.unwrap();
             node_report_applying(&cp, &node, member.intent_id)
@@ -3972,8 +3980,29 @@ async fn abandon_extraction_group_rejects_corrupt_membership() {
                 .execute(cp.pool_for_test())
                 .await
                 .unwrap();
-            bind_group(&cp, &group, "prepared").await;
         }
+        bind_group(&cp, &group, "prepared").await;
+        if corruption == "foreign_source" {
+            let other = seed_source(&cp, &unique_path(dir.path(), "other.bin"), b"other").await;
+            sqlx::query(
+                "UPDATE audio_extract_operations SET source_file_version_id = ? WHERE id = 900",
+            )
+            .bind(i64::try_from(other.file_version_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        }
+        let corrupting_sql = match corruption {
+            "no_outputs" => "DELETE FROM audio_extract_operation_outputs WHERE operation_id = 900",
+            "unbound_output" => {
+                "UPDATE audio_extract_operation_outputs SET commit_record_id = NULL WHERE operation_id = 900 AND ordinal = 1"
+            }
+            _ => "SELECT 1",
+        };
+        sqlx::raw_sql(corrupting_sql)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
         let error = cp.abandon_extraction_group(900, 2).await.unwrap_err();
         assert_eq!(
             error.error_code(),
