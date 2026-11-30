@@ -1,0 +1,36 @@
+---
+source: crates/voom-cli/tests/artifact_envelope.rs
+expression: "Value::Array(vec![receipt_json, corrupt_json])"
+---
+[
+  {
+    "schema_version": "0",
+    "command": "artifact.abandon_extraction_group",
+    "status": "error",
+    "data": null,
+    "local": {
+      "db_url": "[db-url]",
+      "config_path": "[config-path]"
+    },
+    "warnings": [],
+    "error": {
+      "code": "CONFLICT",
+      "message": "conflict: extraction member intent 2 is not a receiptless pending, authorized or recovery_required commit"
+    }
+  },
+  {
+    "schema_version": "0",
+    "command": "artifact.abandon_extraction_group",
+    "status": "error",
+    "data": null,
+    "local": {
+      "db_url": "[db-url]",
+      "config_path": "[config-path]"
+    },
+    "warnings": [],
+    "error": {
+      "code": "DB_UNREACHABLE",
+      "message": "database error: extraction output 2 has no commit"
+    }
+  }
+]

@@ -1453,6 +1453,16 @@ pub enum ArtifactCommand {
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX.unsigned_abs()))]
         abort_intent: Option<u64>,
     },
+    /// Abandon one stranded extraction group: abort every member intent, fail
+    /// every member commit and release the operation (ADR 0139, ADR 0148).
+    AbandonExtractionGroup {
+        /// The `audio_extract_operations` id that names the group.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX.unsigned_abs()))]
+        operation_id: u64,
+        /// The group's current dispatch generation; any other value is refused.
+        #[arg(long)]
+        dispatch_generation: u32,
+    },
     /// List artifact handles, optionally filtered by inspection state.
     List {
         #[arg(long)]

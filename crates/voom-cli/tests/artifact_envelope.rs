@@ -988,3 +988,298 @@ fn artifact_abort_intent_out_of_range_is_bad_args_before_database_open() {
     assert_eq!(report["error"]["code"], "BAD_ARGS");
     assert!(!missing.exists());
 }
+
+/// Two receiptless `pending` member commits of one source, in ordinal order.
+struct GroupMembers {
+    handles: Vec<i64>,
+    intents: Vec<i64>,
+    records: Vec<i64>,
+}
+
+async fn prepare_group(seeded: &Seeded, dir: &Path) -> GroupMembers {
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let mut members: Vec<(ArtifactFixture, i64, i64, i64)> = Vec::new();
+    for name in ["member0", "member1"] {
+        let artifact = create_verified_artifact(seeded, dir, name).await;
+        // A standalone prepare needs one live source location; member 0's staging
+        // pin is a second one, so hide it while member 1 prepares (#959 fixture).
+        let hidden = members.first().map(|member| member.3);
+        set_location_retired(&pool, hidden, Some("1970-01-01T00:00:00Z")).await;
+        let (intent, record, pin) =
+            prepare_without_driver(seeded, &pool, artifact.artifact_handle_id, dir, name).await;
+        set_location_retired(&pool, hidden, None).await;
+        members.push((artifact, intent, record, pin));
+    }
+    GroupMembers {
+        handles: members
+            .iter()
+            .map(|member| i64::try_from(member.0.artifact_handle_id).unwrap())
+            .collect(),
+        intents: members.iter().map(|member| member.1).collect(),
+        records: members.iter().map(|member| member.2).collect(),
+    }
+}
+
+/// Bind the members to extraction operation 900, `prepared` at dispatch
+/// generation 2 under a live claim, as an extraction worker would (#959 fixture).
+async fn bind_group(seeded: &Seeded, group: &GroupMembers) {
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let source = i64::try_from(seeded.source.file_version_id.0).unwrap();
+    sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
+        INSERT INTO media_variants (id, media_work_id, label, created_at) VALUES (900, 900, 'main', '1970-01-01T00:00:00Z');
+        INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at) VALUES (900, 900, 'Group', '1970-01-01T00:00:00Z');
+        INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at) VALUES (902, 'extract', 'synthetic', 'active', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) VALUES (902, 'extract', 'open', 0, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO tickets (id, job_id, kind, state, priority, payload, attempt, max_attempts, next_eligible_at, created_at, state_changed_at) VALUES (902, 902, 'extract', 'leased', 0, '{}', 1, 3, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO leases (id, ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds) VALUES (902, 902, 902, 'held', '1970-01-01T00:00:00Z', '9999-01-01T00:00:00Z', '1970-01-01T00:00:00Z', 3600);")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (900, ?, '1970-01-01T00:00:00Z', '{}')")
+        .bind(source).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id, state, dispatch_generation, claim_lease_id, claim_token, claim_expires_at, created_at) VALUES (900, 'abandon-group', ?, 900, 900, 'prepared', 2, 902, 'group-claim', '9999-01-01T00:00:00Z', '1970-01-01T00:00:00Z')")
+        .bind(source).execute(&pool).await.unwrap();
+    for (ordinal, (handle, record)) in (0_i64..).zip(group.handles.iter().zip(&group.records)) {
+        sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) SELECT 900, ?, 'audio-' || ?, ?, 'external_audio', r.target_path, ?, (SELECT id FROM artifact_locations WHERE artifact_handle_id = ?), r.verification_id, r.id FROM artifact_commit_records r WHERE r.id = ?")
+            .bind(ordinal).bind(ordinal).bind(ordinal).bind(handle).bind(handle).bind(record)
+            .execute(&pool).await.unwrap();
+    }
+}
+
+async fn set_location_retired(pool: &sqlx::SqlitePool, id: Option<i64>, at: Option<&str>) {
+    if let Some(id) = id {
+        sqlx::query("UPDATE file_locations SET retired_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Start a commit with no node driver and stop it once its intent is pending,
+/// leaving a receiptless `pending` intent and record. Returns
+/// `(intent id, commit record id, staging pin id)`.
+async fn prepare_without_driver(
+    seeded: &Seeded,
+    pool: &sqlx::SqlitePool,
+    artifact_handle_id: u64,
+    dir: &Path,
+    name: &str,
+) -> (i64, i64, i64) {
+    let cp = ControlPlane::open(&seeded.url)
+        .await
+        .unwrap()
+        .with_local_node_id(Some(voom_core::NodeId(seeded.node_id)));
+    let handle = voom_core::ArtifactHandleId(artifact_handle_id);
+    let target = dir.join(format!("{name}.mp4"));
+    let mut task = tokio::spawn(async move {
+        cp.commit_artifact(voom_control_plane::artifact::CommitArtifactInput {
+            artifact_handle_id: handle,
+            target_path: target,
+            placement_intent: voom_control_plane::artifact::CommitPlacementIntent::Retained,
+        })
+        .await
+    });
+    let ids = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(ids) = sqlx::query_as(
+                "SELECT id, commit_record_id, staging_location_id FROM artifact_commit_intents \
+                 WHERE artifact_handle_id = ?",
+            )
+            .bind(i64::try_from(artifact_handle_id).unwrap())
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                break ids;
+            }
+            assert!(
+                !task.is_finished(),
+                "prepare ended before an intent: {:?}",
+                (&mut task).await
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    ids
+}
+
+/// (intent states, record states, operation state) for the group, in ordinal order.
+async fn group_states(url: &str, group: &GroupMembers) -> (Vec<String>, Vec<String>, String) {
+    let pool = voom_store::connect(url).await.unwrap();
+    let mut intents = Vec::new();
+    let mut records = Vec::new();
+    for (intent, record) in group.intents.iter().zip(&group.records) {
+        intents.push(
+            sqlx::query_scalar("SELECT state FROM artifact_commit_intents WHERE id = ?")
+                .bind(intent)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+        records.push(
+            sqlx::query_scalar("SELECT state FROM artifact_commit_records WHERE id = ?")
+                .bind(record)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+    }
+    let operation = sqlx::query_scalar("SELECT state FROM audio_extract_operations WHERE id = 900")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    (intents, records, operation)
+}
+
+fn abandon_group(seeded: &Seeded, operation_id: &str, generation: &str, code: i32) -> Value {
+    run(
+        artifact_command(seeded).args([
+            "artifact",
+            "abandon-extraction-group",
+            "--operation-id",
+            operation_id,
+            "--dispatch-generation",
+            generation,
+        ]),
+        Some(code),
+    )
+}
+
+fn redact_group_snapshot(json: &mut Value, seeded: &Seeded, dir: &Path) {
+    redact_artifact_snapshot(json, &seeded.url, &[(dir, "[artifact-dir]")]);
+}
+
+#[tokio::test]
+async fn artifact_abandon_extraction_group_releases_a_stranded_group() {
+    let seeded = seed_without_commit_driver().await;
+    let dir = artifact_tempdir(&seeded);
+    let group = prepare_group(&seeded, dir.path()).await;
+    bind_group(&seeded, &group).await;
+    // A retired source strands a group: it can never finish.
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    sqlx::query("UPDATE file_versions SET retired_at = '2026-11-27T00:00:00Z' WHERE id = ?")
+        .bind(i64::try_from(seeded.source.file_version_id.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pending = (
+        vec!["pending".to_owned(); 2],
+        vec!["pending".to_owned(); 2],
+        "prepared".to_owned(),
+    );
+    let unknown = abandon_group(&seeded, "901", "2", 2);
+    let stale = abandon_group(&seeded, "900", "1", 2);
+    assert_eq!(group_states(&seeded.url, &group).await, pending);
+    let abandoned = abandon_group(&seeded, "900", "2", 0);
+    let repeated = abandon_group(&seeded, "900", "2", 2);
+
+    assert_eq!(unknown["error"]["code"], "NOT_FOUND");
+    assert_eq!(stale["error"]["code"], "CONFLICT");
+    assert_eq!(repeated["error"]["code"], "CONFLICT");
+    let members = abandoned["data"]["extraction_group"]["members"]
+        .as_array()
+        .unwrap();
+    let reported: Vec<i64> = members
+        .iter()
+        .map(|member| member["commit_record_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(reported, group.records, "members in output ordinal order");
+    assert_eq!(
+        group_states(&seeded.url, &group).await,
+        (
+            vec!["aborted".to_owned(); 2],
+            vec!["failed".to_owned(); 2],
+            "abandoned".to_owned()
+        )
+    );
+    let mut json = Value::Array(vec![unknown, stale, abandoned, repeated]);
+    redact_group_snapshot(&mut json, &seeded, dir.path());
+    insta::assert_json_snapshot!(
+        "artifact_abandon_extraction_group_releases_a_stranded_group",
+        json
+    );
+}
+
+#[tokio::test]
+async fn artifact_abandon_extraction_group_refusals_change_nothing() {
+    // A member that journaled `applying` may have touched target bytes.
+    let seeded = seed_without_commit_driver().await;
+    let dir = artifact_tempdir(&seeded);
+    let group = prepare_group(&seeded, dir.path()).await;
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let mut node = SimulatedOwnerNode::new().unwrap();
+    node.install_for(&pool, voom_core::NodeId(seeded.node_id))
+        .await
+        .unwrap();
+    node.node_id = voom_core::NodeId(seeded.node_id);
+    let cp = ControlPlane::open(&seeded.url).await.unwrap();
+    let member = voom_core::ids::ArtifactCommitIntentId(u64::try_from(group.intents[1]).unwrap());
+    node.authorize(&cp, member).await.unwrap();
+    node.report_applying(&cp, member).await.unwrap();
+    bind_group(&seeded, &group).await;
+    let before = group_states(&seeded.url, &group).await;
+    let receipt = abandon_group(&seeded, "900", "2", 2);
+    assert_eq!(receipt["error"]["code"], "CONFLICT");
+    assert_eq!(group_states(&seeded.url, &group).await, before);
+
+    // An output with no commit record contradicts a prepared operation.
+    let corrupt_seeded = seed_without_commit_driver().await;
+    let corrupt_dir = artifact_tempdir(&corrupt_seeded);
+    let corrupt_group = prepare_group(&corrupt_seeded, corrupt_dir.path()).await;
+    bind_group(&corrupt_seeded, &corrupt_group).await;
+    let corrupt_pool = voom_store::connect(&corrupt_seeded.url).await.unwrap();
+    sqlx::query(
+        "UPDATE audio_extract_operation_outputs SET commit_record_id = NULL \
+         WHERE operation_id = 900 AND ordinal = 1",
+    )
+    .execute(&corrupt_pool)
+    .await
+    .unwrap();
+    let corrupt = abandon_group(&corrupt_seeded, "900", "2", 2);
+    assert_eq!(corrupt["error"]["code"], "DB_UNREACHABLE");
+    assert_eq!(
+        group_states(&corrupt_seeded.url, &corrupt_group).await,
+        (
+            vec!["pending".to_owned(); 2],
+            vec!["pending".to_owned(); 2],
+            "prepared".to_owned()
+        )
+    );
+
+    let mut receipt_json = receipt;
+    redact_group_snapshot(&mut receipt_json, &seeded, dir.path());
+    let mut corrupt_json = corrupt;
+    redact_group_snapshot(&mut corrupt_json, &corrupt_seeded, corrupt_dir.path());
+    insta::assert_json_snapshot!(
+        "artifact_abandon_extraction_group_refusals_change_nothing",
+        Value::Array(vec![receipt_json, corrupt_json])
+    );
+}
+
+#[test]
+fn artifact_abandon_extraction_group_out_of_range_is_bad_args_before_database_open() {
+    for (operation_id, generation) in [("9223372036854775808", "2"), ("900", "4294967296")] {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sqlite");
+        let report = run(
+            Command::new(env!("CARGO_BIN_EXE_voom")).args([
+                "--database-url",
+                &sqlite_url_for(&missing),
+                "artifact",
+                "abandon-extraction-group",
+                "--operation-id",
+                operation_id,
+                "--dispatch-generation",
+                generation,
+            ]),
+            Some(1),
+        );
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["error"]["code"], "BAD_ARGS");
+        assert!(!missing.exists());
+    }
+}
