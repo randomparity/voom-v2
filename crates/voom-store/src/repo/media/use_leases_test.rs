@@ -266,6 +266,8 @@ async fn acquire_with_expiry_at_latest_instant_succeeds() {
         .unwrap();
 
     assert_eq!(lease.expires_at, Some(latest_instant()));
+    let persisted = repo.get(lease.id).await.unwrap().unwrap();
+    assert_eq!(persisted.expires_at, Some(latest_instant()));
 }
 
 #[tokio::test]
