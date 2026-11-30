@@ -1911,6 +1911,50 @@ async fn remote_acquire_rejects_byte_work_owned_by_another_node() {
 }
 
 #[tokio::test]
+async fn remote_acquire_never_admits_undecodable_workflow_ticket() {
+    let operation = "synthetic.workflow.operation.edit_tracks";
+    let fixture = remote_fixture(&[(operation, vec!["shared_mount"])], &[operation], &[]).await;
+    let ticket = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: None,
+            kind: ticket_op(operation),
+            priority: 0,
+            payload: json!({"not": "a workflow ticket payload"}),
+            max_attempts: 1,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(ticket.id, T0)
+        .await
+        .unwrap();
+
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("gate-undecodable", "hash-gate-undecodable"))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(outcome, RemoteAcquireOutcome::Idle { .. }),
+        "an undecodable workflow ticket must not be admitted: {outcome:?}"
+    );
+    let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    let plans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_access_plans")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(plans, 0);
+}
+
+#[tokio::test]
 async fn remote_acquire_invalid_ttl_is_idempotent_and_does_not_lease() {
     let fixture = remote_fixture(&[(OP, vec!["shared_mount"])], &[OP], &[]).await;
     let ticket_id = fixture.ready_ticket(OP).await;
