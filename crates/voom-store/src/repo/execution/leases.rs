@@ -1091,6 +1091,40 @@ impl SqliteLeaseRepo {
         Ok(held.is_some())
     }
 
+    /// Return the lowest-id lease of a ticket that concluded it: a success
+    /// (`released`) or a terminal failure (`failed_terminal`). Retry, expiry
+    /// and force-release history is ignored, because it legitimately precedes
+    /// a ticket returning to `ready`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::Database`] if the lease history cannot be queried
+    /// or decoded.
+    pub async fn concluded_lease_for_ticket_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        ticket_id: TicketId,
+    ) -> Result<Option<(LeaseId, ReleaseReason)>, VoomError> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, release_reason FROM leases WHERE ticket_id = ? \
+             AND release_reason IN ('released', 'failed_terminal') ORDER BY id LIMIT 1",
+        )
+        .bind(i64_from_u64(
+            ticket_id.0,
+            concat!(module_path!(), ": ", stringify!(ticket_id.0)),
+        )?)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| VoomError::database_context("concluded lease for ticket", e))?;
+        row.map(|(id, reason)| {
+            Ok((
+                LeaseId(u64_from_i64(id, concat!(module_path!(), ": leases.id"))?),
+                ReleaseReason::parse(&reason)?,
+            ))
+        })
+        .transpose()
+    }
+
     /// Count held leases whose workers belong to one node.
     ///
     /// # Errors

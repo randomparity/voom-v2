@@ -226,6 +226,7 @@ fn voom_error_response(err: &VoomError) -> axum::response::Response {
         | ErrorCode::MissingCapability
         | ErrorCode::MalformedWorkerResult
         | ErrorCode::MalformedMedia
+        | ErrorCode::MalformedTicketPayload
         | ErrorCode::UserCancellation
         | ErrorCode::ApprovalRequired
         | ErrorCode::PriorityPolicyConflict

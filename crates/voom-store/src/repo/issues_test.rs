@@ -393,3 +393,89 @@ async fn list_open_policy_issues_by_document_and_input_prefix_for_no_longer_emit
     assert_eq!(live, vec![matching.row]);
     tx.commit().await.unwrap();
 }
+
+async fn provenance(
+    pool: &sqlx::SqlitePool,
+    ticket: u64,
+) -> Result<Option<TerminalFailureProvenance>, VoomError> {
+    let repo = SqliteIssueRepo::new(pool.clone());
+    let mut tx = pool.begin().await.unwrap();
+    let out = repo
+        .terminal_failure_provenance_in_tx(&mut tx, TicketId(ticket))
+        .await;
+    tx.rollback().await.unwrap();
+    out
+}
+
+async fn open_terminal(pool: &sqlx::SqlitePool, ticket: u64, lease: Option<u64>) -> IssueId {
+    let repo = SqliteIssueRepo::new(pool.clone());
+    let mut tx = pool.begin().await.unwrap();
+    let id = repo
+        .open_terminal_failure_in_tx(
+            &mut tx,
+            terminal_draft(ticket, lease, FailureClass::MalformedTicketPayload),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn add_link(pool: &sqlx::SqlitePool, issue: IssueId, link_type: &str, target: i64) {
+    sqlx::query(
+        "INSERT INTO issue_links (issue_id, link_type, target_type, target_id, created_at) \
+         VALUES (?, ?, ?, ?, '1970-01-01T00:00:00Z')",
+    )
+    .bind(i64::try_from(issue.0).unwrap())
+    .bind(link_type)
+    .bind(link_type)
+    .bind(target)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The provenance read is what lets a caller prove a terminal failure was
+/// lease-free (#956): it reports the issue and its lease link, if any.
+#[tokio::test]
+async fn terminal_failure_provenance_reports_ticket_only_and_leased_issues() {
+    let (pool, _tmp) = pool().await;
+    assert_eq!(provenance(&pool, 7).await.unwrap(), None);
+
+    let lease_free = open_terminal(&pool, 7, None).await;
+    let leased = open_terminal(&pool, 8, Some(42)).await;
+
+    assert_eq!(
+        provenance(&pool, 7).await.unwrap(),
+        Some(TerminalFailureProvenance {
+            issue_id: lease_free,
+            lease_id: None,
+        })
+    );
+    assert_eq!(
+        provenance(&pool, 8).await.unwrap(),
+        Some(TerminalFailureProvenance {
+            issue_id: leased,
+            lease_id: Some(LeaseId(42)),
+        })
+    );
+}
+
+/// Links that no terminal-failure writer produces are corrupt storage, not a
+/// different answer: each must surface as a database error.
+#[tokio::test]
+async fn terminal_failure_provenance_rejects_contradictory_links() {
+    for (link_type, target) in [("ticket", 99), ("ticket", 7), ("worker", 3), ("lease", 43)] {
+        let (pool, _tmp) = pool().await;
+        let issue = open_terminal(&pool, 7, Some(42)).await;
+        add_link(&pool, issue, link_type, target).await;
+
+        let err = provenance(&pool, 7).await.unwrap_err();
+
+        assert!(
+            matches!(err, VoomError::Database { .. }),
+            "{link_type} {target}: {err:?}"
+        );
+    }
+}

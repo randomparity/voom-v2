@@ -537,3 +537,56 @@ async fn latest_ticket_failure_returns_the_latest_typed_failure_event() {
         })
     ));
 }
+
+/// The writer that terminally fails an undecodable ticket verifies a replay
+/// inside its own transaction (#956), so the read must see that transaction's
+/// uncommitted rows rather than a separate pool snapshot.
+#[tokio::test]
+async fn latest_ticket_failure_in_tx_reads_the_callers_transaction() {
+    use voom_core::{FailureClass, TicketId};
+    use voom_events::payload::TicketFailedTerminalPayload;
+
+    let (pool, _tmp) = pool().await;
+    let repo = SqliteEventRepo::new(pool.clone());
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        repo.latest_ticket_failure_in_tx(&mut tx, TicketId(17))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    repo.append_in_tx(
+        &mut tx,
+        EventEnvelope {
+            occurred_at: OffsetDateTime::UNIX_EPOCH,
+            subject_type: SubjectType::Ticket,
+            subject_id: Some(17),
+            trace_id: None,
+            payload: Event::TicketFailedTerminal(TicketFailedTerminalPayload {
+                ticket_id: TicketId(17),
+                attempt: 1,
+                max_attempts: 3,
+                reason: "terminal".to_owned(),
+                class: FailureClass::MalformedTicketPayload,
+                issue_id: None,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+
+    let latest = repo
+        .latest_ticket_failure_in_tx(&mut tx, TicketId(17))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    assert!(matches!(
+        latest.payload,
+        Event::TicketFailedTerminal(TicketFailedTerminalPayload {
+            class: FailureClass::MalformedTicketPayload,
+            ..
+        })
+    ));
+}
