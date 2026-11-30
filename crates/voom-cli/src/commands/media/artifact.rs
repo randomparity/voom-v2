@@ -5,8 +5,9 @@ use serde::Serialize;
 use voom_control_plane::artifact::{
     ArtifactDetail, ArtifactInspectionState, ArtifactListInput, ArtifactSummary,
     CommitArtifactInput, CommitArtifactPreMutationReport, CommitArtifactReport,
-    CommitPlacementIntent, CommitRecoveryReport, CommitSummary, PathFacts, PathObservation,
-    RecoverySummary, VerificationSummary, VerifyArtifactInput, VerifyArtifactReport,
+    CommitPlacementIntent, CommitRecoveryReport, CommitSummary, ExtractionGroupAbandonment,
+    PathFacts, PathObservation, RecoverySummary, VerificationSummary, VerifyArtifactInput,
+    VerifyArtifactReport,
 };
 use voom_core::ids::ArtifactCommitIntentId;
 use voom_core::{ArtifactHandleId, ErrorCode};
@@ -19,12 +20,25 @@ use crate::envelope::{Local, emit_err, emit_err_with_data, emit_ok, emit_ok_page
 const COMMAND_VERIFY: &str = "artifact.verify";
 const COMMAND_COMMIT: &str = "artifact.commit";
 const COMMAND_RECOVER_COMMIT: &str = "artifact.recover_commit";
+const COMMAND_ABANDON_EXTRACTION_GROUP: &str = "artifact.abandon_extraction_group";
 const COMMAND_LIST: &str = "artifact.list";
 const COMMAND_SHOW: &str = "artifact.show";
 
 #[derive(Debug, Serialize)]
 struct ArtifactEnvelopeData<T> {
     artifact: T,
+}
+
+#[derive(Debug, Serialize)]
+struct ExtractionGroupEnvelopeData {
+    extraction_group: ExtractionGroupData,
+}
+
+#[derive(Debug, Serialize)]
+struct ExtractionGroupData {
+    operation_id: u64,
+    dispatch_generation: u32,
+    members: Vec<CommitArtifactData>,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,6 +248,10 @@ pub async fn run(database_url: &str, local: Local, command: ArtifactCommand) -> 
             artifact_handle_id,
             abort_intent,
         } => recover_commit(database_url, local, artifact_handle_id, abort_intent).await,
+        ArtifactCommand::AbandonExtractionGroup {
+            operation_id,
+            dispatch_generation,
+        } => abandon_extraction_group(database_url, local, operation_id, dispatch_generation).await,
         ArtifactCommand::List {
             state,
             after_id,
@@ -371,6 +389,34 @@ async fn recover_commit(
     }
 }
 
+async fn abandon_extraction_group(
+    database_url: &str,
+    local: Local,
+    operation_id: u64,
+    dispatch_generation: u32,
+) -> io::Result<i32> {
+    let command = COMMAND_ABANDON_EXTRACTION_GROUP;
+    let cp = match open_control_plane(command, database_url, &local).await? {
+        Ok(cp) => cp,
+        Err(code) => return Ok(code),
+    };
+    match cp
+        .abandon_extraction_group(operation_id, dispatch_generation)
+        .await
+    {
+        Ok(group) => emit_ok(
+            command,
+            ExtractionGroupEnvelopeData {
+                extraction_group: ExtractionGroupData::from(group),
+            },
+            Some(local),
+            Vec::new(),
+        )
+        .map(|()| 0),
+        Err(err) => emit_voom_error(command, &err, local),
+    }
+}
+
 async fn list(
     database_url: &str,
     local: Local,
@@ -472,6 +518,20 @@ impl From<CommitArtifactReport> for CommitArtifactData {
             result_file_version_id: report.result_file_version_id.map(|id| id.0),
             result_file_location_id: report.result_file_location_id.map(|id| id.0),
             recovery_required: report.recovery_required.map(CommitRecoveryData::from),
+        }
+    }
+}
+
+impl From<ExtractionGroupAbandonment> for ExtractionGroupData {
+    fn from(group: ExtractionGroupAbandonment) -> Self {
+        Self {
+            operation_id: group.operation_id,
+            dispatch_generation: group.dispatch_generation,
+            members: group
+                .members
+                .into_iter()
+                .map(CommitArtifactData::from)
+                .collect(),
         }
     }
 }
