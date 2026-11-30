@@ -18,7 +18,7 @@ use crate::workflow::plan::envelope;
 use crate::workflow::plan::expansion::{
     ExpansionContext, branch_ids_from_paths, expand_backup_completion, expand_probe_completion,
     expand_quality_completion, expand_scanner_completion, expand_transform_completion,
-    parent_storage_root, parent_storage_source,
+    parent_destination_root, parent_storage_root, parent_storage_source,
 };
 use crate::workflow::plan::model::WorkflowPlan;
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
@@ -647,6 +647,105 @@ async fn transform_backup_child_declares_write_on_the_backup_root_its_envelope_w
         envelope::parent_envelope_output(&backup.rendered_payload).map(|(root, _)| root),
         Some(backup_root),
         "the envelope writes where the declaration says"
+    );
+}
+
+/// The roots a declaration reads.
+fn read_roots(declaration: &voom_core::ArtifactAccessDeclaration) -> Vec<StorageRootId> {
+    declaration
+        .entries()
+        .iter()
+        .filter(|entry| entry.rights.contains(&voom_core::ArtifactAccessRight::Read))
+        .map(|entry| entry.target.storage_root_id())
+        .collect()
+}
+
+#[tokio::test]
+async fn transform_children_declare_their_read_on_the_staged_output_root() {
+    // #968: the children read the transform's staged output, which lives in the
+    // staging root, not the source root the transform itself read.
+    let fixture = WorkflowExpansionFixture::new().await;
+    let staging = fixture
+        .point_default_at_second_root("default_staging_root_id")
+        .await;
+    sqlx::query("UPDATE library_roots SET default_backup_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .bind(i64::try_from(staging.0).unwrap())
+        .execute(&fixture.cp.pool)
+        .await
+        .unwrap();
+    let transform = fixture
+        .seed_succeeded_ticket_in_branch(
+            "transcode",
+            transform_branch("file-001"),
+            OperationKind::TranscodeVideo,
+            transform_parent_envelope_on(staging, "staged/file-001/file-001.mkv"),
+            serde_json::json!({"output_path": "/staging/file-001.h265.mkv"}),
+        )
+        .await;
+
+    expand_transform_completion(&fixture.ctx(), "file-001", &transform)
+        .await
+        .unwrap();
+
+    for node_id in ["backup", "external-sync", "issue", "use-lease"] {
+        let child = fixture.ticket(node_id, "file-001").await;
+        assert_eq!(
+            child.rendered_payload["source_storage_root_id"],
+            serde_json::json!(staging.0),
+            "{node_id} reads the staged output"
+        );
+    }
+    let backup = fixture.ticket("backup", "file-001").await;
+    assert_eq!(
+        read_roots(&backup.declared_artifact_access.unwrap()),
+        vec![staging],
+        "the declaration reads the root its envelope copies from"
+    );
+}
+
+#[tokio::test]
+async fn backup_verify_child_declares_its_read_on_the_backup_root() {
+    // #968: verify reads the backup artifact, which lives in the backup root,
+    // not the source root the backup itself read.
+    let fixture = WorkflowExpansionFixture::new().await;
+    let backup_root = fixture
+        .point_default_at_second_root("default_backup_root_id")
+        .await;
+    let backup = fixture
+        .seed_succeeded_ticket_in_branch(
+            "backup",
+            branch_for_seed("file-001", OperationKind::BackUpFile),
+            OperationKind::BackUpFile,
+            serde_json::json!({
+                "media_dispatch": {
+                    "operation": "back_up_file",
+                    "destination": {
+                        "storage_root_id": backup_root.0,
+                        "provider_relative_locator": "file-001/file-001.mkv",
+                        "overwrite": false,
+                    },
+                }
+            }),
+            serde_json::json!({
+                "local_backup_id": "backup-local-001",
+                "agent_observed": {
+                    "outputs": [{
+                        "facts": {"size_bytes": 99_u64, "content_hash": "blake3:copy"},
+                    }]
+                },
+            }),
+        )
+        .await;
+
+    expand_backup_completion(&fixture.ctx(), "file-001", &backup)
+        .await
+        .unwrap();
+
+    let verify = fixture.ticket("verify", "file-001").await;
+    assert_eq!(
+        read_roots(&verify.declared_artifact_access.unwrap()),
+        vec![backup_root]
     );
 }
 
@@ -1294,11 +1393,19 @@ fn scanner_entry(
 /// The rendered `media_dispatch` an agent-run transform leaves on its ticket:
 /// enough for the backup child's render to read the recorded staged output.
 fn transform_parent_envelope(output_locator: &str) -> Value {
+    transform_parent_envelope_on(
+        voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        output_locator,
+    )
+}
+
+/// [`transform_parent_envelope`] whose planned output lands in `output_root`.
+fn transform_parent_envelope_on(output_root: StorageRootId, output_locator: &str) -> Value {
     serde_json::json!({
         "media_dispatch": {
             "operation": "transcode_video",
             "output": {
-                "storage_root_id": voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
+                "storage_root_id": output_root.0,
                 "provider_relative_locator": output_locator,
                 "overwrite": false,
             },
@@ -1464,4 +1571,33 @@ fn seed_declaration(
         rendered_payload,
     )
     .unwrap()
+}
+
+#[test]
+fn a_parent_destination_root_is_required_and_must_match_its_envelope() {
+    let ok = payload(serde_json::json!({
+        "destination_storage_root_id": 5,
+        "media_dispatch": {"output": {
+            "storage_root_id": 5,
+            "provider_relative_locator": "staged/a.mkv",
+        }},
+    }));
+    assert_eq!(parent_destination_root(&ok).unwrap(), StorageRootId(5));
+
+    let absent = payload(serde_json::json!({ "source_storage_root_id": 3 }));
+    let error = parent_destination_root(&absent).unwrap_err();
+    assert!(error.to_string().contains("destination_storage_root_id"));
+
+    let zero = payload(serde_json::json!({ "destination_storage_root_id": 0 }));
+    assert!(parent_destination_root(&zero).is_err());
+
+    let disagree = payload(serde_json::json!({
+        "destination_storage_root_id": 5,
+        "media_dispatch": {"output": {
+            "storage_root_id": 6,
+            "provider_relative_locator": "staged/a.mkv",
+        }},
+    }));
+    let error = parent_destination_root(&disagree).unwrap_err();
+    assert!(error.to_string().contains("does not match"), "{error}");
 }
