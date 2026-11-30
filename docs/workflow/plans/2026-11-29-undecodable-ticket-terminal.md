@@ -189,7 +189,8 @@ Steps:
 - Consumes the existing private helpers in `cases/execution/tickets.rs`, widened to
   `pub(super)`: `transition_pre_lease_failure_ticket(tx, &Ticket, next_attempt: u32,
   terminal: bool, now) -> Result<Ticket>`, `emit_pre_lease_failure_event(tx, &Ticket,
-  terminal: bool, reason: &str, FailureClass, now) -> Result<()>` and
+  terminal: bool, reason: &str, FailureClass, now) -> Result<Option<IssueId>>` (changed from
+  `Result<()>` to return the opened issue id) and
   `require_no_held_lease(tx, TicketId)`. It also consumes `ticket_job_cancelled_in_tx`,
   `SqliteLeaseRepo::has_held_for_ticket_in_tx`, `WorkflowTicketPayload::parse_ticket`,
   `append_event` and `commit_tx`.
@@ -262,10 +263,10 @@ Steps:
      4. `ticket_job_cancelled_in_tx`, which returns `JobCancelled`.
      5. `attempt.checked_add(1)` (`Internal` on overflow).
      6. `transition_pre_lease_failure_ticket(tx, &ticket, next_attempt, true, now)`.
-     7. `emit_pre_lease_failure_event(tx, &failed, true, &reason, MalformedTicketPayload, now)`.
-     8. Read the issue id back through `terminal_failure_provenance_in_tx`; `None` is
-        `Internal`.
-     9. `commit_tx`, which returns `Failed`.
+     7. `emit_pre_lease_failure_event(tx, &failed, true, &reason, MalformedTicketPayload, now)`,
+        which now returns the `Option<IssueId>` it opened (`Some` on the terminal branch, so
+        `None` here is `Internal`). The existing caller ignores it.
+     8. `commit_tx`, which returns `Failed`.
    - `verify_contained_in_tx` reads the latest failure event and applies the design's replay
      rules (step 5). It then calls `reject_concluded_lease` and returns `AlreadyFailed`.
    - Register `pub(crate) mod undecodable_tickets;` in `cases/execution/mod.rs`. Add
