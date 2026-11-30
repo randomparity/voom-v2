@@ -1095,3 +1095,25 @@ async fn unknown_persisted_state_is_a_database_error() {
     assert_eq!(error.code(), "DB_UNREACHABLE", "{error:?}");
     assert!(error.to_string().contains("not in vocab"), "{error}");
 }
+
+#[tokio::test]
+async fn get_by_id_reads_the_operation_and_misses_unknown_ids() {
+    let fixture = fixture().await;
+    let id = force_claimed_state(&fixture, "prepared", 2, "live").await;
+    let by_key = fixture
+        .repo
+        .get_exact_by_key(&fixture.operation(), &outputs())
+        .await
+        .unwrap();
+    let mut tx = fixture.pool.begin().await.unwrap();
+    let by_id = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, id)
+        .await
+        .unwrap();
+    assert_eq!(by_id, by_key);
+    // Group abandonment resolves by id with or without a live claim.
+    for missing in [id + 1, u64::MAX] {
+        let found = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, missing).await;
+        assert_eq!(found.unwrap(), None, "{missing}");
+    }
+    tx.rollback().await.unwrap();
+}
