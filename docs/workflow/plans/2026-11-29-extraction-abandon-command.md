@@ -8,8 +8,11 @@ stranded group. Spec: `docs/workflow/specs/2026-11-29-extraction-abandon-command
 
 Tech stack: Rust, clap 4, tokio, sqlx (tests only), insta JSON snapshots.
 
-Expected implementation size: 230–290 changed lines (S) — about 45 production lines in two CLI
-files, 170–220 test lines (mostly the group fixture's SQL) and 20–30 runbook lines.
+Expected implementation size: 380–410 changed lines (S) — about 75 production lines in two CLI
+files, about 295 test lines (the group fixture, its prepare-without-driver helper and state
+reader) and about 35 runbook lines. Corrected after the build: the first estimate (230–290)
+omitted the fixture's prepare helper and rustfmt's expansion of the handler; scope and design
+are unchanged.
 
 ## Global Constraints
 
@@ -27,7 +30,7 @@ files, 170–220 test lines (mostly the group fixture's SQL) and 20–30 runbook
 | `crates/voom-cli/src/cli.rs` | modify | `ArtifactCommand::AbandonExtractionGroup` and argument bounds (S4) |
 | `crates/voom-cli/src/commands/media/artifact.rs` | modify | handler and `ExtractionGroupData` envelope (S1–S3) |
 | `crates/voom-cli/tests/artifact_envelope.rs` | modify | stranded-group fixture and S1–S4 proofs |
-| `crates/voom-cli/tests/snapshots/artifact_envelope__*.snap` | create | two snapshots |
+| `crates/voom-cli/tests/snapshots/artifact_envelope__*.snap` | create | two snapshot files (six envelopes) |
 | `docs/runbooks/operator-node-agent.md` | modify | operator procedure (S5) |
 
 A clean extension: no caller migrates and no path is removed.
