@@ -87,6 +87,15 @@ pub struct CommitRecoveryReport {
     pub result_file_location_id: Option<FileLocationId>,
 }
 
+/// Result of abandoning one stranded extraction group (#959).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractionGroupAbandonment {
+    pub operation_id: u64,
+    pub dispatch_generation: u32,
+    /// One failed-record report per member, in output ordinal order.
+    pub members: Vec<CommitArtifactReport>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitArtifactPreMutationReport {
     pub artifact_handle_id: ArtifactHandleId,
@@ -213,6 +222,21 @@ impl ControlPlane {
         intent_id: ArtifactCommitIntentId,
     ) -> Result<CommitArtifactReport, VoomError> {
         recovery::abort_commit(self, artifact_handle_id, intent_id).await
+    }
+
+    /// Abandon a whole stranded extraction group at `expected_generation`
+    /// (ADR 0139 per member, ADR 0148 for the operation) in one transaction.
+    ///
+    /// # Errors
+    /// `NotFound` for an unknown operation; `Conflict` for another generation or
+    /// state, a receipt-bearing or otherwise ineligible member, or staging drift;
+    /// a database error for contradictory durable state.
+    pub async fn abandon_extraction_group(
+        &self,
+        operation_id: u64,
+        expected_generation: u32,
+    ) -> Result<ExtractionGroupAbandonment, VoomError> {
+        recovery::abandon_extraction_group(self, operation_id, expected_generation).await
     }
 }
 
