@@ -4005,7 +4005,9 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
             }
         }
         bind_group(&cp, &group, "prepared").await;
-        let error = cp.abandon_extraction_group(900, 2).await.unwrap_err();
+        let Err(error) = cp.abandon_extraction_group(900, 2).await else {
+            panic!("{receipt}: a member that may hold target bytes was abandoned");
+        };
         assert_eq!(
             error.error_code(),
             ErrorCode::Conflict,
