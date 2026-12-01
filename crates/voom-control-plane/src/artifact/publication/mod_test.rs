@@ -800,3 +800,222 @@ async fn abandoned_synthesis_commit_readmits_a_fresh_generation() {
         "{repeated}"
     );
 }
+
+impl WaitFixture {
+    /// Release lease 1 and hold `lease` on ticket 1 for the same worker.
+    async fn sql_release_lease_and_hold(&self, lease: i64) {
+        sqlx::raw_sql(RELEASE_LEASE)
+            .execute(&self.publisher)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO leases (id,ticket_id,worker_id,state,acquired_at,expires_at,last_heartbeat_at,ttl_seconds)
+            VALUES (?,1,1,'held','1970-01-01T00:00:00Z','1970-01-01T00:01:00Z','1970-01-01T00:00:00Z',60)")
+            .bind(lease).execute(&self.publisher).await.unwrap();
+    }
+}
+
+/// Re-point ticket 1 at an extract-audio workflow operation over the waiter
+/// fixture's source, whose pinned snapshot carries one non-commentary audio stream.
+async fn extraction_ticket(fixture: &WaitFixture) {
+    let pool = &fixture.publisher;
+    let snapshot = json!({"container": "mkv", "streams": [
+        {"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"},
+        {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "eac3", "channels": 6,
+            "language": "eng", "disposition": {"default": true, "forced": false, "commentary": false}}
+    ]});
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
+        .bind(snapshot.to_string()).execute(pool).await.unwrap();
+    let pinned = voom_store::repo::media::identity::MediaSnapshotRepo::get_media_snapshot(
+        &fixture.cp.identity,
+        voom_core::MediaSnapshotId(9_100_001),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let outputs = voom_plan::planner::audio::extract_audio_outputs(
+        &crate::media_snapshot::planning_input(1, &pinned),
+        None,
+        "node-extraction",
+        "opus",
+    )
+    .unwrap();
+    let [descriptor] = outputs.as_slice() else {
+        panic!("one selected stream plans one output: {outputs:?}");
+    };
+    let audio_payload = json!({"type": "extract_audio", "target_codec": "opus", "container": "ogg",
+        "source_media_snapshot_id": 9_100_001, "operation_id": "node-extraction",
+        "outputs": outputs});
+    let dispatch = json!({
+        "operation": "extract_audio", "schema": voom_core::PROTOCOL_VERSION,
+        "source": {"storage_root_id": 9_000_001, "provider_relative_locator": "workflow-fixture.mkv"},
+        "expected": {"size_bytes": 1024, "content_hash": "blake3:workflow-fixture",
+            "modified_at": null, "local_file_key": null},
+        "output_container": "ogg",
+        "outputs": [{"output_id": descriptor.output_id,
+            "selection": {"snapshot_stream_id": "a-1", "provider_stream_index": 1},
+            "audio_codec": "opus",
+            "output": {"storage_root_id": 9_000_001,
+                "provider_relative_locator": "extract-stage/out.eng.opus", "overwrite": false}}],
+    });
+    let payload = WorkflowTicketPayload::new_for_test(
+        "workflow", "plan", "node", "branch", OperationKind::ExtractAudio,
+        json!({"source_file_version_id": 9_000_001, "source_location_id": 9_000_001,
+            "source_storage_root_id": 9_000_001, "media_dispatch": dispatch, "audio": audio_payload}),
+    )
+    .to_ticket_payload()
+    .unwrap();
+    sqlx::query("UPDATE tickets SET kind = 'synthetic.workflow.operation.extract_audio', payload = ? WHERE id = 1")
+        .bind(payload.to_string()).execute(pool).await.unwrap();
+}
+
+/// Admit ticket 1's extraction under `lease`, as remote acquisition does, and
+/// return the output locators of the dispatch handed to the encoder.
+async fn admit_extraction(cp: &ControlPlane, lease: LeaseId) -> Result<Vec<String>, VoomError> {
+    let ticket = cp.tickets.get(TicketId(1)).await?.unwrap();
+    let lease = cp.leases.get(lease).await?.unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: admit extraction").await?;
+    let admitted =
+        admit_audio_in_tx(cp, &mut tx, &ticket, &lease, OffsetDateTime::UNIX_EPOCH).await?;
+    commit_tx(tx).await?;
+    let AudioAdmission::Dispatch(payload) = admitted else {
+        panic!("a planned extraction dispatches rather than reusing a committed one");
+    };
+    let outputs = payload["rendered_payload"]["media_dispatch"]["outputs"]
+        .as_array()
+        .unwrap();
+    Ok(outputs
+        .iter()
+        .map(|output| {
+            output["output"]["provider_relative_locator"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect())
+}
+
+/// (key, state, claim lease, attempt directory) of every extraction operation and
+/// attempt, by id; an operation planned without an attempt shows a `None` directory.
+async fn extraction_operations(
+    pool: &sqlx::SqlitePool,
+) -> Vec<(String, String, Option<i64>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT operation.operation_key, operation.state, operation.claim_lease_id, \
+         attempt.attempt_directory FROM audio_extract_operations operation \
+         LEFT JOIN audio_extract_dispatch_attempts attempt ON attempt.operation_id = operation.id \
+         ORDER BY operation.id, attempt.generation",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// A dispatched generation that has not been reconciled is still the live producer:
+/// admission must refuse another encoder rather than plan around it.
+#[tokio::test]
+async fn extraction_admission_refuses_a_dispatched_planned_predecessor() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
+    admit_extraction(cp, LeaseId(1)).await.unwrap();
+    let before = extraction_operations(&fixture.publisher).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].1, "planned");
+
+    fixture.sql_release_lease_and_hold(2).await;
+    let refused = admit_extraction(cp, LeaseId(2)).await.unwrap_err();
+    assert!(
+        matches!(&refused, VoomError::Conflict(message) if message.contains("already dispatched")),
+        "{refused}"
+    );
+    assert_eq!(
+        extraction_operations(&fixture.publisher).await,
+        before,
+        "a refused admission plans, claims, and dispatches nothing"
+    );
+}
+
+/// ADR 0150: after an extraction group is abandoned, the same source and settings
+/// extract again under a fresh operation whose staging cannot meet the abandoned
+/// generation's bytes.
+#[tokio::test]
+async fn extraction_admission_over_an_abandoned_predecessor_dispatches_a_fresh_operation() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
+    let abandoned_outputs = admit_extraction(cp, LeaseId(1)).await.unwrap();
+    let (abandoned_key, _, _, abandoned_directory) =
+        extraction_operations(&fixture.publisher).await.remove(0);
+    // The generation completed into a prepared group, which the operator then
+    // abandoned through the store transition `abandon-extraction-group` commits.
+    // Admission reads only the operation's key, state and generation, so the
+    // group's commit records and intents, which that command also settles, are
+    // left out; the command itself is covered in `artifact::commit`'s tests.
+    sqlx::raw_sql(
+        "UPDATE audio_extract_dispatch_attempts SET status = 'terminal', \
+            evidence_kind = 'terminal_response', evidence_at = '1970-01-01T00:00:00Z';
+         UPDATE audio_extract_operations SET state = 'prepared';",
+    )
+    .execute(&fixture.publisher)
+    .await
+    .unwrap();
+    let operation_id: i64 = sqlx::query_scalar("SELECT id FROM audio_extract_operations")
+        .fetch_one(&fixture.publisher)
+        .await
+        .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(&fixture.publisher, "test: abandon")
+        .await
+        .unwrap();
+    voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
+        &mut tx,
+        u64::try_from(operation_id).unwrap(),
+        0,
+        OffsetDateTime::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    fixture.sql_release_lease_and_hold(2).await;
+    let fresh_outputs = admit_extraction(cp, LeaseId(2)).await.unwrap();
+
+    let operations = extraction_operations(&fixture.publisher).await;
+    let [abandoned, fresh] = operations.as_slice() else {
+        panic!("re-admission adds exactly one operation: {operations:?}");
+    };
+    assert_eq!(
+        abandoned,
+        &(
+            abandoned_key.clone(),
+            "abandoned".to_owned(),
+            None,
+            abandoned_directory.clone()
+        ),
+        "the abandoned row is history, never re-claimed"
+    );
+    assert_eq!(fresh.0, format!("{abandoned_key}#abandoned-1"));
+    assert_eq!(fresh.1, "planned");
+    assert_eq!(
+        fresh.2,
+        Some(2),
+        "the fresh operation is claimed by the new lease"
+    );
+    assert_ne!(
+        fresh.3, abandoned_directory,
+        "the fresh generation must not stage into the abandoned generation's directory"
+    );
+    assert_eq!(fresh_outputs.len(), abandoned_outputs.len());
+    let fresh_directory = fresh.3.as_deref().unwrap();
+    let fresh_relative = &fresh_directory[fresh_directory.rfind("operation-").unwrap()..];
+    for (fresh_output, abandoned_output) in fresh_outputs.iter().zip(&abandoned_outputs) {
+        assert!(
+            fresh_output.starts_with(&format!("{fresh_relative}/")),
+            "the dispatch stages under the claimed attempt directory: {fresh_output}"
+        );
+        assert_ne!(
+            fresh_output, abandoned_output,
+            "rewritten output paths must not collide"
+        );
+    }
+}
