@@ -1954,6 +1954,61 @@ async fn remote_acquire_never_admits_undecodable_workflow_ticket() {
     assert_eq!(plans, 0);
 }
 
+/// One undecodable node-local media-dispatch ticket must not poison remote
+/// acquisition for every worker that sees it (#982): it is skipped, never
+/// leased, and left ready for the local executor's lease-free terminal
+/// settlement (ADR 0149), while the valid sibling in the same snapshot is
+/// still served.
+#[tokio::test]
+async fn remote_acquire_skips_undecodable_media_dispatch_ticket_and_serves_sibling() {
+    let media = "synthetic.workflow.operation.verify_artifact";
+    let fixture = remote_fixture(
+        &[(media, vec!["shared_mount"]), (OP, vec!["shared_mount"])],
+        &[media, OP],
+        &[],
+    )
+    .await;
+    let undecodable = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: None,
+            kind: ticket_op(media),
+            priority: 100,
+            payload: json!({"not": "a workflow ticket payload"}),
+            max_attempts: 1,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(undecodable.id, T0)
+        .await
+        .unwrap();
+    let valid = fixture.ready_ticket(OP).await;
+
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("undecodable-media", "hash-undecodable-media"))
+        .await
+        .unwrap();
+
+    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
+        panic!("expected the valid sibling to be served, got {outcome:?}");
+    };
+    assert_eq!(dispatch.ticket_id, valid);
+    let skipped = fixture
+        .cp
+        .tickets()
+        .get(undecodable.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skipped.state, TicketState::Ready);
+    assert_eq!(skipped.attempt, 0);
+    assert_eq!(count(&fixture.cp, EventKind::LeaseAcquired).await, 1);
+}
+
 #[tokio::test]
 async fn remote_acquire_invalid_ttl_is_idempotent_and_does_not_lease() {
     let fixture = remote_fixture(&[(OP, vec!["shared_mount"])], &[OP], &[]).await;

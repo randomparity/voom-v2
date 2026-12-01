@@ -214,7 +214,7 @@ impl ControlPlane {
             // ADR0075 leaves markerless policy verification on its existing
             // bundled adapter. A remote lease must not race that adapter for
             // a workflow ticket carrying no node execution envelope.
-            if legacy_workflow_media_ticket(&ticket)? {
+            if legacy_workflow_media_ticket(&ticket) {
                 continue;
             }
             match resolve_ticket_owner_locality_in_tx(tx, &ticket, input.node_id).await? {
@@ -651,17 +651,17 @@ impl ControlPlane {
     }
 }
 
-pub(super) fn legacy_workflow_media_ticket(ticket: &Ticket) -> Result<bool, VoomError> {
+/// A decodable node-local media-dispatch workflow ticket without a
+/// `media_dispatch` envelope. An undecodable one is not legacy work: the
+/// owner-local gate classifies it `Undecodable` and never admits it (#982).
+pub(super) fn legacy_workflow_media_ticket(ticket: &Ticket) -> bool {
     if !matches!(ticket.kind.normalize(), voom_core::NormalizedTicketOperation::Known { kind, namespaced: true }
         if kind.is_node_local_media_dispatch())
     {
-        return Ok(false);
+        return false;
     }
-    let payload = WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
-        .map_err(|error| {
-            VoomError::database(format!("workflow remote eligibility payload: {error}"))
-        })?;
-    Ok(payload.rendered_payload.get("media_dispatch").is_none())
+    WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
+        .is_ok_and(|payload| payload.rendered_payload.get("media_dispatch").is_none())
 }
 
 /// What the owner-local gate proved about one ready ticket.
