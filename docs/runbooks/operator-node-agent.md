@@ -374,8 +374,12 @@ ever finishes the entire group, and `--abort-intent` refuses group members. When
 on a member keeps returning `CONFLICT` with `extraction recovery requires the entire live
 prepared operation` or `extraction recovery has an unresolved member; no outputs published` —
 for example because the source was retired, its root went inactive or the extraction's claim
-expired — the group holds its members' commit slots until it is abandoned. Stop the node agent
-that owns the group's root first. Then:
+expired, or because the agent stopped while promoting the group's members — the group holds its
+members' commit slots until it is abandoned. After that refusal, leave the node agent that owns the
+group's root running for at least one poll interval: it re-observes every `recovery_required`
+member and records whether its target is present. Then stop that agent, confirm no older agent
+process for that node is still alive and that the group's library root is mounted (an empty
+mount point reads as an absent target), and abandon promptly:
 
 1. Read the group's operation id and dispatch generation from the `recover-commit` refusal,
    which ends `(operation <id>, generation <n>)`. To re-check a group's current state, or when
@@ -402,9 +406,33 @@ Every refusal changes nothing:
 |---|---|---|
 | `NOT_FOUND` naming the operation | no such operation id | re-run the lookup |
 | `CONFLICT` "… is not a prepared or recovery_required group at generation N" | the generation is not current, or the group is not `prepared`/`recovery_required` | re-run the lookup: `abandoned` means it is already done, `committed` means it finished; otherwise retry with the current generation |
-| `CONFLICT` "extraction member intent N is not a receiptless …" | a member is already terminal or carries a node receipt, so it may have touched target bytes | this command never abandons such a group; it stays with `recover-commit` |
+| `CONFLICT` "extraction member intent N is not abandonable … (state T, receipt R, supplemental S)" | a member is already terminal, or carries a node receipt and its owner's latest re-observation did not find its target absent with no temp sibling | by supplemental `S`: `None` — restart the owning agent, wait one poll interval and retry; `applied` or `mismatched` — the target holds bytes, see the manual procedure below; `outcome_unknown` — a `.voom-tmp.` sibling sits beside the target, so a copy may still be in flight; `recover-commit` cannot resolve any of these |
 | `CONFLICT` "… staging location epoch changed" | a member's staging file changed since prepare | investigate the staging file; not abandonable as is |
 | `DB_UNREACHABLE` | the catalog contradicts itself (for example an output with no commit) | stop and investigate the named rows; do not edit them to force abandonment |
+
+A member whose node receipt is `applying` with no further result is admitted once its owner has
+re-observed the target as absent with no temp sibling, the same evidence on which standalone
+`recover-commit` re-drives a commit
+([ADR 0151](../adr/0151-abandon-group-on-target-absent-evidence.md)).
+
+No command abandons a group while a member's target holds bytes. Two shapes need a manual step
+first, and both end in the procedure above:
+
+- **A member's target holds different bytes (`mismatched`).** Those bytes did not come from this
+  extraction. Inspect the file at the member's target path. If it must be kept, the group cannot
+  be abandoned; leave it stranded and keep the file. Otherwise move the file out of the library
+  root (keep a copy; do not delete it), restart the owning agent, wait one poll interval so the
+  re-observation finds the target absent, then stop the agent and abandon the group.
+- **One member already applied while another is unresolved (`applied`).** The applied member's
+  bytes sit at its target path, but the group never published them, so the catalog does not
+  track them. No command publishes the applied member alone. Move that file out of the library
+  root (keep a copy), restart the owning agent, wait one poll interval, then stop the agent and
+  abandon the group. Re-extraction writes the output again.
+
+Do not copy staged bytes onto a target by hand, and do not edit catalog rows. A `.voom-tmp.`
+sibling beside a target means an earlier copy may still be running. Confirm no older agent
+process for that node is alive, then remove the sibling, restart the owning agent, wait one poll
+interval, stop the agent and abandon the group.
 
 A signal that arrives while the agent is still retrying activation against an unreachable
 control plane stops it immediately and exits successfully. No child has started at that

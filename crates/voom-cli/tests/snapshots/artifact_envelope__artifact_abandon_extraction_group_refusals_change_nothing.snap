@@ -15,7 +15,7 @@ expression: "Value::Array(vec![receipt_json, corrupt_json])"
     "warnings": [],
     "error": {
       "code": "CONFLICT",
-      "message": "conflict: extraction member intent 2 is not a receiptless pending, authorized or recovery_required commit"
+      "message": "conflict: extraction member intent 2 is not abandonable: it must be a pending, authorized or recovery_required commit that is receiptless or whose latest re-observation found its target absent with no temp sibling (state authorized, receipt Some(\"applying\"), supplemental None)"
     }
   },
   {

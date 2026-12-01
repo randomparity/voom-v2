@@ -218,12 +218,22 @@ fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomEr
     Ok(())
 }
 
-/// ADR 0139 eligibility for one group member. Group recovery marks a receiptless
-/// authorized member `recovery_required`, so that state is eligible.
+/// ADR 0139 eligibility for one group member, widened by ADR 0151. Group recovery
+/// marks a receiptless authorized member `recovery_required`, so that state is eligible.
+/// A receipt-bearing member is eligible only while its owner's latest re-observation
+/// (the supplemental slot, written only on a `recovery_required` intent) found its
+/// target absent with no temp sibling.
 fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
 ) -> Result<(), VoomError> {
+    let receipt_evidence_allows = match (&intent.receipt, &intent.supplemental_receipt) {
+        (None, None) => true,
+        (_, Some(CommitReceipt::OutcomeUnknown(unknown))) => {
+            unknown.reason == RESOLVED_NOT_APPLIED_REASON
+        }
+        _ => false,
+    };
     if !matches!(
         scope.record.state,
         ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
@@ -232,13 +242,20 @@ fn require_abandonable_member(
         ArtifactCommitIntentState::Pending
             | ArtifactCommitIntentState::Authorized
             | ArtifactCommitIntentState::RecoveryRequired
-    ) || intent.receipt.is_some()
-        || intent.supplemental_receipt.is_some()
+    ) || !receipt_evidence_allows
     {
         return Err(VoomError::Conflict(format!(
-            "extraction member intent {} is not a receiptless pending, authorized or \
-             recovery_required commit",
-            intent.id
+            "extraction member intent {} is not abandonable: it must be a pending, authorized \
+             or recovery_required commit that is receiptless or whose latest re-observation \
+             found its target absent with no temp sibling (state {}, receipt {:?}, \
+             supplemental {:?})",
+            intent.id,
+            intent.state.as_str(),
+            intent.receipt.as_ref().map(CommitReceipt::kind_str),
+            intent
+                .supplemental_receipt
+                .as_ref()
+                .map(CommitReceipt::kind_str),
         )));
     }
     if scope.location.retired_at.is_none() && scope.location.epoch != intent.staging_location_epoch
