@@ -895,14 +895,15 @@ async fn admit_extraction(cp: &ControlPlane, lease: LeaseId) -> Result<Vec<Strin
         .collect())
 }
 
-/// (key, state, claim lease, attempt directory) of every extraction operation, by id.
+/// (key, state, claim lease, attempt directory) of every extraction operation and
+/// attempt, by id; an operation planned without an attempt shows a `None` directory.
 async fn extraction_operations(
     pool: &sqlx::SqlitePool,
-) -> Vec<(String, String, Option<i64>, String)> {
+) -> Vec<(String, String, Option<i64>, Option<String>)> {
     sqlx::query_as(
         "SELECT operation.operation_key, operation.state, operation.claim_lease_id, \
          attempt.attempt_directory FROM audio_extract_operations operation \
-         JOIN audio_extract_dispatch_attempts attempt ON attempt.operation_id = operation.id \
+         LEFT JOIN audio_extract_dispatch_attempts attempt ON attempt.operation_id = operation.id \
          ORDER BY operation.id, attempt.generation",
     )
     .fetch_all(pool)
@@ -948,6 +949,9 @@ async fn extraction_admission_over_an_abandoned_predecessor_dispatches_a_fresh_o
         extraction_operations(&fixture.publisher).await.remove(0);
     // The generation completed into a prepared group, which the operator then
     // abandoned through the store transition `abandon-extraction-group` commits.
+    // Admission reads only the operation's key, state and generation, so the
+    // group's commit records and intents, which that command also settles, are
+    // left out; the command itself is covered in `artifact::commit`'s tests.
     sqlx::raw_sql(
         "UPDATE audio_extract_dispatch_attempts SET status = 'terminal', \
             evidence_kind = 'terminal_response', evidence_at = '1970-01-01T00:00:00Z';
@@ -1002,7 +1006,8 @@ async fn extraction_admission_over_an_abandoned_predecessor_dispatches_a_fresh_o
         "the fresh generation must not stage into the abandoned generation's directory"
     );
     assert_eq!(fresh_outputs.len(), abandoned_outputs.len());
-    let fresh_relative = &fresh.3[fresh.3.rfind("operation-").unwrap()..];
+    let fresh_directory = fresh.3.as_deref().unwrap();
+    let fresh_relative = &fresh_directory[fresh_directory.rfind("operation-").unwrap()..];
     for (fresh_output, abandoned_output) in fresh_outputs.iter().zip(&abandoned_outputs) {
         assert!(
             fresh_output.starts_with(&format!("{fresh_relative}/")),
