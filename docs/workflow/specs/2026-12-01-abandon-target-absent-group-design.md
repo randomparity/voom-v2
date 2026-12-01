@@ -19,16 +19,11 @@ same refusal hits groups that had no receipt at all when recovery began.
 
 One change, in `require_abandonable_member` (`crates/voom-control-plane/src/artifact/commit/recovery.rs`):
 
-```rust
-let latest_target_absent = intent.state == ArtifactCommitIntentState::RecoveryRequired
-    && matches!(&intent.supplemental_receipt,
-        Some(CommitReceipt::OutcomeUnknown(r)) if r.reason == RESOLVED_NOT_APPLIED_REASON);
-let receiptless = intent.receipt.is_none() && intent.supplemental_receipt.is_none();
-```
-
 The member is eligible when its record is `pending` or `recovery_required`, its intent is
-`pending`, `authorized` or `recovery_required`, and `receiptless || latest_target_absent`. The
-existing staging-epoch check is unchanged. The refusal becomes:
+`pending`, `authorized` or `recovery_required`, and either both receipt slots are empty or the
+supplemental slot holds exactly `CommitReceipt::OutcomeUnknown` with reason
+`RESOLVED_NOT_APPLIED_REASON`. The store writes a supplemental only on a `recovery_required`
+intent, so no state conjunct is needed. The existing staging-epoch check is unchanged. The refusal becomes:
 
 `extraction member intent {id} is not abandonable: it must be a pending, authorized or
 recovery_required commit that is receiptless or whose latest re-observation found its target
@@ -55,12 +50,14 @@ covers the temp-sibling case.
    - no group is abandoned while the owner's latest observation of a member's target found bytes
      or a temp sibling;
    - group atomicity (#959) and the generation fence (ADR 0148) are unchanged;
-   - re-extraction after abandonment (ADR 0150) never meets bytes the abandoned operation
-     linked and the owner still observes.
+   - when a group is abandoned, the owner's latest observation found every receipt-bearing
+     member's target path empty (ADR 0150's premise as ADR 0151 qualifies it).
 3. **Accepted failure classes:**
-   - a process that journaled `applying`, survived its own incarnation and links after the
-     abandon: excluded by ADR 0074's dead-process premise. If it happens anyway, the next
-     promotion fails closed as `applied` or `mismatched` (ADR 0151);
+   - target bytes that appear after the last poll, whether from a process that journaled
+     `applying` and is still alive, an empty mount point later remounted, or another writer.
+     The abandon cannot see them; ADR 0074's dead-process premise and the runbook's
+     stop-confirm-mount steps make them unlikely, and re-extraction's promotion fails closed as
+     `applied` or `mismatched` (ADR 0151);
    - groups whose latest evidence is `applied`, `mismatched` or the temp-sibling variant stay
      refused (operator exclusions); the runbook names the manual step;
    - staged bytes of abandoned members stay on the node uncatalogued, as for receiptless
@@ -88,6 +85,6 @@ covers the temp-sibling case.
 |---|---|---|
 | S1 | focused-test | `abandon_extraction_group_admits_target_absent_member` |
 | S2 | focused-test | same test, member 0 |
-| S3 | focused-test | `abandon_extraction_group_refuses_receipt_bearing_or_drifted_member` (cases extended) |
+| S3 | focused-test | `abandon_extraction_group_refuses_receipt_bearing_or_drifted_member` (cases extended); one controlled fault per refusal arm (plan Task 1 step 6) |
 | S4 | focused-test | `voom-cli` `artifact_abandon_extraction_group_refusals_change_nothing` snapshot |
 | Runbook | task-test-not-applicable | operator prose; no executable consumer reads it |

@@ -52,8 +52,8 @@ imported in `recovery.rs`) and these test helpers in `mod_test.rs`: `fixture`, `
   …". Green: `cargo test -p voom-control-plane abandon_extraction_group_admits_target_absent_member`.
 - S3 — Mode: focused-test. Extended `abandon_extraction_group_refuses_receipt_bearing_or_drifted_member`
   with cases `applying`, `applied`, `supplemental_applied`, `supplemental_mismatched`,
-  `temp_sibling`, `staging_drift`. Red under a controlled fault that admits any `outcome_unknown`
-  supplemental (`temp_sibling` case passes abandonment). Green: `cargo test -p voom-control-plane
+  `temp_sibling`, `staging_drift`. Red under the controlled faults F1–F3 of step 6, each naming
+  the cases it turns red. Green: `cargo test -p voom-control-plane
   abandon_extraction_group_refuses_receipt_bearing_or_drifted_member`.
 - S4 — Mode: focused-test. `cargo test -p voom-cli --test artifact_envelope
   artifact_abandon_extraction_group_refusals_change_nothing` fails on the old snapshot text,
@@ -113,24 +113,25 @@ async fn abandon_extraction_group_admits_target_absent_member() {
 ```
 
 2. Run it; expect `Conflict` "extraction member intent … is not a receiptless …" (red).
-3. Replace `require_abandonable_member` in `recovery.rs`:
+3. Replace `require_abandonable_member` in `recovery.rs` with:
 
 ```rust
 /// ADR 0139 eligibility for one group member, widened by ADR 0151. Group recovery
 /// marks a receiptless authorized member `recovery_required`, so that state is eligible.
 /// A receipt-bearing member is eligible only while its owner's latest re-observation
-/// (the supplemental slot) found its target absent with no temp sibling.
+/// (the supplemental slot, written only on a `recovery_required` intent) found its
+/// target absent with no temp sibling.
 fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
 ) -> Result<(), VoomError> {
-    let receiptless = intent.receipt.is_none() && intent.supplemental_receipt.is_none();
-    let latest_target_absent = intent.state == ArtifactCommitIntentState::RecoveryRequired
-        && matches!(
-            &intent.supplemental_receipt,
-            Some(CommitReceipt::OutcomeUnknown(unknown))
-                if unknown.reason == RESOLVED_NOT_APPLIED_REASON
-        );
+    let receipt_evidence_allows = match (&intent.receipt, &intent.supplemental_receipt) {
+        (None, None) => true,
+        (_, Some(CommitReceipt::OutcomeUnknown(unknown))) => {
+            unknown.reason == RESOLVED_NOT_APPLIED_REASON
+        }
+        _ => false,
+    };
     if !matches!(
         scope.record.state,
         ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
@@ -139,7 +140,7 @@ fn require_abandonable_member(
         ArtifactCommitIntentState::Pending
             | ArtifactCommitIntentState::Authorized
             | ArtifactCommitIntentState::RecoveryRequired
-    ) || !(receiptless || latest_target_absent)
+    ) || !receipt_evidence_allows
     {
         return Err(VoomError::Conflict(format!(
             "extraction member intent {} is not abandonable: it must be a pending, authorized \
@@ -152,7 +153,15 @@ fn require_abandonable_member(
             intent.supplemental_receipt.as_ref().map(CommitReceipt::kind_str),
         )));
     }
-    // existing staging-epoch check, unchanged
+    if scope.location.retired_at.is_none() && scope.location.epoch != intent.staging_location_epoch
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction member intent {} staging location epoch changed",
+            intent.id
+        )));
+    }
+    Ok(())
+}
 ```
 
 4. Run the new test: green.
@@ -165,8 +174,13 @@ fn require_abandonable_member(
    or `OutcomeUnknown(OutcomeUnknownEvidence { reason: format!("{RESOLVED_NOT_APPLIED_REASON}_variant_target_absent_with_temp_sibling") })`.
    The expected member-1 intent state is `recovery_required` for those three cases and
    `authorized` otherwise; every case still expects `Conflict` and no change.
-6. Run the extended test: green. Then make the controlled fault (match any `OutcomeUnknown`):
-   `temp_sibling` goes red. Revert the fault and rerun: green.
+6. Run the extended test: green. Then prove each refusal arm bites, one controlled fault at a
+   time in `receipt_evidence_allows`, running the extended test under each and reverting it:
+   - F1: the `OutcomeUnknown` arm returns `true` for any reason. Expect `temp_sibling` red.
+   - F2: insert `(_, Some(_)) => true,` before `_ => false` (any supplemental admitted). Expect
+     `supplemental_applied`, `supplemental_mismatched` and `temp_sibling` red.
+   - F3: the whole `match` is replaced by `true`. Expect `applying` and `applied` red as well.
+   Record which cases went red under each fault, then rerun the unfaulted test: green.
 7. Run the CLI test; it fails on the snapshot message. `cargo insta accept`, rerun: green.
    The new message reads `… (state authorized, receipt Some("applying"), supplemental None)`.
 8. `just fmt-check`, `just lint`. Commit `fix(control-plane): abandon a group on target-absent evidence`.

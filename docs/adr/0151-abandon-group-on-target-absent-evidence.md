@@ -24,9 +24,10 @@ new generation. The operator chose on 2026-12-01 to let abandonment use the same
 `abandon_extraction_group` admits a member when one of these holds:
 
 - it is receiptless and meets today's rules (ADR 0139, #959); or
-- its intent is `recovery_required` and its supplemental receipt (the latest re-observation,
-  overwritten on each poll) is exactly `outcome_unknown` with reason
-  `target_absent_no_temp_sibling`.
+- its supplemental receipt is exactly `outcome_unknown` with reason
+  `target_absent_no_temp_sibling`. The supplemental slot holds the owner's latest
+  re-observation. The store writes it only on a `recovery_required` intent and overwrites it on
+  each poll (`append_supplemental_receipt_in_tx`).
 
 The original receipt is not consulted. Any other supplemental is refused, and so is a
 receipt with no supplemental: `applied`, `mismatched`, the temp-sibling variant, or a bare
@@ -35,43 +36,48 @@ today. Each intent is aborted (the fence is cleared), each record is failed, sta
 live at their pinned epoch are retired, and the operation becomes `abandoned` with its targets
 released.
 
-**Acting on a past observation is fenced:**
+**What fences acting on a past observation.**
 
-- `begin_read_then_write` (ADR 0083) serializes the decision with every receipt writer. Each
-  re-observation bumps `intent_epoch`, and the abort compare-and-sets on that epoch. A newer
-  observation therefore either lands before the read, and is judged, or fails.
-- No route grants byte work to a `recovery_required` intent. `applying` requires an
-  `authorized` intent with no receipt, authorize requires `pending`, and the agent only
-  re-observes a `recovery_required` member. Completion needs the fence, and abort clears it.
-- The bytes a process wrote before it stopped are what the re-observation sees. The node
-  runs one sequential commit coordinator, so its own re-observation never overlaps its own
-  promotion. A new incarnation's activation ends the previous one (ADR 0074). Promotion copies
-  through a temp sibling before it links the target, and a copy in flight is visible as the
+- `begin_read_then_write` (ADR 0083) takes the write lock before the first read, so no receipt
+  write lands between the eligibility check and the abort.
+- No route grants byte work to a `recovery_required` intent. The store accepts `applying` only
+  on an `authorized` intent with no receipt (`record_receipt_in_tx`), and authorize requires
+  `pending`. The agent only re-observes a `recovery_required` member (`drive_commit_group`).
+  Completion needs the fence, and abort clears it (`mark_aborted_in_tx`).
+- The node runs one sequential commit coordinator (`run_commit_coordinator`), so its own
+  re-observation never overlaps its own promotion. Promotion copies through a temp sibling
+  before it links the target (`promote_staged_bytes`). A copy in flight is visible as the
   temp-sibling variant, which stays refused.
 
-What remains is ADR 0074's premise, which standalone recovery already relies on: a process
-that journaled `applying` and stopped reporting is dead. If that premise fails and such a
-process links its bytes after the abandon, the re-extracted operation's promotion finds them.
-Matching bytes converge as `applied`, and differing bytes are reported `mismatched` for the
-operator. The failure is closed and no bytes are lost.
+Nothing in voom stops a stale OS process. Activating a new incarnation ends the old one's
+control-plane identity (`remote_activate`), but it does not stop the process. The
+remaining control is ADR 0074's premise, which standalone recovery already relies on: a process
+that journaled `applying` and stopped reporting is dead. The runbook backs this premise up by
+having the operator stop the owning agent and confirm no older process for the node is alive.
+The observation is also only as reliable as the root's mount: an empty mount point reads as an
+absent target, so the runbook has the operator confirm the root is mounted. Bytes that appear
+after the last poll are not seen by the abandon, whether from a stale process, a remount or
+another writer. The re-extracted operation's promotion finds them: matching bytes converge as
+`applied`, and differing bytes are reported `mismatched` for the operator. The failure is
+closed and no bytes are lost.
 
-**ADR 0150 still holds in the form it uses.** Re-extraction needs the released targets to hold
-no bytes from the abandoned operation. A member with an `applying`, `mismatched` or
-`outcome_unknown` original never linked its target: promotion reports `mismatched` only before
-it links, and a later `outcome_unknown` cannot follow `applied`. A member whose original is
-`applied` and whose target was later observed absent had its bytes removed outside voom. In
-both cases the owner's latest observation found the target path empty.
+**ADR 0150's premise, qualified.** ADR 0150 says an abandoned group never wrote target bytes.
+After this decision it reads: when the group was abandoned, the owner's latest observation found
+every receipt-bearing member's target path empty. This is the form re-extraction depends on. A
+member whose original receipt is `applied` and whose target was later observed absent had its
+bytes removed outside voom.
 
 **Staging.** As for receiptless members, the pin is retired and the staged bytes stay on the
-node with no catalog row. No path deletes them today (ADR 0139).
+node with no catalog row. ADR 0139's abandonment "touches no bytes", and this path adds none.
 
 ## Consequences
 
 - A group stranded by a stop during promotion can be abandoned once each receipt-bearing
   member has been re-observed with the target absent, and its source can then be re-extracted.
-- A group with a member whose target holds bytes (`applied` or `mismatched` latest evidence)
-  stays refused. The runbook gives the manual step: move the target file out of the library
-  root and wait for the next re-observation.
+- A group with a member whose target holds bytes (`applied` or `mismatched` latest evidence),
+  or has a temp sibling beside it, stays refused. The runbook gives the manual step: move the
+  file out of the library root, or remove a dead copy's sibling, then wait for the next
+  re-observation.
 - The refusal text names the admitted evidence, so the CLI refusal snapshot changes.
 - No schema, event or protocol change.
 
