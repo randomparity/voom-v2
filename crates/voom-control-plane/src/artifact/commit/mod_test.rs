@@ -3814,6 +3814,66 @@ async fn abandon_extraction_group_releases_every_member_and_the_claim() {
     }
 }
 
+/// A node that stopped mid-promotion leaves member 1 with an `applying` receipt; the
+/// owner's re-observation then finds neither member's target nor a temp sibling, which
+/// is positive evidence that no target bytes exist (ADR 0151).
+#[tokio::test]
+async fn abandon_extraction_group_admits_target_absent_member() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let group = stranded_group(&cp, dir.path()).await;
+    for member in &group.prepared {
+        node_authorize(&cp, &node, member.intent_id).await.unwrap();
+    }
+    node_report_applying(&cp, &node, group.prepared[1].intent_id)
+        .await
+        .unwrap();
+    mark_group_recovery_required(&cp, &group).await;
+    let target_absent = || {
+        CommitOutcomeEvidence::OutcomeUnknown(OutcomeUnknownEvidence {
+            reason: RESOLVED_NOT_APPLIED_REASON.to_owned(),
+        })
+    };
+    for member in &group.prepared {
+        node_report_outcome(&cp, &node, member.intent_id, target_absent())
+            .await
+            .unwrap();
+    }
+    bind_group(&cp, &group, "recovery_required").await;
+
+    let report = cp.abandon_extraction_group(900, 2).await.unwrap();
+
+    assert!(
+        report
+            .members
+            .iter()
+            .all(|member| member.state == ArtifactCommitState::Failed)
+    );
+    let terminal = ("aborted".to_owned(), "failed".to_owned(), true);
+    assert_eq!(
+        member_states(&cp, &group).await,
+        vec![terminal.clone(), terminal]
+    );
+    assert_eq!(operation_state(&cp).await, ("abandoned".to_owned(), None));
+    let reserved: Vec<i64> = sqlx::query_scalar(
+        "SELECT target_reserved FROM audio_extract_operation_outputs \
+         WHERE operation_id = 900 ORDER BY ordinal",
+    )
+    .fetch_all(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(
+        reserved,
+        vec![0, 0],
+        "released targets admit a re-plan (ADR 0150)"
+    );
+    // A late re-observation reaches an aborted intent and is refused.
+    let late = node_report_outcome(&cp, &node, group.prepared[1].intent_id, target_absent())
+        .await
+        .unwrap_err();
+    assert_eq!(late.error_code(), ErrorCode::Conflict);
+}
+
 /// The group refusals that send the operator to `abandon-extraction-group` name the
 /// exact `--operation-id` and `--dispatch-generation` to pass. The full recovery path
 /// needs a complete owner-verification fixture that no control-plane test builds, so
@@ -3883,13 +3943,26 @@ async fn abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_gr
 
 #[tokio::test]
 async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
-    for receipt in ["applying", "applied", "supplemental", "staging_drift"] {
+    let reobserved = [
+        "supplemental_applied",
+        "supplemental_mismatched",
+        "temp_sibling",
+    ];
+    for receipt in [
+        "applying",
+        "applied",
+        "staging_drift",
+        "supplemental_applied",
+        "supplemental_mismatched",
+        "temp_sibling",
+    ] {
         let (cp, _db, dir) = fixture().await;
         let node = simulated_node(&cp).await;
         let group = stranded_group(&cp, dir.path()).await;
         let member = group.prepared[1].intent_id;
         node_authorize(&cp, &node, member).await.unwrap();
         match receipt {
+            // A journaled `applying` with no re-observation may still have touched bytes.
             "applying" => node_report_applying(&cp, &node, member).await.unwrap(),
             "applied" => set_receipt(&cp, member, "receipt",
                 r#"{"kind":"applied","observed":{"size_bytes":10,"content_hash":"hash"},"reported_at":"1970-01-01T00:00:00Z"}"#).await,
@@ -3901,7 +3974,9 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
                     .unwrap();
             }
             _ => {
-                // Only a recovery_required intent may carry a supplemental receipt.
+                // The node stopped after `applying`; recovery marked the intent and the
+                // owner's latest re-observation found the target occupied or a temp sibling.
+                node_report_applying(&cp, &node, member).await.unwrap();
                 let mut tx = voom_store::tx::begin_write_first(cp.pool_for_test(), "test: rr")
                     .await
                     .unwrap();
@@ -3910,8 +3985,23 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
                     .await
                     .unwrap();
                 tx.commit().await.unwrap();
-                set_receipt(&cp, member, "supplemental_receipt",
-                    r#"{"kind":"outcome_unknown","reason":"target_absent_no_temp_sibling","reported_at":"1970-01-01T00:00:00Z"}"#).await;
+                let evidence = match receipt {
+                    "supplemental_applied" => CommitOutcomeEvidence::Applied(AppliedEvidence {
+                        observed: voom_test_support::commit_node::observed_facts(b"member zero"),
+                    }),
+                    "supplemental_mismatched" => {
+                        CommitOutcomeEvidence::Mismatched(MismatchedEvidence {
+                            reason: "target exists with different bytes".to_owned(),
+                            observed: None,
+                        })
+                    }
+                    _ => CommitOutcomeEvidence::OutcomeUnknown(OutcomeUnknownEvidence {
+                        reason: format!(
+                            "{RESOLVED_NOT_APPLIED_REASON}_variant_target_absent_with_temp_sibling"
+                        ),
+                    }),
+                };
+                node_report_outcome(&cp, &node, member, evidence).await.unwrap();
             }
         }
         bind_group(&cp, &group, "prepared").await;
@@ -3927,7 +4017,7 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
             vec![
                 ("pending".to_owned(), "pending".to_owned(), false),
                 (
-                    if receipt == "supplemental" {
+                    if reobserved.contains(&receipt) {
                         "recovery_required"
                     } else {
                         "authorized"
