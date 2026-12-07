@@ -192,9 +192,12 @@ fi
 # `exec` would replace this shell and skip the EXIT trap, orphaning every hog
 # (docs/debt/0006). Stay resident instead: run the command in the background,
 # forward INT/TERM to it, and let the EXIT trap reap the hogs on every path.
-"${run[@]}" &
+# An async command would otherwise get /dev/null for stdin and an ignored
+# SIGINT; <&0 keeps stdin, and the forwarded TERM replaces the ignored INT.
+child=
+trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null' INT TERM
+"${run[@]}" <&0 &
 child=$!
-trap 'kill -TERM "$child" 2>/dev/null' INT TERM
 # A trapped signal interrupts `wait` with status >128 while the child is still
 # alive, so wait again until the child is gone to read its real exit status.
 wait "$child"
