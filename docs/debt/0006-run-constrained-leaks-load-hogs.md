@@ -2,8 +2,7 @@
 
 ## Status
 
-Open
-review-by: 2026-11-27
+> **Resolved by issue #1010: `run-constrained.sh` now runs the command without `exec` when `--load` is active and reaps its loops on every exit path; `run-constrained-selftest.sh` asserts it** (2026-12-07)
 
 ## Concern
 

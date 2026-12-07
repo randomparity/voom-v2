@@ -147,7 +147,7 @@ cleanup() {
 	wait "${hogs[@]}" 2>/dev/null
 	return 0
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
 
 if [ "$LOAD" -gt 0 ]; then
 	while read -r cpu; do
@@ -181,4 +181,25 @@ if [ -n "$WRITE_BPS" ]; then
 fi
 
 echo "run-constrained: cpus=$CPUS memory=$MEMORY write-bps=${WRITE_BPS:-unthrottled} load=$LOAD" >&2
-exec systemd-run --user --scope --quiet --collect "${properties[@]}" -- taskset -c "$CPUS" "$@"
+run=(systemd-run --user --scope --quiet --collect "${properties[@]}" -- taskset -c "$CPUS" "$@")
+
+# Without competing loops there is nothing to reap, so keep the direct exec.
+if [ ${#hogs[@]} -eq 0 ]; then
+	exec "${run[@]}"
+fi
+
+# `exec` would replace this shell and skip the EXIT trap, orphaning every hog
+# (docs/debt/0006). Stay resident instead: run the command in the background,
+# forward INT/TERM to it, and let the EXIT trap reap the hogs on every path.
+"${run[@]}" &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' INT TERM
+# A trapped signal interrupts `wait` with status >128 while the child is still
+# alive, so wait again until the child is gone to read its real exit status.
+wait "$child"
+status=$?
+while kill -0 "$child" 2>/dev/null; do
+	wait "$child"
+	status=$?
+done
+exit "$status"

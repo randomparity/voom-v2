@@ -179,6 +179,82 @@ device_case 'non-block override is rejected' '' '' 2 '' --device /dev/missing
 MOCK_LOOKUP_FAIL=1 device_case 'failed parent probe is rejected' /dev/fixture-part '' 2 ''
 MOCK_SOURCE_FAIL=1 device_case 'failed source probe is rejected' /dev/fixture-disk '' 2 ''
 
+# --load must reap its busy loops on every exit path (docs/debt/0006). The
+# platform probes stay doubled, but taskset and systemd-run run the real
+# command so the loops genuinely spin; taskset records each pid it starts
+# (it execs, so the pid is the process the script tracks) and the case then
+# probes those exact pids rather than matching command lines host-wide, which
+# would trip over a concurrent run.
+cat > "$fixtures/load-environment" <<'MOCKS' || exit 1
+uname() { echo Linux; }
+stat() { echo cgroup2fs; }
+cat() { echo 'memory io'; }
+systemd-run() {
+	while [ "$1" != -- ]; do shift; done
+	shift
+	"$@"
+}
+taskset() {
+	shift 2
+	exec sh -c 'echo "$$ $*" >> "$MOCK_PIDS"; exec "$@"' sh "$@"
+}
+MOCKS
+
+alive_hogs() {
+	local pid cmd count=0
+	while read -r pid cmd; do
+		case $cmd in
+		*'while :'*) kill -0 "$pid" 2>/dev/null && count=$((count + 1)) ;;
+		esac
+	done < "$fixtures/pids"
+	echo "$count"
+}
+
+recorded() { grep -c -- "$1" "$fixtures/pids"; }
+
+load_case() {
+	local label=$1 want_status=$2
+	shift 2
+	: > "$fixtures/pids" || exit 1
+	BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
+		bounded "$script" --cpus 0-1 --load 1 -- "$@" >/dev/null 2>&1
+	local status=$?
+	[ "$status" -eq "$want_status" ] || fail "$label: expected exit $want_status, got $status"
+	[ "$(recorded 'while :')" -eq 2 ] || fail "$label: expected 2 competing loops to start"
+	[ "$(alive_hogs)" -eq 0 ] || fail "$label: competing loops survived the command"
+}
+
+load_case 'load loops are reaped after success' 0 true
+load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
+
+# An interrupted run must stop the command and still reap the loops. Job
+# control keeps the background launch from inheriting an ignored SIGINT, which
+# the script could not trap.
+signal_case() {
+	local signal=$1 want_status=$2 pid status tries=0
+	: > "$fixtures/pids" || exit 1
+	set -m
+	env BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
+		"$script" --cpus 0-1 --load 1 -- sleep 30 >/dev/null 2>&1 &
+	pid=$!
+	set +m
+	while [ "$(recorded 'sleep 30')" -lt 1 ] && [ "$tries" -lt 100 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	kill "-$signal" "$pid"
+	wait "$pid"
+	status=$?
+	[ "$status" -eq "$want_status" ] || fail "$signal: expected exit $want_status, got $status"
+	[ "$(alive_hogs)" -eq 0 ] || fail "$signal: competing loops survived the interrupt"
+	local sleeper
+	sleeper=$(grep -- 'sleep 30' "$fixtures/pids" | cut -d' ' -f1)
+	! kill -0 "$sleeper" 2>/dev/null || fail "$signal: wrapped command survived the interrupt"
+}
+
+signal_case TERM 143
+signal_case INT 143
+
 # A failed allocator must stop before constructing fixture paths. The double
 # supplies a contained path even on failure, so this probe remains safe if the
 # guard is removed during mutation testing.
