@@ -112,9 +112,11 @@ three `commit_intents.*` rows, the "commit lifecycle" family bullet, the "commit
    - `commit.*` events on a development database are skipped by the reader's existing
      unknown-kind rule.
 4. **Covered elsewhere**
-   - Dead identity-repo methods (`replace_file_location_in_tx` loses its last production
-     caller) and the four commit-gate `ErrorCode`s: epic #995 follow-up, reported as
-     follow-up candidates.
+   - none.
+
+Not removed here, and owned by no tracker issue yet: `replace_file_location_in_tx` (its last
+production caller is the gate) and the four commit-gate `ErrorCode`s (public contract). Both are
+reported to the campaign as follow-up candidates.
 
 ## Validation
 
