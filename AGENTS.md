@@ -248,9 +248,12 @@ feature-gated helper `crates/voom-store/src/test_support.rs` stays
 as-is and is classified as test code by SonarCloud.
 
 `just check-test-layout` (also wired into `just ci`) enforces the
-convention: no inline `#[cfg(test)] mod tests { ... }` in `src/`, and
+convention: no inline `#[cfg(test)] mod tests { ... }` in `src/`,
 every `*_test.rs` must have a matching `#[path]` declaration in its
-sibling source file. See `docs/adr/0004-sibling-unit-tests.md`.
+sibling source file, and a `#[cfg(test)] mod name;` must load a
+`*_test.rs` or `*_test_support.rs` file — or be a test-only module with
+its own sibling `*_test.rs` that `sonar-project.properties` lists as test
+code. See `docs/adr/0004-sibling-unit-tests.md`.
 
 **Never pair `tokio::time::pause()`/`advance()` with a real `SqlitePool`.**
 When tokio's clock is paused it auto-advances virtual time whenever the runtime
@@ -259,8 +262,8 @@ is idle — including while an `await` is parked on sqlx's blocking SQLite threa
 spuriously with `DbUnreachable`. Drive DB-touching tests on real time and
 control *domain* time through the injected `Clock` (`ManualClock`).
 `just check-paused-time-db` (wired into `just ci`) enforces this: it fails when
-one test file references `SqlitePool`/`ControlPlane` and also calls
-`tokio::time::pause`/`advance`. See `docs/adr/0012-paused-time-db-pool-guard.md`.
+one file under `crates/*/src/` or `crates/*/tests/` references
+`SqlitePool`/`ControlPlane` and also calls `tokio::time::pause`/`advance`. See `docs/adr/0012-paused-time-db-pool-guard.md`.
 
 **Open every transaction through a `voom_store::tx` helper, never `pool.begin()`.**
 Which mode a transaction needs depends on what its *first* statement does —

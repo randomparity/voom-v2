@@ -41,8 +41,7 @@ pub struct CommitObservedFacts {
 
 /// Wire structs for [`CommitReceipt`]. The enum is internally tagged, and
 /// serde cannot enforce `deny_unknown_fields` on the tag itself, so each
-/// variant carries a dedicated wire struct that rejects unknown fields
-/// (same pattern as `commit_safety_gate::codecs`).
+/// variant carries a dedicated wire struct that rejects unknown fields.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyingReceipt {
@@ -795,9 +794,8 @@ impl SqliteArtifactCommitIntentRepo {
 /// Lease-scope consultation for blocking use-lease acquisition: returns a
 /// conflict reason when a non-terminal commit intent pins `scope` — its
 /// source file version, staging location, or the asset/bundle the pinned
-/// artifact handle belongs to. Mirrors `consult_pending_commit_lock_in_tx`
-/// scope coverage; the fence stays blocking through recovery, so abort and
-/// completion release it.
+/// artifact handle belongs to. The fence stays blocking through recovery, so
+/// abort and completion release it.
 pub(crate) async fn consult_artifact_intent_lock_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     scope: &LeaseScope,
@@ -848,12 +846,10 @@ pub(crate) async fn consult_artifact_intent_lock_in_tx(
 }
 /// Scan-completion retirement lock for fenced commit intents: returns the
 /// first non-terminal intent whose pinned staging location the supplied
-/// scan completion would retire (same scope predicate as
-/// `SCAN_RECONCILIATION_COMMIT_LOCK_SQL`, joined against
-/// `artifact_commit_intents.staging_location_id`). The destructive-commit
-/// counterpart protects its scope members; without this mirror a scan
-/// completing on a staging root could retire a pinned staging address out
-/// from under a live fence.
+/// scan completion would retire: a rooted, live location on the completing
+/// root, at or below the session's high watermark, that the session did not
+/// observe. Without it a scan completing on a staging root could retire a
+/// pinned staging address out from under a live fence.
 pub(crate) const SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL: &str = "WITH \
      completion_scope(storage_root_id, scan_session_id, high_watermark_id) AS \
      (VALUES (?, ?, ?)) \
