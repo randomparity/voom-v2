@@ -127,7 +127,9 @@ reported to the campaign as follow-up candidates.
   a seeded `commit_intents` row fails the migration and keeps both tables and the version-10
   schema.
 - `schema_test.rs` expects 11 migrations. `migrator_test.rs` expects the applied versions
-  `1..=11`.
+  `1..=11`. Every other hard-coded migration count moves by one as a mechanical consequence
+  of adding 0048, including `crates/voom-store/src/init_test.rs` (outside the frozen surface,
+  tied to criterion 4).
 - `crates/voom-control-plane/src/scan/sessions_test.rs`: the test
   `complete_commit_locks_are_retryable_and_leave_the_session_running` seeds an
   `artifact_commit_intents` row instead of a `commit_intents` row, once for each non-terminal
