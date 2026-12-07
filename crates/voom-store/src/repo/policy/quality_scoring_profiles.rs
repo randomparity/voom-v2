@@ -7,6 +7,9 @@
 //! only. `definition` is an open-ended passthrough JSON object (Class P in
 //! docs/payload-contract-inventory.md) — validated as a JSON object here, never
 //! deserialized into a typed struct. Shape and rationale: `docs/adr/0032`.
+//!
+//! Unwired today: no scorer consumes these records. They are retained for the
+//! daemon (#1026), which is their consumer (ADR 0032).
 
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;

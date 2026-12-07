@@ -880,7 +880,7 @@ impl SqliteAudioExtractOperationRepo {
         outputs: &[NewAudioExtractOutput],
         now: OffsetDateTime,
     ) -> Result<AudioExtractOperationRecord, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "audio_extract: create_planned").await?;
+        let mut tx = begin_read_then_write(&self.pool, "audio_extract: create_planned").await?;
         let record = Self::create_planned_in_tx(&mut tx, &input, outputs, now).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio_extract_operations create commit", error)

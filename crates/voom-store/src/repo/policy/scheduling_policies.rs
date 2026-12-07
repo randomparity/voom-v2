@@ -4,6 +4,9 @@
 //! Scheduling policy is named, slug-keyed configuration a future daemon reads
 //! rather than invents (design doc -> Policy Model). It has no reader yet; this
 //! repo provides CRUD only. Shape and rationale: `docs/adr/0028`.
+//!
+//! Unwired today: nothing in the running system consumes these records. They are
+//! retained for the daemon (#1026), which is their consumer (ADR 0028).
 
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};

@@ -1287,3 +1287,28 @@ async fn get_by_id_reads_the_operation_and_misses_unknown_ids() {
     }
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn create_planned_waits_for_a_concurrent_writer_instead_of_failing_busy() {
+    let fixture = fixture().await;
+    let mut holder = crate::tx::begin_read_then_write(&fixture.pool, "test: holder")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workers SET last_seen_at = last_seen_at")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let repo = fixture.repo.clone();
+    let operation = fixture.operation();
+    let planned = tokio::spawn(async move {
+        repo.create_planned(operation, &outputs(), OffsetDateTime::UNIX_EPOCH)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !planned.is_finished(),
+        "create_planned must wait for the writer"
+    );
+    holder.commit().await.unwrap();
+    planned.await.unwrap().unwrap();
+}

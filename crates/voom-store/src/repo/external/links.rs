@@ -1,6 +1,9 @@
 //! `external_system_links` rows: external-ref ↔ internal-target correspondences
 //! a read-only sync records. The durable primitives the Sprint 20 sync loop
 //! reconciles.
+//!
+//! Unwired today: no sync loop calls these primitives yet. They are retained for
+//! the daemon (#1026) catalog sync (ADR 0029).
 
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, Transaction};
