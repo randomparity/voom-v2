@@ -42,7 +42,14 @@ repos:
         entry: just check-test-layout
         language: system
         pass_filenames: false
-        files: '\.rs$'
+        files: '(\.rs|^sonar-project\.properties|^scripts/check-test-layout.*\.sh)$'
+
+      - id: check-test-layout-selftest
+        name: just check-test-layout-selftest
+        entry: just check-test-layout-selftest
+        language: system
+        pass_filenames: false
+        files: '(\.rs|^scripts/check-test-layout.*\.sh)$'
 
       - id: check-paused-time-db
         name: just check-paused-time-db
