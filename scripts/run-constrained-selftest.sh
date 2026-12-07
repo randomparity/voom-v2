@@ -232,6 +232,7 @@ load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
 got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
 	bounded "$script" --cpus 0 --load 1 -- cat 2>/dev/null)
 [ "$got" = piped ] || fail "stdin did not reach the command under --load: '$got'"
+[ "$(recorded 'while :')" -eq 1 ] || fail "stdin case: expected 1 competing loop to start"
 [ "$(alive_hogs)" -eq 0 ] || fail "stdin case: competing loops survived"
 
 # An interrupted run must stop the command and still reap the loops. Job
@@ -249,6 +250,7 @@ signal_case() {
 		sleep 0.1
 		tries=$((tries + 1))
 	done
+	[ "$(recorded 'while :')" -eq 2 ] || fail "$signal: expected 2 competing loops to start"
 	[ "$(recorded 'sleep 30')" -ge 1 ] || fail "$signal: wrapped command never started"
 	kill "-$signal" "$pid"
 	wait "$pid"
@@ -262,6 +264,8 @@ signal_case() {
 
 signal_case TERM 143
 signal_case INT 143
+signal_case HUP 143
+signal_case QUIT 143
 
 # A failed allocator must stop before constructing fixture paths. The double
 # supplies a contained path even on failure, so this probe remains safe if the

@@ -193,11 +193,16 @@ fi
 # (docs/debt/0006). Stay resident instead: run the command in the background,
 # forward INT/TERM to it, and let the EXIT trap reap the hogs on every path.
 # An async command would otherwise get /dev/null for stdin and an ignored
-# SIGINT; <&0 keeps stdin, and the forwarded TERM replaces the ignored INT.
+# SIGINT; <&0 keeps stdin, and the forwarded TERM replaces the ignored INT
+# (so an interrupt exits 143, not 130). HUP and QUIT are trapped too: untrapped,
+# QUIT kills this shell without running the EXIT trap. SIGKILL cannot be trapped
+# and still orphans the command and the loops.
 child=
-trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null' INT TERM
+signalled=
+trap 'signalled=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null' INT TERM HUP QUIT
 "${run[@]}" <&0 &
 child=$!
+[ -z "$signalled" ] || kill -TERM "$child" 2>/dev/null
 # A trapped signal interrupts `wait` with status >128 while the child is still
 # alive, so wait again until the child is gone to read its real exit status.
 wait "$child"
