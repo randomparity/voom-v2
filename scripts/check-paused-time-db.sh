@@ -6,11 +6,13 @@
 # sqlx's blocking SQLite thread the runtime is idle, so the paused clock jumps
 # past the pool's acquire_timeout and the DB call errors with DbUnreachable.
 #
-# This check fails when a single test file contains BOTH a tokio paused-time
-# call AND a DB-pool reference (SqlitePool or ControlPlane). It scans sibling
-# unit tests (crates/*/src/**/*_test.rs) and integration tests
-# (crates/*/tests/**/*.rs). The injected domain clock (ManualClock, called as
-# the method clock.advance(...)) is a different syntax node and is never matched.
+# This check fails when a single file contains BOTH a tokio paused-time call
+# AND a DB-pool reference (SqlitePool or ControlPlane). It scans every Rust file
+# under crates/*/src/ and crates/*/tests/, so a test-only module is guarded
+# whatever its name; tokio's pause/advance exist only under its test-util
+# feature, so production files do not match. The injected domain clock
+# (ManualClock, called as the method clock.advance(...)) is a different syntax
+# node and is never matched.
 #
 # Uses ast-grep (not ripgrep) so it operates on real Rust syntax-tree nodes and
 # cannot be fooled by comments, string literals, or near-miss identifiers
@@ -31,8 +33,8 @@ test_files=()
 while IFS= read -r test_file; do
 	[[ -z "$test_file" ]] && continue
 	test_files+=("$test_file")
-done < <(find crates -type f \
-	\( -path '*/src/*_test.rs' -o -path '*/tests/*.rs' \) 2>/dev/null | sort)
+done < <(find crates -type f -name '*.rs' \
+	\( -path '*/src/*' -o -path '*/tests/*' \) 2>/dev/null | sort)
 
 if [[ "${#test_files[@]}" -eq 0 ]]; then
 	echo "check-paused-time-db: OK (no test files found)"
@@ -88,18 +90,23 @@ rule:
 '
 
 # Files (among test_files) in which an inline rule matches, one path per line.
-# scan exits non-zero when an error-severity rule matches, so tolerate that
-# under `set -e`. File paths in this repo never contain '"'.
+# scan exits 1 when an error-severity rule matches; exit 1 with no output, or
+# any higher status, is a scan failure. File paths in this repo never contain '"'.
 matching_files() {
-	local rule="$1"
-	ast-grep scan --inline-rules "$rule" --json=stream "${test_files[@]}" 2>/dev/null |
-		grep -oE '"file":"[^"]*"' | sed 's/^"file":"//; s/"$//' | sort -u || true
+	local rule="$1" out status=0
+	out=$(ast-grep scan --inline-rules "$rule" --json=stream "${test_files[@]}" 2>/dev/null) ||
+		status=$?
+	if [[ "$status" -gt 1 || ("$status" -eq 1 && -z "$out") ]]; then
+		echo "check-paused-time-db: ast-grep scan failed. Check the installed tool with 'just setup'." >&2
+		return 2
+	fi
+	printf '%s\n' "$out" | grep -oE '"file":"[^"]*"' | sed 's/^"file":"//; s/"$//' | sort -u || true
 }
 
-pool=$(matching_files "$rule_pool")
-paused_direct=$(matching_files "$rule_paused_direct")
-bare=$(matching_files "$rule_bare")
-imports=$(matching_files "$rule_import")
+pool=$(matching_files "$rule_pool") || exit 2
+paused_direct=$(matching_files "$rule_paused_direct") || exit 2
+bare=$(matching_files "$rule_bare") || exit 2
+imports=$(matching_files "$rule_import") || exit 2
 
 # Bare calls count as paused only when the file also imports tokio::time.
 bare_gated=""
