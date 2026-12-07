@@ -10,6 +10,8 @@ affects. An amendment made after seeing candidate results voids the comparison i
 inconclusive or no-go result is a valid outcome. Baseline results are in
 [media-evidence-baseline/README.md](media-evidence-baseline/README.md); the design is
 [the #788 spec](workflow/specs/2026-10-29-media-evidence-baseline-design.md).
+The harness scripts and raw JSON records these experiments used were removed in #1004 and
+remain in git history at `13a5d0d5`.
 
 ## Boundary with #471
 

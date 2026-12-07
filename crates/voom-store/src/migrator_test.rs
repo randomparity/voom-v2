@@ -4,7 +4,9 @@
 //! envelope, and must stay silent otherwise. Migration 0044 must backfill a
 //! placement for every populated commit record (ADR 0103). Migration 0046 must
 //! preserve every extraction ledger row (ADR 0148). Migration 0047 must
-//! release only abandoned extraction targets (ADR 0150). Pattern follows the
+//! release only abandoned extraction targets (ADR 0150). Migration 0048 must
+//! drop the destructive commit gate's tables only while they are empty
+//! (ADR 0152). Pattern follows the
 //! migration-0037 guard tests in `init_test.rs`.
 
 use std::borrow::Cow;
@@ -145,14 +147,14 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 6);
+    assert_eq!(report.migrations_applied, 7);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 }
 
 /// Seed one commit record with its own handle, staging location, and
@@ -277,7 +279,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 4);
+    assert_eq!(report.migrations_applied, 5);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -344,7 +346,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 3);
+    assert_eq!(upgrade.migrations_applied, 4);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     let legacy: (String, String, i64) = sqlx::query_as(
@@ -649,7 +651,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 1);
+    assert_eq!(upgrade.migrations_applied, 2);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -733,4 +735,59 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
         let error = sqlx::query(update).execute(&pool).await.unwrap_err();
         assert!(error.to_string().contains(released), "{update}: {error}");
     }
+}
+
+#[tokio::test]
+async fn migration_0048_drops_empty_destructive_commit_tables() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 10).await;
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 1);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
+         ('commit_intents', 'commit_intent_scope_members')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn migration_0048_refuses_to_drop_a_populated_commit_intents_table() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 10).await;
+    sqlx::query(
+        "INSERT INTO commit_intents (target, closure_initial, accepted_evidence_ids, state, \
+         started_at) VALUES ('{}', '{}', '[]', 'pending', ?)",
+    )
+    .bind(T0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let err = crate::init::init_on(&pool).await.unwrap_err();
+    assert!(
+        err.to_string().contains("_0048_no_commit_intent_rows"),
+        "guard must name itself: {err}"
+    );
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(applied, 10);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commit_intents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
 }

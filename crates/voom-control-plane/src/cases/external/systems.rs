@@ -1,5 +1,9 @@
 //! External-system registration, health probe, path-mapping CRUD, and link
 //! primitives.
+//!
+//! The link primitives (`link_external_ref` / `unlink_external_ref`) are unwired
+//! today: no sync loop calls them yet. They are retained for the daemon (#1026)
+//! sync API (`docs/adr/0029`). Registration, health and path mappings are live.
 
 use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;

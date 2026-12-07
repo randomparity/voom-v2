@@ -29,18 +29,13 @@ ci: source-checks platform-checks
 
 # Source guards retain both GNU and BSD coverage in CI
 source-checks: check-host-paths check-host-paths-selftest check-workflows check-workflows-selftest check-test-layout \
-    check-paused-time-db check-paused-time-db-selftest \
+    check-test-layout-selftest check-paused-time-db check-paused-time-db-selftest \
     check-control-plane-sql-boundary check-control-plane-sql-boundary-selftest \
     check-check-constraint-bypass check-check-constraint-bypass-selftest \
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
     check-transaction-openers check-transaction-openers-selftest \
     check-adr-index check-adr-index-selftest acceptance-bootstrap-selftest \
-    media-inventory-selftest media-evidence-baseline-selftest \
-    media-evidence-fingerprint-selftest check-media-evidence-fingerprint-guard \
-    check-media-evidence-fingerprint-guard-selftest container-unit-check \
-    media-evidence-lazy-selftest media-evidence-candidates-selftest \
-    media-evidence-reuse-selftest media-evidence-rollout-selftest \
-    media-evidence-observe-selftest media-evidence-copy-selftest
+    container-unit-check
 
 # Tracked root/docs Markdown must contain portable paths, without host identifiers.
 check-host-paths:
@@ -48,49 +43,6 @@ check-host-paths:
 
 check-host-paths-selftest:
     ./scripts/check-host-paths-selftest.sh
-
-# Filename/path diversity must affect real canary recommendation membership.
-media-inventory-selftest:
-    python3 scripts/issue-339-media-inventory-selftest.py
-
-# Media evidence baselines must stay redacted and record every required measurement.
-media-evidence-baseline-selftest:
-    python3 scripts/media-evidence-baseline-selftest.py
-
-# The #794 rollout instrument must time real publication and commit nothing private.
-media-evidence-rollout-selftest:
-    python3 scripts/media-evidence-rollout-selftest.py
-
-# The #796 fingerprint experiment must measure what it claims and commit nothing private.
-media-evidence-fingerprint-selftest:
-    python3 scripts/media-evidence-fingerprint-selftest.py
-
-# Fingerprint experiment code and records must stay out of production identity evidence.
-check-media-evidence-fingerprint-guard:
-    ./scripts/check-media-evidence-fingerprint-guard.sh
-
-check-media-evidence-fingerprint-guard-selftest:
-    ./scripts/check-media-evidence-fingerprint-guard-selftest.sh
-
-# The lazy full-hash lifecycle prototype must meet its recovery matrix and stay redacted.
-media-evidence-lazy-selftest:
-    python3 scripts/media-evidence-lazy-selftest.py
-
-# Benchmark variants must apply exactly and be judged by the frozen protocol thresholds.
-media-evidence-candidates-selftest:
-    python3 scripts/media-evidence-candidates-selftest.py
-
-# The #838 observe-path buffer harness must account, redact and judge as its spec states.
-media-evidence-observe-selftest:
-    python3 scripts/media-evidence-observe-selftest.py
-
-# The #898 commit copy-loop harness must copy, clean up, redact and judge as its spec states.
-media-evidence-copy-selftest:
-    python3 scripts/media-evidence-copy-selftest.py
-
-# The #798 change-time and random-sampling measurements must hold and stay redacted.
-media-evidence-reuse-selftest:
-    python3 scripts/media-evidence-reuse-selftest.py
 
 # Acceptance setup must fail closed and retain no registration bearer.
 acceptance-bootstrap-selftest:
@@ -140,7 +92,7 @@ test-hook:
 # Small authenticated real-media regression; requires a new retained workdir.
 check-owner-publication WORKDIR MODE='chain' APPLY_DELAY='0':
     cargo build --workspace --all-features --bins
-    python3 scripts/issue-733-owner-publication-regression.py --workdir {{quote(WORKDIR)}} --mode {{quote(MODE)}} --apply-delay-seconds {{quote(APPLY_DELAY)}}
+    python3 scripts/owner-publication-regression.py --workdir {{quote(WORKDIR)}} --mode {{quote(MODE)}} --apply-delay-seconds {{quote(APPLY_DELAY)}}
 
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc \
@@ -163,6 +115,10 @@ coverage-html:
 # Enforce the sibling-test layout: no inline tests in src/, every *_test.rs is linked
 check-test-layout:
     ./scripts/check-test-layout.sh
+
+# Self-test for the test-layout guard (keeps its ast-grep rules honest)
+check-test-layout-selftest:
+    ./scripts/check-test-layout-selftest.sh
 
 # Guard: no test pairs tokio paused time with a real SqlitePool
 check-paused-time-db:
@@ -411,7 +367,7 @@ container-worker-check ENGINE IMAGE:
 # Required authenticated copied-packet preservation and native rejection proof.
 copied-audio-check ENGINE IMAGE DESKTOP='':
     cargo build --workspace --all-features --bins
-    python3 scripts/issue-786-copied-audio-regression.py --engine {{quote(ENGINE)}} --image {{quote(IMAGE)}} --desktop {{quote(DESKTOP)}}
+    python3 scripts/copied-audio-regression.py --engine {{quote(ENGINE)}} --image {{quote(IMAGE)}} --desktop {{quote(DESKTOP)}}
 
 # Required generated audio CLI/control-plane/owner-node acceptance; no optional skips.
 audio-acceptance ENGINE IMAGE WORKDIR='' DESKTOP='':

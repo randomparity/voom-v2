@@ -1049,3 +1049,7 @@ fn row_to_commit_record(row: &sqlx::sqlite::SqliteRow) -> Result<ArtifactCommitR
         finished_at: finished_at.map(|s| parse_iso8601(&s)).transpose()?,
     })
 }
+
+#[cfg(test)]
+#[path = "commits_test.rs"]
+mod tests;

@@ -2,6 +2,8 @@
 //! (#285/T16). Thin delegations to the store repo, stamping the injected clock
 //! on create. No scorer consumes these records yet (design doc -> Quality
 //! Scoring Registry); see `docs/adr/0032`.
+//!
+//! Unwired today. Retained for the daemon (#1026), which is the consumer.
 
 use voom_core::VoomError;
 use voom_store::repo::policy::quality_scoring_profiles::{

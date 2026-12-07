@@ -99,7 +99,7 @@ class ConfigTests(unittest.TestCase):
     def test_copied_audio_proof_passes_platform_configuration_to_installer(self):
         repository = Path(__file__).resolve().parents[2]
         spec = importlib.util.spec_from_file_location(
-            "copied_audio_regression", repository / "scripts/issue-786-copied-audio-regression.py")
+            "copied_audio_regression", repository / "scripts/copied-audio-regression.py")
         proof = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(proof)
 
@@ -347,7 +347,7 @@ class BudgetTests(unittest.TestCase):
     def test_harnesses_default_each_command_to_the_harness_command_timeout(self):
         repository = Path(__file__).resolve().parents[2]
         for name, path in [("copied_audio_harness",
-                            "scripts/issue-786-copied-audio-regression.py"),
+                            "scripts/copied-audio-regression.py"),
                            ("owner_audio_harness",
                             "crates/voom-cli/tests/support/real_owner_audio.py")]:
             spec = importlib.util.spec_from_file_location(name, repository / path)
