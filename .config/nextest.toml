@@ -1,0 +1,10 @@
+# Under `cargo test`, the durable-workflow tests that start process providers
+# serialize on PROCESS_PROVIDER_TEST_LOCK. Nextest runs every test in its own
+# process, where that lock cannot reach its siblings, so the module shares a
+# single-slot test group instead.
+[test-groups]
+durable-workflow-providers = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(voom-control-plane) & test(/^workflow::durable_workflow::tests::/)'
+test-group = 'durable-workflow-providers'

@@ -89,7 +89,7 @@ All routine actions go through `just` (see `justfile`):
 | `just ci` | Run the exact CI suite locally: `fmt-check`, `lint`, `check-test-layout`, `test`, `doc`, `deny`, `audit`. |
 | `just fmt` / `just fmt-check` | `cargo fmt --all` (write / check). |
 | `just lint` | `cargo clippy --workspace --all-targets --all-features -- -D warnings`. |
-| `just test` | Prebuild all targets, compile-check default-feature `voom-control-plane` tests, then `cargo test --workspace --all-features`. |
+| `just test` | Prebuild all targets, compile-check default-feature `voom-control-plane` tests, then `cargo nextest run --workspace --all-features` and the doctests via `cargo test --doc`. |
 | `just audit` / `just deny` | Supply-chain checks (`cargo-audit`, `cargo-deny`). |
 | `just run -- <args>` | Invoke the `voom` CLI from source. |
 | `just smoke` | End-to-end check of `version` / `health` / `init` against an ephemeral SQLite. |
@@ -97,7 +97,7 @@ All routine actions go through `just` (see `justfile`):
 Run a single test: `cargo test -p <crate> <test_name>` (e.g. `cargo test -p voom-cli version_envelope`).
 Tests inside the `voom-cli` integration suite use `insta` snapshots — review with `cargo insta review` after a deliberate change.
 
-Pre-commit hooks (installed by `just setup` via `prek install`) delegate to `just` recipes so they cannot drift from `just ci`: `fmt-check`, `check-test-layout`, `check-paused-time-db`(+selftest), `check-transaction-openers`(+selftest), `lint`, a light `test-hook` (workspace prebuild, then `cargo test --quiet` with `VOOM_TEST_PREBUILT_WORKERS=1`), `deny`, and `audit`. The Rust hooks select staged `.rs` changes; `deny` selects staged paths ending in `Cargo.lock`, `Cargo.toml`, or `deny.toml` (including nested paths), while `audit` selects only the root `Cargo.lock`. Staged Rust files alone do not select either dependency check. Two checks are deliberately CI-only because they are too slow per commit: `just doc` and the full `--all-features` test build (`just test`) — run `just ci` before pushing. Don't bypass the hooks; fix the underlying issue.
+Pre-commit hooks (installed by `just setup` via `prek install`) delegate to `just` recipes so they cannot drift from `just ci`: `fmt-check`, `check-test-layout`, `check-paused-time-db`(+selftest), `check-transaction-openers`(+selftest), `lint`, a light `test-hook` (workspace prebuild, then a quiet `cargo nextest run` with `VOOM_TEST_PREBUILT_WORKERS=1`, then the doctests), `deny`, and `audit`. The Rust hooks select staged `.rs` changes; `deny` selects staged paths ending in `Cargo.lock`, `Cargo.toml`, or `deny.toml` (including nested paths), while `audit` selects only the root `Cargo.lock`. Staged Rust files alone do not select either dependency check. Two checks are deliberately CI-only because they are too slow per commit: `just doc` and the full `--all-features` test build (`just test`) — run `just ci` before pushing. Don't bypass the hooks; fix the underlying issue.
 
 ## Architecture
 
@@ -303,8 +303,10 @@ suite are found by repetition and by changing parallelism, not by one run:
 
 - `just test-repeat PKG FILTER [COUNT]` — loop one test, stop on first failure.
 - `just test-serial` / `just test-parallel` — the two ends CI already runs (the
-  `coverage` job serializes, the `test` job does not). Each end has found races
-  the other missed.
+  `coverage` job serializes in one process; the `test` job runs every test in
+  its own process via nextest, all binaries at once). Each end has found races
+  the other missed. Neither CI job runs one binary's tests concurrently in one
+  process any more; `cargo test --workspace --all-features` still does.
 - `just test-constrained` — 4 cpus and a 16G ceiling via cgroup v2, for what
   repetition cannot reach (memory pressure, slow storage). Linux only, and it
   is the last thing to reach for, not the first: constraint knobs did not
