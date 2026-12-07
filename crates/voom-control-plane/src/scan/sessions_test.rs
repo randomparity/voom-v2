@@ -2057,7 +2057,7 @@ async fn complete_commit_locks_are_retryable_and_leave_the_session_running() {
         let location =
             seed_rooted_location(&fixture.cp, fixture.root_id, "commit-locked.mkv").await;
         let running = running_session(&fixture, 30).await;
-        let commit_id = seed_completion_commit_lock(&fixture.cp, location, state).await;
+        let intent_id = seed_completion_artifact_intent(&fixture, location, state).await;
 
         let input = complete_input(&fixture, running.id, "locked-completion", None, 0);
         let error = fixture
@@ -2082,8 +2082,8 @@ async fn complete_commit_locks_are_retryable_and_leave_the_session_running() {
             0
         );
 
-        sqlx::query("DELETE FROM commit_intents WHERE id = ?")
-            .bind(commit_id)
+        sqlx::query("DELETE FROM artifact_commit_intents WHERE id = ?")
+            .bind(intent_id)
             .execute(fixture.cp.pool_for_test())
             .await
             .unwrap();
@@ -2650,41 +2650,127 @@ async fn seed_alternate_owner(cp: &crate::ControlPlane) -> NodeId {
     NodeId(u64::try_from(id).unwrap())
 }
 
-async fn seed_completion_commit_lock(cp: &crate::ControlPlane, location: u64, state: &str) -> i64 {
-    let commit_id = sqlx::query(
-        "INSERT INTO commit_intents \
-         (target, closure_initial, accepted_evidence_ids, state, started_at) \
-         VALUES ('{}', '{}', '[]', 'pending', '1970-01-01T00:00:00Z')",
+const SEED_AT: &str = "1970-01-01T00:00:00Z";
+
+/// Seed the artifact handle, verification and pending commit record an
+/// `artifact_commit_intents` row references; returns their row IDs.
+async fn seed_artifact_commit_record(pool: &sqlx::SqlitePool, version: i64) -> (i64, i64, i64) {
+    let handle = sqlx::query(
+        "INSERT INTO artifact_handles (privacy_class, durability_class, allowed_access_modes, \
+         mutability, created_at) VALUES ('private', 'durable', '[]', 'immutable', ?)",
     )
-    .execute(cp.pool_for_test())
+    .bind(SEED_AT)
+    .execute(pool)
     .await
     .unwrap()
     .last_insert_rowid();
-    sqlx::query(
-        "INSERT INTO commit_intent_scope_members (commit_intent_id, scope_location_id) \
-         VALUES (?, ?)",
+    let worker = sqlx::query(
+        "INSERT INTO workers (name, kind, status, registered_at, last_seen_at, epoch) \
+         VALUES ('scan-lock-worker', 'local', 'active', ?, ?, 0)",
     )
-    .bind(commit_id)
-    .bind(i64::try_from(location).unwrap())
-    .execute(cp.pool_for_test())
+    .bind(SEED_AT)
+    .bind(SEED_AT)
+    .execute(pool)
     .await
-    .unwrap();
+    .unwrap()
+    .last_insert_rowid();
+    let artifact_location = sqlx::query(
+        "INSERT INTO artifact_locations (artifact_handle_id, kind, value, observed_at) \
+         VALUES (?, 'staging', 'commit-locked.mkv', ?)",
+    )
+    .bind(handle)
+    .bind(SEED_AT)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let verification = sqlx::query(
+        "INSERT INTO artifact_verifications (artifact_handle_id, artifact_location_id, path, \
+         worker_id, status, expected_size_bytes, expected_checksum, observed_size_bytes, \
+         observed_checksum, report, started_at, finished_at) \
+         VALUES (?, ?, 'commit-locked.mkv', ?, 'succeeded', 1, 'scan-hash', 1, 'scan-hash', \
+         '{}', ?, ?)",
+    )
+    .bind(handle)
+    .bind(artifact_location)
+    .bind(worker)
+    .bind(SEED_AT)
+    .bind(SEED_AT)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let record = sqlx::query(
+        "INSERT INTO artifact_commit_records (artifact_handle_id, source_file_version_id, \
+         verification_id, target_path, state, report, started_at, placement_intent) \
+         VALUES (?, ?, ?, 'committed/commit-locked.mkv', 'pending', '{}', ?, 'retained')",
+    )
+    .bind(handle)
+    .bind(version)
+    .bind(verification)
+    .bind(SEED_AT)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    (handle, verification, record)
+}
+
+/// Pin `location` as the staging location of a fenced artifact commit intent
+/// (ADR 0074) in `state`: the lock scan completion must respect.
+async fn seed_completion_artifact_intent(fixture: &Fixture, location: u64, state: &str) -> i64 {
+    let pool = fixture.cp.pool_for_test();
+    let location = i64::try_from(location).unwrap();
+    let root = i64::try_from(fixture.root_id.0).unwrap();
+    let node = i64::try_from(fixture.node_id.0).unwrap();
+    let version: i64 =
+        sqlx::query_scalar("SELECT file_version_id FROM file_locations WHERE id = ?")
+            .bind(location)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (handle, verification, record) = seed_artifact_commit_record(pool, version).await;
+    let intent = sqlx::query(
+        "INSERT INTO artifact_commit_intents (commit_record_id, artifact_handle_id, \
+         source_file_version_id, verification_id, staging_location_id, staging_location_epoch, \
+         source_storage_root_id, source_provider_relative_locator, target_storage_root_id, \
+         target_root_epoch, target_provider_relative_locator, owner_node_id, expected_facts, \
+         state, requested_at) \
+         VALUES (?, ?, ?, ?, ?, 0, ?, 'commit-locked.mkv', ?, 0, 'committed/commit-locked.mkv', \
+         ?, '{\"size_bytes\":1,\"content_hash\":\"scan-hash\"}', 'pending', ?)",
+    )
+    .bind(record)
+    .bind(handle)
+    .bind(version)
+    .bind(verification)
+    .bind(location)
+    .bind(root)
+    .bind(root)
+    .bind(node)
+    .bind(SEED_AT)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
     if state != "pending" {
-        let recovery_reason = (state == "recovery_required").then_some("mutation_failed");
+        // Shape CHECK (migration 0043): authorized and recovery_required carry a
+        // 32-byte fence, authorized_at and the owner incarnation;
+        // recovery_required also carries terminal_at.
+        let terminal_at = (state == "recovery_required").then_some(SEED_AT);
         sqlx::query(
-            "UPDATE commit_intents SET state = ?, authorized_at = ?, \
-             closure_authorized = closure_initial, target_row_epochs = '[]', \
-             recovery_reason = ? WHERE id = ?",
+            "UPDATE artifact_commit_intents SET state = ?, commit_fence = zeroblob(32), \
+             authorized_at = ?, owner_incarnation_id = ?, terminal_at = ? WHERE id = ?",
         )
         .bind(state)
-        .bind("1970-01-01T00:00:01Z")
-        .bind(recovery_reason)
-        .bind(commit_id)
-        .execute(cp.pool_for_test())
+        .bind(SEED_AT)
+        .bind(fixture.incarnation_id.to_string())
+        .bind(terminal_at)
+        .bind(intent)
+        .execute(pool)
         .await
         .unwrap();
     }
-    commit_id
+    intent
 }
 
 async fn lifecycle_snapshot(fixture: &Fixture, id: ScanSessionId) -> LifecycleSnapshot {
