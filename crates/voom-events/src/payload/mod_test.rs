@@ -132,18 +132,6 @@ fn _event_variants_are_exhaustive(e: &Event) {
         Event::UseLeaseForceReleased(_) => {}
         Event::UseLeaseRecoveredStaleIssuer(_) => {}
         Event::UseLeaseReanchoredByMove(_) => {}
-        Event::CommitIntentRecorded(_) => {}
-        Event::CommitAbortedByUseLease(_) => {}
-        Event::CommitAbortedByStaleEvidence(_) => {}
-        Event::CommitAbortedByClosureIncomplete(_) => {}
-        Event::CommitAbortedByPendingCommit(_) => {}
-        Event::CommitAuthorized(_) => {}
-        Event::CommitAbortedByClosureGrew(_) => {}
-        Event::CommitCompleted(_) => {}
-        Event::CommitAbortedPreMutation(_) => {}
-        Event::CommitAbortedPostMutation(_) => {}
-        Event::CommitRecoveryRequired(_) => {}
-        Event::CommitForcedOverride(_) => {}
         Event::ExternalSystemRegistered(_) => {}
         Event::ExternalSystemHealthChanged(_) => {}
         Event::ExternalSystemLinked(_) => {}
@@ -952,119 +940,6 @@ fn event_kind_matches_serde_tag() {
             retired_location_id: voom_core::FileLocationId(1),
             new_location_id: voom_core::FileLocationId(2),
             reanchored_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitIntentRecorded(CommitIntentRecordedPayload {
-            commit_id: voom_core::CommitId(1),
-            target_kind: "delete_file_location".to_owned(),
-            closure_asset_count: 1,
-            closure_bundle_count: 1,
-            closure_version_count: 1,
-            closure_location_count: 1,
-            accepted_evidence_count: 1,
-            started_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedByUseLease(CommitAbortedByUseLeasePayload {
-            commit_id: voom_core::CommitId(1),
-            lease_id: voom_core::UseLeaseId(1),
-            lease_scope_type: "asset".to_owned(),
-            lease_scope_id: 1,
-            phase: "prepare".to_owned(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedByStaleEvidence(CommitAbortedByStaleEvidencePayload {
-            commit_id: voom_core::CommitId(1),
-            evidence_id: voom_core::EvidenceId(1),
-            drift_kind: "pinned_hash_differs".to_owned(),
-            phase: "prepare".to_owned(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedByClosureIncomplete(CommitAbortedByClosureIncompletePayload {
-            commit_id: voom_core::CommitId(1),
-            phase: "prepare".to_owned(),
-            message: "m".to_owned(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedByPendingCommit(CommitAbortedByPendingCommitPayload {
-            commit_id: voom_core::CommitId(1),
-            pending_commit_id: voom_core::CommitId(2),
-            scope_type: "asset".to_owned(),
-            scope_id: 1,
-            phase: "prepare".to_owned(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAuthorized(CommitAuthorizedPayload {
-            commit_id: voom_core::CommitId(1),
-            closure_asset_count: 1,
-            closure_bundle_count: 1,
-            closure_version_count: 1,
-            closure_location_count: 1,
-            target_row_epoch_count: 1,
-            authorized_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedByClosureGrew(CommitAbortedByClosureGrewPayload {
-            commit_id: voom_core::CommitId(1),
-            added_asset_count: 1,
-            added_bundle_count: 0,
-            added_version_count: 0,
-            added_location_count: 0,
-            removed_asset_count: 0,
-            removed_bundle_count: 0,
-            removed_version_count: 0,
-            removed_location_count: 0,
-            phase: "authorize".to_owned(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitCompleted(CommitCompletedPayload {
-            commit_id: voom_core::CommitId(1),
-            target_kind: "delete_file_location".to_owned(),
-            closure_asset_count: 1,
-            closure_bundle_count: 1,
-            closure_version_count: 1,
-            closure_location_count: 1,
-            finalized_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedPreMutation(CommitAbortedPreMutationPayload {
-            commit_id: voom_core::CommitId(1),
-            prior_state: "pending".to_owned(),
-            reason: "operator_cancel".to_owned(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitAbortedPostMutation(CommitAbortedPostMutationPayload {
-            commit_id: voom_core::CommitId(1),
-            reason: "closure_grew_and_fresh_lease".to_owned(),
-            added_asset_count: 1,
-            added_bundle_count: 0,
-            added_version_count: 0,
-            added_location_count: 0,
-            removed_asset_count: 0,
-            removed_bundle_count: 0,
-            removed_version_count: 0,
-            removed_location_count: 0,
-            fresh_lease_ids: vec![voom_core::UseLeaseId(2)],
-            target_epoch_drift: Vec::new(),
-            aborted_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitRecoveryRequired(CommitRecoveryRequiredPayload {
-            commit_id: voom_core::CommitId(1),
-            recovery_reason: "closure_grew_and_fresh_lease".to_owned(),
-            added_asset_count: 1,
-            added_bundle_count: 0,
-            added_version_count: 0,
-            added_location_count: 0,
-            removed_asset_count: 0,
-            removed_bundle_count: 0,
-            removed_version_count: 0,
-            removed_location_count: 0,
-            fresh_lease_ids: vec![voom_core::UseLeaseId(2)],
-            target_epoch_drift: Vec::new(),
-            recorded_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::CommitForcedOverride(CommitForcedOverridePayload {
-            commit_id: voom_core::CommitId(1),
-            actor: "a".to_owned(),
-            reason: "r".to_owned(),
-            bypass: Vec::new(),
-            recorded_at: OffsetDateTime::UNIX_EPOCH,
         }),
         Event::ExternalSystemRegistered(ExternalSystemRegisteredPayload {
             external_system_id: voom_core::ExternalSystemId(1),
