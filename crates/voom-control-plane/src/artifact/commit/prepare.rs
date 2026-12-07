@@ -18,8 +18,8 @@ use voom_store::repo::media::artifacts::{
     ArtifactExpectedFacts, ArtifactLocationKind, ArtifactVerification, CommitPlacementIntent,
     LiveArtifactLocation, NewArtifactCommitRecord,
 };
-use voom_store::repo::media::commit_safety_gate::check_lineage_commit_leases_in_tx;
 use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo, NewFileLocation};
+use voom_store::repo::media::lineage_commit_leases::check_lineage_commit_leases_in_tx;
 
 use voom_artifact::commit_pipeline::{
     PendingCommitRecordError, append_commit_event_in_tx,
