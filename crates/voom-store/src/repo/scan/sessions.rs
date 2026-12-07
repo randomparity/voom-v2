@@ -11,7 +11,6 @@ use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u32_from_i64, u64_from_i64,
 };
 use crate::repo::media::artifact_commit_intents::consult_scan_reconciliation_artifact_intent_lock_in_tx;
-use crate::repo::media::commit_safety_gate::consult_scan_reconciliation_commit_lock_in_tx;
 use crate::tx::begin_read_only;
 
 pub const MAX_SCAN_SESSION_OBSERVATIONS: u64 = 100_000;
@@ -494,20 +493,6 @@ impl SqliteScanSessionRepo {
         validate_completion_ledger_in_tx(tx, &session).await?;
         validate_completion_request_watermark(&session, &input)?;
         let candidates = completion_candidates_in_tx(tx, &session).await?;
-        if let Some((commit_id, location_id)) = consult_scan_reconciliation_commit_lock_in_tx(
-            tx,
-            session.storage_root_id,
-            session.id,
-            session.location_high_watermark_id,
-        )
-        .await?
-        {
-            return Err(completion_commit_lock_conflict(
-                session.id,
-                commit_id,
-                location_id,
-            ));
-        }
         if let Some((intent_id, state, location_id)) =
             consult_scan_reconciliation_artifact_intent_lock_in_tx(
                 tx,
@@ -1261,17 +1246,6 @@ fn invalid_completion_ledger(session: &ScanSession, detail: &str) -> VoomError {
     VoomError::database(format!(
         "scan session {} has invalid completion ledger: {detail}",
         session.id
-    ))
-}
-
-fn completion_commit_lock_conflict(
-    session_id: ScanSessionId,
-    commit_id: voom_core::CommitId,
-    location_id: FileLocationId,
-) -> VoomError {
-    VoomError::Conflict(format!(
-        "{COMPLETION_COMMIT_LOCK_PREFIX}scan session {session_id} cannot reconcile location \
-         {location_id} while commit {commit_id} is in flight"
     ))
 }
 

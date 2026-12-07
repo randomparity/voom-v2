@@ -4,10 +4,11 @@
 //! forms (`_in_tx` primitive + bare wrapper); event emission belongs
 //! at the `ControlPlane` layer (`crates/voom-control-plane/src/cases/use_leases.rs`).
 //!
-//! `acquire_in_tx` rejects scopes covered by in-flight commit intents by
-//! consulting the commit-safety-gate pending-lock helper inside the same
-//! transaction as the lease insert. Reanchor-on-move deliberately does not
-//! consult that lock; it preserves existing lease scope as file locations move.
+//! `acquire_in_tx` rejects blocking scopes pinned by a non-terminal artifact
+//! commit intent (ADR 0074) by consulting the artifact-intent lock inside the
+//! same transaction as the lease insert. Reanchor-on-move deliberately does
+//! not consult that lock; it preserves existing lease scope as file locations
+//! move.
 
 use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
@@ -15,7 +16,6 @@ use voom_core::{BundleId, FileAssetId, FileLocationId, FileVersionId, UseLeaseId
 
 use super::Repository;
 use super::artifact_commit_intents::consult_artifact_intent_lock_in_tx;
-use super::commit_safety_gate::consult_pending_commit_lock_in_tx;
 use super::common::{
     checked_expiry, i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64,
 };
@@ -590,25 +590,6 @@ impl SqliteUseLeaseRepo {
                     input.scope.id_u64()
                 )));
             }
-        }
-
-        // Pending-commit lock (sprint-1 design §9.2, M3 Phase 2 commit 5):
-        // reject if any in-flight `commit_intents` row (state IN
-        // ('pending','authorized')) covers `input.scope`. Helper lives in
-        // `commit_safety_gate` as the single source of truth so the
-        // `AliasAttached` retrofit and the gate itself read against the
-        // same column-driven query (M3 sequencing doc §5.1).
-        if let Some((commit_id, offending_scope)) =
-            consult_pending_commit_lock_in_tx(tx, &input.scope).await?
-        {
-            return Err(VoomError::Conflict(format!(
-                "use_lease scope {} {} blocked by in-flight commit {} on offending scope {} {}",
-                input.scope.type_str(),
-                input.scope.id_u64(),
-                commit_id,
-                offending_scope.type_str(),
-                offending_scope.id_u64(),
-            )));
         }
 
         // Fenced artifact commit intents (ADR 0074): refuse blocking

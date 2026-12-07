@@ -86,6 +86,23 @@ async fn f(pool: &SqlitePool) -> R {
     Ok(())
 }'
 
+# A connection-level custom-statement open: the receiver is not named `pool`,
+# which is what hid debt 0005's init.rs site from the guard.
+fixture conn_begin_with 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    tx.commit().await?;
+    Ok(())
+}'
+
+fixture arbitrary_receiver_begin_with 1 'voom-store/src/repo/thing.rs' '
+async fn f(c: &mut SqliteConnection) -> R {
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await?;
+    tx.commit().await?;
+    Ok(())
+}'
+
 # --- Inverted: the same code, opened the sanctioned way ---
 
 fixture helper_call 0 'voom-store/src/repo/thing.rs' '

@@ -763,3 +763,7 @@ fn evidence_optional_timestamp(
     let value: Option<String> = evidence_value(row, field)?;
     value.as_deref().map(parse_iso8601).transpose()
 }
+
+#[cfg(test)]
+#[path = "evidence_test.rs"]
+mod tests;
