@@ -456,6 +456,27 @@ async fn f(pool: &SqlitePool) -> R {
     Ok(())
 }'
 
+# Over-reported: the enclosing-block search crosses nested blocks and nested fns.
+fixture boundary_nested_block_rebind_overreports 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut c = pool.acquire().await?;
+    {
+        let mut c = begin_read_only(pool, "x").await?;
+        let mut sp = c.begin().await?;
+    }
+    Ok(())
+}'
+
+fixture boundary_nested_fn_overreports 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut c = pool.acquire().await?;
+    async fn g(c: &mut Transaction<Sqlite>) -> R {
+        let mut sp = c.begin().await?;
+        Ok(())
+    }
+    Ok(())
+}'
+
 # Not detected: a generic bound, a wrapped connection type, a field on another
 # receiver, UFCS, and an `if let` binding.
 fixture boundary_generic_bound_missed 0 'voom-store/src/repo/thing.rs' '
