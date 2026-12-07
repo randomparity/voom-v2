@@ -262,8 +262,8 @@ is idle — including while an `await` is parked on sqlx's blocking SQLite threa
 spuriously with `DbUnreachable`. Drive DB-touching tests on real time and
 control *domain* time through the injected `Clock` (`ManualClock`).
 `just check-paused-time-db` (wired into `just ci`) enforces this: it fails when
-one test file references `SqlitePool`/`ControlPlane` and also calls
-`tokio::time::pause`/`advance`. See `docs/adr/0012-paused-time-db-pool-guard.md`.
+one file under `crates/*/src/` or `crates/*/tests/` references
+`SqlitePool`/`ControlPlane` and also calls `tokio::time::pause`/`advance`. See `docs/adr/0012-paused-time-db-pool-guard.md`.
 
 **Open every transaction through a `voom_store::tx` helper, never `pool.begin()`.**
 Which mode a transaction needs depends on what its *first* statement does —

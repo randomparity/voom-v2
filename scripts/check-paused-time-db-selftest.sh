@@ -46,6 +46,17 @@ async fn t() { time::pause(); let cp = ControlPlane::open(); }'
 expect_exit 1 crates/x/tests/integration.rs \
 	'async fn t() { tokio::time::pause(); let _p: SqlitePool = todo!(); }'
 
+# A test-only module outside the *_test.rs naming is scanned too.
+expect_exit 1 crates/x/src/helper.rs \
+	'async fn t() { tokio::time::pause(); let _p: SqlitePool = todo!(); }'
+
+# An ast-grep failure is exit 2, never a clean pass.
+stub=$(mktemp -d)
+printf '#!/bin/sh\nexit 1\n' >"$stub/ast-grep"
+chmod +x "$stub/ast-grep"
+PATH="$stub:$PATH" expect_exit 2 crates/x/src/j_test.rs 'fn t() {}'
+rm -rf "$stub"
+
 # --- Clean (exit 0) ---
 expect_exit 0 crates/x/src/e_test.rs \
 	'async fn t() { tokio::time::pause(); tokio::time::advance(Duration::from_secs(5)).await; }'
