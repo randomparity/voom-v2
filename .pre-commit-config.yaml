@@ -49,7 +49,7 @@ repos:
         entry: just check-test-layout-selftest
         language: system
         pass_filenames: false
-        files: '(\.rs|^scripts/check-test-layout.*\.sh)$'
+        files: '^scripts/check-test-layout.*\.sh$'
 
       - id: check-paused-time-db
         name: just check-paused-time-db
