@@ -29,7 +29,7 @@ use voom_worker_protocol::{
 async fn main() -> Result<(), WorkerStartupError> {
     let credentials = load_worker_credentials_from_env()?;
     let preflight = preflight_from_process_env().map_err(WorkerStartupError::dependency)?;
-    report_unproven_vaapi_decoders(&preflight);
+    report_unproven_decoders(&preflight);
     let binding = bound_accelerator(&preflight)?;
     let accelerator = binding.as_ref().map(advertised_accelerator);
     let config = ffmpeg_config_from_preflight(preflight, binding);
@@ -69,7 +69,7 @@ async fn main() -> Result<(), WorkerStartupError> {
     Ok(())
 }
 
-/// Names every codec whose VAAPI decode probe failed, and why.
+/// Names every codec whose hardware decode probe failed, and why.
 ///
 /// A driver-build change moves capability with no VOOM configuration change, and
 /// ADR 0052 §2's per-start probe is the only thing that detects it. When a decode
@@ -81,17 +81,48 @@ async fn main() -> Result<(), WorkerStartupError> {
 /// rather than into the advertised descriptor: that descriptor is a durable
 /// `deny_unknown_fields` payload, and an unproven codec is an operator diagnostic,
 /// not a capability to persist.
-fn report_unproven_vaapi_decoders(preflight: &preflight::FfmpegPreflight) {
-    let Some(vaapi) = preflight.vaapi.as_ref() else {
-        return;
-    };
-    for diagnostic in &vaapi.decoder_diagnostics {
-        eprintln!(
-            "VAAPI decode probe on PCI address `{}` did not prove {diagnostic}; \
-             that codec is not advertised",
-            vaapi.pci_address
+fn report_unproven_decoders(preflight: &preflight::FfmpegPreflight) {
+    for line in unproven_decoder_lines(preflight) {
+        eprintln!("{line}");
+    }
+}
+
+/// One line per unproven codec of the bound backend, each naming the backend, the
+/// device identity that backend advertises, and the codec with its reason.
+fn unproven_decoder_lines(preflight: &preflight::FfmpegPreflight) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(nvidia) = preflight.nvidia.as_ref() {
+        let device = format!("UUID `{}`", nvidia.device_uuid);
+        push_unproven_lines(&mut lines, "NVIDIA", &device, &nvidia.decoder_diagnostics);
+    }
+    if let Some(vaapi) = preflight.vaapi.as_ref() {
+        let device = format!("PCI address `{}`", vaapi.pci_address);
+        push_unproven_lines(&mut lines, "VAAPI", &device, &vaapi.decoder_diagnostics);
+    }
+    if let Some(videotoolbox) = preflight.videotoolbox.as_ref() {
+        let device = format!("resource `{}`", videotoolbox.resource_id);
+        push_unproven_lines(
+            &mut lines,
+            "VideoToolbox",
+            &device,
+            &videotoolbox.decoder_diagnostics,
         );
     }
+    lines
+}
+
+fn push_unproven_lines(
+    lines: &mut Vec<String>,
+    backend: &str,
+    device: &str,
+    diagnostics: &[String],
+) {
+    lines.extend(diagnostics.iter().map(|diagnostic| {
+        format!(
+            "{backend} decode probe on {device} did not prove {diagnostic}; \
+             that codec is not advertised"
+        )
+    }));
 }
 
 fn videotoolbox_descriptor(
