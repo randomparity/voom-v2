@@ -112,7 +112,9 @@ while IFS= read -r line; do
 	fi
 done <<<"$scan_output"
 
-# Every `file|line|"path"` of a test-gated module carrying #[path].
+# Every `file|line|"path"` of a test-gated module carrying #[path]. Lookups read
+# it through here-strings: under pipefail, a reader that stops at its first
+# match would kill a piped writer with SIGPIPE (exit 141).
 path_links=$(printf '%s' "$matches" | sed -n 's/^test-mod-path|//p')
 
 errors=0
@@ -138,8 +140,8 @@ while IFS= read -r test_file; do
 		violation "$test_file has no sibling source file $src_file"
 		continue
 	fi
-	if ! printf '%s\n' "$path_links" |
-		awk -F'|' -v f="$src_file" -v p="\"$test_base\"" '$1 == f && $3 == p { found = 1 } END { exit !found }'; then
+	if ! awk -F'|' -v f="$src_file" -v p="\"$test_base\"" \
+		'$1 == f && $3 == p { found = 1 } END { exit !found }' <<<"$path_links"; then
 		violation "$src_file is missing
     #[cfg(test)] #[path = \"$test_base\"] mod tests;
   Without it, $test_file is silently skipped by cargo test."
@@ -172,8 +174,8 @@ module_file() {
 # --- Check 3: test-gated `mod NAME;` loads only a test, test-support, or shim file ---
 while IFS='|' read -r _ file line name; do
 	[[ -z "$file" ]] && continue
-	path=$(printf '%s\n' "$path_links" |
-		awk -F'|' -v f="$file" -v l="$line" '$1 == f && $2 == l { print $3; exit }')
+	path=$(awk -F'|' -v f="$file" -v l="$line" '$1 == f && $2 == l && !seen { print $3; seen = 1 }' \
+		<<<"$path_links")
 	if [[ -n "$path" ]]; then
 		case "$path" in
 		*_test.rs\" | *_test_support.rs\") continue ;;
@@ -189,7 +191,7 @@ while IFS='|' read -r _ file line name; do
 	elif [[ ! -f "${target%.rs}_test.rs" ]]; then
 		violation "$file:$line: test module \`$name\` loads $target, which is neither a
   <source>_test.rs nor a *_test_support.rs file and has no sibling ${target%.rs}_test.rs."
-	elif ! printf '%s\n' "$sonar_test_files" | grep -qxF "$target"; then
+	elif ! grep -qxF "$target" <<<"$sonar_test_files"; then
 		violation "$file:$line: test-only module $target is not listed in
   sonar.test.inclusions in $sonar_properties."
 	fi

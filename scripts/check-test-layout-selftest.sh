@@ -165,6 +165,17 @@ pub mod inline {
 }'
 expect_exit 0 "ungated, not(test) and any(test, feature) modules"
 
+# Many links: a lookup must read its whole input, or a reader that stops at
+# the first match kills the writer with SIGPIPE under pipefail (exit 141).
+new_case
+i=0
+while [[ "$i" -lt 1500 ]]; do
+	printf '#[cfg(test)]\n#[path = "m%d_test.rs"]\nmod tests;\n' "$i" >"$work/crates/x/src/m$i.rs"
+	: >"$work/crates/x/src/m${i}_test.rs"
+	i=$((i + 1))
+done
+expect_exit 0 "1500 linked sibling tests"
+
 if [[ "$failures" -gt 0 ]]; then
 	echo "check-test-layout-selftest: $failures case(s) failed." >&2
 	exit 1
