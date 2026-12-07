@@ -4,10 +4,11 @@
 //! forms (`_in_tx` primitive + bare wrapper); event emission belongs
 //! at the `ControlPlane` layer (`crates/voom-control-plane/src/cases/use_leases.rs`).
 //!
-//! `acquire_in_tx` rejects scopes covered by in-flight commit intents by
-//! consulting the commit-safety-gate pending-lock helper inside the same
-//! transaction as the lease insert. Reanchor-on-move deliberately does not
-//! consult that lock; it preserves existing lease scope as file locations move.
+//! `acquire_in_tx` rejects blocking scopes pinned by a non-terminal artifact
+//! commit intent (ADR 0074) by consulting the artifact-intent lock inside the
+//! same transaction as the lease insert. Reanchor-on-move deliberately does
+//! not consult that lock; it preserves existing lease scope as file locations
+//! move.
 
 use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
