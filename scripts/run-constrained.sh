@@ -141,6 +141,7 @@ case " $delegated " in
 esac
 
 hogs=()
+# shellcheck disable=SC2329 # invoked by the EXIT trap below
 cleanup() {
 	[ ${#hogs[@]} -gt 0 ] || return 0
 	kill "${hogs[@]}" 2>/dev/null
