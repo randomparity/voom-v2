@@ -520,7 +520,8 @@ fn require_all_sessions_live(
                 .try_wait()
                 .map_err(|error| format!("polling session {}: {error}", index + 1))?;
             if let Some(status) = status {
-                let log = std::fs::read_to_string(&session.log).unwrap_or_default();
+                let log = std::fs::read_to_string(&session.log)
+                    .unwrap_or_else(|error| format!("(session log unreadable: {error})"));
                 return Err(format!(
                     "session {} of {total} exited with {status} before all sessions were live: {}",
                     index + 1,
