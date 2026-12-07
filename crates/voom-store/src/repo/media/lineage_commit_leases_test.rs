@@ -28,7 +28,7 @@ use crate::test_support::{T0, fresh_initialized_pool_at};
 /// A seeded asset → version → live-location chain.
 #[expect(
     clippy::struct_field_names,
-    reason = "every field is an ID by design; the `_id` postfix is the codebase convention (see SeededLocation in commit_safety_gate_test.rs)"
+    reason = "every field is an ID by design; the `_id` postfix is the codebase convention"
 )]
 struct Seed {
     asset_id: FileAssetId,
