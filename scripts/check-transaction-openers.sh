@@ -67,7 +67,16 @@ fi
 # constraint: a custom-statement open on any receiver (`conn.begin_with(...)`
 # after `pool.acquire()`) is the two-step path ADR 0087 closes, and a savepoint
 # never takes a statement argument.
-# shellcheck disable=SC2016  # $POOL/$RECV/$MODE are ast-grep metavariables, not shell
+#
+# A plain `.begin()` on a pooled connection (`conn.begin()` after
+# `pool.acquire()`) issues the same deferred BEGIN, but its receiver name carries
+# no signal, so a second rule matches by provenance: `$C.begin()` inside a
+# function that binds the same `$C` from `.acquire()` or takes it as a
+# `SqliteConnection` / `PoolConnection` parameter. It is a separate rule because
+# the POOL constraint above fails a rule that never binds $POOL. A savepoint is a
+# `Transaction` and binds from neither. Not covered: a connection reached through
+# a struct field, closure capture, or a binding that is not a direct `let`/param.
+# shellcheck disable=SC2016  # $POOL/$RECV/$MODE/$C/$E are ast-grep metavariables, not shell
 rule='
 id: pool-opener
 language: rust
@@ -79,6 +88,28 @@ rule:
 constraints:
   POOL:
     regex: "(?i)pool"
+---
+id: connection-opener
+language: rust
+severity: error
+rule:
+  pattern: $C.begin()
+  inside:
+    kind: function_item
+    stopBy: end
+    has:
+      stopBy: end
+      any:
+        - pattern: let $C = $E;
+        - pattern: let mut $C = $E;
+        - kind: parameter
+          regex: "(SqliteConnection|PoolConnection)"
+          has:
+            field: pattern
+            pattern: $C
+constraints:
+  E:
+    regex: "acquire\\(\\)"
 '
 
 # Anti-vacuity, and it has to come first. A region ast-grep cannot parse becomes
