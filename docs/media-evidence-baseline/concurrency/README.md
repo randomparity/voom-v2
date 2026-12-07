@@ -1,5 +1,8 @@
 # Full-pass scan concurrency 2 against 4 (#839)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-11-17 under the frozen [protocol](../../media-evidence-protocol.md), to replace
 the subset-only concurrency-2 evidence behind the decision report's concurrency row. Design:
 [the #839 spec](../../workflow/specs/2026-11-17-scan-concurrency-c2-839-design.md). These are
