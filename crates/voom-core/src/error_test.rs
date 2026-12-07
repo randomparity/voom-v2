@@ -104,21 +104,6 @@ fn blocked_by_use_lease_error_code_string() {
 }
 
 #[test]
-fn blocked_by_pending_commit_error_code_string() {
-    let e = VoomError::BlockedByPendingCommit("commit 4 already pending on scope".to_owned());
-    assert_eq!(e.code(), "BLOCKED_BY_PENDING_COMMIT");
-    assert_eq!(e.error_code(), ErrorCode::BlockedByPendingCommit);
-}
-
-#[test]
-fn blocked_by_closure_grew_error_code_string() {
-    let e =
-        VoomError::BlockedByClosureGrew("closure shifted between prepare and authorize".to_owned());
-    assert_eq!(e.code(), "BLOCKED_BY_CLOSURE_GREW");
-    assert_eq!(e.error_code(), ErrorCode::BlockedByClosureGrew);
-}
-
-#[test]
 fn stale_identity_evidence_error_code_string() {
     let e = VoomError::StaleIdentityEvidence("pinned version retired".to_owned());
     assert_eq!(e.code(), "STALE_IDENTITY_EVIDENCE");
@@ -216,8 +201,6 @@ fn every_error_code_has_a_wire_string() {
         ErrorCode::RequestTimeout,
         ErrorCode::PayloadTooLarge,
         ErrorCode::BlockedByUseLease,
-        ErrorCode::BlockedByPendingCommit,
-        ErrorCode::BlockedByClosureGrew,
         ErrorCode::StaleIdentityEvidence,
         ErrorCode::ClosureResolutionIncomplete,
         ErrorCode::WorkerTimeout,

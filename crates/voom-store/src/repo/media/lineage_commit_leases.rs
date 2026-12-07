@@ -41,7 +41,6 @@ pub struct LineageCommitClosure {
 /// commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageCommitLeaseCheck {
-    pub closure: LineageCommitClosure,
     pub evaluated_lease_ids: Vec<UseLeaseId>,
     pub blocking: Option<(UseLeaseId, LeaseScope)>,
 }
@@ -75,7 +74,6 @@ pub async fn check_lineage_commit_leases_in_tx(
         .into_iter()
         .find_map(|(id, is_blocking, scope)| is_blocking.then_some((id, scope)));
     Ok(LineageCommitLeaseCheck {
-        closure,
         evaluated_lease_ids,
         blocking,
     })
