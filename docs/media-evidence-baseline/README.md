@@ -2,8 +2,8 @@
 
 Captured on 2026-10-29 under the frozen [protocol](../media-evidence-protocol.md). These are
 measurements of one host, not a performance budget. [#471](https://github.com/randomparity/voom-v2/issues/471)
-owns scan SLOs. The raw records are the JSON files beside this summary. Every number below
-comes from them.
+owns scan SLOs. The raw JSON records and the harness scripts were removed in #1004 and remain
+in git history at `13a5d0d5`. Every number below comes from them.
 
 ## What ran
 
