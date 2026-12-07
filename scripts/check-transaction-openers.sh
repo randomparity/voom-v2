@@ -77,21 +77,30 @@ fi
 # type is anchored, so `Transaction<SqliteConnection>` is not a connection. A
 # savepoint is a `Transaction` and binds from none of these. These are separate
 # rules because the POOL constraint above fails a rule that never binds $POOL.
-# Receivers recognised: `c`, `(&mut *c)`, `(&mut **c)`, `c.as_mut()`,
-# `c.deref_mut()`. A struct field (`self.conn`) matches when a field of that name
-# declared with a connection type exists in the same file.
+# Receivers recognised: `c`, `(&mut c)`, `(&mut *c)`, `(&mut **c)`,
+# `c.as_mut()`, `c.deref_mut()`. A struct field (`self.conn`) matches when a field
+# of that name declared with a connection type exists in the same file.
 #
-# Residual boundary -- what a syntax tree cannot see, because it needs types:
-#   - a connection returned by a helper that is not named `acquire*`
-#     (`let c = self.checkout().await?`) and not annotated with its type;
-#   - a binding made by a destructuring pattern, closure parameter, or a
-#     `let` initialized from another binding (`let d = c;`);
-#   - a receiver wrapped any other way than the five forms above;
+# Residual boundary -- what a syntax tree cannot see, because it needs types.
+# Not detected (a connection-level BEGIN passes):
+#   - a connection from a helper not named `acquire*` and not annotated with its
+#     type (`let c = self.checkout().await?`), or a `let` initialized from
+#     another binding (`let d = c;`);
+#   - a generic bound (`fn f<E: Acquire>(db: E)`), a connection wrapped in
+#     another type (`Option<&mut SqliteConnection>`, `Mutex<SqliteConnection>`),
+#     and a field on a receiver other than `self` (`r.conn`);
+#   - a receiver wrapped any other way than the forms above, a UFCS call
+#     (`Acquire::begin(&mut *c)`), a call inside a macro argument, and a binding
+#     introduced by `if let` / `while let`.
+# Over-reported (a savepoint or other safe call fails):
 #   - a field matched by name only: a `Transaction` field sharing its name with
-#     a connection field of another struct in the same file over-reports;
+#     a connection field of another struct in the same file;
 #   - a name rebound in the *same block* (`let c = pool.acquire()..; let c =
-#     helper()..; c.begin()`) over-reports; the same name in different blocks
-#     does not.
+#     helper()..; c.begin()`); the same name in different blocks does not;
+#   - an initializer that merely contains an `acquire*(` call somewhere
+#     (`let t = (begin(..).await?, pool.acquire_count())`), since the match is
+#     on the initializer's text.
+# Destructuring `let` patterns and closure parameters are matched, not missed.
 # A type-aware lint (clippy `disallowed_methods`) was considered and not adopted.
 # It matches the resolved method path, and by the sqlx-core 0.8.6 source a
 # savepoint on a `Transaction` and a `begin` on a `PoolConnection` both resolve
@@ -106,6 +115,7 @@ conn_type='^(&\s*(\x27\w+\s*)?(mut\s+)?)*(impl\s+(\w+::)*(Acquire|Executor)\b|(\
 # shellcheck disable=SC2016  # ast-grep metavariables, not shell
 conn_receivers=(
 	'$C.begin()'
+	'(&mut $C).begin()'
 	'(&mut *$C).begin()'
 	'(&mut **$C).begin()'
 	'$C.as_mut().begin()'

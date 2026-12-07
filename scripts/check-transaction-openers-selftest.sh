@@ -406,6 +406,26 @@ async fn f(pool: &SqlitePool, tx: &mut Transaction<Sqlite>) -> R {
     Ok(())
 }'
 
+fixture mut_ref_receiver 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = (&mut conn).begin().await?;
+    Ok(())
+}'
+
+fixture destructured_acquire 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let (mut c, n) = (pool.acquire().await?, 1);
+    let mut tx = c.begin().await?;
+    Ok(())
+}'
+
+fixture closure_param 1 'voom-store/src/repo/thing.rs' '
+async fn f() -> R {
+    let run = |c: &mut SqliteConnection| async move { c.begin().await };
+    Ok(())
+}'
+
 # --- Residual boundary, pinned from both sides ---
 #
 # What a syntax tree cannot see. If ast-grep or the rule ever gains the type
@@ -434,6 +454,64 @@ async fn f(pool: &SqlitePool) -> R {
     let mut h = begin_read_only(pool, "x").await?;
     let mut sp = h.begin().await?;
     Ok(())
+}'
+
+# Not detected: a generic bound, a wrapped connection type, a field on another
+# receiver, UFCS, and an `if let` binding.
+fixture boundary_generic_bound_missed 0 'voom-store/src/repo/thing.rs' '
+async fn f<E: Acquire<Database = Sqlite>>(db: E) -> R {
+    let mut tx = db.begin().await?;
+    Ok(())
+}'
+
+fixture boundary_option_param_missed 0 'voom-store/src/repo/thing.rs' '
+async fn f(c: Option<&mut SqliteConnection>) -> R {
+    if let Some(c) = c {
+        let mut tx = c.begin().await?;
+    }
+    Ok(())
+}'
+
+fixture boundary_other_receiver_field_missed 0 'voom-store/src/repo/thing.rs' '
+struct Repo { conn: SqliteConnection }
+async fn f(r: &mut Repo) -> R {
+    let mut tx = r.conn.begin().await?;
+    Ok(())
+}'
+
+fixture boundary_ufcs_missed 0 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut c = pool.acquire().await?;
+    let mut tx = Acquire::begin(&mut *c).await?;
+    Ok(())
+}'
+
+fixture boundary_if_let_missed 0 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    if let Some(mut c) = pool.try_acquire() {
+        let mut tx = c.begin().await?;
+    }
+    Ok(())
+}'
+
+# Over-reported: an `acquire*(` call anywhere in the initializer.
+fixture boundary_initializer_text_overreports 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let (mut tx, n) = (begin_read_only(pool, "x").await?, pool.acquire_count());
+    let mut sp = tx.begin().await?;
+    Ok(())
+}'
+
+# Over-reported: a connection-typed field name shared with a savepoint field in
+# the same file.
+fixture boundary_field_name_overreports 1 'voom-store/src/repo/thing.rs' '
+struct A { h: SqliteConnection }
+struct B { h: Transaction<Sqlite> }
+impl B {
+    async fn f(&mut self) -> R {
+        let mut sp = self.h.begin().await?;
+        Ok(())
+    }
 }'
 
 # --- Exclusions ---
