@@ -134,3 +134,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0149](0149-lease-free-undecodable-ticket-failure.md) | Fail an undecodable ready workflow ticket without a lease | Accepted |
 | [0150](0150-reextract-after-abandoned-extraction.md) | Re-extract outputs after an abandoned extraction operation | Accepted |
 | [0151](0151-abandon-group-on-target-absent-evidence.md) | Abandon an extraction group on target-absent evidence | Accepted |
+| [0152](0152-delete-destructive-commit-gate.md) | Delete the destructive commit gate and its persisted state | Accepted |
