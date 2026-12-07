@@ -1,17 +1,13 @@
 //! `voom` CLI entrypoint.
 //!
 //! Binary-owned unit tests live in `main_test.rs`; end-to-end tests live in `tests/`.
+use std::future::Future;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::Parser;
 use serde::Serialize;
-use voom_cli::cli::{
-    ArtifactCommand, BackupCommand, BundleCommand, Cli, Command, ComplianceCommand, EventCommand,
-    ExternalSystemCommand, IssueCommand, JobCommand, LeaseCommand, LibraryCommand, NodeCommand,
-    PlanCommand, PolicyCommand, ProfileCommand, SafetyPolicyCommand, ScanSessionCommand,
-    SchedulerCommand, SchedulingPolicyCommand, ScoringProfileCommand, TicketCommand, WorkerCommand,
-};
+use voom_cli::cli::{Cli, Command, ComplianceCommand, PlanCommand};
 use voom_cli::commands::{
     artifact, backup, bundle, compliance, event, external_system, health, init, issue, job, lease,
     library, node, plan, policy, profile, safety_policy, scan, scan_session, scheduler,
@@ -138,512 +134,138 @@ fn resolve_cfg(cli: &Cli) -> Result<Config, VoomError> {
     )
 }
 
+/// Resolve config, build the `Local` envelope block, and run one command.
+///
+/// Owns everything the per-command arms share: a config failure emits an error
+/// envelope attributed to `command_name` and exits `Failure`; otherwise `run`
+/// receives the database URL and `Local`, and its integer code maps to `Exit`.
+async fn run_local<F, Fut>(cli: &Cli, command_name: &'static str, run: F) -> Result<Exit>
+where
+    F: FnOnce(String, Local) -> Fut,
+    Fut: Future<Output = std::io::Result<i32>>,
+{
+    let cfg = match resolve_cfg(cli) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            emit_err(command_name, err.code(), err.to_string(), None, None)?;
+            return Ok(Exit::Failure);
+        }
+    };
+    let local = Local {
+        db_url: cfg.database_url.clone(),
+        config_path: cfg.config_path.display().to_string(),
+    };
+    Ok(Exit::from_run_code(run(cfg.database_url, local).await?))
+}
+
+/// `run_local` for the common `<module>::run(db_url, local, command)` shape.
+macro_rules! run_module {
+    ($cli:expr, $name:literal, $module:ident, $command:expr) => {{
+        let command = $command.clone();
+        run_local($cli, $name, |db_url, local| async move {
+            $module::run(&db_url, local, command).await
+        })
+        .await
+    }};
+}
+
 async fn dispatch(cli: Cli) -> Result<Exit> {
-    match cli.command {
+    let cli = &cli;
+    match &cli.command {
         Command::Version => {
             version::run()?;
             Ok(Exit::Ok)
         }
-        Command::Health => {
-            let cfg = match resolve_cfg(&cli) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    voom_cli::envelope::emit_err(
-                        "health",
-                        err.code(),
-                        err.to_string(),
-                        None,
-                        None,
-                    )?;
-                    return Ok(Exit::Failure);
-                }
-            };
-            // Build `Local` as soon as config resolves so any subsequent failure
-            // (open, probe) emits a properly-attributed `health` envelope.
-            let local = Local {
-                db_url: cfg.database_url.clone(),
-                config_path: cfg.config_path.display().to_string(),
-            };
-            match HealthPlane::open(&cfg.database_url).await {
-                Ok(hp) => Ok(Exit::from_run_code(health::run(&hp, local).await?)),
-                Err(err) => {
-                    // Share the hint mapper with `health::run` so the two
-                    // open-failure paths cannot give different operator
-                    // guidance for the same error code.
-                    let hint = health::voom_error_hint(&err);
-                    voom_cli::envelope::emit_err(
-                        "health",
-                        err.code(),
-                        err.to_string(),
-                        hint,
-                        Some(local),
-                    )?;
-                    Ok(Exit::Failure)
-                }
-            }
+        Command::Health => run_local(cli, "health", run_health).await,
+        Command::Init => {
+            run_local(cli, "init", |db_url, local| async move {
+                init::run(&db_url, local).await
+            })
+            .await
         }
-        Command::Init => dispatch_init(&cli).await,
         Command::Plan(PlanCommand::DryRun {
             policy_file,
             input_fixture,
         }) => Ok(Exit::from_run_code(
-            plan::dry_run(&policy_file, &input_fixture).await?,
+            plan::dry_run(policy_file, input_fixture).await?,
         )),
         Command::Plan(PlanCommand::Show {
             policy_version_id,
             input_set_id,
         }) => {
-            let cfg = match resolve_cfg(&cli) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    voom_cli::envelope::emit_err("plan", err.code(), err.to_string(), None, None)?;
-                    return Ok(Exit::Failure);
-                }
-            };
-            let local = Local {
-                db_url: cfg.database_url.clone(),
-                config_path: cfg.config_path.display().to_string(),
-            };
-            Ok(Exit::from_run_code(
-                plan::show(&cfg.database_url, local, policy_version_id, input_set_id).await?,
-            ))
+            let (policy_version_id, input_set_id) = (*policy_version_id, *input_set_id);
+            run_local(cli, "plan", |db_url, local| async move {
+                plan::show(&db_url, local, policy_version_id, input_set_id).await
+            })
+            .await
         }
-        Command::Compliance(ref command) => dispatch_compliance(&cli, command.clone()).await,
-        Command::Policy(ref command) => dispatch_policy(&cli, command.clone()).await,
-        Command::Node(ref command) => dispatch_node(&cli, command.clone()).await,
-        Command::Profile(ref command) => dispatch_profile(&cli, command.clone()).await,
-        Command::ScoringProfile(ref command) => {
-            dispatch_scoring_profile(&cli, command.clone()).await
+        Command::Compliance(command) => {
+            let command = command.clone();
+            run_local(cli, "compliance", |db_url, local| async move {
+                run_compliance(&db_url, local, command).await
+            })
+            .await
         }
-        Command::Worker(ref command) => dispatch_worker(&cli, command.clone()).await,
-        Command::Scheduler(ref command) => dispatch_scheduler(&cli, command.clone()).await,
-        Command::Event(ref command) => dispatch_event(&cli, command.clone()).await,
-        Command::Job(ref command) => dispatch_job(&cli, command.clone()).await,
-        Command::Ticket(ref command) => dispatch_ticket(&cli, command.clone()).await,
-        Command::Artifact(ref command) => dispatch_artifact(&cli, command.clone()).await,
-        Command::Scan { root, no_wait } => dispatch_scan(&cli, root, no_wait).await,
-        Command::ScanSession(ref command) => dispatch_scan_session(&cli, command.clone()).await,
-        Command::Bundle(ref command) => dispatch_bundle(&cli, command.clone()).await,
-        Command::Backup(ref command) => dispatch_backup(&cli, command.clone()).await,
-        Command::Library(ref command) => dispatch_library(&cli, command.clone()).await,
-        Command::SchedulingPolicy(ref command) => {
-            dispatch_scheduling_policy(&cli, command.clone()).await
+        Command::Scan { root, no_wait } => {
+            let (root, no_wait) = (*root, *no_wait);
+            run_local(cli, "scan", |db_url, local| async move {
+                scan::run(&db_url, local, root, no_wait).await
+            })
+            .await
         }
-        Command::SafetyPolicy(ref command) => dispatch_safety_policy(&cli, command.clone()).await,
-        Command::Issue(ref command) => dispatch_issue(&cli, command.clone()).await,
-        Command::Lease(ref command) => dispatch_lease(&cli, command.clone()).await,
-        Command::ExternalSystem(ref command) => {
-            dispatch_external_system(&cli, command.clone()).await
+        Command::Policy(c) => run_module!(cli, "policy", policy, c),
+        Command::Node(c) => run_module!(cli, "node", node, c),
+        Command::Profile(c) => run_module!(cli, "profile", profile, c),
+        Command::ScoringProfile(c) => run_module!(cli, "scoring-profile", scoring_profile, c),
+        Command::Worker(c) => run_module!(cli, "worker", worker, c),
+        Command::Scheduler(c) => run_module!(cli, "scheduler", scheduler, c),
+        Command::Event(c) => run_module!(cli, "event", event, c),
+        Command::Job(c) => run_module!(cli, "job", job, c),
+        Command::Ticket(c) => run_module!(cli, "ticket", ticket, c),
+        Command::Artifact(c) => run_module!(cli, "artifact", artifact, c),
+        Command::ScanSession(c) => run_module!(cli, "scan-session", scan_session, c),
+        Command::Bundle(c) => run_module!(cli, "bundle", bundle, c),
+        Command::Backup(c) => run_module!(cli, "backup", backup, c),
+        Command::Library(c) => run_module!(cli, "library", library, c),
+        Command::SchedulingPolicy(c) => {
+            run_module!(cli, "scheduling-policy", scheduling_policy, c)
+        }
+        Command::SafetyPolicy(c) => run_module!(cli, "safety-policy", safety_policy, c),
+        Command::Issue(c) => run_module!(cli, "issue", issue, c),
+        Command::Lease(c) => run_module!(cli, "lease", lease, c),
+        Command::ExternalSystem(c) => run_module!(cli, "external-system", external_system, c),
+    }
+}
+
+async fn run_health(db_url: String, local: Local) -> std::io::Result<i32> {
+    match HealthPlane::open(&db_url).await {
+        Ok(hp) => health::run(&hp, local).await,
+        Err(err) => {
+            // Share the hint mapper with `health::run` so the two
+            // open-failure paths cannot give different operator
+            // guidance for the same error code.
+            let hint = health::voom_error_hint(&err);
+            emit_err("health", err.code(), err.to_string(), hint, Some(local))?;
+            Ok(Exit::Failure as i32)
         }
     }
 }
 
-async fn dispatch_init(cli: &Cli) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("init", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        init::run(&cfg.database_url, local).await?,
-    ))
-}
-
-async fn dispatch_external_system(cli: &Cli, command: ExternalSystemCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err(
-                "external-system",
-                err.code(),
-                err.to_string(),
-                None,
-                None,
-            )?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        external_system::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_lease(cli: &Cli, command: LeaseCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("lease", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        lease::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_library(cli: &Cli, command: LibraryCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("library", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        library::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_scheduling_policy(cli: &Cli, command: SchedulingPolicyCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err(
-                "scheduling-policy",
-                err.code(),
-                err.to_string(),
-                None,
-                None,
-            )?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        scheduling_policy::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_safety_policy(cli: &Cli, command: SafetyPolicyCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("safety-policy", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        safety_policy::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_issue(cli: &Cli, command: IssueCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("issue", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        issue::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_policy(cli: &Cli, command: PolicyCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("policy", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        policy::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_scan(cli: &Cli, root: u64, no_wait: bool) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("scan", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        scan::run(&cfg.database_url, local, root, no_wait).await?,
-    ))
-}
-
-async fn dispatch_scan_session(cli: &Cli, command: ScanSessionCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("scan-session", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        scan_session::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_node(cli: &Cli, command: NodeCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("node", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        node::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_profile(cli: &Cli, command: ProfileCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("profile", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        profile::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_scoring_profile(cli: &Cli, command: ScoringProfileCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err(
-                "scoring-profile",
-                err.code(),
-                err.to_string(),
-                None,
-                None,
-            )?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        scoring_profile::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_worker(cli: &Cli, command: WorkerCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("worker", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        worker::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_scheduler(cli: &Cli, command: SchedulerCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("scheduler", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        scheduler::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_event(cli: &Cli, command: EventCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("event", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        event::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_job(cli: &Cli, command: JobCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("job", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        job::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_ticket(cli: &Cli, command: TicketCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("ticket", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        ticket::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_artifact(cli: &Cli, command: ArtifactCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("artifact", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        artifact::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_bundle(cli: &Cli, command: BundleCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("bundle", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        bundle::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_backup(cli: &Cli, command: BackupCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("backup", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    Ok(Exit::from_run_code(
-        backup::run(&cfg.database_url, local, command).await?,
-    ))
-}
-
-async fn dispatch_compliance(cli: &Cli, command: ComplianceCommand) -> Result<Exit> {
-    let cfg = match resolve_cfg(cli) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            voom_cli::envelope::emit_err("compliance", err.code(), err.to_string(), None, None)?;
-            return Ok(Exit::Failure);
-        }
-    };
-    let local = Local {
-        db_url: cfg.database_url.clone(),
-        config_path: cfg.config_path.display().to_string(),
-    };
-    let code = match command {
+async fn run_compliance(
+    db_url: &str,
+    local: Local,
+    command: ComplianceCommand,
+) -> std::io::Result<i32> {
+    match command {
         ComplianceCommand::Report {
             policy_version_id,
             input_set_id,
             job_id,
-        } => {
-            compliance::report(
-                &cfg.database_url,
-                local,
-                policy_version_id,
-                input_set_id,
-                job_id,
-            )
-            .await?
-        }
+        } => compliance::report(db_url, local, policy_version_id, input_set_id, job_id).await,
         ComplianceCommand::Apply {
             policy_version_id,
             input_set_id,
-        } => compliance::apply(&cfg.database_url, local, policy_version_id, input_set_id).await?,
+        } => compliance::apply(db_url, local, policy_version_id, input_set_id).await,
         ComplianceCommand::Execute {
             policy_version_id,
             input_set_id,
@@ -655,25 +277,20 @@ async fn dispatch_compliance(cli: &Cli, command: ComplianceCommand) -> Result<Ex
             safety_policy,
             backup_root,
         } => {
-            compliance::execute(
-                &cfg.database_url,
-                local,
-                compliance::ExecuteArgs {
-                    policy_version_id,
-                    input_set_id,
-                    resume_job_id,
-                    max_in_flight_files,
-                    accelerator_unavailable_timeout_seconds,
-                    staging_root,
-                    output_dir,
-                    safety_policy,
-                    backup_root,
-                },
-            )
-            .await?
+            let args = compliance::ExecuteArgs {
+                policy_version_id,
+                input_set_id,
+                resume_job_id,
+                max_in_flight_files,
+                accelerator_unavailable_timeout_seconds,
+                staging_root,
+                output_dir,
+                safety_policy,
+                backup_root,
+            };
+            compliance::execute(db_url, local, args).await
         }
-    };
-    Ok(Exit::from_run_code(code))
+    }
 }
 
 #[cfg(test)]
