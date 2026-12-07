@@ -1,15 +1,14 @@
-//! Lineage-commit safety-gate check.
+//! Lineage-commit lease check.
 //!
-//! The destructive-commit gate (`prepare_/authorize_/finalize_destructive_commit`)
-//! is built around delete/replace/move `CommitTarget`s and its own
-//! `BEGIN IMMEDIATE` transactions. The artifact commit path is a lineage /
-//! additive operation — it produces a new `FileVersion` on an existing
-//! `FileAsset` and installs bytes at a new path. This module provides the one
-//! primitive that path needs: a clock-aware blocking-lease check that runs on
-//! the caller's (host commit) transaction, with no nested gate transaction.
+//! The artifact commit path is a lineage / additive operation: it produces a
+//! new `FileVersion` on an existing `FileAsset` and installs bytes at a new
+//! path. Before it mutates anything it must refuse when a blocking use lease
+//! covers the source closure. This module provides that one primitive: a
+//! clock-aware blocking-lease check that runs on the caller's (host commit)
+//! transaction.
 //!
 //! See `docs/adr/0019-commit-gate-lineage-commit-check.md` and
-//! `docs/specs/commit-safety-gate-wiring-270.md`.
+//! `docs/adr/0152-delete-destructive-commit-gate.md`.
 
 use std::collections::BTreeSet;
 
@@ -22,7 +21,16 @@ use crate::repo::common::{i64_from_u64, iso8601, u64_from_i64};
 use crate::repo::media::identity::FileLocationRepo;
 use crate::repo::media::use_leases::LeaseScope;
 
-use super::AffectedScopeClosure;
+/// The identity rows a lineage commit's lease check covers: the source asset,
+/// the source version, every live location of that version, and every bundle
+/// the asset belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineageCommitClosure {
+    pub file_assets: BTreeSet<FileAssetId>,
+    pub file_versions: BTreeSet<FileVersionId>,
+    pub file_locations: BTreeSet<FileLocationId>,
+    pub bundles: BTreeSet<BundleId>,
+}
 
 /// Result of the lineage-commit lease check.
 ///
@@ -33,7 +41,7 @@ use super::AffectedScopeClosure;
 /// commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageCommitLeaseCheck {
-    pub closure: AffectedScopeClosure,
+    pub closure: LineageCommitClosure,
     pub evaluated_lease_ids: Vec<UseLeaseId>,
     pub blocking: Option<(UseLeaseId, LeaseScope)>,
 }
@@ -81,7 +89,7 @@ async fn build_lineage_closure(
     identity_repo: &dyn FileLocationRepo,
     file_asset_id: FileAssetId,
     file_version_id: FileVersionId,
-) -> Result<AffectedScopeClosure, VoomError> {
+) -> Result<LineageCommitClosure, VoomError> {
     let mut file_assets: BTreeSet<FileAssetId> = BTreeSet::new();
     file_assets.insert(file_asset_id);
     let mut file_versions: BTreeSet<FileVersionId> = BTreeSet::new();
@@ -109,12 +117,11 @@ async fn build_lineage_closure(
         )?));
     }
 
-    Ok(AffectedScopeClosure {
+    Ok(LineageCommitClosure {
         file_assets,
         file_versions,
         file_locations,
         bundles,
-        resolution_warnings: Vec::new(),
     })
 }
 
@@ -125,7 +132,7 @@ async fn build_lineage_closure(
 /// (`release_reason IS NOT NULL`) are excluded.
 async fn overlapping_live_leases_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    closure: &AffectedScopeClosure,
+    closure: &LineageCommitClosure,
     now: OffsetDateTime,
 ) -> Result<Vec<(UseLeaseId, bool, LeaseScope)>, VoomError> {
     let assets_json = serde_json::to_string(&closure.file_assets)
@@ -224,5 +231,5 @@ fn decode_scope(row: &sqlx::sqlite::SqliteRow) -> Result<LeaseScope, VoomError> 
 }
 
 #[cfg(test)]
-#[path = "lineage_commit_test.rs"]
+#[path = "lineage_commit_leases_test.rs"]
 mod tests;
