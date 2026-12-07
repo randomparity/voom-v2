@@ -1,5 +1,8 @@
 # Observe-path hash buffer: 16 KiB against 1 MiB (#838)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-11-17 under the frozen [protocol](../../media-evidence-protocol.md), with the
 verdict rule fixed before any real-media cell in
 [the #838 spec](../../workflow/specs/2026-11-17-observe-buffer-evidence-838-design.md). These are

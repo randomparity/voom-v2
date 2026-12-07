@@ -1,5 +1,8 @@
 # Media evidence rollout records (#794)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured from 2026-10-30 to 2026-11-01, plus the two #890 records of 2026-11-19
 ([below](#ext4-and-xfs-guard-cases-890)), under the frozen
 [protocol](../../media-evidence-protocol.md), for the

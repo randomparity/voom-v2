@@ -1,5 +1,8 @@
 # Change-time and seeded-random candidates (#798)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 under the frozen [protocol](../../media-evidence-protocol.md), as
 operator-directed additions to stage 3 made **after** the protocol froze and after #796's
 results were known. No protocol number changed, and no threshold comparison is claimed. The
