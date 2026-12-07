@@ -1753,71 +1753,90 @@ async fn lossless_real_worker_preserves_integer_samples_and_streams() {
     }
 }
 
-async fn verify_lossless_integer_samples(codec: &str) {
-    use voom_test_support::audio_samples::canonical_decoded_audio;
+async fn verify_lossless_integer_samples(codec: &'static str) {
     let preflight = preflight_from_process_env().unwrap();
     let layouts = if codec == "alac" {
         &["mono", "stereo", "5.1"][..]
     } else {
         &["mono", "stereo", "5.1", "5.1(side)", "7.1"][..]
     };
+    // Every case owns its temp dir and worker process, so the cases are
+    // independent and run concurrently. The bound keeps the worker's 1s
+    // heartbeat deadline reachable on small CI runners.
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+    ));
+    let mut cases = tokio::task::JoinSet::new();
     for layout in layouts.iter().copied() {
         for bits in [16, 24] {
             if (codec == "pcm_s16le" && bits != 16) || (codec == "pcm_s24le" && bits != 24) {
                 continue;
             }
             for rate in [44_100, 96_000] {
-                let dir = tempfile::tempdir().unwrap();
-                let input = dir.path().join("source.mkv");
-                let output = dir.path().join("encoded.mkv");
-                generate_flac_source(&preflight, &input, layout, bits, rate).await;
-                let input = if rate == 44_100 && matches!(layout, "mono" | "stereo") {
-                    let offset = if layout == "mono" { "5" } else { "-0.05" };
-                    offset_pcm_fixture(&preflight, &input, codec, offset).await
-                } else {
-                    input
-                };
-                let request = lossless_request(codec, &input, &output, None).await;
-                let result = synthesize_through_worker(&request).await;
-                assert_eq!(
-                    audio_expected(&input).await,
-                    request.input.expected,
-                    "source bytes immutable"
-                );
-                assert_eq!(result.selected_snapshot_stream_ids, ["flac-selected"]);
-                let reported = &result.selected_output_streams[0];
-                assert_eq!(reported.sample_rate, Some(rate));
-                assert_eq!(reported.bits_per_sample, Some(bits));
-                assert_eq!(reported.channel_layout.as_deref(), Some(layout));
-                assert_eq!(reported.output_provider_stream_index, 1);
-                let source = canonical_decoded_audio(
-                    &preflight.ffmpeg_path,
-                    &preflight.ffprobe_path,
-                    &input,
-                    1,
-                )
-                .await
-                .unwrap();
-                let actual = canonical_decoded_audio(
-                    &preflight.ffmpeg_path,
-                    &preflight.ffprobe_path,
-                    &output,
-                    1,
-                )
-                .await
-                .unwrap();
-                source.compare_samples(&actual).unwrap();
-                assert_eq!(source.facts, actual.facts);
-                assert!(
-                    source.samples.iter().any(|byte| *byte != 0),
-                    "fixture cannot be silence"
-                );
-                let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
-                let after = flac_physical_probe(&preflight.ffprobe_path, &output).await;
-                assert_lossless_preservation(codec, &before, &after, false);
+                let preflight = preflight.clone();
+                let permits = std::sync::Arc::clone(&permits);
+                cases.spawn(async move {
+                    let _permit = permits.acquire_owned().await.unwrap();
+                    verify_lossless_integer_case(&preflight, codec, layout, bits, rate).await;
+                });
             }
         }
     }
+    while let Some(case) = cases.join_next().await {
+        if let Err(error) = case {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+}
+
+async fn verify_lossless_integer_case(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    codec: &str,
+    layout: &str,
+    bits: u8,
+    rate: u32,
+) {
+    use voom_test_support::audio_samples::canonical_decoded_audio;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mkv");
+    let output = dir.path().join("encoded.mkv");
+    generate_flac_source(preflight, &input, layout, bits, rate).await;
+    let input = if rate == 44_100 && matches!(layout, "mono" | "stereo") {
+        let offset = if layout == "mono" { "5" } else { "-0.05" };
+        offset_pcm_fixture(preflight, &input, codec, offset).await
+    } else {
+        input
+    };
+    let request = lossless_request(codec, &input, &output, None).await;
+    let result = synthesize_through_worker(&request).await;
+    assert_eq!(
+        audio_expected(&input).await,
+        request.input.expected,
+        "source bytes immutable"
+    );
+    assert_eq!(result.selected_snapshot_stream_ids, ["flac-selected"]);
+    let reported = &result.selected_output_streams[0];
+    assert_eq!(reported.sample_rate, Some(rate));
+    assert_eq!(reported.bits_per_sample, Some(bits));
+    assert_eq!(reported.channel_layout.as_deref(), Some(layout));
+    assert_eq!(reported.output_provider_stream_index, 1);
+    let source =
+        canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &input, 1)
+            .await
+            .unwrap();
+    let actual =
+        canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &output, 1)
+            .await
+            .unwrap();
+    source.compare_samples(&actual).unwrap();
+    assert_eq!(source.facts, actual.facts);
+    assert!(
+        source.samples.iter().any(|byte| *byte != 0),
+        "fixture cannot be silence"
+    );
+    let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+    let after = flac_physical_probe(&preflight.ffprobe_path, &output).await;
+    assert_lossless_preservation(codec, &before, &after, false);
 }
 
 #[tokio::test]
