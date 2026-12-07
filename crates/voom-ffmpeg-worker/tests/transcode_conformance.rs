@@ -1780,9 +1780,11 @@ fn assert_lossless_preservation(
 }
 
 /// Run independent generated-media cases concurrently. Every case owns its
-/// temp dir and worker process; the bound keeps the worker's 1s heartbeat
-/// deadline reachable on small CI runners. `run` builds each case's future
-/// only when it is spawned, and a panicking case is resumed with its original
+/// temp dir and worker process. The bound caps this call's concurrent media
+/// pipelines at `available_parallelism`, so the per-command launcher timeouts
+/// stay reachable on small CI runners; it is per call, not shared across the
+/// binary's concurrently running tests. `run` builds each case's future only
+/// when it is spawned, and a panicking case is resumed with its original
 /// message.
 async fn run_concurrently<C, F>(cases: impl IntoIterator<Item = C>, run: impl Fn(C) -> F)
 where
