@@ -9,8 +9,9 @@
 # This check fails when a single file contains BOTH a tokio paused-time call
 # AND a DB-pool reference (SqlitePool or ControlPlane). It scans every Rust file
 # under crates/*/src/ and crates/*/tests/, so a test-only module is guarded
-# whatever its name; tokio's pause/advance exist only under its test-util
-# feature, so production files do not match. The injected domain clock
+# whatever its name. tokio's pause/advance exist only under its test-util
+# feature, and a bare pause()/advance() counts only beside an import of those
+# names, so production code does not match. The injected domain clock
 # (ManualClock, called as the method clock.advance(...)) is a different syntax
 # node and is never matched.
 #
@@ -78,15 +79,21 @@ rule:
     - { pattern: "advance($$$)" }
 '
 
-# A use-import that brings a tokio::time item into scope (gates the bare form).
+# A use-import that brings tokio's pause or advance into scope (gates the bare
+# form), so a production file's own advance() helper beside `use tokio::time::sleep`
+# does not match.
 rule_import='
 id: tokio-time-import
 language: rust
 severity: error
 rule:
   any:
-    - { pattern: "use tokio::time::{$$$};" }
-    - { pattern: "use tokio::time::$$$;" }
+    - { pattern: "use tokio::time::*;" }
+    - all:
+        - any:
+            - { pattern: "use tokio::time::{$$$};" }
+            - { pattern: "use tokio::time::$$$;" }
+        - has: { stopBy: end, kind: identifier, regex: "^(pause|advance)$" }
 '
 
 # Files (among test_files) in which an inline rule matches, one path per line.
