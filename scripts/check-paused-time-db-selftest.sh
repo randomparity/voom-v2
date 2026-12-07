@@ -70,6 +70,12 @@ expect_exit 0 crates/x/src/g_test.rs \
 expect_exit 0 crates/x/src/h_test.rs \
 	'fn t() { let q: SqlitePoolOptions = w; let r: ControlPlaneConfig = z; tokio::time::pause(); }'
 
+# A production file's own advance() helper beside a non-pause tokio::time import.
+expect_exit 0 crates/x/src/worker.rs \
+	'use tokio::time::sleep;
+fn advance(c: &mut u64) { *c += 1; }
+async fn run(_p: SqlitePool) { let mut c = 0; advance(&mut c); sleep(d).await; }'
+
 expect_exit 0 crates/x/src/i_test.rs \
 	'async fn t() { // tokio::time::pause()
 	let _p: SqlitePool = todo!(); }'
