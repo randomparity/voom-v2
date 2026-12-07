@@ -1,4 +1,4 @@
-"""Bounded HTTP fault fixture for the synthetic issue-733 extraction run.
+"""Bounded HTTP fault fixture for the synthetic owner-publication extraction run.
 
 Only this test proxy holds a request. Production composition has no rendezvous.
 Credentials and capability-bearing bodies stay in memory and are never logged.

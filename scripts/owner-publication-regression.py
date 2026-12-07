@@ -55,7 +55,7 @@ def main():
         "--staging", str(run / "staging"), "--output", str(run / "output"),
         "--bin-dir", str(repo / "target/debug"),
     ])
-    group_spec = importlib.util.spec_from_file_location("group_fixture", repo / "scripts/issue-733-group-proof-fixture.py")
+    group_spec = importlib.util.spec_from_file_location("group_fixture", repo / "scripts/owner-publication-group-proof-fixture.py")
     group_fixture = importlib.util.module_from_spec(group_spec)
     group_spec.loader.exec_module(group_fixture)
 
