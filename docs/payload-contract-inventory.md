@@ -24,7 +24,7 @@ inventory and that scope file.
 
 | Durable column | Read boundary | Typed root and closure | Current contract |
 |---|---|---|---|
-| `events.payload` | `voom-store/src/repo/audit/events.rs` | `Event` and the content structs in all eleven `voom-events/src/payload/*.rs` families | Event content structs reject unknown fields. The tagged `Event` enum uses newtype variants. |
+| `events.payload` | `voom-store/src/repo/audit/events.rs` | `Event` and the content structs in all ten `voom-events/src/payload/*.rs` families | Event content structs reject unknown fields. The tagged `Event` enum uses newtype variants. |
 | `artifact_commit_records.report` at `$.rooted_target` | `voom-store/src/repo/media/artifacts/commits.rs::pending_commit_target` and `voom-control-plane/src/artifact/commit/mod.rs::rooted_target_from_commit_report` | Both `PersistedRootedTarget` read-boundary structs | The persisted storage-root ID and provider-relative locator reject unknown fields at both commit finalization and recovery boundaries. Other report keys remain passthrough. |
 | `artifact_verifications.report` at `$.remote_completion` and `$.owner_probe` | `artifact/publication/mod.rs::read_owner_verification_in_tx` and `artifact/publication/reuse.rs` | `RemoteMediaCompletionContext`, `SourceLocationFence`, `OwnerProbeEvidence`, `ProbeFileResult`, `ObservedFileFacts`, plus the `OwnerObservedEvidence` and operation-specific worker-result closure inside the original result | Both new evidence objects reject unknown fields. Original result observations and worker results are narrowed before publication or reuse; missing or corrupt owner evidence is never a manual-artifact fallback for an associated audio operation. Snapshot maps retain provider extensions while their required container, stream identity and media facts are validated (ADR0109). `ProbeFileResult.hash_source` is never written here: output probes send no reuse guard (ADR 0120). |
 | `worker_capabilities.extra` at `$.accelerator` | `video_hardware.rs` | `VideoAcceleratorDescriptor` and the NVIDIA, VAAPI, and VideoToolbox descriptor closure | Every stored descriptor is `backend` tagged and every descriptor struct is strict. Other keys in `extra` remain passthrough. |
@@ -151,9 +151,8 @@ These typed JSON values contain no reachable named-field struct and therefore ne
 
 The scope file groups defining sources for these enforced closures:
 
-- all eleven event payload families and their `Event` root, including scan-session and
+- all ten event payload families and their `Event` root, including scan-session and
   storage-root lifecycle facts;
-- commit-gate target, closure, and override wire types;
 - artifact-commit rooted targets at the store and control-plane read boundaries;
 - workflow ticket payloads, timing, and ticket results;
 - remote idempotency envelopes and route-specific replay outcomes;
