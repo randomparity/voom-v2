@@ -18,7 +18,7 @@ file map below. Deletions dominate: the gate (~5,000 lines), its unit and integr
 ## Global Constraints
 
 - Branch `feat/delete-commit-safety-gate-996`, base `main`. Worktree
-  `/home/dave/src/voom-v2-worktrees/feat/delete-commit-safety-gate-996`.
+  a sibling worktree outside the repository checkout.
 - Never edit `migrations/0001_schema.sql`. The new migration is
   `migrations/0048_drop_commit_intents.sql`, physical version 11.
 - Do not edit `crates/voom-store/src/repo/media/audio_extract_operations.rs` or anything under
