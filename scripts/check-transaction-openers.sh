@@ -87,16 +87,18 @@ fi
 #     type (`let c = self.checkout().await?`), or a `let` initialized from
 #     another binding (`let d = c;`);
 #   - a generic bound (`fn f<E: Acquire>(db: E)`), a connection wrapped in
-#     another type (`Option<&mut SqliteConnection>`, `Mutex<SqliteConnection>`),
-#     and a field on a receiver other than `self` (`r.conn`);
+#     another type (`Option<&mut SqliteConnection>`, `Box<SqliteConnection>`,
+#     `Mutex<SqliteConnection>`), and a field on a receiver other than `self`
+#     (`r.conn`);
 #   - a receiver wrapped any other way than the forms above, a UFCS call
 #     (`Acquire::begin(&mut *c)`), a call inside a macro argument, and a binding
 #     introduced by `if let` / `while let`.
 # Over-reported (a savepoint or other safe call fails):
 #   - a field matched by name only: a `Transaction` field sharing its name with
 #     a connection field of another struct in the same file;
-#   - a name rebound in the *same block* (`let c = pool.acquire()..; let c =
-#     helper()..; c.begin()`); the same name in different blocks does not;
+#   - a name rebound in the same or a nested block (`let c = pool.acquire()..;
+#     { let c = helper()..; c.begin() }`), or reused by a nested `fn`'s
+#     parameter; the same name in sibling blocks does not over-report;
 #   - an initializer that merely contains an `acquire*(` call somewhere
 #     (`let t = (begin(..).await?, pool.acquire_count())`), since the match is
 #     on the initializer's text.
