@@ -2,7 +2,6 @@
 //! Sprint 1 M1 subset.
 
 mod artifact;
-mod commit;
 mod execution;
 mod external_system;
 mod media_identity;
@@ -14,7 +13,6 @@ mod use_leases;
 mod workers;
 
 pub use artifact::*;
-pub use commit::*;
 pub use execution::*;
 pub use external_system::*;
 pub use media_identity::*;
@@ -245,30 +243,6 @@ pub enum Event {
     UseLeaseRecoveredStaleIssuer(UseLeaseRecoveredStaleIssuerPayload),
     #[serde(rename = "use_lease.reanchored_by_move")]
     UseLeaseReanchoredByMove(UseLeaseReanchoredByMovePayload),
-    #[serde(rename = "commit.intent_recorded")]
-    CommitIntentRecorded(CommitIntentRecordedPayload),
-    #[serde(rename = "commit.aborted_by_use_lease")]
-    CommitAbortedByUseLease(CommitAbortedByUseLeasePayload),
-    #[serde(rename = "commit.aborted_by_stale_evidence")]
-    CommitAbortedByStaleEvidence(CommitAbortedByStaleEvidencePayload),
-    #[serde(rename = "commit.aborted_by_closure_incomplete")]
-    CommitAbortedByClosureIncomplete(CommitAbortedByClosureIncompletePayload),
-    #[serde(rename = "commit.aborted_by_pending_commit")]
-    CommitAbortedByPendingCommit(CommitAbortedByPendingCommitPayload),
-    #[serde(rename = "commit.authorized")]
-    CommitAuthorized(CommitAuthorizedPayload),
-    #[serde(rename = "commit.aborted_by_closure_grew")]
-    CommitAbortedByClosureGrew(CommitAbortedByClosureGrewPayload),
-    #[serde(rename = "commit.completed")]
-    CommitCompleted(CommitCompletedPayload),
-    #[serde(rename = "commit.aborted_pre_mutation")]
-    CommitAbortedPreMutation(CommitAbortedPreMutationPayload),
-    #[serde(rename = "commit.aborted_post_mutation")]
-    CommitAbortedPostMutation(CommitAbortedPostMutationPayload),
-    #[serde(rename = "commit.recovery_required")]
-    CommitRecoveryRequired(CommitRecoveryRequiredPayload),
-    #[serde(rename = "commit.forced_override")]
-    CommitForcedOverride(CommitForcedOverridePayload),
     #[serde(rename = "external_system.registered")]
     ExternalSystemRegistered(ExternalSystemRegisteredPayload),
     #[serde(rename = "external_system.health_changed")]
@@ -394,20 +368,6 @@ impl Event {
             Self::UseLeaseForceReleased(_) => EventKind::UseLeaseForceReleased,
             Self::UseLeaseRecoveredStaleIssuer(_) => EventKind::UseLeaseRecoveredStaleIssuer,
             Self::UseLeaseReanchoredByMove(_) => EventKind::UseLeaseReanchoredByMove,
-            Self::CommitIntentRecorded(_) => EventKind::CommitIntentRecorded,
-            Self::CommitAbortedByUseLease(_) => EventKind::CommitAbortedByUseLease,
-            Self::CommitAbortedByStaleEvidence(_) => EventKind::CommitAbortedByStaleEvidence,
-            Self::CommitAbortedByClosureIncomplete(_) => {
-                EventKind::CommitAbortedByClosureIncomplete
-            }
-            Self::CommitAbortedByPendingCommit(_) => EventKind::CommitAbortedByPendingCommit,
-            Self::CommitAuthorized(_) => EventKind::CommitAuthorized,
-            Self::CommitAbortedByClosureGrew(_) => EventKind::CommitAbortedByClosureGrew,
-            Self::CommitCompleted(_) => EventKind::CommitCompleted,
-            Self::CommitAbortedPreMutation(_) => EventKind::CommitAbortedPreMutation,
-            Self::CommitAbortedPostMutation(_) => EventKind::CommitAbortedPostMutation,
-            Self::CommitRecoveryRequired(_) => EventKind::CommitRecoveryRequired,
-            Self::CommitForcedOverride(_) => EventKind::CommitForcedOverride,
             Self::ExternalSystemRegistered(_) => EventKind::ExternalSystemRegistered,
             Self::ExternalSystemHealthChanged(_) => EventKind::ExternalSystemHealthChanged,
             Self::ExternalSystemLinked(_) => EventKind::ExternalSystemLinked,

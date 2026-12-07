@@ -787,4 +787,5 @@ pub(super) fn checked_sqlite_id(value: u64, context: &str) -> Result<i64, VoomEr
 }
 
 #[cfg(test)]
+#[path = "mod_test.rs"]
 mod tests;
