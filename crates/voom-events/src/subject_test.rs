@@ -63,11 +63,9 @@ fn identity_layer_subjects_round_trip() {
 }
 
 #[test]
-fn commit_safety_gate_subject_round_trips() {
-    let s = SubjectType::CommitIntent;
-    assert_eq!(s.as_str(), "commit_intent");
-    let back = SubjectType::from_str("commit_intent").unwrap();
-    assert_eq!(back, s);
+fn removed_commit_intent_subject_does_not_parse() {
+    // The destructive commit gate and its subject were deleted (ADR 0152).
+    assert!(SubjectType::from_str("commit_intent").is_err());
 }
 
 #[test]
