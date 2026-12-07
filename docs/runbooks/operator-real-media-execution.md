@@ -154,14 +154,14 @@ ls -l /dev/dri/by-path/pci-0000:f4:00.0-render
 
 The declared session count is per physical device and must be in `1..=16`
 (default 1). Startup binds the node, probes an HEVC encode and one decode per
-candidate codec on that node, and runs the declared number of encodes on it
-before the worker becomes ready. Read that last step precisely: it spawns every
-session before reaping any and fails startup if any of them fails, but each probe
-encodes a single frame, so it does not *prove* that two sessions were ever open
-at the same instant. A device that cannot sustain the declared count can
-therefore still pass startup and degrade later under load — declare a count the
-device is known to support rather than treating readiness as a guarantee of it
-(`docs/debt/0002-vaapi-capacity-probe-does-not-prove-sessions-overlap.md`).
+candidate codec on that node, and then holds the declared number of real-time
+encode sessions open on it at once. Startup fails unless one observation shows
+every session has produced its first frame while all of them are still running,
+and the failure names the session that exited or never became live. VAAPI exposes
+no session enumeration, so a failure cannot be attributed to a cause: lower the
+declared count or retry when the device is known idle. The proof covers first
+frames, not sustained throughput, so a device can still degrade under later load.
+Real-hardware confirmation of this probe is a maintainer step on a VAAPI host.
 
 A VAAPI-bound worker advertises only VAAPI video work; it does not replace the
 unbound worker needed by software profiles, audio transcoding, and extraction.
