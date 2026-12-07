@@ -62,9 +62,12 @@ if [[ "${#source_files[@]}" -eq 0 ]]; then
 fi
 
 # `constraints` is what separates a pool receiver from a live transaction
-# handle: `tx.begin()` opens a savepoint, which cannot upgrade a pool lock and
-# is not this rule's business.
-# shellcheck disable=SC2016  # $POOL/$MODE are ast-grep metavariables, not shell
+# handle for `begin()`: `tx.begin()` opens a savepoint, which cannot upgrade a
+# pool lock and is not this rule's business. `begin_with` takes no such
+# constraint: a custom-statement open on any receiver (`conn.begin_with(...)`
+# after `pool.acquire()`) is the two-step path ADR 0087 closes, and a savepoint
+# never takes a statement argument.
+# shellcheck disable=SC2016  # $POOL/$RECV/$MODE are ast-grep metavariables, not shell
 rule='
 id: pool-opener
 language: rust
@@ -72,7 +75,7 @@ severity: error
 rule:
   any:
     - pattern: $POOL.begin()
-    - pattern: $POOL.begin_with($$$MODE)
+    - pattern: $RECV.begin_with($$$MODE)
 constraints:
   POOL:
     regex: "(?i)pool"

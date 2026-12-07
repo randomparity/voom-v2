@@ -2,8 +2,7 @@
 
 ## Status
 
-Open
-review-by: 2026-11-27
+> **Resolved by routing `run_migrations_on` through `voom_store::tx::begin_read_then_write` and matching `begin_with` on any receiver in `scripts/check-transaction-openers.sh`** (2026-12-07)
 
 ## Concern
 
