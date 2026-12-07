@@ -560,3 +560,7 @@ pub(super) fn row_to_location(
         retired_at: retired.map(|s| parse_iso8601(&s)).transpose()?,
     })
 }
+
+#[cfg(test)]
+#[path = "handles_test.rs"]
+mod tests;

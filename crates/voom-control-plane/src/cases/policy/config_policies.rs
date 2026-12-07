@@ -2,6 +2,10 @@
 //! records (T12, #281). Thin delegations to the store repos, stamping the
 //! injected clock on create/update. Read semantics and the fail-closed gate that
 //! consumes safety policies live in `safety_gate.rs`.
+//!
+//! The scheduling-policy half is unwired today: no scheduler reads it. It is
+//! retained for the daemon (#1026); see `docs/adr/0028`. Safety policies are
+//! live (consumed by the safety gate).
 
 use voom_core::VoomError;
 use voom_store::repo::policy::safety_policies::{NewSafetyPolicy, SafetyPolicy};

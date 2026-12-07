@@ -103,6 +103,63 @@ async fn f(c: &mut SqliteConnection) -> R {
     Ok(())
 }'
 
+# A plain `.begin()` on a pooled connection is the same deferred BEGIN with a
+# receiver name that says nothing. Matched by provenance, not name.
+fixture conn_begin_from_acquire 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    tx.commit().await?;
+    Ok(())
+}'
+
+fixture conn_begin_from_acquire_chain 1 'voom-store/src/repo/thing.rs' '
+async fn f(&self) -> R {
+    let mut handle = self
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| VoomError::database_context("acquire", e))?;
+    let mut tx = handle.begin().await?;
+    tx.commit().await?;
+    Ok(())
+}'
+
+fixture sqlite_connection_param_begin 1 'voom-store/src/repo/thing.rs' '
+async fn f(c: &mut SqliteConnection) -> R {
+    let mut tx = c.begin().await?;
+    tx.commit().await?;
+    Ok(())
+}'
+
+fixture pool_connection_param_begin 1 'voom-store/src/repo/thing.rs' '
+async fn f(c: &mut PoolConnection<Sqlite>) -> R {
+    let mut tx = c.begin().await?;
+    tx.commit().await?;
+    Ok(())
+}'
+
+fixture conn_begin_typed_let 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn: PoolConnection<Sqlite> = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_reborrow 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = (&mut *conn).begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_as_mut 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.as_mut().begin().await?;
+    Ok(())
+}'
+
 # --- Inverted: the same code, opened the sanctioned way ---
 
 fixture helper_call 0 'voom-store/src/repo/thing.rs' '
@@ -163,6 +220,16 @@ impl Repo {
         sp.commit().await?;
         Ok(())
     }
+}'
+
+# A function that also acquires a connection must not taint a savepoint on a
+# different receiver: the connection is bound to `conn`, the savepoint to `tx`.
+fixture savepoint_beside_acquire 0 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool, tx: &mut Transaction<Sqlite>) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut sp = tx.begin().await?;
+    sp.commit().await?;
+    Ok(())
 }'
 
 # --- Exclusions ---
