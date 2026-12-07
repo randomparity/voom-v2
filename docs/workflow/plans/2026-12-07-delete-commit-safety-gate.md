@@ -148,16 +148,17 @@ Steps:
    `COMPLETION_COMMIT_LOCK_PREFIX`, `is_completion_commit_lock_conflict`, and the artifact-intent
    block. Drop the `CommitId` import if unused.
 6. `crates/voom-control-plane/src/scan/sessions_test.rs`: replace `seed_completion_commit_lock`
-   with the helper below, and change the test body. Use `for state in ["pending"]` → a single
-   pending case. Replace `seed_completion_commit_lock(&fixture.cp, location, state)` with
-   `seed_completion_artifact_intent(&fixture, location)`. Replace the cleanup with
-   `DELETE FROM artifact_commit_intents WHERE id = ?`. Keep every assertion except the `state`
-   format argument.
+   with the helper below, and change the test body. Keep the loop
+   `for state in ["pending", "authorized", "recovery_required"]`. Replace
+   `seed_completion_commit_lock(&fixture.cp, location, state)` with
+   `seed_completion_artifact_intent(&fixture, location, state)`. Replace the cleanup with
+   `DELETE FROM artifact_commit_intents WHERE id = ?` (no table references
+   `artifact_commit_intents`, and it has no triggers, as of `6d235b29`). Keep every assertion.
 
 ```rust
 /// Pin `location` as the staging location of a pending fenced artifact commit
 /// intent (ADR 0074), the lock scan completion must respect.
-async fn seed_completion_artifact_intent(fixture: &Fixture, location: u64) -> i64 {
+async fn seed_completion_artifact_intent(fixture: &Fixture, location: u64, state: &str) -> i64 {
     let pool = fixture.cp.pool_for_test();
     let location = i64::try_from(location).unwrap();
     let root = i64::try_from(fixture.root_id.0).unwrap();
@@ -225,7 +226,7 @@ async fn seed_completion_artifact_intent(fixture: &Fixture, location: u64) -> i6
     .await
     .unwrap()
     .last_insert_rowid();
-    sqlx::query(
+    let intent = sqlx::query(
         "INSERT INTO artifact_commit_intents (commit_record_id, artifact_handle_id, \
          source_file_version_id, verification_id, staging_location_id, staging_location_epoch, \
          source_storage_root_id, source_provider_relative_locator, target_storage_root_id, \
@@ -246,7 +247,26 @@ async fn seed_completion_artifact_intent(fixture: &Fixture, location: u64) -> i6
     .execute(pool)
     .await
     .unwrap()
-    .last_insert_rowid()
+    .last_insert_rowid();
+    if state != "pending" {
+        // Shape CHECK in migrations/0043: authorized and recovery_required carry a
+        // 32-byte fence, authorized_at and the owner incarnation; recovery_required
+        // also carries terminal_at.
+        let terminal_at = (state == "recovery_required").then_some(T0_TEXT);
+        sqlx::query(
+            "UPDATE artifact_commit_intents SET state = ?, commit_fence = zeroblob(32), \
+             authorized_at = ?, owner_incarnation_id = ?, terminal_at = ? WHERE id = ?",
+        )
+        .bind(state)
+        .bind(T0_TEXT)
+        .bind(fixture.incarnation_id.to_string())
+        .bind(terminal_at)
+        .bind(intent)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    intent
 }
 ```
 
@@ -265,8 +285,9 @@ async fn seed_completion_artifact_intent(fixture: &Fixture, location: u64) -> i6
 
 Verification:
 - Contract: no code references the gate. Mode: focused-test.
-  `rg -n 'commit_safety_gate|CommitGateIdentityRepo|FailingAliasResolver|AliasResolver\b' crates`
-  prints nothing. `cargo build --workspace --all-targets --all-features` exits 0.
+  `rg -n 'commit_safety_gate::|commit_safety_gate/|mod commit_safety_gate|CommitGateIdentityRepo|FailingAliasResolver|AliasResolver\b' crates`
+  prints nothing. The control-plane functions `evaluate_commit_safety_gate` and
+  `check_commit_safety_gate` are the live lineage gate and keep their names. `cargo build --workspace --all-targets --all-features` exits 0.
 
 Steps:
 1. `git rm -r crates/voom-store/src/repo/media/commit_safety_gate crates/voom-store/src/repo/media/commit_safety_gate.rs crates/voom-store/src/repo/media/commit_safety_gate_test.rs crates/voom-store/tests/commit_safety_gate*.rs`.
@@ -277,10 +298,16 @@ Steps:
 4. In `identity.rs` delete `pub trait CommitGateIdentityRepo` and its blanket impl. In
    `identity_test.rs` delete the test(s) asserting `CommitGateIdentityRepo` (lines ~20–40,
    `require_composite` and `let _: &dyn CommitGateIdentityRepo`).
-5. In `artifact_commit_intents.rs` reword the two doc comments that cite
+5. In `identity.rs`, edit the trait doc of `attach_local_hardlink_location_in_tx` (about
+   lines 535–541): delete the sentence beginning "Like the alias-attach path, this consults
+   the pending-commit lock" through "(returns `Conflict` when an in-flight commit covers the
+   version)". Keep "#249.".
+6. In `artifact_commit_intents.rs` reword the two doc comments that cite
    `commit_safety_gate::codecs` and `consult_pending_commit_lock_in_tx`, and the
    `SCAN_RECONCILIATION_COMMIT_LOCK_SQL` mention, so they no longer name deleted items.
-6. Build, `cargo test -p voom-store`, `just lint`. Commit:
+7. Under the title of `docs/specs/commit-safety-gate-wiring-270.md`, add one line:
+   `> The destructive commit gate was deleted by [ADR 0152](../adr/0152-delete-destructive-commit-gate.md) (#996); the lineage check now lives in crates/voom-store/src/repo/media/lineage_commit_leases.rs.`
+8. Build, `cargo test -p voom-store`, `just lint`. Commit:
    `refactor(store): delete the unused destructive commit gate`.
 
 ## Task 4 — Delete `CommitId`, `SubjectType::CommitIntent`, and the `commit.*` events
@@ -337,8 +364,9 @@ Steps:
    `scripts/payload-contract-scope.txt`. In `docs/payload-contract-inventory.md` remove the
    three `commit_intents.*` table rows, the `- commit lifecycle;` bullet, the
    `- commit events use CommitId ...` bullet (two lines), and the `### Commit-gate payloads`
-   subsection, plus any later line in that file listing the gate's target epochs or evidence
-   IDs as safe by construction.
+   subsection. Under "## Safe by construction", delete the
+   `commit_intents.target_row_epochs` and `commit_intents.accepted_evidence_ids` bullets, and
+   change the `OperationKind` and `BypassKind` values bullet to `OperationKind` values only.
 5. Green commands, `just lint`, `just check-payload-deny-unknown`. Commit:
    `refactor(events): remove destructive commit gate events and CommitId`.
 
@@ -445,7 +473,7 @@ DROP TABLE commit_intents;
 
 Verification:
 - Contract: nothing outside `migrations/` names a deleted item. Mode: focused-test.
-  `rg -n '\bcommit_intents\b|commit_intent_scope_members|\bCommitId\b|commit_safety_gate|SubjectType::CommitIntent' crates scripts`
+  `rg -n '\bcommit_intents\b|commit_intent_scope_members|\bCommitId\b|commit_safety_gate::|commit_safety_gate/|mod commit_safety_gate|consult_pending_commit_lock|SubjectType::CommitIntent' crates scripts docs/payload-contract-inventory.md`
   prints only `crates/voom-store/src/migrator_test.rs` lines.
 - Contract: the full suite passes. Mode: focused-test. `just ci` exits 0.
 

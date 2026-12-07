@@ -75,12 +75,21 @@ with description `drop_commit_intents`:
 
 `migrations/0001_schema.sql` is not edited.
 
+### Documentation
+
+- The trait doc of `attach_local_hardlink_location_in_tx` (`identity.rs`) stops promising a
+  pending-commit lock.
+- `docs/specs/commit-safety-gate-wiring-270.md` gets a one-line note under its title. The note
+  says the destructive gate was deleted (ADR 0152) and the lineage check now lives in
+  `repo/media/lineage_commit_leases.rs`. The rest of that historical spec is unchanged.
+
 ### Payload contract
 
 Remove `crates/voom-events/src/payload/commit.rs` and both `commit_safety_gate` paths from
 `scripts/payload-contract-scope.txt`. In `docs/payload-contract-inventory.md`, remove the
 three `commit_intents.*` rows, the "commit lifecycle" family bullet, the "commit events use
-`CommitId`" bullet, and the "Commit-gate payloads" subsection.
+`CommitId`" bullet, the "Commit-gate payloads" subsection, and the two `commit_intents.*`
+"Safe by construction" bullets. `BypassKind` also leaves that section's unit-enum bullet.
 
 ## Failure model
 
@@ -118,10 +127,13 @@ three `commit_intents.*` rows, the "commit lifecycle" family bullet, the "commit
 - `schema_test.rs` expects 11 migrations. `migrator_test.rs` expects the applied versions
   `1..=11`.
 - `crates/voom-control-plane/src/scan/sessions_test.rs`: the test
-  `complete_commit_locks_are_retryable_and_leave_the_session_running` seeds a pending
-  `artifact_commit_intents` row instead of a `commit_intents` row. Its staging location is the
-  locked location. It still asserts the `CONFLICT` code, a `Running` session, no retirement,
-  no replay row, and success on retry once the intent row is deleted.
-- `rg -n '\bcommit_intents\b|commit_intent_scope_members|\bCommitId\b|commit_safety_gate|SubjectType::CommitIntent' crates scripts`
-  returns no hit outside `migrations/` and the new migration test.
+  `complete_commit_locks_are_retryable_and_leave_the_session_running` seeds an
+  `artifact_commit_intents` row instead of a `commit_intents` row, once for each non-terminal
+  state (`pending`, `authorized`, `recovery_required`). Its staging location is the locked
+  location. It still asserts the `CONFLICT` code, a `Running` session, no retirement, no
+  replay row, and success on retry once the intent row is deleted.
+- `rg -n '\bcommit_intents\b|commit_intent_scope_members|\bCommitId\b|commit_safety_gate::|commit_safety_gate/|mod commit_safety_gate|consult_pending_commit_lock|SubjectType::CommitIntent' crates scripts docs/payload-contract-inventory.md`
+  returns no hit outside the new migration test. The control-plane functions
+  `evaluate_commit_safety_gate` and `check_commit_safety_gate` keep their names; they are the
+  live lineage gate.
 - `just ci` passes.
