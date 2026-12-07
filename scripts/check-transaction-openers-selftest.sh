@@ -160,6 +160,110 @@ async fn f(pool: &SqlitePool) -> R {
     Ok(())
 }'
 
+# Connection provenance beyond a direct `let c = ...acquire()`.
+fixture conn_begin_acquire_timeout 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire_timeout(d).await?;
+    let mut tx = conn.begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_try_acquire 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.try_acquire().unwrap();
+    let mut tx = conn.begin().await?;
+    Ok(())
+}'
+
+fixture impl_acquire_param_begin 1 'voom-store/src/repo/thing.rs' '
+async fn f<'"'"'a>(db: impl Acquire<'"'"'a, Database = Sqlite>) -> R {
+    let mut tx = db.begin().await?;
+    Ok(())
+}'
+
+fixture impl_acquire_ref_param_begin 1 'voom-store/src/repo/thing.rs' '
+async fn f(db: &mut impl Acquire) -> R {
+    let mut tx = db.begin().await?;
+    Ok(())
+}'
+
+fixture mut_param_begin 1 'voom-store/src/repo/thing.rs' '
+async fn f(mut c: &mut SqliteConnection) -> R {
+    let mut tx = c.begin().await?;
+    Ok(())
+}'
+
+fixture lifetime_param_begin 1 'voom-store/src/repo/thing.rs' '
+async fn f<'"'"'a>(c: &'"'"'a mut sqlx::SqliteConnection) -> R {
+    let mut tx = c.begin().await?;
+    Ok(())
+}'
+
+fixture conn_typed_let_without_acquire 1 'voom-store/src/repo/thing.rs' '
+async fn f(h: &mut Holder) -> R {
+    let c: &mut SqliteConnection = h.conn();
+    let mut tx = c.begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_nested_in_branch 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool, go: bool) -> R {
+    let mut conn = pool.acquire().await?;
+    if go {
+        let mut tx = conn.begin().await?;
+    }
+    Ok(())
+}'
+
+# Reborrowed receivers.
+fixture conn_begin_double_reborrow 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = (&mut **conn).begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_deref_mut 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.deref_mut().begin().await?;
+    Ok(())
+}'
+
+fixture conn_param_begin_double_reborrow 1 'voom-store/src/repo/thing.rs' '
+async fn f(c: &mut PoolConnection<Sqlite>) -> R {
+    let mut tx = (&mut **c).begin().await?;
+    Ok(())
+}'
+
+# A connection held in a struct field, matched when the same file declares a
+# connection-typed field of that name.
+fixture field_conn_begin 1 'voom-store/src/repo/thing.rs' '
+struct Repo { conn: SqliteConnection }
+impl Repo {
+    async fn f(&mut self) -> R {
+        let mut tx = self.conn.begin().await?;
+        Ok(())
+    }
+}'
+
+fixture field_conn_begin_reborrow 1 'voom-store/src/repo/thing.rs' '
+struct Repo { conn: PoolConnection<Sqlite> }
+impl Repo {
+    async fn f(&mut self) -> R {
+        let mut tx = (&mut **self.conn).begin().await?;
+        Ok(())
+    }
+}'
+
+# A `tests.rs` under `src/` is no longer excluded: a test module of that name is
+# rejected by check-test-layout.sh, so the name can only hide a production file.
+fixture tests_rs_scanned 1 'voom-store/src/repo/artifacts/tests.rs' '
+async fn seeds(pool: &SqlitePool) -> R {
+    let mut tx = pool.begin().await.unwrap();
+    Ok(())
+}'
+
 # --- Inverted: the same code, opened the sanctioned way ---
 
 fixture helper_call 0 'voom-store/src/repo/thing.rs' '
@@ -232,6 +336,106 @@ async fn f(pool: &SqlitePool, tx: &mut Transaction<Sqlite>) -> R {
     Ok(())
 }'
 
+# A reborrowed savepoint is still a savepoint: the receiver is a `Transaction`,
+# which binds from neither `acquire*` nor a connection-typed parameter.
+fixture savepoint_reborrow 0 'voom-store/src/repo/thing.rs' '
+async fn f(tx: &mut Transaction<Sqlite>) -> R {
+    let mut sp = (&mut *tx).begin().await?;
+    sp.commit().await?;
+    Ok(())
+}'
+
+fixture savepoint_double_reborrow 0 'voom-store/src/repo/thing.rs' '
+async fn f(tx: &mut Transaction<Sqlite>) -> R {
+    let mut sp = (&mut **tx).begin().await?;
+    sp.commit().await?;
+    Ok(())
+}'
+
+fixture savepoint_deref_mut 0 'voom-store/src/repo/thing.rs' '
+async fn f(tx: &mut Transaction<Sqlite>) -> R {
+    let mut sp = tx.deref_mut().begin().await?;
+    sp.commit().await?;
+    Ok(())
+}'
+
+fixture savepoint_as_mut 0 'voom-store/src/repo/thing.rs' '
+async fn f(tx: &mut Transaction<Sqlite>) -> R {
+    let mut sp = tx.as_mut().begin().await?;
+    sp.commit().await?;
+    Ok(())
+}'
+
+# The parameter type is anchored to its outermost type: a connection nested in a
+# generic argument is not a connection.
+fixture savepoint_transaction_of_connection 0 'voom-store/src/repo/thing.rs' '
+async fn f(tx: &mut Transaction<SqliteConnection>) -> R {
+    let mut sp = tx.begin().await?;
+    Ok(())
+}'
+
+fixture savepoint_wrapped_pool_connection 0 'voom-store/src/repo/thing.rs' '
+async fn f(tx: &mut Wrapper<PoolConnection<Sqlite>>) -> R {
+    let mut sp = tx.begin().await?;
+    Ok(())
+}'
+
+# A field savepoint is not flagged while the connection-typed field has another
+# name.
+fixture field_savepoint 0 'voom-store/src/repo/thing.rs' '
+struct Repo { conn: SqliteConnection, tx: Transaction<Sqlite> }
+impl Repo {
+    async fn f(&mut self) -> R {
+        let mut sp = self.tx.begin().await?;
+        Ok(())
+    }
+}'
+
+# A name reused in different blocks: the connection binding does not reach a
+# savepoint made in a sibling block.
+fixture name_reused_across_blocks 0 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool, tx: &mut Transaction<Sqlite>) -> R {
+    {
+        let mut h = pool.acquire().await?;
+        h.ping().await?;
+    }
+    {
+        let h = tx;
+        let mut sp = h.begin().await?;
+    }
+    Ok(())
+}'
+
+# --- Residual boundary, pinned from both sides ---
+#
+# What a syntax tree cannot see. If ast-grep or the rule ever gains the type
+# information, these flip and the boundary comment in the guard should shrink.
+
+# Not detected: a connection from a helper not named `acquire*`, with no type.
+fixture boundary_unknown_helper_missed 0 'voom-store/src/repo/thing.rs' '
+async fn f(&self) -> R {
+    let mut c = self.checkout().await?;
+    let mut tx = c.begin().await?;
+    Ok(())
+}'
+
+# Detected by annotation: the same helper with a declared connection type.
+fixture boundary_unknown_helper_annotated 1 'voom-store/src/repo/thing.rs' '
+async fn f(&self) -> R {
+    let mut c: PoolConnection<Sqlite> = self.checkout().await?;
+    let mut tx = c.begin().await?;
+    Ok(())
+}'
+
+# Over-reported: a name rebound in the same block cannot be told apart.
+fixture boundary_same_block_rebind_overreports 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut h = pool.acquire().await?;
+    let mut h = begin_read_only(pool, "x").await?;
+    let mut sp = h.begin().await?;
+    Ok(())
+}'
+
 # --- Exclusions ---
 
 # The helper module is the one place a bare opener belongs.
@@ -275,22 +479,6 @@ async fn contends() {
 impl Repo {
     async fn clean(&self) -> R {
         let mut tx = begin_read_only(&self.pool, "clean").await?;
-        Ok(())
-    }
-}'
-
-# A `#[cfg(test)] mod tests;` module lives in `tests.rs`, which is a test file
-# despite not matching `*_test.rs`.
-fixture cfg_test_module 0 'voom-store/src/repo/artifacts/tests.rs' '
-use super::*;
-#[tokio::test]
-async fn seeds() {
-    let mut tx = pool.begin().await.unwrap();
-}' \
-	'use crate::tx::begin_write_first;
-impl Repo {
-    async fn clean(&self) -> R {
-        let mut tx = begin_write_first(&self.pool, "clean").await?;
         Ok(())
     }
 }'
