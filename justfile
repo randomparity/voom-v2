@@ -17,8 +17,10 @@ setup:
     uv python install 3.13
     just setup-workflow-tools
     @echo "==> Installing git hooks"
-    prek install
-    prek auto-update --cooldown-days 7
+    # Call the pinned prek cargo just installed: a newer prek earlier on PATH
+    # (e.g. Homebrew's) lacks `auto-update` and would also be baked into the hook.
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/prek" install
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/prek" auto-update --cooldown-days 7
     @echo "==> Warming cargo cache"
     cargo fetch
     @echo "==> Setup complete. Try: just ci"
