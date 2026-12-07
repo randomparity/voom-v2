@@ -227,6 +227,13 @@ load_case() {
 load_case 'load loops are reaped after success' 0 true
 load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
 
+# The command keeps its stdin when the script stays resident.
+: > "$fixtures/pids" || exit 1
+got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
+	bounded "$script" --cpus 0 --load 1 -- cat 2>/dev/null)
+[ "$got" = piped ] || fail "stdin did not reach the command under --load: '$got'"
+[ "$(alive_hogs)" -eq 0 ] || fail "stdin case: competing loops survived"
+
 # An interrupted run must stop the command and still reap the loops. Job
 # control keeps the background launch from inheriting an ignored SIGINT, which
 # the script could not trap.
@@ -242,6 +249,7 @@ signal_case() {
 		sleep 0.1
 		tries=$((tries + 1))
 	done
+	[ "$(recorded 'sleep 30')" -ge 1 ] || fail "$signal: wrapped command never started"
 	kill "-$signal" "$pid"
 	wait "$pid"
 	status=$?
