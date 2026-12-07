@@ -1292,14 +1292,15 @@ fn assert_synthesized_audio_file(
     );
 }
 
-#[tokio::test]
+// Multi-threaded: each case generates its source with a blocking process call.
+#[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
     reason = "one generated-media matrix keeps source and output preservation assertions together"
 )]
 async fn dolby_real_worker_preserves_channels_and_synthesizes_surround() {
     let preflight = preflight_from_process_env().unwrap();
-    for (codec, layout, channels, synthesis, expected_channels, bitrate) in [
+    run_concurrently([
         ("ac3", "mono", 1, false, 1, "96000"),
         ("ac3", "stereo", 2, false, 2, "192000"),
         ("ac3", "5.1", 6, false, 6, "576000"),
@@ -1311,7 +1312,9 @@ async fn dolby_real_worker_preserves_channels_and_synthesizes_surround() {
         ("eac3", "5.0", 5, false, 5, "480000"),
         ("eac3", "5.1", 6, false, 6, "576000"),
         ("eac3", "7.1", 8, true, 6, "576000"),
-    ] {
+    ], |(codec, layout, channels, synthesis, expected_channels, bitrate)| {
+        let preflight = preflight.clone();
+        async move {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("source.mkv");
         let output = dir.path().join("ac3.mkv");
@@ -1485,7 +1488,9 @@ async fn dolby_real_worker_preserves_channels_and_synthesizes_surround() {
                 "copied stream {index} payloads must survive"
             );
         }
-    }
+        }
+    })
+    .await;
 }
 
 async fn flac_command(command: &mut tokio::process::Command) -> std::process::Output {
@@ -1746,6 +1751,34 @@ fn assert_lossless_preservation(
     }
 }
 
+/// Run independent generated-media cases concurrently. Every case owns its
+/// temp dir and worker process; the bound keeps the worker's 1s heartbeat
+/// deadline reachable on small CI runners. `run` builds each case's future
+/// only when it is spawned, and a panicking case is resumed with its original
+/// message.
+async fn run_concurrently<C, F>(cases: impl IntoIterator<Item = C>, run: impl Fn(C) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+    ));
+    let mut running = tokio::task::JoinSet::new();
+    for case in cases {
+        let permits = std::sync::Arc::clone(&permits);
+        let case = run(case);
+        running.spawn(async move {
+            let _permit = permits.acquire_owned().await.unwrap();
+            case.await;
+        });
+    }
+    while let Some(result) = running.join_next().await {
+        if let Err(error) = result {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+}
+
 #[tokio::test]
 async fn lossless_real_worker_preserves_integer_samples_and_streams() {
     for codec in ["flac", "alac"] {
@@ -1760,33 +1793,22 @@ async fn verify_lossless_integer_samples(codec: &'static str) {
     } else {
         &["mono", "stereo", "5.1", "5.1(side)", "7.1"][..]
     };
-    // Every case owns its temp dir and worker process, so the cases are
-    // independent and run concurrently. The bound keeps the worker's 1s
-    // heartbeat deadline reachable on small CI runners.
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
-        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-    ));
-    let mut cases = tokio::task::JoinSet::new();
+    let mut cases = Vec::new();
     for layout in layouts.iter().copied() {
         for bits in [16, 24] {
             if (codec == "pcm_s16le" && bits != 16) || (codec == "pcm_s24le" && bits != 24) {
                 continue;
             }
             for rate in [44_100, 96_000] {
-                let preflight = preflight.clone();
-                let permits = std::sync::Arc::clone(&permits);
-                cases.spawn(async move {
-                    let _permit = permits.acquire_owned().await.unwrap();
-                    verify_lossless_integer_case(&preflight, codec, layout, bits, rate).await;
-                });
+                cases.push((layout, bits, rate));
             }
         }
     }
-    while let Some(case) = cases.join_next().await {
-        if let Err(error) = case {
-            std::panic::resume_unwind(error.into_panic());
-        }
-    }
+    run_concurrently(cases, |(layout, bits, rate)| {
+        let preflight = preflight.clone();
+        async move { verify_lossless_integer_case(&preflight, codec, layout, bits, rate).await }
+    })
+    .await;
 }
 
 async fn verify_lossless_integer_case(
@@ -1846,104 +1868,118 @@ async fn lossless_real_worker_downmix_preserves_originals() {
     }
 }
 
-async fn verify_lossless_downmix(codec: &str) {
-    use voom_test_support::audio_samples::canonical_decoded_audio;
+async fn verify_lossless_downmix(codec: &'static str) {
     let preflight = preflight_from_process_env().unwrap();
-    for (layout, bits, target) in [("7.1", 24, 6), ("5.1(side)", 16, 2), ("stereo", 24, 1)] {
-        let bits = match codec {
-            "pcm_s16le" => 16,
-            "pcm_s24le" => 24,
-            _ => bits,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("source.mkv");
-        let output = dir.path().join("downmix.mkv");
-        let reference = dir.path().join("reference.mkv");
-        generate_flac_source(&preflight, &input, layout, bits, 48_000).await;
-        let offset = if layout == "7.1" { "5" } else { "-0.05" };
-        let input = offset_pcm_fixture(&preflight, &input, codec, offset).await;
-        let request = lossless_request(codec, &input, &output, Some(target)).await;
-        let result = synthesize_through_worker(&request).await;
-        assert_eq!(audio_expected(&input).await, request.input.expected);
-        assert_eq!(result.selected_snapshot_stream_ids, ["flac-selected"]);
-        assert_eq!(
-            result.selected_output_streams[0].output_provider_stream_index,
-            3
-        );
-        assert_eq!(result.selected_output_streams[0].default, Some(false));
-        flac_command(
-            tokio::process::Command::new(&preflight.ffmpeg_path)
-                .args(["-v", "error", "-i"])
-                .arg(&input)
-                .args([
-                    "-map",
-                    "0:1",
-                    "-ac",
-                    &target.to_string(),
-                    "-c:a",
-                    codec,
-                    "-sample_fmt",
-                    match (codec, bits) {
-                        ("alac", 16) => "s16p",
-                        ("alac", _) => "s32p",
-                        (_, 16) => "s16",
-                        _ => "s32",
-                    },
-                    "-bits_per_raw_sample",
-                    &bits.to_string(),
-                ])
-                .args(if codec.starts_with("pcm_") {
-                    &["-pcm_wavex", "1"][..]
-                } else {
-                    &[]
-                })
-                .arg(&reference),
+    run_concurrently(
+        [("7.1", 24, 6), ("5.1(side)", 16, 2), ("stereo", 24, 1)],
+        |(layout, bits, target)| {
+            verify_lossless_downmix_case(preflight.clone(), codec, layout, bits, target)
+        },
+    )
+    .await;
+}
+
+async fn verify_lossless_downmix_case(
+    preflight: voom_ffmpeg_worker::FfmpegPreflight,
+    codec: &'static str,
+    layout: &'static str,
+    bits: u8,
+    target: u64,
+) {
+    use voom_test_support::audio_samples::canonical_decoded_audio;
+    let bits = match codec {
+        "pcm_s16le" => 16,
+        "pcm_s24le" => 24,
+        _ => bits,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mkv");
+    let output = dir.path().join("downmix.mkv");
+    let reference = dir.path().join("reference.mkv");
+    generate_flac_source(&preflight, &input, layout, bits, 48_000).await;
+    let offset = if layout == "7.1" { "5" } else { "-0.05" };
+    let input = offset_pcm_fixture(&preflight, &input, codec, offset).await;
+    let request = lossless_request(codec, &input, &output, Some(target)).await;
+    let result = synthesize_through_worker(&request).await;
+    assert_eq!(audio_expected(&input).await, request.input.expected);
+    assert_eq!(result.selected_snapshot_stream_ids, ["flac-selected"]);
+    assert_eq!(
+        result.selected_output_streams[0].output_provider_stream_index,
+        3
+    );
+    assert_eq!(result.selected_output_streams[0].default, Some(false));
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error", "-i"])
+            .arg(&input)
+            .args([
+                "-map",
+                "0:1",
+                "-ac",
+                &target.to_string(),
+                "-c:a",
+                codec,
+                "-sample_fmt",
+                match (codec, bits) {
+                    ("alac", 16) => "s16p",
+                    ("alac", _) => "s32p",
+                    (_, 16) => "s16",
+                    _ => "s32",
+                },
+                "-bits_per_raw_sample",
+                &bits.to_string(),
+            ])
+            .args(if codec.starts_with("pcm_") {
+                &["-pcm_wavex", "1"][..]
+            } else {
+                &[]
+            })
+            .arg(&reference),
+    )
+    .await;
+    let expected = canonical_decoded_audio(
+        &preflight.ffmpeg_path,
+        &preflight.ffprobe_path,
+        &reference,
+        0,
+    )
+    .await
+    .unwrap();
+    let actual =
+        canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &output, 3)
+            .await
+            .unwrap();
+    expected.compare_samples(&actual).unwrap();
+    assert_eq!(actual.facts.channels, u32::try_from(target).unwrap());
+    assert_eq!(actual.facts.bits_per_sample, bits);
+    let source =
+        canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &input, 1)
+            .await
+            .unwrap();
+    let retained =
+        canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &output, 1)
+            .await
+            .unwrap();
+    source.compare_samples(&retained).unwrap();
+    assert!(
+        source.compare_samples(&actual).is_err(),
+        "downmix is a transform, not archival equality"
+    );
+    let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+    let after = flac_physical_probe(&preflight.ffprobe_path, &output).await;
+    assert_lossless_preservation(codec, &before, &after, true);
+    let config = ffmpeg_config(&preflight);
+    for target in [0, 3, 8] {
+        let mut invalid = lossless_request(
+            codec,
+            &input,
+            &dir.path().join("rejected.mkv"),
+            Some(target),
         )
         .await;
-        let expected = canonical_decoded_audio(
-            &preflight.ffmpeg_path,
-            &preflight.ffprobe_path,
-            &reference,
-            0,
-        )
-        .await
-        .unwrap();
-        let actual =
-            canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &output, 3)
-                .await
-                .unwrap();
-        expected.compare_samples(&actual).unwrap();
-        assert_eq!(actual.facts.channels, u32::try_from(target).unwrap());
-        assert_eq!(actual.facts.bits_per_sample, bits);
-        let source =
-            canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &input, 1)
-                .await
-                .unwrap();
-        let retained =
-            canonical_decoded_audio(&preflight.ffmpeg_path, &preflight.ffprobe_path, &output, 1)
-                .await
-                .unwrap();
-        source.compare_samples(&retained).unwrap();
-        assert!(
-            source.compare_samples(&actual).is_err(),
-            "downmix is a transform, not archival equality"
-        );
-        let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
-        let after = flac_physical_probe(&preflight.ffprobe_path, &output).await;
-        assert_lossless_preservation(codec, &before, &after, true);
-        let config = ffmpeg_config(&preflight);
-        for target in [0, 3, 8] {
-            let mut invalid = lossless_request(
-                codec,
-                &input,
-                &dir.path().join("rejected.mkv"),
-                Some(target),
-            )
-            .await;
-            invalid.audio.target_channels = Some(target);
-            assert!(handle_transcode_audio(&invalid, &config).await.is_err());
-            assert!(!Path::new(&invalid.output.path).exists());
-        }
+        invalid.audio.target_channels = Some(target);
+        assert!(handle_transcode_audio(&invalid, &config).await.is_err());
+        assert!(!Path::new(&invalid.output.path).exists());
     }
 }
 
@@ -2652,84 +2688,94 @@ async fn cover_art_fixture(
 async fn cover_art_transcode_preserves_generated_images() {
     let preflight = preflight_from_process_env().unwrap();
     let config = ffmpeg_config(&preflight);
-    for (source_container, target, codecs, generic) in [
-        ("mkv", "mkv", vec!["mjpeg", "png", "gif", "tiff"], true),
-        ("mkv", "mp4", vec!["mjpeg", "png"], false),
-        ("mp4", "mkv", vec!["mjpeg", "png"], false),
-        ("mp4", "mp4", vec!["mjpeg", "png"], false),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (input, originals) =
-            cover_art_fixture(&preflight, dir.path(), &codecs, generic, source_container).await;
-        let output = dir.path().join(format!("output.{target}"));
-        let mut profile = TranscodeVideoProfile::default_hevc();
-        profile.preset = Some("ultrafast".to_owned());
-        profile.pixel_format = Some("yuv420p".to_owned());
-        profile.max_width = Some(32);
-        let request = with_real_expected(
-            basic_request(&input, &output, dir.path(), target, "hevc", profile),
-            &input,
-        )
-        .await;
-        let result = handle_transcode_video(&request, &config).await.unwrap();
-        assert_eq!(result.output_video_codec, "hevc");
-        assert_eq!((result.output_width, result.output_height), (32, 32));
-        assert_eq!(
-            result.input_pre.content_hash,
-            result.input_post.content_hash
-        );
-        let probe =
-            assert_cover_art_output(&preflight, &output, &originals, &codecs, generic).await;
-        if target == "mkv" {
-            let covers: Vec<_> = probe["streams"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|stream| stream["disposition"]["attached_pic"] == 1)
-                .collect();
-            for (ordinal, (cover, (extension, mime))) in covers
-                .iter()
-                .zip([
-                    ("jpg", "image/jpeg"),
-                    ("png", "image/png"),
-                    ("gif", "image/gif"),
-                    ("tiff", "image/tiff"),
-                ])
-                .enumerate()
-            {
-                let index = ordinal + usize::from(source_container == "mp4");
+    run_concurrently(
+        [
+            ("mkv", "mkv", vec!["mjpeg", "png", "gif", "tiff"], true),
+            ("mkv", "mp4", vec!["mjpeg", "png"], false),
+            ("mp4", "mkv", vec!["mjpeg", "png"], false),
+            ("mp4", "mp4", vec!["mjpeg", "png"], false),
+        ],
+        |(source_container, target, codecs, generic)| {
+            let preflight = preflight.clone();
+            let config = config.clone();
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (input, originals) =
+                    cover_art_fixture(&preflight, dir.path(), &codecs, generic, source_container)
+                        .await;
+                let output = dir.path().join(format!("output.{target}"));
+                let mut profile = TranscodeVideoProfile::default_hevc();
+                profile.preset = Some("ultrafast".to_owned());
+                profile.pixel_format = Some("yuv420p".to_owned());
+                profile.max_width = Some(32);
+                let request = with_real_expected(
+                    basic_request(&input, &output, dir.path(), target, "hevc", profile),
+                    &input,
+                )
+                .await;
+                let result = handle_transcode_video(&request, &config).await.unwrap();
+                assert_eq!(result.output_video_codec, "hevc");
+                assert_eq!((result.output_width, result.output_height), (32, 32));
                 assert_eq!(
-                    cover["tags"]["filename"],
-                    format!("cover-{index}.{extension}")
+                    result.input_pre.content_hash,
+                    result.input_post.content_hash
                 );
-                assert_eq!(cover["tags"]["mimetype"], mime);
-                if source_container == "mkv" {
-                    assert_eq!(cover["tags"]["title"], format!("Cover {ordinal}"));
+                let probe =
+                    assert_cover_art_output(&preflight, &output, &originals, &codecs, generic)
+                        .await;
+                if target == "mkv" {
+                    let covers: Vec<_> = probe["streams"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|stream| stream["disposition"]["attached_pic"] == 1)
+                        .collect();
+                    for (ordinal, (cover, (extension, mime))) in covers
+                        .iter()
+                        .zip([
+                            ("jpg", "image/jpeg"),
+                            ("png", "image/png"),
+                            ("gif", "image/gif"),
+                            ("tiff", "image/tiff"),
+                        ])
+                        .enumerate()
+                    {
+                        let index = ordinal + usize::from(source_container == "mp4");
+                        assert_eq!(
+                            cover["tags"]["filename"],
+                            format!("cover-{index}.{extension}")
+                        );
+                        assert_eq!(cover["tags"]["mimetype"], mime);
+                        if source_container == "mkv" {
+                            assert_eq!(cover["tags"]["title"], format!("Cover {ordinal}"));
+                        }
+                    }
                 }
+                let copied = dir.path().join(format!("copied.{target}"));
+                let mut request = with_real_expected(
+                    basic_request(
+                        &output,
+                        &copied,
+                        dir.path(),
+                        target,
+                        "hevc",
+                        TranscodeVideoProfile::default_hevc(),
+                    ),
+                    &output,
+                )
+                .await;
+                request.copy_video = true;
+                assert!(
+                    handle_transcode_video(&request, &config)
+                        .await
+                        .unwrap()
+                        .copied_video
+                );
+                assert_cover_art_output(&preflight, &copied, &originals, &codecs, generic).await;
             }
-        }
-        let copied = dir.path().join(format!("copied.{target}"));
-        let mut request = with_real_expected(
-            basic_request(
-                &output,
-                &copied,
-                dir.path(),
-                target,
-                "hevc",
-                TranscodeVideoProfile::default_hevc(),
-            ),
-            &output,
-        )
-        .await;
-        request.copy_video = true;
-        assert!(
-            handle_transcode_video(&request, &config)
-                .await
-                .unwrap()
-                .copied_video
-        );
-        assert_cover_art_output(&preflight, &copied, &originals, &codecs, generic).await;
-    }
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
