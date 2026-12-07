@@ -1095,8 +1095,12 @@ async fn add_track_synthesis_preserves_surround_and_appends_stereo_companion() {
                 "lavfi",
                 "-i",
                 "anullsrc=channel_layout=5.1:sample_rate=48000",
-                "-t",
-                "0.256",
+                // 12032 samples plus the 256-sample E-AC-3 encoder delay fill exactly
+                // eight 1536-sample frames. A partial final frame (FFmpeg 9.1+ flushes
+                // one with discard padding and a short BlockDuration) is not
+                // copy-preservable by stock FFmpeg, so the worker would rightly refuse it.
+                "-af",
+                "atrim=end_sample=12032",
                 "-c:a",
                 "eac3",
                 "-metadata:s:a:0",
