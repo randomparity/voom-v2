@@ -11,6 +11,8 @@
 #        - a module named *_test_support, or
 #        - a shim: a module file (resolved by Rust's rules) that has its own
 #          sibling <stem>_test.rs and is listed in sonar.test.inclusions.
+#      A file gated from inside by `#![cfg(test)]` must itself be named
+#      *_test.rs or *_test_support.rs.
 #
 # Uses ast-grep rules (not ripgrep) so the check operates on real Rust syntax
 # items and cannot be fooled by comments, string literals, or attributes of a
@@ -70,7 +72,15 @@ rule:
     - matches: test-gated
     - follows:
         pattern: '#[path = \$P]'
-        stopBy: { not: { matches: attr-run } }"
+        stopBy: { not: { matches: attr-run } }
+---
+id: inner-test-gate
+message: gate
+language: rust
+severity: error
+rule:
+  kind: inner_attribute_item
+  regex: \"^#!\\\\[cfg\\\\((test|all\\\\((.*, *)?test *(,.*)?\\\\))\\\\)\\\\]$\""
 
 src_dirs=()
 while IFS= read -r dir; do
@@ -184,6 +194,14 @@ while IFS='|' read -r _ file line name; do
   sonar.test.inclusions in $sonar_properties."
 	fi
 done < <(printf '%s' "$matches" | grep '^test-mod|' || true)
+
+while IFS='|' read -r _ file line _; do
+	[[ -z "$file" ]] && continue
+	case "$file" in
+	*_test.rs | *_test_support.rs) continue ;;
+	esac
+	violation "$file:$line: \`#![cfg(test)]\` makes this file test-only; name it <source>_test.rs."
+done < <(printf '%s' "$matches" | grep '^inner-test-gate|' || true)
 
 if [[ "$errors" -gt 0 ]]; then
 	echo "check-test-layout: $errors violation(s). See docs/adr/0004-sibling-unit-tests.md." >&2

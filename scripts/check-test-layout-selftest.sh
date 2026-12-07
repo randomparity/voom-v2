@@ -99,6 +99,12 @@ put sonar-project.properties 'sonar.test.inclusions=crates/x/src/shim.rs'
 expect_exit 1 "listed shim without a sibling _test.rs"
 
 new_case
+put crates/x/src/lib.rs 'mod tests;'
+put crates/x/src/tests.rs '#![cfg(test)]
+fn t() {}'
+expect_exit 1 "file gated from inside by #![cfg(test)]"
+
+new_case
 put crates/x/src/a.rs 'mod plain;'
 put bin/ast-grep '#!/bin/sh
 exit 1'
