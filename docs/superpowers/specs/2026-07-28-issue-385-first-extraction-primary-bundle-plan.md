@@ -108,8 +108,7 @@ Verification:
 
 ```text
 cargo test -p voom-control-plane --test audio_extract_flow
-cargo test -p voom-cli --test published_grammar_execution_e2e \
-  published_grammar_corpus_is_executable -- --exact
+cargo test -p voom-cli --test published_grammar_execution_e2e
 ```
 
 Commit boundary: `test(audio): cover unbundled process extraction`
