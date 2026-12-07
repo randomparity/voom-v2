@@ -371,3 +371,7 @@ pub(super) fn row_to_verification(
         finished_at: parse_iso8601(&finished_at)?,
     })
 }
+
+#[cfg(test)]
+#[path = "verification_test.rs"]
+mod tests;
