@@ -13,7 +13,8 @@ Accepted
 `rg -n 'prepare_destructive_commit|authorize_destructive_commit|finalize_destructive_commit|abort_destructive_commit|list_pending_commit_intents' crates --glob '!**/commit_safety_gate*' --glob '!**/*_test.rs' --glob '!crates/*/tests/**'`
 matches only doc comments in `voom-events/src/payload/commit.rs`. Production commits run
 through ADR 0074's fenced `artifact_commit_intents`. Only the lineage lease check (ADR 0019)
-is live, and it never touches the gate's tables.
+is live, and it never touches the gate's tables. ADR 0019's decision stands; this record moves
+the check out of the `commit_safety_gate` module that ADR 0019 placed it in.
 
 Four production paths still query the gate's always-empty tables as an "in-flight commit"
 lock: blocking use-lease acquisition, scan completion, alias attach, and local hardlink
