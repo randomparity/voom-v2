@@ -69,6 +69,11 @@ const MIGRATION_0046_SQL: &str =
 const MIGRATION_0047_SQL: &str =
     include_str!("../../../migrations/0047_abandoned_extraction_target_release.sql");
 
+/// Migration 0048 (physical version 11): drop the destructive commit gate's
+/// `commit_intents` and `commit_intent_scope_members` tables behind an
+/// empty-table guard (issue #996, ADR 0152); see the file header.
+const MIGRATION_0048_SQL: &str = include_str!("../../../migrations/0048_drop_commit_intents.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -152,6 +157,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("abandoned_extraction_target_release"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0047_SQL),
+            false,
+        ),
+        Migration::new(
+            11,
+            Cow::Borrowed("drop_commit_intents"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0048_SQL),
             false,
         ),
     ]),
