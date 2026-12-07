@@ -248,9 +248,12 @@ feature-gated helper `crates/voom-store/src/test_support.rs` stays
 as-is and is classified as test code by SonarCloud.
 
 `just check-test-layout` (also wired into `just ci`) enforces the
-convention: no inline `#[cfg(test)] mod tests { ... }` in `src/`, and
+convention: no inline `#[cfg(test)] mod tests { ... }` in `src/`,
 every `*_test.rs` must have a matching `#[path]` declaration in its
-sibling source file. See `docs/adr/0004-sibling-unit-tests.md`.
+sibling source file, and a `#[cfg(test)] mod name;` must load a
+`*_test.rs` or `*_test_support.rs` file — or be a test-only module with
+its own sibling `*_test.rs` that `sonar-project.properties` lists as test
+code. See `docs/adr/0004-sibling-unit-tests.md`.
 
 **Never pair `tokio::time::pause()`/`advance()` with a real `SqlitePool`.**
 When tokio's clock is paused it auto-advances virtual time whenever the runtime

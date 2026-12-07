@@ -29,7 +29,7 @@ ci: source-checks platform-checks
 
 # Source guards retain both GNU and BSD coverage in CI
 source-checks: check-host-paths check-host-paths-selftest check-workflows check-workflows-selftest check-test-layout \
-    check-paused-time-db check-paused-time-db-selftest \
+    check-test-layout-selftest check-paused-time-db check-paused-time-db-selftest \
     check-control-plane-sql-boundary check-control-plane-sql-boundary-selftest \
     check-check-constraint-bypass check-check-constraint-bypass-selftest \
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
@@ -163,6 +163,10 @@ coverage-html:
 # Enforce the sibling-test layout: no inline tests in src/, every *_test.rs is linked
 check-test-layout:
     ./scripts/check-test-layout.sh
+
+# Self-test for the test-layout guard (keeps its ast-grep rules honest)
+check-test-layout-selftest:
+    ./scripts/check-test-layout-selftest.sh
 
 # Guard: no test pairs tokio paused time with a real SqlitePool
 check-paused-time-db:
