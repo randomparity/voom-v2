@@ -75,7 +75,10 @@ fi
 # `SqliteConnection` / `PoolConnection` parameter. It is a separate rule because
 # the POOL constraint above fails a rule that never binds $POOL. A savepoint is a
 # `Transaction` and binds from neither. Not covered: a connection reached through
-# a struct field, closure capture, or a binding that is not a direct `let`/param.
+# a struct field, a binding not made by a direct `let`/parameter, a connection
+# from a helper other than `.acquire()`, or a receiver wrapped any other way than
+# `(&mut *c)` / `c.as_mut()`. The match is by name within the function, so a name
+# reused for a connection and a transaction in one function over-reports.
 # shellcheck disable=SC2016  # $POOL/$RECV/$MODE/$C/$E are ast-grep metavariables, not shell
 rule='
 id: pool-opener
@@ -102,6 +105,34 @@ rule:
       any:
         - pattern: let $C = $E;
         - pattern: let mut $C = $E;
+        - pattern: "let $C: $T = $E;"
+        - pattern: "let mut $C: $T = $E;"
+        - kind: parameter
+          regex: "(SqliteConnection|PoolConnection)"
+          has:
+            field: pattern
+            pattern: $C
+constraints:
+  E:
+    regex: "acquire\\(\\)"
+---
+id: connection-opener-wrapped
+language: rust
+severity: error
+rule:
+  any:
+    - pattern: (&mut *$C).begin()
+    - pattern: $C.as_mut().begin()
+  inside:
+    kind: function_item
+    stopBy: end
+    has:
+      stopBy: end
+      any:
+        - pattern: let $C = $E;
+        - pattern: let mut $C = $E;
+        - pattern: "let $C: $T = $E;"
+        - pattern: "let mut $C: $T = $E;"
         - kind: parameter
           regex: "(SqliteConnection|PoolConnection)"
           has:
