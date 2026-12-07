@@ -139,6 +139,27 @@ async fn f(c: &mut PoolConnection<Sqlite>) -> R {
     Ok(())
 }'
 
+fixture conn_begin_typed_let 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn: PoolConnection<Sqlite> = pool.acquire().await?;
+    let mut tx = conn.begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_reborrow 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = (&mut *conn).begin().await?;
+    Ok(())
+}'
+
+fixture conn_begin_as_mut 1 'voom-store/src/repo/thing.rs' '
+async fn f(pool: &SqlitePool) -> R {
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.as_mut().begin().await?;
+    Ok(())
+}'
+
 # --- Inverted: the same code, opened the sanctioned way ---
 
 fixture helper_call 0 'voom-store/src/repo/thing.rs' '
