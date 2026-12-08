@@ -138,13 +138,15 @@ copy loop, which #898 measured go at 1 MiB on process CPU, with wall inconclusiv
 either hash loop changes after `a793d4e0`, re-check it against the rule above before relying on
 this extrapolation.
 
-## Reproduce
+## How the records were produced
 
 With a private manifest from the #788 `manifest` command, from the repository root. `prepare`
 builds from the commit checked out where its script lives, so the scripts come from a detached
 worktree of `e2c29167` (see [What ran](#what-ran) for why):
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 git worktree add --detach <scratch>/pin e2c29167
 python3 <scratch>/pin/scripts/media-evidence-candidates.py prepare observe16k <scratch>/observe16k
 python3 <scratch>/pin/scripts/media-evidence-candidates.py prepare observe1m <scratch>/observe1m
