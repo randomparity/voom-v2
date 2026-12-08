@@ -75,4 +75,4 @@ target: docs/adr/0052-vaapi-device-identity-and-probe-proven-capability.md
 
 Raised by `/review-loop --base main` on the issue-409 VAAPI branch, run
 `challenge-409-r1`, 2026-07-30. Recorded as finding F9 in
-`docs/workflow/specs/2026-07-29-issue-409-vaapi-video-acceleration-plan.md`.
+<https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-29-issue-409-vaapi-video-acceleration-plan.md>.

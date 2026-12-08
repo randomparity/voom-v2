@@ -25,7 +25,7 @@ readable. ADR 0013 therefore requires additive fields, while ADR 0016 allows
 the bundled worker behavior to move in lockstep.
 
 Design:
-[`docs/workflow/specs/2026-07-26-issue-99-deterministic-audio-extraction-design.md`](../workflow/specs/2026-07-26-issue-99-deterministic-audio-extraction-design.md).
+[`2026-07-26-issue-99-deterministic-audio-extraction-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-26-issue-99-deterministic-audio-extraction-design.md).
 
 ## Decision
 

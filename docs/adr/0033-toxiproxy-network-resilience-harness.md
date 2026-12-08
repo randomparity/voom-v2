@@ -32,7 +32,7 @@ live and what they may change; how they are gated in CI; and how Toxiproxy is
 controlled and provisioned.
 
 Design doc:
-[`docs/workflow/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md`](../workflow/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md).
+[`2026-07-09-issue-321-toxiproxy-net-resilience-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md).
 
 ## Decision
 

@@ -51,7 +51,7 @@ Two architectural facts decide the direction rather than the symptom:
 or by dropping it for strict exact-match.
 
 Design doc:
-[`docs/workflow/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md`](../workflow/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md).
+[`2026-06-11-issue-231-worker-protocol-version-contract-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md).
 
 ## Decision
 
