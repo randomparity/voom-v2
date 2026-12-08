@@ -974,12 +974,14 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
             .unwrap()
             .unwrap();
         let (root, locator) = original.rooted_address().unwrap();
+        cp.identity
+            .retire_file_location_in_tx(&mut tx, id, cp.clock().now(), epoch)
+            .await
+            .unwrap();
         let replacement = cp
             .identity
-            .replace_file_location_in_tx(
+            .create_file_location_in_tx(
                 &mut tx,
-                id,
-                epoch,
                 NewFileLocation {
                     file_version_id: original.file_version_id,
                     storage_root_id: root,
@@ -994,10 +996,10 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
                         intent.requested_at + time::Duration::seconds(1)
                     },
                 },
-                cp.clock().now(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .id;
         tx.commit().await.unwrap();
         // Only the foreign key is damaged. Address, version and initial epoch
         // match, but its observation or proof contradicts the prepare generation.
