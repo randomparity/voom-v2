@@ -31,7 +31,7 @@ It would also make upgrade and rollback behavior depend on which binary first
 accepted the source.
 
 Design:
-[`docs/superpowers/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md`](../superpowers/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md).
+[`docs/workflow/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md`](../workflow/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md).
 
 ## Decision
 

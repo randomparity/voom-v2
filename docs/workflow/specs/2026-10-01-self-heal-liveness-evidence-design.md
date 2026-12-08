@@ -2,7 +2,7 @@
 
 Issue: #667. Scope: q667-dcbee995. Lane: full-spec, M (250 lines).
 Decision: [ADR 0102](../../adr/0102-self-heal-retires-only-on-a-refused-endpoint.md).
-Plan: `docs/workflow/plans/2026-10-01-self-heal-liveness-evidence.md`.
+Plan: [2026-10-01-self-heal-liveness-evidence.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-10-01-self-heal-liveness-evidence.md).
 
 ## Problem
 

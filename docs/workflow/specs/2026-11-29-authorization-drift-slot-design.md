@@ -120,7 +120,7 @@ source check classifies a missing or mismatched source location together with li
 
 ## Validation
 
-Implementation plan: `docs/workflow/plans/2026-11-29-authorization-drift-slot.md`. Each
+Implementation plan: [2026-11-29-authorization-drift-slot.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-11-29-authorization-drift-slot.md). Each
 Success bullet maps to a focused test named in the plan. Guardrails: `just fmt-check`,
 `just lint`, `just source-checks`, the owner-path `primary_audio_compatibility` suite,
 and one `just ci` before push.

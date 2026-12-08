@@ -227,7 +227,7 @@ existing `Current`/`Dirty`/`TooNew`/generic-`Migration` classification.
   next time the migration set grows or CI gets busier.
 - **Tighten the `probe_schema` read side with a locked read instead.** This
   is the alternative the #13 design doc
-  (`docs/superpowers/specs/2026-05-16-issue-13-concurrent-init-race-design.md`)
+  (`docs/workflow/specs/2026-05-16-issue-13-concurrent-init-race-design.md`)
   already rejected as "more invasive... conflicts with the existing
   pool-based `.fetch_one(pool)` pattern." That rejection was scoped to
   `probe_schema`'s read-only TOCTOU guard, a different problem from this
