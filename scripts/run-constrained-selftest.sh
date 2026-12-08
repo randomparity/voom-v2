@@ -267,6 +267,54 @@ signal_case INT 143
 signal_case HUP 143
 signal_case QUIT 143
 
+# A signal after the loops start but before the forwarding trap exists must
+# still reap them. Untrapped, QUIT kills the shell without running the EXIT
+# trap. Bash ignores signals while it waits on a foreground child, so the window
+# is only open while the shell itself is executing: the `[ -b ]` device check is
+# doubled to spin in-shell until released, which holds the script inside it.
+cat > "$fixtures/discovery-environment" <<'MOCKS' || exit 1
+. "$FIXTURE_LOAD_ENVIRONMENT"
+[() {
+	if [[ ${1:-} == -b ]]; then
+		: > "$MOCK_DISCOVERY"
+		until builtin [ -e "$MOCK_DISCOVERY.release" ] || builtin [ "$SECONDS" -gt 20 ]; do :; done
+	else
+		builtin [ "$@"
+	fi
+}
+MOCKS
+
+early_signal_case() {
+	local signal=$1 pid status tries=0
+	: > "$fixtures/pids" || exit 1
+	rm -f "$fixtures/discovery" "$fixtures/discovery.release"
+	set -m
+	env BASH_ENV="$fixtures/discovery-environment" MOCK_PIDS="$fixtures/pids" \
+		FIXTURE_LOAD_ENVIRONMENT="$fixtures/load-environment" \
+		MOCK_DISCOVERY="$fixtures/discovery" \
+		"$script" --cpus 0-1 --load 1 --write-bps 40M --device /dev/null \
+		-- sleep 30 >/dev/null 2>&1 &
+	pid=$!
+	set +m
+	while [ ! -e "$fixtures/discovery" ] && [ "$tries" -lt 100 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ -e "$fixtures/discovery" ] || fail "early $signal: script never reached the device check"
+	[ "$(recorded 'while :')" -eq 2 ] || fail "early $signal: expected 2 competing loops"
+	kill "-$signal" "$pid"
+	: > "$fixtures/discovery.release"
+	wait "$pid"
+	status=$?
+	[ "$status" -eq 143 ] || fail "early $signal: expected exit 143, got $status"
+	[ "$(alive_hogs)" -eq 0 ] || fail "early $signal: competing loops survived"
+}
+
+early_signal_case TERM
+early_signal_case INT
+early_signal_case HUP
+early_signal_case QUIT
+
 # A failed allocator must stop before constructing fixture paths. The double
 # supplies a contained path even on failure, so this probe remains safe if the
 # guard is removed during mutation testing.
