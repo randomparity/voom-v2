@@ -124,6 +124,13 @@ CUVID decode plus `scale_cuda`, each ending in HEVC NVENC. AV1 NVENC is not part
 of this slice; the worker may advertise AV1 CUVID decode only when that exact
 device passes its startup probe.
 
+An NVIDIA worker still binds when a CUVID decode probe fails; it prints one line on
+stderr before `BOUND` and does not advertise that decoder:
+
+| Diagnostic | What to do |
+|---|---|
+| `NVIDIA decode probe on UUID ... did not prove <decoder>: <reason>` | That decoder was not proven on this device and driver, so sources in that codec will not be hardware-decoded; they still transcode with software decode. Read the quoted FFmpeg reason and check the driver version after a driver update. |
+
 #### AMD VAAPI HEVC encoding
 
 Declare each VAAPI worker on the owner agent using its probed accelerator descriptor.
@@ -290,6 +297,9 @@ start precisely because a driver swap moves capability with no VOOM configuratio
 change, and a codec that stops proving otherwise shows up only as candidates
 disappearing.
 
+VideoToolbox and NVIDIA workers print the same line through the same reporter, naming
+their own device identity (see the NVIDIA and VideoToolbox sections).
+
 ##### Real-device acceptance
 
 ```
@@ -349,6 +359,13 @@ incompatible FFmpeg/FFprobe binary, a failed encoder/decoder/format pipeline,
 an unprovable declared capacity, a supervisor/worker resource mismatch, or an
 existing claim whose prior owner cannot be proven absent. Each fails before
 readiness.
+
+One VideoToolbox startup diagnostic is **not** a failure: the worker still binds and
+prints this line on stderr before `BOUND`.
+
+| Diagnostic | What to do |
+|---|---|
+| `VideoToolbox decode probe on resource ... did not prove <codec>: <reason>` | That codec path was not proven on this macOS build, so it is not advertised and sources in it will not be hardware-decoded. Read the quoted FFmpeg reason and re-check after a macOS update. |
 
 The owner agent starts scan, hash, probe, transform and verification workers as
 out-of-process children. Wait for its ready workers and effectively available roots

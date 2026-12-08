@@ -43,7 +43,7 @@ traits. The following ownership map is exhaustive and disjoint:
   `get_file_location_in_tx`, `list_file_locations_by_version`,
   `list_live_file_locations_by_version`,
   `list_live_file_locations_by_version_in_tx`, `retire_file_location_in_tx`,
-  `replace_file_location_in_tx`, and `update_file_location_value_in_tx`.
+  and `update_file_location_value_in_tx`.
 - `IdentityEvidenceRepo`: `record_identity_evidence_in_tx`,
   `get_identity_evidence`, `get_identity_evidence_in_tx`,
   `list_identity_evidence_by_target_in_tx`,
