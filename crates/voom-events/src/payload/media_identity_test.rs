@@ -202,13 +202,7 @@ fn file_version_created_payload_rejects_unknown_field() {
 }
 
 #[test]
-fn file_location_recorded_payload_rejects_unknown_field() {
-    assert_rejects_unknown(&FileLocationRecordedPayload {
-        file_location_id: voom_core::FileLocationId(1),
-        file_version_id: voom_core::FileVersionId(2),
-        kind: "local_path".to_owned(),
-        value: "/media/x.mkv".to_owned(),
-    });
+fn file_location_rooted_recorded_payload_rejects_unknown_field() {
     assert_rejects_unknown(&FileLocationRootedRecordedPayload {
         file_location_id: voom_core::FileLocationId(1),
         file_version_id: voom_core::FileVersionId(2),
@@ -219,13 +213,7 @@ fn file_location_recorded_payload_rejects_unknown_field() {
 }
 
 #[test]
-fn file_location_aliased_payload_rejects_unknown_field() {
-    assert_rejects_unknown(&FileLocationAliasedPayload {
-        file_location_id: voom_core::FileLocationId(1),
-        file_version_id: voom_core::FileVersionId(2),
-        kind: "local_path".to_owned(),
-        value: "/media/y.mkv".to_owned(),
-    });
+fn file_location_rooted_aliased_payload_rejects_unknown_field() {
     assert_rejects_unknown(&FileLocationRootedAliasedPayload {
         file_location_id: voom_core::FileLocationId(1),
         file_version_id: voom_core::FileVersionId(2),
@@ -245,15 +233,7 @@ fn file_location_retired_by_move_payload_rejects_unknown_field() {
 }
 
 #[test]
-fn file_location_recorded_by_move_payload_rejects_unknown_field() {
-    assert_rejects_unknown(&FileLocationRecordedByMovePayload {
-        retired_file_location_id: voom_core::FileLocationId(1),
-        new_file_location_id: voom_core::FileLocationId(2),
-        file_version_id: voom_core::FileVersionId(3),
-        kind: "local_path".to_owned(),
-        value: "/media/z.mkv".to_owned(),
-        observed_at: OffsetDateTime::UNIX_EPOCH,
-    });
+fn file_location_rooted_recorded_by_move_payload_rejects_unknown_field() {
     assert_rejects_unknown(&FileLocationRootedRecordedByMovePayload {
         retired_file_location_id: voom_core::FileLocationId(1),
         new_file_location_id: voom_core::FileLocationId(2),
@@ -263,46 +243,6 @@ fn file_location_recorded_by_move_payload_rejects_unknown_field() {
             .unwrap(),
         observed_at: OffsetDateTime::UNIX_EPOCH,
     });
-}
-
-#[test]
-fn legacy_and_rooted_location_payloads_do_not_accept_each_others_shapes() {
-    let legacy = serde_json::json!({
-        "file_location_id": 1,
-        "file_version_id": 2,
-        "kind": "local_path",
-        "value": "/media/x"
-    });
-    assert!(serde_json::from_value::<FileLocationRecordedPayload>(legacy.clone()).is_ok());
-    assert!(serde_json::from_value::<FileLocationAliasedPayload>(legacy.clone()).is_ok());
-    assert!(serde_json::from_value::<FileLocationRootedRecordedPayload>(legacy.clone()).is_err());
-    assert!(serde_json::from_value::<FileLocationRootedAliasedPayload>(legacy).is_err());
-
-    let legacy_move = serde_json::json!({
-        "retired_file_location_id": 1,
-        "new_file_location_id": 2,
-        "file_version_id": 3,
-        "kind": "local_path",
-        "value": "/media/z",
-        "observed_at": "1970-01-01T00:00:00Z"
-    });
-    assert!(
-        serde_json::from_value::<FileLocationRecordedByMovePayload>(legacy_move.clone()).is_ok()
-    );
-    assert!(
-        serde_json::from_value::<FileLocationRootedRecordedByMovePayload>(legacy_move).is_err()
-    );
-
-    let rooted = serde_json::json!({
-        "file_location_id": 1,
-        "file_version_id": 2,
-        "storage_root_id": 3,
-        "provider_relative_locator": "x.mkv"
-    });
-    assert!(serde_json::from_value::<FileLocationRecordedPayload>(rooted.clone()).is_err());
-    assert!(serde_json::from_value::<FileLocationAliasedPayload>(rooted.clone()).is_err());
-    assert!(serde_json::from_value::<FileLocationRootedRecordedPayload>(rooted.clone()).is_ok());
-    assert!(serde_json::from_value::<FileLocationRootedAliasedPayload>(rooted).is_ok());
 }
 
 #[test]

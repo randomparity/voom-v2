@@ -61,10 +61,9 @@ pub mod ids {
         ArtifactCommitIntentId, ArtifactCommitRecordId, ArtifactHandleId, ArtifactLocationId,
         ArtifactVerificationId, BackupId, BundleId, EventId, EvidenceId, ExternalPathMappingId,
         ExternalSystemId, ExternalSystemLinkId, FileAssetId, FileLocationId, FileVersionId,
-        IssueId, JobId, LeaseId, LibraryId, LibraryRootId, MediaSnapshotId, MediaVariantId,
-        MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
-        PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId, TicketId,
-        UseLeaseId, WorkerId,
+        IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId, MediaVariantId, MediaWorkId, NodeId,
+        NodeIncarnationId, PolicyDocumentId, PolicyInputSetId, PolicySyntheticTargetId,
+        PolicyVersionId, ScanSessionId, StorageRootId, TicketId, UseLeaseId, WorkerId,
     };
 }
 
@@ -133,8 +132,8 @@ pub use failure::{FailureClass, FailureRetryClass};
 pub use ids::{
     ArtifactHandleId, ArtifactLocationId, BackupId, BundleId, EventId, EvidenceId,
     ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId, FileLocationId,
-    FileVersionId, IssueId, JobId, LeaseId, LibraryId, LibraryRootId, MediaSnapshotId,
-    MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
+    FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId, MediaVariantId,
+    MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
     PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId, TicketId, UseLeaseId,
     WorkerId,
 };

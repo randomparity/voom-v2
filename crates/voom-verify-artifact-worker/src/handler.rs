@@ -5,9 +5,9 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId};
 use voom_worker_protocol::{
-    OperationDispatch, OperationFuture, OperationHandler, OperationKind, OperationRequest,
-    OperationResponse, ProgressFrame, ProtocolError, VerifyArtifactExpectedFacts,
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, OperationDispatch, OperationFuture, OperationHandler, OperationKind,
+    OperationRequest, OperationResponse, ProgressFrame, ProtocolError, VerifyArtifactExpectedFacts,
+    VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
 use crate::observe::{ObserveError, observe_file_facts};
@@ -191,7 +191,7 @@ fn containment_error(message: String) -> VerifyArtifactError {
 }
 
 fn verify_expected_facts(
-    observed: &VerifyArtifactObservedFacts,
+    observed: &ObservedFileFacts,
     expected: &VerifyArtifactExpectedFacts,
 ) -> Result<(), VerifyArtifactError> {
     if observed.size_bytes == expected.size_bytes && observed.content_hash == expected.content_hash

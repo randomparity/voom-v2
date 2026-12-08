@@ -1,0 +1,231 @@
+use clap::{Args, Subcommand};
+
+use super::vocab::{
+    BackupStatusArg, HiddenFilePolicyArg, LibraryMediaKindArg, LibraryScanModeArg,
+    StorageProviderKindArg, SymlinkPolicyArg,
+};
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum LibraryCommand {
+    /// Create a library.
+    Add {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long, default_value_t = LibraryMediaKindArg::Unknown)]
+        media_kind: LibraryMediaKindArg,
+        #[arg(long)]
+        description: Option<String>,
+        /// Create the library disabled.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// List libraries.
+    List,
+    /// Show one library.
+    Show {
+        #[arg(long)]
+        library_id: u64,
+    },
+    /// Update a library's mutable attributes.
+    Update {
+        #[arg(long)]
+        library_id: u64,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        media_kind: Option<LibraryMediaKindArg>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Enable a library.
+    Enable {
+        #[arg(long)]
+        library_id: u64,
+    },
+    /// Disable a library (its roots refuse scans until re-enabled).
+    Disable {
+        #[arg(long)]
+        library_id: u64,
+    },
+    /// Delete a library only when it has no durable roots.
+    Remove {
+        #[arg(long)]
+        library_id: u64,
+    },
+    /// Set or clear a library's default quality scoring profile.
+    SetDefaultScoringProfile {
+        #[arg(long)]
+        library_id: u64,
+        /// Scoring profile name to set as the default. Omit with `--clear` to
+        /// remove the default.
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        scoring_profile: Option<String>,
+        /// Clear the library's default scoring profile.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Manage library roots.
+    #[command(subcommand)]
+    Root(LibraryRootCommand),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum LibraryRootCommand {
+    /// Add a configured node-owned storage root.
+    Add(LibraryRootAddArgs),
+    /// List roots, optionally filtered to one library.
+    List {
+        #[arg(long)]
+        library_id: Option<u64>,
+    },
+    /// Show one root.
+    Show {
+        #[arg(long)]
+        root_id: u64,
+    },
+    /// Update a root's mutable discovery settings.
+    Update(LibraryRootUpdateArgs),
+    /// Enable a root.
+    Enable {
+        #[arg(long)]
+        root_id: u64,
+    },
+    /// Disable a root (refuses scans until re-enabled).
+    Disable {
+        #[arg(long)]
+        root_id: u64,
+    },
+    /// Assign an unassigned migrated root to its logical owner.
+    AssignOwner {
+        #[arg(long)]
+        root_id: u64,
+        #[arg(long)]
+        owner_node_id: u64,
+    },
+    /// Terminally retire a root while retaining its durable identity.
+    Retire {
+        #[arg(long)]
+        root_id: u64,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct LibraryRootAddArgs {
+    #[arg(long)]
+    pub library_id: u64,
+    #[arg(long)]
+    pub owner_node_id: u64,
+    #[arg(long)]
+    pub provider: StorageProviderKindArg,
+    #[arg(long)]
+    pub provider_locator: String,
+    #[arg(long)]
+    pub display_locator: Option<String>,
+    #[arg(long, default_value_t = LibraryScanModeArg::ManualRecursive)]
+    pub scan_mode: LibraryScanModeArg,
+    #[arg(long = "include-glob")]
+    pub include_glob: Vec<String>,
+    #[arg(long = "exclude-glob")]
+    pub exclude_glob: Vec<String>,
+    /// Primary-media extension allowlist. Empty = the built-in default set.
+    #[arg(long = "extension")]
+    pub extension: Vec<String>,
+    #[arg(long, default_value_t = SymlinkPolicyArg::Reject)]
+    pub symlink_policy: SymlinkPolicyArg,
+    #[arg(long, default_value_t = HiddenFilePolicyArg::Ignore)]
+    pub hidden_file_policy: HiddenFilePolicyArg,
+    #[arg(long)]
+    pub max_depth: Option<u32>,
+    #[arg(long, default_value_t = 0)]
+    pub stability_seconds: u32,
+    #[arg(long, default_value_t = 0)]
+    pub debounce_seconds: u32,
+    #[arg(long)]
+    pub output_root: Option<u64>,
+    #[arg(long)]
+    pub staging_root: Option<u64>,
+    #[arg(long)]
+    pub backup_root: Option<u64>,
+    /// Create the root disabled.
+    #[arg(long)]
+    pub disabled: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct LibraryRootUpdateArgs {
+    #[arg(long)]
+    pub root_id: u64,
+    #[arg(long = "include-glob")]
+    pub include_glob: Option<Vec<String>>,
+    #[arg(long = "exclude-glob")]
+    pub exclude_glob: Option<Vec<String>>,
+    #[arg(long = "extension")]
+    pub extension: Option<Vec<String>>,
+    #[arg(long)]
+    pub scan_mode: Option<LibraryScanModeArg>,
+    #[arg(long)]
+    pub symlink_policy: Option<SymlinkPolicyArg>,
+    #[arg(long)]
+    pub hidden_file_policy: Option<HiddenFilePolicyArg>,
+    #[arg(long)]
+    pub max_depth: Option<u32>,
+    #[arg(long)]
+    pub stability_seconds: Option<u32>,
+    #[arg(long)]
+    pub debounce_seconds: Option<u32>,
+    #[arg(long)]
+    pub output_root: Option<u64>,
+    /// Clear the default output root.
+    #[arg(long, conflicts_with = "output_root")]
+    pub clear_output_root: bool,
+    #[arg(long)]
+    pub staging_root: Option<u64>,
+    /// Clear the default staging root.
+    #[arg(long, conflicts_with = "staging_root")]
+    pub clear_staging_root: bool,
+    #[arg(long)]
+    pub backup_root: Option<u64>,
+    /// Clear the default backup root.
+    #[arg(long, conflicts_with = "backup_root")]
+    pub clear_backup_root: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BackupCommand {
+    /// List backup records, optionally filtered by status.
+    List {
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        #[arg(long)]
+        status: Option<BackupStatusArg>,
+        /// Keyset cursor: return backups after this id (`next_cursor` from a
+        /// prior page). See ADR 0031.
+        #[arg(long)]
+        after_id: Option<u64>,
+    },
+    /// Show one backup record.
+    Show {
+        #[arg(long)]
+        backup_id: u64,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BundleCommand {
+    /// List asset bundles with their member counts.
+    List {
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Keyset cursor: return bundles after this id (`next_cursor` from a
+        /// prior page). See ADR 0031.
+        #[arg(long)]
+        after_id: Option<u64>,
+    },
+    /// Show one bundle: members, roles, and media work/variant lineage.
+    Show {
+        #[arg(long)]
+        bundle_id: u64,
+    },
+}
