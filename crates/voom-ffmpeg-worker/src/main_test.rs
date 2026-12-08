@@ -238,3 +238,78 @@ fn audio_encoder_availability_comes_from_preflight() {
     assert!(config.has_audio_encoder("eac3"));
     assert!(config.has_audio_encoder("flac"));
 }
+
+fn videotoolbox_preflight(diagnostics: Vec<String>) -> preflight::VideoToolboxPreflight {
+    preflight::VideoToolboxPreflight {
+        resource_id: "vt-host-1".to_owned(),
+        model_identifier: "Mac15,6".to_owned(),
+        chip_name: "Apple M3 Pro".to_owned(),
+        macos_version: "15.1".to_owned(),
+        macos_build: "24B83".to_owned(),
+        max_sessions: 1,
+        encoders: Vec::new(),
+        decoders: Vec::new(),
+        decoder_diagnostics: diagnostics,
+    }
+}
+
+#[test]
+fn vaapi_unproven_decoder_line_text_is_unchanged() {
+    let lines = unproven_decoder_lines(&preflight_with(None, Some(vaapi_preflight())));
+
+    assert_eq!(
+        lines,
+        vec![
+            "VAAPI decode probe on PCI address `0000:f4:00.0` did not prove \
+             hevc: probe failed; that codec is not advertised"
+        ]
+    );
+}
+
+#[test]
+fn nvidia_unproven_decoders_name_the_backend_uuid_and_reason() {
+    let mut nvidia = nvidia_preflight();
+    nvidia.decoder_diagnostics = vec!["av1_cuvid: unsupported".to_owned()];
+
+    let lines = unproven_decoder_lines(&preflight_with(Some(nvidia), None));
+
+    assert_eq!(
+        lines,
+        vec![
+            "NVIDIA decode probe on UUID `GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee` did not \
+             prove av1_cuvid: unsupported; that codec is not advertised"
+        ]
+    );
+}
+
+#[test]
+fn videotoolbox_unproven_decoders_name_the_backend_resource_and_reason() {
+    let mut preflight = preflight_with(None, None);
+    preflight.videotoolbox = Some(videotoolbox_preflight(vec![
+        "hevc: no hardware path".to_owned(),
+    ]));
+
+    assert_eq!(
+        unproven_decoder_lines(&preflight),
+        vec![
+            "VideoToolbox decode probe on resource `vt-host-1` did not prove \
+             hevc: no hardware path; that codec is not advertised"
+        ]
+    );
+}
+
+#[test]
+fn backends_without_diagnostics_report_nothing() {
+    let mut vaapi = vaapi_preflight();
+    vaapi.decoder_diagnostics.clear();
+    let mut preflight = preflight_with(None, Some(vaapi));
+    assert!(unproven_decoder_lines(&preflight).is_empty());
+
+    preflight = preflight_with(Some(nvidia_preflight()), None);
+    assert!(unproven_decoder_lines(&preflight).is_empty());
+
+    preflight = preflight_with(None, None);
+    preflight.videotoolbox = Some(videotoolbox_preflight(Vec::new()));
+    assert!(unproven_decoder_lines(&preflight).is_empty());
+    assert!(unproven_decoder_lines(&preflight_with(None, None)).is_empty());
+}

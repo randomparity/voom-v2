@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use super::probe_file::ObservedFileFacts;
+
 use crate::VideoHardwareAssignment;
 
 pub use voom_core::{
@@ -16,17 +18,6 @@ pub struct TranscodeVideoExpectedFacts {
     pub size_bytes: u64,
     pub content_hash: String,
     pub modified_at: Option<String>,
-    pub local_file_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TranscodeVideoObservedFacts {
-    pub size_bytes: u64,
-    pub content_hash: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub modified_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_file_key: Option<String>,
 }
 
@@ -97,9 +88,9 @@ pub struct TranscodeVideoResult {
     pub status: TranscodeVideoStatus,
     pub provider: String,
     pub provider_version: String,
-    pub input_pre: TranscodeVideoObservedFacts,
-    pub input_post: TranscodeVideoObservedFacts,
-    pub output: TranscodeVideoObservedFacts,
+    pub input_pre: ObservedFileFacts,
+    pub input_post: ObservedFileFacts,
+    pub output: ObservedFileFacts,
     pub output_container: String,
     pub output_video_codec: String,
     pub output_width: u32,

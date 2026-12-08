@@ -232,7 +232,7 @@ fn vaapi_ffmpeg_stub(dir: &Path, encode_arm: &str, decode_arm: &str) -> PathBuf 
     let encoders = format!("{ALL_ENCODERS} V..... hevc_vaapi H.265/HEVC (VAAPI)\n");
     let body = format!(
         "#!/bin/sh\n\
-         for a in \"$@\"; do last=\"$a\"; done\n\
+         for a in \"$@\"; do [ \"$prev\" = -progress ] && progress=\"$a\"; prev=\"$a\"; last=\"$a\"; done\n\
          case \"$*\" in\n\
          \x20 *-version*) echo 'ffmpeg version 8.1.2' ;;\n\
          \x20 *-encoders*) cat <<'EOF'\n{encoders}EOF\n    ;;\n\
@@ -256,7 +256,8 @@ for AMD Radeon 8060S Graphics (radeonsi, strix_halo, ACO, DRM 3.64).' >&2 ;;\n\
 }
 
 #[cfg(unix)]
-const ENCODE_OK: &str = "printf 'hevcbits' > \"$last\"";
+const ENCODE_OK: &str = "if [ -n \"$progress\" ]; then echo frame=1 > \"$progress\"; exec sleep 30; fi; \
+     printf 'hevcbits' > \"$last\"";
 
 /// Builds a fake device tree whose readback matches, so any failure the test then
 /// observes comes from the probe rather than from identity.
@@ -450,6 +451,86 @@ fn vaapi_capacity_probe_failure_reports_diagnostic_uncertainty() {
     );
 }
 
+/// The capacity probe holds every session open and proves they were live together, so a
+/// declaration the (scripted) device sustains passes. Children block until released.
+#[cfg(unix)]
+#[test]
+fn vaapi_capacity_probe_passes_when_every_session_is_live_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.max_sessions = 3;
+    let ffmpeg = vaapi_ffmpeg_stub(temp.path(), ENCODE_OK, "exit 0");
+    let ffprobe = fake_ffprobe(temp.path());
+
+    preflight_with_vaapi(&ffmpeg, &ffprobe, &config).unwrap();
+}
+
+/// A session that was live but exited before the last one became live proves only
+/// sequential encodes. Session 2 reports its frame only after session 1's process is
+/// gone (reaped by the probe), so no instant has both live; the outcome is decided by
+/// process state, never by timing. The 10 s clock is a backstop that only a broken
+/// probe reaches.
+#[cfg(unix)]
+#[test]
+fn vaapi_capacity_probe_rejects_a_session_that_exits_before_the_last_is_live() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.max_sessions = 2;
+    config.clocks.capacity_clock = Duration::from_secs(10);
+    let ffmpeg = vaapi_ffmpeg_stub(
+        temp.path(),
+        "if [ -z \"$progress\" ]; then printf hevcbits > \"$last\"; exit 0; fi; \
+         pidfile=\"${progress%/*}/first.pid\"; \
+         case \"$progress\" in \
+         *session-0.progress) echo $$ > \"$pidfile\"; echo frame=1 > \"$progress\"; exit 0 ;; \
+         *) until [ -s \"$pidfile\" ]; do sleep 0.01; done; \
+            while kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; do sleep 0.01; done; \
+            echo frame=1 > \"$progress\"; exec sleep 30 ;; \
+         esac",
+        "exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("session 1 of 2 exited with"),
+        "the early exit must name the session that left: {error}"
+    );
+    assert!(
+        error.contains("VAAPI capacity probe for 2 concurrent")
+            && error.contains("cannot be attributed"),
+        "the diagnostic-uncertainty wording must survive: {error}"
+    );
+}
+
+/// A session that never reports a first frame before the capacity clock is named.
+#[cfg(unix)]
+#[test]
+fn vaapi_capacity_probe_names_a_session_that_never_becomes_live() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.max_sessions = 2;
+    config.clocks.capacity_clock = Duration::from_millis(300);
+    let ffmpeg = vaapi_ffmpeg_stub(
+        temp.path(),
+        &format!("case \"$progress\" in *session-1.progress) exec sleep 30 ;; esac; {ENCODE_OK}"),
+        "exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("2 of 2 never became live") && error.contains("exceeded"),
+        "the session without a first frame must be named: {error}"
+    );
+}
+
 /// Diagnostic 9a: a hung probe encode expires the per-probe clock and names the
 /// codec, so a wedged driver fails startup instead of leaving the worker pending
 /// (ADR 0052 §7).
@@ -494,7 +575,7 @@ fn vaapi_capacity_clock_expiry_names_the_declaration() {
         temp.path(),
         &format!(
             "counter=\"${{0%/*}}/encode-count\"; printf x >> \"$counter\"; \
-             if [ \"$(wc -c < \"$counter\")\" -gt 1 ]; then sleep 30; fi; \
+             if [ \"$(wc -c < \"$counter\")\" -gt 1 ]; then exec sleep 30; fi; \
              {ENCODE_OK}"
         ),
         "exit 0",

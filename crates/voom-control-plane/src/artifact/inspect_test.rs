@@ -13,7 +13,7 @@ use voom_store::repo::media::artifacts::{
 };
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_worker_protocol::{
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
 use crate::ControlPlane;
@@ -622,7 +622,7 @@ impl VerifyArtifactDispatcher for StaticDispatcher {
                 status: VerifyArtifactStatus::Verified,
                 provider: "test-dispatcher".to_owned(),
                 provider_version: "test".to_owned(),
-                observed: VerifyArtifactObservedFacts {
+                observed: ObservedFileFacts {
                     size_bytes: u64::try_from(bytes.len()).unwrap(),
                     content_hash: blake3_checksum(bytes),
                     modified_at: None,

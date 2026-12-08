@@ -4,6 +4,8 @@ use std::path::{Component, Path};
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
+use super::probe_file::ObservedFileFacts;
+
 pub const TRANSCODE_AUDIO_CONTAINER: &str = "mkv";
 pub const TRANSCODE_AUDIO_CODEC_AAC: &str = "aac";
 pub const TRANSCODE_AUDIO_CODEC_OPUS: &str = "opus";
@@ -72,17 +74,6 @@ pub struct AudioExpectedFacts {
     pub size_bytes: u64,
     pub content_hash: String,
     pub modified_at: Option<String>,
-    pub local_file_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AudioObservedFacts {
-    pub size_bytes: u64,
-    pub content_hash: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub modified_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_file_key: Option<String>,
 }
 
@@ -206,9 +197,9 @@ pub struct TranscodeAudioResult {
     pub status: TranscodeAudioStatus,
     pub provider: String,
     pub provider_version: String,
-    pub input_pre: AudioObservedFacts,
-    pub input_post: AudioObservedFacts,
-    pub output: AudioObservedFacts,
+    pub input_pre: ObservedFileFacts,
+    pub input_post: ObservedFileFacts,
+    pub output: ObservedFileFacts,
     pub output_container: String,
     pub selected_snapshot_stream_ids: Vec<String>,
     pub output_audio_codecs: Vec<String>,
@@ -268,7 +259,7 @@ pub struct ExtractAudioOutputResult {
     pub output_id: String,
     pub selection: AudioStreamRef,
     pub path: String,
-    pub output: AudioObservedFacts,
+    pub output: ObservedFileFacts,
     pub output_container: String,
     pub output_audio_codec: String,
     pub output_language: Option<String>,
@@ -281,9 +272,9 @@ pub struct ExtractAudioResult {
     pub status: ExtractAudioStatus,
     pub provider: String,
     pub provider_version: String,
-    pub input_pre: AudioObservedFacts,
-    pub input_post: AudioObservedFacts,
-    pub output: AudioObservedFacts,
+    pub input_pre: ObservedFileFacts,
+    pub input_post: ObservedFileFacts,
+    pub output: ObservedFileFacts,
     pub output_container: String,
     pub output_audio_codec: String,
     pub selected_snapshot_stream_id: String,

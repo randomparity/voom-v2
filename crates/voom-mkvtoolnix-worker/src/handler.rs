@@ -8,8 +8,8 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId};
 use voom_worker_protocol::{
-    OperationDispatch, OperationFuture, OperationHandler, OperationKind, OperationRequest,
-    OperationResponse, ProgressFrame, ProtocolError, RemuxExpectedFacts, RemuxObservedFacts,
+    ObservedFileFacts, OperationDispatch, OperationFuture, OperationHandler, OperationKind,
+    OperationRequest, OperationResponse, ProgressFrame, ProtocolError, RemuxExpectedFacts,
     RemuxRequest, RemuxResult, RemuxStatus, RemuxStreamRef, RemuxTrackGroup,
 };
 
@@ -414,7 +414,7 @@ fn canonical_existing_dir_no_symlink(path: &Path) -> Result<PathBuf, MkvtoolnixW
 
 fn verify_expected_facts(
     stage: &str,
-    observed: &RemuxObservedFacts,
+    observed: &ObservedFileFacts,
     expected: &RemuxExpectedFacts,
 ) -> Result<(), MkvtoolnixWorkerError> {
     if observed.size_bytes == expected.size_bytes && observed.content_hash == expected.content_hash
@@ -441,8 +441,8 @@ fn verify_expected_facts(
 
 fn verify_observed_match(
     stage: &str,
-    before: &RemuxObservedFacts,
-    after: &RemuxObservedFacts,
+    before: &ObservedFileFacts,
+    after: &ObservedFileFacts,
 ) -> Result<(), MkvtoolnixWorkerError> {
     if before.size_bytes == after.size_bytes && before.content_hash == after.content_hash {
         Ok(())

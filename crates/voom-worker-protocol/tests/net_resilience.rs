@@ -5,7 +5,7 @@
 )]
 //! Network-resilience scenarios: inject real TCP faults with Toxiproxy between a
 //! live `HttpServer` and `HttpClient`, and assert the client's timeout/error
-//! contract. See docs/superpowers/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md
+//! contract. See docs/workflow/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md
 //! and docs/adr/0033. These tests are `#[ignore]`d because they require an
 //! external `toxiproxy-server`; run them with `just net-resilience`.
 

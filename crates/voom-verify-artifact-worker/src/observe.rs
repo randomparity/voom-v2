@@ -4,7 +4,7 @@ use std::path::Path;
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
 use voom_core::format_iso8601;
-use voom_worker_protocol::VerifyArtifactObservedFacts;
+use voom_worker_protocol::ObservedFileFacts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObserveError {
@@ -27,7 +27,7 @@ impl Display for ObserveError {
 
 impl std::error::Error for ObserveError {}
 
-pub async fn observe_file_facts(path: &Path) -> Result<VerifyArtifactObservedFacts, ObserveError> {
+pub async fn observe_file_facts(path: &Path) -> Result<ObservedFileFacts, ObserveError> {
     let path_metadata = tokio::fs::symlink_metadata(path)
         .await
         .map_err(|err| artifact_unavailable(path, err))?;
@@ -66,7 +66,7 @@ pub async fn observe_file_facts(path: &Path) -> Result<VerifyArtifactObservedFac
         ));
     }
 
-    Ok(VerifyArtifactObservedFacts {
+    Ok(ObservedFileFacts {
         size_bytes: metadata.len(),
         content_hash: format!("blake3:{}", hasher.finalize().to_hex()),
         modified_at: modified_at(&metadata),

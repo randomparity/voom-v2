@@ -51,7 +51,7 @@ Two architectural facts decide the direction rather than the symptom:
 or by dropping it for strict exact-match.
 
 Design doc:
-[`docs/superpowers/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md`](../superpowers/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md).
+[`docs/workflow/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md`](../workflow/specs/2026-06-11-issue-231-worker-protocol-version-contract-design.md).
 
 ## Decision
 
