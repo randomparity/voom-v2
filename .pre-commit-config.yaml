@@ -63,7 +63,7 @@ repos:
         entry: just check-paused-time-db-selftest
         language: system
         pass_filenames: false
-        files: '\.rs$'
+        files: '^(scripts/check-paused-time-db.*\.sh|justfile)$'
 
       - id: check-control-plane-sql-boundary
         name: just check-control-plane-sql-boundary
@@ -94,8 +94,7 @@ repos:
         entry: just check-check-constraint-bypass-selftest
         language: system
         pass_filenames: false
-        files: "^(crates/.*\\.rs|\
-          scripts/check-check-constraint-bypass.*\\.sh|justfile)$"
+        files: '^(scripts/check-check-constraint-bypass.*\.sh|justfile)$'
 
       - id: check-payload-deny-unknown
         name: just check-payload-deny-unknown
@@ -109,7 +108,7 @@ repos:
         entry: just check-payload-deny-unknown-selftest
         language: system
         pass_filenames: false
-        files: '\.rs$'
+        files: '^(scripts/check-payload-deny-unknown.*\.sh|justfile)$'
 
       - id: check-transaction-openers
         name: just check-transaction-openers
@@ -123,8 +122,7 @@ repos:
         entry: just check-transaction-openers-selftest
         language: system
         pass_filenames: false
-        files: "^(crates/.*\\.rs|\
-          scripts/check-transaction-openers.*\\.sh|justfile)$"
+        files: '^(scripts/check-transaction-openers.*\.sh|justfile)$'
 
       - id: check-adr-index
         name: just check-adr-index

@@ -509,26 +509,61 @@ async fn primary_audio_compatibility_executes_on_owner() {
     fixture.shutdown().await;
 }
 
+// Each group starts its own fixtures (database, API server and owner agent),
+// so libtest runs the groups in parallel on separate threads and runtimes.
+
 #[tokio::test]
-async fn compatibility_generated_target_matrix() {
-    for (channels, layout, expected_layout) in [
-        (1, "mono", "mono"),
-        (2, "stereo", "stereo"),
+async fn compatibility_generated_target_mono_and_stereo() {
+    verify_generated_targets(&[(1, "mono", "mono"), (2, "stereo", "stereo")]).await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_three_channel() {
+    verify_generated_targets(&[
         (3, "2.1", "2.1"),
         (3, "3.0", "3.0"),
         (3, "3.0(back)", "3.0(back)"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_four_channel() {
+    verify_generated_targets(&[
         (4, "3.1", "3.1"),
         (4, "4.0", "4.0"),
-        (4, "quad", "quad(side)"),
-        (4, "quad(side)", "quad(side)"),
         (4, "4 channels (FL+FR+LFE+BC)", "4 channels (FL+FR+LFE+BC)"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_quad() {
+    verify_generated_targets(&[(4, "quad", "quad(side)"), (4, "quad(side)", "quad(side)")]).await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_five_channel() {
+    verify_generated_targets(&[
         (5, "4.1", "4.1"),
         (5, "5.0", "5.0(side)"),
         (5, "5.0(side)", "5.0(side)"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_six_and_eight_channel() {
+    verify_generated_targets(&[
         (6, "5.1", "5.1(side)"),
         (6, "5.1(side)", "5.1(side)"),
         (8, "7.1", "5.1(side)"),
-    ] {
+    ])
+    .await;
+}
+
+async fn verify_generated_targets(cases: &[(u32, &str, &str)]) {
+    for &(channels, layout, expected_layout) in cases {
         let tracks = [media::AudioFixtureTrack {
             title: "Source",
             language: None,
@@ -575,9 +610,9 @@ async fn compatibility_generated_target_matrix() {
         }
         fixture.shutdown().await;
     }
-    compatible_originals_do_not_encode().await;
 }
 
+#[tokio::test]
 async fn compatible_originals_do_not_encode() {
     for (codec, channels, layout) in [
         ("aac", 1, "mono"),
