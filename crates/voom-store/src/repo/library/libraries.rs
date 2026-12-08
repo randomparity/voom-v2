@@ -1,5 +1,6 @@
 //! Library rows: a `library` groups roots and default policy intent.
 
+use crate::StorePool;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 use time::OffsetDateTime;
@@ -74,7 +75,8 @@ impl SqliteLibraryRepo {
         now: OffsetDateTime,
     ) -> Result<Library, VoomError> {
         let timestamp = iso8601(now)?;
-        let mut tx = begin_write_first(&self.pool, "library: create_library").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "library: create_library").await?;
         let res = sqlx::query(
             "INSERT INTO libraries \
              (slug, display_name, media_kind, description, enabled, created_at, updated_at) \
@@ -87,7 +89,7 @@ impl SqliteLibraryRepo {
         .bind(i64::from(input.enabled))
         .bind(&timestamp)
         .bind(&timestamp)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| library_insert_error(&input.slug, e))?;
         commit(tx).await?;
@@ -165,7 +167,8 @@ impl SqliteLibraryRepo {
         now: OffsetDateTime,
     ) -> Result<Library, VoomError> {
         let timestamp = iso8601(now)?;
-        let mut tx = begin_write_first(&self.pool, "library: update_library").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "library: update_library").await?;
         let res = sqlx::query(
             "UPDATE libraries SET \
                  display_name = COALESCE(?, display_name), \
@@ -182,7 +185,7 @@ impl SqliteLibraryRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| VoomError::database_context("libraries update", e))?;
         if res.rows_affected() == 0 {
@@ -205,7 +208,8 @@ impl SqliteLibraryRepo {
         now: OffsetDateTime,
     ) -> Result<Library, VoomError> {
         let timestamp = iso8601(now)?;
-        let mut tx = begin_write_first(&self.pool, "library: set_library_enabled").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "library: set_library_enabled").await?;
         let res = sqlx::query("UPDATE libraries SET enabled = ?, updated_at = ? WHERE id = ?")
             .bind(i64::from(enabled))
             .bind(&timestamp)
@@ -213,7 +217,7 @@ impl SqliteLibraryRepo {
                 id.0,
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|e| VoomError::database_context("libraries set_enabled", e))?;
         if res.rows_affected() == 0 {
@@ -238,7 +242,11 @@ impl SqliteLibraryRepo {
         now: OffsetDateTime,
     ) -> Result<Library, VoomError> {
         let timestamp = iso8601(now)?;
-        let mut tx = begin_write_first(&self.pool, "library: set_default_scoring_profile").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "library: set_default_scoring_profile",
+        )
+        .await?;
         let res = sqlx::query(
             "UPDATE libraries SET default_scoring_profile_name = ?, updated_at = ? WHERE id = ?",
         )
@@ -248,7 +256,7 @@ impl SqliteLibraryRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| VoomError::database_context("libraries set_default_scoring_profile", e))?;
         if res.rows_affected() == 0 {
@@ -266,12 +274,13 @@ impl SqliteLibraryRepo {
     /// # Errors
     /// Propagates database errors.
     pub async fn delete_library(&self, id: LibraryId) -> Result<bool, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "library: delete_library").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "library: delete_library").await?;
         let id_value = i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0)))?;
         let has_durable_roots: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM library_roots WHERE library_id = ?)")
                 .bind(id_value)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(|error| {
                     VoomError::database_context("libraries delete root check", error)
@@ -283,7 +292,7 @@ impl SqliteLibraryRepo {
         }
         let res = sqlx::query("DELETE FROM libraries WHERE id = ?")
             .bind(id_value)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|e| {
                 if matches!(&e, sqlx::Error::Database(inner) if inner.is_foreign_key_violation()) {

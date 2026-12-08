@@ -2,8 +2,8 @@
 //! signalled here; the fallback poll picks it up.
 
 use std::{sync::Arc, time::Duration};
+use voom_store::StoreTx;
 
-use sqlx::{Sqlite, Transaction};
 use tokio::sync::watch;
 use voom_core::VoomError;
 
@@ -57,10 +57,7 @@ pub(crate) async fn next_check(rx: &mut watch::Receiver<()>, fallback: Duration)
 
 impl ControlPlane {
     /// Commit an outermost transaction, then wake publication waiters.
-    pub(crate) async fn commit_and_wake(
-        &self,
-        tx: Transaction<'_, Sqlite>,
-    ) -> Result<(), VoomError> {
+    pub(crate) async fn commit_and_wake(&self, tx: StoreTx<'_>) -> Result<(), VoomError> {
         crate::cases::commit_tx(tx).await?;
         self.publication_wake.notify();
         Ok(())

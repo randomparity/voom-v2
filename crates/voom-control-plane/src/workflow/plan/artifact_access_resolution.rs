@@ -2,11 +2,11 @@
 //! methods from voom-store, enforcing single common owner and stable locator-free
 //! error evidence.
 
-use sqlx::SqliteConnection;
 use voom_core::{
     artifact_access_declaration::{ArtifactAccessDeclaration, ArtifactAccessTarget},
     ids::{ArtifactHandleId, FileLocationId, StorageRootId},
 };
+use voom_store::StoreConn;
 use voom_store::repo::execution::artifact_access_resolution::{
     AccessResolutionError as RepoAccessResolutionError, ResolvedLocation, ResolvedRoot,
     resolve_active_incarnation, resolve_file_location, resolve_storage_root,
@@ -254,7 +254,7 @@ fn fold_common_owner(
 /// - References have different owner nodes
 /// - Database errors occur during resolution
 pub async fn resolve_artifact_access(
-    executor: &mut SqliteConnection,
+    executor: &mut StoreConn<'_>,
     declaration: &ArtifactAccessDeclaration,
 ) -> Result<AccessResolution, ResolutionFailure> {
     let mut common_owner: Option<i64> = None;
@@ -276,9 +276,10 @@ pub async fn resolve_artifact_access(
         };
         match &entry.target {
             ArtifactAccessTarget::StorageRoot(root_access) => {
-                let resolved = resolve_storage_root(&mut *executor, root_access.storage_root_id)
-                    .await
-                    .map_err(fail_store)?;
+                let resolved =
+                    resolve_storage_root(executor.as_raw_mut(), root_access.storage_root_id)
+                        .await
+                        .map_err(fail_store)?;
 
                 common_owner = Some(
                     fold_common_owner(common_owner, resolved.owner_node_id).map_err(fail_fold)?,
@@ -288,7 +289,7 @@ pub async fn resolve_artifact_access(
             }
             ArtifactAccessTarget::FileLocation(location_access) => {
                 let resolved = resolve_file_location(
-                    &mut *executor,
+                    executor.as_raw_mut(),
                     location_access.file_location_id,
                     location_access.storage_root_id,
                 )
@@ -304,7 +305,7 @@ pub async fn resolve_artifact_access(
             ArtifactAccessTarget::ExistingArtifact(artifact_access) => {
                 // Verify artifact exists by checking its location
                 let location = resolve_file_location(
-                    &mut *executor,
+                    executor.as_raw_mut(),
                     artifact_access.file_location_id,
                     artifact_access.storage_root_id,
                 )
@@ -324,10 +325,12 @@ pub async fn resolve_artifact_access(
             }
             ArtifactAccessTarget::PlannedArtifact(artifact_access) => {
                 // Planned artifacts resolve only through their target root
-                let root_resolved =
-                    resolve_storage_root(&mut *executor, artifact_access.target_storage_root_id)
-                        .await
-                        .map_err(fail_store)?;
+                let root_resolved = resolve_storage_root(
+                    executor.as_raw_mut(),
+                    artifact_access.target_storage_root_id,
+                )
+                .await
+                .map_err(fail_store)?;
 
                 let owner = root_resolved.owner_node_id;
 
@@ -353,7 +356,7 @@ pub async fn resolve_artifact_access(
         error: AccessResolutionError::DatabaseError("declaration is empty".to_string()),
     })?;
 
-    let owner_incarnation_id = resolve_active_incarnation(&mut *executor, owner_node_id)
+    let owner_incarnation_id = resolve_active_incarnation(executor.as_raw_mut(), owner_node_id)
         .await
         .map_err(|error| ResolutionFailure {
             target: declaration.entries()[0].target.clone(),

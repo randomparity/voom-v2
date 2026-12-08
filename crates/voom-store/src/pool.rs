@@ -95,6 +95,42 @@ async fn connect_inner(url: &str, create: bool) -> Result<SqlitePool, VoomError>
         })
 }
 
+/// Opaque handle to the `SQLite` pool. It is the argument type of the named
+/// transaction openers in [`crate::tx`] (ADR 0157).
+///
+/// Repositories and callers still hold the raw pool until the migration steps
+/// that follow issue #1044; [`StorePool::wrap`] bridges them.
+#[derive(Clone, Debug)]
+pub struct StorePool(SqlitePool);
+
+impl StorePool {
+    /// Wrap a raw pool by cloning its shared handle.
+    ///
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019 once repositories hold `StorePool`.
+    #[must_use]
+    pub fn wrap(pool: &SqlitePool) -> Self {
+        Self(pool.clone())
+    }
+
+    /// Borrow the raw pool.
+    ///
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019.
+    #[must_use]
+    pub fn as_raw(&self) -> &SqlitePool {
+        &self.0
+    }
+}
+
+impl From<SqlitePool> for StorePool {
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019.
+    fn from(pool: SqlitePool) -> Self {
+        Self(pool)
+    }
+}
+
 /// Extract the filesystem path from a `sqlite:` URL and create any missing
 /// parent directories. Accepts `sqlite:///abs/path`, `sqlite://relative/path`,
 /// `sqlite:/abs/path`, and bare `path` forms.

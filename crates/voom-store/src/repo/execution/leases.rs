@@ -1,5 +1,6 @@
 //! `SqliteLeaseRepo` — worker-execution lease lifecycle.
 
+use crate::StorePool;
 use rand::RngCore;
 use serde_json::Value as JsonValue;
 use sqlx::{Acquire, Row, SqlitePool};
@@ -516,7 +517,7 @@ impl SqliteLeaseRepo {
     /// Returns the errors documented by [`Self::acquire_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn acquire(&self, input: NewLease) -> Result<Lease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "leases: acquire").await?;
+        let mut tx = begin_read_then_write(&StorePool::wrap(&self.pool), "leases: acquire").await?;
         let out = self.acquire_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -604,7 +605,7 @@ impl SqliteLeaseRepo {
         ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "leases: heartbeat").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "leases: heartbeat").await?;
         let out = self.heartbeat_in_tx(&mut tx, lease_id, ttl, now).await?;
         tx.commit()
             .await
@@ -696,7 +697,7 @@ impl SqliteLeaseRepo {
         result: JsonValue,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "leases: release").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "leases: release").await?;
         let out = self.release_in_tx(&mut tx, lease_id, result, now).await?;
         tx.commit()
             .await
@@ -823,7 +824,7 @@ impl SqliteLeaseRepo {
         now: OffsetDateTime,
         rng: &mut (dyn RngCore + Send),
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "leases: fail").await?;
+        let mut tx = begin_read_then_write(&StorePool::wrap(&self.pool), "leases: fail").await?;
         let out = self.fail_in_tx(&mut tx, lease_id, class, now, rng).await?;
         tx.commit()
             .await
@@ -885,7 +886,8 @@ impl SqliteLeaseRepo {
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn expire_due(&self, now: OffsetDateTime) -> Result<ExpireReport, VoomError> {
         // `expire_due_in_tx` scans candidates before it updates them.
-        let mut tx = begin_read_then_write(&self.pool, "leases: expire_due").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "leases: expire_due").await?;
         let out = self.expire_due_in_tx(&mut tx, now).await?;
         tx.commit()
             .await
@@ -1007,7 +1009,8 @@ impl SqliteLeaseRepo {
         also_requeue: bool,
         now: OffsetDateTime,
     ) -> Result<ForceReleaseOutcome, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "leases: force_release").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "leases: force_release").await?;
         let out = self
             .force_release_in_tx(&mut tx, lease_id, also_requeue, now)
             .await?;
@@ -1059,7 +1062,8 @@ impl SqliteLeaseRepo {
         lease_id: LeaseId,
         worker_id: WorkerId,
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "leases: get_held_for_worker").await?;
+        let mut tx =
+            begin_read_only(&StorePool::wrap(&self.pool), "leases: get_held_for_worker").await?;
         let out = self
             .get_held_for_worker_in_tx(&mut tx, lease_id, worker_id)
             .await?;

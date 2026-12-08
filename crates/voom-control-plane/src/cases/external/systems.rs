@@ -13,6 +13,7 @@ use voom_events::payload::{
     ExternalSystemRegisteredPayload, ExternalSystemUnlinkedPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::StorePool;
 use voom_store::repo::external::links::{ExternalSystemLink, NewExternalLink};
 use voom_store::repo::external::path_mappings::{
     ExternalPathMapping, NewExternalPathMapping, PathMappingUpdate,
@@ -37,7 +38,11 @@ impl ControlPlane {
         input: NewExternalSystem,
     ) -> Result<ExternalSystem, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "systems: register_external_system").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "systems: register_external_system",
+        )
+        .await?;
         let system = self
             .external_systems
             .register_in_tx(&mut tx, input, now)
@@ -96,8 +101,11 @@ impl ControlPlane {
             .ok_or_else(|| VoomError::NotFound(format!("external system id={id} not found")))?;
         let probed = self.probe_health(&system).await?;
         let now = self.clock().now();
-        let mut tx =
-            begin_read_then_write(&self.pool, "systems: health_check_external_system").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "systems: health_check_external_system",
+        )
+        .await?;
         let updated = self
             .record_probed_health_in_tx(&mut tx, id, probed, now)
             .await?;
@@ -250,7 +258,8 @@ impl ControlPlane {
         input: NewExternalLink,
     ) -> Result<ExternalSystemLink, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "systems: link_external_ref").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "systems: link_external_ref").await?;
         let link = self
             .external_systems
             .record_link_in_tx(&mut tx, input, now)
@@ -284,7 +293,8 @@ impl ControlPlane {
         id: ExternalSystemLinkId,
     ) -> Result<Option<ExternalSystemLink>, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "systems: unlink_external_ref").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "systems: unlink_external_ref").await?;
         let Some(link) = self
             .external_systems
             .retire_link_in_tx(&mut tx, id, now)

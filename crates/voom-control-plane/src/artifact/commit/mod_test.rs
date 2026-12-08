@@ -1,6 +1,7 @@
 use super::*;
 
 use std::path::{Path, PathBuf};
+use voom_store::StorePool;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -680,9 +681,12 @@ async fn abort_commit_releases_retired_source_and_inactive_root_attempts() {
             b"source bytes"
         );
         assert!(!prepared.finalize.target_path.exists());
-        let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "abort assertion")
-            .await
-            .unwrap();
+        let mut tx = voom_store::tx::begin_read_only(
+            &StorePool::wrap(cp.pool_for_test()),
+            "abort assertion",
+        )
+        .await
+        .unwrap();
         assert!(
             cp.artifact_commit_intents
                 .list_open_for_roots_in_tx(&mut tx, node.node_id)
@@ -746,9 +750,10 @@ async fn abort_commit_rejects_wrong_handle_receipts_and_stale_generation() {
         record_state(&cp, successor.commit_record_id).await,
         "pending"
     );
-    let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "abort successor")
-        .await
-        .unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_only(&StorePool::wrap(cp.pool_for_test()), "abort successor")
+            .await
+            .unwrap();
     let intent = cp
         .artifact_commit_intents
         .get_by_commit_record_in_tx(&mut tx, successor.commit_record_id)
@@ -887,7 +892,7 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
         let (id, epoch) = prepared.finalize.staging_file_location.unwrap();
         let observed_at = intent.requested_at + time::Duration::seconds(1);
         let mut tx = voom_store::tx::begin_read_then_write(
-            cp.pool_for_test(),
+            &StorePool::wrap(cp.pool_for_test()),
             "retirement observation fixture",
         )
         .await
@@ -931,7 +936,7 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
                         .unwrap(),
                 )
                 .bind(i64::try_from(id.0).unwrap())
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .unwrap();
         }
@@ -963,10 +968,12 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
             .require_intent(prepared.intent_id)
             .await
             .unwrap();
-        let mut tx =
-            voom_store::tx::begin_read_then_write(cp.pool_for_test(), "live replacement fixture")
-                .await
-                .unwrap();
+        let mut tx = voom_store::tx::begin_read_then_write(
+            &StorePool::wrap(cp.pool_for_test()),
+            "live replacement fixture",
+        )
+        .await
+        .unwrap();
         let original = cp
             .identity
             .get_file_location_in_tx(&mut tx, id)
@@ -1055,10 +1062,12 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
         } else {
             None
         };
-        let mut tx =
-            voom_store::tx::begin_write_first(cp.pool_for_test(), "retire staging fixture")
-                .await
-                .unwrap();
+        let mut tx = voom_store::tx::begin_write_first(
+            &StorePool::wrap(cp.pool_for_test()),
+            "retire staging fixture",
+        )
+        .await
+        .unwrap();
         let retired = cp
             .identity
             .retire_file_location_in_tx(&mut tx, id, cp.clock().now(), epoch)
@@ -1611,9 +1620,12 @@ async fn authorize_refusal_keeps_extraction_members_for_group_abandonment() {
 
     // Settlement is driven directly: a genuine member carries owner evidence
     // the authorization guard would otherwise demand first.
-    let mut tx = voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: group drift")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: group drift",
+    )
+    .await
+    .unwrap();
     super::intent::settle_pending_on_drift_in_tx(&cp, &mut tx, &input, cp.clock().now(), &refusal)
         .await
         .unwrap();
@@ -2429,9 +2441,12 @@ async fn successor_expected_facts(
     cp: &ControlPlane,
     record_id: ArtifactCommitRecordId,
 ) -> (u64, String) {
-    let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "test: successor facts")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_only(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: successor facts",
+    )
+    .await
+    .unwrap();
     let intent = cp
         .artifact_commit_intents
         .get_by_commit_record_in_tx(&mut tx, record_id)
@@ -2681,10 +2696,12 @@ async fn mark_pending_committed(
     staged: &VerifiedStage,
     target_path: &str,
 ) {
-    let mut tx =
-        voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: mark pending committed")
-            .await
-            .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: mark pending committed",
+    )
+    .await
+    .unwrap();
     let source = cp
         .identity()
         .get_file_version_in_tx(&mut tx, staged.source_file_version_id)
@@ -3267,9 +3284,10 @@ async fn abort_commit_rejects_a_retired_predecessor_substituted_for_live_staging
     let predecessor = prepare_for_abort(&cp, &staged, dir.path()).await;
     let retired_id = predecessor.finalize.staging_file_location.unwrap().0;
     let successor = cp.recover_commit(staged.artifact_handle_id).await.unwrap();
-    let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "successor fixture")
-        .await
-        .unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_only(&StorePool::wrap(cp.pool_for_test()), "successor fixture")
+            .await
+            .unwrap();
     let intent = cp
         .artifact_commit_intents
         .get_by_commit_record_in_tx(&mut tx, successor.commit_record_id)
@@ -3544,9 +3562,12 @@ async fn drift_settlement_returns_the_staged_synthesis_producer_to_a_fresh_gener
     let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
     let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
     bind_synthesis_producer(&cp, &staged, &prepared).await;
-    let mut tx = voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: drift synthesis")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: drift synthesis",
+    )
+    .await
+    .unwrap();
     let intent = cp
         .artifact_commit_intents
         .require_intent_in_tx(&mut tx, prepared.intent_id)
@@ -3725,9 +3746,12 @@ async fn set_receipt(cp: &ControlPlane, intent: ArtifactCommitIntentId, column: 
 /// Move both authorized members and the operation into receiptless group recovery,
 /// as `recover_extraction_group` does for an unresolved member.
 async fn mark_group_recovery_required(cp: &ControlPlane, group: &StrandedGroup) {
-    let mut tx = voom_store::tx::begin_write_first(cp.pool_for_test(), "test: group recovery")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_write_first(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: group recovery",
+    )
+    .await
+    .unwrap();
     for member in &group.prepared {
         cp.artifact_commit_intents
             .mark_recovery_required_in_tx(&mut tx, member.intent_id, OffsetDateTime::UNIX_EPOCH)
@@ -3979,7 +4003,7 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
                 // The node stopped after `applying`; recovery marked the intent and the
                 // owner's latest re-observation found the target occupied or a temp sibling.
                 node_report_applying(&cp, &node, member).await.unwrap();
-                let mut tx = voom_store::tx::begin_write_first(cp.pool_for_test(), "test: rr")
+                let mut tx = voom_store::tx::begin_write_first(&StorePool::wrap(cp.pool_for_test()), "test: rr")
                     .await
                     .unwrap();
                 cp.artifact_commit_intents

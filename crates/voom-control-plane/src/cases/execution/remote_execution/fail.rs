@@ -2,6 +2,7 @@
 
 use sqlx::{Sqlite, Transaction};
 use voom_core::VoomError;
+use voom_store::StorePool;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 use voom_store::repo::media::artifact_access_plans::ArtifactAccessPlanStatus;
 
@@ -24,7 +25,8 @@ impl ControlPlane {
     ) -> Result<RemoteFailOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_lease_fail(input.lease_id);
-        let mut tx = begin_read_then_write(&self.pool, "fail: remote_fail").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "fail: remote_fail").await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,

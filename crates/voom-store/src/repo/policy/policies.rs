@@ -1,3 +1,4 @@
+use crate::StorePool;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -84,15 +85,18 @@ impl SqlitePolicyRepo {
             .display_name
             .unwrap_or_else(|| compiled.policy.policy_name.clone());
 
-        let mut tx =
-            begin_write_first(&self.pool, "policies: create_document_with_version").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "policies: create_document_with_version",
+        )
+        .await?;
         let document_res = sqlx::query(
             "INSERT INTO policy_documents (slug, display_name, created_at) VALUES (?, ?, ?)",
         )
         .bind(&draft.slug)
         .bind(&display_name)
         .bind(&created_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| {
             if is_unique_violation(&e) {
@@ -171,7 +175,8 @@ impl SqlitePolicyRepo {
         let compiled_json_text = serialize_json(&compiled_json, "policy_versions.compiled_json")?;
         let created_at = iso8601(created_at)?;
 
-        let mut tx = begin_read_then_write(&self.pool, "policies: add_version").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "policies: add_version").await?;
         if let Some(existing) =
             get_version_by_document_and_hash_in_tx(&mut tx, document_id, &source_hash).await?
         {

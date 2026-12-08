@@ -1,6 +1,7 @@
 //! Remote lease acquire: scoring, capacity recheck, decision and plan building.
 
 use std::collections::HashMap;
+use voom_store::{StoreConn, StorePool, StoreTx};
 
 use crate::ControlPlane;
 use crate::cases::commit_tx;
@@ -57,7 +58,8 @@ impl ControlPlane {
         input: RemoteAcquireInput,
     ) -> Result<RemoteAcquireOutcome, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(&self.pool, "acquire: remote_acquire").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "acquire: remote_acquire").await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -712,7 +714,7 @@ async fn resolve_ticket_owner_locality_in_tx(
     let node = i64::try_from(node_id.0)
         .map_err(|_| VoomError::Internal("acquiring node id exceeds i64".to_owned()))?;
 
-    match resolve_artifact_access(tx, &declaration).await {
+    match resolve_artifact_access(&mut StoreConn::from_raw(tx), &declaration).await {
         Ok(resolution) if resolution.owner_node_id == node => {
             Ok(TicketLocality::OwnerLocal(declaration, resolution))
         }
@@ -1555,7 +1557,7 @@ impl ControlPlane {
     /// surviving copy of the original outcome (ADR 0073).
     pub(super) async fn finish_acquire_replay_in_tx(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         input: &RemoteAcquireInput,
         replay: RemoteMutationReplay,
     ) -> Result<RemoteAcquireOutcome, VoomError> {

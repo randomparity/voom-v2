@@ -1,6 +1,7 @@
 //! Atomic remote-node incarnation activation and deactivation.
 
 use std::collections::BTreeSet;
+use voom_store::StorePool;
 
 use serde_json::json;
 use sqlx::{Sqlite, Transaction};
@@ -48,7 +49,9 @@ impl ControlPlane {
         validate_manifest(&input.workers)?;
         validate_root_proofs(&input.storage_roots)?;
         let route_key = super::route_node_activate(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "activation: remote_activate").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "activation: remote_activate")
+                .await?;
         let now = self.clock().now();
         let auth = self
             .verify_remote_node_token_in_tx(&mut tx, input.node_id, &input.token)
@@ -146,7 +149,11 @@ impl ControlPlane {
         let status = deactivation_status(input.reason)?;
         let now = self.clock().now();
         let route_key = super::route_node_deactivate(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "activation: remote_deactivate").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "activation: remote_deactivate",
+        )
+        .await?;
         self.verify_remote_node_token_in_tx(&mut tx, input.node_id, &input.token)
             .await?;
         match self
@@ -225,8 +232,11 @@ impl ControlPlane {
         node_id: voom_core::NodeId,
         cutoff: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "activation: prune_node_activation_history").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "activation: prune_node_activation_history",
+        )
+        .await?;
         let quota_floor = self.clock().now() - ACTIVATION_WINDOW;
         let effective_cutoff = cutoff.min(quota_floor);
         let candidates = self

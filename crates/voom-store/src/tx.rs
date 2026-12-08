@@ -22,24 +22,154 @@
 //! lock and the worker's rendezvous acknowledgement already rolls back a cancelled
 //! open. See [ADR 0087].
 //!
+//! The openers return [`StoreTx`] and take [`StorePool`](crate::StorePool), the opaque
+//! boundary types of [ADR 0157]; the raw `sqlx` types remain reachable only through the
+//! items documented `# Transitional`.
+//!
+//! [ADR 0157]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0157-store-pool-and-tx-boundary-types.md
 //! [ADR 0083]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0083-read-then-write-transactions-begin-immediate.md
 //! [ADR 0086]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0086-transaction-openers-are-named-helpers.md
 //! [ADR 0087]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0087-cancellation-safe-begin-immediate.md
 
-use sqlx::{Acquire, Sqlite, SqlitePool, Transaction};
+use std::ops::{Deref, DerefMut};
+
+use sqlx::{Acquire, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use tokio::sync::oneshot;
 use tracing::Instrument;
 use voom_core::VoomError;
+
+use crate::StorePool;
+
+/// Opaque transaction handle returned by the named openers (ADR 0157).
+///
+/// Dropping it without [`StoreTx::commit`] rolls the transaction back.
+#[derive(Debug)]
+pub struct StoreTx<'a>(Transaction<'a, Sqlite>);
+
+/// Commit or rollback failure of a [`StoreTx`].
+///
+/// It displays as the underlying driver error, and converts into the boxed source of
+/// [`VoomError::database_context`] as that same driver error, so the rendered message and the
+/// downcastable source are those of an unwrapped commit. It deliberately does not implement
+/// [`std::error::Error`]: that would conflict with the `From` impl below.
+#[derive(Debug)]
+pub struct StoreTxError(sqlx::Error);
+
+impl StoreTxError {
+    /// Borrow the driver error.
+    ///
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019.
+    #[must_use]
+    pub fn as_raw(&self) -> &sqlx::Error {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for StoreTxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<StoreTxError> for Box<dyn std::error::Error + Send + Sync + 'static> {
+    fn from(error: StoreTxError) -> Self {
+        Box::new(error.0)
+    }
+}
+
+/// Opaque borrowed connection handle for helpers that run several statements on one
+/// connection (ADR 0157).
+#[derive(Debug)]
+pub struct StoreConn<'c>(&'c mut SqliteConnection);
+
+impl<'c> StoreConn<'c> {
+    /// Wrap a raw connection.
+    ///
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019.
+    pub fn from_raw(conn: &'c mut SqliteConnection) -> Self {
+        Self(conn)
+    }
+
+    /// Borrow the raw connection.
+    ///
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019.
+    pub fn as_raw_mut(&mut self) -> &mut SqliteConnection {
+        self.0
+    }
+}
+
+impl<'a> StoreTx<'a> {
+    /// Commit the transaction.
+    ///
+    /// # Errors
+    /// Returns the driver's commit failure.
+    pub async fn commit(self) -> Result<(), StoreTxError> {
+        self.0.commit().await.map_err(StoreTxError)
+    }
+
+    /// Roll the transaction back.
+    ///
+    /// # Errors
+    /// Returns the driver's rollback failure.
+    pub async fn rollback(self) -> Result<(), StoreTxError> {
+        self.0.rollback().await.map_err(StoreTxError)
+    }
+
+    /// Open a savepoint nested in this transaction; it rolls back on drop unless committed.
+    ///
+    /// # Errors
+    /// Returns the driver's failure to open the savepoint.
+    pub async fn savepoint(&mut self) -> Result<StoreTx<'_>, StoreTxError> {
+        self.0.begin().await.map(StoreTx).map_err(StoreTxError)
+    }
+
+    /// Borrow the transaction's connection as an opaque handle.
+    pub fn conn(&mut self) -> StoreConn<'_> {
+        StoreConn(&mut self.0)
+    }
+
+    /// Unwrap into the raw transaction.
+    ///
+    /// # Transitional
+    /// Names a `sqlx` type; removed by #1019.
+    #[must_use]
+    pub fn into_raw(self) -> Transaction<'a, Sqlite> {
+        self.0
+    }
+}
+
+/// # Transitional
+/// Lets not-yet-migrated `*_in_tx` call sites pass `&mut StoreTx` where they take
+/// `&mut Transaction`. Removed by #1019 after #1045-#1047 migrate those signatures.
+impl<'a> Deref for StoreTx<'a> {
+    type Target = Transaction<'a, Sqlite>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// # Transitional
+/// See the [`Deref`] impl.
+impl DerefMut for StoreTx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Isolate a multi-write mutation while its caller retains an outer replay
 /// reservation. A rejected mutation can roll back without committing partial
 /// domain rows when the caller records its terminal error.
 pub async fn begin_savepoint<'a>(
-    tx: &'a mut Transaction<'_, Sqlite>,
+    tx: &'a mut StoreTx<'_>,
     context: &'static str,
-) -> Result<Transaction<'a, Sqlite>, VoomError> {
-    tx.begin()
+) -> Result<StoreTx<'a>, VoomError> {
+    tx.0.begin()
         .await
+        .map(StoreTx)
         .map_err(|error| VoomError::database_context(context, error))
 }
 
@@ -65,10 +195,10 @@ pub async fn begin_savepoint<'a>(
 /// whose caller is still waiting, so there would be no place to log and no
 /// `send`-failure branch for a test to assert on. See ADR 0087.
 async fn begin_detached(
-    pool: &SqlitePool,
+    pool: &StorePool,
     context: &'static str,
-) -> Result<Transaction<'static, Sqlite>, VoomError> {
-    let pool = pool.clone();
+) -> Result<StoreTx<'static>, VoomError> {
+    let pool: SqlitePool = pool.as_raw().clone();
     let (sender, receiver) = oneshot::channel();
 
     tokio::spawn(
@@ -114,6 +244,7 @@ async fn begin_detached(
     receiver
         .await
         .map_err(|e| VoomError::database_context(context, e))?
+        .map(StoreTx)
         .map_err(|e| VoomError::database_context(context, e))
 }
 
@@ -131,9 +262,9 @@ async fn begin_detached(
 /// # Errors
 /// Returns [`VoomError::Database`] if the transaction cannot be opened.
 pub async fn begin_read_then_write(
-    pool: &SqlitePool,
+    pool: &StorePool,
     context: &'static str,
-) -> Result<Transaction<'static, Sqlite>, VoomError> {
+) -> Result<StoreTx<'static>, VoomError> {
     begin_detached(pool, context).await
 }
 
@@ -149,11 +280,13 @@ pub async fn begin_read_then_write(
 /// # Errors
 /// Returns [`VoomError::Database`] if the transaction cannot be opened.
 pub async fn begin_write_first(
-    pool: &SqlitePool,
+    pool: &StorePool,
     context: &'static str,
-) -> Result<Transaction<'static, Sqlite>, VoomError> {
-    pool.begin()
+) -> Result<StoreTx<'static>, VoomError> {
+    pool.as_raw()
+        .begin()
         .await
+        .map(StoreTx)
         .map_err(|e| VoomError::database_context(context, e))
 }
 
@@ -169,11 +302,13 @@ pub async fn begin_write_first(
 /// # Errors
 /// Returns [`VoomError::Database`] if the transaction cannot be opened.
 pub async fn begin_read_only(
-    pool: &SqlitePool,
+    pool: &StorePool,
     context: &'static str,
-) -> Result<Transaction<'static, Sqlite>, VoomError> {
-    pool.begin()
+) -> Result<StoreTx<'static>, VoomError> {
+    pool.as_raw()
+        .begin()
         .await
+        .map(StoreTx)
         .map_err(|e| VoomError::database_context(context, e))
 }
 
@@ -194,8 +329,12 @@ pub async fn begin_read_only(
 /// # Errors
 /// Returns [`VoomError::Database`] if the transaction cannot be opened.
 pub async fn begin_serialized_read(
-    pool: &SqlitePool,
+    pool: &StorePool,
     context: &'static str,
-) -> Result<Transaction<'static, Sqlite>, VoomError> {
+) -> Result<StoreTx<'static>, VoomError> {
     begin_detached(pool, context).await
 }
+
+#[cfg(test)]
+#[path = "tx_test.rs"]
+mod tests;

@@ -42,6 +42,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
+use voom_store::StorePool;
 
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, Executor, SqlitePool};
@@ -254,7 +255,7 @@ async fn cancelled_open_through_the_opener_leaves_the_write_lock_takeable() {
             let (database, pool) = fresh_fixture().await;
 
             poll_n_then_drop(
-                begin_read_then_write(&pool, "issue 592 regression sweep"),
+                begin_read_then_write(&StorePool::wrap(&pool), "issue 592 regression sweep"),
                 polls,
             )
             .await;
@@ -438,8 +439,11 @@ async fn an_orphaned_open_rolls_itself_back() {
 
     let holder = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
 
-    let cancelled =
-        tokio::time::timeout(ORPHAN_TIMEOUT, begin_read_then_write(&pool, ORPHAN_CONTEXT)).await;
+    let cancelled = tokio::time::timeout(
+        ORPHAN_TIMEOUT,
+        begin_read_then_write(&StorePool::wrap(&pool), ORPHAN_CONTEXT),
+    )
+    .await;
     assert!(
         cancelled.is_err(),
         "the open returned while the holder still had the write lock, so this arm \

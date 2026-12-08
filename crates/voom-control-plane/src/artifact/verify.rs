@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use voom_store::StorePool;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -330,7 +331,11 @@ async fn record_verification_started(
     location_id: ArtifactLocationId,
     path: &str,
 ) -> Result<WorkerId, VoomError> {
-    let mut tx = begin_write_first(&cp.pool, "verify: record_verification_started").await?;
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "verify: record_verification_started",
+    )
+    .await?;
     let worker = ensure_builtin_verify_artifact_worker_in_tx(cp, &mut tx).await?;
     append_verification_started_event(cp, &mut tx, handle_id, location_id, path, worker.id).await?;
     commit_tx(tx).await?;
@@ -344,8 +349,11 @@ async fn record_verification_started_for_worker(
     path: &str,
     worker_id: WorkerId,
 ) -> Result<(), VoomError> {
-    let mut tx =
-        begin_write_first(&cp.pool, "verify: record_verification_started_for_worker").await?;
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "verify: record_verification_started_for_worker",
+    )
+    .await?;
     append_verification_started_event(cp, &mut tx, handle_id, location_id, path, worker_id).await?;
     commit_tx(tx).await
 }
@@ -382,7 +390,11 @@ async fn persist_verification_outcome(
     outcome: VerifyOutcome,
     hooks: &dyn VerifyArtifactHooks,
 ) -> Result<VerifyArtifactReport, VoomError> {
-    let mut tx = begin_read_then_write(&cp.pool, "verify: persist_verification_outcome").await?;
+    let mut tx = begin_read_then_write(
+        &StorePool::wrap(&cp.pool),
+        "verify: persist_verification_outcome",
+    )
+    .await?;
     let now = cp.clock().now();
     let outcome = validate_success_facts(&expected, outcome);
     let outcome = match revalidate_selected_live_location(

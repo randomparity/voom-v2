@@ -3,6 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use voom_store::StorePool;
 
 use sqlx::ConnectOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -1032,9 +1033,12 @@ async fn acquire_lease_in_tx_rolls_back_with_caller_transaction() {
     let t = cp.create_ticket(ticket("noop", 2)).await.unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
     let w = eligible_worker(&cp, "alpha", &t.kind).await;
-    let mut tx = begin_read_then_write(&cp.pool, "leases_test: acquire_lease_in_tx")
-        .await
-        .unwrap();
+    let mut tx = begin_read_then_write(
+        &StorePool::wrap(&cp.pool),
+        "leases_test: acquire_lease_in_tx",
+    )
+    .await
+    .unwrap();
 
     let lease = cp
         .acquire_lease_in_tx(
@@ -1725,7 +1729,7 @@ async fn expire_due_waits_out_a_concurrent_writer() {
     }
 
     // 5. Release. It must now succeed, having waited rather than failed.
-    commit_tx(competing_writer).await.unwrap();
+    competing_writer.commit().await.unwrap();
     let report = treatment.await.unwrap().unwrap_or_else(|error| {
         panic!("expire_due must wait out the writer, not fail with SQLITE_BUSY: {error:?}")
     });

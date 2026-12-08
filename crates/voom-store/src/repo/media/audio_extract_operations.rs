@@ -1,5 +1,6 @@
 //! Durable operation ledger for atomic plural audio extraction.
 
+use crate::StorePool;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use time::OffsetDateTime;
@@ -563,7 +564,11 @@ impl SqliteAudioExtractOperationRepo {
         input: &NewAudioExtractOperation,
         outputs: &[NewAudioExtractOutput],
     ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "audio_extract: get_exact_by_key").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "audio_extract: get_exact_by_key",
+        )
+        .await?;
         let record = Self::get_exact_by_key_in_tx(&mut tx, input, outputs).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio_extract_operations exact get commit", error)
@@ -880,7 +885,11 @@ impl SqliteAudioExtractOperationRepo {
         outputs: &[NewAudioExtractOutput],
         now: OffsetDateTime,
     ) -> Result<AudioExtractOperationRecord, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "audio_extract: create_planned").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "audio_extract: create_planned",
+        )
+        .await?;
         let record = Self::create_planned_in_tx(&mut tx, &input, outputs, now).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio_extract_operations create commit", error)
@@ -931,7 +940,9 @@ impl SqliteAudioExtractOperationRepo {
         claim: &NewAudioExtractClaim,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "audio_extract: acquire_claim").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "audio_extract: acquire_claim")
+                .await?;
         Self::acquire_claim_in_tx(&mut tx, claim, now).await?;
         tx.commit()
             .await
@@ -1103,8 +1114,11 @@ impl SqliteAudioExtractOperationRepo {
         now: OffsetDateTime,
     ) -> Result<AudioExtractDispatchAttempt, VoomError> {
         validate_dispatch_attempt(&attempt)?;
-        let mut tx =
-            begin_read_then_write(&self.pool, "audio_extract: record_dispatch_attempt").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "audio_extract: record_dispatch_attempt",
+        )
+        .await?;
         let stored = Self::record_dispatch_attempt_in_tx(&mut tx, claim, attempt, now).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio extract dispatch attempt commit", error)
@@ -1129,7 +1143,11 @@ impl SqliteAudioExtractOperationRepo {
         operation_id: u64,
         generation: u32,
     ) -> Result<Option<AudioExtractDispatchAttempt>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "audio_extract: get_dispatch_attempt").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "audio_extract: get_dispatch_attempt",
+        )
+        .await?;
         let attempt = Self::get_dispatch_attempt_in_tx(&mut tx, operation_id, generation).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio extract dispatch attempt get commit", error)
@@ -1200,7 +1218,11 @@ impl SqliteAudioExtractOperationRepo {
         status: AudioExtractDispatchAttemptStatus,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_write_first(&self.pool, "audio_extract: dispatch status").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "audio_extract: dispatch status",
+        )
+        .await?;
         Self::update_dispatch_status_in_tx(&mut tx, claim, attempt_id, status, now).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio extraction dispatch status commit", error)
@@ -1327,7 +1349,11 @@ impl SqliteAudioExtractOperationRepo {
         acknowledgement: &AudioExtractQuiescenceAcknowledgement,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_write_first(&self.pool, "audio_extract: acknowledge_quiescence").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "audio_extract: acknowledge_quiescence",
+        )
+        .await?;
         Self::acknowledge_quiescence_in_tx(&mut tx, acknowledgement, now).await?;
         tx.commit()
             .await

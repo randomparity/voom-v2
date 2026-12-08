@@ -1,4 +1,5 @@
 use super::*;
+use voom_store::StorePool;
 
 fn terminal_hash() -> String {
     format!("blake3:{}", blake3::hash(b"terminal bytes").to_hex())
@@ -634,9 +635,12 @@ async fn verified_handle(
         })
         .await
         .unwrap();
-    let mut tx = voom_store::tx::begin_read_then_write(&cp.pool, "promotion_test: verification")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(&cp.pool),
+        "promotion_test: verification",
+    )
+    .await
+    .unwrap();
     let verification = cp
         .artifacts()
         .record_verification_in_tx(
@@ -683,9 +687,12 @@ async fn committed_result(
     let target_path = path.display().to_string();
     let (handle, verification) = verified_handle(cp, source, &target_path).await;
     let locator = test_relative_locator(&target_path);
-    let mut tx = begin_write_first(&cp.pool, "promotion_test: committed_result")
-        .await
-        .unwrap();
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "promotion_test: committed_result",
+    )
+    .await
+    .unwrap();
     let pending = cp
         .artifacts()
         .create_pending_commit_in_tx(

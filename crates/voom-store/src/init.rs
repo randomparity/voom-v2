@@ -1,3 +1,4 @@
+use crate::StorePool;
 use sqlx::SqlitePool;
 use sqlx::migrate::Migrate;
 use time::OffsetDateTime;
@@ -46,7 +47,9 @@ async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
     let before = probe_schema(pool).await?;
     reject_unmigratable_schema(&before)?;
 
-    let mut tx = crate::tx::begin_read_then_write(pool, "acquire migration write lock").await?;
+    let mut tx =
+        crate::tx::begin_read_then_write(&StorePool::wrap(pool), "acquire migration write lock")
+            .await?;
     tx.ensure_migrations_table()
         .await
         .map_err(|e| VoomError::database_context("ensure migrations table under lock", e))?;
@@ -56,7 +59,7 @@ async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
         .map_err(|e| VoomError::database_context("read applied migrations under lock", e))?;
     let locked_before_count = u32::try_from(locked_applied.len()).unwrap_or(u32::MAX);
 
-    if let Err(e) = MIGRATOR.run_direct(&mut *tx).await {
+    if let Err(e) = MIGRATOR.run_direct(&mut **tx).await {
         drop(tx); // rolls back, releasing the write lock and returning the connection
         let after = probe_schema(pool).await?;
         return Err(classify_migration_failure(&after, &e));

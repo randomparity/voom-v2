@@ -3,6 +3,7 @@
 //! of at most one bundle at a time per spec §8.3). CASCADE on
 //! `asset_bundles` deletion drops member rows transparently.
 
+use crate::StorePool;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{BundleId, FileAssetId, MediaVariantId, VoomError};
@@ -137,7 +138,7 @@ impl SqliteBundleRepo {
     }
 
     pub async fn create(&self, input: NewAssetBundle) -> Result<AssetBundle, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "bundles: create").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "bundles: create").await?;
         let out = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -301,7 +302,7 @@ impl SqliteBundleRepo {
     }
 
     pub async fn add_member(&self, input: NewBundleMember) -> Result<BundleMember, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "bundles: add_member").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "bundles: add_member").await?;
         let out = self.add_member_in_tx(&mut tx, input).await?;
         tx.commit()
             .await

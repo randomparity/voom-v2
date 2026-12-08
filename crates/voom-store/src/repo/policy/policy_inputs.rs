@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
@@ -176,7 +177,11 @@ impl SqlitePolicyInputRepo {
     ) -> Result<PolicyInputSet, VoomError> {
         let input = ValidatedPolicyInputSetDraft::new(input)
             .map_err(|error| VoomError::PolicyValidationError(error.message()))?;
-        let mut tx = begin_write_first(&self.pool, "policy_inputs: create_input_set").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "policy_inputs: create_input_set",
+        )
+        .await?;
         let out = self.create_input_set_in_tx(&mut tx, input).await?;
         tx.commit()
             .await

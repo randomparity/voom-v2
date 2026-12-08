@@ -4,6 +4,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::{NodeId, NodeIncarnationId, VoomError, WorkerId};
+use voom_store::StorePool;
 use voom_store::repo::execution::nodes::{NodeAuthRecord, NodeKind, NodeStatus};
 use voom_store::repo::execution::workers::{Worker, WorkerKind};
 
@@ -48,8 +49,11 @@ impl ControlPlane {
         &self,
         now: time::OffsetDateTime,
     ) -> Result<Vec<voom_core::ScanSessionId>, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "recover: recover_expired_scan_sessions").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "recover: recover_expired_scan_sessions",
+        )
+        .await?;
         let stale = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
         append_scan_stale_events_in_tx(self, &mut tx, &stale, now).await?;
         let ids = stale.iter().map(|session| session.id).collect();
