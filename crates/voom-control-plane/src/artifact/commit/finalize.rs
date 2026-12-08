@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use voom_artifact::commit_pipeline::append_commit_event_in_tx;
+use super::pipeline::append_commit_event_in_tx;
 use voom_core::VoomError;
 use voom_events::Event;
 use voom_events::payload::ArtifactCommitCompletedPayload;

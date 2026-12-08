@@ -23,6 +23,7 @@ use crate::ControlPlane;
 
 pub(crate) mod finalize;
 pub(crate) mod intent;
+mod pipeline;
 
 #[cfg(test)]
 pub(crate) mod commit_test_support;

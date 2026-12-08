@@ -66,6 +66,7 @@ mod node_auth;
 mod operation_source;
 pub mod remux;
 pub mod scan;
+pub(crate) mod scheduler;
 pub mod transcode;
 mod video_hardware;
 pub(crate) mod worker_process;

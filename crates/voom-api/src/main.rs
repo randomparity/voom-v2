@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -7,7 +8,7 @@ use voom_api::config::{Cli, ServerConfig};
 use voom_api::router_with_control_plane;
 use voom_api::server::{RunningServer, ServerError};
 use voom_control_plane::{ControlPlane, HealthPlane};
-use voom_core::{Config, ErrorCode, VoomError};
+use voom_core::{Config, ErrorCode, SystemClock, VoomError};
 
 #[derive(Clone, Copy, Debug)]
 struct StartupDiagnostic {
@@ -69,10 +70,11 @@ async fn run() -> Result<(), StartupDiagnostic> {
                 )
             },
         )?;
-    let health_plane = HealthPlane::open(&runtime_config.database_url)
+    let pool = voom_store::connect(&runtime_config.database_url)
         .await
         .map_err(|error| database_diagnostic("open_health_database", &error))?;
-    let control_plane = ControlPlane::open(&runtime_config.database_url)
+    let health_plane = HealthPlane::from_pool(pool.clone());
+    let control_plane = ControlPlane::open_with_pool(pool, Arc::new(SystemClock))
         .await
         .map_err(|error| database_diagnostic("open_control_plane_database", &error))?;
     let termination = termination_signal()?;
