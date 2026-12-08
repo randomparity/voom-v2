@@ -29,7 +29,7 @@ impl StartupDiagnostic {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     init_tracing();
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(diagnostic) => {
             tracing::error!(

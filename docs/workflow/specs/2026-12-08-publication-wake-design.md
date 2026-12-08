@@ -67,7 +67,8 @@ Exclusions (operator-approved): removing the fallback poll; any cross-process wa
   time with an injected short interval; existing `waiter_*` tests keep passing.
 - focused-test (C1,C5): `mod_test.rs` `waiter_resolves_on_in_process_wake`: `wait_with_fallback`
   with a one-hour fallback on real time; a writer commits the replay through `commit_and_wake`
-  and `wait` returns it. It fails (outer timeout, a failure bound only) if the wake is dropped,
-  subscribed late, or fired before the commit.
+  and `wait` returns it. It fails (outer timeout, a failure bound only) if the wake is dropped or
+  subscribed late. Notify-after-commit ordering is held by `commit_and_wake`'s two-line body and
+  review; a race-free test for it does not exist.
 - task-test-not-applicable (replacing `commit_tx` at call sites): the substitution is covered by
   the C1 test and the existing commit-intent suites; no site-specific contract differs.
