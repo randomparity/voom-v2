@@ -26,7 +26,7 @@ use crate::artifact::verify::{
     verify_artifact_with_dispatcher,
 };
 use voom_worker_protocol::{
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
 use secrecy::ExposeSecret;
@@ -2821,7 +2821,7 @@ impl VerifyArtifactDispatcher for StaticDispatcher {
             status: VerifyArtifactStatus::Verified,
             provider: "test-dispatcher".to_owned(),
             provider_version: "test".to_owned(),
-            observed: VerifyArtifactObservedFacts {
+            observed: ObservedFileFacts {
                 size_bytes: u64::try_from(self.bytes.len()).unwrap(),
                 content_hash: blake3_checksum(&self.bytes),
                 modified_at: None,
