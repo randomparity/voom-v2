@@ -8,7 +8,7 @@ deciders: [VOOM core]
 
 ## Context
 
-Sprint 16 (`docs/superpowers/specs/2026-05-29-voom-sprint-16-design.md`, §5)
+Sprint 16 (`docs/workflow/specs/2026-05-29-voom-sprint-16-design.md`, §5)
 drives a multi-phase real-media policy one phase at a time: each phase is
 planned against the artifact the prior phase produced, then run and committed
 before the next phase is planned. The existing entry point

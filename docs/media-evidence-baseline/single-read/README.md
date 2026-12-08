@@ -177,13 +177,15 @@ verification as in #797) covers the window, or whether the risk is accepted.
 - The network cell inherited client page cache from earlier activity, so its comparisons are
   not cache-equivalent.
 
-## Reproduce
+## How the records were produced
 
-Since #810, run this block from a checkout of `805f1729` to rebuild the recorded binaries.
+Since #810, the block ran from a checkout of `805f1729` to rebuild the recorded binaries.
 
 With private manifests from the #788 `manifest` command:
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-candidates.py prepare single-read <scratch>/single-read
 python3 <scratch>/single-read/scripts/media-evidence-baseline.py run \
   <private-dir>/local-manifest.json --max-bytes 3000000000000 --repetitions 3 --evict \
