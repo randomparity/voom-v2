@@ -200,6 +200,24 @@ taskset() {
 }
 MOCKS
 
+# The script reaps its loops as soon as the command returns, and a loop only
+# records its pid once the scheduler runs it. A command that returns at once
+# would race that record, so the fast cases run through this wrapper: it waits
+# (bounded) for N loop records, then runs the real command. A loop that never
+# starts still fails the assertion that follows, just without the race.
+cat > "$fixtures/await-loops" <<'AWAIT' || exit 1
+#!/bin/sh
+want=$1
+shift
+tries=0
+while [ "$(grep -c -- 'while :' "$MOCK_PIDS")" -lt "$want" ] && [ "$tries" -lt 100 ]; do
+	sleep 0.1
+	tries=$((tries + 1))
+done
+exec "$@"
+AWAIT
+chmod +x "$fixtures/await-loops" || exit 1
+
 alive_hogs() {
 	local pid cmd count=0
 	while read -r pid cmd; do
@@ -217,7 +235,7 @@ load_case() {
 	shift 2
 	: > "$fixtures/pids" || exit 1
 	BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
-		bounded "$script" --cpus 0-1 --load 1 -- "$@" >/dev/null 2>&1
+		bounded "$script" --cpus 0-1 --load 1 -- "$fixtures/await-loops" 2 "$@" >/dev/null 2>&1
 	local status=$?
 	[ "$status" -eq "$want_status" ] || fail "$label: expected exit $want_status, got $status"
 	[ "$(recorded 'while :')" -eq 2 ] || fail "$label: expected 2 competing loops to start"
@@ -230,7 +248,7 @@ load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
 # The command keeps its stdin when the script stays resident.
 : > "$fixtures/pids" || exit 1
 got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
-	bounded "$script" --cpus 0 --load 1 -- cat 2>/dev/null)
+	bounded "$script" --cpus 0 --load 1 -- "$fixtures/await-loops" 1 cat 2>/dev/null)
 [ "$got" = piped ] || fail "stdin did not reach the command under --load: '$got'"
 [ "$(recorded 'while :')" -eq 1 ] || fail "stdin case: expected 1 competing loop to start"
 [ "$(alive_hogs)" -eq 0 ] || fail "stdin case: competing loops survived"
@@ -246,7 +264,8 @@ signal_case() {
 		"$script" --cpus 0-1 --load 1 -- sleep 30 >/dev/null 2>&1 &
 	pid=$!
 	set +m
-	while [ "$(recorded 'sleep 30')" -lt 1 ] && [ "$tries" -lt 100 ]; do
+	while { [ "$(recorded 'sleep 30')" -lt 1 ] || [ "$(recorded 'while :')" -lt 2 ]; } &&
+		[ "$tries" -lt 100 ]; do
 		sleep 0.1
 		tries=$((tries + 1))
 	done
