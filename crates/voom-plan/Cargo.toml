@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test-only fixture loaders; enable on [dev-dependencies] arms only.
+test = []
+
 [dependencies]
 blake3 = { workspace = true }
 serde = { workspace = true }
@@ -17,3 +21,6 @@ serde_json = { workspace = true }
 time = { workspace = true, features = ["serde", "formatting"] }
 voom-core = { workspace = true }
 voom-policy = { workspace = true }
+
+[dev-dependencies]
+voom-policy = { workspace = true, features = ["test"] }

@@ -10,7 +10,6 @@ use crate::cases::commit_tx;
 use crate::cases::execution::remote_execution::{
     RemoteFailInput, RemoteFailOutcome, ReplayRoute, decode_replay, is_remote_replayable_error,
 };
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Fail a held remote lease and update its selected artifact plan.
@@ -24,7 +23,9 @@ impl ControlPlane {
     ) -> Result<RemoteFailOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_lease_fail(input.lease_id);
-        let mut tx = begin_read_then_write(&self.pool, "fail: remote_fail").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx("fail: remote_fail", input.node_id, &input.token)
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,

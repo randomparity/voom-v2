@@ -48,7 +48,13 @@ impl ControlPlane {
         validate_manifest(&input.workers)?;
         validate_root_proofs(&input.storage_roots)?;
         let route_key = super::route_node_activate(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "activation: remote_activate").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "activation: remote_activate",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let now = self.clock().now();
         let auth = self
             .verify_remote_node_token_in_tx(&mut tx, input.node_id, &input.token)
@@ -146,7 +152,13 @@ impl ControlPlane {
         let status = deactivation_status(input.reason)?;
         let now = self.clock().now();
         let route_key = super::route_node_deactivate(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "activation: remote_deactivate").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "activation: remote_deactivate",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         self.verify_remote_node_token_in_tx(&mut tx, input.node_id, &input.token)
             .await?;
         match self

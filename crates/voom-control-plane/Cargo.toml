@@ -35,18 +35,18 @@ sqlx = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
-voom-artifact = { workspace = true }
 voom-core = { workspace = true }
 voom-events = { workspace = true }
 voom-plan = { workspace = true }
 voom-policy = { workspace = true }
-voom-scheduler = { workspace = true }
 voom-store = { workspace = true }
 voom-worker-protocol = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 voom-store = { workspace = true, features = ["test"] }
+voom-plan = { workspace = true, features = ["test"] }
+voom-policy = { workspace = true, features = ["test"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "time", "test-util"] }
 # FrozenRng/SeededRng from voom-core::rng_test_support, used by lease
