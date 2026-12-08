@@ -31,8 +31,8 @@ one (#1044). Repository signatures (#1045), control-plane callers (#1046, #1047)
    (that would conflict with the `From` impl that keeps the source a `sqlx::Error`); a caller
    that needs the driver error uses the transitional `StoreTxError::as_raw`. `StoreConn<'c>` is an opaque borrowed connection
    handle obtained from `StoreTx::conn`.
-4. Transitional raw accessors keep not-yet-migrated callers compiling: `StorePool::wrap`
-   and `StorePool::as_raw`, `Deref`/`DerefMut` from `StoreTx` to the raw transaction,
+4. Transitional raw accessors keep not-yet-migrated callers compiling: `StorePool::wrap`,
+   `From<SqlitePool> for StorePool`, `StorePool::as_raw`, `Deref`/`DerefMut` from `StoreTx` to the raw transaction,
    `StoreTx::into_raw`, `StoreTxError::as_raw`, `StoreConn::from_raw` and `StoreConn::as_raw_mut`. Each is
    documented transitional; #1019 removes them once no caller needs them.
 5. ADRs 0083, 0086 and 0087 each gain a `## Later decision:` section naming `StorePool` and

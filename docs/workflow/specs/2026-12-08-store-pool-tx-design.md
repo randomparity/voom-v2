@@ -47,7 +47,7 @@ compatibility path is retained beyond the listed transitional items.
 
 1. `StorePool` and `StoreTx<'a>` exist and `commit`, `rollback`, `savepoint` are inherent
    methods of `StoreTx`; no inherent signature on `StorePool`, `StoreTx`, `StoreTxError` or
-   `StoreConn` names a `sqlx` type except these transitional items: `StorePool::as_raw`,
+   `StoreConn` names a `sqlx` type except these transitional items: `StorePool::wrap`, `From<SqlitePool> for StorePool`, `StorePool::as_raw`,
    `StoreTx::into_raw`, `StoreTxError::as_raw`, `StoreConn::from_raw`, `StoreConn::as_raw_mut`,
    and the `Deref`/`DerefMut` impls of `StoreTx`.
 2. The four named openers take `&StorePool` and return `StoreTx`; `begin_savepoint` takes
@@ -68,7 +68,7 @@ compatibility path is retained beyond the listed transitional items.
 - `StoreConn` from `StoreTx::conn`: `focused-test` new case in `tx_test.rs` running a query
   through the transitional accessor on the borrowed handle.
 - Caller edits (269 opener sites in 79 files, about 71 `&mut *tx` rewrites, the savepoint
-  parameter chains, two `StoreTxError` handlers): `task-test-not-applicable` — the edits wrap or
+  parameter chains): `task-test-not-applicable` — the edits wrap or
   re-type values with no behavioural change, so no task-specific test could fail; the
   observation is `cargo build --workspace --all-targets --all-features` plus the unchanged
   `cargo test -p voom-store` and `just test`.
