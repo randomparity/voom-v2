@@ -4,7 +4,6 @@
 )]
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,13 +27,6 @@ pub const ALL_TONES_HZ: [f64; 4] = [
     UNTAGGED_TONE_HZ,
     COMMENTARY_TONE_HZ,
 ];
-
-pub struct GeneratedCorpus {
-    pub core: ScenarioMedia,
-    pub tracks: ScenarioMedia,
-    pub audio: ScenarioMedia,
-    pub flow: ScenarioMedia,
-}
 
 pub struct ScenarioMedia {
     _temp: TempDir,
@@ -63,21 +55,28 @@ struct MkvTrack<'a> {
     commentary: bool,
 }
 
-pub fn generate_and_validate_all() -> Result<GeneratedCorpus, Box<dyn Error>> {
+pub fn generate_and_validate_core() -> io::Result<ScenarioMedia> {
     let core = generate_core()?;
     validate_core(&core)?;
+    Ok(core)
+}
+
+pub fn generate_and_validate_tracks() -> io::Result<ScenarioMedia> {
     let tracks = generate_tracks()?;
     validate_tracks(&tracks)?;
+    Ok(tracks)
+}
+
+pub fn generate_and_validate_audio() -> io::Result<ScenarioMedia> {
     let audio = generate_audio_policy_media()?;
     validate_audio(&audio)?;
+    Ok(audio)
+}
+
+pub fn generate_and_validate_control_flow() -> io::Result<ScenarioMedia> {
     let flow = generate_control_flow()?;
     validate_control_flow(&flow)?;
-    Ok(GeneratedCorpus {
-        core,
-        tracks,
-        audio,
-        flow,
-    })
+    Ok(flow)
 }
 
 impl ScenarioMedia {

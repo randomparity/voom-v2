@@ -49,7 +49,6 @@ while IFS= read -r source_file; do
 done < <(find "$root" -type f -name '*.rs' \
 	-path '*/src/*' \
 	! -name '*_test.rs' \
-	! -name 'tests.rs' \
 	! -name 'test_support.rs' \
 	! -path '*/tests/*' \
 	! -path "*/$opener_module" |
@@ -70,16 +69,137 @@ fi
 #
 # A plain `.begin()` on a pooled connection (`conn.begin()` after
 # `pool.acquire()`) issues the same deferred BEGIN, but its receiver name carries
-# no signal, so a second rule matches by provenance: `$C.begin()` inside a
-# function that binds the same `$C` from `.acquire()` or takes it as a
-# `SqliteConnection` / `PoolConnection` parameter. It is a separate rule because
-# the POOL constraint above fails a rule that never binds $POOL. A savepoint is a
-# `Transaction` and binds from neither. Not covered: a connection reached through
-# a struct field, a binding not made by a direct `let`/parameter, a connection
-# from a helper other than `.acquire()`, or a receiver wrapped any other way than
-# `(&mut *c)` / `c.as_mut()`. The match is by name within the function, so a name
-# reused for a connection and a transaction in one function over-reports.
-# shellcheck disable=SC2016  # $POOL/$RECV/$MODE/$C/$E are ast-grep metavariables, not shell
+# no signal, so the connection rules match by provenance instead: `$C.begin()`
+# where `$C` is bound, in an enclosing block, by a `let` whose initializer calls
+# an `acquire*` helper (or whose declared type is a connection), or is a
+# function parameter whose outermost type is a connection (`SqliteConnection`,
+# `PoolConnection`, `impl Acquire`, `impl Executor`, behind any `&`/`&mut`). The
+# type is anchored, so `Transaction<SqliteConnection>` is not a connection. A
+# savepoint is a `Transaction` and binds from none of these. These are separate
+# rules because the POOL constraint above fails a rule that never binds $POOL.
+# Receivers recognised: `c`, `(&mut c)`, `(&mut *c)`, `(&mut **c)`,
+# `c.as_mut()`, `c.deref_mut()`. A struct field (`self.conn`) matches when a field
+# of that name declared with a connection type exists in the same file.
+#
+# Residual boundary -- what a syntax tree cannot see, because it needs types.
+# Not detected (a connection-level BEGIN passes):
+#   - a connection from a helper not named `acquire*` and not annotated with its
+#     type (`let c = self.checkout().await?`), or a `let` initialized from
+#     another binding (`let d = c;`);
+#   - a generic bound (`fn f<E: Acquire>(db: E)`), a connection wrapped in
+#     another type (`Option<&mut SqliteConnection>`, `Box<SqliteConnection>`,
+#     `Mutex<SqliteConnection>`), and a field on a receiver other than `self`
+#     (`r.conn`);
+#   - a receiver wrapped any other way than the forms above, a UFCS call
+#     (`Acquire::begin(&mut *c)`), a call inside a macro argument, and a binding
+#     introduced by `if let` / `while let`.
+# Over-reported (a savepoint or other safe call fails):
+#   - a field matched by name only: a `Transaction` field sharing its name with
+#     a connection field of another struct in the same file;
+#   - a name rebound in the same or a nested block (`let c = pool.acquire()..;
+#     { let c = helper()..; c.begin() }`), or reused by a nested `fn`'s
+#     parameter; the same name in sibling blocks does not over-report;
+#   - an initializer that merely contains an `acquire*(` call somewhere
+#     (`let t = (begin(..).await?, pool.acquire_count())`), since the match is
+#     on the initializer's text.
+# Destructuring `let` patterns and closure parameters are matched, not missed.
+# A type-aware lint (clippy `disallowed_methods`) was considered and not adopted.
+# It matches the resolved method path, and by the sqlx-core 0.8.6 source a
+# savepoint on a `Transaction` and a `begin` on a `PoolConnection` both resolve
+# to `sqlx::Acquire::begin`, so banning it would ban savepoints too. It would
+# also move enforcement into lint config outside this script. (Read from the
+# source, not run.)
+# Each boundary above is pinned from both sides in the selftest.
+conn_type='^(&\s*(\x27\w+\s*)?(mut\s+)?)*(impl\s+(\w+::)*(Acquire|Executor)\b|(\w+::)*(SqliteConnection|PoolConnection)\b)'
+# One rule per receiver shape: inside a single `any`, `$C.begin()` would match the
+# wrapped forms first with `$C` bound to the whole wrapper, and the provenance
+# check would then fail on it.
+# shellcheck disable=SC2016  # ast-grep metavariables, not shell
+conn_receivers=(
+	'$C.begin()'
+	'(&mut $C).begin()'
+	'(&mut *$C).begin()'
+	'(&mut **$C).begin()'
+	'$C.as_mut().begin()'
+	'$C.deref_mut().begin()'
+)
+# shellcheck disable=SC2016  # ast-grep metavariables, not shell
+field_receivers=(
+	'$S.$F.begin()'
+	'(&mut *$S.$F).begin()'
+	'(&mut **$S.$F).begin()'
+	'$S.$F.as_mut().begin()'
+	'$S.$F.deref_mut().begin()'
+)
+# shellcheck disable=SC2016  # $C/$F/$S are ast-grep metavariables, not shell
+conn_rule_template='
+---
+id: connection-opener-@N@
+language: rust
+severity: error
+rule:
+  all:
+    - pattern: "@RECEIVER@"
+    - any:
+        - inside:
+            kind: block
+            stopBy: end
+            has:
+              kind: let_declaration
+              all:
+                - has:
+                    field: pattern
+                    stopBy: end
+                    pattern: $C
+                - any:
+                    - has:
+                        field: value
+                        regex: "acquire\\w*\\("
+                    - has:
+                        field: type
+                        regex: @CONN_TYPE@
+        - inside:
+            kind: function_item
+            stopBy: end
+            has:
+              stopBy: end
+              kind: parameter
+              all:
+                - has:
+                    field: type
+                    regex: @CONN_TYPE@
+                - has:
+                    field: pattern
+                    stopBy: end
+                    pattern: $C
+'
+# shellcheck disable=SC2016
+field_rule_template='
+---
+id: field-connection-opener-@N@
+language: rust
+severity: error
+rule:
+  all:
+    - pattern: "@RECEIVER@"
+    - inside:
+        kind: source_file
+        stopBy: end
+        has:
+          stopBy: end
+          kind: field_declaration
+          all:
+            - has:
+                field: name
+                pattern: $F
+            - has:
+                field: type
+                regex: @CONN_TYPE@
+constraints:
+  S:
+    regex: "^self$"
+'
+# shellcheck disable=SC2016  # $POOL/$RECV/$MODE are ast-grep metavariables, not shell
 rule='
 id: pool-opener
 language: rust
@@ -91,57 +211,19 @@ rule:
 constraints:
   POOL:
     regex: "(?i)pool"
----
-id: connection-opener
-language: rust
-severity: error
-rule:
-  pattern: $C.begin()
-  inside:
-    kind: function_item
-    stopBy: end
-    has:
-      stopBy: end
-      any:
-        - pattern: let $C = $E;
-        - pattern: let mut $C = $E;
-        - pattern: "let $C: $T = $E;"
-        - pattern: "let mut $C: $T = $E;"
-        - kind: parameter
-          regex: "(SqliteConnection|PoolConnection)"
-          has:
-            field: pattern
-            pattern: $C
-constraints:
-  E:
-    regex: "acquire\\(\\)"
----
-id: connection-opener-wrapped
-language: rust
-severity: error
-rule:
-  any:
-    - pattern: (&mut *$C).begin()
-    - pattern: $C.as_mut().begin()
-  inside:
-    kind: function_item
-    stopBy: end
-    has:
-      stopBy: end
-      any:
-        - pattern: let $C = $E;
-        - pattern: let mut $C = $E;
-        - pattern: "let $C: $T = $E;"
-        - pattern: "let mut $C: $T = $E;"
-        - kind: parameter
-          regex: "(SqliteConnection|PoolConnection)"
-          has:
-            field: pattern
-            pattern: $C
-constraints:
-  E:
-    regex: "acquire\\(\\)"
 '
+# bash 5.2 treats `&` in a substitution as the matched text; receivers hold `&mut`.
+shopt -u patsub_replacement 2>/dev/null || true
+for i in "${!conn_receivers[@]}"; do
+	r=${conn_rule_template//@RECEIVER@/${conn_receivers[$i]}}
+	r=${r//@N@/$i}
+	rule+=${r//@CONN_TYPE@/"'$conn_type'"}
+done
+for i in "${!field_receivers[@]}"; do
+	r=${field_rule_template//@RECEIVER@/${field_receivers[$i]}}
+	r=${r//@N@/$i}
+	rule+=${r//@CONN_TYPE@/"'$conn_type'"}
+done
 
 # Anti-vacuity, and it has to come first. A region ast-grep cannot parse becomes
 # an ERROR node and yields no matches inside it -- which reads exactly like a

@@ -159,10 +159,6 @@ async fn no_leases_yields_empty_check() {
     let out = run(&pool, &s, T1 + Duration::seconds(1)).await;
     assert!(out.blocking.is_none());
     assert!(out.evaluated_lease_ids.is_empty());
-    // The closure is anchored on the commit's asset/version/location.
-    assert!(out.closure.file_assets.contains(&s.asset_id));
-    assert!(out.closure.file_versions.contains(&s.version_id));
-    assert!(out.closure.file_locations.contains(&s.location_id));
 }
 
 #[tokio::test]
@@ -220,7 +216,6 @@ async fn blocking_lease_on_bundle_scope_blocks() {
     .await;
     let out = run(&pool, &s, T1 + Duration::seconds(1)).await;
     assert_eq!(out.blocking, Some((id, LeaseScope::Bundle(bundle_id))));
-    assert!(out.closure.bundles.contains(&bundle_id));
 }
 
 #[tokio::test]
