@@ -1,11 +1,10 @@
 use std::path::Path;
 
 use voom_worker_protocol::{
-    AudioDispositionFact, AudioObservedFacts, AudioOutputStreamFact, ExtractAudioOutputResult,
-    ExtractAudioRequest, ExtractAudioResult, ExtractAudioStatus, OperationKind, ProtocolError,
-    RemuxObservedFacts, RemuxRequest, RemuxResult, RemuxStatus, TranscodeAudioRequest,
-    TranscodeAudioResult, TranscodeAudioStatus, TranscodeVideoObservedFacts, TranscodeVideoRequest,
-    TranscodeVideoResult, TranscodeVideoStatus,
+    AudioDispositionFact, AudioOutputStreamFact, ExtractAudioOutputResult, ExtractAudioRequest,
+    ExtractAudioResult, ExtractAudioStatus, ObservedFileFacts, OperationKind, ProtocolError,
+    RemuxRequest, RemuxResult, RemuxStatus, TranscodeAudioRequest, TranscodeAudioResult,
+    TranscodeAudioStatus, TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus,
 };
 
 use crate::catalog::operation_name;
@@ -148,19 +147,19 @@ fn fake_remux_result(request: &RemuxRequest) -> Result<RemuxResult, ProtocolErro
         status: RemuxStatus::Remuxed,
         provider: "fake-remuxer".to_owned(),
         provider_version: "test".to_owned(),
-        input_pre: RemuxObservedFacts {
+        input_pre: ObservedFileFacts {
             size_bytes: request.input.expected.size_bytes,
             content_hash: request.input.expected.content_hash.clone(),
             modified_at: None,
             local_file_key: None,
         },
-        input_post: RemuxObservedFacts {
+        input_post: ObservedFileFacts {
             size_bytes: request.input.expected.size_bytes,
             content_hash: request.input.expected.content_hash.clone(),
             modified_at: None,
             local_file_key: None,
         },
-        output: RemuxObservedFacts {
+        output: ObservedFileFacts {
             size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
             content_hash: blake3_checksum(bytes),
             modified_at: None,
@@ -207,7 +206,7 @@ fn fake_transcode_video_result(
         provider_version: "test".to_owned(),
         input_pre: input.clone(),
         input_post: input,
-        output: TranscodeVideoObservedFacts {
+        output: ObservedFileFacts {
             size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
             content_hash: blake3_checksum(bytes),
             modified_at: None,
@@ -331,7 +330,7 @@ fn fake_extract_audio_result(
     })
 }
 
-fn fake_audio_output_facts(path: &str) -> Result<AudioObservedFacts, ProtocolError> {
+fn fake_audio_output_facts(path: &str) -> Result<ObservedFileFacts, ProtocolError> {
     let bytes = include_bytes!("../../voom-ffprobe-worker/fixtures/media/tiny.mp4");
     if let Some(parent) = Path::new(path).parent() {
         std::fs::create_dir_all(parent)
@@ -339,7 +338,7 @@ fn fake_audio_output_facts(path: &str) -> Result<AudioObservedFacts, ProtocolErr
     }
     std::fs::write(path, bytes)
         .map_err(|err| invalid(format!("fake audio output write failed: {err}")))?;
-    Ok(AudioObservedFacts {
+    Ok(ObservedFileFacts {
         size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
         content_hash: blake3_checksum(bytes),
         modified_at: None,
@@ -351,8 +350,8 @@ fn video_observed_from_expected(
     size_bytes: u64,
     content_hash: &str,
     local_file_key: Option<String>,
-) -> TranscodeVideoObservedFacts {
-    TranscodeVideoObservedFacts {
+) -> ObservedFileFacts {
+    ObservedFileFacts {
         size_bytes,
         content_hash: content_hash.to_owned(),
         modified_at: None,
@@ -360,8 +359,8 @@ fn video_observed_from_expected(
     }
 }
 
-fn audio_observed_from_expected(size_bytes: u64, content_hash: &str) -> AudioObservedFacts {
-    AudioObservedFacts {
+fn audio_observed_from_expected(size_bytes: u64, content_hash: &str) -> ObservedFileFacts {
+    ObservedFileFacts {
         size_bytes,
         content_hash: content_hash.to_owned(),
         modified_at: None,

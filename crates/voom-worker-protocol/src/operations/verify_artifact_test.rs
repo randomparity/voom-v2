@@ -36,7 +36,7 @@ fn verify_artifact_result_status_serializes_as_verified() {
         status: VerifyArtifactStatus::Verified,
         provider: "voom-verify-artifact-worker".to_owned(),
         provider_version: "0.1.0".to_owned(),
-        observed: VerifyArtifactObservedFacts {
+        observed: ObservedFileFacts {
             size_bytes: 12,
             content_hash: "blake3:012345".to_owned(),
             modified_at: None,
@@ -75,7 +75,7 @@ fn verify_artifact_payloads_reject_unknown_fields() {
     .unwrap_err();
     assert!(expected_err.to_string().contains("unknown field"));
 
-    let observed_err = serde_json::from_value::<VerifyArtifactObservedFacts>(serde_json::json!({
+    let observed_err = serde_json::from_value::<ObservedFileFacts>(serde_json::json!({
         "size_bytes": 12,
         "content_hash": "blake3:012345",
         "unexpected": true

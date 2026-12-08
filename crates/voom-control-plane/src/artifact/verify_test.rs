@@ -13,7 +13,7 @@ use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
 use voom_store::repo::media::artifacts::{ArtifactVerificationStatus, NewArtifactLocation};
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_worker_protocol::{
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
 use crate::ControlPlane;
@@ -233,7 +233,7 @@ async fn verification_persistence_survives_a_concurrent_writer_attempt() {
             status: VerifyArtifactStatus::Verified,
             provider: "test-dispatcher".to_owned(),
             provider_version: "test".to_owned(),
-            observed: VerifyArtifactObservedFacts {
+            observed: ObservedFileFacts {
                 size_bytes: 12,
                 content_hash: blake3_checksum(b"source bytes"),
                 modified_at: None,
@@ -619,7 +619,7 @@ impl VerifyArtifactDispatcher for StaticDispatcher {
                 status: VerifyArtifactStatus::Verified,
                 provider: "test-dispatcher".to_owned(),
                 provider_version: "test".to_owned(),
-                observed: VerifyArtifactObservedFacts {
+                observed: ObservedFileFacts {
                     size_bytes: u64::try_from(bytes.len()).unwrap(),
                     content_hash: blake3_checksum(bytes),
                     modified_at: None,
