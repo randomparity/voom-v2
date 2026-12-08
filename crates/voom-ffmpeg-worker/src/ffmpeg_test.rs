@@ -1756,6 +1756,7 @@ fn vaapi_binding(dir: &Path) -> VaapiDeviceBinding {
             encoders: vec!["hevc_vaapi".to_owned()],
             decoders: vec!["h264".to_owned(), "hevc".to_owned(), "av1".to_owned()],
             max_sessions: 1,
+            encode_pixel_formats: vec!["nv12".to_owned()],
         },
     }
 }

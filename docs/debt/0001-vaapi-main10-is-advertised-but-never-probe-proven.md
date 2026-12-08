@@ -2,7 +2,7 @@
 
 ## Status
 
-Open, review-by: 2026-10-31
+> **Resolved by the VAAPI 10-bit encode probe and `encode_pixel_formats` descriptor field (#1052, ADR 0158)** (2026-12-08). Spawn-time exclusion of an unproven device remains the following piece of #1034.
 
 ## Concern
 

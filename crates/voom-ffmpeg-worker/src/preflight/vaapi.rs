@@ -8,7 +8,10 @@ use std::{
 };
 
 use voom_core::VAAPI_VIDEO_DECODERS;
-use voom_worker_protocol::VAAPI_READINESS_DEADLINE;
+use voom_worker_protocol::{
+    VAAPI_READINESS_DEADLINE,
+    video_acceleration::{VAAPI_PIXEL_FORMAT_8BIT, VAAPI_PIXEL_FORMAT_10BIT},
+};
 
 use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
@@ -86,6 +89,10 @@ pub struct VaapiPreflight {
     pub encoders: Vec<String>,
     pub decoders: Vec<String>,
     pub decoder_diagnostics: Vec<String>,
+    /// Surface formats `hevc_vaapi` encoded on the device; always starts with 8-bit (ADR 0158).
+    pub encode_pixel_formats: Vec<String>,
+    /// Why a non-baseline encode format was not proven; never a startup refusal.
+    pub encode_diagnostics: Vec<String>,
 }
 
 /// Binds the worker to one VAAPI device and proves what it can do (ADR 0052).
@@ -118,7 +125,9 @@ pub fn preflight_with_vaapi(
     let (device_name, driver_version) = probe_vaapi_identity(ffmpeg_path, config, &node)?;
 
     require_readiness_budget(started, config, "the `hevc_vaapi` probe encode")?;
-    run_vaapi_encode_probe(ffmpeg_path, config, &node)?;
+    run_vaapi_encode_probe(ffmpeg_path, config, &node, VAAPI_PIXEL_FORMAT_8BIT)?;
+    let (encode_pixel_formats, encode_diagnostics) =
+        probe_vaapi_ten_bit_encode(ffmpeg_path, config, &node);
     let (decoders, decoder_diagnostics) = probe_vaapi_decoders(ffmpeg_path, config, &node)?;
     require_readiness_budget(started, config, "the concurrent capacity probe")?;
     prove_vaapi_capacity(ffmpeg_path, config, &node)?;
@@ -132,6 +141,8 @@ pub fn preflight_with_vaapi(
         encoders: vec![VAAPI_HEVC_ENCODER.to_owned()],
         decoders,
         decoder_diagnostics,
+        encode_pixel_formats,
+        encode_diagnostics,
     });
     Ok(preflight)
 }
@@ -243,26 +254,30 @@ fn vaapi_device_name(driver: &str) -> String {
 
 /// The `hevc_vaapi` invocation shared by the single-frame probe and the capacity probe,
 /// up to and including the rate-control arguments. `input` supplies the source arguments.
-fn vaapi_hevc_encode_command(ffmpeg_path: &Path, node: &Path, input: &[&str]) -> Command {
+fn vaapi_hevc_encode_command(
+    ffmpeg_path: &Path,
+    node: &Path,
+    input: &[&str],
+    pixel_format: &str,
+) -> Command {
     let mut command = Command::new(ffmpeg_path);
     command.args(["-hide_banner", "-nostdin", "-vaapi_device"]);
     command.arg(node);
     command.args(input);
-    command.args([
-        "-an",
-        "-vf",
-        "format=nv12,hwupload",
-        "-c:v",
-        VAAPI_HEVC_ENCODER,
-        "-rc_mode",
-        "CQP",
-        "-qp",
-        "23",
-    ]);
+    command.args(["-an", "-vf", &format!("format={pixel_format},hwupload")]);
+    if pixel_format == VAAPI_PIXEL_FORMAT_10BIT {
+        command.args(["-profile:v", "main10"]);
+    }
+    command.args(["-c:v", VAAPI_HEVC_ENCODER, "-rc_mode", "CQP", "-qp", "23"]);
     command
 }
 
-fn vaapi_encode_probe_command(ffmpeg_path: &Path, node: &Path, output: &Path) -> Command {
+fn vaapi_encode_probe_command(
+    ffmpeg_path: &Path,
+    node: &Path,
+    output: &Path,
+    pixel_format: &str,
+) -> Command {
     let mut command = vaapi_hevc_encode_command(
         ffmpeg_path,
         node,
@@ -274,6 +289,7 @@ fn vaapi_encode_probe_command(ffmpeg_path: &Path, node: &Path, output: &Path) ->
             "-frames:v",
             "1",
         ],
+        pixel_format,
     );
     command.args(["-f", "hevc", "-y"]);
     command.arg(output);
@@ -302,6 +318,7 @@ fn vaapi_capacity_command(
             "-t",
             &hold,
         ],
+        VAAPI_PIXEL_FORMAT_8BIT,
     );
     command.arg("-progress").arg(progress);
     command.args(["-nostats", "-f", "null", "-"]);
@@ -313,10 +330,11 @@ fn run_vaapi_encode_probe(
     ffmpeg_path: &Path,
     config: &VaapiPreflightConfig,
     node: &Path,
+    pixel_format: &str,
 ) -> Result<(), FfmpegPreflightError> {
     let probe_dir = ProbeDir::new("vaapi-encode-probe")?;
     let output = probe_dir.path().join("probe.hevc");
-    let mut command = vaapi_encode_probe_command(ffmpeg_path, node, &output);
+    let mut command = vaapi_encode_probe_command(ffmpeg_path, node, &output, pixel_format);
     let result = command_text(
         "probe encode",
         command_output_within(&mut command, config.clocks.probe_timeout),
@@ -334,6 +352,22 @@ fn run_vaapi_encode_probe(
         )));
     }
     Ok(())
+}
+
+/// ADR 0158: also try a 10-bit (`p010`, Main10) encode. A failure leaves the device
+/// usable for 8-bit and is returned as a diagnostic for stderr, never as a startup error.
+fn probe_vaapi_ten_bit_encode(
+    ffmpeg_path: &Path,
+    config: &VaapiPreflightConfig,
+    node: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let mut formats = vec![VAAPI_PIXEL_FORMAT_8BIT.to_owned()];
+    let mut diagnostics = Vec::new();
+    match run_vaapi_encode_probe(ffmpeg_path, config, node, VAAPI_PIXEL_FORMAT_10BIT) {
+        Ok(()) => formats.push(VAAPI_PIXEL_FORMAT_10BIT.to_owned()),
+        Err(error) => diagnostics.push(format!("{VAAPI_PIXEL_FORMAT_10BIT}: {error}")),
+    }
+    (formats, diagnostics)
 }
 
 /// Splits spec §6's two probe-encode rows apart.
