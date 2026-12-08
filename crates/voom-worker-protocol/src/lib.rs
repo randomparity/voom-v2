@@ -13,6 +13,7 @@
 //! and control-plane scheduling remain in their respective crates.
 
 mod audio_facts;
+mod bootstrap;
 pub mod encoder_caps;
 pub mod http;
 pub mod low_level;
@@ -26,6 +27,7 @@ pub use audio_facts::{
     AudioSampleFacts, AudioSampleFactsError, LosslessAudioSettings, ResolvedLosslessAudioSettings,
 };
 
+pub use bootstrap::{run_worker_main, wait_for_stdin_eof_and_shutdown};
 pub use encoder_caps::{EncoderDescriptor, PresetDomain, encoder_descriptor};
 pub use http::{
     HttpClient, HttpServer, OperationDispatch, OperationFuture, OperationHandler, RoutePolicy,
