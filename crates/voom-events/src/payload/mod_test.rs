@@ -26,10 +26,6 @@ fn issue_payload(status: &str) -> IssueLifecyclePayload {
     reason = "one arm per Event variant — a new variant must fail to compile here; \
               identical empty bodies are intentional, never collapse them"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per Event variant is an intentional compile-time exhaustiveness guard"
-)]
 fn _event_variants_are_exhaustive(e: &Event) {
     match e {
         Event::SchemaInitialized(_) => {}
@@ -77,7 +73,6 @@ fn _event_variants_are_exhaustive(e: &Event) {
         Event::ArtifactLocationRecorded(_) => {}
         Event::ArtifactLocationRetired(_) => {}
         Event::ArtifactLineageRecorded(_) => {}
-        Event::ArtifactStaged(_) => {}
         Event::ArtifactVerificationStarted(_) => {}
         Event::ArtifactVerificationSucceeded(_) => {}
         Event::ArtifactVerificationFailed(_) => {}
@@ -88,23 +83,6 @@ fn _event_variants_are_exhaustive(e: &Event) {
         Event::ArtifactCommitIntentRecorded(_) => {}
         Event::ArtifactCommitIntentAuthorized(_) => {}
         Event::ArtifactCommitReceiptReported(_) => {}
-        Event::ArtifactTranscodeStarted(_) => {}
-        Event::ArtifactTranscodeProgress(_) => {}
-        Event::ArtifactTranscodeSucceeded(_) => {}
-        Event::ArtifactTranscodeFailed(_) => {}
-        Event::ArtifactRemuxStarted(_) => {}
-        Event::ArtifactRemuxProgress(_) => {}
-        Event::ArtifactRemuxSucceeded(_) => {}
-        Event::ArtifactRemuxFailed(_) => {}
-        Event::ArtifactAudioTranscodeStarted(_) => {}
-        Event::ArtifactAudioTranscodeProgress(_) => {}
-        Event::ArtifactAudioTranscodeSucceeded(_) => {}
-        Event::ArtifactAudioTranscodeFailed(_) => {}
-        Event::ArtifactAudioExtractStarted(_) => {}
-        Event::ArtifactAudioExtractProgress(_) => {}
-        Event::ArtifactAudioExtractSucceeded(_) => {}
-        Event::ArtifactAudioExtractFailed(_) => {}
-        Event::ArtifactAudioExtractQuiesced(_) => {}
         Event::IssueOpened(_) => {}
         Event::IssueUpdated(_) => {}
         Event::IssueResolved(_) => {}
@@ -115,12 +93,9 @@ fn _event_variants_are_exhaustive(e: &Event) {
         Event::AssetBundleMemberRemoved(_) => {}
         Event::FileAssetCreated(_) => {}
         Event::FileVersionCreated(_) => {}
-        Event::FileLocationRecorded(_) => {}
         Event::FileLocationRootedRecorded(_) => {}
-        Event::FileLocationAliased(_) => {}
         Event::FileLocationRootedAliased(_) => {}
         Event::FileLocationRetiredByMove(_) => {}
-        Event::FileLocationRecordedByMove(_) => {}
         Event::FileLocationRootedRecordedByMove(_) => {}
         Event::IdentityEvidenceRecorded(_) => {}
         Event::IdentityEvidenceAccepted(_) => {}
@@ -401,15 +376,6 @@ fn event_kind_matches_serde_tag() {
             child_artifact_id: voom_core::ArtifactHandleId(2),
             operation: "transcode".to_owned(),
         }),
-        Event::ArtifactStaged(ArtifactStagedPayload {
-            artifact_handle_id: voom_core::ArtifactHandleId(1),
-            artifact_location_id: voom_core::ArtifactLocationId(1),
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: None,
-            staging_path: "/staging/1".to_owned(),
-            size_bytes: 1,
-            checksum: "blake3:1".to_owned(),
-        }),
         Event::ArtifactVerificationStarted(ArtifactVerificationStartedPayload {
             artifact_handle_id: voom_core::ArtifactHandleId(1),
             artifact_location_id: voom_core::ArtifactLocationId(1),
@@ -489,300 +455,6 @@ fn event_kind_matches_serde_tag() {
             observed_checksum: None,
             reported_at: OffsetDateTime::UNIX_EPOCH,
         }),
-        Event::ArtifactTranscodeStarted(ArtifactTranscodeStartedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            profile_name: "default-hevc".to_owned(),
-            encoder: "libx265".to_owned(),
-            target_codec: "hevc".to_owned(),
-            output_container: "mkv".to_owned(),
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactTranscodeProgress(ArtifactTranscodeProgressPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            staging_path: "/staging/x".to_owned(),
-            profile_name: "default-hevc".to_owned(),
-            encoder: "libx265".to_owned(),
-            target_codec: "hevc".to_owned(),
-            output_container: "mkv".to_owned(),
-            percent_bps: None,
-            message: None,
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactTranscodeSucceeded(ArtifactTranscodeSucceededPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            artifact_handle_id: voom_core::ArtifactHandleId(1),
-            artifact_location_id: voom_core::ArtifactLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            profile_name: "default-hevc".to_owned(),
-            encoder: "libx265".to_owned(),
-            target_codec: "hevc".to_owned(),
-            output_container: "mkv".to_owned(),
-            output_video_codec: "hevc".to_owned(),
-            copied_video: false,
-            output_width: 1920,
-            output_height: 1080,
-            output_pixel_format: "yuv420p".to_owned(),
-            hardware_backend: None,
-            hardware_token: None,
-            hardware_device_uuid: None,
-            hardware_resource_id: None,
-            provider: "ffmpeg".to_owned(),
-            provider_version: "1".to_owned(),
-        }),
-        Event::ArtifactTranscodeFailed(ArtifactTranscodeFailedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: None,
-            staging_path: None,
-            profile_name: "default-hevc".to_owned(),
-            encoder: "libx265".to_owned(),
-            target_codec: "hevc".to_owned(),
-            output_container: "mkv".to_owned(),
-            failure_class: FailureClass::WorkerCrash,
-            error_code: "TRANSCODE_FAILED".to_owned(),
-            message: "m".to_owned(),
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactRemuxStarted(ArtifactRemuxStartedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_streams: Vec::new(),
-            default_streams: Vec::new(),
-            clear_default_streams: Vec::new(),
-            head_streams: Vec::new(),
-            track_order: Vec::new(),
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactRemuxProgress(ArtifactRemuxProgressPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_streams: Vec::new(),
-            default_streams: Vec::new(),
-            clear_default_streams: Vec::new(),
-            head_streams: Vec::new(),
-            percent_bps: None,
-            message: None,
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactRemuxSucceeded(ArtifactRemuxSucceededPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            artifact_handle_id: voom_core::ArtifactHandleId(1),
-            artifact_location_id: voom_core::ArtifactLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_streams: Vec::new(),
-            default_streams: Vec::new(),
-            clear_default_streams: Vec::new(),
-            head_streams: Vec::new(),
-            kept_snapshot_stream_ids: Vec::new(),
-            default_snapshot_stream_ids: Vec::new(),
-            output_container: "mkv".to_owned(),
-            provider: "ffmpeg".to_owned(),
-            provider_version: "1".to_owned(),
-        }),
-        Event::ArtifactRemuxFailed(ArtifactRemuxFailedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: None,
-            artifact_handle_id: None,
-            artifact_location_id: None,
-            staging_path: None,
-            selected_streams: Vec::new(),
-            default_streams: Vec::new(),
-            clear_default_streams: Vec::new(),
-            head_streams: Vec::new(),
-            failure_class: FailureClass::WorkerCrash,
-            error_code: "REMUX_FAILED".to_owned(),
-            message: "m".to_owned(),
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactAudioTranscodeStarted(ArtifactAudioTranscodeStartedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            source_media_snapshot_id: voom_core::MediaSnapshotId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_streams: Vec::new(),
-            target_codec: "aac".to_owned(),
-            output_container: "mka".to_owned(),
-            provider: None,
-            provider_version: None,
-            synthesis_operation_id: None,
-            synthesis_operation_key: None,
-            synthesized_companions: Vec::new(),
-        }),
-        Event::ArtifactAudioTranscodeProgress(ArtifactAudioTranscodeProgressPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            source_media_snapshot_id: voom_core::MediaSnapshotId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_streams: Vec::new(),
-            percent_bps: None,
-            message: None,
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactAudioTranscodeSucceeded(ArtifactAudioTranscodeSucceededPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            source_media_snapshot_id: voom_core::MediaSnapshotId(1),
-            artifact_handle_id: voom_core::ArtifactHandleId(1),
-            artifact_location_id: voom_core::ArtifactLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_streams: Vec::new(),
-            selected_snapshot_stream_ids: Vec::new(),
-            selected_output_streams: Vec::new(),
-            output_container: "mka".to_owned(),
-            output_audio_codecs: Vec::new(),
-            provider: "ffmpeg".to_owned(),
-            provider_version: "1".to_owned(),
-            synthesis_operation_id: None,
-            synthesis_operation_key: None,
-            synthesized_companions: Vec::new(),
-        }),
-        Event::ArtifactAudioTranscodeFailed(ArtifactAudioTranscodeFailedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: None,
-            source_media_snapshot_id: None,
-            artifact_handle_id: None,
-            artifact_location_id: None,
-            staging_path: None,
-            selected_streams: Vec::new(),
-            selected_output_streams: Vec::new(),
-            failure_class: FailureClass::WorkerCrash,
-            error_code: "AUDIO_TRANSCODE_FAILED".to_owned(),
-            message: "m".to_owned(),
-            provider: None,
-            provider_version: None,
-            synthesis_operation_id: None,
-            synthesis_operation_key: None,
-            synthesized_companions: Vec::new(),
-        }),
-        Event::ArtifactAudioExtractStarted(ArtifactAudioExtractStartedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            source_media_snapshot_id: voom_core::MediaSnapshotId(1),
-            source_bundle_id: voom_core::BundleId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_stream: ArtifactAudioStreamPayload {
-                snapshot_stream_id: "s1".to_owned(),
-                provider_stream_index: 1,
-            },
-            role: "primary".to_owned(),
-            target_codec: "aac".to_owned(),
-            output_container: "mka".to_owned(),
-            provider: None,
-            provider_version: None,
-            outputs: Vec::new(),
-        }),
-        Event::ArtifactAudioExtractProgress(ArtifactAudioExtractProgressPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            source_media_snapshot_id: voom_core::MediaSnapshotId(1),
-            source_bundle_id: voom_core::BundleId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_stream: ArtifactAudioStreamPayload {
-                snapshot_stream_id: "s1".to_owned(),
-                provider_stream_index: 1,
-            },
-            percent_bps: None,
-            message: None,
-            provider: None,
-            provider_version: None,
-        }),
-        Event::ArtifactAudioExtractSucceeded(ArtifactAudioExtractSucceededPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: voom_core::FileLocationId(1),
-            source_media_snapshot_id: voom_core::MediaSnapshotId(1),
-            source_bundle_id: voom_core::BundleId(1),
-            artifact_handle_id: voom_core::ArtifactHandleId(1),
-            artifact_location_id: voom_core::ArtifactLocationId(1),
-            staging_path: "/staging/x".to_owned(),
-            selected_stream: ArtifactAudioStreamPayload {
-                snapshot_stream_id: "s1".to_owned(),
-                provider_stream_index: 1,
-            },
-            selected_snapshot_stream_id: "s1".to_owned(),
-            role: "primary".to_owned(),
-            output_container: "mka".to_owned(),
-            output_audio_codec: "aac".to_owned(),
-            provider: "ffmpeg".to_owned(),
-            provider_version: "1".to_owned(),
-            outputs: Vec::new(),
-        }),
-        Event::ArtifactAudioExtractFailed(ArtifactAudioExtractFailedPayload {
-            job_id: voom_core::JobId(1),
-            ticket_id: voom_core::TicketId(1),
-            lease_id: None,
-            source_file_version_id: voom_core::FileVersionId(1),
-            source_file_location_id: None,
-            source_media_snapshot_id: None,
-            source_bundle_id: voom_core::BundleId(1),
-            artifact_handle_id: None,
-            artifact_location_id: None,
-            staging_path: None,
-            selected_stream: None,
-            role: None,
-            failure_class: FailureClass::WorkerCrash,
-            error_code: "AUDIO_EXTRACT_FAILED".to_owned(),
-            message: "m".to_owned(),
-            provider: None,
-            provider_version: None,
-            outputs: Vec::new(),
-        }),
         Event::IssueOpened(issue_payload("planned")),
         Event::IssueUpdated(issue_payload("open")),
         Event::IssueResolved(issue_payload("resolved")),
@@ -824,24 +496,12 @@ fn event_kind_matches_serde_tag() {
             produced_by: "x".to_owned(),
             produced_from_version_id: None,
         }),
-        Event::FileLocationRecorded(FileLocationRecordedPayload {
-            file_location_id: voom_core::FileLocationId(1),
-            file_version_id: voom_core::FileVersionId(1),
-            kind: "local_path".to_owned(),
-            value: "/legacy/x.mkv".to_owned(),
-        }),
         Event::FileLocationRootedRecorded(FileLocationRootedRecordedPayload {
             file_location_id: voom_core::FileLocationId(1),
             file_version_id: voom_core::FileVersionId(1),
             storage_root_id: voom_core::StorageRootId(1),
             provider_relative_locator: voom_core::ProviderRelativeLocator::new("x.mkv".to_owned())
                 .unwrap(),
-        }),
-        Event::FileLocationAliased(FileLocationAliasedPayload {
-            file_location_id: voom_core::FileLocationId(1),
-            file_version_id: voom_core::FileVersionId(1),
-            kind: "local_path".to_owned(),
-            value: "/legacy/x.mkv".to_owned(),
         }),
         Event::FileLocationRootedAliased(FileLocationRootedAliasedPayload {
             file_location_id: voom_core::FileLocationId(1),
@@ -854,14 +514,6 @@ fn event_kind_matches_serde_tag() {
             file_location_id: voom_core::FileLocationId(1),
             file_version_id: voom_core::FileVersionId(1),
             retired_at: OffsetDateTime::UNIX_EPOCH,
-        }),
-        Event::FileLocationRecordedByMove(FileLocationRecordedByMovePayload {
-            retired_file_location_id: voom_core::FileLocationId(1),
-            new_file_location_id: voom_core::FileLocationId(2),
-            file_version_id: voom_core::FileVersionId(1),
-            kind: "local_path".to_owned(),
-            value: "/legacy/x.mkv".to_owned(),
-            observed_at: OffsetDateTime::UNIX_EPOCH,
         }),
         Event::FileLocationRootedRecordedByMove(FileLocationRootedRecordedByMovePayload {
             retired_file_location_id: voom_core::FileLocationId(1),
@@ -989,6 +641,27 @@ fn event_kind_matches_serde_tag() {
             tag,
             event.kind().as_str(),
             "serde tag drift for variant {event:?}"
+        );
+    }
+}
+
+#[test]
+fn removed_event_tags_do_not_deserialize() {
+    for wire in [
+        "artifact.staged",
+        "artifact.transcode_started",
+        "artifact.remux_succeeded",
+        "artifact.audio_transcode_failed",
+        "artifact.audio_extract_quiesced",
+        "file_location.recorded",
+        "file_location.aliased",
+        "file_location.recorded_by_move",
+    ] {
+        let json = serde_json::json!({ "kind": wire, "payload": {} });
+        let err = serde_json::from_value::<Event>(json).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown variant"),
+            "{wire} must be an unknown Event tag: {err}"
         );
     }
 }
