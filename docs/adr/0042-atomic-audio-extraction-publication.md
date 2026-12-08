@@ -21,7 +21,7 @@ generic `artifact_lineage` parent/child-handle relation cannot express the
 required file-version and snapshot-stream lineage.
 
 Design:
-[`docs/superpowers/specs/2026-07-26-issue-337-atomic-audio-sidecars-design.md`](../superpowers/specs/2026-07-26-issue-337-atomic-audio-sidecars-design.md).
+[`docs/workflow/specs/2026-07-26-issue-337-atomic-audio-sidecars-design.md`](../workflow/specs/2026-07-26-issue-337-atomic-audio-sidecars-design.md).
 
 ## Decision
 

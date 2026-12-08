@@ -167,7 +167,7 @@ objects can call only the persistence domains they declare.
 - `rg -n '\bIdentityRepo\b' docs/specs --glob '*.md'` finds only this decision
   record's historical explanation. The two current specs that describe active
   APIs use the new owning capability. Historical records under
-  `docs/superpowers/specs/` remain unchanged because they describe the API that
+  `docs/workflow/specs/` remain unchanged because they describe the API that
   existed when those plans were executed, not the current contract.
 - `just fmt-check`, `just check-test-layout`, `just lint`, `just test`, and
   `just doc` pass with zero failures and zero warnings. The existing inventory

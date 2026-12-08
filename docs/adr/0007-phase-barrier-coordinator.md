@@ -9,7 +9,7 @@
 
 Sprint 16 needs a control-plane coordinator that runs the existing workflow
 executor one phase at a time across a `PolicyInputSet`, with phases as barriers
-across files (spec `docs/superpowers/specs/2026-05-29-voom-sprint-16-design.md`).
+across files (spec `docs/workflow/specs/2026-05-29-voom-sprint-16-design.md`).
 Two interface decisions are left open by the spec and the dependency ADRs:
 
 1. **Job ownership across phases.** `WorkflowExecutor::submit_and_run`
