@@ -197,39 +197,43 @@ jobs:
         with:
           path: ${{ runner.temp }}/pcm-image
           key: pcm-image-${{ hashFiles('containers/ffmpeg/Dockerfile', 'containers/ffmpeg/pcm-wavex.patch', 'containers/ffmpeg/source-sha256', 'containers/ffmpeg/.dockerignore', 'containers/ffmpeg/build.sh') }}
+      # A hit that fails to load falls back to the verified build below; main cannot
+      # re-save an existing key, so a persistent load failure needs a key bump.
       - name: Load built PCM image
+        id: pcm-load
         if: steps.pcm-image.outputs.cache-hit == 'true'
+        continue-on-error: true
         run: |
-          image=$(cat "$RUNNER_TEMP/pcm-image/image-id")
-          [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Malformed cached image id" >&2; exit 1; }
-          docker load --input "$RUNNER_TEMP/pcm-image/image.tar"
-          docker image inspect "$image" >/dev/null || {
-            echo "Cached image $image did not load; bump the pcm-image cache key" >&2; exit 1; }
+          fail() { echo "::warning::$1; building instead (bump the pcm-image cache key)"; exit 1; }
+          image=$(cat "$RUNNER_TEMP/pcm-image/image-id") || fail "Cached image id unreadable"
+          [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Malformed cached image id"
+          docker load --input "$RUNNER_TEMP/pcm-image/image.tar" || fail "docker load failed"
+          docker image inspect "$image" >/dev/null || fail "Cached image $image did not load"
           printf 'PCM_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
       # The cache and every mirror are untrusted transport: container-sources keeps only
       # files matching source-sha256, and the builder re-verifies digests and signature.
       - name: Restore pinned FFmpeg sources
-        if: steps.pcm-image.outputs.cache-hit != 'true'
+        if: steps.pcm-load.outcome != 'success'
         id: ffmpeg-sources
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/ffmpeg-sources
           key: ffmpeg-sources-${{ hashFiles('containers/ffmpeg/source-sha256') }}
       - name: Fetch or verify pinned FFmpeg sources
-        if: steps.pcm-image.outputs.cache-hit != 'true'
+        if: steps.pcm-load.outcome != 'success'
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg-sources"
           just container-sources "$RUNNER_TEMP/ffmpeg-sources"
       - name: Save pinned FFmpeg sources
         if: >-
-          steps.pcm-image.outputs.cache-hit != 'true' &&
+          steps.pcm-load.outcome != 'success' &&
           steps.ffmpeg-sources.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/ffmpeg-sources
           key: ffmpeg-sources-${{ hashFiles('containers/ffmpeg/source-sha256') }}
       - name: Build pinned native image
-        if: steps.pcm-image.outputs.cache-hit != 'true'
+        if: steps.pcm-load.outcome != 'success'
         run: |
           image=$(just container-build docker "$RUNNER_TEMP/ffmpeg-sources")
           printf 'PCM_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
