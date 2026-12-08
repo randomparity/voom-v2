@@ -81,6 +81,33 @@ jobs:
       - name: Platform checks
         run: just platform-checks
 
+  # The minimum-parallelism end of the range the test job's nextest run covers;
+  # each end has caught races the other missed (see `just test-serial`).
+  serial-tests:
+    name: serial tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
+        with:
+          just-version: '1.58.0'
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg mkvtoolnix
+
+      - name: Serial tests
+        run: just test-serial
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest
@@ -96,10 +123,15 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
-      - name: Install cargo-llvm-cov
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
+        with:
+          just-version: '1.58.0'
+
+      - name: Install cargo-llvm-cov + cargo-nextest
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2.90.3
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest@0.9.152
 
       - name: Install ffmpeg
         run: |
@@ -107,7 +139,7 @@ jobs:
           sudo apt-get install -y ffmpeg mkvtoolnix
 
       - name: Generate lcov
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info -- --test-threads=1
+        run: just coverage
 
       - name: SonarCloud scan
         # Dependabot PRs cannot read repository secrets; keep lcov generation but skip upload.

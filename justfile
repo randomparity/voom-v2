@@ -113,12 +113,21 @@ deny:
     cargo deny check
 
 # Generate workspace coverage in lcov format (consumed by SonarCloud and other readers)
-coverage:
-    cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info -- --test-threads=1
+coverage: (_coverage "--lcov" "--output-path" "lcov.info")
 
 # Generate workspace coverage as a browsable HTML report
-coverage-html:
-    cargo llvm-cov --workspace --all-features --html -- --test-threads=1
+coverage-html: (_coverage "--html")
+
+# Run the tests the way `just test` does (prebuild, then parallel nextest with the
+# prebuilt workers) but instrumented, then write the report given in REPORT.
+_coverage +REPORT:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source <(cargo llvm-cov show-env --sh)
+    cargo llvm-cov clean --workspace
+    cargo build --workspace --all-features --all-targets
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
+    cargo llvm-cov report {{REPORT}}
 
 # Enforce the sibling-test layout: no inline tests in src/, every *_test.rs is linked
 check-test-layout:
@@ -212,7 +221,7 @@ test-repeat PKG FILTER COUNT='25':
 # reproduced on purpose. Each end has found races the other missed, so try both
 # before concluding a test is not flaky.
 
-# Run the suite serialized, as the coverage job does
+# Run the suite serialized, as the serial-tests CI job does
 test-serial *ARGS:
     cargo test --workspace --all-features {{ ARGS }} -- --test-threads=1
 
