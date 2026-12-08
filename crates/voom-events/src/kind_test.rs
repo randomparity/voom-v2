@@ -48,7 +48,6 @@ fn each_kind_has_distinct_wire_string() {
         EventKind::ArtifactLocationRecorded,
         EventKind::ArtifactLocationRetired,
         EventKind::ArtifactLineageRecorded,
-        EventKind::ArtifactStaged,
         EventKind::ArtifactVerificationStarted,
         EventKind::ArtifactVerificationSucceeded,
         EventKind::ArtifactVerificationFailed,
@@ -59,23 +58,6 @@ fn each_kind_has_distinct_wire_string() {
         EventKind::ArtifactCommitIntentRecorded,
         EventKind::ArtifactCommitIntentAuthorized,
         EventKind::ArtifactCommitReceiptReported,
-        EventKind::ArtifactTranscodeStarted,
-        EventKind::ArtifactTranscodeProgress,
-        EventKind::ArtifactTranscodeSucceeded,
-        EventKind::ArtifactTranscodeFailed,
-        EventKind::ArtifactRemuxStarted,
-        EventKind::ArtifactRemuxProgress,
-        EventKind::ArtifactRemuxSucceeded,
-        EventKind::ArtifactRemuxFailed,
-        EventKind::ArtifactAudioTranscodeStarted,
-        EventKind::ArtifactAudioTranscodeProgress,
-        EventKind::ArtifactAudioTranscodeSucceeded,
-        EventKind::ArtifactAudioTranscodeFailed,
-        EventKind::ArtifactAudioExtractStarted,
-        EventKind::ArtifactAudioExtractProgress,
-        EventKind::ArtifactAudioExtractSucceeded,
-        EventKind::ArtifactAudioExtractFailed,
-        EventKind::ArtifactAudioExtractQuiesced,
         EventKind::IssueOpened,
         EventKind::IssueUpdated,
         EventKind::IssueResolved,
@@ -204,7 +186,6 @@ fn every_kind_round_trips_through_as_str_and_from_str() {
         EventKind::ArtifactLocationRecorded,
         EventKind::ArtifactLocationRetired,
         EventKind::ArtifactLineageRecorded,
-        EventKind::ArtifactStaged,
         EventKind::ArtifactVerificationStarted,
         EventKind::ArtifactVerificationSucceeded,
         EventKind::ArtifactVerificationFailed,
@@ -215,23 +196,6 @@ fn every_kind_round_trips_through_as_str_and_from_str() {
         EventKind::ArtifactCommitIntentRecorded,
         EventKind::ArtifactCommitIntentAuthorized,
         EventKind::ArtifactCommitReceiptReported,
-        EventKind::ArtifactTranscodeStarted,
-        EventKind::ArtifactTranscodeProgress,
-        EventKind::ArtifactTranscodeSucceeded,
-        EventKind::ArtifactTranscodeFailed,
-        EventKind::ArtifactRemuxStarted,
-        EventKind::ArtifactRemuxProgress,
-        EventKind::ArtifactRemuxSucceeded,
-        EventKind::ArtifactRemuxFailed,
-        EventKind::ArtifactAudioTranscodeStarted,
-        EventKind::ArtifactAudioTranscodeProgress,
-        EventKind::ArtifactAudioTranscodeSucceeded,
-        EventKind::ArtifactAudioTranscodeFailed,
-        EventKind::ArtifactAudioExtractStarted,
-        EventKind::ArtifactAudioExtractProgress,
-        EventKind::ArtifactAudioExtractSucceeded,
-        EventKind::ArtifactAudioExtractFailed,
-        EventKind::ArtifactAudioExtractQuiesced,
         EventKind::IssueOpened,
         EventKind::IssueUpdated,
         EventKind::IssueResolved,
@@ -250,101 +214,8 @@ fn every_kind_round_trips_through_as_str_and_from_str() {
 }
 
 #[test]
-fn transcode_artifact_event_kinds_use_exact_sprint_12_wire_strings() {
-    let cases = [
-        (
-            EventKind::ArtifactTranscodeStarted,
-            "artifact.transcode_started",
-        ),
-        (
-            EventKind::ArtifactTranscodeProgress,
-            "artifact.transcode_progress",
-        ),
-        (
-            EventKind::ArtifactTranscodeSucceeded,
-            "artifact.transcode_succeeded",
-        ),
-        (
-            EventKind::ArtifactTranscodeFailed,
-            "artifact.transcode_failed",
-        ),
-    ];
-
-    for (kind, wire) in cases {
-        assert_eq!(kind.as_str(), wire);
-        assert_eq!(EventKind::from_str(wire).unwrap(), kind);
-    }
-}
-
-#[test]
-fn remux_artifact_event_kinds_use_exact_sprint_13_wire_strings() {
-    let cases = [
-        (EventKind::ArtifactRemuxStarted, "artifact.remux_started"),
-        (EventKind::ArtifactRemuxProgress, "artifact.remux_progress"),
-        (
-            EventKind::ArtifactRemuxSucceeded,
-            "artifact.remux_succeeded",
-        ),
-        (EventKind::ArtifactRemuxFailed, "artifact.remux_failed"),
-    ];
-
-    for (kind, wire) in cases {
-        assert_eq!(kind.as_str(), wire);
-        assert_eq!(EventKind::from_str(wire).unwrap(), kind);
-    }
-}
-
-#[test]
-fn audio_artifact_event_kinds_use_exact_sprint_14_wire_strings() {
-    let cases = [
-        (
-            EventKind::ArtifactAudioTranscodeStarted,
-            "artifact.audio_transcode_started",
-        ),
-        (
-            EventKind::ArtifactAudioTranscodeProgress,
-            "artifact.audio_transcode_progress",
-        ),
-        (
-            EventKind::ArtifactAudioTranscodeSucceeded,
-            "artifact.audio_transcode_succeeded",
-        ),
-        (
-            EventKind::ArtifactAudioTranscodeFailed,
-            "artifact.audio_transcode_failed",
-        ),
-        (
-            EventKind::ArtifactAudioExtractStarted,
-            "artifact.audio_extract_started",
-        ),
-        (
-            EventKind::ArtifactAudioExtractProgress,
-            "artifact.audio_extract_progress",
-        ),
-        (
-            EventKind::ArtifactAudioExtractSucceeded,
-            "artifact.audio_extract_succeeded",
-        ),
-        (
-            EventKind::ArtifactAudioExtractFailed,
-            "artifact.audio_extract_failed",
-        ),
-        (
-            EventKind::ArtifactAudioExtractQuiesced,
-            "artifact.audio_extract_quiesced",
-        ),
-    ];
-
-    for (kind, wire) in cases {
-        assert_eq!(kind.as_str(), wire);
-        assert_eq!(EventKind::from_str(wire).unwrap(), kind);
-    }
-}
-
-#[test]
 fn staged_artifact_event_kinds_use_exact_sprint_11_wire_strings() {
     let cases = [
-        (EventKind::ArtifactStaged, "artifact.staged"),
         (
             EventKind::ArtifactVerificationStarted,
             "artifact.verification_started",
@@ -401,6 +272,41 @@ fn from_str_rejects_unknown_kind() {
     EventKind::from_str("schema.initialized").unwrap();
 }
 
+const REMOVED_WIRE_KINDS: [&str; 21] = [
+    "artifact.staged",
+    "artifact.transcode_started",
+    "artifact.transcode_progress",
+    "artifact.transcode_succeeded",
+    "artifact.transcode_failed",
+    "artifact.remux_started",
+    "artifact.remux_progress",
+    "artifact.remux_succeeded",
+    "artifact.remux_failed",
+    "artifact.audio_transcode_started",
+    "artifact.audio_transcode_progress",
+    "artifact.audio_transcode_succeeded",
+    "artifact.audio_transcode_failed",
+    "artifact.audio_extract_started",
+    "artifact.audio_extract_progress",
+    "artifact.audio_extract_succeeded",
+    "artifact.audio_extract_failed",
+    "artifact.audio_extract_quiesced",
+    "file_location.recorded",
+    "file_location.aliased",
+    "file_location.recorded_by_move",
+];
+
+#[test]
+fn removed_wire_kinds_are_rejected() {
+    for wire in REMOVED_WIRE_KINDS {
+        let err = EventKind::from_str(wire).unwrap_err();
+        assert!(
+            matches!(err, voom_core::VoomError::Database { .. }),
+            "{wire} must not decode: {err:?}"
+        );
+    }
+}
+
 #[test]
 fn identity_layer_event_kinds_round_trip() {
     for k in [
@@ -411,12 +317,9 @@ fn identity_layer_event_kinds_round_trip() {
         EventKind::AssetBundleMemberRemoved,
         EventKind::FileAssetCreated,
         EventKind::FileVersionCreated,
-        EventKind::FileLocationRecorded,
         EventKind::FileLocationRootedRecorded,
-        EventKind::FileLocationAliased,
         EventKind::FileLocationRootedAliased,
         EventKind::FileLocationRetiredByMove,
-        EventKind::FileLocationRecordedByMove,
         EventKind::FileLocationRootedRecordedByMove,
         EventKind::IdentityEvidenceRecorded,
         EventKind::IdentityEvidenceAccepted,
@@ -460,16 +363,8 @@ fn identity_layer_event_kinds_use_dotted_wire_format() {
         "file_version.created"
     );
     assert_eq!(
-        EventKind::FileLocationRecorded.as_str(),
-        "file_location.recorded"
-    );
-    assert_eq!(
         EventKind::FileLocationRootedRecorded.as_str(),
         "file_location.rooted_recorded"
-    );
-    assert_eq!(
-        EventKind::FileLocationAliased.as_str(),
-        "file_location.aliased"
     );
     assert_eq!(
         EventKind::FileLocationRootedAliased.as_str(),
@@ -478,10 +373,6 @@ fn identity_layer_event_kinds_use_dotted_wire_format() {
     assert_eq!(
         EventKind::FileLocationRetiredByMove.as_str(),
         "file_location.retired_by_move"
-    );
-    assert_eq!(
-        EventKind::FileLocationRecordedByMove.as_str(),
-        "file_location.recorded_by_move"
     );
     assert_eq!(
         EventKind::FileLocationRootedRecordedByMove.as_str(),
