@@ -34,7 +34,6 @@ just smoke
 | `voom-policy` | VOOM policy DSL parser, AST, validation, compilation, fixtures, and video profile settings. |
 | `voom-plan` | Deterministic planning, phase planning, compliance report generation, diagnostics, and plan hashing. |
 | `voom-store` | SQLite pool, migrations, repositories, durable jobs, tickets, leases, identity, artifacts, bundles, nodes, workers, scheduler decisions, policies, and summaries. |
-| `voom-scheduler` | Scheduler scoring, candidate models, score reasons, decisions, and worker selection helpers. |
 | `voom-worker-protocol` | Versioned HTTP/JSON worker protocol, credentials, operation payloads, NDJSON progress codec, and loopback transport. |
 | `voom-control-plane` | App-services layer for health, scan, policy inputs, plan generation, compliance execution, artifact orchestration, node/worker lifecycle, scheduler inspection, and durable workflow execution. |
 | `voom-api` | axum control-plane API router plus the bounded TLS server binary. |
@@ -48,12 +47,6 @@ just smoke
 | `voom-mkvtoolnix-worker` | Local mkvtoolnix-backed remux worker. |
 | `voom-verify-artifact-worker` | Local artifact verification worker. |
 | `voom-backup-worker` | Local artifact backup worker. |
-
-Artifact-domain crate:
-
-| Crate | Purpose |
-|---|---|
-| `voom-artifact` | Pending-commit records, event glue, and commit-recovery data. |
 
 ADR 0050 assigns every byte read and mutation to the storage-owner node agent. The
 control plane retains durable commit authorization and workflow orchestration. Filesystem

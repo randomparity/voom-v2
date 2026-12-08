@@ -8,6 +8,10 @@ use crate::cases::execution::remote_execution::{
     ROUTE_ACQUIRE, RemoteAcquireInput, RemoteAcquireOutcome, RemoteArtifactAccessPlan,
     RemoteLeaseDispatch, ReplayRoute, decode_acquire_replay, is_remote_replayable_error,
 };
+use crate::scheduler::{
+    NodeCandidate, SCORING_VERSION, SchedulerCandidate, SchedulerScorer, ScoreDecision,
+    ScoreOutcome, ScoreReasonCode, TicketCandidate, WorkerCandidate,
+};
 use crate::workflow::plan::artifact_access_resolution::{
     AccessResolution, AccessResolutionError, resolve_artifact_access,
 };
@@ -22,10 +26,6 @@ use voom_core::{
         AccessReferenceReason, AccessRejectionEvidence, DecisionAccessEvidence,
         OwnerAccessEvidence, RootEpoch,
     },
-};
-use voom_scheduler::{
-    NodeCandidate, SCORING_VERSION, SchedulerCandidate, SchedulerScorer, ScoreDecision,
-    ScoreOutcome, ScoreReasonCode, TicketCandidate, WorkerCandidate,
 };
 use voom_store::repo::execution::leases::{
     LeaseAcquireOutcome, LeaseIneligibilityReason, NewLease,
@@ -1004,7 +1004,7 @@ fn first_rejection_reason(explanation: &JsonValue) -> ScoreReasonCode {
 }
 
 fn selected_candidate_for_score(
-    score: &voom_scheduler::ScoreDecision,
+    score: &crate::scheduler::ScoreDecision,
     candidates: &[SchedulerCandidate],
 ) -> Result<SchedulerCandidate, VoomError> {
     let selected = score
@@ -1061,7 +1061,7 @@ fn selected_candidate_key(
 
 pub(super) fn decision_from_score(
     input: &RemoteAcquireInput,
-    score: &voom_scheduler::ScoreDecision,
+    score: &crate::scheduler::ScoreDecision,
     selected: Option<(TicketId, WorkerId, NodeId, LeaseId)>,
     access_evidence: Result<Option<DecisionAccessEvidence>, VoomError>,
     now: OffsetDateTime,
@@ -1183,7 +1183,7 @@ pub(super) fn scheduler_reason(reason: ScoreReasonCode) -> StoreSchedulerReasonC
     }
 }
 
-fn scheduler_summary(score: &voom_scheduler::ScoreDecision) -> String {
+fn scheduler_summary(score: &crate::scheduler::ScoreDecision) -> String {
     match score.outcome {
         ScoreOutcome::Selected => {
             if let Some(selected) = &score.selected {
@@ -1204,7 +1204,7 @@ fn scheduler_summary(score: &voom_scheduler::ScoreDecision) -> String {
 
 pub(super) fn suppression_key(
     input: &RemoteAcquireInput,
-    score: &voom_scheduler::ScoreDecision,
+    score: &crate::scheduler::ScoreDecision,
     candidate_count: u32,
 ) -> Option<String> {
     if score.outcome == ScoreOutcome::Selected {

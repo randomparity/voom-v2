@@ -35,12 +35,10 @@ sqlx = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
-voom-artifact = { workspace = true }
 voom-core = { workspace = true }
 voom-events = { workspace = true }
 voom-plan = { workspace = true }
 voom-policy = { workspace = true }
-voom-scheduler = { workspace = true }
 voom-store = { workspace = true }
 voom-worker-protocol = { workspace = true }
 

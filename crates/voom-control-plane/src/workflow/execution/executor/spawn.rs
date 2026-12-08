@@ -5,11 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::scheduler::{WorkerView, select_least_loaded_worker};
 use voom_core::OperationKind;
 use voom_core::{
     FailureClass, TicketId, TicketOperation, VideoEncoderBackend, VoomError, WorkerId,
 };
-use voom_scheduler::{WorkerView, select_least_loaded_worker};
 use voom_store::repo::execution::leases::{LeaseAcquireOutcome, NewLease};
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::repo::execution::workers::WorkerOperationCandidate;
