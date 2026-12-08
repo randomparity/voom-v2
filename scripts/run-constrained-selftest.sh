@@ -268,10 +268,11 @@ signal_case HUP 143
 signal_case QUIT 143
 
 # A signal after the loops start but before the forwarding trap exists must
-# still reap them. Untrapped, QUIT kills the shell without running the EXIT
-# trap. Bash ignores signals while it waits on a foreground child, so the window
-# is only open while the shell itself is executing: the `[ -b ]` device check is
-# doubled to spin in-shell until released, which holds the script inside it.
+# still reap them. Without the early trap the outcome depends on the bash
+# version: QUIT is ignored or skips the EXIT trap, and INT and HUP exit 130 and
+# 129. Handlers run only between the shell's own commands, so the `[ -b ]`
+# device check is doubled to spin in-shell until released, which holds the
+# script inside the window. The findmnt and lsblk substitutions are not covered.
 cat > "$fixtures/discovery-environment" <<'MOCKS' || exit 1
 . "$FIXTURE_LOAD_ENVIRONMENT"
 [() {
@@ -301,6 +302,11 @@ early_signal_case() {
 		tries=$((tries + 1))
 	done
 	[ -e "$fixtures/discovery" ] || fail "early $signal: script never reached the device check"
+	tries=0
+	while [ "$(recorded 'while :')" -lt 2 ] && [ "$tries" -lt 100 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
 	[ "$(recorded 'while :')" -eq 2 ] || fail "early $signal: expected 2 competing loops"
 	kill "-$signal" "$pid"
 	: > "$fixtures/discovery.release"
