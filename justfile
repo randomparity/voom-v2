@@ -124,9 +124,12 @@ coverage-html: (_coverage "--html")
 
 # Run the tests the way `just test` does (prebuild, then parallel nextest with the
 # prebuilt workers) but instrumented, then write the report given in REPORT.
+# Instrumented artifacts stay in their own target dir: cargo does not fingerprint
+# the coverage wrapper, so sharing target/ would hand `just test` instrumented binaries.
 _coverage +REPORT:
     #!/usr/bin/env bash
     set -euo pipefail
+    export CARGO_TARGET_DIR=target/llvm-cov-target
     source <(cargo llvm-cov show-env --sh)
     cargo llvm-cov clean --workspace
     cargo build --workspace --all-features --all-targets
