@@ -22,7 +22,7 @@ typed policy view, supervisor-owned provider identity, and an execution
 preflight over those facts.
 
 The design is detailed in
-[`docs/superpowers/specs/2026-07-24-issue-327-requires-tools-preflight-design.md`](../superpowers/specs/2026-07-24-issue-327-requires-tools-preflight-design.md).
+[`docs/workflow/specs/2026-07-24-issue-327-requires-tools-preflight-design.md`](../workflow/specs/2026-07-24-issue-327-requires-tools-preflight-design.md).
 
 ## Decision
 

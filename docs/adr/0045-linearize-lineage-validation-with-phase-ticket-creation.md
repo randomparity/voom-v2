@@ -25,7 +25,7 @@ The commit that creates and readies a phase invocation's root tickets is
 therefore the earliest durable point at which dispatch has begun.
 
 Design:
-[`docs/superpowers/specs/2026-07-27-issue-352-superseded-dispatch-design.md`](../superpowers/specs/2026-07-27-issue-352-superseded-dispatch-design.md).
+[`docs/workflow/specs/2026-07-27-issue-352-superseded-dispatch-design.md`](../workflow/specs/2026-07-27-issue-352-superseded-dispatch-design.md).
 
 ## Decision
 

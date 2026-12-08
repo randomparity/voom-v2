@@ -135,4 +135,5 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0150](0150-reextract-after-abandoned-extraction.md) | Re-extract outputs after an abandoned extraction operation | Accepted |
 | [0151](0151-abandon-group-on-target-absent-evidence.md) | Abandon an extraction group on target-absent evidence | Accepted |
 | [0152](0152-delete-destructive-commit-gate.md) | Delete the destructive commit gate and its persisted state | Accepted |
+| [0156](0156-working-spec-retention.md) | Retain working specs for about 60 days under docs/workflow/specs | Accepted |
 | [0158](0158-vaapi-ten-bit-encode-proof.md) | VAAPI 10-bit encode is probe-proven and recorded additively | Accepted |

@@ -44,7 +44,7 @@ The fix is also not a one-liner. Dropping `exec` would keep the shell alive to
 run the trap, but it changes the process tree the scope wraps and the exit-status
 path that `systemd-run --scope` currently propagates directly, both of which the
 acceptance protocol in
-`docs/workflow/plans/2026-08-27-cancelled-begin-immediate-lock-leak.md` depends
+[2026-08-27-cancelled-begin-immediate-lock-leak.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-08-27-cancelled-begin-immediate-lock-leak.md) depends
 on. Whatever replaces it needs a selftest case that exercises `--load`, which
 `--print-plan` currently short-circuits.
 

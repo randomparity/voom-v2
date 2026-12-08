@@ -36,6 +36,10 @@ use voom_worker_protocol::{
 mod audio;
 mod group;
 mod reuse;
+mod wake;
+
+pub(crate) use wake::PublicationWake;
+use wake::{FALLBACK_POLL, next_check};
 
 pub(crate) use audio::{AudioAdmission, admit_in_tx as admit_audio_in_tx};
 pub(crate) use group::finish_extraction_group_in_tx;
@@ -617,6 +621,17 @@ pub(crate) async fn finish_in_tx(
 
 impl PendingMedia {
     pub(crate) async fn wait(self, cp: &ControlPlane) -> Result<RemoteCompleteOutcome, VoomError> {
+        self.wait_with_fallback(cp, FALLBACK_POLL).await
+    }
+
+    /// `fallback` is a test seam; production always waits `FALLBACK_POLL`.
+    async fn wait_with_fallback(
+        self,
+        cp: &ControlPlane,
+        fallback: std::time::Duration,
+    ) -> Result<RemoteCompleteOutcome, VoomError> {
+        // Subscribe before the first read so a publish that lands mid-read still wakes us.
+        let mut wake = cp.publication_wake.subscribe();
         loop {
             let mut tx =
                 voom_store::tx::begin_read_only(&cp.pool, "owner media completion wait").await?;
@@ -667,7 +682,7 @@ impl PendingMedia {
             // Keep replay and held-lease checks in one snapshot: a later lease
             // read could mistake successful publication for lost authority.
             commit_tx(tx).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            next_check(&mut wake, fallback).await;
         }
     }
 }

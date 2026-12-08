@@ -33,16 +33,16 @@ pub use http::{
 };
 pub use operations::audio::{
     AUDIO_PROFILE_DEFAULT, AudioCompatibilitySettings, AudioDispositionFact, AudioExpectedFacts,
-    AudioObservedFacts, AudioOutputStreamFact, AudioStreamRef, CompatibilityStreamIdentity,
-    EXTRACT_AUDIO_CODEC, EXTRACT_AUDIO_CONTAINER, ExtractAudioContractError, ExtractAudioInput,
-    ExtractAudioOutput, ExtractAudioOutputDescriptor, ExtractAudioOutputResult,
-    ExtractAudioRequest, ExtractAudioResult, ExtractAudioStatus, TRANSCODE_AUDIO_CODEC_AAC,
-    TRANSCODE_AUDIO_CODEC_AC3, TRANSCODE_AUDIO_CODEC_ALAC, TRANSCODE_AUDIO_CODEC_EAC3,
-    TRANSCODE_AUDIO_CODEC_FLAC, TRANSCODE_AUDIO_CODEC_OPUS, TRANSCODE_AUDIO_CONTAINER,
-    TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult,
-    TranscodeAudioSelection, TranscodeAudioSettings, TranscodeAudioStatus,
-    audio_target_bitrate_kbps_per_channel, is_supported_transcode_audio_codec,
-    validate_extract_audio_request, validate_extract_audio_result,
+    AudioOutputStreamFact, AudioStreamRef, CompatibilityStreamIdentity, EXTRACT_AUDIO_CODEC,
+    EXTRACT_AUDIO_CONTAINER, ExtractAudioContractError, ExtractAudioInput, ExtractAudioOutput,
+    ExtractAudioOutputDescriptor, ExtractAudioOutputResult, ExtractAudioRequest,
+    ExtractAudioResult, ExtractAudioStatus, TRANSCODE_AUDIO_CODEC_AAC, TRANSCODE_AUDIO_CODEC_AC3,
+    TRANSCODE_AUDIO_CODEC_ALAC, TRANSCODE_AUDIO_CODEC_EAC3, TRANSCODE_AUDIO_CODEC_FLAC,
+    TRANSCODE_AUDIO_CODEC_OPUS, TRANSCODE_AUDIO_CONTAINER, TranscodeAudioInput,
+    TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult, TranscodeAudioSelection,
+    TranscodeAudioSettings, TranscodeAudioStatus, audio_target_bitrate_kbps_per_channel,
+    is_supported_transcode_audio_codec, validate_extract_audio_request,
+    validate_extract_audio_result,
 };
 pub use operations::backup::{BackUpFileRequest, BackUpFileResult, BackUpFileStatus};
 pub use operations::dispatch::{
@@ -62,9 +62,8 @@ pub use operations::publication::{
     OwnerObservedOutput, OwnerProbeEvidence, owner_dispatch_idempotency_key,
 };
 pub use operations::remux::{
-    REMUX_CONTAINER_MKV, RemuxExpectedFacts, RemuxInput, RemuxObservedFacts, RemuxOutput,
-    RemuxRequest, RemuxResult, RemuxSelection, RemuxStatus, RemuxStreamRef, RemuxTrackGroup,
-    is_supported_remux_container,
+    REMUX_CONTAINER_MKV, RemuxExpectedFacts, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult,
+    RemuxSelection, RemuxStatus, RemuxStreamRef, RemuxTrackGroup, is_supported_remux_container,
 };
 pub use operations::scan_library::{
     MAX_PROGRESS_CANDIDATES, MAX_PROGRESS_PAYLOAD_BYTES, ScanCandidate, ScanCandidateFile,
@@ -74,15 +73,13 @@ pub use operations::scan_library::{
 pub use operations::transcode_video::{
     TRANSCODE_VIDEO_CODEC, TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1,
     TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
-    TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoObservedFacts,
-    TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult,
-    TranscodeVideoStatus, canonical_video_codec, is_supported_transcode_video_codec,
-    is_supported_transcode_video_container, normalize_codec_token,
-    validate_profile_against_descriptor,
+    TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile,
+    TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus, canonical_video_codec,
+    is_supported_transcode_video_codec, is_supported_transcode_video_container,
+    normalize_codec_token, validate_profile_against_descriptor,
 };
 pub use operations::verify_artifact::{
-    VerifyArtifactExpectedFacts, VerifyArtifactObservedFacts, VerifyArtifactRequest,
-    VerifyArtifactResult, VerifyArtifactStatus,
+    VerifyArtifactExpectedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 pub use startup::{
     DEFAULT_WORKER_BIND, FFPROBE_STARTUP_COORDINATION_SECONDS, FFPROBE_STARTUP_TIMEOUT,

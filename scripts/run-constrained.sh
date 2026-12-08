@@ -149,6 +149,10 @@ cleanup() {
 	return 0
 }
 trap cleanup EXIT
+# Until the forwarding trap below replaces it, a signal during setup (loop
+# start, device discovery) must exit through the EXIT trap so the loops are
+# reaped. Untrapped, QUIT does not reliably run it.
+trap 'exit 143' INT TERM HUP QUIT
 
 if [ "$LOAD" -gt 0 ]; then
 	while read -r cpu; do

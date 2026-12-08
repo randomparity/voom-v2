@@ -20,7 +20,7 @@ the file chain, so mapping it to either existing success value would misstate op
 history and `run_if ... modified` semantics.
 
 Design:
-[`docs/superpowers/specs/2026-07-27-issue-334-policy-verification-design.md`](../superpowers/specs/2026-07-27-issue-334-policy-verification-design.md).
+[`docs/workflow/specs/2026-07-27-issue-334-policy-verification-design.md`](../workflow/specs/2026-07-27-issue-334-policy-verification-design.md).
 
 ## Decision
 
