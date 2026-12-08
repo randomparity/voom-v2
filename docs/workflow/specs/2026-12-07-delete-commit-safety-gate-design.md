@@ -137,7 +137,8 @@ reported to the campaign as follow-up candidates.
   location. It still asserts the `CONFLICT` code, a `Running` session, no retirement, no
   replay row, and success on retry once the intent row is deleted.
 - `rg -n '\bcommit_intents\b|commit_intent_scope_members|\bCommitId\b|commit_safety_gate::|commit_safety_gate/|mod commit_safety_gate|consult_pending_commit_lock|SubjectType::CommitIntent' crates scripts docs/payload-contract-inventory.md`
-  returns no hit outside the new migration test. The control-plane functions
+  returns no hit outside the new migration test and the `MIGRATION_0048_SQL` doc comment in
+  `crates/voom-store/src/migrator.rs`. The control-plane functions
   `evaluate_commit_safety_gate` and `check_commit_safety_gate` keep their names; they are the
   live lineage gate.
 - `just ci` passes.
