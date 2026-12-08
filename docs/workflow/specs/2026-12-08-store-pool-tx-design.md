@@ -14,7 +14,9 @@ them. Repository signatures are the next step (#1045).
 In: `StorePool` and `StoreTx<'a>` in `crates/voom-store/src/{pool,tx}.rs`, re-exported from
 `lib.rs`; the four openers and `begin_savepoint` on them; opaque `StoreTxError` and
 `StoreConn<'c>`; transitional raw accessors (ADR 0157 point 4); mechanical opener call-site
-edits in `voom-store`, `voom-control-plane`, `voom-test-support`, `voom-artifact` and the two
+edits in each workspace file that calls an opener (`voom-store`, `voom-control-plane`, and
+`crates/voom-node-agent/tests/primary_audio_compatibility.rs`; `voom-test-support` and
+`voom-artifact` only if a hit appears) and the two
 `StoreTxError` sites in `crates/voom-cli/tests/support/owner_node.rs`; the private
 `&mut Transaction` parameters that feed `begin_savepoint` (`artifact/commit/intent.rs`,
 `scan/sessions.rs`); the
