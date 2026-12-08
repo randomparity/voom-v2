@@ -3,6 +3,7 @@ use std::path::Path;
 use voom_worker_protocol::ObservedFileFacts;
 use voom_worker_protocol::file_observation::{self, FileObservationError};
 
+#[cfg(target_os = "linux")]
 pub(crate) use voom_worker_protocol::file_observation::modified_at;
 
 use crate::WorkerError;
@@ -13,6 +14,7 @@ pub async fn observe_file_facts(path: &Path) -> Result<ObservedFileFacts, Worker
         .map_err(|err| worker_error(path, err))
 }
 
+#[cfg(target_os = "linux")]
 /// Open `path` as a regular file (no symlink following) and return it with its
 /// opened-descriptor metadata.
 pub(crate) async fn open_regular_file(
