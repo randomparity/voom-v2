@@ -22,7 +22,7 @@
 //! lock and the worker's rendezvous acknowledgement already rolls back a cancelled
 //! open. See [ADR 0087].
 //!
-//! The openers return [`StoreTx`] and take [`StorePool`](crate::StorePool), the opaque
+//! The openers return [`StoreTx`] and take [`StorePool`], the opaque
 //! boundary types of [ADR 0157]; the raw `sqlx` types remain reachable only through the
 //! items documented `# Transitional`.
 //!
