@@ -61,6 +61,7 @@ jobs:
           just-version: '1.58.0'
 
       - name: Install cargo-deny + cargo-audit
+        if: runner.os == 'Linux'
         run: cargo install --locked cargo-deny cargo-audit
 
       - name: Install cargo-nextest
@@ -77,6 +78,11 @@ jobs:
       - name: Install ffmpeg + mkvtoolnix (macOS)
         if: runner.os == 'macOS'
         run: brew list ffmpeg mkvtoolnix >/dev/null 2>&1 || brew install ffmpeg mkvtoolnix
+
+      # OS-independent results; running them on macOS too only adds macOS queue time.
+      - name: Portable checks
+        if: runner.os == 'Linux'
+        run: just portable-checks
 
       - name: Platform checks
         run: just platform-checks

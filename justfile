@@ -27,7 +27,7 @@ setup:
     @echo "==> Setup complete. Try: just ci"
 
 # Run the exact set of checks GitHub Actions runs
-ci: source-checks platform-checks
+ci: source-checks portable-checks platform-checks
     @echo "==> All CI checks passed"
 
 # Source guards retain both GNU and BSD coverage in CI
@@ -51,9 +51,12 @@ check-host-paths-selftest:
 acceptance-bootstrap-selftest:
     python3 scripts/acceptance-bootstrap-selftest.py
 
+# Checks whose result cannot depend on the host OS; CI runs them on Linux only
+portable-checks: fmt-check test-wiring doc deny audit
+
 # Keep platform verification on both supported CI runners
-platform-checks: fmt-check lint select-ffmpeg-asset-selftest \
-    run-constrained-selftest constrained-recipes-selftest test doc deny audit
+platform-checks: lint select-ffmpeg-asset-selftest \
+    run-constrained-selftest constrained-recipes-selftest test
 
 # Pin the same workflow analyzers locally and in source CI jobs
 setup-workflow-tools:
@@ -81,13 +84,14 @@ test:
     # here keeps those calls no-ops so a worker binary is never relinked while a
     # concurrently-running test execs it (ETXTBSY). Same feature set as the test run.
     cargo build --workspace --all-features --all-targets
-    # Guard test-target wiring without the workspace's --all-features override.
-    # Compile-only: the all-features run below executes these same tests.
-    cargo check -p voom-control-plane --tests
     # nextest runs tests from every binary at once, one process per test
     # (`.config/nextest.toml`); it does not run doctests, so cargo test does.
     VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
     cargo test --doc --workspace --all-features
+
+# Compile-check control-plane test wiring under default features (`just test` runs all-features)
+test-wiring:
+    cargo check -p voom-control-plane --tests
 
 # Light per-commit test run (default features). Prebuilds every binary so test
 # helpers never relink a worker another test is executing (ETXTBSY, #586).
