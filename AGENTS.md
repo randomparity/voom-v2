@@ -86,10 +86,11 @@ All routine actions go through `just` (see `justfile`):
 | Command | Purpose |
 |---|---|
 | `just setup` | One-shot bootstrap: toolchain, cargo tools, git hooks via `prek`. |
-| `just ci` | Run the exact CI suite locally: `fmt-check`, `lint`, `check-test-layout`, `test`, `doc`, `deny`, `audit`. |
+| `just ci` | Run the exact CI suite locally: `source-checks`, `portable-checks` (`fmt-check`, `test-wiring`, `doc`, `deny`, `audit`; CI runs these on Linux only), and `platform-checks` (`lint`, script selftests, `test`; CI runs these on Linux and macOS). |
 | `just fmt` / `just fmt-check` | `cargo fmt --all` (write / check). |
 | `just lint` | `cargo clippy --workspace --all-targets --all-features -- -D warnings`. |
-| `just test` | Prebuild all targets, compile-check default-feature `voom-control-plane` tests, then `cargo nextest run --workspace --all-features` and the doctests via `cargo test --doc`. |
+| `just test` | Prebuild all targets, then `cargo nextest run --workspace --all-features` and the doctests via `cargo test --doc`. |
+| `just test-wiring` | Compile-check default-feature `voom-control-plane` tests (catches tests wired only under `--all-features`). |
 | `just audit` / `just deny` | Supply-chain checks (`cargo-audit`, `cargo-deny`). |
 | `just run -- <args>` | Invoke the `voom` CLI from source. |
 | `just smoke` | End-to-end check of `version` / `health` / `init` against an ephemeral SQLite. |
