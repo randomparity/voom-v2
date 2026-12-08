@@ -46,9 +46,8 @@ one (#1044). Repository signatures (#1045), control-plane callers (#1046, #1047)
   `&mut *tx` on an owned `StoreTx` yields the raw transaction rather than the connection, so
   the roughly 70 such sites (`rg -n '&mut \*[a-z_]*tx\b' crates -g '*.rs'`) are rewritten to
   `&mut **tx` where the compiler requires. A commit or rollback error that a caller binds as
-  `sqlx::Error` (for example `crates/voom-cli/tests/support/owner_node.rs`) or converts with
-  `?` needs `StoreTxError::as_raw` or an explicit `map_err`. `Deref` uses are not greppable;
-  #1045 finds them by removing the impl and fixing the compile errors.
+  `sqlx::Error` or converts with `?` needs `StoreTxError::as_raw` or an explicit `map_err`.
+  `Deref` uses are not greppable; #1045 finds them by removing the impl and fixing the compile errors.
 - `StorePool::wrap` clones the pool handle (an `Arc` increment) at each not-yet-migrated
   call site; this cost disappears when repositories hold `StorePool` (#1028).
 - `check-transaction-openers` still matches the same syntax; its update belongs to #1019.
