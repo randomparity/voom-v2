@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -37,8 +38,15 @@ pub struct WorkerBinaryGuard;
 pub fn prepare_worker_binaries() -> io::Result<WorkerBinaryGuard> {
     // Verification remains a bundled control-plane operation; build its
     // worker before the scenarios so a test never relinks it during dispatch.
-    cargo_build_package("voom-verify-artifact-worker")
-        .map_err(|error| io::Error::other(error.to_string()))?;
+    // The scenarios run in parallel, so build once per process: a second
+    // build could relink the worker while another scenario executes it.
+    static BUILT: OnceLock<Result<(), String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            cargo_build_package("voom-verify-artifact-worker").map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(io::Error::other)?;
     Ok(WorkerBinaryGuard)
 }
 

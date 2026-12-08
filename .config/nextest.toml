@@ -1,0 +1,18 @@
+# Under `cargo test`, the durable-workflow tests that start process providers
+# serialize on PROCESS_PROVIDER_TEST_LOCK. Nextest runs every test in its own
+# process, where that lock cannot reach its siblings, so the module shares a
+# single-slot test group instead.
+[test-groups]
+durable-workflow-providers = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(voom-control-plane) & test(/^workflow::durable_workflow::tests::/)'
+test-group = 'durable-workflow-providers'
+
+# These binaries swap the ffprobe binary that sits next to the workers in the
+# shared target directory. Their own file lock orders them against each other,
+# but tests that only spawn workers do not take it, so nothing else may run
+# while they do. cargo test got this for free by running binaries one at a time.
+[[profile.default.overrides]]
+filter = 'binary_id(voom-control-plane::commit_use_lease_gate) | binary_id(voom-control-plane::recover_commit_gate) | binary_id(voom-control-plane::staged_artifact_flow)'
+threads-required = 'num-test-threads'
