@@ -198,7 +198,13 @@ impl ControlPlane {
         &self,
         input: RemoteScanStartInput,
     ) -> Result<RemoteScanStartOutcome, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "sessions: start_scan_session").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "sessions: start_scan_session",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let now = self.clock().now();
         self.require_scan_authority_in_tx(&mut tx, &input.scan_auth())
             .await?;
@@ -263,8 +269,13 @@ impl ControlPlane {
         input: RemoteScanBatchInput,
     ) -> Result<RemoteScanBatchOutcome, VoomError> {
         validate_batch_input(&input)?;
-        let mut tx =
-            begin_read_then_write(&self.pool, "sessions: accept_scan_observation_batch").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "sessions: accept_scan_observation_batch",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let now = self.clock().now();
         self.require_scan_authority_in_tx(&mut tx, &input.scan_auth())
             .await?;
@@ -298,7 +309,13 @@ impl ControlPlane {
         &self,
         input: RemoteScanFailInput,
     ) -> Result<RemoteScanTerminalOutcome, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "sessions: fail_scan_session").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "sessions: fail_scan_session",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let now = self.clock().now();
         self.require_scan_authority_in_tx(&mut tx, &input.scan_auth())
             .await?;
@@ -354,7 +371,13 @@ impl ControlPlane {
         input: RemoteScanCompleteInput,
     ) -> Result<RemoteScanCompleteOutcome, VoomError> {
         validate_completion_input(&input)?;
-        let mut tx = begin_read_then_write(&self.pool, "sessions: complete_scan_session").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "sessions: complete_scan_session",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let now = self.clock().now();
         self.require_scan_authority_in_tx(&mut tx, &input.scan_auth())
             .await?;
