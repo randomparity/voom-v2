@@ -307,8 +307,8 @@ suite are found by repetition and by changing parallelism, not by one run:
 
 - `just test-repeat PKG FILTER [COUNT]` — loop one test, stop on first failure.
 - `just test-serial` / `just test-parallel` — the two ends CI already runs (the
-  `coverage` job serializes in one process; the `test` job runs every test in
-  its own process via nextest, all binaries at once). Each end has found races
+  `serial tests` job serializes in one process; the `test` and `coverage` jobs
+  run every test in its own process via nextest, all binaries at once). Each end has found races
   the other missed. Neither CI job runs one binary's tests concurrently in one
   process any more; `cargo test --workspace --all-features` still does.
 - `just test-constrained` — 4 cpus and a 16G ceiling via cgroup v2, for what
