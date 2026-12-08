@@ -37,7 +37,7 @@ use crate::cases::execution::remote_execution::{
     validate_remote_node_live,
 };
 use crate::cases::{append_event, commit_tx};
-use voom_store::tx::{begin_read_then_write, begin_serialized_read};
+use voom_store::tx::begin_read_then_write;
 
 /// Supplemental-receipt reason written by the current owner's re-observation
 /// when the target is absent with no temp sibling: positive evidence that
@@ -290,7 +290,9 @@ async fn begin_intent_case<'a>(
     identity: &CaseIdentity<'_>,
     now: time::OffsetDateTime,
 ) -> Result<CaseReservation<'a>, VoomError> {
-    let mut tx = begin_read_then_write(&cp.pool, "intent: begin_intent_case").await?;
+    let mut tx = cp
+        .begin_authenticated_remote_tx("intent: begin_intent_case", node_id, token)
+        .await?;
     let auth = cp
         .require_remote_incarnation_fence_in_tx(&mut tx, node_id, token, incarnation_id, None)
         .await?;
@@ -810,8 +812,13 @@ impl ControlPlane {
         use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
 
         let now = self.clock().now();
-        let mut tx =
-            begin_serialized_read(&self.pool, "intent: remote_open_commit_intents").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "intent: remote_open_commit_intents",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,

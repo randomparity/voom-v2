@@ -45,6 +45,8 @@ voom-worker-protocol = { workspace = true }
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 voom-store = { workspace = true, features = ["test"] }
+voom-plan = { workspace = true, features = ["test"] }
+voom-policy = { workspace = true, features = ["test"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "time", "test-util"] }
 # FrozenRng/SeededRng from voom-core::rng_test_support, used by lease

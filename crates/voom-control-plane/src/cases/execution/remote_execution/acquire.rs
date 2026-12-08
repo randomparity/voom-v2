@@ -40,7 +40,6 @@ use voom_store::repo::execution::scheduler_decisions::{
 use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::execution::workers::WorkerOperationEligibility;
 use voom_store::repo::media::artifact_access_plans::{ArtifactAccessPlan, NewArtifactAccessPlan};
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Acquire the next ready ticket for a node-owned remote worker.
@@ -57,7 +56,9 @@ impl ControlPlane {
         input: RemoteAcquireInput,
     ) -> Result<RemoteAcquireOutcome, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(&self.pool, "acquire: remote_acquire").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx("acquire: remote_acquire", input.node_id, &input.token)
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,

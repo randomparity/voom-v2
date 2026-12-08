@@ -18,7 +18,9 @@ pub mod syntax;
 
 pub use compile::{compiled, pipeline, validate};
 pub use data::{model, video_profile};
-pub use fixture_domain::{fixtures, policy_fixtures};
+pub use fixture_domain::fixtures;
+#[cfg(any(test, feature = "test"))]
+pub use fixture_domain::policy_fixtures;
 pub(crate) use syntax::text;
 pub use syntax::{ast, parser, span};
 
@@ -44,6 +46,7 @@ pub use parser::{ParseError, parse_policy_source};
 pub use pipeline::{
     CompileOutput, PolicyCompileError, compile_policy, parse_policy, validate_policy,
 };
+#[cfg(any(test, feature = "test"))]
 pub use policy_fixtures::{
     PolicyFixture, invalid_policy_fixtures, load_json_fixture, load_policy_fixture,
     valid_policy_fixtures,
