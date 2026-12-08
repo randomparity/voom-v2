@@ -35,7 +35,7 @@ an `rnd64` miss is a **constructed miss with seed knowledge**. In corpus runs ea
 one secret seed per cell, held across that cell's repetitions so stability compares like with
 like.
 
-`scripts/media-evidence-reuse.py` adds two measurements:
+`scripts/media-evidence-reuse.py` added two measurements:
 
 - `probability`: 1000 trials per candidate on 8 MiB and 64 MiB tmpfs fixtures. Each trial
   flips one uniformly chosen interior byte with the mtime restored, then checks under a fresh

@@ -120,7 +120,7 @@ cost on the host; whether host-wide CPU changes too is unknown.
 ## How the records were produced
 
 With a private manifest from the #788 `manifest` command and an empty scratch directory on the
-corpus's filesystem, outside the corpus:
+corpus's filesystem, outside the corpus.
 
 The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
 
@@ -135,5 +135,5 @@ python3 scripts/media-evidence-copy.py compare <16k-record.json> <1m-record.json
 git worktree remove --force <scratch>/copy1m
 ```
 
-As-found cells drop `--evict`. Run each variant's own harness: it refuses an example built
-outside its checkout, because it reads the buffer from that checkout's source.
+As-found cells drop `--evict`. Each variant ran its own harness, which refused an example built
+outside its checkout, because it read the buffer from that checkout's source.
