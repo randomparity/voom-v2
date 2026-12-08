@@ -174,6 +174,11 @@ pub struct ScoreDecision {
 pub struct SchedulerScorer;
 
 impl SchedulerScorer {
+    #[expect(
+        clippy::unused_self,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "stateless scorer keeps its method-call API; the receiver is the extension point"
+    )]
     pub fn score(&self, candidates: &[SchedulerCandidate]) -> Result<ScoreDecision, VoomError> {
         if candidates.is_empty() {
             return Ok(ScoreDecision {
@@ -468,5 +473,5 @@ fn less_loaded(candidate: &WorkerView, current: &WorkerView) -> bool {
 }
 
 #[cfg(test)]
-#[path = "lib_test.rs"]
+#[path = "mod_test.rs"]
 mod tests;

@@ -1,9 +1,7 @@
 //! Artifact orchestration owned by the control plane.
 //!
 //! These modules coordinate staged files, artifact repository rows, verification
-//! workers, host-side commits, and lifecycle events. The `voom-artifact` crate
-//! owns narrow, store-facing artifact helpers that no longer need the full
-//! control-plane application surface.
+//! workers, host-side commits, and lifecycle events.
 
 pub(crate) mod bootstrap;
 pub(crate) mod commit;

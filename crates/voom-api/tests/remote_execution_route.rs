@@ -113,6 +113,68 @@ impl ApiFixture {
             .unwrap()
     }
 
+    /// Every node-authenticated execution route with a well-formed body.
+    fn execution_routes(&self) -> Vec<(String, &'static str, Value)> {
+        let fixture = self;
+        Vec::from([
+            (
+                "/v1/execution/lease/acquire".to_owned(),
+                "execution.acquire",
+                json!({
+                    "node_id": fixture.node_id.0,
+                    "incarnation_id": fixture.incarnation_id,
+                    "worker_id": fixture.worker_id.0
+                }),
+            ),
+            (
+                format!(
+                    "/v1/execution/node/{}/worker/{}/readiness",
+                    fixture.node_id.0, fixture.worker_id.0
+                ),
+                "execution.worker_readiness",
+                json!({
+                    "incarnation_id": fixture.incarnation_id,
+                    "readiness": "ready"
+                }),
+            ),
+            (
+                format!("/v1/execution/node/{}/heartbeat", fixture.node_id.0),
+                "execution.node_heartbeat",
+                json!({"incarnation_id": fixture.incarnation_id}),
+            ),
+            (
+                "/v1/execution/lease/1/heartbeat".to_owned(),
+                "execution.lease_heartbeat",
+                json!({
+                    "node_id": fixture.node_id.0,
+                    "incarnation_id": fixture.incarnation_id,
+                    "worker_id": fixture.worker_id.0
+                }),
+            ),
+            (
+                "/v1/execution/lease/1/complete".to_owned(),
+                "execution.complete",
+                json!({
+                    "node_id": fixture.node_id.0,
+                    "incarnation_id": fixture.incarnation_id,
+                    "worker_id": fixture.worker_id.0,
+                    "result": {}
+                }),
+            ),
+            (
+                "/v1/execution/lease/1/fail".to_owned(),
+                "execution.fail",
+                json!({
+                    "node_id": fixture.node_id.0,
+                    "incarnation_id": fixture.incarnation_id,
+                    "worker_id": fixture.worker_id.0,
+                    "reason": "timed out",
+                    "class": FailureClass::WorkerTimeout
+                }),
+            ),
+        ])
+    }
+
     async fn ready_ticket(&self) -> TicketId {
         let ticket = self
             .cp
@@ -396,63 +458,7 @@ async fn activation_and_deactivation_routes_own_the_node_lifecycle() {
 #[tokio::test]
 async fn execution_routes_use_one_unauthorized_bearer_response() {
     let fixture = api_fixture().await;
-    let routes = [
-        (
-            "/v1/execution/lease/acquire".to_owned(),
-            "execution.acquire",
-            json!({
-                "node_id": fixture.node_id.0,
-                "incarnation_id": fixture.incarnation_id,
-                "worker_id": fixture.worker_id.0
-            }),
-        ),
-        (
-            format!(
-                "/v1/execution/node/{}/worker/{}/readiness",
-                fixture.node_id.0, fixture.worker_id.0
-            ),
-            "execution.worker_readiness",
-            json!({
-                "incarnation_id": fixture.incarnation_id,
-                "readiness": "ready"
-            }),
-        ),
-        (
-            format!("/v1/execution/node/{}/heartbeat", fixture.node_id.0),
-            "execution.node_heartbeat",
-            json!({"incarnation_id": fixture.incarnation_id}),
-        ),
-        (
-            "/v1/execution/lease/1/heartbeat".to_owned(),
-            "execution.lease_heartbeat",
-            json!({
-                "node_id": fixture.node_id.0,
-                "incarnation_id": fixture.incarnation_id,
-                "worker_id": fixture.worker_id.0
-            }),
-        ),
-        (
-            "/v1/execution/lease/1/complete".to_owned(),
-            "execution.complete",
-            json!({
-                "node_id": fixture.node_id.0,
-                "incarnation_id": fixture.incarnation_id,
-                "worker_id": fixture.worker_id.0,
-                "result": {}
-            }),
-        ),
-        (
-            "/v1/execution/lease/1/fail".to_owned(),
-            "execution.fail",
-            json!({
-                "node_id": fixture.node_id.0,
-                "incarnation_id": fixture.incarnation_id,
-                "worker_id": fixture.worker_id.0,
-                "reason": "timed out",
-                "class": FailureClass::WorkerTimeout
-            }),
-        ),
-    ];
+    let routes = fixture.execution_routes();
     let authorization_cases = [
         ("missing", None),
         ("non-utf8", Some(HeaderValue::from_bytes(&[0xff]).unwrap())),
@@ -480,6 +486,37 @@ async fn execution_routes_use_one_unauthorized_bearer_response() {
             assert_unauthorized_envelope(response, command).await;
         }
     }
+}
+
+/// Debt 0007: a bearer token that does not verify is refused before the control
+/// plane takes `SQLite`'s write lock. A second connection holds that lock for the
+/// whole test, so any request that reached `BEGIN IMMEDIATE` would wait out the
+/// busy timeout instead of answering 401.
+#[tokio::test]
+async fn bogus_bearer_tokens_never_wait_on_the_write_lock() {
+    let fixture = api_fixture().await;
+    let pool = voom_store::connect(&fixture.url).await.unwrap();
+    let writer = voom_store::tx::begin_read_then_write(&pool, "test: hold the write lock")
+        .await
+        .unwrap();
+
+    for (path, command, body) in fixture.execution_routes() {
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.post_json_with_authorization(
+                &path,
+                &format!("preauth-{command}"),
+                Some(HeaderValue::from_static("Bearer incorrect-token")),
+                body,
+            ),
+        )
+        .await;
+        assert!(settled.is_ok(), "{command} waited on the write lock");
+        let response = settled.unwrap();
+        assert_unauthorized_envelope(response, command).await;
+    }
+
+    writer.rollback().await.unwrap();
 }
 
 #[tokio::test]
