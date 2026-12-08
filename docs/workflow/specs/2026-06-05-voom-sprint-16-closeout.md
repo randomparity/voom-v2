@@ -7,7 +7,7 @@ sprint: 16
 references:
   - docs/specs/voom-control-plane-design.md
   - docs/workflow/specs/2026-05-29-voom-sprint-16-design.md
-  - docs/superpowers/plans/2026-06-05-voom-sprint-16-closeout.md (working plan, never committed)
+  - docs/superpowers/plans/2026-06-05-voom-sprint-16-closeout.md
   - docs/adr/0005-plan-phase-entry-point.md
   - docs/adr/0006-workflow-summary-schema.md
   - docs/adr/0007-phase-barrier-coordinator.md

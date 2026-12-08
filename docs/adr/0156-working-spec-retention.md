@@ -6,7 +6,7 @@ Accepted
 
 ## Context
 
-`docs/` grew to 692 files and 205,068 lines, more than the production Rust code, mostly from
+As measured in issue #1005, `docs/` grew to 692 files and 205,068 lines, more than the production Rust code, mostly from
 per-issue implementation plans and working specs. Two parallel trees held them
 (`docs/superpowers/` and `docs/workflow/`). Many describe designs that later ADRs superseded,
 which gives contributors and coding agents contradictory context. Git history already
@@ -34,6 +34,7 @@ preserves every removed file.
 
 - Links from ADRs, runbooks and code comments use `docs/workflow/specs/` paths. A link to a
   removed file is rewritten to a commit permalink or dropped.
-- Historical specs may cite scripts, recipes and plans that no longer exist. They are
+- Historical specs may cite scripts, recipes and plans (including never-committed `docs/superpowers/plans/` files) that no longer exist. They are
   immutable records and are not edited to hide that.
+- A change that only rewrites links in a spec counts as a content change and restarts its clock.
 - The 60-day figure is a policy default, not a tested constant. Change it by amending this ADR.
