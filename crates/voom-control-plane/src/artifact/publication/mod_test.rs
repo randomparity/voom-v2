@@ -193,6 +193,9 @@ struct WaitGate {
     acquisitions: AtomicUsize,
     at_boundary: Notify,
     published: Notify,
+    /// Armed by tests that must publish only after the waiter's first read ended.
+    first_read_armed: std::sync::atomic::AtomicBool,
+    first_read_started: Notify,
 }
 
 struct WaitFixture {
@@ -204,17 +207,9 @@ struct WaitFixture {
     _database: voom_test_support::TempDatabase,
 }
 
-async fn waiter_fixture() -> WaitFixture {
-    let database = voom_test_support::TempDatabase::new().unwrap();
-    let url = format!("sqlite://{}", database.path().display());
-    voom_store::init(&url).await.unwrap();
-    let gate = Arc::new(WaitGate {
-        acquisitions: AtomicUsize::new(usize::MAX),
-        at_boundary: Notify::new(),
-        published: Notify::new(),
-    });
-    let callback_gate = gate.clone();
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+async fn gated_pool(url: &str, gate: Arc<WaitGate>) -> sqlx::SqlitePool {
+    let callback_gate = gate;
+    sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .min_connections(1)
         .max_lifetime(None)
@@ -222,6 +217,9 @@ async fn waiter_fixture() -> WaitFixture {
         .before_acquire(move |_, _| {
             let gate = callback_gate.clone();
             Box::pin(async move {
+                if gate.first_read_armed.swap(false, Ordering::SeqCst) {
+                    gate.first_read_started.notify_one();
+                }
                 if gate.acquisitions.load(Ordering::SeqCst) != usize::MAX
                     && gate.acquisitions.fetch_add(1, Ordering::SeqCst) == 1
                 {
@@ -236,9 +234,23 @@ async fn waiter_fixture() -> WaitFixture {
                 Ok(true)
             })
         })
-        .connect(&url)
+        .connect(url)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn waiter_fixture() -> WaitFixture {
+    let database = voom_test_support::TempDatabase::new().unwrap();
+    let url = format!("sqlite://{}", database.path().display());
+    voom_store::init(&url).await.unwrap();
+    let gate = Arc::new(WaitGate {
+        acquisitions: AtomicUsize::new(usize::MAX),
+        at_boundary: Notify::new(),
+        published: Notify::new(),
+        first_read_armed: std::sync::atomic::AtomicBool::new(false),
+        first_read_started: Notify::new(),
+    });
+    let pool = gated_pool(&url, gate.clone()).await;
     let cp = ControlPlane::open_with_pool(
         pool.clone(),
         Arc::new(voom_core::clock_test_support::FrozenClock::new(
@@ -374,6 +386,110 @@ async fn waiter_replays_publication_committed_between_snapshots() {
         gate.acquisitions.load(Ordering::SeqCst),
         2,
         "the isolated pool must reach exactly the forced snapshot boundary"
+    );
+}
+
+/// Publish the waiter's replay from `publisher` once its first read has finished, then
+/// return what `wait_with_fallback` observed. `wake` commits through `commit_and_wake`;
+/// otherwise the commit is silent, as a write from another process would be.
+async fn waiter_observes_publication(
+    fixture: WaitFixture,
+    fallback: std::time::Duration,
+    wake: bool,
+) -> (RemoteCompleteOutcome, RemoteCompleteOutcome) {
+    let WaitFixture {
+        cp,
+        publisher,
+        pending,
+        gate,
+        _database,
+        ..
+    } = fixture;
+    let context = pending.context.clone();
+    let plan = cp
+        .artifact_access_plans
+        .get_by_lease(context.lease_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = RemoteCompleteOutcome {
+        lease_id: context.lease_id,
+        ticket_id: context.ticket_id,
+        worker_id: context.worker_id,
+        artifact_access_plan: crate::cases::execution::remote_execution::remote_plan(&plan),
+    };
+    let publish = async {
+        gate.first_read_started.notified().await;
+        // The pool holds one connection: this returns only after the waiter's first read
+        // released it, so the waiter has seen no replay yet and is about to park.
+        drop(cp.pool.acquire().await.unwrap());
+        let mut tx = voom_store::tx::begin_write_first(&publisher, "waiter test publish")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE leases SET state='released',release_reason='released',released_at='1970-01-01T00:00:00Z' WHERE id=1")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE tickets SET state='succeeded' WHERE id=1")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let replay = context.replay_input(OffsetDateTime::UNIX_EPOCH);
+        cp.remote_idempotency
+            .reserve_or_replay_in_tx(&mut tx, replay.clone())
+            .await
+            .unwrap();
+        cp.complete_remote_ok_in_tx(
+            &mut tx,
+            context.node_id,
+            &replay.route_key,
+            Some(context.worker_id),
+            &replay.idempotency_key,
+            &expected,
+        )
+        .await
+        .unwrap();
+        if wake {
+            cp.commit_and_wake(tx).await.unwrap();
+        } else {
+            tx.commit().await.unwrap();
+        }
+    };
+    gate.first_read_armed.store(true, Ordering::SeqCst);
+    // The outer timeout only bounds a failing run; it never decides a passing one.
+    let (observed, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(pending.wait_with_fallback(&cp, fallback), publish)
+    })
+    .await
+    .unwrap();
+    (observed.unwrap(), expected)
+}
+
+#[tokio::test]
+async fn waiter_resolves_on_in_process_wake() {
+    // A one-hour fallback means only the in-process wake can end this wait in time.
+    let (observed, expected) = waiter_observes_publication(
+        waiter_fixture().await,
+        std::time::Duration::from_hours(1),
+        true,
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(observed).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn waiter_resolves_state_change_made_without_notify() {
+    // No notify: the change is only visible to the fallback poll.
+    let (observed, expected) = waiter_observes_publication(
+        waiter_fixture().await,
+        std::time::Duration::from_millis(20),
+        false,
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(observed).unwrap(),
+        serde_json::to_value(expected).unwrap()
     );
 }
 

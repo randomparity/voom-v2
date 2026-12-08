@@ -34,7 +34,7 @@ enumeration. Two further properties fall out of the acceptance probe:
 
 The design detail is recorded in the [VAAPI video acceleration design][vaapi-design].
 
-[vaapi-design]: ../superpowers/specs/2026-07-29-issue-409-vaapi-video-acceleration-design.md
+[vaapi-design]: ../workflow/specs/2026-07-29-issue-409-vaapi-video-acceleration-design.md
 
 ## Decision
 

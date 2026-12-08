@@ -11,14 +11,13 @@ use voom_core::{
     video_pixel_format_depth,
 };
 use voom_worker_protocol::{
-    AudioExpectedFacts, AudioObservedFacts, ExtractAudioOutputDescriptor, ExtractAudioOutputResult,
-    ExtractAudioRequest, ExtractAudioResult, ExtractAudioStatus, OperationDispatch,
-    OperationFuture, OperationHandler, OperationKind, OperationRequest, OperationResponse,
-    ProgressFrame, ProtocolError, TranscodeAudioRequest, TranscodeAudioResult,
-    TranscodeAudioStatus, TranscodeVideoExpectedFacts, TranscodeVideoObservedFacts,
-    TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus,
-    VideoHardwareAssignment, vaapi_hardware_token, validate_extract_audio_request,
-    validate_extract_audio_result,
+    AudioExpectedFacts, ExtractAudioOutputDescriptor, ExtractAudioOutputResult,
+    ExtractAudioRequest, ExtractAudioResult, ExtractAudioStatus, ObservedFileFacts,
+    OperationDispatch, OperationFuture, OperationHandler, OperationKind, OperationRequest,
+    OperationResponse, ProgressFrame, ProtocolError, TranscodeAudioRequest, TranscodeAudioResult,
+    TranscodeAudioStatus, TranscodeVideoExpectedFacts, TranscodeVideoProfile,
+    TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus, VideoHardwareAssignment,
+    vaapi_hardware_token, validate_extract_audio_request, validate_extract_audio_result,
 };
 
 use crate::ffmpeg::{
@@ -350,7 +349,7 @@ async fn prepare_video_operation(
     output_path: &Path,
     staging_root: &Path,
     expected: &TranscodeVideoExpectedFacts,
-) -> Result<TranscodeVideoObservedFacts, TranscodeVideoError> {
+) -> Result<ObservedFileFacts, TranscodeVideoError> {
     reject_option_like_path("input_path", input_path)?;
     reject_option_like_path("output_path", output_path)?;
     validate_staging_path(staging_root, output_path)?;
@@ -368,8 +367,8 @@ async fn prepare_video_operation(
 async fn finalize_video_operation(
     input_path: &Path,
     output_path: &Path,
-    input_pre: &TranscodeVideoObservedFacts,
-) -> Result<(TranscodeVideoObservedFacts, TranscodeVideoObservedFacts), TranscodeVideoError> {
+    input_pre: &ObservedFileFacts,
+) -> Result<(ObservedFileFacts, ObservedFileFacts), TranscodeVideoError> {
     let input_post = observe_file_facts(input_path)
         .await
         .map_err(TranscodeVideoError::from)?;
@@ -647,7 +646,7 @@ async fn prepare_extract_audio_operation(
     input_path: &Path,
     targets: &[ExtractAudioOutputDescriptor],
     request: &ExtractAudioRequest,
-) -> Result<AudioObservedFacts, TranscodeVideoError> {
+) -> Result<ObservedFileFacts, TranscodeVideoError> {
     reject_option_like_path("input_path", input_path)?;
     for target in targets {
         let output_path = Path::new(&target.output.path);
@@ -701,7 +700,7 @@ async fn prepare_audio_operation(
     output_path: &Path,
     staging_root: &Path,
     expected: &AudioExpectedFacts,
-) -> Result<AudioObservedFacts, TranscodeVideoError> {
+) -> Result<ObservedFileFacts, TranscodeVideoError> {
     reject_option_like_path("input_path", input_path)?;
     reject_option_like_path("output_path", output_path)?;
     validate_staging_path(staging_root, output_path)?;
@@ -717,8 +716,8 @@ async fn prepare_audio_operation(
 async fn finalize_audio_operation(
     input_path: &Path,
     output_path: &Path,
-    input_pre: &AudioObservedFacts,
-) -> Result<(AudioObservedFacts, AudioObservedFacts), TranscodeVideoError> {
+    input_pre: &ObservedFileFacts,
+) -> Result<(ObservedFileFacts, ObservedFileFacts), TranscodeVideoError> {
     let input_post = observe_audio_file_facts(input_path).await?;
     verify_audio_observed_match("input_post", input_pre, &input_post)?;
     let output = observe_audio_file_facts(output_path).await?;
@@ -1276,7 +1275,7 @@ fn canonical_existing_dir_no_symlink(path: &Path) -> Result<PathBuf, TranscodeVi
 
 fn verify_expected_facts(
     stage: &str,
-    observed: &TranscodeVideoObservedFacts,
+    observed: &ObservedFileFacts,
     expected: &TranscodeVideoExpectedFacts,
 ) -> Result<(), TranscodeVideoError> {
     if observed.size_bytes == expected.size_bytes && observed.content_hash == expected.content_hash
@@ -1292,8 +1291,8 @@ fn verify_expected_facts(
 
 fn verify_observed_match(
     stage: &str,
-    before: &TranscodeVideoObservedFacts,
-    after: &TranscodeVideoObservedFacts,
+    before: &ObservedFileFacts,
+    after: &ObservedFileFacts,
 ) -> Result<(), TranscodeVideoError> {
     if before.size_bytes == after.size_bytes && before.content_hash == after.content_hash {
         Ok(())
@@ -1307,7 +1306,7 @@ fn verify_observed_match(
 
 fn verify_audio_expected_facts(
     stage: &str,
-    observed: &AudioObservedFacts,
+    observed: &ObservedFileFacts,
     expected: &AudioExpectedFacts,
 ) -> Result<(), TranscodeVideoError> {
     if observed.size_bytes == expected.size_bytes && observed.content_hash == expected.content_hash
@@ -1323,8 +1322,8 @@ fn verify_audio_expected_facts(
 
 fn verify_audio_observed_match(
     stage: &str,
-    before: &AudioObservedFacts,
-    after: &AudioObservedFacts,
+    before: &ObservedFileFacts,
+    after: &ObservedFileFacts,
 ) -> Result<(), TranscodeVideoError> {
     if before.size_bytes == after.size_bytes && before.content_hash == after.content_hash {
         Ok(())
@@ -1336,11 +1335,11 @@ fn verify_audio_observed_match(
     }
 }
 
-async fn observe_audio_file_facts(path: &Path) -> Result<AudioObservedFacts, TranscodeVideoError> {
+async fn observe_audio_file_facts(path: &Path) -> Result<ObservedFileFacts, TranscodeVideoError> {
     let observed = observe_file_facts(path)
         .await
         .map_err(TranscodeVideoError::from)?;
-    Ok(AudioObservedFacts {
+    Ok(ObservedFileFacts {
         size_bytes: observed.size_bytes,
         content_hash: observed.content_hash,
         modified_at: observed.modified_at,

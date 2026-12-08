@@ -38,11 +38,13 @@ in that order. The network subset is #788's `f0049,f0074,f0063`. Every row of ev
 ended `observed`. No file was skipped for budget. Every evicted repetition started with 0
 resident bytes for every file.
 
-Since #810, run this block from a checkout of the cell's commit above; HEAD lacks these variants.
+Since #810, the block ran from a checkout of the cell's commit above; HEAD lacks these variants.
 
-Reproduce one cell, with private manifests from the #788 `manifest` command:
+One cell ran with private manifests from the #788 `manifest` command:
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-candidates.py prepare buf1m <scratch>/buf1m
 python3 <scratch>/buf1m/scripts/media-evidence-baseline.py run <private-dir>/local-manifest.json \
   --max-bytes 3000000000000 --repetitions 3 --evict --concurrency 4 \
@@ -54,7 +56,9 @@ git worktree remove --force <scratch>/buf1m
 Subset cells add `--ids <ids>`. Network cells add `--ids f0049,f0074,f0063` and
 `--max-bytes 80000000000`, and drop `--evict`. Compare and model:
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-candidates.py compare <baseline.json> <name>=<candidate.json>...
 python3 scripts/media-evidence-candidates.py model <record.json>...
 ```

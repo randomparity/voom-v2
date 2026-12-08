@@ -3,7 +3,7 @@
 Run the real-media pipeline through an authenticated storage-owner node agent:
 scan a library, author a policy, and execute remux-to-MKV + transcode-to-HEVC.
 This is the operator procedure behind the Sprint 17 slice
-(`docs/superpowers/specs/2026-06-05-voom-sprint-17-slice-operator-execution-design.md`).
+(`docs/workflow/specs/2026-06-05-voom-sprint-17-slice-operator-execution-design.md`).
 
 ## Prerequisites
 

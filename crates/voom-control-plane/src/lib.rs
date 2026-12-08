@@ -183,6 +183,7 @@ pub struct ControlPlane {
     pub(crate) safety_policies: SqliteSafetyPolicyRepo,
     pub(crate) quality_scoring_profiles: SqliteQualityScoringProfileRepo,
     pub(crate) external_systems: SqliteExternalSystemRepo,
+    pub(crate) publication_wake: crate::artifact::publication::PublicationWake,
 }
 
 impl std::fmt::Debug for ControlPlane {
@@ -230,6 +231,7 @@ impl std::fmt::Debug for ControlPlane {
             .field("safety_policies", &self.safety_policies)
             .field("quality_scoring_profiles", &self.quality_scoring_profiles)
             .field("external_systems", &self.external_systems)
+            .field("publication_wake", &self.publication_wake)
             .finish()
     }
 }
@@ -351,6 +353,7 @@ impl ControlPlane {
             safety_policies: SqliteSafetyPolicyRepo::new(pool.clone()),
             quality_scoring_profiles: SqliteQualityScoringProfileRepo::new(pool.clone()),
             external_systems: SqliteExternalSystemRepo::new(pool.clone()),
+            publication_wake: crate::artifact::publication::PublicationWake::new(),
             pool,
             clock,
             rng,

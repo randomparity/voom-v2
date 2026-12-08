@@ -171,8 +171,8 @@ fn normalize_codec_token_collapses_case_and_whitespace() {
     assert_eq!(normalize_codec_token(""), "");
 }
 
-fn observed_facts(content_hash: &str) -> TranscodeVideoObservedFacts {
-    TranscodeVideoObservedFacts {
+fn observed_facts(content_hash: &str) -> ObservedFileFacts {
+    ObservedFileFacts {
         size_bytes: 1234,
         content_hash: content_hash.to_owned(),
         modified_at: None,
