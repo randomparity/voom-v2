@@ -14,7 +14,10 @@ them. Repository signatures are the next step (#1045).
 In: `StorePool` and `StoreTx<'a>` in `crates/voom-store/src/{pool,tx}.rs`, re-exported from
 `lib.rs`; the four openers and `begin_savepoint` on them; opaque `StoreTxError` and
 `StoreConn<'c>`; transitional raw accessors (ADR 0157 point 4); mechanical opener call-site
-edits in `voom-store`, `voom-control-plane`, `voom-test-support` and `voom-artifact`; the
+edits in `voom-store`, `voom-control-plane`, `voom-test-support`, `voom-artifact` and the two
+`StoreTxError` sites in `crates/voom-cli/tests/support/owner_node.rs`; the private
+`&mut Transaction` parameters that feed `begin_savepoint` (`artifact/commit/intent.rs`,
+`scan/sessions.rs`); the
 `StoreConn` use in `workflow/plan/artifact_access_resolution.rs`; ADR 0157, its index row and
 the `Later decision` sections of ADRs 0083, 0086, 0087.
 
@@ -42,8 +45,10 @@ compatibility path is retained beyond the listed transitional items.
 ## Success
 
 1. `StorePool` and `StoreTx<'a>` exist and `commit`, `rollback`, `savepoint` are inherent
-   methods of `StoreTx`; every inherent signature other than the transitional items names no
-   `sqlx` type.
+   methods of `StoreTx`; no inherent signature on `StorePool`, `StoreTx`, `StoreTxError` or
+   `StoreConn` names a `sqlx` type except these transitional items: `StorePool::as_raw`,
+   `StoreTx::into_raw`, `StoreTxError::as_raw`, `StoreConn::from_raw`, `StoreConn::as_raw_mut`,
+   and the `Deref`/`DerefMut` impls of `StoreTx`.
 2. The four named openers take `&StorePool` and return `StoreTx`; `begin_savepoint` takes
    `&mut StoreTx`; lock mode per opener and cancellation behaviour are as before.
 3. `artifact_access_resolution.rs` no longer imports `sqlx`.
@@ -61,8 +66,12 @@ compatibility path is retained beyond the listed transitional items.
   including the source downcast to `sqlx::Error` and `Display` equality.
 - `StoreConn` from `StoreTx::conn`: `focused-test` new case in `tx_test.rs` running a query
   through the transitional accessor on the borrowed handle.
-- Caller edits: `task-test-not-applicable` — mechanical wrapping with no behavioural change;
-  the compiler and the unchanged workspace tests (`just test`) are the observation.
+- Caller edits (269 opener sites in 79 files, about 71 `&mut *tx` rewrites, the savepoint
+  parameter chains, two `StoreTxError` handlers): `task-test-not-applicable` — the edits wrap or
+  re-type values with no behavioural change, so no task-specific test could fail; the
+  observation is `cargo build --workspace --all-targets --all-features` plus the unchanged
+  `cargo test -p voom-store` and `just test`.
 - ADR and index: `focused-test` `just check-adr-index`.
-- Public surface has no `sqlx` type outside transitional items: `task-test-not-applicable`
-  — a compile-time property reviewed in the diff; rustdoc `# Transitional` markers are the record.
+- No `sqlx` type outside transitional items: `task-test-not-applicable` — a compile-time
+  property of signatures; checked by `rg -n 'sqlx' crates/voom-store/src/tx.rs crates/voom-store/src/pool.rs`
+  with every hit either in a body or on a `# Transitional` item.

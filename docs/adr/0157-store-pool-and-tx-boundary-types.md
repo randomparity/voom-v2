@@ -27,11 +27,13 @@ one (#1044). Repository signatures (#1045), control-plane callers (#1046, #1047)
 3. `StoreTx` offers `commit`, `rollback` and `savepoint`. Their error is the opaque
    `StoreTxError`, which displays as the underlying driver error and converts into the
    boxed source of `VoomError::database_context`, so the downcastable source chain and the
-   rendered message stay byte-identical. `StoreConn<'c>` is an opaque borrowed connection
+   rendered message stay byte-identical. `StoreTxError` is deliberately not a `std::error::Error`
+   (that would conflict with the `From` impl that keeps the source a `sqlx::Error`); a caller
+   that needs the driver error uses the transitional `StoreTxError::as_raw`. `StoreConn<'c>` is an opaque borrowed connection
    handle obtained from `StoreTx::conn`.
 4. Transitional raw accessors keep not-yet-migrated callers compiling: `StorePool::wrap`
    and `StorePool::as_raw`, `Deref`/`DerefMut` from `StoreTx` to the raw transaction,
-   `StoreTx::into_raw`, `StoreConn::from_raw` and `StoreConn::as_raw_mut`. Each is
+   `StoreTx::into_raw`, `StoreTxError::as_raw`, `StoreConn::from_raw` and `StoreConn::as_raw_mut`. Each is
    documented transitional; #1019 removes them once no caller needs them.
 5. ADRs 0083, 0086 and 0087 each gain a `## Later decision:` section naming `StorePool` and
    `StoreTx` as the boundary types their rules now apply to. Their decisions are unchanged.
@@ -41,8 +43,12 @@ one (#1044). Repository signatures (#1045), control-plane callers (#1046, #1047)
 - Any caller still on the raw types goes through a greppable transitional item, so each
   later step in the chain has a mechanical completion measure.
 - `Deref` makes `&mut tx` coerce to `&mut Transaction` at existing `*_in_tx` call sites;
-  `&mut *tx` on an owned `StoreTx` yields the raw transaction rather than the connection
-  and was rewritten to `&mut **tx` where it occurred.
+  `&mut *tx` on an owned `StoreTx` yields the raw transaction rather than the connection, so
+  the roughly 70 such sites (`rg -n '&mut \*[a-z_]*tx\b' crates -g '*.rs'`) are rewritten to
+  `&mut **tx` where the compiler requires. A commit or rollback error that a caller binds as
+  `sqlx::Error` (for example `crates/voom-cli/tests/support/owner_node.rs`) or converts with
+  `?` needs `StoreTxError::as_raw` or an explicit `map_err`. `Deref` uses are not greppable;
+  #1045 finds them by removing the impl and fixing the compile errors.
 - `StorePool::wrap` clones the pool handle (an `Arc` increment) at each not-yet-migrated
   call site; this cost disappears when repositories hold `StorePool` (#1028).
 - `check-transaction-openers` still matches the same syntax; its update belongs to #1019.
@@ -50,7 +56,7 @@ one (#1044). Repository signatures (#1045), control-plane callers (#1046, #1047)
 ## Considered & rejected
 
 - **Explicit accessor only, no `Deref`.** verified: `rg -n '&mut \*tx|&mut tx|tx\.(commit|rollback)' crates -g '*.rs' | wc -l`
-  on `main` at 2858a825 prints 1878 uses of an opened transaction, each needing an accessor call before #1045 changes the repository
+  on `main` at 2858a825 prints 1511 uses of an opened transaction, each needing an accessor call before #1045 changes the repository
   signatures they feed.
 - **Return `VoomError` from `commit` and `rollback`.** verified: `rg -n '\.commit\(\)|\.rollback\(\)' crates -g '*.rs' | wc -l`
   on `main` at 2858a825 prints 369 call sites that map the error with their own context string; a context argument
