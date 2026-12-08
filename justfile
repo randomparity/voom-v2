@@ -170,6 +170,19 @@ check-adr-index:
 check-adr-index-selftest:
     ./scripts/check-adr-index-selftest.sh
 
+# List working specs past the retention window (ADR 0156); informational, never fails
+stale-specs DAYS='60':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cutoff=$(( $(date +%s) - {{DAYS}} * 86400 ))
+    git ls-files -z docs/workflow/specs | while IFS= read -r -d '' f; do
+        # Renames are excluded so a move does not reset a spec's age.
+        ts=$(git log -1 --follow --diff-filter=AM --format=%ct -- "$f")
+        if [ -n "$ts" ] && [ "$ts" -lt "$cutoff" ]; then
+            printf '%s %s\n' "$(date -d "@$ts" +%F 2>/dev/null || date -r "$ts" +%F)" "$f"
+        fi
+    done | sort
+
 # Self-test for the ffmpeg asset selector (keeps its pattern, floor and ordering honest)
 select-ffmpeg-asset-selftest:
     ./scripts/select-ffmpeg-asset-selftest.sh
