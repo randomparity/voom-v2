@@ -16,9 +16,9 @@ for #791 to decide. That hint's eventual cost belongs to #797.
 
 ## What ran
 
-`scripts/media-evidence-fingerprint.py` builds an experiment-only `Fingerprint`. It holds the
+`scripts/media-evidence-fingerprint.py` built an experiment-only `Fingerprint`. It held the
 size, the mtime in ns, the file key (dev, ino), and a BLAKE2b digest of the sampled ranges. It
-converts into no production type. A removed guard script kept
+converted into no production type. A removed guard script kept
 production identity fields, store writers, and the #788 worker replay out of the experiment's
 scripts and records.
 

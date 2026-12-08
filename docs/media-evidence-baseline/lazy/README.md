@@ -12,7 +12,7 @@ from them.
 
 ## What ran
 
-`scripts/media-evidence-lazy.py` keeps one record per file in a scratch state file, replaced
+`scripts/media-evidence-lazy.py` kept one record per file in a scratch state file, replaced
 atomically after each transition:
 
 | State | Entered when |

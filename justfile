@@ -180,6 +180,8 @@ check-adr-index-selftest:
 stale-specs DAYS='60':
     #!/usr/bin/env bash
     set -euo pipefail
+    # Needs full git history: a shallow clone makes `git log --follow` print nothing,
+    # so every file is silently skipped.
     cutoff=$(( $(date +%s) - {{DAYS}} * 86400 ))
     git ls-files -z docs/workflow/specs | while IFS= read -r -d '' f; do
         # Renames are excluded so a move does not reset a spec's age.
