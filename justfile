@@ -11,7 +11,8 @@ setup:
     @echo "==> Installing cargo tools (idempotent)"
     # prek is pinned to the last release whose MSRV (1.95) fits rust-toolchain.toml;
     # 0.5.x requires rustc 1.96. Raise the pin together with the toolchain channel.
-    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep
+    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep \
+        cargo-nextest@0.9.152
     @echo "==> Verifying uv + Python 3.13"
     @command -v uv >/dev/null || { echo "Install uv: https://docs.astral.sh/uv/"; exit 1; }
     uv python install 3.13
@@ -83,13 +84,18 @@ test:
     # Guard test-target wiring without the workspace's --all-features override.
     # Compile-only: the all-features run below executes these same tests.
     cargo check -p voom-control-plane --tests
-    VOOM_TEST_PREBUILT_WORKERS=1 cargo test --workspace --all-features
+    # nextest runs tests from every binary at once, one process per test
+    # (`.config/nextest.toml`); it does not run doctests, so cargo test does.
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
+    cargo test --doc --workspace --all-features
 
 # Light per-commit test run (default features). Prebuilds every binary so test
 # helpers never relink a worker another test is executing (ETXTBSY, #586).
 test-hook:
     cargo build --workspace --all-targets
-    VOOM_TEST_PREBUILT_WORKERS=1 cargo test --workspace --quiet
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --cargo-quiet \
+        --status-level fail --final-status-level fail
+    cargo test --doc --workspace --quiet
 
 # Small authenticated real-media regression; requires a new retained workdir.
 check-owner-publication WORKDIR MODE='chain' APPLY_DELAY='0':
@@ -225,7 +231,7 @@ test-serial *ARGS:
 
 # Run the suite at this host's default parallelism, as the test job does
 test-parallel *ARGS:
-    cargo test --workspace --all-features {{ ARGS }}
+    cargo nextest run --workspace --all-features {{ ARGS }}
 
 # Reach for `test-repeat` first: constraints did not separate the cells for the
 # one race measured so far, and this is for what repetition cannot reach
