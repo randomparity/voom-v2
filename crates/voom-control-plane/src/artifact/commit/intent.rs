@@ -5,13 +5,11 @@
 //! mutation inside one transaction, and a stored replay outcome. Fence values
 //! travel only in the authorize outcome payload — never in events.
 
+use super::pipeline::{RecoveryRequiredCommit, mark_recovery_required_with_event_in_tx};
 use constant_time_eq::constant_time_eq;
 use secrecy::SecretString;
 use serde_json::Value as JsonValue;
 use sqlx::Sqlite;
-use voom_artifact::commit_pipeline::{
-    RecoveryRequiredCommit, mark_recovery_required_with_event_in_tx,
-};
 use voom_core::ids::{ArtifactCommitIntentId, ArtifactHandleId};
 use voom_core::{ErrorCode, FailureClass, NodeId, NodeIncarnationId, VoomError};
 use voom_events::Event;
