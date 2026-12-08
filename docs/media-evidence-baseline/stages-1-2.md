@@ -1,5 +1,8 @@
 # Read efficiency and scan scheduling: stages 1–2 (#789)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 under the frozen [protocol](../media-evidence-protocol.md) and compared
 with the [#788 baseline](README.md). Design: [the #789 spec](../workflow/specs/2026-10-29-read-efficiency-scheduling-design.md).
 These are measurements of one host, not a performance budget, and production source and

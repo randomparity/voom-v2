@@ -1,5 +1,8 @@
 # Lazy full-hash lifecycle prototype (#797)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 under the frozen [protocol](../../media-evidence-protocol.md), stage 4
 (deferred full evidence) and oracle cases O13–O15. The design is
 [the #797 spec](../../workflow/specs/2026-10-29-lazy-hash-lifecycle-design.md). These are
@@ -37,7 +40,7 @@ process's `read_bytes` locally and the host CIFS `Bytes read` delta on the netwo
 
 Fixtures are 4 MiB synthetic files in a scratch directory the run removes. An oracle knows the
 true content; its reads are not counted. Every case matched its stated expectation
-([record](2026-10-29-lazy-matrix.json)).
+(record removed in #1004; see git history at `13a5d0d5`).
 
 | Case | Construction | State | Oracle | Plan / output | Wasted bytes |
 |---|---|---|---|---|---:|

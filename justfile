@@ -11,14 +11,17 @@ setup:
     @echo "==> Installing cargo tools (idempotent)"
     # prek is pinned to the last release whose MSRV (1.95) fits rust-toolchain.toml;
     # 0.5.x requires rustc 1.96. Raise the pin together with the toolchain channel.
-    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep
+    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep \
+        cargo-nextest@0.9.152
     @echo "==> Verifying uv + Python 3.13"
     @command -v uv >/dev/null || { echo "Install uv: https://docs.astral.sh/uv/"; exit 1; }
     uv python install 3.13
     just setup-workflow-tools
     @echo "==> Installing git hooks"
-    prek install
-    prek auto-update --cooldown-days 7
+    # Call the pinned prek cargo just installed: a newer prek earlier on PATH
+    # (e.g. Homebrew's) lacks `auto-update` and would also be baked into the hook.
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/prek" install
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/prek" auto-update --cooldown-days 7
     @echo "==> Warming cargo cache"
     cargo fetch
     @echo "==> Setup complete. Try: just ci"
@@ -35,12 +38,7 @@ source-checks: check-host-paths check-host-paths-selftest check-workflows check-
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
     check-transaction-openers check-transaction-openers-selftest \
     check-adr-index check-adr-index-selftest acceptance-bootstrap-selftest \
-    media-inventory-selftest media-evidence-baseline-selftest \
-    media-evidence-fingerprint-selftest check-media-evidence-fingerprint-guard \
-    check-media-evidence-fingerprint-guard-selftest container-unit-check \
-    media-evidence-lazy-selftest media-evidence-candidates-selftest \
-    media-evidence-reuse-selftest media-evidence-rollout-selftest \
-    media-evidence-observe-selftest media-evidence-copy-selftest
+    container-unit-check
 
 # Tracked root/docs Markdown must contain portable paths, without host identifiers.
 check-host-paths:
@@ -48,49 +46,6 @@ check-host-paths:
 
 check-host-paths-selftest:
     ./scripts/check-host-paths-selftest.sh
-
-# Filename/path diversity must affect real canary recommendation membership.
-media-inventory-selftest:
-    python3 scripts/issue-339-media-inventory-selftest.py
-
-# Media evidence baselines must stay redacted and record every required measurement.
-media-evidence-baseline-selftest:
-    python3 scripts/media-evidence-baseline-selftest.py
-
-# The #794 rollout instrument must time real publication and commit nothing private.
-media-evidence-rollout-selftest:
-    python3 scripts/media-evidence-rollout-selftest.py
-
-# The #796 fingerprint experiment must measure what it claims and commit nothing private.
-media-evidence-fingerprint-selftest:
-    python3 scripts/media-evidence-fingerprint-selftest.py
-
-# Fingerprint experiment code and records must stay out of production identity evidence.
-check-media-evidence-fingerprint-guard:
-    ./scripts/check-media-evidence-fingerprint-guard.sh
-
-check-media-evidence-fingerprint-guard-selftest:
-    ./scripts/check-media-evidence-fingerprint-guard-selftest.sh
-
-# The lazy full-hash lifecycle prototype must meet its recovery matrix and stay redacted.
-media-evidence-lazy-selftest:
-    python3 scripts/media-evidence-lazy-selftest.py
-
-# Benchmark variants must apply exactly and be judged by the frozen protocol thresholds.
-media-evidence-candidates-selftest:
-    python3 scripts/media-evidence-candidates-selftest.py
-
-# The #838 observe-path buffer harness must account, redact and judge as its spec states.
-media-evidence-observe-selftest:
-    python3 scripts/media-evidence-observe-selftest.py
-
-# The #898 commit copy-loop harness must copy, clean up, redact and judge as its spec states.
-media-evidence-copy-selftest:
-    python3 scripts/media-evidence-copy-selftest.py
-
-# The #798 change-time and random-sampling measurements must hold and stay redacted.
-media-evidence-reuse-selftest:
-    python3 scripts/media-evidence-reuse-selftest.py
 
 # Acceptance setup must fail closed and retain no registration bearer.
 acceptance-bootstrap-selftest:
@@ -129,18 +84,23 @@ test:
     # Guard test-target wiring without the workspace's --all-features override.
     # Compile-only: the all-features run below executes these same tests.
     cargo check -p voom-control-plane --tests
-    VOOM_TEST_PREBUILT_WORKERS=1 cargo test --workspace --all-features
+    # nextest runs tests from every binary at once, one process per test
+    # (`.config/nextest.toml`); it does not run doctests, so cargo test does.
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
+    cargo test --doc --workspace --all-features
 
 # Light per-commit test run (default features). Prebuilds every binary so test
 # helpers never relink a worker another test is executing (ETXTBSY, #586).
 test-hook:
     cargo build --workspace --all-targets
-    VOOM_TEST_PREBUILT_WORKERS=1 cargo test --workspace --quiet
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --cargo-quiet \
+        --status-level fail --final-status-level fail
+    cargo test --doc --workspace --quiet
 
 # Small authenticated real-media regression; requires a new retained workdir.
 check-owner-publication WORKDIR MODE='chain' APPLY_DELAY='0':
     cargo build --workspace --all-features --bins
-    python3 scripts/issue-733-owner-publication-regression.py --workdir {{quote(WORKDIR)}} --mode {{quote(MODE)}} --apply-delay-seconds {{quote(APPLY_DELAY)}}
+    python3 scripts/owner-publication-regression.py --workdir {{quote(WORKDIR)}} --mode {{quote(MODE)}} --apply-delay-seconds {{quote(APPLY_DELAY)}}
 
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc \
@@ -258,7 +218,7 @@ test-serial *ARGS:
 
 # Run the suite at this host's default parallelism, as the test job does
 test-parallel *ARGS:
-    cargo test --workspace --all-features {{ ARGS }}
+    cargo nextest run --workspace --all-features {{ ARGS }}
 
 # Reach for `test-repeat` first: constraints did not separate the cells for the
 # one race measured so far, and this is for what repetition cannot reach
@@ -415,7 +375,7 @@ container-worker-check ENGINE IMAGE:
 # Required authenticated copied-packet preservation and native rejection proof.
 copied-audio-check ENGINE IMAGE DESKTOP='':
     cargo build --workspace --all-features --bins
-    python3 scripts/issue-786-copied-audio-regression.py --engine {{quote(ENGINE)}} --image {{quote(IMAGE)}} --desktop {{quote(DESKTOP)}}
+    python3 scripts/copied-audio-regression.py --engine {{quote(ENGINE)}} --image {{quote(IMAGE)}} --desktop {{quote(DESKTOP)}}
 
 # Required generated audio CLI/control-plane/owner-node acceptance; no optional skips.
 audio-acceptance ENGINE IMAGE WORKDIR='' DESKTOP='':

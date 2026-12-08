@@ -1,5 +1,8 @@
 # Single read: one full read per file (stage 5, #801)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 (local time) under the frozen [protocol](../../media-evidence-protocol.md),
 stage 5, "combined owner-side hash and probe in one pass". Design:
 [the #801 spec](../../workflow/specs/2026-10-29-single-read-design.md). These are measurements
