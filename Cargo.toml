@@ -48,20 +48,19 @@ voom-store = { version = "0.1.0-dev", path = "crates/voom-store" }
 voom-control-plane = { version = "0.1.0-dev", path = "crates/voom-control-plane" }
 voom-api = { version = "0.1.0-dev", path = "crates/voom-api" }
 voom-worker-protocol = { version = "0.1.0-dev", path = "crates/voom-worker-protocol" }
-voom-conformance = { version = "0.1.0-dev", path = "crates/voom-conformance" }
 voom-test-support = { version = "0.1.0-dev", path = "crates/voom-test-support" }
 voom-fake-support = { version = "0.1.0-dev", path = "crates/voom-fake-support" }
-voom-fakes = { version = "0.1.0-dev", path = "crates/voom-fakes" }
 voom-ffmpeg-worker = { version = "0.1.0-dev", path = "crates/voom-ffmpeg-worker" }
-voom-mkvtoolnix-worker = { version = "0.1.0-dev", path = "crates/voom-mkvtoolnix-worker" }
 
 # Shared third-party crates. Workspace declarations carry the union of
 # features common to every consumer; member crates add crate-specific
 # features via `{ workspace = true, features = ["..."] }`.
+axum = "0.8.9"
 axum-server = { version = "0.9.0", features = ["tls-rustls-no-provider"] }
 base64 = "0.23.1"
 clap = { version = "=4.6.7", features = ["derive", "env"] }
 hex = "0.4.3"
+insta = "1.48.0"
 rand = { version = "0.9.4", default-features = false, features = ["os_rng", "std", "std_rng"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["pem", "ring"] }
 # Safe fstatfs for the ffprobe worker's ADR 0120 reuse list (unsafe code is forbidden).

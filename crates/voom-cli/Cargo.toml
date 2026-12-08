@@ -20,7 +20,7 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.102"
-clap = { version = "4.6.1", features = ["derive", "env"] }
+clap = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,7 +33,7 @@ tokio = { workspace = true, features = [
 ] }
 time = { workspace = true, features = ["parsing"] }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
+tracing-subscriber = { workspace = true }
 voom-control-plane = { workspace = true }
 voom-core = { workspace = true }
 voom-events = { workspace = true }
@@ -43,7 +43,7 @@ voom-store = { workspace = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }
-insta = { version = "1.47.2", features = ["json"] }
+insta = { workspace = true, features = ["json"] }
 hex = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
