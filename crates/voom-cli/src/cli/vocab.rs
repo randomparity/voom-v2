@@ -2,8 +2,8 @@
 //!
 //! The store and core crates carry no `clap` dependency, so each vocabulary
 //! type gets a CLI-side mirror. Every mirror is declared once through
-//! `vocabulary_arg!`, which derives the enum, the conversion to the domain
-//! type. Mirrors shown in help defaults also get `Display` via the domain type.
+//! `vocabulary_arg!`, which derives the enum and its conversion to the domain
+//! type. Mirrors shown in help defaults also get `Display` via `display_via_domain!`.
 use clap::ValueEnum;
 
 macro_rules! vocabulary_arg {
