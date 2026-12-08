@@ -16,8 +16,7 @@ In: `StorePool` and `StoreTx<'a>` in `crates/voom-store/src/{pool,tx}.rs`, re-ex
 `StoreConn<'c>`; transitional raw accessors (ADR 0157 point 4); mechanical opener call-site
 edits in each workspace file that calls an opener (`voom-store`, `voom-control-plane`, and
 `crates/voom-node-agent/tests/primary_audio_compatibility.rs`; `voom-test-support` and
-`voom-artifact` only if a hit appears) and the two
-`StoreTxError` sites in `crates/voom-cli/tests/support/owner_node.rs`; the private
+`voom-artifact` only if a hit appears); the private
 `&mut Transaction` parameters that feed `begin_savepoint` (`artifact/commit/intent.rs`,
 `scan/sessions.rs`); the
 `StoreConn` use in `workflow/plan/artifact_access_resolution.rs`; ADR 0157, its index row and
