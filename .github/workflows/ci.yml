@@ -242,13 +242,13 @@ jobs:
       - name: Exercise required generated audio owner CLI acceptance
         run: just audio-acceptance docker "$PCM_IMAGE"
       - name: Export built PCM image
-        if: steps.pcm-image.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.pcm-image.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/pcm-image"
           docker save --output "$RUNNER_TEMP/pcm-image/image.tar" "$PCM_IMAGE"
           printf '%s\n' "$PCM_IMAGE" > "$RUNNER_TEMP/pcm-image/image-id"
       - name: Save built PCM image
-        if: steps.pcm-image.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.pcm-image.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/pcm-image
