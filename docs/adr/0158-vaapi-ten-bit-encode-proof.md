@@ -34,7 +34,9 @@ the row.
    predating this ADR cannot read that row. Control plane and worker ship as one version-locked
    set (ADR 0002, ADR 0016), and a worker re-declares its descriptor on every start, so the
    exposure is a downgrade after a 10-bit-proven declaration; re-starting the worker on the
-   older build rewrites the row. No protocol version bump and no SQL migration are required.
+   older build rewrites the row. Upgrade the control plane before its workers: an older
+   control plane rejects a 10-bit-proven descriptor outright, which costs that device all
+   VAAPI use, not only 10-bit. No protocol version bump and no SQL migration are required.
 4. **Requirement.** `VaapiVideoHardwareRequirement` gains
    `encode_pixel_format: Option<String>` with `#[serde(default)]`, omitted when `None`. `None`
    means the 8-bit baseline, so existing payloads are unchanged. The requirement field is

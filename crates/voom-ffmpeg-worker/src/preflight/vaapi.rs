@@ -126,6 +126,7 @@ pub fn preflight_with_vaapi(
 
     require_readiness_budget(started, config, "the `hevc_vaapi` probe encode")?;
     run_vaapi_encode_probe(ffmpeg_path, config, &node, VAAPI_PIXEL_FORMAT_8BIT)?;
+    require_readiness_budget(started, config, "the 10-bit probe encode")?;
     let (encode_pixel_formats, encode_diagnostics) =
         probe_vaapi_ten_bit_encode(ffmpeg_path, config, &node);
     let (decoders, decoder_diagnostics) = probe_vaapi_decoders(ffmpeg_path, config, &node)?;
@@ -340,7 +341,7 @@ fn run_vaapi_encode_probe(
         command_output_within(&mut command, config.clocks.probe_timeout),
     );
     if let Err(FfmpegPreflightError::Failed(detail)) = result {
-        return Err(encode_probe_error(config, node, &detail));
+        return Err(encode_probe_error(config, node, pixel_format, &detail));
     }
     let bytes = std::fs::metadata(&output).map(|metadata| metadata.len());
     if bytes.unwrap_or(0) == 0 {
@@ -378,8 +379,17 @@ fn probe_vaapi_ten_bit_encode(
 fn encode_probe_error(
     config: &VaapiPreflightConfig,
     node: &Path,
+    pixel_format: &str,
     detail: &str,
 ) -> FfmpegPreflightError {
+    if pixel_format != VAAPI_PIXEL_FORMAT_8BIT {
+        return FfmpegPreflightError::Failed(format!(
+            "`{VAAPI_HEVC_ENCODER}` `{pixel_format}` probe encode on `{}` (PCI address `{}`) \
+             failed, so the loaded VA driver build is not proven for that format: {detail}",
+            node.display(),
+            config.pci_address
+        ));
+    }
     if detail.contains("No usable encoding profile found") {
         return FfmpegPreflightError::Failed(format!(
             "the loaded VA driver build cannot encode `{VAAPI_HEVC_ENCODER}` on `{}` (PCI \
