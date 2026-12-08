@@ -22,7 +22,7 @@ typed policy view, supervisor-owned provider identity, and an execution
 preflight over those facts.
 
 The design is detailed in
-[`docs/workflow/specs/2026-07-24-issue-327-requires-tools-preflight-design.md`](../workflow/specs/2026-07-24-issue-327-requires-tools-preflight-design.md).
+[`2026-07-24-issue-327-requires-tools-preflight-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-24-issue-327-requires-tools-preflight-design.md).
 
 ## Decision
 

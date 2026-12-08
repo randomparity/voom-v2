@@ -2,7 +2,7 @@
 //! `ProgressFrame`, `ProtocolError`, plus `PercentBps` for the
 //! `Progress::percent` field.
 //!
-//! See `docs/workflow/specs/2026-05-19-voom-sprint-2-phase-1-design.md`
+//! See <https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-19-voom-sprint-2-phase-1-design.md>
 //! §3.2 for the full contract.
 
 use std::time::Duration;

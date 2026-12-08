@@ -56,10 +56,10 @@ pending issues #416 through #425; do not extend that byte-owning boundary.
 ## Design and decisions
 
 - Spec: `docs/specs/voom-control-plane-design.md`
-- Sprint 0 design: `docs/workflow/specs/2026-05-15-voom-sprint-0-design.md`
-- Sprint 1 design: `docs/workflow/specs/2026-05-16-voom-sprint-1-design.md`
-- Sprint 2 overview: `docs/workflow/specs/2026-05-19-voom-sprint-2-design.md`
-- Sprint 2 closeout acceptance: `docs/workflow/specs/2026-05-22-voom-sprint-2-closeout-acceptance-plan.md`
+- Sprint 0 design: <https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-15-voom-sprint-0-design.md>
+- Sprint 1 design: <https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-16-voom-sprint-1-design.md>
+- Sprint 2 overview: <https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-19-voom-sprint-2-design.md>
+- Sprint 2 closeout acceptance: <https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-22-voom-sprint-2-closeout-acceptance-plan.md>
 - ADRs: `docs/adr/`
 - Release runbook: `docs/release-process.md`
 

@@ -215,7 +215,7 @@ their `verified:` grounds are kept because they are the evidence behind that cal
   having an untested branch: a selftest could feed it a catalogue with the pinned series
   absent, exactly as it does for selection.)
 - **Install ffmpeg from apt, as `ci.yml` does.** verified:
-  `docs/workflow/specs/2026-05-25-issue-73-chaos-e2e-actions-design.md` records the
+  <https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-25-issue-73-chaos-e2e-actions-design.md> records the
   `ubuntu-latest` apt package resolving to 6.1.1 during post-merge validation, below the
   documented 7.0+ floor. That finding is why this job downloads a build at all.
 - **Pin a SHA-256 against the rolling asset.** verified: `359ba425`

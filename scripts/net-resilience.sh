@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provision Toxiproxy, run the opt-in network-resilience suite, and reap the
-# server. See docs/workflow/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md
+# server. See https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-09-issue-321-toxiproxy-net-resilience-design.md
 # and docs/adr/0033.
 #
 # Env:
