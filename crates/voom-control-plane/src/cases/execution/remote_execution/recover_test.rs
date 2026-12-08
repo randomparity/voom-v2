@@ -8,14 +8,23 @@ use std::time::Duration;
 use secrecy::SecretString;
 use serde_json::json;
 use sqlx::{Sqlite, Transaction};
-use voom_core::{ErrorCode, NodeId, NodeIncarnationId, ScanSessionId};
+use time::OffsetDateTime;
+use voom_core::ids::ArtifactCommitIntentId;
+use voom_core::{
+    ArtifactAccessMode, ErrorCode, NodeId, NodeIncarnationEndReason, NodeIncarnationId,
+    OperationKind, ProviderRelativeLocator, ScanSessionId, ScanTerminalReason,
+};
 use voom_store::repo::execution::nodes::NodeKind;
+use voom_store::repo::scan::sessions::ScanObservation;
 use voom_store::tx::begin_read_then_write;
 
 use crate::ControlPlane;
-use crate::artifact_commit::RemoteCommitIntentsOpenInput;
+use crate::artifact_commit::{RemoteCommitApplyingInput, RemoteCommitIntentsOpenInput};
 use crate::cases::workers::nodes::RegisterNodeInput;
-use crate::scan::RemoteScanStartInput;
+use crate::execution::{RemoteActivateInput, RemoteDeactivateInput, RemoteWorkerDeclaration};
+use crate::scan::{
+    RemoteScanBatchInput, RemoteScanCompleteInput, RemoteScanFailInput, RemoteScanStartInput,
+};
 
 use crate::execution::RemoteNodeHeartbeatInput;
 
@@ -157,6 +166,98 @@ async fn remote_entry_points_refuse_bogus_tokens_before_the_write_lock() {
                 node_id: fixture.node_id,
                 token: bogus(),
                 incarnation_id: incarnation(),
+            }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn every_remote_write_entry_point_refuses_bogus_tokens_before_the_write_lock() {
+    let fixture = fixture().await;
+    let (node_id, incarnation_id) = (fixture.node_id, incarnation());
+    let (idempotency_key, request_hash) = ("preauth".to_owned(), "a".repeat(64));
+
+    refused_promptly(fixture.cp.remote_activate(RemoteActivateInput {
+        storage_roots: Vec::new(),
+        node_id,
+        token: bogus(),
+        idempotency_key: idempotency_key.clone(),
+        request_hash: request_hash.clone(),
+        incarnation_id,
+        workers: vec![RemoteWorkerDeclaration {
+            logical_name: "probe".to_owned(),
+            operations: vec![OperationKind::ProbeFile],
+            artifact_access: vec![ArtifactAccessMode::SharedMount],
+            accelerator: None,
+            max_parallel: 1,
+        }],
+    }))
+    .await;
+    refused_promptly(fixture.cp.remote_deactivate(RemoteDeactivateInput {
+        node_id,
+        token: bogus(),
+        idempotency_key: idempotency_key.clone(),
+        request_hash: request_hash.clone(),
+        incarnation_id,
+        reason: NodeIncarnationEndReason::GracefulShutdown,
+    }))
+    .await;
+    refused_promptly(
+        fixture
+            .cp
+            .accept_scan_observation_batch(RemoteScanBatchInput {
+                node_id,
+                scan_session_id: ScanSessionId(1),
+                incarnation_id,
+                token: bogus(),
+                idempotency_key: idempotency_key.clone(),
+                request_hash: request_hash.clone(),
+                sequence: 0,
+                observations: vec![ScanObservation {
+                    provider_relative_locator: ProviderRelativeLocator::new("a.mkv".to_owned())
+                        .unwrap(),
+                    provider_object_identity: "preauth-object".to_owned(),
+                    size_bytes: 1,
+                    modified_at: OffsetDateTime::UNIX_EPOCH,
+                    stability_started_at: OffsetDateTime::UNIX_EPOCH,
+                    stability_confirmed_at: OffsetDateTime::UNIX_EPOCH,
+                    evidence: None,
+                }],
+            }),
+    )
+    .await;
+    refused_promptly(fixture.cp.fail_scan_session(RemoteScanFailInput {
+        node_id,
+        scan_session_id: ScanSessionId(1),
+        incarnation_id,
+        token: bogus(),
+        idempotency_key: idempotency_key.clone(),
+        request_hash: request_hash.clone(),
+        reason: ScanTerminalReason::new("preauth").unwrap(),
+    }))
+    .await;
+    refused_promptly(fixture.cp.complete_scan_session(RemoteScanCompleteInput {
+        node_id,
+        scan_session_id: ScanSessionId(1),
+        incarnation_id,
+        token: bogus(),
+        idempotency_key: idempotency_key.clone(),
+        request_hash: request_hash.clone(),
+        last_sequence: None,
+        observation_count: 0,
+    }))
+    .await;
+    // Every commit-intent route shares `begin_intent_case`; one stands for them.
+    refused_promptly(
+        fixture
+            .cp
+            .remote_report_commit_applying(RemoteCommitApplyingInput {
+                intent_id: ArtifactCommitIntentId(1),
+                node_id,
+                token: bogus(),
+                incarnation_id,
+                idempotency_key,
+                request_hash,
             }),
     )
     .await;
