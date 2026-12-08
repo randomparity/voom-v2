@@ -116,7 +116,9 @@ to the user. The images sat on tmpfs, so
 verdict is detection, not timing. Each case copied `f0004` (6.08 GB) into an empty scratch
 directory and removed the copy afterwards.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-rollout.py construct <f0004> --label local-corpus-f0004 \
   --scratch <ext4-mount>/construct --evict --bin-dir <spike-bin> \
   --output docs/media-evidence-baseline/rollout/2026-11-19-construct-ext4-spike-890.json

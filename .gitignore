@@ -1,6 +1,5 @@
-# Superpowers Plugin
-# Plans are transient, specs are permanent
-docs/superpowers/plans/
+# Plans are transient and never committed; specs are retained under docs/workflow/specs
+docs/workflow/plans/
 .worktrees/
 
 # Desloppify local state

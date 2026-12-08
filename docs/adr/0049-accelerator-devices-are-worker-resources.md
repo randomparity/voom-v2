@@ -24,7 +24,7 @@ shapes and failure behavior are tested on matching systems.
 The detailed design is recorded in the
 [NVIDIA video acceleration design][nvidia-design].
 
-[nvidia-design]: ../superpowers/specs/2026-07-29-issue-400-nvidia-video-acceleration-design.md
+[nvidia-design]: ../workflow/specs/2026-07-29-issue-400-nvidia-video-acceleration-design.md
 
 ## Decision
 

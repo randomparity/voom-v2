@@ -12,7 +12,7 @@ use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
     process::{
         PROBE_TIMEOUT, ProbeDir, command_output, command_text, first_output_line,
-        kill_and_reap_all, parse_token, wait_child_output,
+        kill_and_reap_all, parse_token, progress_reports_frame, wait_child_output,
     },
     validate_resource_id,
 };
@@ -635,14 +635,6 @@ fn require_overlapping_first_frames(
     Err(FfmpegPreflightError::Failed(format!(
         "VideoToolbox {name} capacity group did not report a first frame before deadline"
     )))
-}
-
-fn progress_reports_frame(progress: &str) -> bool {
-    progress.lines().any(|line| {
-        line.strip_prefix("frame=")
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .is_some_and(|frame| frame > 0)
-    })
 }
 
 fn redacted_command_text(

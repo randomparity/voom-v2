@@ -49,7 +49,7 @@ Worker version skew is a **separate** axis handled at the wire boundary
 one open inconsistency there is tracked in #231, not here.
 
 Design doc:
-[`docs/superpowers/specs/2026-06-11-issue-220-payload-schema-contract-design.md`](../superpowers/specs/2026-06-11-issue-220-payload-schema-contract-design.md).
+[`docs/workflow/specs/2026-06-11-issue-220-payload-schema-contract-design.md`](../workflow/specs/2026-06-11-issue-220-payload-schema-contract-design.md).
 
 ## Decision
 

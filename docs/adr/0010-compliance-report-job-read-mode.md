@@ -7,7 +7,7 @@
 
 ## Context
 
-Sprint 16 (`docs/superpowers/specs/2026-05-29-voom-sprint-16-design.md`, §7) says
+Sprint 16 (`docs/workflow/specs/2026-05-29-voom-sprint-16-design.md`, §7) says
 "the CLI report surface returns the latest phase's report and can expose the
 per-phase chain by reading the ordered summary rows." The coordinator already
 folds each phase's regenerated compliance report into a durable

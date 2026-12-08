@@ -30,7 +30,7 @@ codec/format support.
 The detailed design and host evidence are in the
 [VideoToolbox video acceleration design][design].
 
-[design]: ../superpowers/specs/2026-07-29-issue-411-videotoolbox-video-acceleration-design.md
+[design]: ../workflow/specs/2026-07-29-issue-411-videotoolbox-video-acceleration-design.md
 
 ## Decision
 

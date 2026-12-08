@@ -29,7 +29,6 @@ use crate::artifact::commit::prepare::{
     PrepareCommitError, evaluate_commit_safety_gate, prepare_commit_in_tx,
 };
 use crate::artifact::commit::{CommitArtifactInput, CommitArtifactReport};
-use crate::cases::commit_tx;
 use voom_store::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
 pub(super) async fn abort_commit(
@@ -96,7 +95,7 @@ pub(super) async fn abort_commit(
         },
     )
     .await?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(super::finalize::report_from_record(
         &failed,
         std::path::Path::new(&failed.target_path),
@@ -189,7 +188,7 @@ pub(super) async fn abandon_extraction_group(
             None,
         ));
     }
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(super::ExtractionGroupAbandonment {
         operation_id,
         dispatch_generation: expected_generation,
@@ -460,7 +459,7 @@ pub(super) async fn recover_commit(
                 ))
             })?;
         let extraction_group = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(&mut tx, record.id).await?.is_some();
-        commit_tx(tx).await?;
+        cp.commit_and_wake(tx).await?;
         (intent, extraction_group)
     };
 
@@ -486,7 +485,7 @@ pub(super) async fn recover_commit(
             cp.artifact_commit_intents
                 .mark_recovery_required_in_tx(&mut tx, intent.id, now)
                 .await?;
-            commit_tx(tx).await?;
+            cp.commit_and_wake(tx).await?;
             classify_recovery_required(cp, record, intent).await
         }
         ArtifactCommitIntentState::RecoveryRequired => {
@@ -554,7 +553,7 @@ async fn recover_extraction_group(
             now,
         )
         .await?;
-        commit_tx(tx).await?;
+        cp.commit_and_wake(tx).await?;
         return Err(error);
     }
     let outcome = crate::artifact::publication::finish_extraction_group_in_tx(
@@ -579,7 +578,7 @@ async fn recover_extraction_group(
         result_file_location_id: Some(result.result_file_location_id),
         recovery_required: None,
     };
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(report)
 }
 
@@ -726,7 +725,7 @@ async fn finalize_recovered(
         gate_evaluated_lease_ids,
     )
     .await?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(CommitArtifactReport {
         commit_record_id: outcome.commit_record_id,
         artifact_handle_id: record.artifact_handle_id,
@@ -818,7 +817,7 @@ pub(super) async fn abort_and_reprepare_report(
         PrepareCommitError::PreMutation(report) => VoomError::CommitFailure(report.message),
         PrepareCommitError::AfterPending(error) => VoomError::CommitFailure(error.to_string()),
     })?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(CommitArtifactReport {
         commit_record_id: prepared.record.id,
         artifact_handle_id: prepared.record.artifact_handle_id,
@@ -876,7 +875,7 @@ pub(super) async fn abort_prepared_after_hook_failure(
             },
         )
         .await?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(durable_report(cp, prepared.record.id).await?)
 }
 

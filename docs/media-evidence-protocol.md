@@ -220,11 +220,13 @@ Exclusions recorded at freeze:
 - Stage 3 and 4 cells never run on the network corpus at full scale. They use its bounded
   subset only.
 
-## Reproducing a capture
+## How a capture was made
 
-Build the workers at the commit under test, then run:
+The capture ran as follows, with the workers built at the commit under test:
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 cargo build --release --locked -p voom-hash-worker -p voom-ffprobe-worker
 python3 scripts/media-evidence-baseline.py manifest <corpus-root> \
   --label local-corpus --output <private-dir>/local-manifest.json
@@ -236,14 +238,14 @@ python3 scripts/media-evidence-baseline.py run <private-dir>/network-manifest.js
   --output docs/media-evidence-baseline/<date>-network-corpus-as-found.json
 ```
 
-`<private-dir>` should be outside the checkout. The harness refuses a private manifest inside
-a Git worktree unless Git ignores that path. `just media-evidence-baseline-selftest`
-validates every committed record.
+`<private-dir>` should be outside the checkout. The harness refused a private manifest inside
+a Git worktree unless Git ignored that path. Its selftest validated every committed record
+before the harness was removed.
 
 ## Record format
 
 Schema `media-evidence-baseline-run/1`, one JSON object per run, with the fields below.
-`validate_run` in the harness enforces the schema, every section, the identity and
+`validate_run` in the removed harness enforced the schema, every section, the identity and
 parameter keys, every metric, row outcomes and failures, and the absence of host paths.
 
 - `corpus`: `label`, `filesystem_type`, `storage_class` (`local` or `network` from

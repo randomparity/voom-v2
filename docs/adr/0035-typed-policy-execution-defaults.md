@@ -30,7 +30,7 @@ such as `languages audio: [...]`, unquoted language values, or `on_error: skip`;
 none is part of the published grammar.
 
 The detailed design is recorded in
-[`docs/superpowers/specs/2026-07-24-issue-328-typed-policy-config-design.md`](../superpowers/specs/2026-07-24-issue-328-typed-policy-config-design.md).
+[`docs/workflow/specs/2026-07-24-issue-328-typed-policy-config-design.md`](../workflow/specs/2026-07-24-issue-328-typed-policy-config-design.md).
 
 ## Decision
 

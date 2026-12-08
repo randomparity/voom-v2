@@ -470,7 +470,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -557,7 +557,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -631,7 +631,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -710,7 +710,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -786,7 +786,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -875,7 +875,7 @@ impl ControlPlane {
                 group,
             });
         }
-        commit_tx(tx).await?;
+        self.commit_and_wake(tx).await?;
         Ok(RemoteCommitIntentsOpenOutcome { intents: listed })
     }
 }
@@ -1146,7 +1146,7 @@ async fn settle_refused_authorization_alone(
         let mut tx =
             begin_read_then_write(&cp.pool, "intent: remote_authorize_commit_intent").await?;
         settle_refused_authorization(cp, &mut tx, input, now, refusal).await;
-        commit_tx(tx).await
+        cp.commit_and_wake(tx).await
     }
     .await;
     if let Err(error) = settled {
