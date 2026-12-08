@@ -3284,7 +3284,6 @@ dependencies = [
  "blake3",
  "hex",
  "insta",
- "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -3337,8 +3336,6 @@ dependencies = [
 name = "voom-mkvtoolnix-worker"
 version = "0.1.0-dev"
 dependencies = [
- "blake3",
- "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -3465,7 +3462,6 @@ name = "voom-verify-artifact-worker"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
- "libc",
  "serde_json",
  "tempfile",
  "time",
@@ -3488,11 +3484,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "rand 0.9.5",
  "reqwest",
  "secrecy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
