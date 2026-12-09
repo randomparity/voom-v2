@@ -29,7 +29,7 @@ async fn start_local_worker_registers_endpoint_then_retires_on_shutdown() {
     let url = format!("sqlite://{}", db.path().display());
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap();
 
@@ -76,7 +76,7 @@ async fn start_local_worker_self_heals_a_stale_same_name_worker() {
     let url = format!("sqlite://{}", db.path().display());
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap();
 
@@ -118,7 +118,7 @@ async fn start_local_worker_preserves_reachable_same_kind_siblings() {
     let url = format!("sqlite://{}", db.path().display());
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap();
 
@@ -155,10 +155,12 @@ async fn shutdown_stops_worker_when_durable_retirement_fails() {
     let url = format!("sqlite://{}", db.path().display());
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp =
-        ControlPlane::open_with_pool(pool.clone(), std::sync::Arc::new(voom_core::SystemClock))
-            .await
-            .unwrap();
+    let cp = ControlPlane::open_with_pool(
+        pool.clone().into(),
+        std::sync::Arc::new(voom_core::SystemClock),
+    )
+    .await
+    .unwrap();
 
     let running = cp
         .start_local_worker(LocalWorkerKind::Ffmpeg)

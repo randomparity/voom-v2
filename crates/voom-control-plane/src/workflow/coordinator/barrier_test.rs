@@ -62,7 +62,7 @@ async fn run_phase_barrier_drops_unplannable_file_as_blocked() {
     );
     let tickets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ?")
         .bind(i64::try_from(outcome.job_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(tickets, 0, "a blocked phase dispatches no tickets");
@@ -430,7 +430,7 @@ async fn phase_barrier_job_open_rolls_back_job_event_starts_and_seed() {
         "CREATE TRIGGER fail_resume_seed BEFORE INSERT ON workflow_file_phase_summaries \
          BEGIN SELECT RAISE(ABORT, 'forced seed failure'); END",
     )
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
     let before = durable_resume_counts(&cp).await;
@@ -563,7 +563,7 @@ async fn tool_requirements_fail_before_fresh_or_resume_jobs_open() {
     assert_eq!(fresh.source.code(), "POLICY_EXECUTION_ERROR");
     assert!(fresh.source.to_string().contains("ffmpeg"));
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(jobs, 0, "fresh preflight failure opened a job");
@@ -581,7 +581,7 @@ async fn tool_requirements_fail_before_fresh_or_resume_jobs_open() {
         .unwrap_err();
     assert_eq!(resumed.source.code(), "POLICY_EXECUTION_ERROR");
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(jobs, 1, "resume preflight failure opened a new job");

@@ -81,7 +81,7 @@ async fn operator_runs_media_pipeline_through_cli() {
 
     // Live capable workers satisfy the software-transcode preflight the same
     // way a real deployment does; the media tickets themselves are node-local.
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap();
     let mut ffmpeg = TestWorkerLaunch::start(

@@ -188,7 +188,7 @@ impl ControlPlane {
             .flatten()
             .map(|(_, l)| (l.file_location_id, l.storage_root_id))
             .collect();
-        let mut resolutions = resolve_file_locations(&self.pool, &requests)
+        let mut resolutions = resolve_file_locations(self.pool.as_raw(), &requests)
             .await
             .map_err(|error| owner_resolution_database_error(&error))?
             .into_iter();

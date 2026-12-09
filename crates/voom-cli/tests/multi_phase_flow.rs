@@ -73,7 +73,7 @@ async fn multi_phase_execute_then_report_by_job_id() {
     // Storage-owner stand-ins: fenced commit-intent driver + media settlement.
     let _emulator = owner_node::OwnerNodeEmulator::spawn(&url);
 
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap();
 

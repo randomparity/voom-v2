@@ -6,7 +6,6 @@
 //! job (succeeded or zero-phase) into a [`CoordinatorOutcome`].
 
 use std::collections::BTreeSet;
-use voom_store::StorePool;
 
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
@@ -1048,7 +1047,7 @@ impl ControlPlane {
         file: &PhaseFile,
     ) -> Result<(), VoomError> {
         let mut tx = voom_store::tx::begin_read_only(
-            &StorePool::wrap(&self.pool),
+            &self.pool,
             "finalize: require_selected_version_still_active",
         )
         .await?;

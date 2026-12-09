@@ -3,7 +3,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use voom_store::StorePool;
 use voom_store::StoreTx;
 
 use secrecy::SecretString;
@@ -889,11 +888,9 @@ impl ControlPlane {
             })?;
         let prefix = dedupe_prefix(policy_document_id, input_set_id);
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "compliance: apply_generated_compliance_report",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "compliance: apply_generated_compliance_report")
+                .await?;
         let mut summary = IssueApplicationSummary::default();
         let mut emitted_keys = BTreeSet::new();
 

@@ -11,7 +11,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `probe_schema` errors.
     pub async fn health(&self) -> Result<HealthSnapshot, VoomError> {
-        health_from_pool(&self.pool).await
+        health_from_pool(self.pool.as_raw()).await
     }
 }
 

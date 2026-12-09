@@ -1,5 +1,4 @@
 use super::*;
-use voom_store::StorePool;
 
 fn terminal_hash() -> String {
     format!("blake3:{}", blake3::hash(b"terminal bytes").to_hex())
@@ -635,12 +634,9 @@ async fn verified_handle(
         })
         .await
         .unwrap();
-    let mut tx = voom_store::tx::begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "promotion_test: verification",
-    )
-    .await
-    .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(&cp.pool, "promotion_test: verification")
+        .await
+        .unwrap();
     let verification = cp
         .artifacts()
         .record_verification_in_tx(
@@ -687,12 +683,9 @@ async fn committed_result(
     let target_path = path.display().to_string();
     let (handle, verification) = verified_handle(cp, source, &target_path).await;
     let locator = test_relative_locator(&target_path);
-    let mut tx = begin_write_first(
-        &StorePool::wrap(&cp.pool),
-        "promotion_test: committed_result",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_write_first(&cp.pool, "promotion_test: committed_result")
+        .await
+        .unwrap();
     let pending = cp
         .artifacts()
         .create_pending_commit_in_tx(
@@ -755,7 +748,7 @@ async fn placement_fixture() -> (
     tempfile::TempDir,
 ) {
     let (cp, db) = crate::cases::cp().await;
-    voom_store::test_support::set_test_storage_root_self_defaults(&cp.pool)
+    voom_store::test_support::set_test_storage_root_self_defaults(cp.pool_for_test())
         .await
         .unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
@@ -910,7 +903,7 @@ async fn placement_failure_rolls_back_the_address_repoint() {
          ON artifact_commit_records WHEN NEW.placement_state = 'placed' \
          BEGIN SELECT RAISE(ABORT, 'test refuses placed'); END",
     )
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
 
@@ -932,7 +925,7 @@ async fn placement_failure_rolls_back_the_address_repoint() {
         Some(CommitPlacementState::Staged)
     );
     sqlx::query("DROP TRIGGER test_refuse_placed")
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
     let dest = dest_dir.join("out.mkv");
@@ -1207,7 +1200,7 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
         let source = working.join("two/b.mka");
         let second = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
         sqlx::query(&format!("CREATE TRIGGER test_refuse_second BEFORE UPDATE OF placement_state ON artifact_commit_records WHEN NEW.placement_state = 'placed' AND NEW.result_file_location_id = {} BEGIN SELECT RAISE(ABORT, 'test refuses second'); END", second.location_id.0))
-            .execute(&cp.pool).await.unwrap();
+            .execute(cp.pool_for_test()).await.unwrap();
         let output = tmp.path().join("output");
         let plan = PromotionPlan {
             pairs: vec![PromotionPair {
@@ -1227,7 +1220,7 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
             tokio::fs::remove_file(&source).await.unwrap();
         }
         sqlx::query("DROP TRIGGER test_refuse_second")
-            .execute(&cp.pool)
+            .execute(cp.pool_for_test())
             .await
             .unwrap();
         cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
@@ -1325,7 +1318,7 @@ async fn promotion_rejects_corrupt_original_sidecar_path() {
     let path = tmp.path().join("working/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     sqlx::query("UPDATE artifact_commit_records SET target_path = '../corrupt' WHERE result_file_location_id = ?")
-        .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(&cp.pool).await.unwrap();
+        .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
     let error = promote_scoped(&cp, tmp.path(), &artifact)
         .await
         .0
@@ -1342,7 +1335,7 @@ async fn promotion_classifies_a_missing_original_commit_root_as_corruption() {
     let source = tmp.path().join("working/out.mkv");
     let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
     sqlx::query("UPDATE artifact_commit_records SET report = json_set(report, '$.rooted_target.storage_root_id', 42) WHERE result_file_location_id = ?")
-        .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(&cp.pool).await.unwrap();
+        .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
     let error = promote_scoped(&cp, tmp.path(), &artifact)
         .await
         .0
@@ -1533,7 +1526,11 @@ async fn historical_recovery_does_not_unlink_a_reused_source_path() {
     tokio::fs::hard_link(&dest, &temp).await.unwrap();
     // Hold only the writer lock. Removal of the associated temp proves the
     // historical verifier finished, while the metadata write still must wait.
-    let writer = cp.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let writer = cp
+        .pool_for_test()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
     let task = tokio::spawn({
         let cp = cp.clone();
         let path = path.clone();
@@ -1666,7 +1663,7 @@ async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_ro
         sqlx::query("UPDATE library_roots SET provider_locator = ? WHERE id = ?")
             .bind(configured.display().to_string())
             .bind(i64::try_from(TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&cp.pool)
+            .execute(cp.pool_for_test())
             .await
             .unwrap();
         let working = tmp.path().join("working");
@@ -1681,7 +1678,7 @@ async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_ro
             let producer_path = configured.join(source.strip_prefix("/").unwrap());
             sqlx::query("UPDATE artifact_commit_records SET target_path = ? WHERE result_file_location_id = ?")
                 .bind(producer_path.display().to_string()).bind(i64::try_from(artifact.location_id.0).unwrap())
-                .execute(&cp.pool).await.unwrap();
+                .execute(cp.pool_for_test()).await.unwrap();
             let dest = output.join(operation).join(name);
             tokio::fs::create_dir_all(dest.parent().unwrap())
                 .await
@@ -1888,10 +1885,10 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
     // commit into S; publication then moves the live address to separate root O.
     sqlx::query("UPDATE artifact_commit_records SET report = json_set(report, '$.rooted_target.storage_root_id', ?, '$.rooted_target.provider_relative_locator', 'out.mka') WHERE result_file_location_id = ?")
         .bind(i64::try_from(staging.id.0).unwrap()).bind(i64::try_from(artifact.location_id.0).unwrap())
-        .execute(&cp.pool).await.unwrap();
+        .execute(cp.pool_for_test()).await.unwrap();
     sqlx::query("UPDATE file_locations SET storage_root_id = ?, provider_relative_locator = 'out.mka' WHERE id = ?")
         .bind(i64::try_from(staging.id.0).unwrap()).bind(i64::try_from(artifact.location_id.0).unwrap())
-        .execute(&cp.pool).await.unwrap();
+        .execute(cp.pool_for_test()).await.unwrap();
     artifact.storage_root_id = staging.id;
     artifact.provider_relative_locator =
         ProviderRelativeLocator::new("out.mka".to_owned()).unwrap();

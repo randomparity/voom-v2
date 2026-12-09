@@ -8,7 +8,6 @@ use voom_events::payload::{
     StorageRootReactivatedPayload, StorageRootRetiredPayload, StorageRootValidationLostPayload,
 };
 use voom_events::{Event, SubjectType};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::library::libraries::{Library, LibraryUpdate, NewLibrary};
 use voom_store::repo::library::library_roots::{
@@ -126,11 +125,7 @@ impl ControlPlane {
         input: NewLibraryRoot,
     ) -> Result<LibraryRoot, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "libraries: create_library_root",
-        )
-        .await?;
+        let mut tx = begin_read_then_write(&self.pool, "libraries: create_library_root").await?;
         let result = async {
             let root = self
                 .libraries
@@ -225,11 +220,8 @@ impl ControlPlane {
         owner_node_id: NodeId,
     ) -> Result<LibraryRoot, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "libraries: assign_library_root_owner",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "libraries: assign_library_root_owner").await?;
         let result = async {
             let root = self
                 .libraries
@@ -263,11 +255,7 @@ impl ControlPlane {
         activation_identity: String,
     ) -> Result<LibraryRoot, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "libraries: activate_library_root",
-        )
-        .await?;
+        let mut tx = begin_read_then_write(&self.pool, "libraries: activate_library_root").await?;
         let result = self
             .activate_library_root_in_tx(&mut tx, id, activation_identity, now)
             .await;
@@ -330,11 +318,8 @@ impl ControlPlane {
             ));
         }
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "libraries: mark_library_root_unavailable",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "libraries: mark_library_root_unavailable").await?;
         let result = self
             .mark_library_root_unavailable_in_tx(&mut tx, id, reason, now)
             .await;
@@ -373,11 +358,7 @@ impl ControlPlane {
     /// Terminally retire a root while retaining its stable identity and facts.
     pub async fn retire_library_root(&self, id: StorageRootId) -> Result<LibraryRoot, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "libraries: retire_library_root",
-        )
-        .await?;
+        let mut tx = begin_read_then_write(&self.pool, "libraries: retire_library_root").await?;
         let result = async {
             let root = self
                 .libraries

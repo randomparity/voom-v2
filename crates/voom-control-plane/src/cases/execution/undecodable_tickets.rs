@@ -5,7 +5,6 @@
 use time::OffsetDateTime;
 use voom_core::{FailureClass, IssueId, JobId, TicketId, VoomError};
 use voom_events::Event;
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::tx::begin_read_then_write;
@@ -53,11 +52,8 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<UndecodableTicketOutcome, VoomError> {
         // Every read below precedes the failure write (ADR 0083).
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "tickets: fail_undecodable_workflow_ticket",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "tickets: fail_undecodable_workflow_ticket").await?;
         let ticket = self
             .tickets
             .get_in_tx(&mut tx, ticket_id)

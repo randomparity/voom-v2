@@ -2378,7 +2378,7 @@ async fn fixture() -> (
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -3278,7 +3278,7 @@ async fn abort_commit_rejects_a_retired_predecessor_substituted_for_live_staging
         cp.clock().now(),
     ));
     let cp = ControlPlane::open_with_pool_and_rng(
-        cp.pool_for_test().clone(),
+        cp.pool.clone(),
         clock,
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )

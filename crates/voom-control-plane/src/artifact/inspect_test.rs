@@ -287,7 +287,7 @@ async fn fixture() -> (
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )

@@ -130,7 +130,7 @@ async fn admission_failure_drains_the_already_admitted_pipeline() {
          WHEN OLD.input_ordinal = 2 \
          BEGIN SELECT RAISE(ABORT, 'forced second admission failure'); END",
     )
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
 
@@ -214,7 +214,7 @@ async fn pipeline_failure_outranks_supervisory_admission_failure() {
          WHEN OLD.input_ordinal = 1 AND NEW.state = 'active' \
          BEGIN UPDATE jobs SET state = 'failed' WHERE id = NEW.job_id; END",
     )
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
     sqlx::query(
@@ -222,7 +222,7 @@ async fn pipeline_failure_outranks_supervisory_admission_failure() {
          BEFORE INSERT ON workflow_file_phase_entries \
          BEGIN SELECT RAISE(ABORT, 'forced pipeline phase-entry failure'); END",
     )
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
 

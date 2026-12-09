@@ -34,13 +34,13 @@ async fn point_backup_at_second_root(cp: &crate::ControlPlane) {
     )
     .bind(i64::try_from(SECOND_ROOT.0).unwrap())
     .bind(test_root)
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
     sqlx::query("UPDATE library_roots SET default_backup_root_id = ? WHERE id = ?")
         .bind(i64::try_from(SECOND_ROOT.0).unwrap())
         .bind(test_root)
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 }
@@ -76,7 +76,7 @@ async fn root_backup_ticket_declares_write_on_the_backup_root() {
     let _ = voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let location = seed_test_rooted_location(&pool).await.unwrap();
-    let cp = crate::ControlPlane::open_with_pool(pool, Arc::new(SystemClock))
+    let cp = crate::ControlPlane::open_with_pool(pool.into(), Arc::new(SystemClock))
         .await
         .unwrap();
     point_backup_at_second_root(&cp).await;

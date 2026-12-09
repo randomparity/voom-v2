@@ -236,7 +236,7 @@ async fn scale_fixture(repetition: usize) -> ScaleFixture {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(OffsetDateTime::UNIX_EPOCH));
-    let cp = ControlPlane::open_with_pool(pool.clone(), clock)
+    let cp = ControlPlane::open_with_pool(pool.clone().into(), clock)
         .await
         .unwrap();
     let registered = cp

@@ -1,12 +1,11 @@
 //! Owner-locality resolution for ready tickets.
 
-use voom_store::StoreConn;
+use voom_store::StoreTx;
 
 use crate::workflow::plan::artifact_access_resolution::{
     AccessResolution, AccessResolutionError, resolve_artifact_access,
 };
 use crate::workflow::plan::ticket_payload::{WorkflowTicketPayload, ticket_operation};
-use sqlx::{Sqlite, Transaction};
 use voom_core::{
     ArtifactAccessDeclaration, NodeId, VoomError,
     owner_access_evidence::{AccessReferenceReason, AccessRejectionEvidence},
@@ -56,7 +55,7 @@ pub(super) enum TicketLocality {
 /// a rejection — it propagates and fails the acquire, because corruption is
 /// never an eligibility result.
 pub(super) async fn resolve_ticket_owner_locality_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     ticket: &Ticket,
     node_id: NodeId,
 ) -> Result<TicketLocality, VoomError> {
@@ -74,7 +73,7 @@ pub(super) async fn resolve_ticket_owner_locality_in_tx(
     let node = i64::try_from(node_id.0)
         .map_err(|_| VoomError::Internal("acquiring node id exceeds i64".to_owned()))?;
 
-    match resolve_artifact_access(&mut StoreConn::from_raw(tx), &declaration).await {
+    match resolve_artifact_access(&mut tx.conn(), &declaration).await {
         Ok(resolution) if resolution.owner_node_id == node => {
             Ok(TicketLocality::OwnerLocal(declaration, resolution))
         }

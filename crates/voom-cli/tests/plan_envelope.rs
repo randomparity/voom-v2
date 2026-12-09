@@ -64,7 +64,7 @@ async fn show_noncompliant_reads_durable_policy_and_input() {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = voom_control_plane::ControlPlane::open_with_pool(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
     )
     .await
@@ -191,7 +191,7 @@ async fn plan_generation_error_emits_plan_error_envelope() {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = voom_control_plane::ControlPlane::open_with_pool(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
     )
     .await
@@ -238,7 +238,7 @@ async fn missing_input_set_emits_plan_error_envelope() {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = voom_control_plane::ControlPlane::open_with_pool(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
     )
     .await

@@ -326,7 +326,7 @@ async fn fixture() -> Fixture {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(FixedClock(at(FIXED_TIME)));
-    let cp = ControlPlane::open_with_pool(pool.clone(), clock)
+    let cp = ControlPlane::open_with_pool(pool.clone().into(), clock)
         .await
         .unwrap();
     let registered = register_and_activate(&cp).await;
