@@ -25,7 +25,7 @@ be exact. A worker result with a missing, extra, reordered, or malformed
 companion must not become published state.
 
 Design:
-[`docs/workflow/specs/2026-07-27-issue-333-audio-synthesis-lineage-design.md`](../workflow/specs/2026-07-27-issue-333-audio-synthesis-lineage-design.md).
+[`2026-07-27-issue-333-audio-synthesis-lineage-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-27-issue-333-audio-synthesis-lineage-design.md).
 
 ## Decision
 

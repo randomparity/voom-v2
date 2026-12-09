@@ -3,7 +3,7 @@
 Operator procedures for running and recovering a VOOM installation from the
 `voom` CLI. Each runbook exercises part of the durable control-plane surface
 proven daemon-ready in the Sprint 17 closeout matrix
-(`docs/workflow/specs/2026-07-02-voom-sprint-17-closeout.md`).
+([`docs/specs/2026-07-02-voom-sprint-17-closeout.md`](../specs/2026-07-02-voom-sprint-17-closeout.md)).
 
 | Runbook | What it covers | Matrix rows it exercises |
 |---|---|---|

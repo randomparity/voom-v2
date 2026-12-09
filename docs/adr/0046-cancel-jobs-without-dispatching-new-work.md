@@ -23,7 +23,7 @@ also has no request for revoking work that already owns a held lease.
 
 Design: [operator job cancellation design][design].
 
-[design]: ../workflow/specs/2026-07-27-issue-364-job-cancellation-design.md
+[design]: https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-27-issue-364-job-cancellation-design.md
 
 ## Decision
 

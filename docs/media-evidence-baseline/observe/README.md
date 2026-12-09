@@ -142,7 +142,7 @@ this extrapolation.
 
 With a private manifest from the #788 `manifest` command, from the repository root. `prepare`
 builds from the commit checked out where its script lives, so the scripts come from a detached
-worktree of `e2c29167` (see [What ran](#what-ran) for why):
+worktree of `e2c29167` (see [What ran](#what-ran) for why).
 
 The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
 

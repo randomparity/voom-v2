@@ -7,7 +7,7 @@ in git history at `13a5d0d5`. Every number below comes from them.
 
 ## What ran
 
-The harness replays the current scan identity sequence for each file: a HashFile on the
+The harness replayed the current scan identity sequence for each file: a HashFile on the
 release `voom-hash-worker` (BLAKE3, 8 KiB reads), then a ProbeFile on the release
 `voom-ffprobe-worker` (BLAKE3 before and after ffprobe, 16 KiB reads). Hash facts are the
 probe's expected facts. Four candidates are in flight, matching `MAX_IN_FLIGHT`. Each file
@@ -33,8 +33,8 @@ records' `not_measured` entry
 Only worker peak memory excludes children. Worker CPU and I/O counters include reaped
 ffprobe children, as described in the [protocol](../media-evidence-protocol.md).
 Child I/O is included in aggregate worker counters, not attributed separately.
-Committed records are unchanged; the harness retains the legacy key for record-validation
-compatibility and corrects its description for future captures. No recorded values or
+Committed records are unchanged; the harness retained the legacy key for record-validation
+compatibility and corrected its description for future captures. No recorded values or
 comparison verdicts change.
 
 ## Results

@@ -8,7 +8,7 @@ deciders: [VOOM core]
 
 ## Context
 
-Sprint 16 (`docs/workflow/specs/2026-05-29-voom-sprint-16-design.md`, §4)
+Sprint 16 (<https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-29-voom-sprint-16-design.md>, §4)
 persists per-phase workflow summaries using a two-grain model that, with the
 job-level parent, is three tables: a job row, a per-phase child, and a
 per-`(file, phase)` grandchild. There is no reports table — each phase's
