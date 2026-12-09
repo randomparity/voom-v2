@@ -164,7 +164,7 @@ pub(super) fn verify_extract_audio_probe(
     Ok(())
 }
 
-pub(super) fn verify_preserved_audio_metadata(
+fn verify_preserved_audio_metadata(
     source: &SourceAudioFact,
     output: &AudioOutputStreamFact,
 ) -> Result<(), FfmpegError> {

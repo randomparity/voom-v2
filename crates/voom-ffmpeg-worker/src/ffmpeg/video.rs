@@ -126,7 +126,7 @@ fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bo
 
 /// Pre-input arguments that bind the command to a device. A `copy_video` request
 /// emits `-c:v copy` and touches no encoder, so it needs no device at all.
-pub(super) fn append_hardware_input_args(
+fn append_hardware_input_args(
     command: &mut Command,
     config: &FfmpegConfig,
     profile: &TranscodeVideoProfile,
@@ -251,7 +251,7 @@ fn append_videotoolbox_input_args(
     Ok(())
 }
 
-pub(super) fn video_filter_args(
+fn video_filter_args(
     profile: &TranscodeVideoProfile,
     src_width: u32,
     src_height: u32,
