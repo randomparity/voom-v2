@@ -30,9 +30,9 @@ impl ControlPlane {
     pub async fn acquire_use_lease(&self, input: NewUseLease) -> Result<UseLease, VoomError> {
         let acquired_at = input.acquired_at;
         let mut tx = begin_read_then_write(&self.pool, "use_leases: acquire_use_lease").await?;
-        let lease = self.use_leases.acquire_in_tx(&mut tx, input).await?;
+        let lease = self.use_leases().acquire_in_tx(&mut tx, input).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetUseLease,
             Some(lease.id.0),
@@ -62,7 +62,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repo read errors.
     pub async fn list_manual_locks(&self) -> Result<Vec<UseLease>, VoomError> {
-        self.use_leases.list_live_manual_locks().await
+        self.use_leases().list_live_manual_locks().await
     }
 
     /// Heartbeat a use lease — extends `expires_at` by the original TTL.
@@ -78,7 +78,7 @@ impl ControlPlane {
     ) -> Result<UseLease, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "use_leases: heartbeat_use_lease").await?;
         let out = self
-            .use_leases
+            .use_leases()
             .heartbeat_in_tx(&mut tx, lease_id, now)
             .await?;
         commit_tx(tx).await?;
@@ -97,12 +97,12 @@ impl ControlPlane {
     ) -> Result<UseLease, VoomError> {
         let mut tx = begin_write_first(&self.pool, "use_leases: release_use_lease").await?;
         let lease = self
-            .use_leases
+            .use_leases()
             .release_in_tx(&mut tx, lease_id, reason, now)
             .await?;
         let released_at = lease.released_at.unwrap_or(now);
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetUseLease,
             Some(lease.id.0),
@@ -134,12 +134,12 @@ impl ControlPlane {
         require_audit_field("reason", &reason)?;
         let mut tx = begin_write_first(&self.pool, "use_leases: force_release_use_lease").await?;
         let lease = self
-            .use_leases
+            .use_leases()
             .force_release_in_tx(&mut tx, lease_id, now)
             .await?;
         let released_at = lease.released_at.unwrap_or(now);
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetUseLease,
             Some(lease.id.0),
@@ -168,10 +168,10 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<ExpireReport, VoomError> {
         let mut tx = begin_write_first(&self.pool, "use_leases: expire_due_use_leases").await?;
-        let report = self.use_leases.expire_due_in_tx(&mut tx, now).await?;
+        let report = self.use_leases().expire_due_in_tx(&mut tx, now).await?;
         for &lease_id in &report.expired {
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::AssetUseLease,
                 Some(lease_id.0),
@@ -204,12 +204,12 @@ impl ControlPlane {
         let mut tx =
             begin_write_first(&self.pool, "use_leases: recover_use_lease_stale_issuer").await?;
         let lease = self
-            .use_leases
+            .use_leases()
             .recover_stale_issuer_in_tx(&mut tx, lease_id, now)
             .await?;
         let released_at = lease.released_at.unwrap_or(now);
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetUseLease,
             Some(lease.id.0),
@@ -253,7 +253,7 @@ impl ControlPlane {
         let mut total_reanchored: Vec<UseLeaseId> = Vec::new();
         loop {
             let batch = self
-                .use_leases
+                .use_leases()
                 .reanchor_on_move_in_tx(&mut tx, retired, new, now)
                 .await?;
             if batch.reanchored.is_empty() {
@@ -261,7 +261,7 @@ impl ControlPlane {
             }
             for &lease_id in &batch.reanchored {
                 append_event(
-                    &self.events,
+                    &self.events(),
                     &mut tx,
                     SubjectType::AssetUseLease,
                     Some(lease_id.0),

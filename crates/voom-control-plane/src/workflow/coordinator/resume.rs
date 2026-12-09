@@ -89,7 +89,7 @@ impl ControlPlane {
 
     async fn file_branch_path(&self, file_version_id: FileVersionId) -> Result<String, VoomError> {
         let locations = self
-            .identity
+            .identity()
             .list_live_file_locations_by_version(file_version_id)
             .await?;
         let path = locations
@@ -117,26 +117,26 @@ impl ControlPlane {
         phase_count: u32,
     ) -> Result<ResumePreparation, VoomError> {
         let starts = self
-            .workflow_summaries
+            .workflow_summaries()
             .file_run_starts_for_job(prior_job_id)
             .await?;
         let rows = self
-            .workflow_summaries
+            .workflow_summaries()
             .file_phases_for_job(prior_job_id)
             .await?;
         let inherited = self
-            .workflow_summaries
+            .workflow_summaries()
             .file_run_history_for_job(prior_job_id)
             .await?;
         let window = self
-            .workflow_progress
+            .workflow_progress()
             .file_window(prior_job_id)
             .await?
             .ok_or_else(|| {
                 resume_incomplete(format!("missing file window for job {prior_job_id}"))
             })?;
         let progress = self
-            .workflow_progress
+            .workflow_progress()
             .file_progress_for_job(prior_job_id)
             .await?;
         validate_branch_sets(&files, &starts, &rows, &inherited, &progress)?;
@@ -316,7 +316,7 @@ impl ControlPlane {
         rows: &[&FilePhaseSummary],
     ) -> Result<(), VoomError> {
         let starting_version = self
-            .identity
+            .identity()
             .get_file_version(start.starting_file_version_id)
             .await?
             .ok_or_else(|| {
@@ -339,7 +339,7 @@ impl ControlPlane {
                 continue;
             };
             let version = self
-                .identity
+                .identity()
                 .get_file_version(version_id)
                 .await?
                 .ok_or_else(|| {

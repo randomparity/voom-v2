@@ -256,7 +256,7 @@ async fn phase_ticket_lookup_ignores_matching_nodes_from_other_invocations() {
     let (workflow_id, workflow_pattern) =
         crate::workflow::coordinator::finalize::phase_workflow_scope(job.id, 1);
     let found = cp
-        .tickets
+        .tickets()
         .ticket_refs_for_workflow_phase(&WorkflowPhaseScope {
             job_id: job.id,
             exact_workflow_id: &workflow_id,

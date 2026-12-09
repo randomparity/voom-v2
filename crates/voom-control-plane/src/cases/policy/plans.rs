@@ -100,7 +100,7 @@ pub(crate) async fn resolve_profiles_in_policy(
                     },
                 ) => {
                     let resolved = crate::transcode::resolve::resolve_video_profile_ref(
-                        &cp.video_profiles,
+                        &cp.video_profiles(),
                         profile,
                     )
                     .await?;
@@ -128,7 +128,7 @@ impl ControlPlane {
         let mut files = Vec::with_capacity(selected.len());
         for selection in selected {
             let (active_version, active_snapshot) = self
-                .identity
+                .identity()
                 .get_active_version_with_snapshot(selection.file_asset_id)
                 .await?
                 .ok_or_else(|| {
@@ -180,15 +180,19 @@ impl ControlPlane {
                 }
                 continue;
             };
-            let version = self.identity.get_file_version(*id).await?.ok_or_else(|| {
-                stored_stream_facts_error(format!(
-                    "input set {} member {} selects missing file version {id}",
-                    input.id, member.ordinal
-                ))
-            })?;
+            let version = self
+                .identity()
+                .get_file_version(*id)
+                .await?
+                .ok_or_else(|| {
+                    stored_stream_facts_error(format!(
+                        "input set {} member {} selects missing file version {id}",
+                        input.id, member.ordinal
+                    ))
+                })?;
             if let Some(snapshot_id) = member.existing_media_snapshot_id {
                 let snapshot = self
-                    .identity
+                    .identity()
                     .get_media_snapshot(snapshot_id)
                     .await?
                     .ok_or_else(|| {
@@ -228,7 +232,7 @@ impl ControlPlane {
         input_set_id: PolicyInputSetId,
     ) -> Result<voom_plan::ExecutionPlan, VoomError> {
         let version = self
-            .policies
+            .policies()
             .get_version(policy_version_id)
             .await?
             .ok_or_else(|| {
@@ -239,7 +243,7 @@ impl ControlPlane {
         // execute path for dry-run/execute parity.
         resolve_profiles_in_policy(self, &mut policy).await?;
         let input = self
-            .policy_inputs
+            .policy_inputs()
             .get_input_set(input_set_id)
             .await?
             .ok_or_else(|| {

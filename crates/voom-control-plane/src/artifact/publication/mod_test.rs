@@ -330,7 +330,7 @@ async fn waiter_replays_publication_committed_between_snapshots() {
     } = waiter_fixture().await;
     let context = pending.context.clone();
     let plan = cp
-        .artifact_access_plans
+        .artifact_access_plans()
         .get_by_lease(context.lease_id)
         .await
         .unwrap()
@@ -355,7 +355,7 @@ async fn waiter_replays_publication_committed_between_snapshots() {
             .unwrap();
         let replay = context.replay_input(OffsetDateTime::UNIX_EPOCH);
         assert!(matches!(
-            cp.remote_idempotency
+            cp.remote_idempotency()
                 .reserve_or_replay_in_tx(&mut tx, replay.clone())
                 .await
                 .unwrap(),
@@ -410,7 +410,7 @@ async fn waiter_observes_publication(
     } = fixture;
     let context = pending.context.clone();
     let plan = cp
-        .artifact_access_plans
+        .artifact_access_plans()
         .get_by_lease(context.lease_id)
         .await
         .unwrap()
@@ -437,7 +437,7 @@ async fn waiter_observes_publication(
             .await
             .unwrap();
         let replay = context.replay_input(OffsetDateTime::UNIX_EPOCH);
-        cp.remote_idempotency
+        cp.remote_idempotency()
             .reserve_or_replay_in_tx(&mut tx, replay.clone())
             .await
             .unwrap();
@@ -573,7 +573,13 @@ async fn owner_commit() -> OwnerCommit {
     .await
     .unwrap();
     let input = owner_completion_input(&fixture.owner);
-    let ticket = fixture.cp.tickets.get(TicketId(1)).await.unwrap().unwrap();
+    let ticket = fixture
+        .cp
+        .tickets()
+        .get(TicketId(1))
+        .await
+        .unwrap()
+        .unwrap();
     let mut tx =
         voom_store::tx::begin_read_then_write(&StorePool::wrap(pool), "test: owner publication")
             .await
@@ -595,7 +601,7 @@ async fn owner_commit() -> OwnerCommit {
         .unwrap();
     let intent = fixture
         .cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, commit)
         .await
         .unwrap()
@@ -780,7 +786,7 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
         "companions": [{"companion_id": companion, "source_snapshot_stream_id": "a-1",
             "source_provider_stream_index": 1, "result_snapshot_stream_id": companion}]});
     let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
-        &owned.fixture.cp.identity,
+        &owned.fixture.cp.identity(),
         voom_core::MediaSnapshotId(9_100_001),
     )
     .await
@@ -815,8 +821,8 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
 
 /// Admit ticket 1's synthesis under `lease`, as remote acquisition does.
 async fn admit_synthesis(cp: &ControlPlane, lease: LeaseId) -> Result<(), VoomError> {
-    let ticket = cp.tickets.get(TicketId(1)).await?.unwrap();
-    let lease = cp.leases.get(lease).await?.unwrap();
+    let ticket = cp.tickets().get(TicketId(1)).await?.unwrap();
+    let lease = cp.leases().get(lease).await?.unwrap();
     let mut tx = voom_store::tx::begin_read_then_write(
         &StorePool::wrap(cp.pool_for_test()),
         "test: admit synthesis",
@@ -888,7 +894,7 @@ async fn abandoned_synthesis_commit_readmits_a_fresh_generation() {
         matches!(&error, VoomError::Conflict(message) if message.contains("publication stopped")),
         "{error}"
     );
-    let ticket = cp.tickets.get(TicketId(1)).await.unwrap().unwrap();
+    let ticket = cp.tickets().get(TicketId(1)).await.unwrap().unwrap();
     let mut tx = voom_store::tx::begin_read_then_write(
         &StorePool::wrap(cp.pool_for_test()),
         "test: late completion",
@@ -953,7 +959,7 @@ async fn extraction_ticket(fixture: &WaitFixture) {
     sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
         .bind(snapshot.to_string()).execute(pool).await.unwrap();
     let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
-        &fixture.cp.identity,
+        &fixture.cp.identity(),
         voom_core::MediaSnapshotId(9_100_001),
     )
     .await
@@ -998,8 +1004,8 @@ async fn extraction_ticket(fixture: &WaitFixture) {
 /// Admit ticket 1's extraction under `lease`, as remote acquisition does, and
 /// return the output locators of the dispatch handed to the encoder.
 async fn admit_extraction(cp: &ControlPlane, lease: LeaseId) -> Result<Vec<String>, VoomError> {
-    let ticket = cp.tickets.get(TicketId(1)).await?.unwrap();
-    let lease = cp.leases.get(lease).await?.unwrap();
+    let ticket = cp.tickets().get(TicketId(1)).await?.unwrap();
+    let lease = cp.leases().get(lease).await?.unwrap();
     let mut tx = voom_store::tx::begin_read_then_write(
         &StorePool::wrap(cp.pool_for_test()),
         "test: admit extraction",

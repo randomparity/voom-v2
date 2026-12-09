@@ -328,7 +328,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     .unwrap();
 
     let capabilities = cp
-        .workers
+        .workers()
         .operation_capability_history(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -357,7 +357,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     );
     for operation in ["transcode_audio", "extract_audio"] {
         let capabilities = cp
-            .workers
+            .workers()
             .operation_capability_history(&TicketOperation::new(operation).unwrap())
             .await
             .unwrap();
@@ -381,7 +381,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     assert_eq!(granted["extract_audio"], 1);
 
     let candidates = cp
-        .workers
+        .workers()
         .operation_candidates(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -424,7 +424,7 @@ async fn vaapi_capability_records_the_tagged_descriptor_token_and_capacity() {
     .unwrap();
 
     let capabilities = cp
-        .workers
+        .workers()
         .operation_capability_history(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -446,7 +446,7 @@ async fn vaapi_capability_records_the_tagged_descriptor_token_and_capacity() {
     );
 
     let candidates = cp
-        .workers
+        .workers()
         .operation_candidates(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();

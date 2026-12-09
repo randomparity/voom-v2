@@ -329,7 +329,7 @@ impl WorkflowExecutor {
             state.node_local_outstanding.keys().copied().collect();
         for (ticket_id, _, _) in self
             .control_plane
-            .tickets
+            .tickets()
             .terminal_workflow_media_tickets(invocation.job_id, invocation.workflow_id)
             .await?
         {
@@ -341,7 +341,7 @@ impl WorkflowExecutor {
             if state.node_local_settled.contains(&ticket_id) {
                 continue;
             }
-            let Some(ticket) = self.control_plane.tickets.get(ticket_id).await? else {
+            let Some(ticket) = self.control_plane.tickets().get(ticket_id).await? else {
                 state.node_local_outstanding.remove(&ticket_id);
                 continue;
             };
@@ -525,7 +525,7 @@ impl WorkflowExecutor {
             }
         };
         state.summary.record_failure(identity.operation, class);
-        let ticket = match self.control_plane.tickets.get(identity.ticket_id).await {
+        let ticket = match self.control_plane.tickets().get(identity.ticket_id).await {
             Ok(ticket) => ticket,
             Err(error) => {
                 state.record_fatal_error(error);
@@ -572,7 +572,7 @@ impl WorkflowExecutor {
     ) -> Result<ProjectedCandidates, VoomError> {
         let candidates = self
             .control_plane
-            .workers
+            .workers()
             .operation_candidates(&TicketOperation::from(operation))
             .await?;
         let requirement = video_hardware_requirement(operation, payload)?;
@@ -646,7 +646,7 @@ impl WorkflowExecutor {
         }
         let capabilities = self
             .control_plane
-            .workers
+            .workers()
             .operation_capability_history(&TicketOperation::from(operation))
             .await?;
         let mut tokens = Vec::new();

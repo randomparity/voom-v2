@@ -33,7 +33,7 @@ impl ControlPlane {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<IssueId, VoomError> {
-        self.issues
+        self.issues()
             .open_terminal_failure_in_tx(
                 tx,
                 TerminalFailureIssueDraft {

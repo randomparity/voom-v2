@@ -68,7 +68,7 @@ impl ControlPlane {
         source: &str,
     ) -> Result<CreatedPolicyVersion, PolicyMutationError> {
         voom_policy::compile_policy(source)?;
-        self.policies
+        self.policies()
             .create_document_with_version(NewPolicyDocumentVersion {
                 slug: slug.to_owned(),
                 display_name: None,
@@ -89,7 +89,7 @@ impl ControlPlane {
         source: &str,
     ) -> Result<PolicyVersion, PolicyMutationError> {
         voom_policy::compile_policy(source)?;
-        self.policies
+        self.policies()
             .add_version(document_id, source.to_owned(), self.clock().now())
             .await
             .map_err(PolicyMutationError::from)
@@ -103,7 +103,7 @@ impl ControlPlane {
         &self,
         id: PolicyDocumentId,
     ) -> Result<Option<PolicyDocument>, VoomError> {
-        self.policies.get_document(id).await
+        self.policies().get_document(id).await
     }
 
     /// List policy document summaries in repository order.
@@ -111,7 +111,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn list_policy_documents(&self) -> Result<Vec<PolicyDocumentSummary>, VoomError> {
-        self.policies.list_documents().await
+        self.policies().list_documents().await
     }
 
     /// Get a policy version by id.
@@ -122,7 +122,7 @@ impl ControlPlane {
         &self,
         id: PolicyVersionId,
     ) -> Result<Option<PolicyVersion>, VoomError> {
-        self.policies.get_version(id).await
+        self.policies().get_version(id).await
     }
 
     /// List policy versions for a document.
@@ -133,7 +133,7 @@ impl ControlPlane {
         &self,
         document_id: PolicyDocumentId,
     ) -> Result<Vec<PolicyVersion>, VoomError> {
-        self.policies.list_versions(document_id).await
+        self.policies().list_versions(document_id).await
     }
 }
 

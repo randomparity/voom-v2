@@ -116,7 +116,7 @@ impl FileAdmissionGate {
             return Ok(None);
         }
         control_plane
-            .workflow_progress
+            .workflow_progress()
             .admit_next_file(job_id, control_plane.clock().now())
             .await
     }

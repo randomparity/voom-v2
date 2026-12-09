@@ -695,7 +695,7 @@ async fn vaapi_capacity_is_exhausted_across_workers_sharing_one_device() {
         .unwrap();
     }
 
-    let candidates = cp.workers.operation_candidates(&operation).await.unwrap();
+    let candidates = cp.workers().operation_candidates(&operation).await.unwrap();
     assert_eq!(candidates.len(), 2);
     assert!(
         candidates
@@ -748,7 +748,7 @@ async fn vaapi_capacity_never_crosses_devices() {
     .await
     .unwrap();
 
-    let candidates = cp.workers.operation_candidates(&operation).await.unwrap();
+    let candidates = cp.workers().operation_candidates(&operation).await.unwrap();
     let busy_view = candidates
         .iter()
         .find(|candidate| candidate.worker_id == busy.id)
@@ -889,7 +889,7 @@ async fn active_leases_for(
     operation: &TicketOperation,
     worker_id: WorkerId,
 ) -> u32 {
-    cp.workers
+    cp.workers()
         .operation_candidates(operation)
         .await
         .unwrap()
@@ -1070,7 +1070,7 @@ async fn acquire_lease_rechecks_deny_after_candidate_selection_without_side_effe
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
     let w = eligible_worker(&cp, "alpha", &t.kind).await;
 
-    let candidates = cp.workers.operation_candidates(&t.kind).await.unwrap();
+    let candidates = cp.workers().operation_candidates(&t.kind).await.unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].worker_id, w.id);
 
@@ -1086,7 +1086,7 @@ async fn acquire_lease_rechecks_deny_after_candidate_selection_without_side_effe
     .unwrap();
 
     assert!(
-        cp.workers
+        cp.workers()
             .operation_candidates(&t.kind)
             .await
             .unwrap()
@@ -1131,7 +1131,11 @@ async fn acquire_lease_rechecks_stale_worker_capacity_without_side_effects() {
     let worker = eligible_worker(&cp, "capacity-stale", &first.kind).await;
     grant_capacity(&cp, &worker, &first.kind, 1).await;
 
-    let candidates = cp.workers.operation_candidates(&first.kind).await.unwrap();
+    let candidates = cp
+        .workers()
+        .operation_candidates(&first.kind)
+        .await
+        .unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].active_leases, 0);
 
@@ -1205,7 +1209,7 @@ async fn accelerator_capacity_is_aggregated_by_hardware_token() {
         .unwrap();
     }
 
-    let candidates = cp.workers.operation_candidates(&operation).await.unwrap();
+    let candidates = cp.workers().operation_candidates(&operation).await.unwrap();
     assert_eq!(candidates.len(), 2);
     assert!(
         candidates
@@ -1272,7 +1276,7 @@ async fn try_acquire_lease_reports_capacity_without_durable_side_effects() {
     .unwrap();
 
     let ticket_before = cp.tickets().get(second.id).await.unwrap().unwrap();
-    let job_before = cp.jobs.get(job.id).await.unwrap().unwrap();
+    let job_before = cp.jobs().get(job.id).await.unwrap().unwrap();
     let lease_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
         .fetch_one(cp.pool_for_test())
         .await
@@ -1300,7 +1304,7 @@ async fn try_acquire_lease_reports_capacity_without_durable_side_effects() {
     assert_eq!(saturation.active_leases, 1);
     assert_eq!(saturation.max_parallel, 1);
     assert_ticket_unchanged(&cp, &ticket_before).await;
-    let job_after = cp.jobs.get(job.id).await.unwrap().unwrap();
+    let job_after = cp.jobs().get(job.id).await.unwrap().unwrap();
     assert_eq!(job_after.state, job_before.state);
     assert_eq!(job_after.epoch, job_before.epoch);
     assert_eq!(job_after.updated_at, job_before.updated_at);
@@ -1435,7 +1439,7 @@ async fn worker_capacity_counts_normalized_operation_not_unrelated_leases() {
     .await
     .unwrap();
 
-    let candidates = cp.workers.operation_candidates(&remux).await.unwrap();
+    let candidates = cp.workers().operation_candidates(&remux).await.unwrap();
 
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].active_leases, 1);

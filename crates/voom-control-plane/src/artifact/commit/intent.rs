@@ -299,7 +299,7 @@ async fn begin_intent_case<'a>(
     validate_remote_node_live(&auth, node_id, now, false)?;
     let replay_key = incarnation_replay_key(incarnation_id, identity.idempotency_key);
     match cp
-        .remote_idempotency
+        .remote_idempotency()
         .reserve_or_replay_in_tx(
             &mut tx,
             RemoteIdempotencyInput {
@@ -830,7 +830,7 @@ impl ControlPlane {
             .await?;
         validate_remote_node_live(&auth, input.node_id, now, false)?;
         let intents = self
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .list_open_for_roots_in_tx(&mut tx, input.node_id)
             .await?;
         let mut listed = Vec::with_capacity(intents.len());
@@ -847,7 +847,7 @@ impl ControlPlane {
                 })
             } else { None };
             let Some(location) = self
-                .identity
+                .identity()
                 .get_file_location_in_tx(&mut tx, intent.staging_location_id)
                 .await?
             else {
@@ -912,11 +912,11 @@ async fn complete_group_mutation(
             ));
         }
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .require_intent_in_tx(tx, member.intent_id)
             .await?;
         let record = cp
-            .artifacts
+            .artifacts()
             .get_commit_record_in_tx(tx, intent.commit_record_id)
             .await?
             .ok_or_else(|| VoomError::database("group commit record missing".to_owned()))?;
@@ -1033,14 +1033,14 @@ async fn outcome_mutation(
         }
     };
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, input.intent_id)
         .await?;
     if intent.state == ArtifactCommitIntentState::RecoveryRequired {
         // Supplemental re-observation by the current root owner; the
         // original evidence survives alongside it.
         guard_intent_scope_in_tx(cp, tx, &intent, input.node_id).await?;
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .append_supplemental_receipt_in_tx(tx, input.intent_id, receipt)
             .await?;
     } else {
@@ -1117,11 +1117,11 @@ async fn authorize_pending_mutation(
         evaluate_commit_safety_gate(cp, tx, source_asset_id, intent.source_file_version_id, now)
             .await?;
     let authorized = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .authorize_in_tx(tx, intent.id, input.incarnation_id, now)
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         voom_events::SubjectType::ArtifactHandle,
         Some(intent.artifact_handle_id.0),
@@ -1219,7 +1219,7 @@ pub(super) async fn settle_pending_on_drift_in_tx(
         guard_retired_staging_in_tx, read_receiptless_scope_in_tx, settle_receiptless_in_tx,
     };
     let intent = match cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, input.intent_id)
         .await
     {
@@ -1230,7 +1230,7 @@ pub(super) async fn settle_pending_on_drift_in_tx(
         return Ok(());
     }
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, intent.target_storage_root_id)
         .await?
         .ok_or_else(|| {
@@ -1252,7 +1252,7 @@ pub(super) async fn settle_pending_on_drift_in_tx(
     }
     if scope.extraction_member {
         // Extraction-group abandonment (#927) owns the record and staging.
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .mark_aborted_in_tx(tx, intent.id, now)
             .await?;
         return Ok(());
@@ -1292,7 +1292,7 @@ async fn require_pending_intent_in_tx(
     intent_id: ArtifactCommitIntentId,
 ) -> Result<ArtifactCommitIntent, VoomError> {
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, intent_id)
         .await?;
     if intent.state != ArtifactCommitIntentState::Pending {
@@ -1315,7 +1315,7 @@ async fn require_authorized_intent_in_tx(
     node_id: NodeId,
 ) -> Result<ArtifactCommitIntent, VoomError> {
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, intent_id)
         .await?;
     if intent.state != ArtifactCommitIntentState::Authorized {
@@ -1354,7 +1354,7 @@ pub(super) async fn guard_intent_scope_in_tx(
     )
     .await?;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, intent.target_storage_root_id)
         .await?
         .ok_or_else(|| {
@@ -1378,7 +1378,7 @@ pub(super) async fn guard_intent_scope_in_tx(
         return Err(scope_drift(intent, "target root epoch"));
     }
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, intent.staging_location_id)
         .await?
         .ok_or_else(|| {
@@ -1459,7 +1459,7 @@ async fn record_receipt_in_tx(
     now: time::OffsetDateTime,
 ) -> Result<(), VoomError> {
     let kind = receipt.kind_str();
-    cp.artifact_commit_intents
+    cp.artifact_commit_intents()
         .record_receipt_in_tx(tx, intent.id, receipt.clone())
         .await?;
     let (reason, observed) = match &receipt {
@@ -1481,7 +1481,7 @@ async fn record_receipt_in_tx(
         CommitReceipt::OutcomeUnknown(unknown) => (Some(unknown.reason.clone()), None),
     };
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         voom_events::SubjectType::ArtifactHandle,
         Some(intent.artifact_handle_id.0),
@@ -1501,7 +1501,7 @@ async fn record_receipt_in_tx(
         receipt,
         CommitReceipt::Mismatched(_) | CommitReceipt::OutcomeUnknown(_)
     ) {
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .mark_recovery_required_in_tx(tx, intent.id, now)
             .await?;
         let (failure_class, error_code) = if matches!(receipt, CommitReceipt::Mismatched(_)) {
@@ -1516,8 +1516,8 @@ async fn record_receipt_in_tx(
         let recovery_reason = format!("intent_receipt_{kind}");
         let message = format!("commit intent {} reported {kind}", intent.id);
         mark_recovery_required_with_event_in_tx(
-            &cp.artifacts,
-            &cp.events,
+            &cp.artifacts(),
+            &cp.events(),
             tx,
             RecoveryRequiredCommit {
                 commit_record_id: record.id,
@@ -1555,7 +1555,7 @@ async fn require_commit_record(
     intent: &ArtifactCommitIntent,
 ) -> Result<ArtifactCommitRecord, VoomError> {
     let commit_record_id = intent.commit_record_id;
-    cp.artifacts
+    cp.artifacts()
         .get_commit_record(commit_record_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("artifact_commit_records {commit_record_id}")))
@@ -1622,7 +1622,7 @@ pub(crate) async fn converge_intent_in_tx(
         gate_evaluated_lease_ids,
     };
     let report = finalize::finalize_commit_in_tx(cp, tx, &finalize_input, &facts).await?;
-    cp.artifact_commit_intents
+    cp.artifact_commit_intents()
         .mark_completed_in_tx(tx, intent.id, now)
         .await?;
     if let (Some(version_id), Some(location_id)) = (
@@ -1645,7 +1645,7 @@ pub(crate) async fn intent_source_asset_id(
     tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
 ) -> Result<voom_core::FileAssetId, VoomError> {
-    cp.identity
+    cp.identity()
         .get_file_version_in_tx(tx, intent.source_file_version_id)
         .await?
         .map(|version| version.file_asset_id)
@@ -1659,7 +1659,7 @@ async fn live_staging_artifact_location(
     tx: &mut StoreTx<'_>,
     record: &ArtifactCommitRecord,
 ) -> Result<voom_core::ArtifactLocationId, VoomError> {
-    cp.artifacts
+    cp.artifacts()
         .live_location_of_kind_in_tx(
             tx,
             record.artifact_handle_id,

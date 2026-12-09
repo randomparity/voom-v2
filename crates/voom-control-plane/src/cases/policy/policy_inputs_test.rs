@@ -1393,7 +1393,7 @@ async fn scan_planning_reads_do_not_grow_with_version_count() {
             )
             .await;
         }
-        let live = cp.identity.list_live_file_versions().await.unwrap();
+        let live = cp.identity().list_live_file_versions().await.unwrap();
         let ((), count) = crate::query_counter::count_statements(&gate, async {
             let roots = cp.live_roots_by_version(&live).await.unwrap();
             let eligible = live.iter().map(|v| v.id).collect();

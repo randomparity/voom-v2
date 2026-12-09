@@ -51,7 +51,7 @@ async fn m1_fixture_flow_persists_across_reconnect() {
             })
             .await
             .unwrap();
-        record_worker_eligibility(cp.workers(), w.id, std::slice::from_ref(&t.kind))
+        record_worker_eligibility(&cp.workers(), w.id, std::slice::from_ref(&t.kind))
             .await
             .unwrap();
         cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();

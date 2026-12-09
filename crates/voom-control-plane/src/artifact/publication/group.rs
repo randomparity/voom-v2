@@ -53,7 +53,7 @@ pub(crate) async fn finish_extraction_group_in_tx(
             bind_member_lineage_in_tx(cp, tx, operation, output, &committed, snapshot.id, now)
                 .await?;
         append_event(
-            &cp.events,
+            &cp.events(),
             tx,
             SubjectType::ArtifactHandle,
             Some(intent.artifact_handle_id.0),
@@ -68,7 +68,7 @@ pub(crate) async fn finish_extraction_group_in_tx(
             }),
         )
         .await?;
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .mark_completed_in_tx(tx, intent.id, now)
             .await?;
         results.push(CommitGroupResult {
@@ -138,7 +138,7 @@ async fn read_member_evidence_in_tx(
             ));
         }
         let verification = cp
-            .artifacts
+            .artifacts()
             .get_verification_in_tx(tx, record.verification_id)
             .await?
             .ok_or_else(|| VoomError::database("group verification missing".to_owned()))?;
@@ -180,7 +180,7 @@ async fn create_member_catalog_in_tx(
         &intent.target_provider_relative_locator,
     )?;
     let committed = cp
-        .artifacts
+        .artifacts()
         .record_verified_sidecar_commit_rows_in_tx(
             tx,
             NewSidecarArtifactCommit {
@@ -195,10 +195,10 @@ async fn create_member_catalog_in_tx(
             },
         )
         .await?;
-    cp.artifacts
+    cp.artifacts()
         .retire_location_in_tx(tx, verification.artifact_location_id, now)
         .await?;
-    cp.identity
+    cp.identity()
         .retire_file_location_in_tx(
             tx,
             intent.staging_location_id,
@@ -259,7 +259,7 @@ async fn bind_member_lineage_in_tx(
         }
     };
     let member = cp
-        .bundles
+        .bundles()
         .add_member_in_tx(
             tx,
             NewBundleMember {
@@ -270,7 +270,7 @@ async fn bind_member_lineage_in_tx(
         )
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::AssetBundle,
         Some(member.bundle_id.0),

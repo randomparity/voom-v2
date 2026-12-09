@@ -70,7 +70,7 @@ pub(crate) async fn admit_in_tx(
     let source_id = FileVersionId(super::required_id(rendered, "source_file_version_id")?);
     let snapshot_id = MediaSnapshotId(super::required_id(audio, "source_media_snapshot_id")?);
     let snapshot = cp
-        .identity
+        .identity()
         .get_media_snapshot_in_tx(tx, snapshot_id)
         .await?
         .ok_or_else(|| VoomError::database("audio admission source snapshot missing".to_owned()))?;
@@ -79,7 +79,7 @@ pub(crate) async fn admit_in_tx(
             "audio admission source snapshot/version disagree".to_owned(),
         ));
     }
-    let worker = cp.workers.require_live_in_tx(tx, lease.worker_id).await?;
+    let worker = cp.workers().require_live_in_tx(tx, lease.worker_id).await?;
     let epoch = u32::try_from(worker.epoch)
         .map_err(|error| VoomError::database_context("audio admission worker epoch", error))?;
     let admission = AdmissionInput {
@@ -796,7 +796,7 @@ pub(super) async fn rooted_path_in_tx(
     path: &str,
 ) -> Result<ProviderRelativeLocator, VoomError> {
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(|| VoomError::database("admitted audio root missing".to_owned()))?;
@@ -838,7 +838,7 @@ pub(super) async fn finish_synthesis_in_tx(
         ));
     }
     let version = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, version_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis committed version missing".to_owned()))?;
@@ -956,7 +956,7 @@ async fn plan_extraction_in_tx(
     }
     let root_id = dispatch.outputs[0].output.storage_root_id;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(|| VoomError::database("extraction staging root missing".to_owned()))?;
@@ -1062,7 +1062,7 @@ async fn plan_synthesis_in_tx(
     let key = format!("synthesize:{}:{operation_id}", source_id.0);
     let token = blake3::hash(key.as_bytes()).to_hex();
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, dispatch.output.storage_root_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis staging root missing".to_owned()))?;

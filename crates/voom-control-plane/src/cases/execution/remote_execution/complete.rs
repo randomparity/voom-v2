@@ -53,7 +53,7 @@ impl ControlPlane {
             created_at: now,
         };
         if let Some(replay) = self
-            .remote_idempotency
+            .remote_idempotency()
             .lookup_replay_in_tx(&mut tx, &replay_input)
             .await?
         {
@@ -67,7 +67,7 @@ impl ControlPlane {
         if let Err(err) =
             super::recover::validate_remote_node_live(&auth, input.node_id, now, false)
         {
-            self.remote_idempotency
+            self.remote_idempotency()
                 .reserve_or_replay_in_tx(&mut tx, replay_input.clone())
                 .await?;
             self.complete_remote_error_in_tx(
@@ -89,7 +89,7 @@ impl ControlPlane {
                 if !is_remote_replayable_error(&err) {
                     return Err(err);
                 }
-                self.remote_idempotency
+                self.remote_idempotency()
                     .reserve_or_replay_in_tx(&mut tx, replay_input.clone())
                     .await?;
                 self.complete_remote_error_in_tx(
@@ -120,11 +120,11 @@ impl ControlPlane {
     ) -> Result<RemoteCompleteOutcome, VoomError> {
         let route_key = replay_input.route_key.clone();
         let lease = self
-            .leases
+            .leases()
             .get_held_for_worker_in_tx(&mut tx, input.lease_id, input.worker_id)
             .await?;
         let ticket = self
-            .tickets
+            .tickets()
             .get_in_tx(&mut tx, lease.ticket_id)
             .await?
             .ok_or_else(|| VoomError::database("held completion ticket disappeared".to_owned()))?;
@@ -135,7 +135,7 @@ impl ControlPlane {
             return pending.wait(self).await;
         }
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(&mut tx, replay_input)
             .await?
         {
@@ -159,15 +159,15 @@ impl ControlPlane {
         input: &RemoteCompleteInput,
     ) -> Result<RemoteCompletePrepared, VoomError> {
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases
+        self.leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         let plan = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .get_by_lease_in_tx(tx, input.lease_id)
             .await?
             .ok_or_else(|| {
@@ -192,7 +192,7 @@ impl ControlPlane {
         now: time::OffsetDateTime,
     ) -> Result<RemoteCompleteOutcome, VoomError> {
         let consumed = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .mark_status_in_tx(
                 tx,
                 prepared.plan_id,
@@ -235,7 +235,7 @@ impl ControlPlane {
     where
         T: serde::Serialize,
     {
-        self.remote_idempotency
+        self.remote_idempotency()
             .complete_in_tx(
                 tx,
                 node_id,
@@ -260,7 +260,7 @@ impl ControlPlane {
         idempotency_key: &str,
         err: &VoomError,
     ) -> Result<(), VoomError> {
-        self.remote_idempotency
+        self.remote_idempotency()
             .complete_in_tx(
                 tx,
                 node_id,

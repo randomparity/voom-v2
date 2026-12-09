@@ -74,7 +74,7 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
         .unwrap();
     let worker_id = activation.workers[0].worker_id;
     assert_eq!(
-        cp.workers
+        cp.workers()
             .get(worker_id)
             .await
             .unwrap()
@@ -111,7 +111,7 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
         .await
         .unwrap();
         assert_eq!(
-            cp.workers
+            cp.workers()
                 .get(worker_id)
                 .await
                 .unwrap()
@@ -212,7 +212,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
         "{expired}"
     );
     assert_eq!(
-        cp.workers
+        cp.workers()
             .get(worker_id)
             .await
             .unwrap()

@@ -97,14 +97,14 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "policy_inputs: persist_policy_input_set").await?;
         let snapshot_versions: HashMap<MediaSnapshotId, FileVersionId> = self
-            .identity
+            .identity()
             .get_media_snapshot_file_versions_in_tx(&mut tx, &query)
             .await?
             .into_iter()
             .collect();
         validate_snapshot_links(input.as_draft(), &snapshot_versions)?;
         let out = self
-            .policy_inputs
+            .policy_inputs()
             .create_input_set_in_tx(&mut tx, input)
             .await?;
         commit_tx(tx).await?;
@@ -141,7 +141,7 @@ impl ControlPlane {
         )
         .await?;
         let file_version = self
-            .identity
+            .identity()
             .get_file_version_in_tx(&mut tx, input.file_version_id)
             .await?
             .ok_or_else(|| {
@@ -154,7 +154,7 @@ impl ControlPlane {
             )));
         }
         let snapshot = self
-            .identity
+            .identity()
             .get_media_snapshot_in_tx(&mut tx, input.media_snapshot_id)
             .await?
             .ok_or_else(|| {
@@ -215,7 +215,7 @@ impl ControlPlane {
         let draft = ValidatedPolicyInputSetDraft::new(draft)
             .map_err(|error| VoomError::PolicyValidationError(error.message()))?;
         let created = self
-            .policy_inputs
+            .policy_inputs()
             .create_input_set_in_tx(&mut tx, draft)
             .await?;
         commit_tx(tx).await?;
@@ -243,7 +243,7 @@ impl ControlPlane {
         &self,
         input: WholeScanInput,
     ) -> Result<WholeScanInputResult, VoomError> {
-        let versions = self.identity.list_live_file_versions().await?;
+        let versions = self.identity().list_live_file_versions().await?;
         let roots = self.live_roots_by_version(&versions).await?;
         let mut root_availability = HashMap::new();
         let mut eligible = HashSet::new();
@@ -312,7 +312,7 @@ impl ControlPlane {
             )));
         }
 
-        let versions = self.identity.list_live_file_versions().await?;
+        let versions = self.identity().list_live_file_versions().await?;
         let roots = self.live_roots_by_version(&versions).await?;
         let eligible: HashSet<FileVersionId> = versions
             .iter()
@@ -357,7 +357,7 @@ impl ControlPlane {
         let mut roots: HashMap<FileVersionId, Vec<StorageRootId>> =
             ids.iter().map(|id| (*id, Vec::new())).collect();
         for location in self
-            .policy_inputs
+            .policy_inputs()
             .list_live_rooted_locations_for_versions(&ids)
             .await?
         {
@@ -382,7 +382,7 @@ impl ControlPlane {
             .filter(|id| eligible.contains(id))
             .collect();
         let mut snapshots = self
-            .policy_inputs
+            .policy_inputs()
             .latest_media_snapshots_for_versions(&eligible_ids)
             .await?;
         let mut media_snapshots: Vec<MediaSnapshotInput> = Vec::new();
@@ -438,12 +438,12 @@ impl ControlPlane {
         file_version_id: FileVersionId,
     ) -> Result<bool, VoomError> {
         let location_ids = self
-            .identity
+            .identity()
             .list_live_file_locations_by_version_in_tx(tx, file_version_id)
             .await?;
         for location_id in location_ids {
             let location = self
-                .identity
+                .identity()
                 .get_file_location_in_tx(tx, location_id)
                 .await?
                 .ok_or_else(|| {
@@ -459,7 +459,7 @@ impl ControlPlane {
                 continue;
             };
             let effective = self
-                .libraries
+                .libraries()
                 .effective_library_root_in_tx(tx, storage_root_id)
                 .await?
                 .ok_or_else(|| {
@@ -483,7 +483,7 @@ impl ControlPlane {
         &self,
         id: PolicyInputSetId,
     ) -> Result<Option<PolicyInputSet>, VoomError> {
-        self.policy_inputs.get_input_set(id).await
+        self.policy_inputs().get_input_set(id).await
     }
 
     /// List policy input set summaries in repository order.
@@ -491,7 +491,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn list_policy_input_sets(&self) -> Result<Vec<PolicyInputSetSummary>, VoomError> {
-        self.policy_inputs.list_input_sets().await
+        self.policy_inputs().list_input_sets().await
     }
 }
 

@@ -74,33 +74,33 @@ async fn validate_in_tx(
 ) -> Result<ValidatedCommit, VoomError> {
     validate_identity(identity)?;
     let record = cp
-        .artifacts
+        .artifacts()
         .get_commit_record_in_tx(tx, identity.commit_id)
         .await?
         .ok_or_else(missing)?;
     let verification = cp
-        .artifacts
+        .artifacts()
         .get_verification_in_tx(tx, identity.verification_id)
         .await?
         .ok_or_else(missing)?;
     let version = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, identity.version_id)
         .await?
         .ok_or_else(missing)?;
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, identity.location_id)
         .await?
         .ok_or_else(missing)?;
     let snapshot = cp
-        .identity
+        .identity()
         .get_media_snapshot_in_tx(tx, identity.snapshot_id)
         .await?
         .ok_or_else(missing)?;
     let (root_id, relative) = location.rooted_address()?;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(missing)?;
@@ -228,7 +228,7 @@ pub(super) async fn extraction_in_tx(
             ));
         }
         let member = cp
-            .bundles
+            .bundles()
             .get_member_by_file_asset_in_tx(tx, committed.version.file_asset_id)
             .await?
             .ok_or_else(missing)?;
@@ -368,7 +368,7 @@ async fn validate_original_provenance_in_tx(
             super::decode_report(&verification.report, "remote_completion")?;
         original.validate()?;
         let lease = cp
-            .leases
+            .leases()
             .get_in_tx(tx, original.lease_id)
             .await?
             .ok_or_else(missing)?;

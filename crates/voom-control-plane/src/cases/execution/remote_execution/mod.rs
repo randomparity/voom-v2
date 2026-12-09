@@ -383,7 +383,7 @@ async fn append_scan_stale_events_in_tx(
 ) -> Result<(), VoomError> {
     for session in sessions {
         append_event(
-            &control_plane.events,
+            &control_plane.events(),
             tx,
             SubjectType::ScanSession,
             Some(session.id.0),
@@ -440,7 +440,7 @@ impl ControlPlane {
                         error = %err,
                         "idempotency replay result is unreadable; repointing row to a terminal error"
                     );
-                    self.remote_idempotency
+                    self.remote_idempotency()
                         .repoint_completed_replay_in_tx(
                             &mut tx,
                             slot.node_id,

@@ -687,7 +687,7 @@ async fn abort_commit_releases_retired_source_and_inactive_root_attempts() {
         .await
         .unwrap();
         assert!(
-            cp.artifact_commit_intents
+            cp.artifact_commit_intents()
                 .list_open_for_roots_in_tx(&mut tx, node.node_id)
                 .await
                 .unwrap()
@@ -754,7 +754,7 @@ async fn abort_commit_rejects_wrong_handle_receipts_and_stale_generation() {
             .await
             .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, successor.commit_record_id)
         .await
         .unwrap()
@@ -884,7 +884,7 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
         let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
         let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .require_intent(prepared.intent_id)
             .await
             .unwrap();
@@ -898,13 +898,13 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
         .unwrap();
         if with_update {
             let location = cp
-                .identity
+                .identity()
                 .get_file_location_in_tx(&mut tx, id)
                 .await
                 .unwrap()
                 .unwrap();
             let (root, locator) = location.rooted_address().unwrap();
-            cp.identity
+            cp.identity()
                 .update_file_location_address_in_tx(
                     &mut tx,
                     id,
@@ -916,7 +916,7 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
                 .await
                 .unwrap();
         }
-        cp.identity
+        cp.identity()
             .retire_file_location_in_tx(
                 &mut tx,
                 id,
@@ -963,7 +963,7 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
         let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
         let (id, epoch) = prepared.finalize.staging_file_location.unwrap();
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .require_intent(prepared.intent_id)
             .await
             .unwrap();
@@ -974,18 +974,18 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
         .await
         .unwrap();
         let original = cp
-            .identity
+            .identity()
             .get_file_location_in_tx(&mut tx, id)
             .await
             .unwrap()
             .unwrap();
         let (root, locator) = original.rooted_address().unwrap();
-        cp.identity
+        cp.identity()
             .retire_file_location_in_tx(&mut tx, id, cp.clock().now(), epoch)
             .await
             .unwrap();
         let replacement = cp
-            .identity
+            .identity()
             .create_file_location_in_tx(
                 &mut tx,
                 NewFileLocation {
@@ -1040,13 +1040,13 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
         let (id, epoch) = prepared.finalize.staging_file_location.unwrap();
         let other_version = if with_occupant {
             let source = cp
-                .identity
+                .identity()
                 .get_file_version(staged.source_file_version_id)
                 .await
                 .unwrap()
                 .unwrap();
             Some(
-                cp.identity
+                cp.identity()
                     .create_file_version(NewFileVersion {
                         file_asset_id: source.file_asset_id,
                         content_hash: "other bytes".to_owned(),
@@ -1068,14 +1068,14 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
         .await
         .unwrap();
         let retired = cp
-            .identity
+            .identity()
             .retire_file_location_in_tx(&mut tx, id, cp.clock().now(), epoch)
             .await
             .unwrap();
         let occupant = if let Some(version) = other_version {
             let (root, locator) = retired.rooted_address().unwrap();
             Some(
-                cp.identity
+                cp.identity()
                     .create_file_location_in_tx(
                         &mut tx,
                         NewFileLocation {
@@ -1104,7 +1104,7 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
             // A new version's valid address reuse must not strand the old intent
             // or retire the new occupant while releasing that intent's slots.
             let current = cp
-                .identity
+                .identity()
                 .get_file_location(occupant.id)
                 .await
                 .unwrap()
@@ -1253,7 +1253,7 @@ async fn recovery_abort_fails_closed_when_a_receipt_lands_after_classification()
     let intent_id = wait_pending_intent_id(&cp, staged.artifact_handle_id).await;
     node_authorize(&cp, &node, intent_id).await.unwrap();
     let record = cp
-        .artifacts
+        .artifacts()
         .list_commit_records(staged.artifact_handle_id)
         .await
         .unwrap()
@@ -1261,7 +1261,7 @@ async fn recovery_abort_fails_closed_when_a_receipt_lands_after_classification()
         .next()
         .unwrap();
     let classified = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent(intent_id)
         .await
         .unwrap();
@@ -2447,7 +2447,7 @@ async fn successor_expected_facts(
     .await
     .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, record_id)
         .await
         .unwrap()
@@ -3292,7 +3292,7 @@ async fn abort_commit_rejects_a_retired_predecessor_substituted_for_live_staging
             .await
             .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, successor.commit_record_id)
         .await
         .unwrap()
@@ -3384,7 +3384,7 @@ async fn abort_commit_preserves_applying_fence_when_its_receipt_was_lost() {
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::DbUnreachable);
     let current = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent(prepared.intent_id)
         .await
         .unwrap();
@@ -3572,7 +3572,7 @@ async fn drift_settlement_returns_the_staged_synthesis_producer_to_a_fresh_gener
     .await
     .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(&mut tx, prepared.intent_id)
         .await
         .unwrap();
@@ -3756,11 +3756,11 @@ async fn mark_group_recovery_required(cp: &ControlPlane, group: &StrandedGroup) 
     .await
     .unwrap();
     for member in &group.prepared {
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .mark_recovery_required_in_tx(&mut tx, member.intent_id, OffsetDateTime::UNIX_EPOCH)
             .await
             .unwrap();
-        cp.artifacts
+        cp.artifacts()
             .mark_commit_recovery_required_in_tx(
                 &mut tx,
                 member.record.id,
@@ -4023,7 +4023,7 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
                 let mut tx = voom_store::tx::begin_write_first(&StorePool::wrap(cp.pool_for_test()), "test: rr")
                     .await
                     .unwrap();
-                cp.artifact_commit_intents
+                cp.artifact_commit_intents()
                     .mark_recovery_required_in_tx(&mut tx, member, OffsetDateTime::UNIX_EPOCH)
                     .await
                     .unwrap();

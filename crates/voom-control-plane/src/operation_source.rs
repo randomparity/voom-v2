@@ -52,7 +52,7 @@ pub(crate) async fn select_location(
 ) -> Result<FileLocation, VoomError> {
     if let Some(id) = source_location_id {
         let location = cp
-            .identity
+            .identity()
             .get_file_location(id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("file_location {id}")))?;
@@ -60,7 +60,7 @@ pub(crate) async fn select_location(
         return Ok(location);
     }
     let rooted_locations = cp
-        .identity
+        .identity()
         .list_live_file_locations_by_version(file_version_id)
         .await?
         .into_iter()
@@ -80,12 +80,12 @@ pub(crate) async fn select_location_in_tx(
 ) -> Result<FileLocation, VoomError> {
     let mut rooted_locations = Vec::new();
     for id in cp
-        .identity
+        .identity()
         .list_live_file_locations_by_version_in_tx(tx, file_version_id)
         .await?
     {
         let location = cp
-            .identity
+            .identity()
             .get_file_location_in_tx(tx, id)
             .await?
             .ok_or_else(|| {
@@ -471,7 +471,7 @@ async fn library_root(
     cp: &ControlPlane,
     storage_root_id: StorageRootId,
 ) -> Result<LibraryRoot, VoomError> {
-    cp.libraries
+    cp.libraries()
         .get_library_root(storage_root_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("storage root {storage_root_id}")))

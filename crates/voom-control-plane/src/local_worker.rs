@@ -505,7 +505,7 @@ impl ControlPlane {
             .collect();
         let mut endpoints = HashMap::new();
         for capability in self
-            .workers
+            .workers()
             .runtime_capabilities_for_operations(&operations)
             .await?
         {

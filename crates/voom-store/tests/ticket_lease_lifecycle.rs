@@ -85,7 +85,7 @@ async fn happy_path_ready_leased_succeeded_with_events() {
         })
         .await
         .unwrap();
-    record_worker_eligibility(cp.workers(), w.id, std::slice::from_ref(&t.kind))
+    record_worker_eligibility(&cp.workers(), w.id, std::slice::from_ref(&t.kind))
         .await
         .unwrap();
 
@@ -146,7 +146,7 @@ async fn max_attempts_2_via_fail_retriable_yields_two_dispatched_attempts() {
         })
         .await
         .unwrap();
-    record_worker_eligibility(cp.workers(), w.id, std::slice::from_ref(&t.kind))
+    record_worker_eligibility(&cp.workers(), w.id, std::slice::from_ref(&t.kind))
         .await
         .unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
@@ -227,7 +227,7 @@ async fn max_attempts_2_via_expire_due_yields_two_dispatched_attempts() {
         })
         .await
         .unwrap();
-    record_worker_eligibility(cp.workers(), w.id, std::slice::from_ref(&t.kind))
+    record_worker_eligibility(&cp.workers(), w.id, std::slice::from_ref(&t.kind))
         .await
         .unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
@@ -292,7 +292,7 @@ async fn max_attempts_3_mixed_fail_and_expire_due() {
         })
         .await
         .unwrap();
-    record_worker_eligibility(cp.workers(), w.id, std::slice::from_ref(&t.kind))
+    record_worker_eligibility(&cp.workers(), w.id, std::slice::from_ref(&t.kind))
         .await
         .unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
@@ -393,7 +393,7 @@ async fn force_release_requeue_rejects_when_exhausted() {
         })
         .await
         .unwrap();
-    record_worker_eligibility(cp.workers(), w.id, std::slice::from_ref(&t.kind))
+    record_worker_eligibility(&cp.workers(), w.id, std::slice::from_ref(&t.kind))
         .await
         .unwrap();
     let lease = cp

@@ -287,7 +287,7 @@ async fn primary_bundle_for_exact_active_version_creates_once_and_reuses_without
 async fn primary_bundle_rejects_superseded_exact_version_without_rows_or_events() {
     let (cp, _tmp) = cp().await;
     let (asset_id, version_id) = discovered_source(&cp).await;
-    cp.identity
+    cp.identity()
         .create_file_version(NewFileVersion {
             file_asset_id: asset_id,
             content_hash: "sha256:new".to_owned(),

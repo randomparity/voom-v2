@@ -43,7 +43,7 @@ impl ControlPlane {
         id: ExternalSystemId,
     ) -> Result<ExternalSyncReport, VoomError> {
         let system = self
-            .external_systems
+            .external_systems()
             .get(id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("external system id={id} not found")))?;
@@ -58,11 +58,14 @@ impl ControlPlane {
         let updated = self
             .record_probed_health_in_tx(&mut tx, id, probed, now)
             .await?;
-        let active_links = self.external_systems.list_links_in_tx(&mut tx, id).await?;
+        let active_links = self
+            .external_systems()
+            .list_links_in_tx(&mut tx, id)
+            .await?;
         let finished_at = self.clock().now();
         let outcome = sync_outcome(updated.health_status.as_str());
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ExternalSystem,
             Some(id.0),
@@ -100,13 +103,13 @@ impl ControlPlane {
         id: ExternalSystemId,
     ) -> Result<ExternalSyncReport, VoomError> {
         let system = self
-            .external_systems
+            .external_systems()
             .get(id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("external system id={id} not found")))?;
-        let active_links = self.external_systems.list_links(id).await?;
+        let active_links = self.external_systems().list_links(id).await?;
         let latest = self
-            .events
+            .events()
             .tail(
                 EventFilter {
                     kind: Some(EventKind::ExternalSystemSynced),

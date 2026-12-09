@@ -940,7 +940,7 @@ async fn suppression_counts_persist_distinct_producer_decisions() {
             };
             let row = fixture
                 .cp
-                .scheduler_decisions
+                .scheduler_decision_repo()
                 .create_or_suppress(decision)
                 .await
                 .unwrap();
@@ -1034,13 +1034,13 @@ async fn suppression_preserves_history_and_rejects_incompatible_reuse() {
     legacy.suppression_key = Some(old_key.clone());
     let historical = fixture
         .cp
-        .scheduler_decisions
+        .scheduler_decision_repo()
         .create_or_suppress(legacy)
         .await
         .unwrap();
     let new = fixture
         .cp
-        .scheduler_decisions
+        .scheduler_decision_repo()
         .create_or_suppress(current.clone())
         .await
         .unwrap();
@@ -1057,7 +1057,7 @@ async fn suppression_preserves_history_and_rejects_incompatible_reuse() {
     incompatible.candidate_count = 1;
     let error = fixture
         .cp
-        .scheduler_decisions
+        .scheduler_decision_repo()
         .create_or_suppress(incompatible)
         .await
         .unwrap_err();
@@ -1724,7 +1724,7 @@ async fn markerless_policy_verifier_stays_available_to_legacy_claim() {
     assert_eq!(
         fixture
             .cp
-            .tickets
+            .tickets()
             .get(ticket.id)
             .await
             .unwrap()
@@ -2772,7 +2772,7 @@ async fn fixture_with_options(
     let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
         .await
         .unwrap();
-    cp.node_incarnations
+    cp.node_incarnations()
         .insert_in_tx(
             &mut tx,
             NewNodeIncarnation {
@@ -2783,11 +2783,11 @@ async fn fixture_with_options(
         )
         .await
         .unwrap();
-    cp.nodes
+    cp.nodes()
         .activate_incarnation_in_tx(&mut tx, registered.node.id, None, incarnation_id, T0)
         .await
         .unwrap();
-    cp.workers
+    cp.workers()
         .bind_incarnation_in_tx(&mut tx, worker.id, registered.node.id, incarnation_id)
         .await
         .unwrap();
@@ -3884,7 +3884,7 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
         let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
             .await
             .unwrap();
-        cp.node_incarnations
+        cp.node_incarnations()
             .insert_in_tx(
                 &mut tx,
                 NewNodeIncarnation {
@@ -3895,11 +3895,11 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
             )
             .await
             .unwrap();
-        cp.nodes
+        cp.nodes()
             .activate_incarnation_in_tx(&mut tx, registered.node.id, None, incarnation_id, T0)
             .await
             .unwrap();
-        cp.workers
+        cp.workers()
             .bind_incarnation_in_tx(&mut tx, worker.id, registered.node.id, incarnation_id)
             .await
             .unwrap();
@@ -4003,7 +4003,7 @@ async fn assert_losers_lost_on_readiness(
 ) {
     for decision_id in decision_ids {
         let decision = cp
-            .scheduler_decisions
+            .scheduler_decision_repo()
             .get(*decision_id)
             .await
             .unwrap()

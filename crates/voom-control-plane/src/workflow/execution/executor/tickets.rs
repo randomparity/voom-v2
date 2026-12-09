@@ -69,7 +69,7 @@ impl WorkflowExecutor {
         )
         .await?;
         self.control_plane
-            .identity
+            .identity()
             .require_active_file_versions_in_tx(&mut guard_tx, lineage_guard.expectations())
             .await?;
         commit_tx(guard_tx).await?;
@@ -282,7 +282,7 @@ impl WorkflowExecutor {
             voom_plan::TargetRef::FileLocation { id } => {
                 let location = self
                     .control_plane
-                    .identity
+                    .identity()
                     .get_file_location(*id)
                     .await?
                     .ok_or_else(|| VoomError::NotFound(format!("file_location {id}")))?;

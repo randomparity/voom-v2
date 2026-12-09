@@ -143,9 +143,9 @@ impl ControlPlane {
         input: NewWorker,
     ) -> Result<Worker, VoomError> {
         let registered_at = input.registered_at;
-        let worker = self.workers.register_in_tx(tx, input).await?;
+        let worker = self.workers().register_in_tx(tx, input).await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -174,7 +174,7 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "registry: register_worker_for_node").await?;
         let auth = self
-            .nodes
+            .nodes()
             .auth_record_in_tx(&mut tx, input.node_id)
             .await?
             .ok_or_else(|| {
@@ -205,7 +205,7 @@ impl ControlPlane {
         }
 
         let worker = self
-            .workers
+            .workers()
             .register_in_tx(
                 &mut tx,
                 NewWorker {
@@ -217,7 +217,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -230,7 +230,7 @@ impl ControlPlane {
         )
         .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -257,7 +257,7 @@ impl ControlPlane {
         &self,
         worker_id: WorkerId,
     ) -> Result<Option<WorkerInspection>, VoomError> {
-        self.workers.get_inspection(worker_id).await
+        self.workers().get_inspection(worker_id).await
     }
 
     /// List workers with nullable node context for inspection surfaces.
@@ -269,7 +269,7 @@ impl ControlPlane {
         status: Option<WorkerStatus>,
         limit: u32,
     ) -> Result<Vec<WorkerInspection>, VoomError> {
-        self.workers.list_inspections(status, limit).await
+        self.workers().list_inspections(status, limit).await
     }
 
     async fn record_capability_drafts(
@@ -282,7 +282,7 @@ impl ControlPlane {
         for draft in drafts {
             let operation = draft.operation.clone();
             let cap = self
-                .workers
+                .workers()
                 .record_capability_in_tx(
                     tx,
                     NewCapability {
@@ -296,7 +296,7 @@ impl ControlPlane {
                 )
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Worker,
                 Some(worker_id.0),
@@ -321,7 +321,7 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         for draft in drafts {
             let grant = self
-                .workers
+                .workers()
                 .record_grant_in_tx(
                     tx,
                     NewGrant {
@@ -335,7 +335,7 @@ impl ControlPlane {
                 )
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Worker,
                 Some(worker_id.0),
@@ -358,9 +358,12 @@ impl ControlPlane {
         let mut tx = begin_write_first(&self.pool, "registry: record_capability").await?;
         let worker_id = input.worker_id;
         let operation = input.operation.clone();
-        let cap = self.workers.record_capability_in_tx(&mut tx, input).await?;
+        let cap = self
+            .workers()
+            .record_capability_in_tx(&mut tx, input)
+            .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Worker,
             Some(worker_id.0),
@@ -383,9 +386,9 @@ impl ControlPlane {
     pub async fn record_grant(&self, input: NewGrant) -> Result<Grant, VoomError> {
         let mut tx = begin_write_first(&self.pool, "registry: record_grant").await?;
         let worker_id = input.worker_id;
-        let grant = self.workers.record_grant_in_tx(&mut tx, input).await?;
+        let grant = self.workers().record_grant_in_tx(&mut tx, input).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Worker,
             Some(worker_id.0),
@@ -412,11 +415,11 @@ impl ControlPlane {
     ) -> Result<Worker, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "registry: retire_worker").await?;
         let worker = self
-            .workers
+            .workers()
             .retire_in_tx(&mut tx, id, expected_epoch, now)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Worker,
             Some(id.0),

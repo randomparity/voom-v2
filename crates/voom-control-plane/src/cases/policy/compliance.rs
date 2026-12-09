@@ -845,7 +845,7 @@ impl ControlPlane {
         let mut evidence = Vec::new();
         for file_version_id in plan_file_version_targets(plan) {
             let rows = self
-                .backups
+                .backups()
                 .list_by_file_version(file_version_id, BACKUP_EVIDENCE_LIMIT)
                 .await?;
             evidence.extend(rows.into_iter().map(BackupEvidence::from));
@@ -910,7 +910,7 @@ impl ControlPlane {
                 voom_plan::IssueActionHint::CreateOrUpdatePlanned
                 | voom_plan::IssueActionHint::CreateOrUpdateOpen => {
                     let mutation = self
-                        .issues
+                        .issues()
                         .upsert_policy_noncompliant_in_tx(&mut tx, issue_draft(&key, check), now)
                         .await?;
                     count_and_emit_issue_event(
@@ -926,7 +926,7 @@ impl ControlPlane {
                 }
                 voom_plan::IssueActionHint::ResolveMatching => {
                     if let Some(mutation) = self
-                        .issues
+                        .issues()
                         .resolve_policy_noncompliant_by_dedupe_key_in_tx(
                             &mut tx,
                             &key,
@@ -955,7 +955,7 @@ impl ControlPlane {
         }
 
         for row in self
-            .issues
+            .issues()
             .list_live_policy_noncompliant_by_dedupe_prefix_in_tx(&mut tx, &prefix)
             .await?
         {
@@ -963,7 +963,7 @@ impl ControlPlane {
                 continue;
             }
             if let Some(mutation) = self
-                .issues
+                .issues()
                 .resolve_policy_noncompliant_by_dedupe_key_in_tx(
                     &mut tx,
                     &row.dedupe_key,
@@ -1088,7 +1088,7 @@ impl ControlPlane {
         options: &ComplianceExecutionOptions,
     ) -> Result<(voom_plan::ExecutionPlan, PreparedComplianceRun), VoomError> {
         if let Some(prior_job_id) = options.prior_job_id
-            && self.jobs.get(prior_job_id).await?.is_none()
+            && self.jobs().get(prior_job_id).await?.is_none()
         {
             return Err(VoomError::NotFound(format!(
                 "resume: prior job {prior_job_id} does not exist"
@@ -1104,7 +1104,7 @@ impl ControlPlane {
             .prepare_resume_phase_barrier_run_inputs(prior_job_id, inputs)
             .await?;
         let window = self
-            .workflow_progress
+            .workflow_progress()
             .file_window(prior_job_id)
             .await?
             .ok_or_else(|| {
@@ -1232,7 +1232,7 @@ impl ControlPlane {
             TicketOperation::from(OperationKind::ExtractAudio),
         ];
         for capability in self
-            .workers
+            .workers()
             .runtime_capabilities_for_operations(&operations)
             .await?
         {
@@ -1342,7 +1342,7 @@ impl ControlPlane {
             TicketOperation::from(OperationKind::ExtractAudio),
         ];
         let capabilities = self
-            .workers
+            .workers()
             .runtime_capabilities_for_operations(&operations)
             .await?;
 
@@ -1364,14 +1364,14 @@ impl ControlPlane {
         input_set_id: PolicyInputSetId,
     ) -> Result<DurableComplianceInputs, VoomError> {
         let version = self
-            .policies
+            .policies()
             .get_version(policy_version_id)
             .await?
             .ok_or_else(|| {
                 VoomError::NotFound(format!("policy version {policy_version_id} not found"))
             })?;
         let document = self
-            .policies
+            .policies()
             .get_document(version.policy_document_id)
             .await?
             .ok_or_else(|| {
@@ -1386,7 +1386,7 @@ impl ControlPlane {
             )));
         }
         let input = self
-            .policy_inputs
+            .policy_inputs()
             .get_input_set(input_set_id)
             .await?
             .ok_or_else(|| {
@@ -1427,9 +1427,9 @@ impl ControlPlane {
         &self,
         job_id: voom_core::JobId,
     ) -> Result<ComplianceRunReportData, VoomError> {
-        let repo = &self.workflow_summaries;
+        let repo = &self.workflow_summaries();
         let Some(summary) = repo.get_summary(job_id).await? else {
-            let message = if self.jobs.get(job_id).await?.is_some() {
+            let message = if self.jobs().get(job_id).await?.is_some() {
                 format!(
                     "job {} has no completed workflow summary (still running or not a workflow job)",
                     job_id.0
@@ -1471,7 +1471,7 @@ impl ControlPlane {
         job_id: voom_core::JobId,
     ) -> Result<Vec<ArtifactVerificationView>, VoomError> {
         Ok(self
-            .artifacts
+            .artifacts()
             .verifications_for_workflow_job(job_id)
             .await?
             .into_iter()
@@ -1484,7 +1484,7 @@ impl ControlPlane {
         job_id: voom_core::JobId,
     ) -> Result<Vec<ComplianceAudioExtractOutput>, VoomError> {
         let rows = self
-            .tickets
+            .tickets()
             .succeeded_results_for_job_and_operation(
                 job_id,
                 TicketOperation::new("synthetic.workflow.operation.extract_audio")?,
@@ -1505,7 +1505,7 @@ impl ControlPlane {
         job_id: voom_core::JobId,
     ) -> Result<Vec<ComplianceAudioSynthesisCompanion>, VoomError> {
         let rows = self
-            .tickets
+            .tickets()
             .succeeded_results_for_job_and_operation(
                 job_id,
                 TicketOperation::new("synthetic.workflow.operation.transcode_audio")?,
@@ -1676,7 +1676,7 @@ async fn count_and_emit_issue_event(
         }
     };
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::System,
         Some(mutation.row.id.0),

@@ -156,7 +156,7 @@ impl ControlPlane {
         let versions: Vec<FileVersionId> = targets.iter().map(|t| t.file_version_id).collect();
         let mut rooted: HashMap<FileVersionId, Vec<LiveRootedLocation>> = HashMap::new();
         for location in self
-            .policy_inputs
+            .policy_inputs()
             .list_live_rooted_locations_for_versions(&versions)
             .await?
         {
@@ -256,7 +256,7 @@ impl ControlPlane {
         tools: &[PolicyTool],
         unavailable: &mut Vec<UnavailableTool>,
     ) -> Result<OwnerWorkerSet, VoomError> {
-        let node = self.nodes.get(node_id).await?.ok_or_else(|| {
+        let node = self.nodes().get(node_id).await?.ok_or_else(|| {
             VoomError::database(format!("owner node {node_id} disappeared during preflight"))
         })?;
         if let Some(reason) = node_readiness_problem(&node, self.clock().now()) {
@@ -274,7 +274,7 @@ impl ControlPlane {
                 unready_reason: Some("owner node has no active agent incarnation".to_owned()),
             });
         };
-        let workers = self.workers.list_by_node(node_id).await?;
+        let workers = self.workers().list_by_node(node_id).await?;
         let bound: Vec<&Worker> = workers
             .iter()
             .filter(|worker| worker.node_incarnation_id.as_ref() == Some(active_incarnation))
@@ -337,7 +337,7 @@ impl ControlPlane {
             return Ok(());
         }
         let candidates = self
-            .workers
+            .workers()
             .operation_candidates(&TicketOperation::from(OperationKind::TranscodeVideo))
             .await?;
         let mut missing = Vec::new();
@@ -377,7 +377,7 @@ impl ControlPlane {
         for operation in operations {
             let operation = TicketOperation::from(*operation);
             let eligibility = self
-                .workers
+                .workers()
                 .operation_eligibility(worker.id, &operation)
                 .await?;
             let finding = if !eligibility.has_capability {

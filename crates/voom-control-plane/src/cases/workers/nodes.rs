@@ -51,7 +51,7 @@ impl ControlPlane {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "nodes: register_node").await?;
         let node = self
-            .nodes
+            .nodes()
             .register_in_tx(
                 &mut tx,
                 NewNode {
@@ -66,7 +66,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Node,
             Some(node.id.0),
@@ -99,7 +99,7 @@ impl ControlPlane {
         // writes to the same table, so this contends in practice (ADR 0083).
         let mut tx = begin_read_then_write(&self.pool, "nodes: heartbeat_node").await?;
         let auth = self
-            .nodes
+            .nodes()
             .auth_record_in_tx(&mut tx, node_id)
             .await?
             .ok_or_else(|| {
@@ -132,9 +132,9 @@ impl ControlPlane {
         node_id: NodeId,
         now: OffsetDateTime,
     ) -> Result<Node, VoomError> {
-        let node = self.nodes.heartbeat_in_tx(tx, node_id, now).await?;
+        let node = self.nodes().heartbeat_in_tx(tx, node_id, now).await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Node,
             Some(node.id.0),
@@ -156,7 +156,7 @@ impl ControlPlane {
     /// Propagates repository and event-append errors.
     pub async fn mark_stale_nodes(&self, now: OffsetDateTime) -> Result<Vec<Node>, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "nodes: mark_stale_nodes").await?;
-        let candidates = self.nodes.stale_candidates_in_tx(&mut tx).await?;
+        let candidates = self.nodes().stale_candidates_in_tx(&mut tx).await?;
         let mut changed = Vec::new();
         for candidate in candidates {
             let expires_at = candidate.last_seen_at
@@ -175,7 +175,7 @@ impl ControlPlane {
                 )
                 .await?;
                 let transitioned = self
-                    .nodes
+                    .nodes()
                     .mark_stale_after_incarnation_end_in_tx(
                         &mut tx,
                         &candidate,
@@ -190,7 +190,7 @@ impl ControlPlane {
                     ))
                 })?)
             } else {
-                self.nodes
+                self.nodes()
                     .mark_stale_candidate_in_tx(&mut tx, &candidate, now)
                     .await?
             };
@@ -198,7 +198,7 @@ impl ControlPlane {
                 continue;
             };
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::Node,
                 Some(node.id.0),
@@ -228,7 +228,7 @@ impl ControlPlane {
     ) -> Result<Node, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "nodes: retire_node").await?;
         let current = self
-            .nodes
+            .nodes()
             .active_context_in_tx(&mut tx, node_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("nodes retire: id={node_id} not found")))?;
@@ -249,7 +249,7 @@ impl ControlPlane {
                 now,
             )
             .await?;
-            self.nodes
+            self.nodes()
                 .retire_after_incarnation_end_in_tx(
                     &mut tx,
                     node_id,
@@ -259,12 +259,12 @@ impl ControlPlane {
                 )
                 .await?
         } else {
-            self.nodes
+            self.nodes()
                 .retire_in_tx(&mut tx, node_id, expected_epoch, now)
                 .await?
         };
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Node,
             Some(node.id.0),
@@ -285,7 +285,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn get_node(&self, node_id: NodeId) -> Result<Option<Node>, VoomError> {
-        self.nodes.get(node_id).await
+        self.nodes().get(node_id).await
     }
 
     /// List nodes with optional status filtering.
@@ -297,7 +297,7 @@ impl ControlPlane {
         status: Option<NodeStatus>,
         limit: u32,
     ) -> Result<Vec<Node>, VoomError> {
-        self.nodes.list(status, limit).await
+        self.nodes().list(status, limit).await
     }
 }
 

@@ -374,7 +374,12 @@ impl RunLoopState {
         started: Instant,
     ) -> Result<(), VoomError> {
         self.summary
-            .refresh_counts(&control.tickets, &control.leases, job_id, started.elapsed())
+            .refresh_counts(
+                &control.tickets(),
+                &control.leases(),
+                job_id,
+                started.elapsed(),
+            )
             .await
     }
 
@@ -811,7 +816,7 @@ impl WorkflowExecutor {
     ) -> Result<CapacityWaitOutcome, VoomError> {
         let job = self
             .control_plane
-            .jobs
+            .jobs()
             .get(job_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("job {job_id}")))?;
@@ -867,7 +872,7 @@ impl WorkflowExecutor {
         job_id: JobId,
         started: Instant,
     ) -> Result<(), WorkflowRunError> {
-        let job = match self.control_plane.jobs.get(job_id).await {
+        let job = match self.control_plane.jobs().get(job_id).await {
             Ok(Some(job)) => job,
             Ok(None) => {
                 let source = VoomError::NotFound(format!("job {job_id}"));
@@ -961,7 +966,7 @@ impl WorkflowExecutor {
         job_id: JobId,
         started: Instant,
     ) -> Result<(), WorkflowRunError> {
-        let job = match self.control_plane.jobs.get(job_id).await {
+        let job = match self.control_plane.jobs().get(job_id).await {
             Ok(Some(job)) => job,
             Ok(None) => {
                 return Err(state

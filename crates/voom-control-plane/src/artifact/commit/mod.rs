@@ -300,7 +300,7 @@ async fn wait_for_commit_convergence(
     let deadline = tokio::time::Instant::now() + COMMIT_CONVERGENCE_TIMEOUT;
     loop {
         let record = cp
-            .artifacts
+            .artifacts()
             .list_commit_records(artifact_handle_id)
             .await
             .map_err(CommitArtifactCommandError::from)?

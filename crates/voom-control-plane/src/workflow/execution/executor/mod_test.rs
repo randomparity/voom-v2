@@ -987,7 +987,7 @@ async fn stopped_capacity_wait_leaves_restartable_durable_state() {
     assert!(run.await.unwrap_err().is_cancelled());
     let ticket_after = fixture
         .cp
-        .tickets
+        .tickets()
         .get(ticket_before.id)
         .await
         .unwrap()
@@ -1199,7 +1199,7 @@ async fn ticket_of_kind(fixture: &ExecutorFixture, operation: OperationKind) -> 
         .unwrap();
     fixture
         .cp
-        .tickets
+        .tickets()
         .get(TicketId(u64::try_from(id).unwrap()))
         .await
         .unwrap()
@@ -2091,7 +2091,7 @@ async fn cancellation_before_undecodable_record_preserves_ticket() {
     assert_eq!(error.source.error_code(), ErrorCode::UserCancellation);
     assert!(!error.job_failed);
     assert_eq!(fixture.job_state(job_id).await, "cancelled");
-    let unchanged = fixture.cp.tickets.get(bad.id).await.unwrap().unwrap();
+    let unchanged = fixture.cp.tickets().get(bad.id).await.unwrap().unwrap();
     assert_eq!(unchanged.state.as_str(), "ready");
     assert_eq!(unchanged.attempt, 0);
     assert_eq!(
@@ -2164,7 +2164,7 @@ async fn failed_undecodable_ticket_of_another_class_is_internal() {
         .await
         .unwrap();
     voom_store::repo::audit::events::SqliteEventRepo::append_in_tx(
-        &fixture.cp.events,
+        &fixture.cp.events(),
         &mut tx,
         voom_events::EventEnvelope {
             occurred_at: T0,
@@ -2215,10 +2215,10 @@ fn planned_lineage_guard_rejects_incomplete_expectations() {
 #[tokio::test]
 async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
     let fixture = ExecutorFixture::without_workers(2).await;
-    let asset = fixture.cp.identity.create_file_asset(T0).await.unwrap();
+    let asset = fixture.cp.identity().create_file_asset(T0).await.unwrap();
     let planned = fixture
         .cp
-        .identity
+        .identity()
         .create_file_version(NewFileVersion {
             file_asset_id: asset.id,
             content_hash: "planned".to_owned(),
@@ -2237,7 +2237,7 @@ async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
             .unwrap();
     let current = fixture
         .cp
-        .identity
+        .identity()
         .create_file_version_in_tx(
             &mut promoter,
             NewFileVersion {
@@ -2286,10 +2286,10 @@ async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
 #[tokio::test]
 async fn guarded_error_after_root_commit_reports_dispatch_started() {
     let fixture = ExecutorFixture::without_workers(1).await;
-    let asset = fixture.cp.identity.create_file_asset(T0).await.unwrap();
+    let asset = fixture.cp.identity().create_file_asset(T0).await.unwrap();
     let planned = fixture
         .cp
-        .identity
+        .identity()
         .create_file_version(NewFileVersion {
             file_asset_id: asset.id,
             content_hash: "planned".to_owned(),
@@ -3345,7 +3345,7 @@ impl ExecutorFixture {
     async fn workflow_ticket_by_id(&self, id: Option<i64>) -> Option<Ticket> {
         let id = id?;
         self.cp
-            .tickets
+            .tickets()
             .get(TicketId(u64::try_from(id).unwrap()))
             .await
             .unwrap()
@@ -3657,7 +3657,7 @@ impl ExecutorFixture {
             .execute(self.cp.pool_for_test())
             .await
             .unwrap();
-        self.cp.tickets.get(ticket.id).await.unwrap().unwrap()
+        self.cp.tickets().get(ticket.id).await.unwrap().unwrap()
     }
 
     /// A ready ticket carrying the ADR 0075 `media_dispatch` envelope, which
@@ -4528,7 +4528,7 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
     );
     // No lease was minted and the bundled runtime was never consulted.
     assert_eq!(fixture.lease_count().await, 0);
-    let stored = fixture.cp.tickets.get(ticket.id).await.unwrap().unwrap();
+    let stored = fixture.cp.tickets().get(ticket.id).await.unwrap().unwrap();
     assert_eq!(
         stored.state,
         voom_store::repo::execution::tickets::TicketState::Ready

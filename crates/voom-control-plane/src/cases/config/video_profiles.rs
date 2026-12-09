@@ -11,7 +11,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates video-profile repository read errors.
     pub async fn list_video_profiles(&self) -> Result<Vec<VideoProfile>, VoomError> {
-        self.video_profiles.list().await
+        self.video_profiles().list().await
     }
 
     /// Look up one video encode profile by registry name (retired or not).
@@ -21,7 +21,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates video-profile repository read errors.
     pub async fn get_video_profile(&self, name: &str) -> Result<Option<VideoProfile>, VoomError> {
-        self.video_profiles.get_by_name(name).await
+        self.video_profiles().get_by_name(name).await
     }
 
     /// Create a durable video encode profile, validated against its encoder's
@@ -34,7 +34,7 @@ impl ControlPlane {
         &self,
         input: NewVideoProfile,
     ) -> Result<VideoProfile, VoomError> {
-        self.video_profiles.create(input).await
+        self.video_profiles().create(input).await
     }
 
     /// Full-replace update of the video profile keyed by `input.name`.
@@ -46,7 +46,7 @@ impl ControlPlane {
         &self,
         input: NewVideoProfile,
     ) -> Result<Option<VideoProfile>, VoomError> {
-        self.video_profiles.update(input).await
+        self.video_profiles().update(input).await
     }
 
     /// Soft-retire a video profile by name (idempotent). Returns `Ok(None)`
@@ -58,6 +58,6 @@ impl ControlPlane {
         &self,
         name: &str,
     ) -> Result<Option<VideoProfile>, VoomError> {
-        self.video_profiles.retire(name, self.clock().now()).await
+        self.video_profiles().retire(name, self.clock().now()).await
     }
 }
