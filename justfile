@@ -33,7 +33,7 @@ ci: source-checks platform-checks
 # Source guards retain both GNU and BSD coverage in CI
 source-checks: check-host-paths check-host-paths-selftest check-workflows check-workflows-selftest check-test-layout \
     check-test-layout-selftest check-paused-time-db check-paused-time-db-selftest \
-    check-control-plane-sql-boundary check-control-plane-sql-boundary-selftest \
+    check-control-plane-sqlx-dev-only \
     check-check-constraint-bypass check-check-constraint-bypass-selftest \
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
     check-transaction-openers check-transaction-openers-selftest \
@@ -136,13 +136,18 @@ check-paused-time-db:
 check-paused-time-db-selftest:
     ./scripts/check-paused-time-db-selftest.sh
 
-# Guard: production control-plane code delegates every SQL operation to voom-store
-check-control-plane-sql-boundary:
-    ./scripts/check-control-plane-sql-boundary.sh
-
-# Self-test for the control-plane SQL boundary guard
-check-control-plane-sql-boundary-selftest:
-    ./scripts/check-control-plane-sql-boundary-selftest.sh
+# Guard: sqlx is a dev-dependency of voom-control-plane, never a normal or build dependency
+check-control-plane-sqlx-dev-only:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bad=$(cargo metadata --format-version 1 --no-deps --locked | jq -r \
+        '.packages[] | select(.name == "voom-control-plane") | .dependencies[]
+         | select(.name == "sqlx" and .kind != "dev") | "\(.kind // "normal")"')
+    if [ -n "$bad" ]; then
+        echo "voom-control-plane declares sqlx as a $bad dependency; keep it under [dev-dependencies]" >&2
+        echo "and route SQL through voom-store (ADR 0157)." >&2
+        exit 1
+    fi
 
 # Guard: check-constraint bypasses use the shared pinned-connection helper
 check-check-constraint-bypass:

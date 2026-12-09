@@ -103,7 +103,7 @@ declaration, so it cannot carry this check.
 ## Alternatives Considered
 
 ### SQL in control-plane
-Rejected by guardrail `check-control-plane-sql-boundary`. All SQL must live in typed voom-store repository methods.
+Rejected by guardrail `check-control-plane-sql-boundary` (since replaced by `check-control-plane-sqlx-dev-only`, see ADR 0157). All SQL must live in typed voom-store repository methods.
 
 ### Accept root-keyed resolution with location id validation
 Rejected because it would still satisfy fabricated locations. The specification requires reading the `file_location_id` and verifying the row exists.
