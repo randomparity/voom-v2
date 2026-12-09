@@ -311,7 +311,7 @@ async fn fixture() -> (ControlPlane, Db, TempDir) {
     voom_store::test_support::set_test_storage_root_self_defaults(&pool)
         .await
         .unwrap();
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap()
         .with_local_node_id(Some(voom_core::NodeId(9_000_001)));

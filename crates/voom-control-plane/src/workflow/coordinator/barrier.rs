@@ -6,7 +6,6 @@ use super::{
     CoordinatorError, CoordinatorOutcome, PhaseBarrierRunInputs, PhaseFile, PhaseLoopInputs,
     PreparedResumeRunInputs, coordinator_cleanup_error, run_starts_for_files,
 };
-use voom_store::StorePool;
 
 use voom_core::{JobId, PolicyInputSetId, PolicyVersionId, VoomError};
 use voom_plan::{ExecutionPlan, PlanningContext};
@@ -290,11 +289,7 @@ impl ControlPlane {
         if !needs_verifier {
             return Ok(());
         }
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "coordinator: ensure_policy_verifier",
-        )
-        .await?;
+        let mut tx = begin_write_first(&self.pool, "coordinator: ensure_policy_verifier").await?;
         crate::artifact::bootstrap::ensure_builtin_verify_artifact_worker_in_tx(self, &mut tx)
             .await?;
         commit_tx(tx).await
@@ -360,7 +355,7 @@ impl ControlPlane {
     > {
         let now = self.clock().now();
         let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
+            &self.pool,
             "coordinator: open_sliding_file_job_with_terminal_progress",
         )
         .await?;

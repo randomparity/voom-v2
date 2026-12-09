@@ -8,7 +8,7 @@ use voom_events::{EventKind, SubjectType, payload::SchemaInitializedPayload};
 use crate::migrator::MIGRATOR;
 use crate::pool::connect_or_create;
 use crate::repo::common::iso8601;
-use crate::schema::{SchemaState, probe_schema};
+use crate::schema::{SchemaState, probe_schema_raw};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitReport {
@@ -44,7 +44,7 @@ pub async fn init_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
 /// zero migrations applied — the race is closed structurally, not
 /// out-waited, and no post-failure recovery probe is needed for it.
 async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
-    let before = probe_schema(pool).await?;
+    let before = probe_schema_raw(pool).await?;
     reject_unmigratable_schema(&before)?;
 
     let mut tx =
@@ -61,7 +61,7 @@ async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
 
     if let Err(e) = MIGRATOR.run_direct(&mut **tx).await {
         drop(tx); // rolls back, releasing the write lock and returning the connection
-        let after = probe_schema(pool).await?;
+        let after = probe_schema_raw(pool).await?;
         return Err(classify_migration_failure(&after, &e));
     }
 
@@ -69,7 +69,7 @@ async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
         .await
         .map_err(|e| VoomError::database_context("commit migration transaction", e))?;
 
-    let after = probe_schema(pool).await?;
+    let after = probe_schema_raw(pool).await?;
     let SchemaState::Current {
         migration_count,
         schema_init_at,

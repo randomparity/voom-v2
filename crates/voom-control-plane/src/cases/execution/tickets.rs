@@ -9,7 +9,6 @@ use voom_events::payload::{
     TicketReadyPayload,
 };
 use voom_events::{Event, SubjectType};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::tickets::{
@@ -45,8 +44,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `SqliteTicketRepo::create_in_tx` and event-append errors.
     pub async fn create_ticket(&self, input: NewTicket) -> Result<Ticket, VoomError> {
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "tickets: create_ticket").await?;
+        let mut tx = begin_write_first(&self.pool, "tickets: create_ticket").await?;
         let ticket = self.create_ticket_in_tx(&mut tx, input).await?;
         commit_tx(tx).await?;
         Ok(ticket)
@@ -103,11 +101,8 @@ impl ControlPlane {
         now: OffsetDateTime,
         #[cfg(test)] observer: Option<&MarkReadyTransactionObserver>,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "tickets: mark_ready_if_unblocked_observed",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "tickets: mark_ready_if_unblocked_observed").await?;
         #[cfg(test)]
         if let Some(observer) = observer {
             observer.begun.notify_one();
@@ -164,11 +159,8 @@ impl ControlPlane {
         let reason = pre_lease_failure_reason(class)?;
         // The ticket read, held-lease check and job-cancellation read below
         // precede the failure write (ADR 0083).
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "tickets: record_pre_lease_ticket_failure",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "tickets: record_pre_lease_ticket_failure").await?;
         let ticket = self
             .tickets
             .get_in_tx(&mut tx, ticket_id)

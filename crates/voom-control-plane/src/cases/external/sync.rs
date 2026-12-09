@@ -11,8 +11,7 @@ use time::OffsetDateTime;
 use voom_core::{ExternalSystemId, VoomError};
 use voom_events::payload::ExternalSystemSyncedPayload;
 use voom_events::{Event, EventKind, SubjectType};
-use voom_store::StorePool;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 
 use crate::ControlPlane;
 
@@ -55,9 +54,7 @@ impl ControlPlane {
         // Health refresh, link snapshot, and the run event commit in one
         // transaction so a crash never leaves a health change without its
         // corresponding sync run (or vice versa).
-        let mut tx =
-            begin_read_then_write(&StorePool::wrap(&self.pool), "sync: sync_external_system")
-                .await?;
+        let mut tx = begin_read_then_write(&self.pool, "sync: sync_external_system").await?;
         let updated = self
             .record_probed_health_in_tx(&mut tx, id, probed, now)
             .await?;

@@ -19,7 +19,7 @@ const CREATE_MIGRATIONS_TABLE: &str = "\
 async fn probe_returns_uninitialized_on_fresh_db() {
     let pool = connect("sqlite::memory:").await.unwrap();
     assert_eq!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema_raw(&pool).await.unwrap(),
         SchemaState::Uninitialized
     );
 }
@@ -1355,7 +1355,7 @@ async fn probe_refuses_foreign_database_with_no_sqlx_migrations() {
         .await
         .unwrap();
 
-    let err = probe_schema(&pool).await.unwrap_err();
+    let err = probe_schema_raw(&pool).await.unwrap_err();
     assert_eq!(err.code(), "CONFIG_INVALID");
     let msg = format!("{err}");
     assert!(
@@ -1385,7 +1385,7 @@ async fn probe_returns_migration_error_on_malformed_sqlx_migrations_table() {
         .await
         .unwrap();
 
-    let err = probe_schema(&pool).await.unwrap_err();
+    let err = probe_schema_raw(&pool).await.unwrap_err();
     assert_eq!(err.code(), "DB_PARTIAL_SCHEMA");
     let msg = format!("{err}");
     assert!(
@@ -1418,7 +1418,7 @@ async fn probe_returns_too_new_on_renumbered_migration_at_same_count() {
         .unwrap();
     }
 
-    let state = probe_schema(&pool).await.unwrap();
+    let state = probe_schema_raw(&pool).await.unwrap();
     match state {
         SchemaState::TooNew { applied, expected } => {
             assert_eq!(applied, expected, "count matches but version is unknown");

@@ -3,7 +3,6 @@
 //! run loop.
 
 use std::collections::{HashMap, HashSet};
-use voom_store::StorePool;
 
 use voom_core::{JobId, OperationKind, TicketId, VoomError};
 use voom_store::repo::execution::tickets::Ticket;
@@ -129,11 +128,8 @@ impl WorkflowExecutor {
         workflow_id: &str,
         node_id: &str,
     ) -> Result<bool, VoomError> {
-        let mut tx = begin_read_only(
-            &StorePool::wrap(&self.control_plane.pool),
-            "expansion: node_ticket_exists",
-        )
-        .await?;
+        let mut tx =
+            begin_read_only(&self.control_plane.pool, "expansion: node_ticket_exists").await?;
         let exists = self
             .control_plane
             .tickets

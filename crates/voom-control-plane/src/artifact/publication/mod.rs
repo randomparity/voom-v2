@@ -17,7 +17,6 @@ use voom_events::payload::{
     ArtifactVerificationStartedPayload, ArtifactVerificationSucceededPayload,
 };
 use voom_events::{Event, SubjectType};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 use voom_store::repo::execution::tickets::Ticket;
@@ -28,7 +27,7 @@ use voom_store::repo::media::artifacts::{
     ArtifactCommitRecord, ArtifactHandleAccessMode, ArtifactLocationKind,
     ArtifactVerificationStatus, NewArtifactHandle, NewArtifactLocation, NewArtifactVerification,
 };
-use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo, NewMediaSnapshot};
+use voom_store::repo::media::identity::NewMediaSnapshot;
 use voom_worker_protocol::{
     MediaDispatch, MediaPlannedOutput, OwnerObservedEvidence, OwnerProbeEvidence,
     decode_media_dispatch,
@@ -634,11 +633,8 @@ impl PendingMedia {
         // Subscribe before the first read so a publish that lands mid-read still wakes us.
         let mut wake = cp.publication_wake.subscribe();
         loop {
-            let mut tx = voom_store::tx::begin_read_only(
-                &StorePool::wrap(&cp.pool),
-                "owner media completion wait",
-            )
-            .await?;
+            let mut tx =
+                voom_store::tx::begin_read_only(&cp.pool, "owner media completion wait").await?;
             let replay = cp
                 .remote_idempotency
                 .lookup_replay_in_tx(&mut tx, &self.context.replay_input(cp.clock().now()))

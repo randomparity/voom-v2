@@ -3,7 +3,6 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use voom_store::StorePool;
 
 use sqlx::ConnectOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -14,7 +13,7 @@ use voom_core::{
     Clock, FailureClass, JobId, TicketId, TicketOperation, VoomError, WorkerId, WorkerKind,
 };
 use voom_events::{EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::accelerator_claims::{
     NewAcceleratorClaim, SqliteAcceleratorClaimRepo,
 };
@@ -197,7 +196,7 @@ async fn cp_at_t0() -> (
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(T0));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock.clone(),
         Arc::new(Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -228,7 +227,7 @@ async fn cp_with_zero_busy_timeout() -> (
         .unwrap();
     let clock = Arc::new(ManualClock::new(T0));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock.clone(),
         Arc::new(Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -1037,12 +1036,9 @@ async fn acquire_lease_in_tx_rolls_back_with_caller_transaction() {
     let t = cp.create_ticket(ticket("noop", 2)).await.unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
     let w = eligible_worker(&cp, "alpha", &t.kind).await;
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "leases_test: acquire_lease_in_tx",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "leases_test: acquire_lease_in_tx")
+        .await
+        .unwrap();
 
     let lease = cp
         .acquire_lease_in_tx(
@@ -1117,7 +1113,7 @@ async fn acquire_lease_rechecks_deny_after_candidate_selection_without_side_effe
     assert_eq!(after.attempt, before.attempt);
     assert_eq!(after.epoch, before.epoch);
     let lease_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(lease_count, 0);
@@ -1167,7 +1163,7 @@ async fn acquire_lease_rechecks_stale_worker_capacity_without_side_effects() {
     let held: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE worker_id = ? AND state = 'held'")
             .bind(i64::try_from(worker.id.0).unwrap())
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     assert_eq!(held, 1);
@@ -1278,11 +1274,11 @@ async fn try_acquire_lease_reports_capacity_without_durable_side_effects() {
     let ticket_before = cp.tickets().get(second.id).await.unwrap().unwrap();
     let job_before = cp.jobs.get(job.id).await.unwrap().unwrap();
     let lease_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let event_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -1309,11 +1305,11 @@ async fn try_acquire_lease_reports_capacity_without_durable_side_effects() {
     assert_eq!(job_after.epoch, job_before.epoch);
     assert_eq!(job_after.updated_at, job_before.updated_at);
     let lease_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let event_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(lease_count_after, lease_count_before);
@@ -1366,13 +1362,13 @@ async fn concurrent_local_acquire_never_exceeds_worker_operation_capacity() {
     let held: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE worker_id = ? AND state = 'held'")
             .bind(i64::try_from(worker.id.0).unwrap())
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     assert_eq!(held, 1);
     let states: Vec<(String, i64)> =
         sqlx::query_as("SELECT state, attempt FROM tickets ORDER BY id")
-            .fetch_all(&cp.pool)
+            .fetch_all(cp.pool_for_test())
             .await
             .unwrap();
     assert_eq!(
@@ -2553,11 +2549,11 @@ async fn concurrent_local_acquire_at_one_ticket_leases_exactly_once() {
     // one lease was still held" is a conclusion that needs both halves.
     let held: Vec<(i64, i64)> =
         sqlx::query_as("SELECT id, worker_id FROM leases WHERE state = 'held'")
-            .fetch_all(&cp.pool)
+            .fetch_all(cp.pool_for_test())
             .await
             .unwrap();
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let after = cp.tickets().get(created.id).await.unwrap().unwrap();

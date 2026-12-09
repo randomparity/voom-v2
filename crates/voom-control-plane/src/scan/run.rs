@@ -13,7 +13,6 @@ use voom_core::{
     LibraryId, OperationKind, ScanSessionId, StorageRootId, TicketId, TicketOperation, VoomError,
     WORKFLOW_OPERATION_NAMESPACE,
 };
-use voom_store::StorePool;
 use voom_store::repo::execution::tickets::NewTicket;
 use voom_store::repo::scan::sessions::NewScanSession;
 
@@ -64,8 +63,7 @@ impl ControlPlane {
         idle_timeout_seconds: u32,
     ) -> Result<ScanRunOutcome, VoomError> {
         validate_idle_timeout(idle_timeout_seconds)?;
-        let mut tx =
-            begin_read_then_write(&StorePool::wrap(&self.pool), "run: request_scan_run").await?;
+        let mut tx = begin_read_then_write(&self.pool, "run: request_scan_run").await?;
         let now = self.clock().now();
         let expired = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
         for session in &expired {

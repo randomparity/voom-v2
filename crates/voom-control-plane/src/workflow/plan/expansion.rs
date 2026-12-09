@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 
 use serde_json::Value;
@@ -348,11 +347,8 @@ async fn create_missing_tickets(
 ) -> Result<Vec<Ticket>, VoomError> {
     let specs = dedupe_specs(specs);
 
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&ctx.control.pool),
-        "expansion: create_missing_tickets",
-    )
-    .await?;
+    let mut tx =
+        begin_read_then_write(&ctx.control.pool, "expansion: create_missing_tickets").await?;
     let mut expected_ids = Vec::new();
     let mut created_ids = Vec::new();
     for spec in specs {

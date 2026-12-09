@@ -15,8 +15,8 @@ use voom_control_plane::ControlPlane;
 use voom_core::{FileLocationId, FileVersionId, NodeId};
 use voom_events::{EventKind, SubjectType};
 use voom_store::init;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
-use voom_store::repo::media::identity::{DiscoveredFile, FileAssetRepo, IngestOutcome};
+use voom_store::repo::audit::events::{EventFilter, Page};
+use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_store::repo::media::use_leases::{
     BlockingMode, IssuerKind, LeaseScope, NewUseLease, USE_LEASE_BATCH_LIMIT, UseLeaseKind,
     UseLeaseReleaseReason,

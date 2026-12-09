@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use voom_store::StorePool;
 
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -16,8 +15,7 @@ use voom_store::repo::media::artifacts::{
     NewSidecarArtifactCommit,
 };
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, MediaSnapshotRepo,
-    NewFileLocation, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, NewFileLocation, NewFileVersion, ProducedBy,
 };
 
 use super::*;
@@ -398,7 +396,7 @@ async fn ordered_sidecar_outputs_accept_missing_snapshots() {
     let fixture = seed_ordered_sidecar_ticket(&cp).await;
     let result: String = sqlx::query_scalar("SELECT result FROM tickets WHERE id = ?")
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let mut result: Value = serde_json::from_str(&result).unwrap();
@@ -415,7 +413,7 @@ async fn ordered_sidecar_outputs_accept_missing_snapshots() {
     sqlx::query("UPDATE tickets SET result = ? WHERE id = ?")
         .bind(serde_json::to_string(&result).unwrap())
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -433,7 +431,7 @@ async fn ordered_sidecar_output_rejects_foreign_snapshot() {
     let fixture = seed_ordered_sidecar_ticket(&cp).await;
     let result: String = sqlx::query_scalar("SELECT result FROM tickets WHERE id = ?")
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let mut result: Value = serde_json::from_str(&result).unwrap();
@@ -442,7 +440,7 @@ async fn ordered_sidecar_output_rejects_foreign_snapshot() {
     sqlx::query("UPDATE tickets SET result = ? WHERE id = ?")
         .bind(serde_json::to_string(&result).unwrap())
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -464,7 +462,7 @@ async fn finalization_rejects_snapshotless_same_lineage_commit() {
     let evidence = seed_committed_ticket_evidence(&cp, job.id, source, "snapshotless").await;
     let result: String = sqlx::query_scalar("SELECT result FROM tickets WHERE id = ?")
         .bind(i64::try_from(evidence.ticket_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let mut result: Value = serde_json::from_str(&result).unwrap();
@@ -475,7 +473,7 @@ async fn finalization_rejects_snapshotless_same_lineage_commit() {
     sqlx::query("UPDATE tickets SET result = ? WHERE id = ?")
         .bind(serde_json::to_string(&result).unwrap())
         .bind(i64::try_from(evidence.ticket_id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -708,7 +706,7 @@ async fn finalization_rejects_every_mismatched_result_provenance_field() {
         sqlx::query("UPDATE tickets SET result = json_set(result, ?, 999999) WHERE id = ?")
             .bind(format!("$.{field}"))
             .bind(i64::try_from(evidence.ticket_id.0).unwrap())
-            .execute(&cp.pool)
+            .execute(cp.pool_for_test())
             .await
             .unwrap();
 
@@ -867,12 +865,9 @@ async fn repoint_location(
         .await
         .unwrap()
         .unwrap();
-    let mut tx = begin_write_first(
-        &StorePool::wrap(&cp.pool),
-        "finalize_test: update_file_location_address",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_write_first(&cp.pool, "finalize_test: update_file_location_address")
+        .await
+        .unwrap();
     cp.identity()
         .update_file_location_address_in_tx(
             &mut tx,
@@ -1094,7 +1089,7 @@ async fn create_sidecar_commit_result(
     let staged = create_verified_staging(cp, context.source, context.worker_id, None).await;
     let commit = create_pending_commit(cp, context.source, &staged).await;
     let mut tx = begin_write_first(
-        &StorePool::wrap(&cp.pool),
+        &cp.pool,
         "finalize_test: record_verified_sidecar_commit_rows",
     )
     .await
@@ -1172,12 +1167,9 @@ async fn create_verified_staging(
         })
         .await
         .unwrap();
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "finalize_test: record_verification",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "finalize_test: record_verification")
+        .await
+        .unwrap();
     let verification = cp
         .artifacts()
         .record_verification_in_tx(
@@ -1219,12 +1211,9 @@ async fn create_pending_commit(
 ) -> voom_store::repo::media::artifacts::ArtifactCommitRecord {
     let target_path = format!("/output/job-produced-{}.mkv", staged.handle_id.0);
     let provider_relative_locator = voom_store::test_support::test_relative_locator(&target_path);
-    let mut tx = begin_write_first(
-        &StorePool::wrap(&cp.pool),
-        "finalize_test: create_pending_commit",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_write_first(&cp.pool, "finalize_test: create_pending_commit")
+        .await
+        .unwrap();
     let record = cp
         .artifacts()
         .create_pending_commit_in_tx(
@@ -1257,12 +1246,9 @@ async fn mark_commit_committed(
     version_id: FileVersionId,
     location_id: FileLocationId,
 ) {
-    let mut tx = begin_write_first(
-        &StorePool::wrap(&cp.pool),
-        "finalize_test: mark_commit_committed",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_write_first(&cp.pool, "finalize_test: mark_commit_committed")
+        .await
+        .unwrap();
     cp.artifacts()
         .mark_commit_committed_in_tx(&mut tx, commit_id, version_id, location_id, T0, T0)
         .await
@@ -1275,7 +1261,7 @@ async fn eligible_worker(
     operation: &TicketOperation,
 ) -> voom_store::repo::execution::workers::Worker {
     let ordinal: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workers")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let worker = cp
@@ -1447,7 +1433,7 @@ fn snapshot_payload(marker: &str) -> Value {
 async fn event_count(cp: &crate::ControlPlane, kind: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = ?")
         .bind(kind)
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -1468,7 +1454,7 @@ async fn required_mutation_without_publication_fails() {
         "profile":voom_worker_protocol::TranscodeVideoProfile::default_hevc()});
     sqlx::query("UPDATE tickets SET payload = json_set(payload, '$.rendered_payload.media_dispatch', json(?)) WHERE job_id = ?")
         .bind(serde_json::to_string(&envelope).unwrap()).bind(i64::try_from(job.id.0).unwrap())
-        .execute(&cp.pool).await.unwrap();
+        .execute(cp.pool_for_test()).await.unwrap();
     let error = cp
         .finalize_phase(
             job.id,

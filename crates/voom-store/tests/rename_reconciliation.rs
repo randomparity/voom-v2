@@ -15,9 +15,9 @@ use voom_control_plane::ControlPlane;
 use voom_core::rng_test_support::FrozenRng;
 use voom_core::{NodeId, SystemClock, VoomError};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, IngestOutcome, LocationProof, ObservedBytes, RenameProof,
+    DiscoveredFile, IngestOutcome, LocationProof, ObservedBytes, RenameProof,
 };
 use voom_store::repo::media::use_leases::{
     BlockingMode, IssuerKind, LeaseScope, NewUseLease, UseLeaseKind,
@@ -33,7 +33,7 @@ async fn cp() -> (ControlPlane, voom_test_support::TempDatabase) {
         .await
         .unwrap();
     let rng = Arc::new(Mutex::new(FrozenRng::new(0)));
-    let cp = ControlPlane::open_with_pool_and_rng(pool, Arc::new(SystemClock), rng)
+    let cp = ControlPlane::open_with_pool_and_rng(pool.into(), Arc::new(SystemClock), rng)
         .await
         .unwrap()
         .with_local_node_id(Some(NodeId(9_000_001)));

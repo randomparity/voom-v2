@@ -32,7 +32,7 @@ async fn cp() -> (
     let url = format!("sqlite://{}", tmp.path().display());
     let _ = voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp = ControlPlane::open_with_pool(pool.clone(), Arc::new(ManualClock::new(T0)))
+    let cp = ControlPlane::open_with_pool(pool.clone().into(), Arc::new(ManualClock::new(T0)))
         .await
         .unwrap();
     (cp, pool, tmp)

@@ -17,7 +17,6 @@ use voom_store::repo::media::audio_synthesis_operations::{
     NewAudioSynthesisDispatchAttempt, NewAudioSynthesisOperation,
     SqliteAudioSynthesisOperationRepo,
 };
-use voom_store::repo::media::identity::{FileVersionRepo, MediaSnapshotRepo};
 use voom_worker_protocol::{MediaDispatch, MediaPlannedOutput, decode_media_dispatch};
 
 use crate::ControlPlane;

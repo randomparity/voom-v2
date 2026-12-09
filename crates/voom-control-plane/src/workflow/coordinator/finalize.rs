@@ -6,7 +6,6 @@
 //! job (succeeded or zero-phase) into a [`CoordinatorOutcome`].
 
 use std::collections::BTreeSet;
-use voom_store::StorePool;
 
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
@@ -21,9 +20,7 @@ use voom_store::repo::execution::workflow_summaries::{
 use voom_store::repo::media::artifacts::{
     ArtifactCommitState, ArtifactVerificationStatus, CommittedTicketEvidence,
 };
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::MediaSnapshot;
 use voom_worker_protocol::{MediaDispatch, decode_media_dispatch};
 
 use crate::ControlPlane;
@@ -1048,7 +1045,7 @@ impl ControlPlane {
         file: &PhaseFile,
     ) -> Result<(), VoomError> {
         let mut tx = voom_store::tx::begin_read_only(
-            &StorePool::wrap(&self.pool),
+            &self.pool,
             "finalize: require_selected_version_still_active",
         )
         .await?;

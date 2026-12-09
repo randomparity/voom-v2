@@ -614,7 +614,7 @@ impl DurableWorkflowFixture {
         voom_store::init(&url).await?;
         let pool = connect_single_connection_pool(&url).await?;
         let cp = ControlPlane::open_with_pool_and_rng(
-            pool.clone(),
+            pool.clone().into(),
             Arc::new(SystemClock),
             Arc::new(Mutex::new(FrozenRng::new(0))),
         )

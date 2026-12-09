@@ -84,19 +84,20 @@ impl From<StoreTxError> for Box<dyn std::error::Error + Send + Sync + 'static> {
 pub struct StoreConn<'c>(&'c mut SqliteConnection);
 
 impl<'c> StoreConn<'c> {
-    /// Wrap a raw connection.
-    ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Wrap a raw connection (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
     pub fn from_raw(conn: &'c mut SqliteConnection) -> Self {
         Self(conn)
     }
 
-    /// Borrow the raw connection.
-    ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Borrow the raw connection (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
     pub fn as_raw_mut(&mut self) -> &mut SqliteConnection {
+        self.0
+    }
+
+    /// Borrow the raw connection for repository implementations inside this crate.
+    pub(crate) fn raw_conn(&mut self) -> &mut SqliteConnection {
         self.0
     }
 }
@@ -209,7 +210,7 @@ async fn begin_detached(
     pool: &StorePool,
     context: &'static str,
 ) -> Result<StoreTx<'static>, VoomError> {
-    let pool: SqlitePool = pool.as_raw().clone();
+    let pool: SqlitePool = pool.raw_pool().clone();
     let (sender, receiver) = oneshot::channel();
 
     tokio::spawn(
@@ -294,7 +295,7 @@ pub async fn begin_write_first(
     pool: &StorePool,
     context: &'static str,
 ) -> Result<StoreTx<'static>, VoomError> {
-    pool.as_raw()
+    pool.raw_pool()
         .begin()
         .await
         .map(StoreTx)
@@ -316,7 +317,7 @@ pub async fn begin_read_only(
     pool: &StorePool,
     context: &'static str,
 ) -> Result<StoreTx<'static>, VoomError> {
-    pool.as_raw()
+    pool.raw_pool()
         .begin()
         .await
         .map(StoreTx)

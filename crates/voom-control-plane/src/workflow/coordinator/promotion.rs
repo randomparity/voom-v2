@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
-use voom_store::StorePool;
 
 use same_file::Handle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,9 +15,7 @@ use voom_core::{
 use voom_policy::{PolicyInputSetDraft, TargetRef};
 use voom_store::repo::execution::workflow_summaries::FilePhaseSummary;
 use voom_store::repo::media::artifacts::CommitPlacementState;
-use voom_store::repo::media::identity::{
-    FileLocation, FileLocationAddress, FileLocationRepo, FileVersionRepo,
-};
+use voom_store::repo::media::identity::{FileLocation, FileLocationAddress};
 
 use crate::ControlPlane;
 use crate::artifact::fs::{
@@ -953,11 +950,8 @@ impl ControlPlane {
                 )));
             }
         }
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "promotion: reclaim_intermediate_location",
-        )
-        .await?;
+        let mut tx =
+            begin_write_first(&self.pool, "promotion: reclaim_intermediate_location").await?;
         self.identity
             .retire_file_location_in_tx(&mut tx, location.id, self.clock().now(), location.epoch)
             .await?;
@@ -1191,8 +1185,7 @@ impl ControlPlane {
             .await;
         }
         let (target_storage_root_id, target_relative_locator, _) = target;
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "promotion: promote_artifact").await?;
+        let mut tx = begin_write_first(&self.pool, "promotion: promote_artifact").await?;
         self.identity
             .update_file_location_address_in_tx(
                 &mut tx,

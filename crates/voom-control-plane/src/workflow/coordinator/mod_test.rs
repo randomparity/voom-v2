@@ -18,8 +18,7 @@ use voom_store::repo::execution::workflow_summaries::{
 };
 use voom_store::repo::media::identity::NewFileLocation;
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, MediaSnapshot,
-    MediaSnapshotRepo, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, MediaSnapshot, NewFileVersion, ProducedBy,
 };
 
 use crate::cases::policy::compliance::ComplianceExecutionOptions;
@@ -184,7 +183,7 @@ where
 pub(super) async fn job_state(cp: &crate::ControlPlane, job_id: JobId) -> String {
     sqlx::query_scalar("SELECT state FROM jobs WHERE id = ?")
         .bind(i64::try_from(job_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -408,7 +407,7 @@ pub(super) async fn open_workflow_job(cp: &crate::ControlPlane) -> JobId {
 
 pub(super) async fn latest_job_id(cp: &crate::ControlPlane) -> JobId {
     let id: i64 = sqlx::query_scalar("SELECT MAX(id) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     JobId(u64::try_from(id).unwrap())
@@ -417,7 +416,7 @@ pub(super) async fn latest_job_id(cp: &crate::ControlPlane) -> JobId {
 pub(super) async fn job_ticket_count(cp: &crate::ControlPlane, job_id: JobId) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ?")
         .bind(i64::try_from(job_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -428,7 +427,7 @@ pub(super) async fn job_lease_count(cp: &crate::ControlPlane, job_id: JobId) -> 
          JOIN tickets t ON t.id = l.ticket_id WHERE t.job_id = ?",
     )
     .bind(i64::try_from(job_id.0).unwrap())
-    .fetch_one(&cp.pool)
+    .fetch_one(cp.pool_for_test())
     .await
     .unwrap()
 }
@@ -438,7 +437,7 @@ pub(super) async fn ticket_and_lease_event_count(cp: &crate::ControlPlane) -> i6
         "SELECT COUNT(*) FROM events \
          WHERE subject_type IN ('ticket', 'lease')",
     )
-    .fetch_one(&cp.pool)
+    .fetch_one(cp.pool_for_test())
     .await
     .unwrap()
 }
@@ -452,7 +451,7 @@ pub(super) async fn assert_job_opened_then_failed_with_stale_reason(
          WHERE subject_type = 'job' AND subject_id = ? ORDER BY event_id",
     )
     .bind(i64::try_from(job_id.0).unwrap())
-    .fetch_all(&cp.pool)
+    .fetch_all(cp.pool_for_test())
     .await
     .unwrap();
     assert_eq!(rows.len(), 2);
@@ -463,7 +462,7 @@ pub(super) async fn assert_job_opened_then_failed_with_stale_reason(
 
 pub(super) async fn artifact_count(cp: &crate::ControlPlane) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM artifact_handles")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -506,19 +505,19 @@ pub(super) async fn workflow_effect_counts(
 ) -> (i64, i64, i64) {
     let summaries = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_summaries WHERE job_id = ?")
         .bind(i64::try_from(job_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let phases =
         sqlx::query_scalar("SELECT COUNT(*) FROM workflow_phase_summaries WHERE job_id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     let file_phases =
         sqlx::query_scalar("SELECT COUNT(*) FROM workflow_file_phase_summaries WHERE job_id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     (summaries, phases, file_phases)
@@ -723,23 +722,23 @@ pub(super) fn assert_resume_incomplete(error: &voom_core::VoomError) {
 
 pub(super) async fn durable_resume_counts(cp: &crate::ControlPlane) -> (i64, i64, i64, i64, i64) {
     let jobs = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let events = sqlx::query_scalar("SELECT COUNT(*) FROM events")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let starts = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_file_run_starts")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let history = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_file_run_history")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let phases = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_file_phase_summaries")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     (jobs, events, starts, history, phases)
@@ -1405,7 +1404,7 @@ async fn branch_promotion_rejects_ordered_outputs_without_commit_evidence() {
     )
     .bind(T0.format(&Iso8601::DEFAULT).unwrap())
     .bind(i64::try_from(ticket.id.0).unwrap())
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
     let rows = vec![

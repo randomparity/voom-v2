@@ -1,6 +1,14 @@
 use super::*;
 use voom_core::ErrorCode;
 
+impl ControlPlane {
+    /// Raw pool for SQL fixtures in sibling test files.
+    #[must_use]
+    pub(crate) fn pool_for_test(&self) -> &sqlx::SqlitePool {
+        self.pool.as_raw()
+    }
+}
+
 fn fresh_url() -> (voom_test_support::TempDatabase, String) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let url = format!("sqlite://{}", tmp.path().display());

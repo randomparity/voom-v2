@@ -180,7 +180,7 @@ async fn cp_with_manual_clock(
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(now));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock,
         Arc::new(Mutex::new(FrozenRng::new(u32::MAX))),
     )

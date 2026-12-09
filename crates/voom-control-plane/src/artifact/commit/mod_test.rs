@@ -11,14 +11,13 @@ use voom_core::{
     StorageRootId, VoomError, rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitState, ArtifactLocationKind, CommitPlacementState,
     NewArtifactCommitRecord, NewArtifactLocation,
 };
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, LocationProof,
-    NewFileLocation, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, LocationProof, NewFileLocation, NewFileVersion, ProducedBy,
 };
 
 use crate::ControlPlane;
@@ -2378,7 +2377,7 @@ async fn fixture() -> (
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -3278,7 +3277,7 @@ async fn abort_commit_rejects_a_retired_predecessor_substituted_for_live_staging
         cp.clock().now(),
     ));
     let cp = ControlPlane::open_with_pool_and_rng(
-        cp.pool_for_test().clone(),
+        cp.pool.clone(),
         clock,
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )

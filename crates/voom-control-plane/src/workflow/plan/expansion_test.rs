@@ -671,7 +671,7 @@ async fn transform_children_declare_their_read_on_the_staged_output_root() {
     sqlx::query("UPDATE library_roots SET default_backup_root_id = ? WHERE id = ?")
         .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
         .bind(i64::try_from(staging.0).unwrap())
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let transform = fixture
@@ -872,7 +872,7 @@ impl WorkflowExpansionFixture {
         let url = format!("sqlite://{}", tmp.path().display());
         let _ = voom_store::init(&url).await.unwrap();
         let pool = voom_store::connect(&url).await.unwrap();
-        let cp = ControlPlane::open_with_pool(pool, Arc::new(SystemClock))
+        let cp = ControlPlane::open_with_pool(pool.into(), Arc::new(SystemClock))
             .await
             .unwrap();
         let now = T0;
@@ -1117,7 +1117,7 @@ impl WorkflowExpansionFixture {
     async fn point_default_staging_at_self(&self) {
         sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
             .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
     }
@@ -1140,14 +1140,14 @@ impl WorkflowExpansionFixture {
               updated_at FROM library_roots WHERE id = ?",
         )
         .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-        .execute(&self.cp.pool)
+        .execute(self.cp.pool_for_test())
         .await
         .unwrap();
         sqlx::query(&format!(
             "UPDATE library_roots SET {column} = 9000002 WHERE id = ?"
         ))
         .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-        .execute(&self.cp.pool)
+        .execute(self.cp.pool_for_test())
         .await
         .unwrap();
         StorageRootId(9_000_002)
@@ -1156,7 +1156,7 @@ impl WorkflowExpansionFixture {
     async fn point_default_backup_at_self(&self) {
         sqlx::query("UPDATE library_roots SET default_backup_root_id = id WHERE id = ?")
             .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
     }
@@ -1184,7 +1184,7 @@ impl WorkflowExpansionFixture {
     async fn assert_ticket_count(&self, expected: i64) {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ?")
             .bind(i64::try_from(self.job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap();
         assert_eq!(count, expected);
@@ -1197,7 +1197,7 @@ impl WorkflowExpansionFixture {
              WHERE t.job_id = ?",
         )
         .bind(i64::try_from(self.job_id.0).unwrap())
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap();
         assert_eq!(count, expected);
@@ -1231,7 +1231,7 @@ async fn set_ticket_succeeded(
     .bind(serde_json::to_string(&result).unwrap())
     .bind(format_time(now))
     .bind(i64::try_from(ticket_id.0).unwrap())
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
 }
@@ -1252,7 +1252,7 @@ async fn find_ticket(
     .bind(i64::try_from(job_id.0).unwrap())
     .bind(node_id)
     .bind(branch_id)
-    .fetch_optional(&cp.pool)
+    .fetch_optional(cp.pool_for_test())
     .await
     .unwrap();
     let (id,) = row?;

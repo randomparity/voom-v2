@@ -1,12 +1,11 @@
 use time::{Duration, OffsetDateTime};
 use voom_events::payload::AssetBundleMemberRemovedPayload;
 use voom_events::{Event, EventKind};
-use voom_store::StorePool;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::bundles::{BundleMemberRole, NewAssetBundle};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileVersionRepo, IngestOutcome, MediaWorkKind, NewFileVersion, NewMediaVariant,
-    NewMediaWork, ProducedBy,
+    DiscoveredFile, IngestOutcome, MediaWorkKind, NewFileVersion, NewMediaVariant, NewMediaWork,
+    ProducedBy,
 };
 
 use crate::cases::{commit_tx, count, cp};
@@ -219,16 +218,13 @@ async fn primary_bundle_for_exact_active_version_creates_once_and_reuses_without
     let (cp, _tmp) = cp().await;
     let (_, version_id) = discovered_source(&cp).await;
     let event_id_before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(event_id), 0) FROM events")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
 
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "bundles_test: resolve_or_create_primary_bundle",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "bundles_test: resolve_or_create_primary_bundle")
+        .await
+        .unwrap();
     let created = cp
         .resolve_or_create_primary_bundle_in_tx(
             &mut tx,
@@ -247,7 +243,7 @@ async fn primary_bundle_for_exact_active_version_creates_once_and_reuses_without
     let kinds: Vec<String> =
         sqlx::query_scalar("SELECT kind FROM events WHERE event_id > ? ORDER BY event_id ASC")
             .bind(event_id_before)
-            .fetch_all(&cp.pool)
+            .fetch_all(cp.pool_for_test())
             .await
             .unwrap();
     assert_eq!(
@@ -261,15 +257,12 @@ async fn primary_bundle_for_exact_active_version_creates_once_and_reuses_without
     );
 
     let event_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "bundles_test: resolve_or_create_primary_bundle",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "bundles_test: resolve_or_create_primary_bundle")
+        .await
+        .unwrap();
     let reused = cp
         .resolve_or_create_primary_bundle_in_tx(
             &mut tx,
@@ -284,7 +277,7 @@ async fn primary_bundle_for_exact_active_version_creates_once_and_reuses_without
     assert!(!reused.created);
     assert_eq!(reused.bundle_id, created.bundle_id);
     let event_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(event_count_after, event_count_before);
@@ -307,12 +300,9 @@ async fn primary_bundle_rejects_superseded_exact_version_without_rows_or_events(
         .unwrap();
     let before = durable_primary_bundle_counts(&cp).await;
 
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "bundles_test: resolve_or_create_primary_bundle",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "bundles_test: resolve_or_create_primary_bundle")
+        .await
+        .unwrap();
     let error = cp
         .resolve_or_create_primary_bundle_in_tx(
             &mut tx,
@@ -366,12 +356,9 @@ async fn primary_bundle_rejects_existing_non_primary_membership_without_rows_or_
         .unwrap();
     let before = durable_primary_bundle_counts(&cp).await;
 
-    let mut tx = begin_read_then_write(
-        &StorePool::wrap(&cp.pool),
-        "bundles_test: resolve_or_create_primary_bundle",
-    )
-    .await
-    .unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "bundles_test: resolve_or_create_primary_bundle")
+        .await
+        .unwrap();
     let error = cp
         .resolve_or_create_primary_bundle_in_tx(
             &mut tx,
@@ -433,7 +420,7 @@ async fn durable_primary_bundle_counts(cp: &crate::ControlPlane) -> [i64; 5] {
     .enumerate()
     {
         counts[index] = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     }

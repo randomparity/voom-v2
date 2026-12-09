@@ -3,7 +3,7 @@ use super::*;
 use time::OffsetDateTime;
 use voom_core::{JobId, VoomError};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::jobs::JobState;
 
 use crate::cases::{count, cp};
@@ -151,7 +151,7 @@ async fn fail_job_rejects_blank_reasons_without_durable_changes() {
 #[tokio::test]
 async fn fail_job_validates_blank_reason_before_database_access() {
     let (cp, _tmp) = cp().await;
-    cp.pool.close().await;
+    cp.pool_for_test().close().await;
 
     let err = cp
         .fail_job(JobId(1), "  \n".to_owned(), OffsetDateTime::UNIX_EPOCH)
@@ -267,7 +267,7 @@ async fn cancel_job_rolls_back_when_event_append_fails() {
         .await
         .unwrap();
     sqlx::query("ALTER TABLE events RENAME TO unavailable_events")
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -282,7 +282,7 @@ async fn cancel_job_rolls_back_when_event_append_fails() {
 
     assert!(matches!(err, VoomError::Database { .. }), "got: {err:?}");
     sqlx::query("ALTER TABLE unavailable_events RENAME TO events")
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
     let stored = cp.get_job(job.id.0).await.unwrap().unwrap();

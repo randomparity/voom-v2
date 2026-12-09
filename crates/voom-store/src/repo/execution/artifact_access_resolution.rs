@@ -4,8 +4,10 @@
 //! against persisted storage state. It proves one common configured owner for
 //! a ticket's declared artifact access using stable IDs and epochs only.
 
-use sqlx::{Executor, Row, Sqlite};
+use sqlx::Row;
 use voom_core::ids::{ArtifactHandleId, FileLocationId, StorageRootId};
+
+use crate::{StoreConn, StorePool};
 
 /// Result of resolving a ticket's artifact access declaration.
 ///
@@ -186,13 +188,10 @@ impl From<sqlx::Error> for AccessResolutionError {
 /// Resolve a storage root by ID.
 ///
 /// Returns the root's owner, state, and epoch, or an error if not found or invalid.
-pub async fn resolve_storage_root<'e, E>(
-    executor: E,
+pub async fn resolve_storage_root(
+    conn: &mut StoreConn<'_>,
     storage_root_id: StorageRootId,
-) -> Result<ResolvedRoot, AccessResolutionError>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
+) -> Result<ResolvedRoot, AccessResolutionError> {
     let row = sqlx::query(
         r"
         SELECT id, owner_node_id, state, root_epoch
@@ -203,7 +202,7 @@ where
     .bind(i64::try_from(storage_root_id.0).map_err(|_| {
         AccessResolutionError::DatabaseError("storage_root_id overflow".to_string())
     })?)
-    .fetch_optional(executor)
+    .fetch_optional(conn.raw_conn())
     .await?
     .ok_or(AccessResolutionError::StorageRootNotFound { storage_root_id })?;
 
@@ -256,19 +255,16 @@ const RESOLVE_LOCATION_SELECT: &str = r"
 ///
 /// Returns the location's storage root, owner, and state, or an error if not found
 /// or if the `storage_root_id` does not match the declared root.
-pub async fn resolve_file_location<'e, E>(
-    executor: E,
+pub async fn resolve_file_location(
+    conn: &mut StoreConn<'_>,
     file_location_id: FileLocationId,
     declared_storage_root_id: StorageRootId,
-) -> Result<ResolvedLocation, AccessResolutionError>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
+) -> Result<ResolvedLocation, AccessResolutionError> {
     let row = sqlx::query(&format!("{RESOLVE_LOCATION_SELECT} WHERE fl.id = ?1"))
         .bind(i64::try_from(file_location_id.0).map_err(|_| {
             AccessResolutionError::DatabaseError("file_location_id overflow".to_string())
         })?)
-        .fetch_optional(executor)
+        .fetch_optional(conn.raw_conn())
         .await?;
     resolved_location_from_row(row.as_ref(), file_location_id, declared_storage_root_id)
 }
@@ -276,13 +272,10 @@ where
 /// [`resolve_file_location`] for many `(location, declared root)` pairs in one
 /// statement. The outer error is a database failure; each element carries its
 /// own pair's resolution, in request order.
-pub async fn resolve_file_locations<'e, E>(
-    executor: E,
+pub async fn resolve_file_locations(
+    pool: &StorePool,
     requests: &[(FileLocationId, StorageRootId)],
-) -> Result<Vec<Result<ResolvedLocation, AccessResolutionError>>, AccessResolutionError>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
+) -> Result<Vec<Result<ResolvedLocation, AccessResolutionError>>, AccessResolutionError> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -301,7 +294,7 @@ where
         "{RESOLVE_LOCATION_SELECT} WHERE fl.id IN (SELECT value FROM json_each(?1))"
     ))
     .bind(ids)
-    .fetch_all(executor)
+    .fetch_all(pool.raw_pool())
     .await?;
     let mut by_id = std::collections::HashMap::with_capacity(rows.len());
     for row in &rows {
@@ -408,13 +401,10 @@ fn resolved_location_from_row(
 }
 
 /// Resolve the active incarnation for a given owner node.
-pub async fn resolve_active_incarnation<'e, E>(
-    executor: E,
+pub async fn resolve_active_incarnation(
+    conn: &mut StoreConn<'_>,
     owner_node_id: i64,
-) -> Result<String, AccessResolutionError>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
+) -> Result<String, AccessResolutionError> {
     let row = sqlx::query(
         r"
         SELECT incarnation_id
@@ -425,7 +415,7 @@ where
         ",
     )
     .bind(owner_node_id)
-    .fetch_optional(executor)
+    .fetch_optional(conn.raw_conn())
     .await?
     .ok_or(AccessResolutionError::NoActiveIncarnation { owner_node_id })?;
 

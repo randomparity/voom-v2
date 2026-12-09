@@ -76,14 +76,14 @@ async fn bundled_kinds_record_exact_operation_capabilities_and_grants() {
             "SELECT operation FROM worker_capabilities WHERE worker_id = ? ORDER BY id",
         )
         .bind(i64::try_from(worker.id.0).unwrap())
-        .fetch_all(&cp.pool)
+        .fetch_all(cp.pool_for_test())
         .await
         .unwrap();
         let (can_execute, max_parallel): (String, String) = sqlx::query_as(
             "SELECT can_execute, max_parallel FROM worker_grants WHERE worker_id = ?",
         )
         .bind(i64::try_from(worker.id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
         let can_execute: serde_json::Value = serde_json::from_str(&can_execute).unwrap();
@@ -372,7 +372,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     let granted: String =
         sqlx::query_scalar("SELECT max_parallel FROM worker_grants WHERE worker_id = ?")
             .bind(i64::try_from(worker.id.0).unwrap())
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     let granted: serde_json::Value = serde_json::from_str(&granted).unwrap();

@@ -53,7 +53,7 @@ async fn create_and_add_policy_versions_use_control_plane_clock() {
     let pool = voom_store::connect(&url).await.unwrap();
     let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(42);
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         Arc::new(FrozenClock::new(now)),
         Arc::new(Mutex::new(FrozenRng::new(u32::MAX))),
     )

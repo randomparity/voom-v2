@@ -4,13 +4,9 @@ use voom_policy::{
     MediaSnapshotInput, PolicyInputSetDraft, PolicyInputSourceKind, TargetRef,
     ValidatedPolicyInputSetDraft,
 };
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::{
-    media::identity::{
-        FileLocationAddress, FileLocationRepo, FileVersion, FileVersionRepo,
-        MediaSnapshotFileVersionQuery, MediaSnapshotRepo,
-    },
+    media::identity::{FileLocationAddress, FileVersion, MediaSnapshotFileVersionQuery},
     policy::policy_inputs::{PolicyInputSet, PolicyInputSetSummary},
 };
 
@@ -98,11 +94,8 @@ impl ControlPlane {
                 .iter()
                 .filter_map(|snapshot| snapshot.existing_media_snapshot_id),
         )?;
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "policy_inputs: persist_policy_input_set",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "policy_inputs: persist_policy_input_set").await?;
         let snapshot_versions: HashMap<MediaSnapshotId, FileVersionId> = self
             .identity
             .get_media_snapshot_file_versions_in_tx(&mut tx, &query)
@@ -143,7 +136,7 @@ impl ControlPlane {
         input: PolicyInputFromScanInput,
     ) -> Result<PolicyInputFromScanResult, VoomError> {
         let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
+            &self.pool,
             "policy_inputs: create_policy_input_set_from_scan",
         )
         .await?;

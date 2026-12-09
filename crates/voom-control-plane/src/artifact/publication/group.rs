@@ -14,7 +14,7 @@ use voom_store::repo::media::audio_extract_operations::{
     SqliteAudioExtractOperationRepo,
 };
 use voom_store::repo::media::bundles::{BundleMemberRole, NewBundleMember};
-use voom_store::repo::media::identity::{FileLocationRepo, NewMediaSnapshot};
+use voom_store::repo::media::identity::NewMediaSnapshot;
 use voom_worker_protocol::{CommitGroupCompleteOutcome, CommitGroupResult, OwnerProbeEvidence};
 
 use crate::ControlPlane;

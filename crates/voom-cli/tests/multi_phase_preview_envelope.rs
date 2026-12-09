@@ -108,7 +108,7 @@ async fn seed_combined() -> Seeded {
     voom_store::test_support::seed_test_storage_root(&pool)
         .await
         .unwrap();
-    let cp = ControlPlane::open_with_pool(pool, std::sync::Arc::new(voom_core::SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), std::sync::Arc::new(voom_core::SystemClock))
         .await
         .unwrap();
 

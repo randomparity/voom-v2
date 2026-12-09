@@ -15,7 +15,7 @@ use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, FilePhaseSummary, FileRunHistory, FileRunStart, NewFileRunHistory,
     NewFileRunStart,
 };
-use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo, FileVersionRepo};
+use voom_store::repo::media::identity::FileLocationAddress;
 
 use crate::ControlPlane;
 use crate::workflow::coordinator::PhaseFile;

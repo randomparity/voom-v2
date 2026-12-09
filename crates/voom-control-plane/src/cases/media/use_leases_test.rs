@@ -1,7 +1,7 @@
 use time::{Duration, OffsetDateTime};
 use voom_core::VoomError;
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::identity::{NewFileLocation, NewFileVersion, ProducedBy};
 use voom_store::repo::media::use_leases::{
     BlockingMode, IssuerKind, LeaseScope, NewUseLease, UseLeaseKind, UseLeaseReleaseReason,

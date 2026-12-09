@@ -3,14 +3,12 @@
 //! children share.
 
 use std::collections::HashSet;
-use voom_store::StorePool;
 
 use serde_json::Value;
 use time::OffsetDateTime;
 use voom_core::OperationKind;
 use voom_core::{JobId, TicketOperation, VoomError, WORKFLOW_OPERATION_NAMESPACE};
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
-use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo};
 
 use crate::cases::commit_tx;
 use crate::operation_source::{require_live_rooted, select_location};
@@ -66,7 +64,7 @@ impl WorkflowExecutor {
         // promoter commits. A WAL reader that does not wait for it passes on
         // the pre-promotion snapshot and dispatches a superseded run.
         let mut guard_tx = begin_serialized_read(
-            &StorePool::wrap(&self.control_plane.pool),
+            &self.control_plane.pool,
             "tickets: create_guarded_root_tickets",
         )
         .await?;
@@ -87,7 +85,7 @@ impl WorkflowExecutor {
         }
 
         let mut tx = begin_write_first(
-            &StorePool::wrap(&self.control_plane.pool),
+            &self.control_plane.pool,
             "tickets: create_guarded_root_tickets",
         )
         .await?;

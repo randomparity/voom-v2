@@ -74,7 +74,7 @@ pub(crate) async fn cp_with_statement_events() -> (
         .await
         .unwrap();
     let cp = crate::ControlPlane::new_unchecked(
-        pool,
+        pool.into(),
         Arc::new(voom_core::SystemClock),
         Arc::new(std::sync::Mutex::new(
             voom_core::rng_test_support::FrozenRng::new(u32::MAX),

@@ -23,7 +23,7 @@ use voom_store::repo::execution::leases::NewLease;
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 use voom_store::repo::execution::workers::{NewCapability, NewGrant};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileAssetRepo, FileVersionRepo, IngestOutcome, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, NewFileVersion, ProducedBy,
 };
 use voom_worker_protocol::{
     ClientHandle, DispatchStream, HandshakeResponse, NdjsonReader, OperationKind, OperationRequest,
@@ -73,7 +73,7 @@ async fn offset_eligibility_executor_waits_and_dispatches_at_the_deadline() {
         "UPDATE tickets SET next_eligible_at = '1969-12-31T21:00:00.000000001-03:00' WHERE id = ?",
     )
     .bind(i64::try_from(ticket.id.0).unwrap())
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     let invocation = RunInvocation {
@@ -169,7 +169,7 @@ async fn fail_job_reports_transition_failure_without_claiming_durable_failure() 
          BEFORE INSERT ON events WHEN NEW.kind = 'job.failed' \
          BEGIN SELECT RAISE(ABORT, 'reject job.failed'); END",
     )
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -184,7 +184,7 @@ async fn fail_job_reports_transition_failure_without_claiming_durable_failure() 
         .await;
 
     sqlx::query("DROP TRIGGER reject_job_failed_event")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(!error.job_failed);
@@ -216,11 +216,11 @@ async fn fail_job_preserves_transition_and_refresh_failures_in_order() {
          BEFORE INSERT ON events WHEN NEW.kind = 'job.failed' \
          BEGIN SELECT RAISE(ABORT, 'reject job.failed'); END",
     )
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     sqlx::query("ALTER TABLE leases RENAME TO unavailable_leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -235,11 +235,11 @@ async fn fail_job_preserves_transition_and_refresh_failures_in_order() {
         .await;
 
     sqlx::query("ALTER TABLE unavailable_leases RENAME TO leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     sqlx::query("DROP TRIGGER reject_job_failed_event")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(!error.job_failed);
@@ -267,7 +267,7 @@ async fn fail_job_preserves_original_when_refresh_fails_after_durable_transition
     let fixture = ExecutorFixture::without_workers(0).await;
     let job_id = fixture.open_workflow_job().await;
     sqlx::query("ALTER TABLE leases RENAME TO unavailable_leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -282,7 +282,7 @@ async fn fail_job_preserves_original_when_refresh_fails_after_durable_transition
         .await;
 
     sqlx::query("ALTER TABLE unavailable_leases RENAME TO leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(error.job_failed);
@@ -388,7 +388,7 @@ async fn isolated_failure_refresh_error_is_fatal_and_preserves_ticket_diagnostic
     let fixture = ExecutorFixture::without_workers(0).await;
     let job_id = fixture.open_workflow_job().await;
     sqlx::query("ALTER TABLE leases RENAME TO unavailable_leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -403,7 +403,7 @@ async fn isolated_failure_refresh_error_is_fatal_and_preserves_ticket_diagnostic
         .await;
 
     sqlx::query("ALTER TABLE unavailable_leases RENAME TO leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(!error.job_failed);
@@ -1194,7 +1194,7 @@ async fn cancellation_between_selection_and_record_preserves_ticket_history() {
 async fn ticket_of_kind(fixture: &ExecutorFixture, operation: OperationKind) -> Ticket {
     let id: i64 = sqlx::query_scalar("SELECT id FROM tickets WHERE kind = ?")
         .bind(workflow_ticket_op(operation).as_str())
-        .fetch_one(&fixture.cp.pool)
+        .fetch_one(fixture.cp.pool_for_test())
         .await
         .unwrap();
     fixture
@@ -1211,7 +1211,7 @@ async fn ticket_event_kinds(fixture: &ExecutorFixture, ticket_id: TicketId) -> V
         "SELECT kind FROM events WHERE subject_type = 'ticket' AND subject_id = ? ORDER BY event_id",
     )
     .bind(i64::try_from(ticket_id.0).unwrap())
-    .fetch_all(&fixture.cp.pool)
+    .fetch_all(fixture.cp.pool_for_test())
     .await
     .unwrap()
 }
@@ -1754,7 +1754,7 @@ async fn join_cleanup_database_failure_preserves_source_and_operation_count() {
         .spawn(async { std::future::pending::<DispatchOutcome>().await });
     state.active_identities.insert(handle.id(), identity);
     state.active.abort_all();
-    fixture.cp.pool.close().await;
+    fixture.cp.pool_for_test().close().await;
 
     state.drain_active(&executor, &invocation).await;
 
@@ -1852,7 +1852,7 @@ async fn run_invocation(
 async fn ticket_lease_count(fixture: &ExecutorFixture, ticket_id: TicketId) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE ticket_id = ?")
         .bind(i64::try_from(ticket_id.0).unwrap())
-        .fetch_one(&fixture.cp.pool)
+        .fetch_one(fixture.cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -1860,7 +1860,7 @@ async fn ticket_lease_count(fixture: &ExecutorFixture, ticket_id: TicketId) -> i
 async fn policy_node_ticket_state(fixture: &ExecutorFixture, node_id: &str) -> Option<String> {
     sqlx::query_scalar("SELECT state FROM tickets WHERE json_extract(payload, '$.node_id') = ?")
         .bind(node_id)
-        .fetch_optional(&fixture.cp.pool)
+        .fetch_optional(fixture.cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -2127,7 +2127,7 @@ async fn undecodable_ready_ticket_with_concluded_lease_is_fatal() {
     )
     .bind(i64::try_from(bad.id.0).unwrap())
     .bind(i64::try_from(worker.0).unwrap())
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
 
@@ -2157,13 +2157,13 @@ async fn failed_undecodable_ticket_of_another_class_is_internal() {
         .await;
     sqlx::query("UPDATE tickets SET state = 'failed' WHERE id = ?")
         .bind(i64::try_from(bad.id.0).unwrap())
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
-    let mut tx = voom_store::test_support::begin_test_tx(&fixture.cp.pool)
+    let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
         .await
         .unwrap();
-    voom_store::repo::audit::events::EventRepo::append_in_tx(
+    voom_store::repo::audit::events::SqliteEventRepo::append_in_tx(
         &fixture.cp.events,
         &mut tx,
         voom_events::EventEnvelope {
@@ -2231,9 +2231,10 @@ async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
         .unwrap();
     let job_id = fixture.open_workflow_job().await;
     // Hold the write lock so the call under test contends.
-    let mut promoter = voom_store::test_support::begin_test_immediate_tx(&fixture.cp.pool)
-        .await
-        .unwrap();
+    let mut promoter =
+        voom_store::test_support::begin_test_immediate_tx(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
     let current = fixture
         .cp
         .identity
@@ -2334,7 +2335,7 @@ async fn malformed_failure_event_payload_reports_event_id() {
     .bind("ticket")
     .bind(i64::try_from(ticket_id.0).unwrap())
     .bind(json!({"reason": "missing class"}).to_string())
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
@@ -3021,7 +3022,7 @@ async fn seed_terminally_ineligible_worker(
         TerminalWorkerIneligibility::Stale => {
             sqlx::query("UPDATE workers SET status = 'stale' WHERE id = ?")
                 .bind(i64::try_from(worker.id.0).unwrap())
-                .execute(&fixture.cp.pool)
+                .execute(fixture.cp.pool_for_test())
                 .await
                 .unwrap();
         }
@@ -3141,7 +3142,7 @@ impl ExecutorFixture {
         let pool_for_seed = pool.clone();
         let clock = Arc::new(ManualClock::new(T0));
         let cp = crate::ControlPlane::open_with_pool_and_rng(
-            pool,
+            pool.into(),
             clock.clone(),
             Arc::new(Mutex::new(FrozenRng::new(0))),
         )
@@ -3259,7 +3260,7 @@ impl ExecutorFixture {
     async fn second_control_plane(&self) -> crate::ControlPlane {
         let pool = voom_store::connect(&self.database_url).await.unwrap();
         crate::ControlPlane::open_with_pool_and_rng(
-            pool,
+            pool.into(),
             self.clock.clone(),
             Arc::new(Mutex::new(FrozenRng::new(0))),
         )
@@ -3323,7 +3324,7 @@ impl ExecutorFixture {
              WHERE kind LIKE 'synthetic.workflow.operation.%' AND state = 'ready' \
              ORDER BY id ASC LIMIT 1",
         )
-        .fetch_optional(&self.cp.pool)
+        .fetch_optional(self.cp.pool_for_test())
         .await
         .unwrap();
         self.workflow_ticket_by_id(id).await
@@ -3335,7 +3336,7 @@ impl ExecutorFixture {
              WHERE kind LIKE 'synthetic.workflow.operation.%' \
              ORDER BY id ASC LIMIT 1",
         )
-        .fetch_optional(&self.cp.pool)
+        .fetch_optional(self.cp.pool_for_test())
         .await
         .unwrap();
         self.workflow_ticket_by_id(id).await
@@ -3357,7 +3358,7 @@ impl ExecutorFixture {
         )
         .bind(i64::try_from(ticket_id.0).unwrap())
         .bind(kind)
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap()
     }
@@ -3404,7 +3405,7 @@ impl ExecutorFixture {
 
     async fn lease_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM leases")
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3412,7 +3413,7 @@ impl ExecutorFixture {
     async fn ticket_count_for_job(&self, job_id: JobId) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3423,7 +3424,7 @@ impl ExecutorFixture {
              WHERE subject_type = 'ticket' \
                AND kind IN ('ticket.created', 'ticket.ready')",
         )
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap()
     }
@@ -3475,14 +3476,14 @@ impl ExecutorFixture {
 
     async fn held_lease_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE state = 'held'")
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
 
     async fn ticket_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets")
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3490,7 +3491,7 @@ impl ExecutorFixture {
     async fn job_state(&self, job_id: JobId) -> String {
         sqlx::query_scalar("SELECT state FROM jobs WHERE id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3498,7 +3499,7 @@ impl ExecutorFixture {
     async fn job_state_and_epoch(&self, job_id: JobId) -> (String, i64) {
         sqlx::query_as("SELECT state, epoch FROM jobs WHERE id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3509,7 +3510,7 @@ impl ExecutorFixture {
              WHERE job_id = ? AND state IN ('pending', 'ready', 'leased')",
         )
         .bind(i64::try_from(job_id.0).unwrap())
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap()
     }
@@ -3517,7 +3518,7 @@ impl ExecutorFixture {
     async fn leased_ticket_count(&self, job_id: JobId) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ? AND state = 'leased'")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3538,7 +3539,7 @@ impl ExecutorFixture {
         let (acquired_at, last_heartbeat_at): (String, String) =
             sqlx::query_as("SELECT acquired_at, last_heartbeat_at FROM leases WHERE id = ?")
                 .bind(i64::try_from(lease_id.0).unwrap())
-                .fetch_one(&self.cp.pool)
+                .fetch_one(self.cp.pool_for_test())
                 .await
                 .unwrap();
         (
@@ -3653,7 +3654,7 @@ impl ExecutorFixture {
         sqlx::query("UPDATE tickets SET payload = ? WHERE id = ?")
             .bind(malformed.to_string())
             .bind(i64::try_from(ticket.id.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
         self.cp.tickets.get(ticket.id).await.unwrap().unwrap()
@@ -3722,7 +3723,7 @@ impl ExecutorFixture {
     async fn other_job_ready_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ? AND state = 'ready'")
             .bind(i64::try_from(self.other_job_id.unwrap().0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3733,7 +3734,7 @@ impl ExecutorFixture {
              WHERE kind = 'ticket.failed_terminal' \
              ORDER BY event_id ASC LIMIT 1",
         )
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap();
         serde_json::from_str::<Value>(&payload).unwrap()["class"]
@@ -3793,7 +3794,7 @@ impl ExecutorFixture {
         let result = sqlx::query("UPDATE file_locations SET retired_at = ? WHERE id = ?")
             .bind("1970-01-01T00:00:00Z")
             .bind(i64::try_from(source_location_id.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
         assert_eq!(result.rows_affected(), 1);
@@ -3852,7 +3853,7 @@ impl ExecutorFixture {
     async fn seed_default_staging_root(&self) {
         sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
             .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
     }
@@ -3881,7 +3882,7 @@ impl ExecutorFixture {
     async fn event_count(&self, kind: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = ?")
             .bind(kind)
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3889,7 +3890,7 @@ impl ExecutorFixture {
     async fn ticket_state(&self, ticket_id: voom_core::TicketId) -> String {
         sqlx::query_scalar("SELECT state FROM tickets WHERE id = ?")
             .bind(i64::try_from(ticket_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -4400,7 +4401,7 @@ async fn expand_successful_ticket_join_node_waits_for_all_parents() {
         "SELECT COUNT(*) FROM tickets WHERE json_extract(payload, '$.node_id') = ?",
     )
     .bind("policy-node_d")
-    .fetch_one(&fixture.cp.pool)
+    .fetch_one(fixture.cp.pool_for_test())
     .await
     .unwrap();
     assert_eq!(ticket_total, 1);
@@ -4843,7 +4844,7 @@ async fn owner_node_success_settled_after_a_failure_conclusion_is_counted_not_ex
         "SELECT COUNT(*) FROM tickets WHERE json_extract(payload, '$.node_id') = ?",
     )
     .bind("policy-node_remux_child")
-    .fetch_one(&fixture.cp.pool)
+    .fetch_one(fixture.cp.pool_for_test())
     .await
     .unwrap();
     assert_eq!(
@@ -4872,7 +4873,7 @@ async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_
     // at itself so the planned output resolves.
     sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
         .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
 

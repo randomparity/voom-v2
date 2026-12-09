@@ -10,7 +10,6 @@
 use voom_core::{OperationKind, PolicyInputSetId, PolicyVersionId, VoomError};
 use voom_events::{Event, SubjectType, payload::IssueLifecyclePayload};
 use voom_plan::{ExecutionPlan, PlanOperationKind};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::issues::{
     PolicyIssueDraft, PolicyIssueMutation, PolicyIssueMutationKind, PolicyIssueStatus,
@@ -257,11 +256,8 @@ impl ControlPlane {
             .await?;
         let dedupe_key = safety_blocked_dedupe_key(slug, policy_version_id, input_set_id);
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "safety_gate: enforce_safety_policy",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "safety_gate: enforce_safety_policy").await?;
         if blocks.is_empty() {
             self.resolve_safety_issue(&mut tx, &dedupe_key, policy_version_id, now)
                 .await?;

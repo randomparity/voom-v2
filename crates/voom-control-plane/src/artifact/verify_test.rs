@@ -9,7 +9,7 @@ use voom_core::{
     ArtifactHandleId, ErrorCode, FailureClass, FileVersionId, WorkerId, rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::artifacts::{ArtifactVerificationStatus, NewArtifactLocation};
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_worker_protocol::{
@@ -483,7 +483,7 @@ async fn fixture() -> (
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )

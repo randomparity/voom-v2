@@ -20,7 +20,7 @@ async fn publish(
     session: ScanSessionId,
 ) -> Result<PublicationSummary, VoomError> {
     stage_session(cp, session, u64::try_from(observations.len()).unwrap_or(1)).await;
-    let mut tx = voom_store::test_support::begin_test_tx(&cp.pool)
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
         .await
         .unwrap();
     // The publication input loader reads persisted rows, so stage them first.
@@ -471,7 +471,7 @@ async fn cp_with_manual_clock(
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(now));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock,
         Arc::new(Mutex::new(FrozenRng::new(u32::MAX))),
     )

@@ -2820,7 +2820,7 @@ async fn cp_at(now: OffsetDateTime) -> (crate::ControlPlane, voom_test_support::
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(FrozenClock::new(now)),
         std::sync::Arc::new(std::sync::Mutex::new(
             voom_core::rng_test_support::FrozenRng::new(0x0808_0808),

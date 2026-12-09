@@ -1,6 +1,6 @@
 //! Worker-lifecycle use cases. Each method opens a transaction, calls the
 //! `SqliteWorkerRepo` `_in_tx` form, emits the matching event via
-//! `EventRepo::append_in_tx`, then commits.
+//! `SqliteEventRepo::append_in_tx`, then commits.
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value as JsonValue;
@@ -12,7 +12,6 @@ use voom_events::payload::{
     WorkerRegisteredPayload, WorkerRetiredPayload,
 };
 use voom_events::{Event, SubjectType};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::execution::nodes::NodeStatus;
 use voom_store::repo::execution::workers::{
@@ -99,8 +98,7 @@ impl ControlPlane {
     pub async fn register_worker(&self, input: RegisterWorkerInput) -> Result<Worker, VoomError> {
         reject_reserved_provider(&input.name)?;
         let registered_at = self.clock().now();
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "registry: register_worker").await?;
+        let mut tx = begin_write_first(&self.pool, "registry: register_worker").await?;
         let worker = self
             .register_worker_with_event_in_tx(
                 &mut tx,
@@ -122,11 +120,7 @@ impl ControlPlane {
         input: NewWorker,
     ) -> Result<Worker, VoomError> {
         validate_supervisor_worker(&input)?;
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "registry: register_supervisor_worker",
-        )
-        .await?;
+        let mut tx = begin_write_first(&self.pool, "registry: register_supervisor_worker").await?;
         let worker = self
             .register_worker_with_event_in_tx(&mut tx, input)
             .await?;
@@ -177,11 +171,8 @@ impl ControlPlane {
     ) -> Result<Worker, VoomError> {
         reject_reserved_provider(&input.name)?;
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "registry: register_worker_for_node",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&self.pool, "registry: register_worker_for_node").await?;
         let auth = self
             .nodes
             .auth_record_in_tx(&mut tx, input.node_id)
@@ -364,8 +355,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `SqliteWorkerRepo::record_capability_in_tx` and event-append errors.
     pub async fn record_capability(&self, input: NewCapability) -> Result<Capability, VoomError> {
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "registry: record_capability").await?;
+        let mut tx = begin_write_first(&self.pool, "registry: record_capability").await?;
         let worker_id = input.worker_id;
         let operation = input.operation.clone();
         let cap = self.workers.record_capability_in_tx(&mut tx, input).await?;
@@ -391,8 +381,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `SqliteWorkerRepo::record_grant_in_tx` and event-append errors.
     pub async fn record_grant(&self, input: NewGrant) -> Result<Grant, VoomError> {
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "registry: record_grant").await?;
+        let mut tx = begin_write_first(&self.pool, "registry: record_grant").await?;
         let worker_id = input.worker_id;
         let grant = self.workers.record_grant_in_tx(&mut tx, input).await?;
         append_event(
@@ -421,8 +410,7 @@ impl ControlPlane {
         expected_epoch: u64,
         now: OffsetDateTime,
     ) -> Result<Worker, VoomError> {
-        let mut tx =
-            begin_read_then_write(&StorePool::wrap(&self.pool), "registry: retire_worker").await?;
+        let mut tx = begin_read_then_write(&self.pool, "registry: retire_worker").await?;
         let worker = self
             .workers
             .retire_in_tx(&mut tx, id, expected_epoch, now)

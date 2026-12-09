@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use super::*;
 use crate::pool::connect;
-use crate::repo::audit::events::{EventFilter, EventRepo, Page, SqliteEventRepo};
-use crate::schema::{expected_migrations, probe_schema};
+use crate::repo::audit::events::{EventFilter, Page, SqliteEventRepo};
+use crate::schema::{expected_migrations, probe_schema_raw};
 use sqlx::Connection;
 use sqlx::migrate::{Migrate, Migration, MigrationType, Migrator};
 use voom_events::{Event, EventKind};
@@ -63,7 +63,7 @@ async fn schema_initialized_event_emitted_on_recovery() {
 
     // Sanity: the schema is current, and no schema.initialized row exists.
     assert!(matches!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema_raw(&pool).await.unwrap(),
         SchemaState::Current { .. }
     ));
     let repo = SqliteEventRepo::new(pool.clone().into());
@@ -253,7 +253,7 @@ async fn failed_migration_rolls_back_to_partial_and_preserves_diagnostic() {
         .expect_err("invalid SQL must fail run_direct");
     drop(tx); // rolls back, releasing the lock
     drop(conn); // return the sole :memory: pool connection before probing
-    let after = probe_schema(&pool).await.unwrap();
+    let after = probe_schema_raw(&pool).await.unwrap();
 
     assert!(
         matches!(after, SchemaState::Partial { .. }),
@@ -408,7 +408,7 @@ async fn probe_after_init_then_extra_row_returns_too_new() {
     .await
     .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::TooNew { applied, expected } => {
             assert_eq!(expected, expected_migrations());
             assert!(applied > expected);
@@ -422,7 +422,7 @@ async fn probe_after_init_then_checksum_mutation_returns_too_new() {
     let pool = connect("sqlite::memory:").await.unwrap();
     init_on(&pool).await.unwrap();
     assert!(matches!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema_raw(&pool).await.unwrap(),
         SchemaState::Current { .. }
     ));
 
@@ -431,7 +431,7 @@ async fn probe_after_init_then_checksum_mutation_returns_too_new() {
         .await
         .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::TooNew { applied, expected } => {
             assert_eq!(applied, expected, "count unchanged; only checksum differs");
         }
@@ -449,7 +449,7 @@ async fn probe_returns_dirty_when_known_version_row_marked_failed() {
         .await
         .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::Dirty {
             failed_version,
             applied,
@@ -508,7 +508,7 @@ async fn probe_returns_too_new_when_failed_unknown_version_row_present() {
     .await
     .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::TooNew { applied, .. } => {
             assert_eq!(applied, expected_migrations(), "only successful row counts");
         }
@@ -526,7 +526,7 @@ async fn probe_after_init_then_corrupt_schema_meta_returns_migration_error() {
         .await
         .unwrap();
 
-    let err = probe_schema(&pool).await.unwrap_err();
+    let err = probe_schema_raw(&pool).await.unwrap_err();
     assert_eq!(err.code(), "DB_PARTIAL_SCHEMA");
 }
 
@@ -540,7 +540,7 @@ async fn probe_after_init_then_corrupt_schema_init_at_value_returns_migration_er
         .await
         .unwrap();
 
-    let err = probe_schema(&pool).await.unwrap_err();
+    let err = probe_schema_raw(&pool).await.unwrap_err();
     assert_eq!(err.code(), "DB_PARTIAL_SCHEMA");
 }
 

@@ -1,6 +1,6 @@
 # Identity repository capability interfaces
 
-Status: draft
+Status: superseded (the capability traits were removed in #1027; `SqliteIdentityRepo` exposes these methods directly)
 Date: 2026-07-31
 Base: `refactor/2026-07-31` at `13f7d3954cd1`
 

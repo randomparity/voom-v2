@@ -233,7 +233,7 @@ async fn seed(fixture: FixtureName) -> Seeded {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = voom_control_plane::ControlPlane::open_with_pool(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
     )
     .await
@@ -308,7 +308,7 @@ async fn seed_scanned_verify() -> Seeded {
 
     spawn_commit_driver(&url);
     let cp = voom_control_plane::ControlPlane::open_with_pool(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
     )
     .await
@@ -385,7 +385,7 @@ async fn seed_with_stale_policy() -> Seeded {
     let seeded = seed(FixtureName::SyntheticNoncompliantTranscodeNeeded).await;
     let pool = voom_store::connect(&seeded.url).await.unwrap();
     let cp = voom_control_plane::ControlPlane::open_with_pool(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
     )
     .await

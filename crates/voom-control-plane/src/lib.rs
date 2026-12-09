@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
-use sqlx::SqlitePool;
 use voom_core::{Clock, NodeId, SystemClock, VoomError};
 use voom_store::repo::{
     audit::events::SqliteEventRepo,
@@ -54,7 +53,7 @@ use voom_store::repo::{
     },
     scan::sessions::SqliteScanSessionRepo,
 };
-use voom_store::{SchemaState, connect, probe_schema};
+use voom_store::{SchemaState, StorePool, connect, probe_schema};
 
 pub mod artifact;
 pub mod audio;
@@ -149,7 +148,7 @@ pub type SharedRng = Arc<Mutex<dyn RngCore + Send>>;
 
 #[derive(Clone)]
 pub struct ControlPlane {
-    pool: SqlitePool,
+    pool: StorePool,
     clock: Arc<dyn Clock>,
     rng: SharedRng,
     local_node_id: Option<NodeId>,
@@ -254,7 +253,7 @@ impl ControlPlane {
     /// `Dirty`, otherwise `Migration` (uninitialized / partial).
     pub async fn open(database_url: &str) -> Result<Self, VoomError> {
         let pool = connect(database_url).await?;
-        Self::open_with_pool_and_rng(pool, Arc::new(SystemClock), production_rng()).await
+        Self::open_with_pool_and_rng(pool.into(), Arc::new(SystemClock), production_rng()).await
     }
 
     /// Wrap an already-connected pool with the supplied clock. The DB MUST
@@ -266,10 +265,7 @@ impl ControlPlane {
     /// If the schema probe is not `Current`, returns the variant matching the
     /// probe state (`SchemaTooNew`, `DirtyMigration`, or `Migration`), or
     /// whatever error `probe_schema` itself produces.
-    pub async fn open_with_pool(
-        pool: SqlitePool,
-        clock: Arc<dyn Clock>,
-    ) -> Result<Self, VoomError> {
+    pub async fn open_with_pool(pool: StorePool, clock: Arc<dyn Clock>) -> Result<Self, VoomError> {
         Self::open_with_pool_and_rng(pool, clock, production_rng()).await
     }
 
@@ -283,7 +279,7 @@ impl ControlPlane {
     /// probe state (`SchemaTooNew`, `DirtyMigration`, or `Migration`), or
     /// whatever error `probe_schema` itself produces.
     pub async fn open_with_pool_and_rng(
-        pool: SqlitePool,
+        pool: StorePool,
         clock: Arc<dyn Clock>,
         rng: SharedRng,
     ) -> Result<Self, VoomError> {
@@ -314,46 +310,46 @@ impl ControlPlane {
             }
         }
         #[cfg(test)]
-        voom_store::test_support::seed_test_storage_root(&pool).await?;
+        voom_store::test_support::seed_test_storage_root(pool.as_raw()).await?;
         let control_plane = Self::new_unchecked(pool, clock, rng);
         #[cfg(test)]
         let control_plane = control_plane.with_local_node_id(Some(NodeId(9_000_001)));
         Ok(control_plane)
     }
 
-    fn new_unchecked(pool: SqlitePool, clock: Arc<dyn Clock>, rng: SharedRng) -> Self {
+    fn new_unchecked(pool: StorePool, clock: Arc<dyn Clock>, rng: SharedRng) -> Self {
         Self {
-            events: SqliteEventRepo::new(pool.clone().into()),
-            jobs: SqliteJobRepo::new(pool.clone().into()),
-            tickets: SqliteTicketRepo::new(pool.clone().into()),
-            workers: SqliteWorkerRepo::new(pool.clone().into()),
-            nodes: SqliteNodeRepo::new(pool.clone().into()),
-            node_incarnations: SqliteNodeIncarnationRepo::new(pool.clone().into()),
-            leases: SqliteLeaseRepo::new(pool.clone().into()),
-            remote_idempotency: SqliteRemoteIdempotencyRepo::new(pool.clone().into()),
-            artifact_commit_intents: SqliteArtifactCommitIntentRepo::new(pool.clone().into()),
-            scan_sessions: SqliteScanSessionRepo::new(pool.clone().into()),
-            artifact_access_plans: SqliteArtifactAccessPlanRepo::new(pool.clone().into()),
-            artifacts: SqliteArtifactRepo::new(pool.clone().into()),
-            audio_extract_operations: SqliteAudioExtractOperationRepo::new(pool.clone().into()),
-            audio_synthesis_operations: SqliteAudioSynthesisOperationRepo::new(pool.clone().into()),
-            issues: SqliteIssueRepo::new(pool.clone().into()),
-            identity: SqliteIdentityRepo::new(pool.clone().into()),
-            bundles: SqliteBundleRepo::new(pool.clone().into()),
-            use_leases: SqliteUseLeaseRepo::new(pool.clone().into()),
-            policy_inputs: SqlitePolicyInputRepo::new(pool.clone().into()),
-            policies: SqlitePolicyRepo::new(pool.clone().into()),
-            video_profiles: SqliteVideoProfileRepo::new(pool.clone().into()),
-            scheduler_decisions: SqliteSchedulerDecisionRepo::new(pool.clone().into()),
-            scheduler_node_limits: SqliteSchedulerNodeLimitRepo::new(pool.clone().into()),
-            workflow_progress: SqliteWorkflowProgressRepo::new(pool.clone().into()),
-            workflow_summaries: SqliteWorkflowSummaryRepo::new(pool.clone().into()),
-            backups: SqliteBackupRepo::new(pool.clone().into()),
-            libraries: SqliteLibraryRepo::new(pool.clone().into()),
-            scheduling_policies: SqliteSchedulingPolicyRepo::new(pool.clone().into()),
-            safety_policies: SqliteSafetyPolicyRepo::new(pool.clone().into()),
-            quality_scoring_profiles: SqliteQualityScoringProfileRepo::new(pool.clone().into()),
-            external_systems: SqliteExternalSystemRepo::new(pool.clone().into()),
+            events: SqliteEventRepo::new(pool.clone()),
+            jobs: SqliteJobRepo::new(pool.clone()),
+            tickets: SqliteTicketRepo::new(pool.clone()),
+            workers: SqliteWorkerRepo::new(pool.clone()),
+            nodes: SqliteNodeRepo::new(pool.clone()),
+            node_incarnations: SqliteNodeIncarnationRepo::new(pool.clone()),
+            leases: SqliteLeaseRepo::new(pool.clone()),
+            remote_idempotency: SqliteRemoteIdempotencyRepo::new(pool.clone()),
+            artifact_commit_intents: SqliteArtifactCommitIntentRepo::new(pool.clone()),
+            scan_sessions: SqliteScanSessionRepo::new(pool.clone()),
+            artifact_access_plans: SqliteArtifactAccessPlanRepo::new(pool.clone()),
+            artifacts: SqliteArtifactRepo::new(pool.clone()),
+            audio_extract_operations: SqliteAudioExtractOperationRepo::new(pool.clone()),
+            audio_synthesis_operations: SqliteAudioSynthesisOperationRepo::new(pool.clone()),
+            issues: SqliteIssueRepo::new(pool.clone()),
+            identity: SqliteIdentityRepo::new(pool.clone()),
+            bundles: SqliteBundleRepo::new(pool.clone()),
+            use_leases: SqliteUseLeaseRepo::new(pool.clone()),
+            policy_inputs: SqlitePolicyInputRepo::new(pool.clone()),
+            policies: SqlitePolicyRepo::new(pool.clone()),
+            video_profiles: SqliteVideoProfileRepo::new(pool.clone()),
+            scheduler_decisions: SqliteSchedulerDecisionRepo::new(pool.clone()),
+            scheduler_node_limits: SqliteSchedulerNodeLimitRepo::new(pool.clone()),
+            workflow_progress: SqliteWorkflowProgressRepo::new(pool.clone()),
+            workflow_summaries: SqliteWorkflowSummaryRepo::new(pool.clone()),
+            backups: SqliteBackupRepo::new(pool.clone()),
+            libraries: SqliteLibraryRepo::new(pool.clone()),
+            scheduling_policies: SqliteSchedulingPolicyRepo::new(pool.clone()),
+            safety_policies: SqliteSafetyPolicyRepo::new(pool.clone()),
+            quality_scoring_profiles: SqliteQualityScoringProfileRepo::new(pool.clone()),
+            external_systems: SqliteExternalSystemRepo::new(pool.clone()),
             publication_wake: crate::artifact::publication::PublicationWake::new(),
             pool,
             clock,
@@ -373,12 +369,6 @@ impl ControlPlane {
     #[must_use]
     pub fn clock(&self) -> &dyn Clock {
         &*self.clock
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn pool_for_test(&self) -> &SqlitePool {
-        &self.pool
     }
 
     /// Pull a single `u32` from the shared RNG and wrap it in a

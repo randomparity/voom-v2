@@ -15,6 +15,7 @@ use voom_events::Event;
 use voom_events::payload::{
     ArtifactCommitIntentAuthorizedPayload, ArtifactCommitReceiptReportedPayload,
 };
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
@@ -26,7 +27,6 @@ use voom_store::repo::media::artifact_commit_intents::{
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
 };
-use voom_store::{StorePool, StoreTx};
 
 use crate::ControlPlane;
 use crate::artifact::commit::finalize;
@@ -809,7 +809,7 @@ impl ControlPlane {
         &self,
         input: RemoteCommitIntentsOpenInput,
     ) -> Result<RemoteCommitIntentsOpenOutcome, VoomError> {
-        use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
+        use voom_store::repo::media::identity::FileLocationAddress;
 
         let now = self.clock().now();
         let mut tx = self
@@ -1148,11 +1148,8 @@ async fn settle_refused_authorization_alone(
     refusal: &VoomError,
 ) {
     let settled = async {
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&cp.pool),
-            "intent: remote_authorize_commit_intent",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&cp.pool, "intent: remote_authorize_commit_intent").await?;
         settle_refused_authorization(cp, &mut tx, input, now, refusal).await;
         cp.commit_and_wake(tx).await
     }
@@ -1347,7 +1344,7 @@ pub(super) async fn guard_intent_scope_in_tx(
     intent: &ArtifactCommitIntent,
     node_id: NodeId,
 ) -> Result<StagingAddress, VoomError> {
-    use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
+    use voom_store::repo::media::identity::FileLocationAddress;
 
     crate::artifact::publication::guard_verification_source_in_tx(
         cp,
@@ -1648,7 +1645,6 @@ pub(crate) async fn intent_source_asset_id(
     tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
 ) -> Result<voom_core::FileAssetId, VoomError> {
-    use voom_store::repo::media::identity::FileVersionRepo;
     cp.identity
         .get_file_version_in_tx(tx, intent.source_file_version_id)
         .await?
