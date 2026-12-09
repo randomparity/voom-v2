@@ -455,7 +455,7 @@ async fn stale_waiter_rejects_replaced_temp_path() {
 
 #[tokio::test]
 async fn interrupted_intermediate_cleanup_retires_a_location_after_file_is_already_gone() {
-    use voom_store::repo::media::identity::{DiscoveredFile, FileLocationRepo, IngestOutcome};
+    use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 
     let (cp, _db) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
@@ -508,7 +508,7 @@ async fn interrupted_intermediate_cleanup_retires_a_location_after_file_is_alrea
 
 #[tokio::test]
 async fn cleanup_failure_before_delete_keeps_location_live() {
-    use voom_store::repo::media::identity::{DiscoveredFile, FileLocationRepo, IngestOutcome};
+    use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 
     let (cp, _db) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
@@ -675,7 +675,6 @@ async fn committed_result(
     intent: voom_store::repo::media::artifacts::CommitPlacementIntent,
 ) -> WorkingDirArtifact {
     use voom_store::repo::media::artifacts::{NewArtifactCommitRecord, NewSidecarArtifactCommit};
-    use voom_store::repo::media::identity::FileLocationRepo;
     use voom_store::test_support::{TEST_STORAGE_ROOT_ID, test_relative_locator};
 
     write(path, b"terminal bytes").await;
@@ -770,7 +769,6 @@ async fn placement_of(
 }
 
 async fn locator_of(cp: &ControlPlane, location: FileLocationId) -> String {
-    use voom_store::repo::media::identity::FileLocationRepo;
     let location = cp
         .identity()
         .get_file_location(location)
@@ -829,7 +827,7 @@ async fn promotion_refuses_a_retained_result_before_moving_bytes() {
 
 /// A discovered file at `path` that is no commit record's result.
 async fn recordless_result(cp: &ControlPlane, path: &Path) -> WorkingDirArtifact {
-    use voom_store::repo::media::identity::{DiscoveredFile, FileLocationRepo, IngestOutcome};
+    use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
     write(path, b"no commit record").await;
     let locator = voom_store::test_support::test_relative_locator(&path.display().to_string());
     let IngestOutcome::NewFileAsset {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use time::{Duration as TDuration, OffsetDateTime};
 use voom_core::{FailureClass, TicketOperation, VoomError, WorkerKind};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventPage, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, EventPage, Page};
 use voom_store::repo::execution::jobs::NewJob;
 use voom_store::repo::execution::leases::NewLease;
 use voom_store::repo::execution::tickets::TicketState;

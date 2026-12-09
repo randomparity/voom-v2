@@ -19,7 +19,7 @@ use voom_store::repo::media::artifacts::{
     ArtifactExpectedFacts, ArtifactLocationKind, ArtifactVerification, CommitPlacementIntent,
     LiveArtifactLocation, NewArtifactCommitRecord,
 };
-use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo, NewFileLocation};
+use voom_store::repo::media::identity::NewFileLocation;
 use voom_store::repo::media::lineage_commit_leases::check_lineage_commit_leases_in_tx;
 
 use super::pipeline::{

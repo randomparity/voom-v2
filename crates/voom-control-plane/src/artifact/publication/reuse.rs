@@ -18,9 +18,7 @@ use voom_store::repo::media::audio_extract_operations::{
 use voom_store::repo::media::audio_synthesis_operations::{
     AudioSynthesisOperationRecord, SqliteAudioSynthesisOperationRepo,
 };
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersion, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::{FileVersion, MediaSnapshot};
 
 use crate::ControlPlane;
 

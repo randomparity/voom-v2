@@ -5,9 +5,7 @@ use voom_policy::{
     BundleTargetInput, IdentityEvidenceInput, IssueInput, MediaSnapshotInput, PolicyInputSetDraft,
     PolicySyntheticTarget, QualityProfileSelection, TargetRef,
 };
-use voom_store::repo::media::identity::{
-    FileVersion, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::{FileVersion, MediaSnapshot};
 use voom_store::repo::policy::policy_inputs::{PolicyInputSet, PolicyInputTargetRef};
 
 use crate::ControlPlane;

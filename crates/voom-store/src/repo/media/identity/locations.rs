@@ -1,10 +1,8 @@
-use super::super::Repository;
 use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
 use super::{LocationProof, SqliteIdentityRepo};
 use crate::StoreTx;
-use async_trait::async_trait;
 use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{
@@ -71,76 +69,10 @@ pub struct LiveChainTipLocation {
     pub epoch: u64,
 }
 
-#[async_trait]
-pub trait FileLocationRepo: Repository {
-    async fn create_file_location_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn create_file_location_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
-        input: NewFileLocation,
-    ) -> Result<FileLocation, VoomError>;
-    async fn get_file_location(
-        &self,
-        id: FileLocationId,
-    ) -> Result<Option<FileLocation>, VoomError>;
-    /// In-tx getter — see `get_file_version_in_tx` for rationale.
-    async fn get_file_location_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: FileLocationId,
-    ) -> Result<Option<FileLocation>, VoomError>;
-    async fn list_file_locations_by_version(
-        &self,
-        version_id: FileVersionId,
-    ) -> Result<Vec<FileLocation>, VoomError>;
-    async fn list_live_file_locations_by_version(
-        &self,
-        version_id: FileVersionId,
-    ) -> Result<Vec<FileLocation>, VoomError>;
-    async fn live_local_chain_tips(
-        &self,
-        location_ids: &[FileLocationId],
-    ) -> Result<Vec<LiveChainTipLocation>, VoomError>;
-    /// In-tx variant of `list_live_file_locations_by_version`.
-    /// Required by the commit-safety-gate closure walker (commit 4 /
-    /// Phase A): the walker runs inside an IMMEDIATE tx and must see
-    /// writes from the same tx, which the pool-reading variant
-    /// cannot do (sqlx-on-SQLite isolates pool reads from open
-    /// transactions). Returns IDs only — the closure walker folds
-    /// them into a `BTreeSet<FileLocationId>` and does not consume
-    /// the full row body.
-    async fn list_live_file_locations_by_version_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        version_id: FileVersionId,
-    ) -> Result<Vec<FileLocationId>, VoomError>;
-    async fn retire_file_location_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: FileLocationId,
-        retired_at: OffsetDateTime,
-        expected_epoch: u64,
-    ) -> Result<FileLocation, VoomError>;
-    /// Update a live file location's rooted address in place under an epoch
-    /// guard, bumping its epoch and `observed_at`.
-    ///
-    /// Returns `Conflict` when the row is missing, already retired, or its
-    /// `expected_epoch` is stale.
-    async fn update_file_location_address_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: FileLocationId,
-        expected_epoch: u64,
-        storage_root_id: StorageRootId,
-        provider_relative_locator: ProviderRelativeLocator,
-        observed_at: OffsetDateTime,
-    ) -> Result<FileLocation, VoomError>;
-}
-
-#[async_trait]
-impl FileLocationRepo for SqliteIdentityRepo {
-    async fn create_file_location_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         input: NewFileLocation,
     ) -> Result<FileLocation, VoomError> {
         let id = insert_file_location(
@@ -157,7 +89,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn get_file_location(
+    pub async fn get_file_location(
         &self,
         id: FileLocationId,
     ) -> Result<Option<FileLocation>, VoomError> {
@@ -172,15 +104,16 @@ impl FileLocationRepo for SqliteIdentityRepo {
         row.as_ref().map(row_to_file_location).transpose()
     }
 
-    async fn get_file_location_in_tx<'tx>(
+    /// In-tx getter — see `get_file_version_in_tx` for rationale.
+    pub async fn get_file_location_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: FileLocationId,
     ) -> Result<Option<FileLocation>, VoomError> {
         get_file_location_in_tx(tx, id).await
     }
 
-    async fn list_file_locations_by_version(
+    pub async fn list_file_locations_by_version(
         &self,
         version_id: FileVersionId,
     ) -> Result<Vec<FileLocation>, VoomError> {
@@ -201,7 +134,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_file_location).collect()
     }
 
-    async fn list_live_file_locations_by_version(
+    pub async fn list_live_file_locations_by_version(
         &self,
         version_id: FileVersionId,
     ) -> Result<Vec<FileLocation>, VoomError> {
@@ -223,7 +156,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_file_location).collect()
     }
 
-    async fn live_local_chain_tips(
+    pub async fn live_local_chain_tips(
         &self,
         location_ids: &[FileLocationId],
     ) -> Result<Vec<LiveChainTipLocation>, VoomError> {
@@ -282,9 +215,17 @@ impl FileLocationRepo for SqliteIdentityRepo {
             .collect()
     }
 
-    async fn list_live_file_locations_by_version_in_tx<'tx>(
+    /// In-tx variant of `list_live_file_locations_by_version`.
+    /// Required by the commit-safety-gate closure walker (commit 4 /
+    /// Phase A): the walker runs inside an IMMEDIATE tx and must see
+    /// writes from the same tx, which the pool-reading variant
+    /// cannot do (sqlx-on-SQLite isolates pool reads from open
+    /// transactions). Returns IDs only — the closure walker folds
+    /// them into a `BTreeSet<FileLocationId>` and does not consume
+    /// the full row body.
+    pub async fn list_live_file_locations_by_version_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         version_id: FileVersionId,
     ) -> Result<Vec<FileLocationId>, VoomError> {
         let rows: Vec<i64> = sqlx::query_scalar(
@@ -304,9 +245,9 @@ impl FileLocationRepo for SqliteIdentityRepo {
             .collect()
     }
 
-    async fn retire_file_location_in_tx<'tx>(
+    pub async fn retire_file_location_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: FileLocationId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -338,9 +279,14 @@ impl FileLocationRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn update_file_location_address_in_tx<'tx>(
+    /// Update a live file location's rooted address in place under an epoch
+    /// guard, bumping its epoch and `observed_at`.
+    ///
+    /// Returns `Conflict` when the row is missing, already retired, or its
+    /// `expected_epoch` is stale.
+    pub async fn update_file_location_address_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: FileLocationId,
         expected_epoch: u64,
         storage_root_id: StorageRootId,

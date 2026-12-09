@@ -7,14 +7,14 @@
 //! defined in migration 0002 and surface the "events are append-only"
 //! message. Exercises the architectural-spec invariant that the event
 //! log is immutable to even direct-SQL writers (no `ControlPlane` here
-//! — we want a raw `EventRepo::append_in_tx` followed by raw
+//! — we want a raw `SqliteEventRepo::append_in_tx` followed by raw
 //! `sqlx::query` writes against the row).
 
 use time::OffsetDateTime;
 
 use voom_events::payload::SchemaInitializedPayload;
 use voom_events::{Event, EventEnvelope, SubjectType};
-use voom_store::repo::audit::events::{EventRepo, SqliteEventRepo};
+use voom_store::repo::audit::events::SqliteEventRepo;
 use voom_store::test_support::fresh_initialized_pool_at;
 
 #[tokio::test]

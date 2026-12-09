@@ -19,7 +19,7 @@ use voom_control_plane::ControlPlane;
 use voom_control_plane::workers::RegisterWorkerInput;
 use voom_core::{SystemClock, TicketOperation, WorkerKind};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::leases::{LEASE_BATCH_LIMIT, NewLease};
 use voom_store::repo::execution::tickets::NewTicket;
 use voom_store::test_support::{T0, record_worker_eligibility};

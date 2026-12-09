@@ -1,11 +1,10 @@
-//! `EventRepo` — the single write path into the `events` table.
+//! `SqliteEventRepo` — the single write path into the `events` table.
 //! Read methods (`list`, `tail`, `get`) serve the M3 inspection CLI.
 
 use crate::StorePool;
 use crate::StoreTx;
 use std::fmt::Write as _;
 
-use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -42,19 +41,6 @@ pub struct EventRow {
 pub struct EventPage {
     pub items: Vec<EventRow>,
     pub next_cursor: Option<u64>,
-}
-
-#[async_trait]
-pub trait EventRepo: Repository {
-    async fn append_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        envelope: EventEnvelope,
-    ) -> Result<EventId, VoomError>;
-
-    async fn list(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError>;
-    async fn tail(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError>;
-    async fn get(&self, event_id: EventId) -> Result<Option<EventRow>, VoomError>;
 }
 
 #[derive(Debug, Clone)]
@@ -136,11 +122,10 @@ async fn latest_ticket_failure_with<'e, E: sqlx::SqliteExecutor<'e>>(
 
 impl Repository for SqliteEventRepo {}
 
-#[async_trait]
-impl EventRepo for SqliteEventRepo {
-    async fn append_in_tx<'tx>(
+impl SqliteEventRepo {
+    pub async fn append_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         env: EventEnvelope,
     ) -> Result<EventId, VoomError> {
         // The on-disk payload is the typed `Event`'s JSON. We strip the
@@ -177,15 +162,15 @@ impl EventRepo for SqliteEventRepo {
         )?))
     }
 
-    async fn list(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
+    pub async fn list(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
         page_query(&self.pool, filter, page, /* tail = */ false).await
     }
 
-    async fn tail(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
+    pub async fn tail(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
         page_query(&self.pool, filter, page, /* tail = */ true).await
     }
 
-    async fn get(&self, event_id: EventId) -> Result<Option<EventRow>, VoomError> {
+    pub async fn get(&self, event_id: EventId) -> Result<Option<EventRow>, VoomError> {
         let row = sqlx::query(
             "SELECT event_id, occurred_at, kind, subject_type, subject_id, trace_id, payload \
              FROM events WHERE event_id = ?",

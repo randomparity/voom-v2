@@ -1,7 +1,7 @@
 use voom_core::{JobId, LeaseId, TicketId, VoomError};
 use voom_events::EventId;
 use voom_store::repo::{
-    audit::events::{EventFilter, EventRepo, EventRow, Page},
+    audit::events::{EventFilter, EventRow, Page},
     execution::{
         jobs::{Job, JobFilter},
         leases::{Lease, LeaseFilter},

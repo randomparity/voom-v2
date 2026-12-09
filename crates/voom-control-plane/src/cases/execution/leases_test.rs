@@ -13,7 +13,7 @@ use voom_core::{
     Clock, FailureClass, JobId, TicketId, TicketOperation, VoomError, WorkerId, WorkerKind,
 };
 use voom_events::{EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::accelerator_claims::{
     NewAcceleratorClaim, SqliteAcceleratorClaimRepo,
 };

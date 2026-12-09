@@ -17,10 +17,9 @@ use voom_control_plane::ControlPlane;
 use voom_core::rng_test_support::FrozenRng;
 use voom_core::{NodeId, SystemClock};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::identity::{
-    AliasProof, DiscoveredFile, FileLocationRepo, IdentityEvidenceRepo, IdentityEvidenceTarget,
-    IngestOutcome, LocationProof,
+    AliasProof, DiscoveredFile, IdentityEvidenceTarget, IngestOutcome, LocationProof,
 };
 use voom_store::test_support::T0;
 

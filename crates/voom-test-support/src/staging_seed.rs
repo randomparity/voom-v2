@@ -17,9 +17,7 @@ use voom_store::repo::media::artifacts::{
     ArtifactHandleAccessMode, ArtifactLocationKind, NewArtifactHandle, NewArtifactLocation,
     SqliteArtifactRepo,
 };
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersion, FileVersionRepo, SqliteIdentityRepo,
-};
+use voom_store::repo::media::identity::{FileVersion, SqliteIdentityRepo};
 
 /// What a seeded staged artifact exposes to the calling test: the ids of
 /// every row created plus the observed facts of the bytes at

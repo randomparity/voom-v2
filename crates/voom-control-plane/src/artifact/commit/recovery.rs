@@ -22,7 +22,6 @@ use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
 };
 use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
-use voom_store::repo::media::identity::FileLocationRepo;
 
 use crate::ControlPlane;
 use crate::artifact::commit::intent::{RESOLVED_NOT_APPLIED_REASON, guard_intent_scope_in_tx};

@@ -8,7 +8,7 @@ use voom_store::repo::execution::workflow_progress::FileProgressState;
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, NewFileRunHistory, NewFileRunStart,
 };
-use voom_store::repo::media::identity::{FileVersionRepo, NewFileVersion, ProducedBy};
+use voom_store::repo::media::identity::{NewFileVersion, ProducedBy};
 
 use crate::cases::cp;
 use crate::cases::policy::compliance::ComplianceExecutionOptions;

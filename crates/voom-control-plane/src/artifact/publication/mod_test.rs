@@ -779,7 +779,7 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
         "target_channels": 2, "operation_id": "node-synthesis",
         "companions": [{"companion_id": companion, "source_snapshot_stream_id": "a-1",
             "source_provider_stream_index": 1, "result_snapshot_stream_id": companion}]});
-    let pinned = voom_store::repo::media::identity::MediaSnapshotRepo::get_media_snapshot(
+    let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
         &owned.fixture.cp.identity,
         voom_core::MediaSnapshotId(9_100_001),
     )
@@ -952,7 +952,7 @@ async fn extraction_ticket(fixture: &WaitFixture) {
     ]});
     sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
         .bind(snapshot.to_string()).execute(pool).await.unwrap();
-    let pinned = voom_store::repo::media::identity::MediaSnapshotRepo::get_media_snapshot(
+    let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
         &fixture.cp.identity,
         voom_core::MediaSnapshotId(9_100_001),
     )

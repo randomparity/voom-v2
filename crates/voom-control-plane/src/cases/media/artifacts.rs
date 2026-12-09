@@ -1,6 +1,6 @@
 //! Artifact-lifecycle use cases. Each method composes the matching
 //! `SqliteArtifactRepo` `_in_tx` call with the appropriate
-//! `EventRepo::append_in_tx` inside one transaction.
+//! `SqliteEventRepo::append_in_tx` inside one transaction.
 
 use time::OffsetDateTime;
 use voom_core::{ArtifactLocationId, VoomError};

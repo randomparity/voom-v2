@@ -17,12 +17,10 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::repo::media::identity::{
-    AcceptedPin, AliasProof, DiscoveredFile, FileAsset, FileAssetRepo, FileLocation,
-    FileLocationRepo, FileVersion, FileVersionRepo, IdentityEvidence, IdentityEvidenceRepo,
-    IdentityEvidenceTarget, IngestOutcome, IngestRepo, MediaSnapshot, MediaVariant,
-    MediaVariantRepo, MediaWork, MediaWorkRepo, NewFileLocation, NewFileVersion,
-    NewIdentityEvidence, NewMediaSnapshot, NewMediaVariant, NewMediaWork, ObservedBytes,
-    RenameProof, RenameReconciledOutcome,
+    AcceptedPin, AliasProof, DiscoveredFile, FileAsset, FileLocation, FileVersion,
+    IdentityEvidence, IdentityEvidenceTarget, IngestOutcome, MediaSnapshot, MediaVariant,
+    MediaWork, NewFileLocation, NewFileVersion, NewIdentityEvidence, NewMediaSnapshot,
+    NewMediaVariant, NewMediaWork, ObservedBytes, RenameProof, RenameReconciledOutcome,
 };
 
 use crate::ControlPlane;
@@ -32,7 +30,7 @@ use voom_store::tx::{begin_read_then_write, begin_write_first};
 
 impl ControlPlane {
     /// Watcher-side ingest entry point. Composes
-    /// `IngestRepo::record_discovered_file_in_tx` with the matching
+    /// `SqliteIdentityRepo::record_discovered_file_in_tx` with the matching
     /// `file_asset.created` / `file_version.created` /
     /// `file_location.rooted_recorded` / `file_location.rooted_aliased` events plus
     /// any auto-recorded `identity_evidence.recorded` rows.
@@ -198,7 +196,7 @@ impl ControlPlane {
     }
 
     /// Reconcile a same-physical-object rename. Composes
-    /// `IngestRepo::reconcile_rename_in_tx` with the matching
+    /// `SqliteIdentityRepo::reconcile_rename_in_tx` with the matching
     /// `file_location.retired_by_move`, `file_location.rooted_recorded_by_move`,
     /// and `identity_evidence.recorded` (`path_rule_match`) events.
     /// Any live `Location`-scoped use leases on the retired location
@@ -615,7 +613,7 @@ impl ControlPlane {
     /// Get a media work by id.
     ///
     /// # Errors
-    /// Propagates `MediaWorkRepo::get_media_work` errors.
+    /// Propagates `SqliteIdentityRepo::get_media_work` errors.
     pub async fn get_media_work(&self, id: MediaWorkId) -> Result<Option<MediaWork>, VoomError> {
         self.identity.get_media_work(id).await
     }
@@ -623,7 +621,7 @@ impl ControlPlane {
     /// Get a media variant by id.
     ///
     /// # Errors
-    /// Propagates `MediaVariantRepo::get_media_variant` errors.
+    /// Propagates `SqliteIdentityRepo::get_media_variant` errors.
     pub async fn get_media_variant(
         &self,
         id: MediaVariantId,
@@ -634,7 +632,7 @@ impl ControlPlane {
     /// List every file version of an asset (live and retired), id order.
     ///
     /// # Errors
-    /// Propagates `FileVersionRepo::list_file_versions_by_asset` errors.
+    /// Propagates `SqliteIdentityRepo::list_file_versions_by_asset` errors.
     pub async fn list_file_versions_by_asset(
         &self,
         asset_id: FileAssetId,
@@ -645,7 +643,7 @@ impl ControlPlane {
     /// List the live file locations of a file version.
     ///
     /// # Errors
-    /// Propagates `FileLocationRepo::list_live_file_locations_by_version` errors.
+    /// Propagates `SqliteIdentityRepo::list_live_file_locations_by_version` errors.
     pub async fn list_live_file_locations_by_version(
         &self,
         version_id: FileVersionId,

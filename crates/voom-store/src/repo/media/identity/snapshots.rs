@@ -1,10 +1,8 @@
-use super::super::Repository;
 use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
 use super::SqliteIdentityRepo;
 use crate::StoreTx;
-use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -61,40 +59,10 @@ impl MediaSnapshotFileVersionQuery {
     }
 }
 
-#[async_trait]
-pub trait MediaSnapshotRepo: Repository {
-    async fn record_media_snapshot_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn record_media_snapshot_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
-        input: NewMediaSnapshot,
-    ) -> Result<MediaSnapshot, VoomError>;
-    async fn get_media_snapshot(
-        &self,
-        id: MediaSnapshotId,
-    ) -> Result<Option<MediaSnapshot>, VoomError>;
-    async fn get_media_snapshot_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: MediaSnapshotId,
-    ) -> Result<Option<MediaSnapshot>, VoomError>;
-    /// Resolve existing snapshot IDs to their exact file-version IDs in one
-    /// deterministic set read. Missing snapshots are omitted.
-    async fn get_media_snapshot_file_versions_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        query: &MediaSnapshotFileVersionQuery,
-    ) -> Result<Vec<(MediaSnapshotId, FileVersionId)>, VoomError>;
-    async fn list_media_snapshots_by_version(
-        &self,
-        version_id: FileVersionId,
-    ) -> Result<Vec<MediaSnapshot>, VoomError>;
-}
-
-#[async_trait]
-impl MediaSnapshotRepo for SqliteIdentityRepo {
-    async fn record_media_snapshot_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         input: NewMediaSnapshot,
     ) -> Result<MediaSnapshot, VoomError> {
         let payload_str = serialize_json(&input.payload, "media_snapshots.payload")?;
@@ -127,7 +95,7 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn get_media_snapshot(
+    pub async fn get_media_snapshot(
         &self,
         id: MediaSnapshotId,
     ) -> Result<Option<MediaSnapshot>, VoomError> {
@@ -142,17 +110,19 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
         row.as_ref().map(row_to_media_snapshot).transpose()
     }
 
-    async fn get_media_snapshot_in_tx<'tx>(
+    pub async fn get_media_snapshot_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: MediaSnapshotId,
     ) -> Result<Option<MediaSnapshot>, VoomError> {
         get_media_snapshot_in_tx(tx, id).await
     }
 
-    async fn get_media_snapshot_file_versions_in_tx<'tx>(
+    /// Resolve existing snapshot IDs to their exact file-version IDs in one
+    /// deterministic set read. Missing snapshots are omitted.
+    pub async fn get_media_snapshot_file_versions_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         query: &MediaSnapshotFileVersionQuery,
     ) -> Result<Vec<(MediaSnapshotId, FileVersionId)>, VoomError> {
         let Some(encoded_ids) = query.encoded_ids() else {
@@ -185,7 +155,7 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
             .collect()
     }
 
-    async fn list_media_snapshots_by_version(
+    pub async fn list_media_snapshots_by_version(
         &self,
         version_id: FileVersionId,
     ) -> Result<Vec<MediaSnapshot>, VoomError> {

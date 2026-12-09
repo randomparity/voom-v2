@@ -3,8 +3,7 @@ use super::*;
 use time::Duration;
 
 use crate::repo::media::identity::{
-    FileAssetRepo, MediaVariantRepo, MediaWorkKind, MediaWorkRepo, NewMediaVariant, NewMediaWork,
-    SqliteIdentityRepo,
+    MediaWorkKind, NewMediaVariant, NewMediaWork, SqliteIdentityRepo,
 };
 use crate::test_support::{T0, fresh_initialized_pool_at};
 

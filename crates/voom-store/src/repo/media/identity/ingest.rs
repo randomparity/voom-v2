@@ -1,4 +1,3 @@
-use super::super::Repository;
 use super::super::common::{i64_from_u64, iso8601, u64_from_i64};
 use super::{
     AliasProof, FileLocation, FileVersion, IdentityEvidenceTarget, LocationProof,
@@ -9,7 +8,6 @@ use super::{
 use crate::StorePool;
 use crate::StoreTx;
 use crate::tx::begin_read_then_write;
-use async_trait::async_trait;
 use time::OffsetDateTime;
 use voom_core::{
     EvidenceId, FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator, StorageRootId,
@@ -69,55 +67,10 @@ pub struct RenameReconciledOutcome {
     pub new_file_location_id: FileLocationId,
 }
 
-#[async_trait]
-pub trait IngestRepo: Repository {
-    // Ingest / rename.
-    async fn record_discovered_file_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn record_discovered_file_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
-        discovered: DiscoveredFile,
-        alias_proof: Option<AliasProof>,
-    ) -> Result<IngestOutcome, VoomError>;
-    async fn record_discovered_file(
-        &self,
-        discovered: DiscoveredFile,
-        alias_proof: Option<AliasProof>,
-    ) -> Result<IngestOutcome, VoomError>;
-
-    /// Attach a discovered hardlink path as an additional live local
-    /// `file_location` on an existing `file_version`, minting no new asset or
-    /// version. The caller has already proven same-physical-object identity via
-    /// `scan_file_facts` `(dev, ino)` and confirmed the version's content
-    /// matches. #249.
-    async fn attach_local_hardlink_location_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        file_version_id: FileVersionId,
-        storage_root_id: StorageRootId,
-        provider_relative_locator: &ProviderRelativeLocator,
-        observed_at: OffsetDateTime,
-    ) -> Result<FileLocationId, VoomError>;
-
-    async fn reconcile_rename_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        proof: RenameProof,
-        observed: ObservedBytes,
-        observed_at: OffsetDateTime,
-    ) -> Result<RenameReconciledOutcome, VoomError>;
-    async fn reconcile_rename(
-        &self,
-        proof: RenameProof,
-        observed: ObservedBytes,
-        observed_at: OffsetDateTime,
-    ) -> Result<RenameReconciledOutcome, VoomError>;
-}
-
-#[async_trait]
-impl IngestRepo for SqliteIdentityRepo {
-    async fn record_discovered_file_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         discovered: DiscoveredFile,
         alias_proof: Option<AliasProof>,
     ) -> Result<IngestOutcome, VoomError> {
@@ -165,7 +118,7 @@ impl IngestRepo for SqliteIdentityRepo {
         }
     }
 
-    async fn record_discovered_file(
+    pub async fn record_discovered_file(
         &self,
         discovered: DiscoveredFile,
         alias_proof: Option<AliasProof>,
@@ -184,9 +137,14 @@ impl IngestRepo for SqliteIdentityRepo {
         Ok(out)
     }
 
-    async fn attach_local_hardlink_location_in_tx<'tx>(
+    /// Attach a discovered hardlink path as an additional live local
+    /// `file_location` on an existing `file_version`, minting no new asset or
+    /// version. The caller has already proven same-physical-object identity via
+    /// `scan_file_facts` `(dev, ino)` and confirmed the version's content
+    /// matches. #249.
+    pub async fn attach_local_hardlink_location_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
         storage_root_id: StorageRootId,
         provider_relative_locator: &ProviderRelativeLocator,
@@ -203,9 +161,9 @@ impl IngestRepo for SqliteIdentityRepo {
         .await
     }
 
-    async fn reconcile_rename_in_tx<'tx>(
+    pub async fn reconcile_rename_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         proof: RenameProof,
         observed: ObservedBytes,
         observed_at: OffsetDateTime,
@@ -213,7 +171,7 @@ impl IngestRepo for SqliteIdentityRepo {
         reconcile_rename_impl(tx, &proof, &observed, observed_at).await
     }
 
-    async fn reconcile_rename(
+    pub async fn reconcile_rename(
         &self,
         proof: RenameProof,
         observed: ObservedBytes,

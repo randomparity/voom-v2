@@ -15,8 +15,7 @@ use voom_store::repo::media::artifacts::{
     NewSidecarArtifactCommit,
 };
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, MediaSnapshotRepo,
-    NewFileLocation, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, NewFileLocation, NewFileVersion, ProducedBy,
 };
 
 use super::*;
