@@ -140,11 +140,16 @@ check-paused-time-db-selftest:
 check-control-plane-sqlx-dev-only:
     #!/usr/bin/env bash
     set -euo pipefail
-    bad=$(cargo metadata --format-version 1 --no-deps --locked | jq -r \
+    meta=$(cargo metadata --format-version 1 --no-deps --locked)
+    echo "$meta" | jq -e '[.packages[] | select(.name == "voom-control-plane")] | length == 1' >/dev/null || {
+        echo "check-control-plane-sqlx-dev-only: voom-control-plane not found in cargo metadata" >&2
+        exit 1
+    }
+    bad=$(echo "$meta" | jq -r \
         '.packages[] | select(.name == "voom-control-plane") | .dependencies[]
-         | select(.name == "sqlx" and .kind != "dev") | "\(.kind // "normal")"')
+         | select((.name | startswith("sqlx")) and .kind != "dev") | "\(.name) \(.kind // "normal")"')
     if [ -n "$bad" ]; then
-        echo "voom-control-plane declares sqlx as a $bad dependency; keep it under [dev-dependencies]" >&2
+        echo "voom-control-plane has a non-dev sqlx dependency ($bad); keep sqlx under [dev-dependencies]" >&2
         echo "and route SQL through voom-store (ADR 0157)." >&2
         exit 1
     fi
