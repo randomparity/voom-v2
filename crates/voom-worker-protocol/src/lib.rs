@@ -15,6 +15,7 @@
 mod audio_facts;
 mod bootstrap;
 pub mod encoder_caps;
+pub mod file_observation;
 pub mod http;
 pub mod low_level;
 mod operations;

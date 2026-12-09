@@ -49,7 +49,7 @@ const TEMP_SIBLING_PREFIX: &str = ".voom-tmp.";
 /// evidence that promotion never happened. Must match the control plane's
 /// `RESOLVED_NOT_APPLIED_REASON`.
 const RESOLVED_NOT_APPLIED_REASON: &str = "target_absent_no_temp_sibling";
-const READ_BUFFER_BYTES: usize = 16 * 1024;
+const READ_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CommitCoordinatorContext {
