@@ -11,6 +11,7 @@
 //! Unwired today: no scorer consumes these records. They are retained for the
 //! daemon (#1026), which is their consumer (ADR 0032).
 
+use crate::StorePool;
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
@@ -50,8 +51,10 @@ pub struct SqliteQualityScoringProfileRepo {
 
 impl SqliteQualityScoringProfileRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use time::OffsetDateTime;
 use voom_core::{FailureClass, IssueId, JobId, TicketId, VoomError};
 use voom_events::Event;
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::tx::begin_read_then_write;
 
@@ -90,7 +91,7 @@ impl ControlPlane {
 
     async fn fail_ready_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: Ticket,
         detail: &str,
         now: OffsetDateTime,
@@ -138,7 +139,7 @@ impl ControlPlane {
     /// that its provenance read returns, and no lease ever concluded it.
     async fn verify_contained_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: Ticket,
     ) -> Result<UndecodableTicketOutcome, VoomError> {
         let ticket_id = ticket.id;
@@ -186,7 +187,7 @@ impl ControlPlane {
 
     async fn reject_concluded_lease(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: &Ticket,
     ) -> Result<(), VoomError> {
         match self

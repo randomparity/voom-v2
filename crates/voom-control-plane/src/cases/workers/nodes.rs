@@ -2,7 +2,6 @@
 
 use secrecy::SecretString;
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use time::{Duration, OffsetDateTime};
 use voom_core::{NodeId, NodeIncarnationEndReason, NodeIncarnationStatus, VoomError};
 use voom_events::payload::{
@@ -10,6 +9,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::nodes::{NewNode, Node, NodeKind, NodeStatus};
 
 use crate::ControlPlane;
@@ -131,7 +131,7 @@ impl ControlPlane {
     /// Propagates repository and event-append errors.
     pub(crate) async fn heartbeat_node_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         now: OffsetDateTime,
     ) -> Result<Node, VoomError> {

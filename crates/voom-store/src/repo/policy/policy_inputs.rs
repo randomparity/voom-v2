@@ -1,4 +1,5 @@
 use crate::StorePool;
+use crate::StoreTx;
 use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
@@ -163,8 +164,10 @@ pub struct SqlitePolicyInputRepo {
 
 impl SqlitePolicyInputRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -191,7 +194,7 @@ impl SqlitePolicyInputRepo {
 
     pub async fn create_input_set_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: ValidatedPolicyInputSetDraft,
     ) -> Result<PolicyInputSet, VoomError> {
         let input = input.into_draft();
@@ -291,7 +294,7 @@ impl SqlitePolicyInputRepo {
 }
 
 async fn insert_input_set(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &PolicyInputSetDraft,
 ) -> Result<PolicyInputSetId, VoomError> {
     let created_at = iso8601(input.created_at)?;
@@ -306,7 +309,7 @@ async fn insert_input_set(
     .bind(input.source_kind.as_str())
     .bind(&created_at)
     .bind(&input.description)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("policy_input_sets insert", e))?;
     Ok(PolicyInputSetId(u64_from_i64(
@@ -316,7 +319,7 @@ async fn insert_input_set(
 }
 
 async fn insert_fixture_labels(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     labels: &[String],
 ) -> Result<(), VoomError> {
@@ -330,7 +333,7 @@ async fn insert_fixture_labels(
             concat!(module_path!(), ": ", stringify!(set_id.0)),
         )?)
         .bind(label)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_input_set_fixture_labels insert", e))?;
     }
@@ -338,7 +341,7 @@ async fn insert_fixture_labels(
 }
 
 async fn insert_synthetic_targets(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     targets: &[SyntheticTargetDraft],
 ) -> Result<HashMap<(String, TargetKind), PolicySyntheticTargetId>, VoomError> {
@@ -356,7 +359,7 @@ async fn insert_synthetic_targets(
         .bind(&target.synthetic_key)
         .bind(target.target_kind.as_str())
         .bind(&target.display_name)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_input_synthetic_targets insert", e))?;
         synthetic_target_ids.insert(
@@ -371,7 +374,7 @@ async fn insert_synthetic_targets(
 }
 
 async fn insert_media_snapshots(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     snapshots: &[MediaSnapshotDraft],
     synthetic_target_ids: &HashMap<(String, TargetKind), PolicySyntheticTargetId>,
@@ -438,7 +441,7 @@ async fn insert_media_snapshots(
                 .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
                 .transpose()?,
         )
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_media_snapshot_inputs insert", e))?;
     }
@@ -446,7 +449,7 @@ async fn insert_media_snapshots(
 }
 
 async fn insert_identity_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     evidence_rows: &[IdentityEvidenceDraft],
     synthetic_target_ids: &HashMap<(String, TargetKind), PolicySyntheticTargetId>,
@@ -485,7 +488,7 @@ async fn insert_identity_evidence(
                 .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
                 .transpose()?,
         )
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_identity_evidence_inputs insert", e))?;
     }
@@ -493,7 +496,7 @@ async fn insert_identity_evidence(
 }
 
 async fn insert_bundle_targets(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     bundles: &[BundleTargetDraft],
     synthetic_target_ids: &HashMap<(String, TargetKind), PolicySyntheticTargetId>,
@@ -528,7 +531,7 @@ async fn insert_bundle_targets(
             &bundle.artifact_expectation,
             "artifact_expectation",
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_bundle_target_inputs insert", e))?;
     }
@@ -536,7 +539,7 @@ async fn insert_bundle_targets(
 }
 
 async fn insert_quality_profiles(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     profiles: &[QualityProfileDraft],
     synthetic_target_ids: &HashMap<(String, TargetKind), PolicySyntheticTargetId>,
@@ -568,7 +571,7 @@ async fn insert_quality_profiles(
             &profile.dimension_weights,
             "dimension_weights",
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_quality_profile_selections insert", e))?;
     }
@@ -576,7 +579,7 @@ async fn insert_quality_profiles(
 }
 
 async fn insert_issues(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     set_id: PolicyInputSetId,
     issues: &[IssueDraft],
     synthetic_target_ids: &HashMap<(String, TargetKind), PolicySyntheticTargetId>,
@@ -614,7 +617,7 @@ async fn insert_issues(
                 .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
                 .transpose()?,
         )
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_issue_inputs insert", e))?;
     }
@@ -627,7 +630,7 @@ const ROOT_SELECT_SLUG: &str = "SELECT id, slug, display_name, schema_version, s
     FROM policy_input_sets WHERE slug = ?";
 
 async fn get_input_set_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: PolicyInputSetId,
 ) -> Result<Option<PolicyInputSet>, VoomError> {
     let row = sqlx::query(ROOT_SELECT)
@@ -635,11 +638,11 @@ async fn get_input_set_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_input_sets get", e))?;
     match row.as_ref().map(row_to_root).transpose()? {
-        Some(root) => hydrate_input_set(tx, root).await.map(Some),
+        Some(root) => hydrate_input_set(tx.raw_conn(), root).await.map(Some),
         None => Ok(None),
     }
 }

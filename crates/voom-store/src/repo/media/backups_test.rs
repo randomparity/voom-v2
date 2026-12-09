@@ -19,7 +19,7 @@ async fn fixture() -> Fixture {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    let repo = SqliteBackupRepo::new(pool.clone());
+    let repo = SqliteBackupRepo::new(pool.clone().into());
 
     let file_asset_id = sqlx::query("INSERT INTO file_assets (created_at) VALUES (?)")
         .bind(NOW)

@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 
 use serde_json::json;
 use voom_core::ids::ArtifactVerificationId;
@@ -65,7 +66,7 @@ pub(super) enum PrepareCommitError {
 
 pub(super) async fn prepare_commit_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: CommitArtifactInput,
     now: time::OffsetDateTime,
 ) -> Result<PreparedCommit, PrepareCommitError> {
@@ -145,7 +146,7 @@ pub(super) async fn prepare_commit_in_tx(
 /// Pre-mutation failures before the row exists; `AfterPending` after.
 async fn create_prepared_record(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     draft: &PendingIntentDraft,
     staged_path: &Path,
     scope: &AgreedCommitScope,
@@ -223,7 +224,7 @@ struct PreparedInputs {
 /// unverifiable staging, or a fail-closed gate error.
 async fn read_prepare_inputs(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &CommitArtifactInput,
     now: time::OffsetDateTime,
 ) -> Result<PreparedInputs, PrepareCommitError> {
@@ -314,7 +315,7 @@ struct PendingIntentDraft {
 /// Pre-mutation failures for unresolvable addresses or disagreeing owners.
 async fn agree_commit_scope(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     staged_path: &Path,
     context: &PreMutationContext,
     inputs_target_storage_root_id: StorageRootId,
@@ -372,7 +373,7 @@ async fn agree_commit_scope(
 /// `AfterPending` storage failures once the commit record exists.
 async fn pin_staging_and_record_intent(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     draft: &PendingIntentDraft,
     record_id: voom_core::ids::ArtifactCommitRecordId,
     scope: AgreedCommitScope,
@@ -447,7 +448,7 @@ async fn pin_staging_and_record_intent(
 /// the check itself fails (fail-closed).
 async fn check_commit_safety_gate(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     source: &CommitSourceFacts,
     context: &PreMutationContext,
     now: time::OffsetDateTime,
@@ -470,7 +471,7 @@ async fn check_commit_safety_gate(
 /// commit must not proceed.
 pub(crate) async fn evaluate_commit_safety_gate(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     source_file_asset_id: FileAssetId,
     source_file_version_id: FileVersionId,
     now: time::OffsetDateTime,
@@ -510,7 +511,7 @@ pub(super) struct VerifiedStagingFacts {
 
 pub(super) async fn read_commit_source_facts(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     context: &PreMutationContext,
 ) -> Result<CommitSourceFacts, PrepareCommitError> {
@@ -587,7 +588,7 @@ pub(super) async fn read_commit_source_facts(
 
 pub(super) async fn read_verified_staging_facts(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     target_path: &Path,
     context: &PreMutationContext,
@@ -773,7 +774,7 @@ fn pre_mutation(context: &PreMutationContext, err: &VoomError) -> CommitArtifact
 
 async fn append_failed_pre_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     failure: &CommitArtifactPreMutationReport,
     occurred_at: time::OffsetDateTime,
 ) -> Result<(), VoomError> {
@@ -797,7 +798,7 @@ async fn append_failed_pre_mutation(
 /// the retained path-based manual API, this never resolves paths on the CP host.
 pub(crate) async fn prepare_owner_media_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     staging_root_id: StorageRootId,
     staging_locator: voom_core::ProviderRelativeLocator,

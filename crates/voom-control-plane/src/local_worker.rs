@@ -316,7 +316,7 @@ impl ControlPlane {
     ) -> VoomError {
         if let Some(config) = accelerator {
             let token = config.hardware_token();
-            let claims = SqliteAcceleratorClaimRepo::new(self.pool.clone());
+            let claims = SqliteAcceleratorClaimRepo::new(self.pool.clone().into());
             let claim = match claims.get(&token).await {
                 Ok(claim) => claim,
                 Err(error) => {
@@ -356,7 +356,7 @@ impl ControlPlane {
         config: &ResolvedLocalVideoAcceleratorConfig,
     ) -> Result<(), VoomError> {
         let token = config.hardware_token();
-        let claims = SqliteAcceleratorClaimRepo::new(self.pool.clone());
+        let claims = SqliteAcceleratorClaimRepo::new(self.pool.clone().into());
         let Some(claim) = claims.get(&token).await? else {
             return Ok(());
         };
@@ -587,7 +587,7 @@ impl ControlPlane {
                     return Err(kill_and_wait_on_error(&mut child, error).await);
                 }
             };
-            let claim_result = SqliteAcceleratorClaimRepo::new(self.pool.clone())
+            let claim_result = SqliteAcceleratorClaimRepo::new(self.pool.clone().into())
                 .claim_in_tx(&mut tx, claim)
                 .await;
             if let Err(error) = claim_result {

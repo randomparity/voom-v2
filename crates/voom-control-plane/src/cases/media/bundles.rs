@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use voom_store::StorePool;
+use voom_store::StoreTx;
 
 use time::OffsetDateTime;
 use voom_core::{BundleId, FileAssetId, FileVersionId, MediaVariantId, MediaWorkId, VoomError};
@@ -32,7 +33,7 @@ pub(crate) struct PrimaryBundleResolution {
 impl ControlPlane {
     pub(crate) async fn resolve_or_create_primary_bundle_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
         source_path: &Path,
         observed_at: OffsetDateTime,
@@ -62,7 +63,7 @@ impl ControlPlane {
 
     async fn primary_bundle_for_file_version_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
     ) -> Result<(FileAssetId, Option<BundleId>), VoomError> {
         let version = self
@@ -250,7 +251,7 @@ impl ControlPlane {
 
 async fn create_primary_bundle_identity_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_asset_id: FileAssetId,
     display_name: String,
     observed_at: OffsetDateTime,
@@ -290,7 +291,7 @@ async fn create_primary_bundle_identity_in_tx(
 
 async fn create_provisional_media_work_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     display_name: &str,
     observed_at: OffsetDateTime,
 ) -> Result<MediaWorkId, VoomError> {
@@ -325,7 +326,7 @@ async fn create_provisional_media_work_in_tx(
 
 async fn create_provisional_media_variant_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     media_work_id: MediaWorkId,
     observed_at: OffsetDateTime,
 ) -> Result<MediaVariantId, VoomError> {
@@ -360,7 +361,7 @@ async fn create_provisional_media_variant_in_tx(
 
 async fn add_primary_member_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     bundle_id: BundleId,
     file_asset_id: FileAssetId,
     observed_at: OffsetDateTime,

@@ -43,8 +43,8 @@ fn sample_envelope() -> EventEnvelope {
 #[tokio::test]
 async fn append_in_tx_returns_assigned_event_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteEventRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let id = repo.append_in_tx(&mut tx, sample_envelope()).await.unwrap();
     tx.commit().await.unwrap();
     assert!(id.0 > 0);
@@ -53,9 +53,9 @@ async fn append_in_tx_returns_assigned_event_id() {
 #[tokio::test]
 async fn get_returns_appended_row() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     let env = sample_envelope();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let id = repo.append_in_tx(&mut tx, env.clone()).await.unwrap();
     tx.commit().await.unwrap();
     let row = repo.get(id).await.unwrap().expect("row exists");
@@ -66,8 +66,8 @@ async fn get_returns_appended_row() {
 #[tokio::test]
 async fn list_filters_by_kind() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteEventRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.append_in_tx(&mut tx, sample_envelope()).await.unwrap();
     tx.commit().await.unwrap();
     let page = repo
@@ -92,7 +92,7 @@ async fn list_filters_by_kind() {
 #[tokio::test]
 async fn list_filters_by_occurred_at_window() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     // `init()` already appended a schema.initialized event at a real wall-clock
     // time (far in the future of these 1970-epoch seeds); an `until` bound
     // excludes it so the window is deterministic.
@@ -100,7 +100,7 @@ async fn list_filters_by_occurred_at_window() {
         let at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(secs);
         let mut env = sample_envelope();
         env.occurred_at = at;
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         repo.append_in_tx(&mut tx, env).await.unwrap();
         tx.commit().await.unwrap();
     }
@@ -129,8 +129,8 @@ async fn list_filters_by_occurred_at_window() {
 #[tokio::test]
 async fn tail_returns_non_null_cursor_at_end_of_stream() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteEventRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.append_in_tx(&mut tx, sample_envelope()).await.unwrap();
     tx.commit().await.unwrap();
     let page = repo
@@ -152,9 +152,9 @@ async fn tail_returns_non_null_cursor_at_end_of_stream() {
 #[tokio::test]
 async fn list_cursor_signals_exhaustion_with_none() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     // init() seeds one schema.initialized event; append one more → 2 rows.
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.append_in_tx(&mut tx, sample_envelope()).await.unwrap();
     tx.commit().await.unwrap();
 
@@ -194,7 +194,7 @@ async fn list_cursor_signals_exhaustion_with_none() {
 #[tokio::test]
 async fn list_skips_rows_with_unknown_event_kind() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     insert_unknown_kind_row(&pool).await;
 
     // The unrecognized row must not poison the whole read (mixed-version
@@ -219,7 +219,7 @@ async fn list_skips_rows_with_unknown_event_kind() {
 #[tokio::test]
 async fn get_returns_none_for_unknown_event_kind() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     insert_unknown_kind_row(&pool).await;
     let id: i64 = sqlx::query_scalar("SELECT MAX(event_id) FROM events")
         .fetch_one(&pool)
@@ -245,7 +245,7 @@ async fn append_then_get_round_trips_every_m1_kind() {
     };
 
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
 
     // Pair each M1 EventKind with a minimal Event payload. The list MUST
     // stay aligned with the M1 subset enumerated in
@@ -455,7 +455,7 @@ async fn append_then_get_round_trips_every_m1_kind() {
             trace_id: None,
             payload,
         };
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         let id = repo.append_in_tx(&mut tx, env.clone()).await.unwrap();
         tx.commit().await.unwrap();
         let row = repo
@@ -481,8 +481,8 @@ async fn latest_ticket_failure_returns_the_latest_typed_failure_event() {
     use voom_events::payload::{TicketFailedRetriablePayload, TicketFailedTerminalPayload};
 
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteEventRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.append_in_tx(
         &mut tx,
         EventEnvelope {
@@ -547,8 +547,8 @@ async fn latest_ticket_failure_in_tx_reads_the_callers_transaction() {
     use voom_events::payload::TicketFailedTerminalPayload;
 
     let (pool, _tmp) = pool().await;
-    let repo = SqliteEventRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteEventRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert!(
         repo.latest_ticket_failure_in_tx(&mut tx, TicketId(17))
             .await

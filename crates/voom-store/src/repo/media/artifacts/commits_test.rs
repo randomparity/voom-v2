@@ -29,7 +29,7 @@ async fn pending_record_fixture(
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -63,9 +63,9 @@ async fn pending_record_fixture(
 #[tokio::test]
 async fn get_commit_record_rejects_unknown_persisted_error_code() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let pending = pending_record_fixture(&pool, &repo).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.mark_commit_failed_in_tx(
         &mut tx,
         pending.id,
@@ -93,9 +93,9 @@ async fn get_commit_record_rejects_unknown_persisted_error_code() {
 #[tokio::test]
 async fn pending_commit_report_update_participates_in_caller_transaction() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let pending = pending_record_fixture(&pool, &repo).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.update_pending_commit_report_in_tx(&mut tx, pending.id, &json!({"phase": "changed"}))
         .await
         .unwrap();
@@ -104,7 +104,7 @@ async fn pending_commit_report_update_participates_in_caller_transaction() {
     let reloaded = repo.get_commit_record(pending.id).await.unwrap().unwrap();
     assert_eq!(reloaded.report, pending.report);
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.update_pending_commit_report_in_tx(&mut tx, pending.id, &json!({"phase": "saved"}))
         .await
         .unwrap();
@@ -116,8 +116,8 @@ async fn pending_commit_report_update_participates_in_caller_transaction() {
 #[tokio::test]
 async fn commit_records_move_through_terminal_states() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let source_asset_id = identity
@@ -156,7 +156,7 @@ async fn commit_records_move_through_terminal_states() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -332,7 +332,7 @@ async fn commit_records_move_through_terminal_states() {
 #[tokio::test]
 async fn commit_pending_uniqueness_blocks_second_owner_but_failed_can_retry() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let handle = create_staged_handle(&repo, source_version_id).await;
@@ -355,7 +355,7 @@ async fn commit_pending_uniqueness_blocks_second_owner_but_failed_can_retry() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -450,7 +450,7 @@ async fn commit_pending_uniqueness_blocks_second_owner_but_failed_can_retry() {
 #[tokio::test]
 async fn pending_commit_requires_successful_live_staging_verification_for_same_handle() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let (other_source_version_id, _other_source_location_id) =
@@ -500,7 +500,7 @@ async fn pending_commit_requires_successful_live_staging_verification_for_same_h
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let failed = repo
         .record_verification_in_tx(
             &mut tx,
@@ -662,8 +662,8 @@ async fn pending_commit_requires_successful_live_staging_verification_for_same_h
 #[tokio::test]
 async fn pending_commit_rejects_retired_source_file_version() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let handle = create_staged_handle(&repo, source_version_id).await;
@@ -676,7 +676,7 @@ async fn pending_commit_rejects_retired_source_file_version() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -721,8 +721,8 @@ async fn pending_commit_rejects_retired_source_file_version() {
 #[tokio::test]
 async fn committed_record_requires_result_location_on_staged_commit_child() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let source_asset_id = identity
@@ -741,7 +741,7 @@ async fn committed_record_requires_result_location_on_staged_commit_child() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -835,7 +835,7 @@ async fn committed_record_requires_result_location_on_staged_commit_child() {
                          '1970-01-01T00:00:00Z')",
             )
             .bind(i64::try_from(staged_child.id.0).unwrap())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .unwrap()
             .last_insert_rowid(),
@@ -867,8 +867,8 @@ async fn committed_record_requires_result_location_on_staged_commit_child() {
 #[tokio::test]
 async fn committed_record_rejects_retired_result_file_version() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let source_asset_id = identity
@@ -887,7 +887,7 @@ async fn committed_record_rejects_retired_result_file_version() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -972,8 +972,8 @@ async fn committed_record_rejects_retired_result_file_version() {
 #[tokio::test]
 async fn sidecar_commit_helper_links_staged_version_to_source_and_finalizes_pending_record() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let source_asset_id = source_asset_id(&identity, source_version_id).await;
@@ -987,7 +987,7 @@ async fn sidecar_commit_helper_links_staged_version_to_source_and_finalizes_pend
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -1080,7 +1080,7 @@ async fn sidecar_commit_helper_links_staged_version_to_source_and_finalizes_pend
 #[tokio::test]
 async fn sidecar_commit_helper_requires_existing_pending_lineage_record() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let handle = create_staged_handle(&repo, source_version_id).await;
@@ -1093,7 +1093,7 @@ async fn sidecar_commit_helper_requires_existing_pending_lineage_record() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let _verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -1135,7 +1135,7 @@ async fn sidecar_commit_helper_requires_existing_pending_lineage_record() {
 #[tokio::test]
 async fn sidecar_commit_helper_requires_target_path_from_commit_path() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
     let handle = create_staged_handle(&repo, source_version_id).await;
@@ -1148,7 +1148,7 @@ async fn sidecar_commit_helper_requires_target_path_from_commit_path() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -1180,7 +1180,7 @@ async fn sidecar_commit_helper_requires_target_path_from_commit_path() {
                 (SELECT COUNT(*) FROM file_versions), \
                 (SELECT COUNT(*) FROM file_locations)",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
 
@@ -1271,7 +1271,7 @@ async fn committed_with_intent(
         .await
         .unwrap();
     let target_path = format!("/media/{name}");
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -1311,7 +1311,7 @@ async fn committed_with_intent(
 #[tokio::test]
 async fn placement_lifecycle_copies_intent_and_marks_placed() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker = verification_worker(&pool).await;
 
     let staged =
@@ -1325,7 +1325,7 @@ async fn placement_lifecycle_copies_intent_and_marks_placed() {
         .unwrap();
     assert_eq!(found.id, staged.id);
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let placed = repo
         .mark_result_placed_in_tx(&mut tx, staged.id)
         .await
@@ -1351,7 +1351,7 @@ async fn placement_lifecycle_copies_intent_and_marks_placed() {
         retained.placement_state,
         Some(CommitPlacementState::Retained)
     );
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .mark_result_placed_in_tx(&mut tx, retained.id)
         .await
@@ -1370,7 +1370,7 @@ async fn placement_lifecycle_copies_intent_and_marks_placed() {
 #[tokio::test]
 async fn placement_triggers_reject_invalid_rows() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let pending = pending_record_fixture(&pool, &repo).await;
     let worker = sqlx::query_scalar::<_, i64>("SELECT id FROM workers WHERE name = 'verifier'")
         .fetch_one(&pool)
@@ -1387,7 +1387,7 @@ async fn placement_triggers_reject_invalid_rows() {
     .await;
     let placed =
         committed_with_intent(&pool, &repo, worker, CommitPlacementIntent::Staged, "p.mkv").await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.mark_result_placed_in_tx(&mut tx, placed.id)
         .await
         .unwrap();

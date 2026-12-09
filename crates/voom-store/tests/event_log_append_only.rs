@@ -21,9 +21,11 @@ use voom_store::test_support::fresh_initialized_pool_at;
 async fn update_on_events_row_is_rejected() {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(&pool)
+        .await
+        .unwrap();
     let id = repo
         .append_in_tx(
             &mut tx,
@@ -55,9 +57,11 @@ async fn update_on_events_row_is_rejected() {
 async fn delete_on_events_row_is_rejected() {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(&pool)
+        .await
+        .unwrap();
     let id = repo
         .append_in_tx(
             &mut tx,

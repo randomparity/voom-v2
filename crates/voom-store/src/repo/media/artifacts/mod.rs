@@ -1,5 +1,7 @@
 //! Artifact persistence split into semantic repository contracts.
 
+use crate::StorePool;
+use crate::StoreTx;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::SqlitePool;
@@ -451,8 +453,10 @@ pub struct SqliteArtifactRepo {
 
 impl SqliteArtifactRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -462,13 +466,13 @@ impl Repository for SqliteArtifactRepo {}
 pub trait ArtifactHandleRepo: Repository {
     async fn create_handle_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactHandle,
     ) -> Result<ArtifactHandle, VoomError>;
     async fn create_handle(&self, input: NewArtifactHandle) -> Result<ArtifactHandle, VoomError>;
     async fn record_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactLocation,
     ) -> Result<ArtifactLocation, VoomError>;
     async fn record_location(
@@ -477,7 +481,7 @@ pub trait ArtifactHandleRepo: Repository {
     ) -> Result<ArtifactLocation, VoomError>;
     async fn retire_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         location_id: ArtifactLocationId,
         now: OffsetDateTime,
     ) -> Result<ArtifactHandleId, VoomError>;
@@ -488,7 +492,7 @@ pub trait ArtifactHandleRepo: Repository {
     ) -> Result<ArtifactHandleId, VoomError>;
     async fn record_lineage_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactLineage,
     ) -> Result<ArtifactLineage, VoomError>;
     async fn record_lineage(&self, input: NewArtifactLineage)
@@ -504,12 +508,12 @@ pub trait ArtifactHandleRepo: Repository {
 pub trait ArtifactVerificationRepo: Repository {
     async fn record_verification_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactVerification,
     ) -> Result<ArtifactVerification, VoomError>;
     async fn latest_successful_verification_for_live_staging_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         handle_id: ArtifactHandleId,
     ) -> Result<Option<ArtifactVerification>, VoomError>;
     async fn list_verifications(
@@ -530,12 +534,12 @@ pub trait ArtifactVerificationRepo: Repository {
 pub trait ArtifactCommitRepo: Repository {
     async fn create_pending_commit_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactCommitRecord,
     ) -> Result<ArtifactCommitRecord, VoomError>;
     async fn mark_commit_committed_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: ArtifactCommitRecordId,
         result_file_version_id: FileVersionId,
         result_file_location_id: FileLocationId,
@@ -544,13 +548,13 @@ pub trait ArtifactCommitRepo: Repository {
     ) -> Result<ArtifactCommitRecord, VoomError>;
     async fn mark_commit_failed_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: ArtifactCommitRecordId,
         failure: ArtifactCommitFailure,
     ) -> Result<ArtifactCommitRecord, VoomError>;
     async fn mark_commit_recovery_required_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: ArtifactCommitRecordId,
         failure: ArtifactCommitFailure,
         recovery_reason: String,
@@ -565,7 +569,7 @@ pub trait ArtifactCommitRepo: Repository {
     ) -> Result<Vec<ArtifactCommitRecord>, VoomError>;
     async fn record_verified_sidecar_commit_rows_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewSidecarArtifactCommit,
     ) -> Result<SidecarArtifactCommit, VoomError>;
 }
@@ -574,7 +578,7 @@ pub trait ArtifactCommitRepo: Repository {
 impl ArtifactHandleRepo for SqliteArtifactRepo {
     async fn create_handle_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactHandle,
     ) -> Result<ArtifactHandle, VoomError> {
         SqliteArtifactRepo::create_handle_in_tx(self, tx, input).await
@@ -586,7 +590,7 @@ impl ArtifactHandleRepo for SqliteArtifactRepo {
 
     async fn record_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactLocation,
     ) -> Result<ArtifactLocation, VoomError> {
         SqliteArtifactRepo::record_location_in_tx(self, tx, input).await
@@ -601,7 +605,7 @@ impl ArtifactHandleRepo for SqliteArtifactRepo {
 
     async fn retire_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         location_id: ArtifactLocationId,
         now: OffsetDateTime,
     ) -> Result<ArtifactHandleId, VoomError> {
@@ -618,7 +622,7 @@ impl ArtifactHandleRepo for SqliteArtifactRepo {
 
     async fn record_lineage_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactLineage,
     ) -> Result<ArtifactLineage, VoomError> {
         SqliteArtifactRepo::record_lineage_in_tx(self, tx, input).await
@@ -647,7 +651,7 @@ impl ArtifactHandleRepo for SqliteArtifactRepo {
 impl ArtifactVerificationRepo for SqliteArtifactRepo {
     async fn record_verification_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactVerification,
     ) -> Result<ArtifactVerification, VoomError> {
         SqliteArtifactRepo::record_verification_in_tx(self, tx, input).await
@@ -655,7 +659,7 @@ impl ArtifactVerificationRepo for SqliteArtifactRepo {
 
     async fn latest_successful_verification_for_live_staging_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         handle_id: ArtifactHandleId,
     ) -> Result<Option<ArtifactVerification>, VoomError> {
         SqliteArtifactRepo::latest_successful_verification_for_live_staging_in_tx(
@@ -690,7 +694,7 @@ impl ArtifactVerificationRepo for SqliteArtifactRepo {
 impl ArtifactCommitRepo for SqliteArtifactRepo {
     async fn create_pending_commit_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewArtifactCommitRecord,
     ) -> Result<ArtifactCommitRecord, VoomError> {
         SqliteArtifactRepo::create_pending_commit_in_tx(self, tx, input).await
@@ -698,7 +702,7 @@ impl ArtifactCommitRepo for SqliteArtifactRepo {
 
     async fn mark_commit_committed_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: ArtifactCommitRecordId,
         result_file_version_id: FileVersionId,
         result_file_location_id: FileLocationId,
@@ -719,7 +723,7 @@ impl ArtifactCommitRepo for SqliteArtifactRepo {
 
     async fn mark_commit_failed_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: ArtifactCommitRecordId,
         failure: ArtifactCommitFailure,
     ) -> Result<ArtifactCommitRecord, VoomError> {
@@ -728,7 +732,7 @@ impl ArtifactCommitRepo for SqliteArtifactRepo {
 
     async fn mark_commit_recovery_required_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: ArtifactCommitRecordId,
         failure: ArtifactCommitFailure,
         recovery_reason: String,
@@ -759,7 +763,7 @@ impl ArtifactCommitRepo for SqliteArtifactRepo {
 
     async fn record_verified_sidecar_commit_rows_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewSidecarArtifactCommit,
     ) -> Result<SidecarArtifactCommit, VoomError> {
         SqliteArtifactRepo::record_verified_sidecar_commit_rows_in_tx(self, tx, input).await

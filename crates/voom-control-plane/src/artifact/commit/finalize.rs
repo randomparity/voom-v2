@@ -6,6 +6,7 @@
 //! completed audit event.
 
 use std::path::{Path, PathBuf};
+use voom_store::StoreTx;
 
 use super::pipeline::append_commit_event_in_tx;
 use voom_core::VoomError;
@@ -22,7 +23,7 @@ use crate::artifact::fs::ArtifactFileFacts;
 
 pub(crate) async fn finalize_commit_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &CommitFinalizeInput,
     target_facts: &ArtifactFileFacts,
 ) -> Result<CommitArtifactReport, VoomError> {

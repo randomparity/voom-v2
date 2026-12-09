@@ -27,7 +27,7 @@ async fn init_emits_schema_initialized_on_fresh_db() {
 
     // Read the events table — there should be exactly one schema.initialized row.
     let pool = connect(&url).await.unwrap();
-    let repo = SqliteEventRepo::new(pool);
+    let repo = SqliteEventRepo::new(pool.into());
     let page = repo
         .list(
             EventFilter {
@@ -66,7 +66,7 @@ async fn schema_initialized_event_emitted_on_recovery() {
         probe_schema(&pool).await.unwrap(),
         SchemaState::Current { .. }
     ));
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     let page = repo
         .list(
             EventFilter {
@@ -153,7 +153,7 @@ async fn concurrent_inits_never_double_write_schema_initialized() {
     }
 
     let pool = connect(&url).await.unwrap();
-    let repo = SqliteEventRepo::new(pool);
+    let repo = SqliteEventRepo::new(pool.into());
     let page = repo
         .list(
             EventFilter {
@@ -183,7 +183,7 @@ async fn init_does_not_emit_when_already_initialized() {
     assert!(report.already_initialized);
 
     let pool = connect(&url).await.unwrap();
-    let repo = SqliteEventRepo::new(pool);
+    let repo = SqliteEventRepo::new(pool.into());
     let page = repo
         .list(
             EventFilter {

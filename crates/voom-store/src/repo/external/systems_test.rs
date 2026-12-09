@@ -12,7 +12,7 @@ async fn repo() -> (SqliteExternalSystemRepo, voom_test_support::TempDatabase) {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteExternalSystemRepo::new(pool), tmp)
+    (SqliteExternalSystemRepo::new(pool.into()), tmp)
 }
 
 fn now() -> OffsetDateTime {
@@ -32,7 +32,9 @@ fn sample() -> NewExternalSystem {
 #[tokio::test]
 async fn register_then_get_round_trips_every_field() {
     let (repo, _tmp) = repo().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let created = repo.register_in_tx(&mut tx, sample(), now()).await.unwrap();
     tx.commit().await.unwrap();
     assert!(created.id.0 > 0);
@@ -50,7 +52,9 @@ async fn register_then_get_round_trips_every_field() {
 #[tokio::test]
 async fn malformed_connection_profile_preserves_serde_source() {
     let (repo, _tmp) = repo().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let created = repo.register_in_tx(&mut tx, sample(), now()).await.unwrap();
     tx.commit().await.unwrap();
     let created_id = created.id;
@@ -91,7 +95,9 @@ async fn get_missing_system_is_none() {
 #[tokio::test]
 async fn list_returns_active_systems_in_id_order() {
     let (repo, _tmp) = repo().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let a = repo.register_in_tx(&mut tx, sample(), now()).await.unwrap();
     let mut second = sample();
     second.display_name = "remote".to_owned();
@@ -108,7 +114,9 @@ async fn list_returns_active_systems_in_id_order() {
 #[tokio::test]
 async fn set_health_updates_status_and_returns_row() {
     let (repo, _tmp) = repo().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let created = repo.register_in_tx(&mut tx, sample(), now()).await.unwrap();
     let updated = repo
         .set_health_in_tx(&mut tx, created.id, ExternalSystemHealth::Healthy)
@@ -124,7 +132,9 @@ async fn set_health_updates_status_and_returns_row() {
 #[tokio::test]
 async fn set_health_on_missing_system_is_none() {
     let (repo, _tmp) = repo().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let outcome = repo
         .set_health_in_tx(
             &mut tx,

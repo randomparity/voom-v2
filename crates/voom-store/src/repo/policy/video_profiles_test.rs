@@ -8,7 +8,7 @@ async fn repo() -> (
 ) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    (SqliteVideoProfileRepo::new(pool.clone()), pool, tmp)
+    (SqliteVideoProfileRepo::new(pool.clone().into()), pool, tmp)
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -360,7 +361,7 @@ async fn record_verification_started_for_worker(
 
 async fn append_verification_started_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     handle_id: ArtifactHandleId,
     location_id: ArtifactLocationId,
     path: &str,
@@ -432,7 +433,7 @@ async fn persist_verification_outcome(
 
 async fn revalidate_selected_live_location(
     artifacts: &SqliteArtifactRepo,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     handle_id: ArtifactHandleId,
     location_id: ArtifactLocationId,
     path: &str,
@@ -545,7 +546,7 @@ fn new_verification_input(
 
 async fn append_terminal_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification: &voom_store::repo::media::artifacts::ArtifactVerification,
     outcome: &VerifyOutcome,
     occurred_at: time::OffsetDateTime,

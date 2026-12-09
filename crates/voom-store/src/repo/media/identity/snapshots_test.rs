@@ -20,7 +20,9 @@ async fn media_snapshot(
         })
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let snapshot = repo
         .record_media_snapshot_in_tx(
             &mut tx,
@@ -65,9 +67,11 @@ fn get_media_snapshot_file_versions_in_tx_prepares_sorted_unique_ids() {
 async fn get_media_snapshot_file_versions_in_tx_empty_query_executes_no_sql() {
     let (repo, _tmp) = fresh().await;
     let query = MediaSnapshotFileVersionQuery::new([]).unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE media_snapshots RENAME TO unavailable_media_snapshots")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
 
@@ -83,9 +87,11 @@ async fn get_media_snapshot_file_versions_in_tx_empty_query_executes_no_sql() {
 async fn get_media_snapshot_file_versions_in_tx_nonempty_query_executes_sql() {
     let (repo, _tmp) = fresh().await;
     let query = MediaSnapshotFileVersionQuery::new([MediaSnapshotId(1)]).unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE media_snapshots RENAME TO unavailable_media_snapshots")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
 
@@ -110,7 +116,9 @@ async fn get_media_snapshot_file_versions_in_tx_deduplicates_and_orders_rows() {
         second_snapshot_id,
     ])
     .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
 
     let rows = repo
         .get_media_snapshot_file_versions_in_tx(&mut tx, &query)
@@ -131,7 +139,9 @@ async fn get_media_snapshot_file_versions_in_tx_accepts_more_than_one_thousand_i
     let (repo, _tmp) = fresh().await;
     let snapshot_ids: Vec<MediaSnapshotId> = (1..=1_001).map(MediaSnapshotId).collect();
     let query = MediaSnapshotFileVersionQuery::new(snapshot_ids).unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
 
     let rows = repo
         .get_media_snapshot_file_versions_in_tx(&mut tx, &query)
@@ -156,7 +166,9 @@ async fn record_and_list_media_snapshot() {
         })
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let snap = repo
         .record_media_snapshot_in_tx(
             &mut tx,
@@ -201,7 +213,9 @@ async fn active_version_snapshot_pair_selects_newest_rows() {
         })
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.record_media_snapshot_in_tx(
         &mut tx,
         NewMediaSnapshot {
@@ -265,7 +279,9 @@ async fn active_version_snapshot_pair_does_not_fall_back_to_older_version() {
         })
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.record_media_snapshot_in_tx(
         &mut tx,
         NewMediaSnapshot {

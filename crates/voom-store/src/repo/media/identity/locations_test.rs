@@ -124,7 +124,9 @@ async fn live_local_chain_tips_filters_scope_and_orders_locations() {
         .await
         .unwrap();
     let retired = create_location(&repo, second_version.id, (), "/retired").await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_location_in_tx(&mut tx, retired.id, T0, retired.epoch)
         .await
         .unwrap();
@@ -154,7 +156,9 @@ async fn live_local_chain_tips_excludes_retired_candidate_versions() {
     let asset = repo.create_file_asset(T0).await.unwrap();
     let version = create_version(&repo, asset.id, "retired", None).await;
     let location = create_location(&repo, version.id, (), "/retired-tip").await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_version_in_tx(&mut tx, version.id, T0 + Duration::seconds(1), 0)
         .await
         .unwrap();
@@ -173,7 +177,9 @@ async fn live_local_chain_tips_returns_older_active_tip_when_newer_version_is_re
     let older_location = create_location(&repo, older.id, (), "/older").await;
     let newer = create_version(&repo, asset.id, "newer", Some(older.id)).await;
     let newer_location = create_location(&repo, newer.id, (), "/newer").await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_version_in_tx(&mut tx, newer.id, T0 + Duration::seconds(1), 0)
         .await
         .unwrap();
@@ -240,7 +246,9 @@ async fn list_live_file_locations_by_version_in_tx_sees_within_tx_inserts() {
         .await
         .unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let loc = repo
         .create_file_location_in_tx(
             &mut tx,
@@ -296,7 +304,9 @@ async fn list_live_file_locations_by_version_in_tx_excludes_retired() {
         .await
         .unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let live = repo
         .create_file_location_in_tx(
             &mut tx,
@@ -361,7 +371,9 @@ async fn list_live_file_locations_by_version_in_tx_reports_negative_id_as_databa
         })
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let location = repo
         .create_file_location_in_tx(
             &mut tx,
@@ -379,7 +391,7 @@ async fn list_live_file_locations_by_version_in_tx_reports_negative_id_as_databa
         .unwrap();
     sqlx::query("UPDATE file_locations SET id = -7 WHERE id = ?")
         .bind(i64::try_from(location.id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
 
@@ -409,7 +421,9 @@ async fn fresh_with_one_live_location() -> (
         })
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let loc = repo
         .create_file_location_in_tx(
             &mut tx,
@@ -449,7 +463,7 @@ async fn live_rooted_location_lookup_preserves_retired_version_and_corruption_ev
     assert_eq!(found.file_version_id, loc.file_version_id);
     sqlx::query("UPDATE file_locations SET observed_at = 'invalid' WHERE id = ?")
         .bind(i64::try_from(loc.id.0).unwrap())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .unwrap();
     assert!(matches!(
@@ -459,7 +473,7 @@ async fn live_rooted_location_lookup_preserves_retired_version_and_corruption_ev
     sqlx::query("UPDATE file_locations SET observed_at = ? WHERE id = ?")
         .bind(iso8601(T0).unwrap())
         .bind(i64::try_from(loc.id.0).unwrap())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .unwrap();
     repo.retire_file_location_in_tx(&mut tx, loc.id, T0, 0)
@@ -480,7 +494,9 @@ async fn retire_file_location_happy_path_sets_retired_at_and_bumps_epoch() {
     assert!(loc.retired_at.is_none());
     assert_eq!(loc.epoch, 0);
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let retired = repo
         .retire_file_location_in_tx(&mut tx, loc.id, T0 + Duration::seconds(7), 0)
         .await
@@ -495,14 +511,18 @@ async fn retire_file_location_happy_path_sets_retired_at_and_bumps_epoch() {
 async fn retire_file_location_already_terminal_is_conflict() {
     let (repo, loc, _tmp) = fresh_with_one_live_location().await;
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_location_in_tx(&mut tx, loc.id, T0 + Duration::seconds(1), 0)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
     // Second retire must reject — the row is already terminal.
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .retire_file_location_in_tx(&mut tx, loc.id, T0 + Duration::seconds(2), 1)
         .await
@@ -528,7 +548,9 @@ async fn retire_file_location_stale_epoch_on_live_row_is_conflict() {
         .await
         .unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .retire_file_location_in_tx(&mut tx, loc.id, T0 + Duration::seconds(1), 0)
         .await
@@ -546,7 +568,9 @@ async fn update_file_location_address_happy_path_sets_address_and_bumps_epoch() 
     let (repo, loc, _tmp) = fresh_with_one_live_location().await;
     assert_eq!(loc.epoch, 0);
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let updated = repo
         .update_file_location_address_in_tx(
             &mut tx,
@@ -585,7 +609,9 @@ async fn update_file_location_address_stale_epoch_is_conflict_and_no_write() {
         .await
         .unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .update_file_location_address_in_tx(
             &mut tx,
@@ -614,13 +640,17 @@ async fn update_file_location_address_stale_epoch_is_conflict_and_no_write() {
 async fn update_file_location_address_on_retired_row_is_conflict() {
     let (repo, loc, _tmp) = fresh_with_one_live_location().await;
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_location_in_tx(&mut tx, loc.id, T0 + Duration::seconds(1), 0)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .update_file_location_address_in_tx(
             &mut tx,

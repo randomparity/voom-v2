@@ -11,7 +11,7 @@ async fn repo() -> (SqliteExternalSystemRepo, voom_test_support::TempDatabase) {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteExternalSystemRepo::new(pool), tmp)
+    (SqliteExternalSystemRepo::new(pool.into()), tmp)
 }
 
 fn now() -> OffsetDateTime {
@@ -19,7 +19,9 @@ fn now() -> OffsetDateTime {
 }
 
 async fn system(repo: &SqliteExternalSystemRepo) -> ExternalSystemId {
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let created = repo
         .register_in_tx(
             &mut tx,

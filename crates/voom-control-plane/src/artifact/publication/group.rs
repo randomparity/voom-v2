@@ -2,11 +2,11 @@
 //! applied receipt has passed the final transaction's guards.
 
 use serde_json::json;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::VoomError;
 use voom_events::payload::{ArtifactCommitCompletedPayload, AssetBundleMemberAddedPayload};
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::media::artifact_commit_intents::ArtifactCommitIntent;
 use voom_store::repo::media::artifacts::{ArtifactCommitRecord, NewSidecarArtifactCommit};
 use voom_store::repo::media::audio_extract_operations::{
@@ -22,7 +22,7 @@ use crate::cases::append_event;
 
 pub(crate) async fn finish_extraction_group_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioExtractOperationRecord,
     claim: &NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
@@ -122,7 +122,7 @@ type MemberEvidence = (
 
 async fn read_member_evidence_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioExtractOperationRecord,
     claim: &NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
@@ -162,7 +162,7 @@ async fn read_member_evidence_in_tx(
 
 async fn create_member_catalog_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     record: &ArtifactCommitRecord,
     probe: &OwnerProbeEvidence,
@@ -242,7 +242,7 @@ fn completion_result(
 
 async fn bind_member_lineage_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioExtractOperationRecord,
     output: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationOutput,
     committed: &voom_store::repo::media::artifacts::SidecarArtifactCommit,

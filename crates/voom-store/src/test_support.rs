@@ -38,6 +38,40 @@ use crate::repo::execution::workers::{
     NewCapability, NewGrant, NewWorker, SqliteWorkerRepo, Worker, WorkerKind,
 };
 
+/// Open a deferred transaction for tests that pass it to `*_in_tx` repository methods.
+///
+/// # Errors
+/// Propagates the opener's database error.
+pub async fn begin_test_tx(pool: &SqlitePool) -> Result<crate::StoreTx<'static>, VoomError> {
+    crate::tx::begin_write_first(&crate::StorePool::wrap(pool), "test transaction").await
+}
+
+/// Open a `BEGIN IMMEDIATE` transaction for tests that hold the write lock while contending.
+///
+/// # Errors
+/// Propagates the opener's database error.
+pub async fn begin_test_immediate_tx(
+    pool: &SqlitePool,
+) -> Result<crate::StoreTx<'static>, VoomError> {
+    crate::tx::begin_read_then_write(&crate::StorePool::wrap(pool), "test transaction").await
+}
+
+/// Open a deferred transaction on a caller-chosen connection, for tests whose subject depends
+/// on per-connection state such as `PRAGMA foreign_keys`.
+///
+/// # Errors
+/// Propagates the driver's database error.
+pub async fn begin_test_tx_on(
+    connection: &mut SqliteConnection,
+) -> Result<crate::StoreTx<'_>, VoomError> {
+    use sqlx::Connection as _;
+    connection
+        .begin()
+        .await
+        .map(crate::StoreTx::from_raw)
+        .map_err(|error| VoomError::database_context("test transaction", error))
+}
+
 /// Shared default timestamp for builder fixtures and tests. Keyed on
 /// `OffsetDateTime::UNIX_EPOCH` so snapshot diffs are stable across runs.
 /// Hoisted here so the 6+ `const T0` declarations across the test suite

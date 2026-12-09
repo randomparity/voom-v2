@@ -10,6 +10,7 @@
 //! See `docs/adr/0019-commit-gate-lineage-commit-check.md` and
 //! `docs/adr/0152-delete-destructive-commit-gate.md`.
 
+use crate::StoreTx;
 use std::collections::BTreeSet;
 
 use sqlx::Row;
@@ -61,7 +62,7 @@ pub struct LineageCommitLeaseCheck {
 /// Returns `VoomError::Database` on any storage failure (closure walk or lease
 /// query). Callers treat an error as fail-closed — the commit must not proceed.
 pub async fn check_lineage_commit_leases_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     identity_repo: &dyn FileLocationRepo,
     file_asset_id: FileAssetId,
     file_version_id: FileVersionId,
@@ -83,7 +84,7 @@ pub async fn check_lineage_commit_leases_in_tx(
 /// `(file_asset_id, file_version_id)`. DB-internal only — no external alias
 /// resolver (none is registered in production).
 async fn build_lineage_closure(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     identity_repo: &dyn FileLocationRepo,
     file_asset_id: FileAssetId,
     file_version_id: FileVersionId,
@@ -105,7 +106,7 @@ async fn build_lineage_closure(
                 file_asset_id.0,
                 concat!(module_path!(), ": ", stringify!(file_asset_id.0)),
             )?)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("asset_bundle_members lineage lookup", e))?;
     for raw in bundle_rows {
@@ -129,7 +130,7 @@ async fn build_lineage_closure(
 /// before cleanup has run (design §1235–1241). Terminal leases
 /// (`release_reason IS NOT NULL`) are excluded.
 async fn overlapping_live_leases_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     closure: &LineageCommitClosure,
     now: OffsetDateTime,
 ) -> Result<Vec<(UseLeaseId, bool, LeaseScope)>, VoomError> {
@@ -166,7 +167,7 @@ async fn overlapping_live_leases_in_tx(
     .bind(&bundles_json)
     .bind(&versions_json)
     .bind(&locations_json)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("lineage-commit blocking-lease overlap", e))?;
 

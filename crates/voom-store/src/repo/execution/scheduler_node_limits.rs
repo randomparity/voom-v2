@@ -1,5 +1,7 @@
 //! Scheduler-owned node capacity limits.
 
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{NodeId, VoomError};
@@ -22,8 +24,10 @@ pub struct SqliteSchedulerNodeLimitRepo {
 
 impl SqliteSchedulerNodeLimitRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -32,7 +36,7 @@ impl Repository for SqliteSchedulerNodeLimitRepo {}
 impl SqliteSchedulerNodeLimitRepo {
     pub async fn node_limit_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
     ) -> Result<u32, VoomError> {
         let row =
@@ -41,7 +45,7 @@ impl SqliteSchedulerNodeLimitRepo {
                     node_id.0,
                     concat!(module_path!(), ": ", stringify!(node_id.0)),
                 )?)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.raw_conn())
                 .await
                 .map_err(|e| VoomError::database_context("scheduler_node_limits get", e))?;
 

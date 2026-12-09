@@ -2,8 +2,6 @@ use crate::StorePool;
 use std::error::Error as _;
 use std::num::TryFromIntError;
 
-use sqlx::Acquire as _;
-
 use time::OffsetDateTime;
 use voom_core::{BundleId, FileVersionId, LeaseId, MediaSnapshotId, WorkerId};
 
@@ -154,7 +152,7 @@ async fn fixture() -> Fixture {
     );
     Fixture {
         pool: pool.clone(),
-        repo: SqliteAudioExtractOperationRepo::new(pool),
+        repo: SqliteAudioExtractOperationRepo::new(pool.into()),
         source_file_version_id,
         source_bundle_id,
         source_media_snapshot_id,
@@ -501,7 +499,9 @@ async fn lease_heartbeat_cannot_resurrect_an_expired_operation_claim() {
         expires_at: OffsetDateTime::from_unix_timestamp(10).unwrap(),
     };
     fixture.repo.acquire_claim(&claim, now).await.unwrap();
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
 
     let error = SqliteAudioExtractOperationRepo::renew_claims_for_lease_in_tx(
         &mut tx,
@@ -544,7 +544,9 @@ async fn claim_assertion_preserves_heartbeat_extended_expiry() {
         expires_at: OffsetDateTime::from_unix_timestamp(10).unwrap(),
     };
     fixture.repo.acquire_claim(&claim, now).await.unwrap();
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     SqliteAudioExtractOperationRepo::renew_claims_for_lease_in_tx(
         &mut tx,
         fixture.lease_id,
@@ -822,7 +824,9 @@ async fn abort_membership_rejects_orphaned_output() {
         .execute(&mut *connection)
         .await
         .unwrap();
-    let mut tx = connection.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx_on(&mut connection)
+        .await
+        .unwrap();
     // Each surviving ID must independently prevent false standalone classification.
     for (commit, handle, verification) in [(42, 1, 1), (42, 2, 2), (43, 1, 2), (43, 2, 1)] {
         let error = SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(
@@ -883,7 +887,9 @@ async fn force_claimed_state(fixture: &Fixture, state: &str, generation: u32, to
 }
 
 async fn abandon(fixture: &Fixture, operation_id: u64, generation: u32) -> Result<(), VoomError> {
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let result = SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
         operation_id,
@@ -1179,7 +1185,9 @@ async fn commit_association_reports_abandoned_operation_as_conflict() {
         .execute(&mut *connection)
         .await
         .unwrap();
-    let mut tx = connection.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx_on(&mut connection)
+        .await
+        .unwrap();
     SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
         id,
@@ -1203,7 +1211,7 @@ async fn commit_association_reports_abandoned_operation_as_conflict() {
         "UPDATE audio_extract_operations SET state = 'prepared', finished_at = NULL WHERE id = ?",
     )
     .bind(i64::try_from(id).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     let error = SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(
@@ -1231,7 +1239,9 @@ async fn commit_association_reports_abandoned_operation_as_conflict() {
     })
     .await
     .unwrap();
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let error = SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(
         &mut tx,
         ArtifactCommitRecordId(42),
@@ -1276,7 +1286,9 @@ async fn get_by_id_reads_the_operation_and_misses_unknown_ids() {
         .get_exact_by_key(&fixture.operation(), &outputs())
         .await
         .unwrap();
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let by_id = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, id)
         .await
         .unwrap();

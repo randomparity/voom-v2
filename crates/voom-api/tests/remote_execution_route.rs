@@ -222,7 +222,7 @@ impl ApiFixture {
 
     async fn ticket_state(&self, ticket_id: TicketId) -> TicketState {
         let pool = voom_store::connect(&self.url).await.unwrap();
-        SqliteTicketRepo::new(pool)
+        SqliteTicketRepo::new(pool.into())
             .get(ticket_id)
             .await
             .unwrap()
@@ -1279,7 +1279,7 @@ async fn canonical_worker_acquires_namespaced_workflow() {
                         "file_location_id": location_id}, "rights": ["read"]}
         ],
     });
-    let ticket = SqliteTicketRepo::new(pool.clone())
+    let ticket = SqliteTicketRepo::new(pool.clone().into())
         .create(NewTicket {
             job_id: None,
             kind: ticket_op("synthetic.workflow.operation.transcode_video"),

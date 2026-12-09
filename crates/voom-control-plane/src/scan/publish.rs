@@ -8,9 +8,9 @@
 //! location retirement.
 
 use std::path::Path;
+use voom_store::StoreTx;
 
 use serde_json::Value;
-use sqlx::Sqlite;
 use time::OffsetDateTime;
 use voom_core::{
     BundleId, FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator,
@@ -47,7 +47,7 @@ pub(super) struct PublicationSummary {
 /// from retirement but publish nothing here.
 pub(super) async fn publish_session_evidence_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     scan_session_id: ScanSessionId,
     storage_root_id: StorageRootId,
     now: OffsetDateTime,
@@ -103,7 +103,7 @@ impl PublishedFacts {
 /// Publish one observation. Returns whether it attached as a hardlink.
 async fn publish_one(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     observation: &ScanObservation,
     evidence: &ScanObservationEvidence,
     storage_root_id: StorageRootId,
@@ -218,7 +218,7 @@ struct PublishedSidecar {
 
 async fn persist_bundle_sidecars(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_version_id: FileVersionId,
     display_path: &Path,
     storage_root_id: StorageRootId,
@@ -239,7 +239,7 @@ async fn persist_bundle_sidecars(
 }
 
 async fn resolve_same_address(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     candidate: &PublishedFacts,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
@@ -269,7 +269,7 @@ async fn resolve_same_address(
 /// mismatched bytes onto a stale version.
 async fn resolve_hardlink(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     candidate: &PublishedFacts,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
@@ -321,7 +321,7 @@ async fn resolve_hardlink(
 
 async fn ingest_new_scanned_file(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: NewScanIdentity<'_>,
 ) -> Result<ResolvedIdentity, VoomError> {
     let NewScanIdentity {
@@ -366,7 +366,7 @@ struct NewScanIdentity<'a> {
 }
 
 async fn record_inode_fact(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_location_id: FileLocationId,
     candidate: &PublishedFacts,
     now: OffsetDateTime,
@@ -388,7 +388,7 @@ async fn record_inode_fact(
 /// Ensure every published sidecar is a member of its primary's bundle.
 async fn persist_sidecar(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     bundle_id: BundleId,
     storage_root_id: StorageRootId,
     sidecar: PublishedSidecar,
@@ -445,7 +445,7 @@ async fn persist_sidecar(
 
 async fn require_sidecar_membership(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     bundle_id: BundleId,
     sidecar: &PublishedSidecar,
     file_asset_id: FileAssetId,
@@ -498,7 +498,7 @@ async fn require_sidecar_membership(
 )]
 async fn emit_ingest_events(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     outcome: &IngestOutcome,
     observed_at: OffsetDateTime,
 ) -> Result<IngestedIds, VoomError> {

@@ -2,6 +2,7 @@
 //! (Sprint 17, T11). Operator config for what a future daemon may observe.
 //! Shape and rationale: `docs/adr/0027-library-root-and-scan-configuration.md`.
 
+use crate::StorePool;
 use sqlx::SqlitePool;
 use voom_core::VoomError;
 
@@ -45,8 +46,10 @@ pub struct SqliteLibraryRepo {
 
 impl SqliteLibraryRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

@@ -2,6 +2,7 @@ use super::super::Repository;
 use super::super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
 use super::{MediaWorkKind, SqliteIdentityRepo};
 use crate::StorePool;
+use crate::StoreTx;
 use crate::tx::begin_write_first;
 use async_trait::async_trait;
 use sqlx::Row;
@@ -48,7 +49,7 @@ pub struct MediaVariant {
 pub trait MediaWorkRepo: Repository {
     async fn create_media_work_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewMediaWork,
     ) -> Result<MediaWork, VoomError>;
     async fn create_media_work(&self, input: NewMediaWork) -> Result<MediaWork, VoomError>;
@@ -56,7 +57,7 @@ pub trait MediaWorkRepo: Repository {
     async fn list_media_works(&self, limit: u32) -> Result<Vec<MediaWork>, VoomError>;
     async fn update_media_work_provisional_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: MediaWorkId,
         provisional: bool,
         expected_epoch: u64,
@@ -67,7 +68,7 @@ pub trait MediaWorkRepo: Repository {
 pub trait MediaVariantRepo: Repository {
     async fn create_media_variant_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewMediaVariant,
     ) -> Result<MediaVariant, VoomError>;
     async fn create_media_variant(&self, input: NewMediaVariant)
@@ -82,7 +83,7 @@ pub trait MediaVariantRepo: Repository {
     ) -> Result<Vec<MediaVariant>, VoomError>;
     async fn update_media_variant_provisional_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: MediaVariantId,
         provisional: bool,
         expected_epoch: u64,
@@ -93,7 +94,7 @@ pub trait MediaVariantRepo: Repository {
 impl MediaWorkRepo for SqliteIdentityRepo {
     async fn create_media_work_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewMediaWork,
     ) -> Result<MediaWork, VoomError> {
         let ts = iso8601(input.created_at)?;
@@ -105,7 +106,7 @@ impl MediaWorkRepo for SqliteIdentityRepo {
         .bind(&input.display_title)
         .bind(i64::from(input.provisional))
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_works insert", e))?;
         let id = MediaWorkId(u64_from_i64(
@@ -153,7 +154,7 @@ impl MediaWorkRepo for SqliteIdentityRepo {
 
     async fn update_media_work_provisional_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: MediaWorkId,
         provisional: bool,
         expected_epoch: u64,
@@ -171,7 +172,7 @@ impl MediaWorkRepo for SqliteIdentityRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_works update", e))?;
         if res.rows_affected() != 1 {
@@ -189,7 +190,7 @@ impl MediaWorkRepo for SqliteIdentityRepo {
 impl MediaVariantRepo for SqliteIdentityRepo {
     async fn create_media_variant_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewMediaVariant,
     ) -> Result<MediaVariant, VoomError> {
         let ts = iso8601(input.created_at)?;
@@ -204,7 +205,7 @@ impl MediaVariantRepo for SqliteIdentityRepo {
         .bind(&input.label)
         .bind(i64::from(input.provisional))
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_variants insert", e))?;
         let id = MediaVariantId(u64_from_i64(
@@ -267,7 +268,7 @@ impl MediaVariantRepo for SqliteIdentityRepo {
 
     async fn update_media_variant_provisional_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: MediaVariantId,
         provisional: bool,
         expected_epoch: u64,
@@ -285,7 +286,7 @@ impl MediaVariantRepo for SqliteIdentityRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_variants update", e))?;
         if res.rows_affected() != 1 {
@@ -303,7 +304,7 @@ pub(super) const SELECT_MEDIA_WORK_COLS: &str = "SELECT id, kind, display_title,
      FROM media_works WHERE id = ?";
 
 pub(super) async fn get_media_work_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: MediaWorkId,
 ) -> Result<Option<MediaWork>, VoomError> {
     let row = sqlx::query(SELECT_MEDIA_WORK_COLS)
@@ -311,7 +312,7 @@ pub(super) async fn get_media_work_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_works get_in_tx", e))?;
     row.as_ref().map(row_to_media_work).transpose()
@@ -353,7 +354,7 @@ pub(super) const SELECT_MEDIA_VARIANT_COLS: &str = "SELECT id, media_work_id, la
      FROM media_variants WHERE id = ?";
 
 pub(super) async fn get_media_variant_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: MediaVariantId,
 ) -> Result<Option<MediaVariant>, VoomError> {
     let row = sqlx::query(SELECT_MEDIA_VARIANT_COLS)
@@ -361,7 +362,7 @@ pub(super) async fn get_media_variant_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_variants get_in_tx", e))?;
     row.as_ref().map(row_to_media_variant).transpose()

@@ -43,7 +43,7 @@ async fn fresh_pool() -> (SqlitePool, TempDatabase) {
 }
 
 async fn seed(pool: &SqlitePool, value: &str) -> Seed {
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let asset = identity.create_file_asset(T0).await.unwrap();
     let version = identity
         .create_file_version(NewFileVersion {
@@ -56,7 +56,7 @@ async fn seed(pool: &SqlitePool, value: &str) -> Seed {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let location = identity
         .create_file_location_in_tx(
             &mut tx,
@@ -80,8 +80,8 @@ async fn seed(pool: &SqlitePool, value: &str) -> Seed {
 
 /// Attach `asset_id` to a fresh bundle and return the bundle id.
 async fn bundle_for_asset(pool: &SqlitePool, asset_id: FileAssetId) -> voom_core::BundleId {
-    let identity = SqliteIdentityRepo::new(pool.clone());
-    let bundles = SqliteBundleRepo::new(pool.clone());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
+    let bundles = SqliteBundleRepo::new(pool.clone().into());
     let work = identity
         .create_media_work(NewMediaWork {
             kind: MediaWorkKind::Movie,
@@ -120,7 +120,7 @@ async fn bundle_for_asset(pool: &SqlitePool, asset_id: FileAssetId) -> voom_core
 }
 
 async fn acquire(pool: &SqlitePool, input: NewUseLease) -> voom_core::UseLeaseId {
-    SqliteUseLeaseRepo::new(pool.clone())
+    SqliteUseLeaseRepo::new(pool.clone().into())
         .acquire(input)
         .await
         .unwrap()
@@ -140,8 +140,8 @@ fn ttl_lease(scope: LeaseScope, mode: BlockingMode) -> NewUseLease {
 }
 
 async fn run(pool: &SqlitePool, seed: &Seed, now: time::OffsetDateTime) -> LineageCommitLeaseCheck {
-    let identity = SqliteIdentityRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let out =
         check_lineage_commit_leases_in_tx(&mut tx, &identity, seed.asset_id, seed.version_id, now)
             .await
@@ -236,7 +236,7 @@ async fn advisory_lease_is_evaluated_but_does_not_block() {
 async fn released_terminal_lease_does_not_block() {
     let (pool, _tmp) = fresh_pool().await;
     let s = seed(&pool, "/srv/a").await;
-    let leases = SqliteUseLeaseRepo::new(pool.clone());
+    let leases = SqliteUseLeaseRepo::new(pool.clone().into());
     let lease = leases
         .acquire(ttl_lease(
             LeaseScope::Version(s.version_id),

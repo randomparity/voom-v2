@@ -428,7 +428,9 @@ async fn stage_verify_and_fail_commit_bytes(
     // and a leftover temp sibling from the retired host-side flow shape.
     std::fs::write(&target_path, b"concurrent writer").unwrap();
     std::fs::write(format!("{target_path}.tmp"), b"recovery bytes").unwrap();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let failed = cp
         .artifacts()
         .mark_commit_failed_in_tx(
@@ -467,7 +469,9 @@ async fn stage_verify_and_recovery_commit_bytes(
     // and a leftover temp sibling from the retired host-side flow shape.
     std::fs::write(&target_path, b"concurrent writer").unwrap();
     std::fs::write(format!("{target_path}.tmp"), b"recovery bytes").unwrap();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     cp.artifacts()
         .mark_commit_recovery_required_in_tx(
             &mut tx,
@@ -540,7 +544,9 @@ async fn create_pending_commit(
     verification_id: ArtifactVerificationId,
     target_path: &str,
 ) -> voom_store::repo::media::artifacts::ArtifactCommitRecord {
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let record = cp
         .artifacts()
         .create_pending_commit_in_tx(

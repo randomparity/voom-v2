@@ -14,7 +14,7 @@ async fn repo() -> (
         .await
         .unwrap();
     seed_node(&pool).await;
-    (SqliteSchedulerNodeLimitRepo::new(pool), tmp)
+    (SqliteSchedulerNodeLimitRepo::new(pool.into()), tmp)
 }
 
 async fn seed_node(pool: &sqlx::SqlitePool) {
@@ -33,7 +33,9 @@ async fn seed_node(pool: &sqlx::SqlitePool) {
 #[tokio::test]
 async fn defaults_to_one_and_upserts() {
     let (repo, _tmp) = repo().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     assert_eq!(repo.node_limit_in_tx(&mut tx, NodeId(3)).await.unwrap(), 1);
     tx.commit().await.unwrap();
 
@@ -48,7 +50,9 @@ async fn defaults_to_one_and_upserts() {
     assert_eq!(second.created_at, first.created_at);
     assert!(second.updated_at > first.updated_at);
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     assert_eq!(repo.node_limit_in_tx(&mut tx, NodeId(3)).await.unwrap(), 4);
     tx.commit().await.unwrap();
 }

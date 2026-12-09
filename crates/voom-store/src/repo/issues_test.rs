@@ -105,8 +105,8 @@ where
 #[tokio::test]
 async fn open_terminal_failure_inserts_issue_and_ticket_lease_links() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let id = repo
         .open_terminal_failure_in_tx(
@@ -173,8 +173,8 @@ async fn open_terminal_failure_inserts_issue_and_ticket_lease_links() {
 #[tokio::test]
 async fn open_terminal_failure_without_lease_links_only_ticket() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let id = repo
         .open_terminal_failure_in_tx(
@@ -211,8 +211,8 @@ async fn open_terminal_failure_without_lease_links_only_ticket() {
 #[tokio::test]
 async fn open_terminal_failure_is_idempotent_per_ticket() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let first = repo
         .open_terminal_failure_in_tx(
@@ -256,8 +256,8 @@ async fn open_terminal_failure_is_idempotent_per_ticket() {
 #[tokio::test]
 async fn upsert_policy_issue_creates_then_updates_same_dedupe_key() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let created = repo
         .upsert_policy_noncompliant_in_tx(
@@ -293,8 +293,8 @@ async fn upsert_policy_issue_creates_then_updates_same_dedupe_key() {
 #[tokio::test]
 async fn resolve_matching_policy_issue_resolves_only_exact_dedupe_key() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let matching_key = "policy_noncompliant:v1:policy_document_id=1:input_set_id=2:check=matching";
     let other_key = "policy_noncompliant:v1:policy_document_id=1:input_set_id=2:check=other";
     let matching = repo
@@ -343,8 +343,8 @@ async fn resolve_matching_policy_issue_resolves_only_exact_dedupe_key() {
 #[tokio::test]
 async fn list_open_policy_issues_by_document_and_input_prefix_for_no_longer_emitted_resolution() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let prefix = "policy_noncompliant:v1:policy_document_id=1:input_set_id=2:%";
     let matching = repo
         .upsert_policy_noncompliant_in_tx(
@@ -398,8 +398,8 @@ async fn provenance(
     pool: &sqlx::SqlitePool,
     ticket: u64,
 ) -> Result<Option<TerminalFailureProvenance>, VoomError> {
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let out = repo
         .terminal_failure_provenance_in_tx(&mut tx, TicketId(ticket))
         .await;
@@ -408,8 +408,8 @@ async fn provenance(
 }
 
 async fn open_terminal(pool: &sqlx::SqlitePool, ticket: u64, lease: Option<u64>) -> IssueId {
-    let repo = SqliteIssueRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let id = repo
         .open_terminal_failure_in_tx(
             &mut tx,

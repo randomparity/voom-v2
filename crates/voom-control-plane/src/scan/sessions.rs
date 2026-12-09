@@ -1,6 +1,5 @@
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use sqlx::{Sqlite, Transaction};
 use time::{Duration, OffsetDateTime};
 use voom_core::{
     FileLocationId, NodeId, NodeIncarnationId, ScanSessionId, ScanSessionStatus,
@@ -676,7 +675,7 @@ impl ControlPlane {
 
     async fn require_scan_authority_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         auth: &ScanAuth,
     ) -> Result<(), VoomError> {
         self.require_remote_incarnation_fence_in_tx(
@@ -692,7 +691,7 @@ impl ControlPlane {
 
     async fn owned_scan_session_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ScanSessionId,
         node_id: NodeId,
     ) -> Result<ScanSession, VoomError> {
@@ -711,7 +710,7 @@ impl ControlPlane {
 
     async fn stale_fence_error_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         session: &ScanSession,
         incarnation_id: Option<NodeIncarnationId>,
         now: OffsetDateTime,
@@ -731,7 +730,7 @@ impl ControlPlane {
 
     async fn cancel_incarnation_fence_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<Option<VoomError>, VoomError> {
         let Some(incarnation_id) = session.owner_incarnation_id else {
@@ -753,7 +752,7 @@ impl ControlPlane {
 
     async fn stale_scan_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         session: &ScanSession,
         now: OffsetDateTime,
     ) -> Result<ScanSession, VoomError> {
@@ -786,7 +785,7 @@ impl ControlPlane {
 
     async fn reserve_scan_replay_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         replay: &ScanReplayIdentity,
         now: OffsetDateTime,
     ) -> Result<Option<RemoteMutationReplay>, VoomError> {
@@ -812,7 +811,7 @@ impl ControlPlane {
 
     async fn complete_scan_ok_in_tx<T>(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         replay: &ScanReplayIdentity,
         outcome: &T,
     ) -> Result<(), VoomError>
@@ -1073,7 +1072,7 @@ fn completion_outcome(
 
 pub(super) async fn append_lifecycle_event(
     control_plane: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
@@ -1107,7 +1106,7 @@ pub(super) async fn append_lifecycle_event(
 
 async fn append_batch_event(
     control_plane: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     outcome: &RemoteScanBatchOutcome,
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
@@ -1129,7 +1128,7 @@ async fn append_batch_event(
 
 async fn append_completion_event(
     control_plane: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     outcome: &RemoteScanCompleteOutcome,
     storage_root_id: StorageRootId,
     now: OffsetDateTime,

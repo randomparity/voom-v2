@@ -1,11 +1,12 @@
 //! Durable operation ledger for recoverable audio synthesis.
 
 use crate::StorePool;
+use crate::StoreTx;
 use std::collections::HashSet;
 
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
@@ -215,7 +216,7 @@ pub struct SqliteAudioSynthesisOperationRepo {
 
 impl SqliteAudioSynthesisOperationRepo {
     pub async fn for_verification_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         verification_id: ArtifactVerificationId,
     ) -> Result<Option<AudioSynthesisOperationRecord>, VoomError> {
         let ids: Vec<i64> = sqlx::query_scalar(
@@ -225,7 +226,7 @@ impl SqliteAudioSynthesisOperationRepo {
             verification_id.0,
             "synthesis verification association",
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("synthesis verification association", error)
@@ -251,7 +252,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn require_committed_lineage_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         record: &AudioSynthesisOperationRecord,
     ) -> Result<AudioSynthesisDispatchAttempt, VoomError> {
         let attempt = Self::get_dispatch_attempt_in_tx(
@@ -331,7 +332,7 @@ impl SqliteAudioSynthesisOperationRepo {
             .bind(companion.disposition_default)
             .bind(companion.disposition_forced)
             .bind(companion.disposition_commentary)
-            .fetch_one(&mut **tx)
+            .fetch_one(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("synthesis canonical lineage proof", error)
@@ -346,7 +347,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn claimed_for_lease_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
     ) -> Result<Option<(AudioSynthesisOperationRecord, NewAudioSynthesisClaim)>, VoomError> {
         let rows = sqlx::query(
@@ -354,7 +355,7 @@ impl SqliteAudioSynthesisOperationRepo {
              WHERE claim_lease_id = ? ORDER BY id",
         )
         .bind(i64_from_u64(lease_id.0, "audio synthesis source lease")?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("audio synthesis lease association", error))?;
         let mut decoded = Vec::with_capacity(rows.len());
@@ -400,8 +401,10 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     pub async fn create_planned(
@@ -424,7 +427,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn create_planned_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &NewAudioSynthesisOperation,
         companions: &[NewAudioSynthesisCompanion],
         now: OffsetDateTime,
@@ -455,14 +458,14 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn get_by_key_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_key: &str,
     ) -> Result<Option<AudioSynthesisOperationRecord>, VoomError> {
         load_record_by_key(tx, operation_key).await
     }
 
     pub async fn bind_staged_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &BindAudioSynthesisOperation,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -498,7 +501,7 @@ impl SqliteAudioSynthesisOperationRepo {
                 concat!(module_path!(), ": ", stringify!(input.operation_id)),
             )?)
             .bind(&companion.companion_id)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("stage audio synthesis companion", error)
@@ -548,7 +551,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )?)
         .bind(&input.claim.claim_token)
         .bind(iso8601(now)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("stage audio synthesis operation", error))?;
         require_one_update(result.rows_affected(), "audio synthesis operation stage")
@@ -570,7 +573,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn record_validation_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &ValidateAudioSynthesisOperation,
     ) -> Result<(), VoomError> {
         let result = sqlx::query(
@@ -595,7 +598,7 @@ impl SqliteAudioSynthesisOperationRepo {
             input.operation_id,
             concat!(module_path!(), ": ", stringify!(input.operation_id)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("validate audio synthesis operation", error)
@@ -607,7 +610,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn finalize_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &FinalizeAudioSynthesisOperation,
     ) -> Result<(), VoomError> {
         let operation = load_record_by_id(tx, input.operation_id)
@@ -671,7 +674,7 @@ impl SqliteAudioSynthesisOperationRepo {
             input.operation_id,
             concat!(module_path!(), ": ", stringify!(input.operation_id)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("finalize audio synthesis operation", error)
@@ -687,7 +690,7 @@ impl SqliteAudioSynthesisOperationRepo {
     /// verification; any shape other than an exactly staged, terminally dispatched
     /// producer contradicts a pending commit and is a database error.
     pub async fn reset_abandoned_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         verification_id: ArtifactVerificationId,
         artifact_handle_id: ArtifactHandleId,
         source_file_version_id: FileVersionId,
@@ -733,7 +736,7 @@ impl SqliteAudioSynthesisOperationRepo {
              disposition_commentary = NULL, result_facts = NULL WHERE operation_id = ?",
         )
         .bind(id)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("reset abandoned synthesis companions", error)
@@ -754,7 +757,7 @@ impl SqliteAudioSynthesisOperationRepo {
             verification_id.0,
             "abandoned synthesis verification",
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("reset abandoned synthesis operation", error)
@@ -767,7 +770,7 @@ impl SqliteAudioSynthesisOperationRepo {
     /// finding corruption. Quarantined or active attempts are excluded because their
     /// outcome is unknown.
     pub async fn lease_attempt_superseded_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
     ) -> Result<bool, VoomError> {
         sqlx::query_scalar(
@@ -777,7 +780,7 @@ impl SqliteAudioSynthesisOperationRepo {
                AND attempt.generation < operation.dispatch_generation)",
         )
         .bind(i64_from_u64(lease_id.0, "superseded synthesis lease")?)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("superseded synthesis lease", error))
     }
@@ -799,7 +802,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn acquire_claim_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioSynthesisClaim,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -825,7 +828,7 @@ impl SqliteAudioSynthesisOperationRepo {
             concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
         )?)
         .bind(&claim.claim_token)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("acquire audio synthesis claim", error))?;
         require_one_update(
@@ -865,7 +868,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn renew_claims_for_lease_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
@@ -880,7 +883,7 @@ impl SqliteAudioSynthesisOperationRepo {
              WHERE claim_lease_id = ? AND claim_token IS NOT NULL AND state != 'committed'",
         )
         .bind(lease_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("count audio synthesis claims for heartbeat", error)
@@ -898,7 +901,7 @@ impl SqliteAudioSynthesisOperationRepo {
         .bind(iso8601(expires_at)?)
         .bind(lease_id)
         .bind(now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("renew audio synthesis claims with heartbeat", error)
@@ -992,7 +995,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn record_dispatch_attempt_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioSynthesisClaim,
         attempt: &NewAudioSynthesisDispatchAttempt,
         now: OffsetDateTime,
@@ -1033,7 +1036,7 @@ impl SqliteAudioSynthesisOperationRepo {
         .bind(&attempt.staging_path)
         .bind(AudioSynthesisDispatchAttemptStatus::Active.as_str())
         .bind(iso8601(now)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("insert audio synthesis dispatch attempt", error)
@@ -1059,7 +1062,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn get_dispatch_attempt_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         generation: u32,
     ) -> Result<Option<AudioSynthesisDispatchAttempt>, VoomError> {
@@ -1072,7 +1075,7 @@ impl SqliteAudioSynthesisOperationRepo {
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(generation))
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio synthesis dispatch attempt find", error)
@@ -1102,7 +1105,7 @@ impl SqliteAudioSynthesisOperationRepo {
     }
 
     pub async fn mark_dispatch_terminal_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioSynthesisClaim,
         attempt_id: u64,
         now: OffsetDateTime,
@@ -1131,7 +1134,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(&now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("complete audio synthesis dispatch", error))?;
         require_one_update(
@@ -1174,7 +1177,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(&now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("quarantine audio synthesis dispatch", error)
@@ -1198,7 +1201,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(&now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("advance audio synthesis generation", error)
@@ -1219,7 +1222,7 @@ impl SqliteAudioSynthesisOperationRepo {
 impl Repository for SqliteAudioSynthesisOperationRepo {}
 
 async fn insert_operation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewAudioSynthesisOperation,
     now: OffsetDateTime,
 ) -> Result<u64, VoomError> {
@@ -1252,7 +1255,7 @@ async fn insert_operation(
     .bind(&input.container)
     .bind(&input.target_path)
     .bind(iso8601(now)?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("insert audio synthesis operation", error))?;
     u64_from_i64(
@@ -1262,7 +1265,7 @@ async fn insert_operation(
 }
 
 async fn insert_companions(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_id: u64,
     companions: &[NewAudioSynthesisCompanion],
 ) -> Result<(), VoomError> {
@@ -1297,7 +1300,7 @@ async fn insert_companions(
         .bind(&companion.source_snapshot_stream_id)
         .bind(i64::from(companion.source_provider_stream_index))
         .bind(&companion.result_snapshot_stream_id)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("insert audio synthesis companion", error))?;
     }
@@ -1305,12 +1308,12 @@ async fn insert_companions(
 }
 
 async fn load_record_by_key(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_key: &str,
 ) -> Result<Option<AudioSynthesisOperationRecord>, VoomError> {
     let row = sqlx::query("SELECT * FROM audio_synthesis_operations WHERE operation_key = ?")
         .bind(operation_key)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("load audio synthesis operation", error))?;
     let Some(row) = row else {
@@ -1320,7 +1323,7 @@ async fn load_record_by_key(
 }
 
 async fn load_record_by_id(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_id: u64,
 ) -> Result<Option<AudioSynthesisOperationRecord>, VoomError> {
     let row = sqlx::query("SELECT * FROM audio_synthesis_operations WHERE id = ?")
@@ -1328,7 +1331,7 @@ async fn load_record_by_id(
             operation_id,
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("load audio synthesis operation", error))?;
     let Some(row) = row else {
@@ -1338,7 +1341,7 @@ async fn load_record_by_id(
 }
 
 async fn load_record_from_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     row: &SqliteRow,
 ) -> Result<AudioSynthesisOperationRecord, VoomError> {
     let operation = decode_operation(row)?;
@@ -1352,7 +1355,7 @@ async fn load_record_from_row(
         operation.id,
         concat!(module_path!(), ": ", stringify!(operation.id)),
     )?)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("load audio synthesis companions", error))?;
     let companions = rows
@@ -1517,7 +1520,7 @@ fn optional_json(row: &SqliteRow, field: &str) -> Result<Option<Value>, VoomErro
 }
 
 async fn insert_stream_lineage(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioSynthesisOperation,
     companion: &AudioSynthesisCompanion,
     input: &FinalizeAudioSynthesisOperation,
@@ -1601,7 +1604,7 @@ async fn insert_stream_lineage(
     .bind(i64::from(disposition_forced))
     .bind(i64::from(disposition_commentary))
     .bind(iso8601(input.recorded_at)?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("insert audio synthesis lineage", error))?;
     Ok(())
@@ -1731,7 +1734,7 @@ fn require_exact_replay(
 }
 
 async fn require_live_planned_claim(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     claim: &NewAudioSynthesisClaim,
     now: OffsetDateTime,
 ) -> Result<u64, VoomError> {
@@ -1748,7 +1751,7 @@ async fn require_live_planned_claim(
     )?)
     .bind(&claim.claim_token)
     .bind(iso8601(now)?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("load claimed audio synthesis", error))?;
     let operation_id = operation_id.ok_or_else(|| {
@@ -1761,12 +1764,12 @@ async fn require_live_planned_claim(
 }
 
 async fn load_dispatch_attempt(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     attempt_id: i64,
 ) -> Result<AudioSynthesisDispatchAttempt, VoomError> {
     let row = sqlx::query("SELECT * FROM audio_synthesis_dispatch_attempts WHERE id = ?")
         .bind(attempt_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("load audio synthesis dispatch", error))?;
     Ok(AudioSynthesisDispatchAttempt {

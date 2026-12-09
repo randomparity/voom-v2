@@ -68,7 +68,7 @@ mod backup_envelope {
         );
         let ticket_ids = seed_tickets(&pool, job_id, 2).await;
 
-        let repo = SqliteBackupRepo::new(pool.clone());
+        let repo = SqliteBackupRepo::new(pool.clone().into());
         let verified = repo
             .insert_pending(new_backup(file_version_id, job_id, ticket_ids[0]), T0)
             .await

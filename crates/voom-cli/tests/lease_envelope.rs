@@ -31,7 +31,7 @@ async fn fixture() -> Fixture {
 /// --scope-type asset` has a live scope to attach to.
 async fn seed_asset(url: &str) -> u64 {
     let pool = voom_store::connect(url).await.unwrap();
-    let asset = SqliteIdentityRepo::new(pool)
+    let asset = SqliteIdentityRepo::new(pool.into())
         .create_file_asset(time::OffsetDateTime::now_utc())
         .await
         .unwrap();

@@ -10,6 +10,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::tickets::{
     NewTicket, PreLeaseFailureTransition, Ticket, TicketState,
@@ -53,7 +54,7 @@ impl ControlPlane {
 
     pub(crate) async fn create_ticket_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewTicket,
     ) -> Result<Ticket, VoomError> {
         let ticket = self.tickets.create_in_tx(tx, input.clone()).await?;
@@ -121,7 +122,7 @@ impl ControlPlane {
 
     pub(crate) async fn mark_ready_if_unblocked_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         now: OffsetDateTime,
     ) -> Result<Vec<Ticket>, VoomError> {
@@ -208,7 +209,7 @@ impl ControlPlane {
 
     pub(super) async fn transition_pre_lease_failure_ticket(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: &Ticket,
         next_attempt: u32,
         terminal: bool,
@@ -240,7 +241,7 @@ impl ControlPlane {
     /// the ticket-only `terminal_failure` issue and return its id.
     pub(super) async fn emit_pre_lease_failure_event(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: &Ticket,
         terminal: bool,
         reason: &str,
@@ -302,7 +303,7 @@ impl ControlPlane {
     /// and propagates read errors.
     pub(crate) async fn ticket_job_cancelled_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: &Ticket,
     ) -> Result<bool, VoomError> {
         let Some(job_id) = ticket.job_id else {
@@ -319,7 +320,7 @@ impl ControlPlane {
 
     pub(super) async fn require_no_held_lease(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
     ) -> Result<(), VoomError> {
         if self.leases.has_held_for_ticket_in_tx(tx, ticket_id).await? {

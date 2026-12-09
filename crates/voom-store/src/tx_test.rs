@@ -27,7 +27,7 @@ async fn commit_persists_rows() {
     let (pool, raw, _tmp) = pool_with_table().await;
     let mut tx = begin_write_first(&pool, "test").await.unwrap();
     sqlx::query("INSERT INTO t (n) VALUES (1)")
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -39,7 +39,7 @@ async fn rollback_discards_rows() {
     let (pool, raw, _tmp) = pool_with_table().await;
     let mut tx = begin_read_then_write(&pool, "test").await.unwrap();
     sqlx::query("INSERT INTO t (n) VALUES (1)")
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -51,7 +51,7 @@ async fn savepoint_rolls_back_independently_of_its_parent() {
     let (pool, raw, _tmp) = pool_with_table().await;
     let mut tx = begin_serialized_read(&pool, "test").await.unwrap();
     sqlx::query("INSERT INTO t (n) VALUES (1)")
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .unwrap();
     {
@@ -104,7 +104,7 @@ async fn commit_error_keeps_display_and_downcastable_sqlx_source() {
         .unwrap();
     let mut tx = begin_write_first(&pool, "test").await.unwrap();
     sqlx::query("INSERT INTO c (pid) VALUES (42)")
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .unwrap();
     let store_error = tx.commit().await.unwrap_err();

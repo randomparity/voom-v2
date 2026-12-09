@@ -697,7 +697,7 @@ impl RemoteRunnerFixture {
 
     async fn ticket_state(&self, ticket_id: TicketId) -> TicketState {
         let pool = voom_store::connect(&self.url).await.unwrap();
-        SqliteTicketRepo::new(pool)
+        SqliteTicketRepo::new(pool.into())
             .get(ticket_id)
             .await
             .unwrap()
@@ -776,7 +776,7 @@ async fn runner_completes_acquired_byte_work_with_bound_plan_and_decision() {
     // decision names that same lease.
     let pool = voom_store::connect(&fixture.url).await.unwrap();
     // The completed lease has left `held`, so list without a state filter.
-    let leases = SqliteLeaseRepo::new(pool.clone())
+    let leases = SqliteLeaseRepo::new(pool.clone().into())
         .list(LeaseFilter { state: None }, None, 10)
         .await
         .unwrap();
@@ -786,22 +786,24 @@ async fn runner_completes_acquired_byte_work_with_bound_plan_and_decision() {
         "exactly one lease was acquired for the byte-work ticket"
     );
     let plans = voom_store::repo::media::artifact_access_plans::SqliteArtifactAccessPlanRepo::new(
-        pool.clone(),
+        pool.clone().into(),
     )
     .list_by_ticket(ticket_id)
     .await
     .unwrap();
     assert_eq!(plans.len(), 1, "exactly one plan binds the ticket's lease");
     let decisions =
-        voom_store::repo::execution::scheduler_decisions::SqliteSchedulerDecisionRepo::new(pool)
-            .list(SchedulerDecisionFilter {
-                ticket_id: Some(ticket_id),
-                outcome: Some(SchedulerDecisionOutcome::Selected),
-                limit: 10,
-                ..SchedulerDecisionFilter::default()
-            })
-            .await
-            .unwrap();
+        voom_store::repo::execution::scheduler_decisions::SqliteSchedulerDecisionRepo::new(
+            pool.into(),
+        )
+        .list(SchedulerDecisionFilter {
+            ticket_id: Some(ticket_id),
+            outcome: Some(SchedulerDecisionOutcome::Selected),
+            limit: 10,
+            ..SchedulerDecisionFilter::default()
+        })
+        .await
+        .unwrap();
     assert_eq!(decisions.len(), 1);
     assert_eq!(
         decisions[0].selected_lease_id,

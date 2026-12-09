@@ -7,7 +7,9 @@ use time::Duration;
 #[tokio::test]
 async fn discovered_file_with_no_alias_proof_creates_new_asset() {
     let (repo, _tmp) = fresh().await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let outcome = repo
         .record_discovered_file_in_tx(
             &mut tx,
@@ -55,7 +57,9 @@ async fn discovered_file_hash_match_stamps_evidence_against_existing_asset() {
     // call.
     let (repo, _tmp) = fresh().await;
     // First file: creates asset A with version V_A under hash "h-dup".
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let first = repo
         .record_discovered_file_in_tx(
             &mut tx,
@@ -82,7 +86,9 @@ async fn discovered_file_hash_match_stamps_evidence_against_existing_asset() {
     // Second file: same hash, different path. Creates a SECOND asset
     // (B) with version V_B, then writes hash_match evidence whose
     // target is asset A and whose candidate is V_B.
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let outcome = repo
         .record_discovered_file_in_tx(
             &mut tx,
@@ -144,7 +150,9 @@ async fn discovered_file_hash_match_stamps_evidence_against_existing_asset() {
 async fn reconcile_rename_rejects_when_prior_path_not_missing() {
     let (repo, _tmp) = fresh().await;
     // Seed a location with a local proof.
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let outcome = repo
         .record_discovered_file_in_tx(
             &mut tx,

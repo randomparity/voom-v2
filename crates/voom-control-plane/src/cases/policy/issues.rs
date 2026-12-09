@@ -14,6 +14,7 @@ use voom_core::{IssueId, IssuePriority, VoomError};
 use voom_events::payload::IssueLifecyclePayload;
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::issues::{IssueFilter, IssueListPage, IssueRecord};
 
 use crate::ControlPlane;
@@ -128,7 +129,7 @@ impl ControlPlane {
 
     async fn emit_issue_event(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         record: &IssueRecord,
         is_resolution: bool,
         now: OffsetDateTime,

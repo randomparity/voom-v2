@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use voom_store::StorePool;
+use voom_store::StoreTx;
 
 use secrecy::SecretString;
 use serde_json::json;
@@ -1652,7 +1653,7 @@ fn dedupe_key(
 
 async fn count_and_emit_issue_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     summary: &mut IssueApplicationSummary,
     mutation: PolicyIssueMutation,
     policy_version_id: PolicyVersionId,

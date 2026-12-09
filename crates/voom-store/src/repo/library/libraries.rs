@@ -89,7 +89,7 @@ impl SqliteLibraryRepo {
         .bind(i64::from(input.enabled))
         .bind(&timestamp)
         .bind(&timestamp)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| library_insert_error(&input.slug, e))?;
         commit(tx).await?;
@@ -185,7 +185,7 @@ impl SqliteLibraryRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("libraries update", e))?;
         if res.rows_affected() == 0 {
@@ -217,7 +217,7 @@ impl SqliteLibraryRepo {
                 id.0,
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("libraries set_enabled", e))?;
         if res.rows_affected() == 0 {
@@ -256,7 +256,7 @@ impl SqliteLibraryRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("libraries set_default_scoring_profile", e))?;
         if res.rows_affected() == 0 {
@@ -280,7 +280,7 @@ impl SqliteLibraryRepo {
         let has_durable_roots: i64 =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM library_roots WHERE library_id = ?)")
                 .bind(id_value)
-                .fetch_one(&mut **tx)
+                .fetch_one(tx.raw_conn())
                 .await
                 .map_err(|error| {
                     VoomError::database_context("libraries delete root check", error)
@@ -292,7 +292,7 @@ impl SqliteLibraryRepo {
         }
         let res = sqlx::query("DELETE FROM libraries WHERE id = ?")
             .bind(id_value)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| {
                 if matches!(&e, sqlx::Error::Database(inner) if inner.is_foreign_key_violation()) {

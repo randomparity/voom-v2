@@ -1,7 +1,6 @@
 //! Remote recovery primitives and node-validation helpers.
 
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::{NodeId, NodeIncarnationId, VoomError, WorkerId};
 use voom_store::repo::execution::nodes::{NodeAuthRecord, NodeKind, NodeStatus};
@@ -96,7 +95,7 @@ impl ControlPlane {
 
     pub(crate) async fn verify_remote_node_token_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         token: &SecretString,
     ) -> Result<NodeAuthRecord, VoomError> {
@@ -116,7 +115,7 @@ impl ControlPlane {
 
     pub(crate) async fn require_remote_incarnation_fence_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         token: &SecretString,
         incarnation_id: NodeIncarnationId,

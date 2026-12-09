@@ -2,7 +2,6 @@
 //! call with one or more event-append calls inside the same transaction.
 
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use time::{Duration, OffsetDateTime};
 use voom_core::{FailureClass, LeaseId, TicketId, VoomError};
 use voom_events::payload::TicketReadyPayload;
@@ -14,6 +13,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::leases::{
     ExpireReport, ForceReleaseOutcome, Lease, LeaseAcquireOutcome, NewLease,
 };
@@ -68,7 +68,7 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub(crate) async fn acquire_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLease,
     ) -> Result<Lease, VoomError> {
         self.try_acquire_lease_in_tx(tx, input)
@@ -78,7 +78,7 @@ impl ControlPlane {
 
     pub(crate) async fn try_acquire_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLease,
     ) -> Result<LeaseAcquireOutcome, VoomError> {
         let now = input.now;
@@ -178,7 +178,7 @@ impl ControlPlane {
     /// Propagates `SqliteLeaseRepo::heartbeat_in_tx` errors.
     pub(crate) async fn heartbeat_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         ttl: Duration,
         now: OffsetDateTime,
@@ -233,7 +233,7 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub(crate) async fn release_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         result: JsonValue,
         now: OffsetDateTime,
@@ -320,7 +320,7 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub(crate) async fn fail_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         reason: String,
         class: FailureClass,
@@ -456,7 +456,7 @@ impl ControlPlane {
 
     async fn emit_expire_pair(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         ticket_id: TicketId,
         report: &ExpireReport,

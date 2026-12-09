@@ -121,6 +121,11 @@ impl StorePool {
     pub fn as_raw(&self) -> &SqlitePool {
         &self.0
     }
+
+    /// Unwrap into the raw pool for repository implementations inside this crate.
+    pub(crate) fn into_inner(self) -> SqlitePool {
+        self.0
+    }
 }
 
 impl From<SqlitePool> for StorePool {

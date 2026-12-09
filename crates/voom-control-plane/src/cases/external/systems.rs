@@ -5,7 +5,6 @@
 //! today: no sync loop calls them yet. They are retained for the daemon (#1026)
 //! sync API (`docs/adr/0029`). Registration, health and path mappings are live.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, VoomError};
 use voom_events::payload::{
@@ -14,6 +13,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::external::links::{ExternalSystemLink, NewExternalLink};
 use voom_store::repo::external::path_mappings::{
     ExternalPathMapping, NewExternalPathMapping, PathMappingUpdate,
@@ -123,7 +123,7 @@ impl ControlPlane {
     /// event-append errors.
     pub(crate) async fn record_probed_health_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ExternalSystemId,
         probed: ExternalSystemHealth,
         now: OffsetDateTime,

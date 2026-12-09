@@ -10,7 +10,9 @@ async fn create_get_retire_file_asset() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
     assert!(asset.retired_at.is_none());
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let retired = repo
         .retire_file_asset_in_tx(&mut tx, asset.id, T0 + Duration::seconds(5), 0)
         .await
@@ -141,7 +143,9 @@ async fn create_file_version_requires_parent_for_staged_commit() {
 async fn create_file_version_in_tx_rejects_null_parent_staged_commit() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
 
     let err = repo
         .create_file_version_in_tx(
@@ -189,7 +193,9 @@ async fn active_file_version_guard_accepts_exact_live_tip() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
     let version = create_active_file_version(&repo, asset.id, "current", None).await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
 
     repo.require_active_file_versions_in_tx(&mut tx, &[(asset.id, version.id)])
         .await
@@ -202,7 +208,9 @@ async fn active_file_version_guard_rejects_newer_snapshotted_tip() {
     let asset = repo.create_file_asset(T0).await.unwrap();
     let planned = create_active_file_version(&repo, asset.id, "planned", None).await;
     let current = create_active_file_version(&repo, asset.id, "current", Some(planned.id)).await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.record_media_snapshot_in_tx(
         &mut tx,
         NewMediaSnapshot {
@@ -236,7 +244,9 @@ async fn active_file_version_guard_rejects_newer_unprobed_tip() {
     let asset = repo.create_file_asset(T0).await.unwrap();
     let planned = create_active_file_version(&repo, asset.id, "planned", None).await;
     let current = create_active_file_version(&repo, asset.id, "unprobed", Some(planned.id)).await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
 
     let err = repo
         .require_active_file_versions_in_tx(&mut tx, &[(asset.id, planned.id)])
@@ -255,7 +265,9 @@ async fn active_file_version_guard_rejects_asset_without_live_version() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
     let planned = create_active_file_version(&repo, asset.id, "retired", None).await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_version_in_tx(
         &mut tx,
         planned.id,
@@ -304,7 +316,9 @@ async fn retire_file_version_happy_path_sets_retired_at_and_bumps_epoch() {
     assert!(version.retired_at.is_none());
     assert_eq!(version.epoch, 0);
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let retired = repo
         .retire_file_version_in_tx(&mut tx, version.id, T0 + Duration::seconds(3), 0)
         .await
@@ -319,13 +333,17 @@ async fn retire_file_version_happy_path_sets_retired_at_and_bumps_epoch() {
 async fn retire_file_version_already_terminal_is_conflict() {
     let (repo, version, _tmp) = fresh_with_one_live_version().await;
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_version_in_tx(&mut tx, version.id, T0 + Duration::seconds(1), 0)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .retire_file_version_in_tx(&mut tx, version.id, T0 + Duration::seconds(2), 1)
         .await
@@ -345,7 +363,9 @@ async fn retire_file_version_stale_epoch_on_live_row_is_conflict() {
         .await
         .unwrap();
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .retire_file_version_in_tx(&mut tx, version.id, T0 + Duration::seconds(1), 0)
         .await
@@ -377,7 +397,9 @@ async fn list_live_file_versions_returns_only_non_retired_in_id_order() {
         ids.push(version.id);
     }
 
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     repo.retire_file_version_in_tx(&mut tx, ids[1], T0 + Duration::seconds(1), 0)
         .await
         .unwrap();

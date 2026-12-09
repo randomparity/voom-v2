@@ -2566,7 +2566,9 @@ async fn create_pending_commit_result(
 ) -> Result<voom_store::repo::media::artifacts::ArtifactCommitRecord, VoomError> {
     let target_relative_locator =
         voom_store::test_support::test_relative_locator(target_path).into_inner();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let result = cp
         .artifacts()
         .create_pending_commit_in_tx(
@@ -2754,7 +2756,9 @@ async fn mark_pending_committed(
 }
 
 async fn mark_pending_recovery(cp: &ControlPlane, commit_id: ArtifactCommitRecordId) {
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     cp.artifacts()
         .mark_commit_recovery_required_in_tx(
             &mut tx,

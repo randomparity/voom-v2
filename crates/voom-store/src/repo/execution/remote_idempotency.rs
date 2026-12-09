@@ -1,5 +1,7 @@
 //! Remote execution route idempotency records.
 
+use crate::StorePool;
+use crate::StoreTx;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -103,8 +105,10 @@ pub struct SqliteRemoteIdempotencyRepo {
 
 impl SqliteRemoteIdempotencyRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -113,7 +117,7 @@ impl Repository for SqliteRemoteIdempotencyRepo {}
 impl SqliteRemoteIdempotencyRepo {
     pub async fn reserve_or_replay_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: RemoteIdempotencyInput,
     ) -> Result<IdempotencyOutcome, VoomError> {
         let worker_scope_id = worker_scope_id(input.worker_id)?;
@@ -139,7 +143,7 @@ impl SqliteRemoteIdempotencyRepo {
         .bind(&input.idempotency_key)
         .bind(&input.request_hash)
         .bind(&created_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("remote idempotency insert", e))?;
 
@@ -161,7 +165,7 @@ impl SqliteRemoteIdempotencyRepo {
     /// permits a held media completion to wait for owner commits outside a tx.
     pub async fn lookup_replay_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteIdempotencyInput,
     ) -> Result<Option<RemoteMutationReplay>, VoomError> {
         let existing = sqlx::query(
@@ -175,7 +179,7 @@ impl SqliteRemoteIdempotencyRepo {
         .bind(&input.route_key)
         .bind(worker_scope_id(input.worker_id)?)
         .bind(&input.idempotency_key)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("remote idempotency get", e))?;
 
@@ -231,7 +235,7 @@ impl SqliteRemoteIdempotencyRepo {
 
     pub async fn complete_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         route_key: &str,
         worker_id: Option<WorkerId>,
@@ -253,7 +257,7 @@ impl SqliteRemoteIdempotencyRepo {
         .bind(route_key)
         .bind(worker_scope_id(worker_id)?)
         .bind(idempotency_key)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("remote idempotency complete", e))?;
 
@@ -277,7 +281,7 @@ impl SqliteRemoteIdempotencyRepo {
     /// in-progress reservation.
     pub async fn repoint_completed_replay_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         route_key: &str,
         worker_id: Option<WorkerId>,
@@ -299,7 +303,7 @@ impl SqliteRemoteIdempotencyRepo {
         .bind(route_key)
         .bind(worker_scope_id(worker_id)?)
         .bind(idempotency_key)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("remote idempotency repoint", e))?;
 

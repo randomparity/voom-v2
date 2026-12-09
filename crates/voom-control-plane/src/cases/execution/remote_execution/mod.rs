@@ -2,7 +2,6 @@
 
 use secrecy::SecretString;
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     ArtifactAccessMode, ErrorCode, FailureClass, LeaseId, NodeId, NodeIncarnationEndReason,
@@ -378,7 +377,7 @@ pub struct RemoteRecoverReport {
 
 async fn append_scan_stale_events_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     sessions: &[ScanSession],
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {

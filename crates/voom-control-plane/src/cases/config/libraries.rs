@@ -1,7 +1,6 @@
 //! `ControlPlane` wrappers over `SqliteLibraryRepo` for the `voom library` /
 //! `voom library root` CLI, including atomic lifecycle facts.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{LibraryId, NodeId, StorageRootId, StorageRootState, VoomError};
 use voom_events::payload::{
@@ -277,7 +276,7 @@ impl ControlPlane {
 
     pub(crate) async fn activate_library_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
         activation_identity: String,
         now: OffsetDateTime,
@@ -344,7 +343,7 @@ impl ControlPlane {
 
     pub(crate) async fn mark_library_root_unavailable_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
         reason: String,
         now: OffsetDateTime,

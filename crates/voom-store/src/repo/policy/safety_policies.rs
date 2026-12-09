@@ -11,6 +11,7 @@
 //! token unrepresentable on write; the row decoder rejects one on read
 //! (fail-loud) so the DB never yields an invalid value.
 
+use crate::StorePool;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -162,8 +163,10 @@ pub struct SqliteSafetyPolicyRepo {
 
 impl SqliteSafetyPolicyRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

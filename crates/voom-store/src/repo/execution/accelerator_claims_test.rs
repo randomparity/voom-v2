@@ -13,8 +13,8 @@ async fn repos() -> (
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
     (
         tmp,
-        SqliteWorkerRepo::new(pool.clone()),
-        SqliteAcceleratorClaimRepo::new(pool),
+        SqliteWorkerRepo::new(pool.clone().into()),
+        SqliteAcceleratorClaimRepo::new(pool.into()),
     )
 }
 
@@ -49,7 +49,9 @@ async fn claim_is_unique_and_round_trips_process_identity() {
     let (_tmp, workers, claims) = repos().await;
     let first = worker(&workers, "first").await;
     let second = worker(&workers, "second").await;
-    let mut tx = claims.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&claims.pool)
+        .await
+        .unwrap();
     let created = claims.claim_in_tx(&mut tx, claim(first)).await.unwrap();
     tx.commit().await.unwrap();
 
@@ -58,7 +60,9 @@ async fn claim_is_unique_and_round_trips_process_identity() {
         Some(created)
     );
 
-    let mut tx = claims.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&claims.pool)
+        .await
+        .unwrap();
     let error = claims
         .claim_in_tx(&mut tx, claim(second))
         .await
@@ -70,7 +74,9 @@ async fn claim_is_unique_and_round_trips_process_identity() {
 async fn retiring_owner_releases_claim_in_same_transaction() {
     let (_tmp, workers, claims) = repos().await;
     let owner = worker(&workers, "owner").await;
-    let mut tx = claims.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&claims.pool)
+        .await
+        .unwrap();
     claims.claim_in_tx(&mut tx, claim(owner)).await.unwrap();
     tx.commit().await.unwrap();
 

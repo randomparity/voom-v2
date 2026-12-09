@@ -29,7 +29,7 @@ async fn fixture() -> Fixture {
     let (source_file_version_id, source_media_snapshot_id) = insert_source(&pool, worker_id).await;
     Fixture {
         pool: pool.clone(),
-        repo: SqliteAudioSynthesisOperationRepo::new(pool),
+        repo: SqliteAudioSynthesisOperationRepo::new(pool.into()),
         source_file_version_id,
         source_media_snapshot_id,
         lease_id,

@@ -15,7 +15,7 @@ async fn live_rooted_locations_cover_only_requested_live_versions() {
     test_support::seed_test_rooted_location(&pool)
         .await
         .unwrap();
-    let repo = SqlitePolicyInputRepo::new(pool.clone());
+    let repo = SqlitePolicyInputRepo::new(pool.clone().into());
 
     let found = repo
         .list_live_rooted_locations_for_versions(&[TEST_FILE_VERSION_ID, FileVersionId(1)])
@@ -69,7 +69,7 @@ async fn latest_media_snapshot_is_the_highest_id_per_version() {
         .await
         .unwrap();
     }
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
 
     let latest = repo
         .latest_media_snapshots_for_versions(&[TEST_FILE_VERSION_ID, FileVersionId(1)])

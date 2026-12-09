@@ -7,7 +7,6 @@ use crate::execution::{RemoteCompleteInput, RemoteCompleteOutcome};
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     FileLocationId, FileVersionId, JobId, LeaseId, NodeId, NodeIncarnationId, OperationKind,
@@ -19,6 +18,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::media::artifact_access_plans::{
@@ -143,7 +143,7 @@ struct StagingPublication<'a> {
 
 pub(crate) async fn stage_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCompleteInput,
     ticket: &Ticket,
     now: OffsetDateTime,
@@ -273,7 +273,7 @@ fn validate_worker_result(operation: OperationKind, raw: &Value) -> Result<(), V
 
 async fn validate_extract_result_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     dispatch: &MediaDispatch,
     context: &RemoteMediaCompletionContext,
     raw: &Value,
@@ -442,7 +442,7 @@ fn decode_report<T: serde::de::DeserializeOwned>(
 
 async fn guard_plan(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     plan: &ArtifactAccessPlan,
     context: &RemoteMediaCompletionContext,
 ) -> Result<(), VoomError> {
@@ -490,7 +490,7 @@ struct PublishedMediaIdentity {
 
 pub(crate) async fn finish_scalar_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     record: &ArtifactCommitRecord,
     version_id: FileVersionId,
     location_id: FileLocationId,
@@ -566,7 +566,7 @@ pub(crate) async fn finish_scalar_in_tx(
 
 pub(crate) async fn finish_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &RemoteMediaCompletionContext,
     result: Value,
     now: OffsetDateTime,
@@ -693,7 +693,7 @@ impl PendingMedia {
 
 pub(crate) async fn guard_verification_source_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification_id: voom_core::ids::ArtifactVerificationId,
     commit_id: voom_core::ids::ArtifactCommitRecordId,
 ) -> Result<(), VoomError> {
@@ -709,7 +709,7 @@ pub(crate) async fn guard_verification_source_in_tx(
 
 pub(crate) async fn validate_verification_evidence_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification_id: voom_core::ids::ArtifactVerificationId,
     commit_id: voom_core::ids::ArtifactCommitRecordId,
 ) -> Result<(), VoomError> {
@@ -719,7 +719,7 @@ pub(crate) async fn validate_verification_evidence_in_tx(
 
 async fn read_owner_verification_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification_id: voom_core::ids::ArtifactVerificationId,
     commit_id: voom_core::ids::ArtifactCommitRecordId,
 ) -> Result<
@@ -789,7 +789,7 @@ async fn read_owner_verification_in_tx(
 /// liveness refusal can classify it as drift.
 async fn validate_persisted_source_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &RemoteMediaCompletionContext,
 ) -> Result<(), VoomError> {
     let location = cp
@@ -827,7 +827,7 @@ fn validate_dispatch_key(
 }
 
 async fn validate_owner_metadata_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification: &voom_store::repo::media::artifacts::ArtifactVerification,
     commit_id: voom_core::ids::ArtifactCommitRecordId,
     context: &RemoteMediaCompletionContext,
@@ -944,7 +944,7 @@ fn stored_compatibility_settings(
 
 async fn guard_context_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &RemoteMediaCompletionContext,
     now: OffsetDateTime,
 ) -> Result<ArtifactAccessPlan, VoomError> {
@@ -1041,7 +1041,7 @@ mod tests;
 
 async fn completion_context_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCompleteInput,
     ticket: &Ticket,
     payload: &WorkflowTicketPayload,
@@ -1085,7 +1085,7 @@ async fn completion_context_in_tx(
 
 async fn existing_pending_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCompleteInput,
     context: &RemoteMediaCompletionContext,
     admitted_audio: Option<&audio::AdmittedAudio>,
@@ -1158,7 +1158,7 @@ async fn existing_pending_in_tx(
 
 async fn stage_output_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     publication: &StagingPublication<'_>,
     validated: &ValidatedOwnerOutput,
     index: usize,
@@ -1222,7 +1222,7 @@ async fn stage_output_in_tx(
 
 async fn create_staged_handle_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &RemoteMediaCompletionContext,
     validated: &ValidatedOwnerOutput,
     now: OffsetDateTime,
@@ -1302,7 +1302,7 @@ async fn create_staged_handle_in_tx(
 
 async fn create_owner_verification_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     publication: &StagingPublication<'_>,
     validated: &ValidatedOwnerOutput,
     staged_handle: (
@@ -1391,7 +1391,7 @@ async fn create_owner_verification_in_tx(
 
 async fn validate_owner_evidence_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     publication: &StagingPublication<'_>,
     dispatch: &MediaDispatch,
     outputs: &[MediaPlannedOutput],
@@ -1471,7 +1471,7 @@ async fn validate_owner_evidence_in_tx(
 
 async fn validate_outputs_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     publication: &StagingPublication<'_>,
     dispatch: &MediaDispatch,
     outputs: &[MediaPlannedOutput],
@@ -1577,7 +1577,7 @@ async fn validate_outputs_in_tx(
 
 async fn validate_stored_completion_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification: &voom_store::repo::media::artifacts::ArtifactVerification,
     commit_id: voom_core::ids::ArtifactCommitRecordId,
     context: &RemoteMediaCompletionContext,
@@ -1665,7 +1665,7 @@ async fn validate_stored_completion_in_tx(
 /// written at prepare. Returns the output's index and the prepared root.
 async fn prepared_output_index_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     commit_id: voom_core::ids::ArtifactCommitRecordId,
     observed: &OwnerObservedEvidence,
 ) -> Result<(usize, voom_core::StorageRootId), VoomError> {

@@ -1,8 +1,9 @@
 //! Durable operation ledger for atomic plural audio extraction.
 
 use crate::StorePool;
+use crate::StoreTx;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
@@ -261,7 +262,7 @@ pub struct SqliteAudioExtractOperationRepo {
 
 impl SqliteAudioExtractOperationRepo {
     pub async fn require_committed_lineage_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         record: &AudioExtractOperationRecord,
     ) -> Result<AudioExtractDispatchAttempt, VoomError> {
         let attempt = Self::get_dispatch_attempt_in_tx(
@@ -325,7 +326,7 @@ impl SqliteAudioExtractOperationRepo {
                     .map(|id| i64_from_u64(id.0, "extraction result version"))
                     .transpose()?,
             )
-            .fetch_one(&mut **tx)
+            .fetch_one(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("extraction canonical lineage proof", error)
@@ -345,7 +346,7 @@ impl SqliteAudioExtractOperationRepo {
     /// # Errors
     /// Returns Database for corrupt IDs, missing parents or inconsistent bindings.
     pub async fn has_extraction_binding_for_abort_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         commit_id: ArtifactCommitRecordId,
         handle_id: ArtifactHandleId,
         verification_id: ArtifactVerificationId,
@@ -364,7 +365,7 @@ impl SqliteAudioExtractOperationRepo {
             verification_id.0,
             "abort membership verification id",
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("abort extraction membership", error))?;
         for row in &rows {
@@ -423,7 +424,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn operation_for_commit_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         commit_id: ArtifactCommitRecordId,
     ) -> Result<Option<(AudioExtractOperationRecord, NewAudioExtractClaim)>, VoomError> {
         let row = sqlx::query(
@@ -433,7 +434,7 @@ impl SqliteAudioExtractOperationRepo {
              WHERE output.commit_record_id = ?",
         )
         .bind(i64_from_u64(commit_id.0, "extraction commit association")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("extraction commit association", error))?;
         let Some(row) = row else { return Ok(None) };
@@ -491,7 +492,7 @@ impl SqliteAudioExtractOperationRepo {
     /// Resolve the exact operation admitted by a source workflow lease. Decode
     /// every candidate before deciding whether this association is ambiguous.
     pub async fn claimed_for_lease_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
     ) -> Result<Option<(AudioExtractOperationRecord, NewAudioExtractClaim)>, VoomError> {
         let rows = sqlx::query(
@@ -499,7 +500,7 @@ impl SqliteAudioExtractOperationRepo {
              WHERE claim_lease_id = ? ORDER BY id",
         )
         .bind(i64_from_u64(lease_id.0, "audio extraction source lease")?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio extraction lease association", error)
@@ -545,7 +546,7 @@ impl SqliteAudioExtractOperationRepo {
     /// # Errors
     /// Returns a database error for a corrupt persisted row.
     pub async fn get_by_id_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
     ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
         let Ok(id) = i64::try_from(operation_id) else {
@@ -555,8 +556,10 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     pub async fn get_exact_by_key(
@@ -580,7 +583,7 @@ impl SqliteAudioExtractOperationRepo {
     /// `abandoned`. Unlike `create_planned_in_tx`, this does not walk abandonment
     /// epochs to a successor key (ADR 0150).
     pub async fn get_exact_by_key_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &NewAudioExtractOperation,
         outputs: &[NewAudioExtractOutput],
     ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
@@ -606,7 +609,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn insert_legacy_adoption_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &NewLegacyAudioExtractAdoption,
     ) -> Result<AudioExtractOperationRecord, VoomError> {
         validate_new_operation(&input.operation, std::slice::from_ref(&input.output))?;
@@ -629,7 +632,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn stage_operation_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: StageAudioExtractOperation<'_>,
     ) -> Result<(), VoomError> {
         for output in input.outputs {
@@ -656,14 +659,14 @@ impl SqliteAudioExtractOperationRepo {
         )?)
         .bind(&input.claim.claim_token)
         .bind(iso8601(input.observed_at)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("stage audio extraction operation", error))?;
         require_one_operation_update(result.rows_affected(), input.operation_id, "planned")
     }
 
     pub async fn prepare_operation_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         claim: &NewAudioExtractClaim,
         outputs: &[NewPreparedAudioExtractOutput],
@@ -686,7 +689,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn prepare_fenced_operation_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         claim: &NewAudioExtractClaim,
         outputs: &[NewFencedPreparedAudioExtractOutput],
@@ -699,7 +702,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     async fn mark_prepared_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         claim: &NewAudioExtractClaim,
         now: OffsetDateTime,
@@ -721,14 +724,14 @@ impl SqliteAudioExtractOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("prepare audio extract operation", error))?;
         require_one_operation_update(result.rows_affected(), operation_id, "staged")
     }
 
     pub async fn record_finalized_output_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         output: &NewFinalizedAudioExtractOutput,
     ) -> Result<u64, VoomError> {
         let recorded_at = iso8601(output.recorded_at)?;
@@ -750,7 +753,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn complete_operation_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         claim: &NewAudioExtractClaim,
         now: OffsetDateTime,
@@ -775,14 +778,14 @@ impl SqliteAudioExtractOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(&finished_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("finalize audio extract operation", error))?;
         require_one_operation_update(result.rows_affected(), operation_id, "prepared/recovery")
     }
 
     pub async fn mark_recovery_required_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         claim: &NewAudioExtractClaim,
         failure: &AudioExtractRecoveryFailure,
@@ -808,7 +811,7 @@ impl SqliteAudioExtractOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("mark audio extraction set recovery required", error)
@@ -834,7 +837,7 @@ impl SqliteAudioExtractOperationRepo {
     /// Returns `Conflict` when the row is missing, in another state, or at another
     /// generation, and a database error when the update fails.
     pub async fn abandon_operation_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         expected_generation: u32,
         now: OffsetDateTime,
@@ -852,7 +855,7 @@ impl SqliteAudioExtractOperationRepo {
             "abandoned extraction operation id",
         )?)
         .bind(i64::from(expected_generation))
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("abandon audio extraction operation", error)
@@ -866,7 +869,7 @@ impl SqliteAudioExtractOperationRepo {
                 operation_id,
                 "abandoned extraction operation id",
             )?)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("release abandoned extraction targets", error)
@@ -908,7 +911,7 @@ impl SqliteAudioExtractOperationRepo {
     /// or rolling back the supplied transaction, and `Conflict` when a requested
     /// target path is held by an operation that is not abandoned.
     pub async fn create_planned_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &NewAudioExtractOperation,
         outputs: &[NewAudioExtractOutput],
         now: OffsetDateTime,
@@ -950,7 +953,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn acquire_claim_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioExtractClaim,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -983,7 +986,7 @@ impl SqliteAudioExtractOperationRepo {
             concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
         )?)
         .bind(&claim.claim_token)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio_extract_operations acquire claim", error)
@@ -1030,7 +1033,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn renew_claims_for_lease_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
@@ -1045,7 +1048,7 @@ impl SqliteAudioExtractOperationRepo {
              WHERE claim_lease_id = ? AND claim_token IS NOT NULL AND state != 'committed'",
         )
         .bind(lease_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("count audio extraction claims for heartbeat", error)
@@ -1063,7 +1066,7 @@ impl SqliteAudioExtractOperationRepo {
         .bind(iso8601(expires_at)?)
         .bind(lease_id)
         .bind(now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("renew audio extraction claims with heartbeat", error)
@@ -1127,7 +1130,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn record_dispatch_attempt_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioExtractClaim,
         attempt: NewAudioExtractDispatchAttempt,
         now: OffsetDateTime,
@@ -1156,7 +1159,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn get_dispatch_attempt_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation_id: u64,
         generation: u32,
     ) -> Result<Option<AudioExtractDispatchAttempt>, VoomError> {
@@ -1169,7 +1172,7 @@ impl SqliteAudioExtractOperationRepo {
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(generation))
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio extract dispatch attempt find", error)
@@ -1230,7 +1233,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn mark_dispatch_terminal_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioExtractClaim,
         attempt_id: u64,
         now: OffsetDateTime,
@@ -1246,7 +1249,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     async fn update_dispatch_status_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         claim: &NewAudioExtractClaim,
         attempt_id: u64,
         status: AudioExtractDispatchAttemptStatus,
@@ -1286,7 +1289,7 @@ impl SqliteAudioExtractOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio extract dispatch status update", error)
@@ -1361,7 +1364,7 @@ impl SqliteAudioExtractOperationRepo {
     }
 
     pub async fn acknowledge_quiescence_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         acknowledgement: &AudioExtractQuiescenceAcknowledgement,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -1402,7 +1405,7 @@ impl SqliteAudioExtractOperationRepo {
         .bind(&acknowledgement.operation_key)
         .bind(i64::from(acknowledgement.generation))
         .bind(&now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio extract quiescence acknowledgement", error)
@@ -1421,7 +1424,7 @@ impl SqliteAudioExtractOperationRepo {
 impl Repository for SqliteAudioExtractOperationRepo {}
 
 async fn bind_staged_output(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     output: &NewStagedAudioExtractOutput,
 ) -> Result<(), VoomError> {
     let result_facts = serde_json::to_string(&output.result_facts).map_err(|error| {
@@ -1460,14 +1463,14 @@ async fn bind_staged_output(
         output.operation_output_id,
         concat!(module_path!(), ": ", stringify!(output.operation_output_id)),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("bind staged audio extract output", error))?;
     require_one_output_update(result.rows_affected(), output.operation_output_id, "staged")
 }
 
 async fn bind_prepared_output(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     output: &NewFencedPreparedAudioExtractOutput,
     temp_path: Option<&str>,
 ) -> Result<(), VoomError> {
@@ -1515,7 +1518,7 @@ async fn bind_prepared_output(
             stringify!(output.artifact_location_id.0)
         ),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("bind prepared audio extract output", error))?;
     require_one_output_update(
@@ -1526,7 +1529,7 @@ async fn bind_prepared_output(
 }
 
 async fn bind_finalized_output(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     output: &NewFinalizedAudioExtractOutput,
 ) -> Result<(), VoomError> {
     let result = sqlx::query(
@@ -1575,7 +1578,7 @@ async fn bind_finalized_output(
         output.operation_output_id,
         concat!(module_path!(), ": ", stringify!(output.operation_output_id)),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("bind finalized audio extract output", error))?;
     require_one_output_update(
@@ -1782,7 +1785,7 @@ fn legacy_owner_row_err(error: sqlx::Error) -> VoomError {
 }
 
 async fn insert_legacy_adopted_operation(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewLegacyAudioExtractAdoption,
     recorded_at: &str,
 ) -> Result<i64, VoomError> {
@@ -1820,14 +1823,14 @@ async fn insert_legacy_adopted_operation(
     )?)
     .bind(recorded_at)
     .bind(recorded_at)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("insert adopted audio operation", error))
     .map(|result| result.last_insert_rowid())
 }
 
 async fn insert_legacy_adopted_output(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_id: i64,
     input: &NewLegacyAudioExtractAdoption,
 ) -> Result<u64, VoomError> {
@@ -1913,7 +1916,7 @@ async fn insert_legacy_adopted_output(
         concat!(module_path!(), ": ", stringify!(owner.bundle_member_id)),
     )?)
     .bind(result_facts)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("insert adopted audio output", error))?;
     u64::try_from(result.last_insert_rowid())
@@ -1921,7 +1924,7 @@ async fn insert_legacy_adopted_output(
 }
 
 async fn insert_legacy_adopted_lineage(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     output_id: u64,
     input: &NewLegacyAudioExtractAdoption,
     recorded_at: &str,
@@ -1953,7 +1956,7 @@ struct AudioExtractLineageInput<'a> {
 }
 
 async fn insert_output_lineage(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &AudioExtractLineageInput<'_>,
 ) -> Result<u64, VoomError> {
     let result = sqlx::query(
@@ -1989,7 +1992,7 @@ async fn insert_output_lineage(
         ),
     )?)
     .bind(input.recorded_at)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("insert audio extraction lineage", error))?;
     u64_from_i64(
@@ -2028,7 +2031,7 @@ fn validate_dispatch_attempt(input: &NewAudioExtractDispatchAttempt) -> Result<(
 }
 
 async fn require_live_planned_claim(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     claim: &NewAudioExtractClaim,
     now: OffsetDateTime,
 ) -> Result<i64, VoomError> {
@@ -2046,7 +2049,7 @@ async fn require_live_planned_claim(
     )?)
     .bind(&claim.claim_token)
     .bind(now)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| {
         VoomError::database_context("audio_extract_operations require planned claim", error)
@@ -2060,7 +2063,7 @@ async fn require_live_planned_claim(
 }
 
 async fn insert_dispatch_attempt(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_id: i64,
     claim: &NewAudioExtractClaim,
     attempt: &NewAudioExtractDispatchAttempt,
@@ -2082,7 +2085,7 @@ async fn insert_dispatch_attempt(
     .bind(&attempt.idempotency_key)
     .bind(&attempt.attempt_directory)
     .bind(iso8601(now)?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| {
         VoomError::database_context("audio_extract_dispatch_attempts insert", error)
@@ -2095,7 +2098,7 @@ async fn insert_dispatch_attempt(
 }
 
 async fn insert_dispatch_path(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     attempt_id: i64,
     ordinal: usize,
     path: &str,
@@ -2109,7 +2112,7 @@ async fn insert_dispatch_path(
     .bind(attempt_id)
     .bind(ordinal)
     .bind(path)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| {
         VoomError::database_context("audio_extract_dispatch_attempt_paths insert", error)
@@ -2118,7 +2121,7 @@ async fn insert_dispatch_path(
 }
 
 async fn load_dispatch_attempt(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     attempt_id: i64,
 ) -> Result<AudioExtractDispatchAttempt, VoomError> {
     let row = sqlx::query(
@@ -2126,7 +2129,7 @@ async fn load_dispatch_attempt(
          attempt_directory, status FROM audio_extract_dispatch_attempts WHERE id = ?",
     )
     .bind(attempt_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("audio dispatch attempt get", error))?;
     let paths = sqlx::query_scalar(
@@ -2134,7 +2137,7 @@ async fn load_dispatch_attempt(
          WHERE attempt_id = ? ORDER BY ordinal",
     )
     .bind(attempt_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("audio dispatch attempt paths", error))?;
     let status: String = row.try_get("status").map_err(dispatch_row_err)?;
@@ -2183,7 +2186,7 @@ fn abandonment_epoch_key(base: &str, epoch: u32) -> String {
 
 /// Refuse a plan whose target path a non-abandoned operation still reserves.
 async fn require_unreserved_targets(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     outputs: &[NewAudioExtractOutput],
 ) -> Result<(), VoomError> {
     for output in outputs {
@@ -2193,7 +2196,7 @@ async fn require_unreserved_targets(
              WHERE output.target_path = ? AND output.target_reserved = 1",
         )
         .bind(&output.target_path)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("audio extraction target reservation", error)
@@ -2217,7 +2220,7 @@ async fn require_unreserved_targets(
 }
 
 async fn insert_planned(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewAudioExtractOperation,
     outputs: &[NewAudioExtractOutput],
     now: OffsetDateTime,
@@ -2248,7 +2251,7 @@ async fn insert_planned(
         ),
     )?)
     .bind(created_at)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| {
         VoomError::database_context("audio_extract_operations insert planned", error)
@@ -2267,7 +2270,7 @@ async fn insert_planned(
 }
 
 async fn insert_output(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_id: i64,
     ordinal: usize,
     output: &NewAudioExtractOutput,
@@ -2287,7 +2290,7 @@ async fn insert_output(
     .bind(i64::from(output.source_provider_stream_index))
     .bind(&output.bundle_role)
     .bind(&output.target_path)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| {
         VoomError::database_context(
@@ -2299,7 +2302,7 @@ async fn insert_output(
 }
 
 async fn load_record_by_key(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_key: &str,
 ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
     let row = sqlx::query(
@@ -2308,7 +2311,7 @@ async fn load_record_by_key(
          FROM audio_extract_operations WHERE operation_key = ?",
     )
     .bind(operation_key)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("audio_extract_operations get by key", error))?;
     let Some(row) = row else {
@@ -2318,7 +2321,7 @@ async fn load_record_by_key(
 }
 
 async fn load_record_by_id(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: i64,
 ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
     let row = sqlx::query(
@@ -2327,7 +2330,7 @@ async fn load_record_by_id(
          FROM audio_extract_operations WHERE id = ?",
     )
     .bind(id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("audio_extract_operations get by id", error))?;
     let Some(row) = row else {
@@ -2337,7 +2340,7 @@ async fn load_record_by_id(
 }
 
 async fn load_record_for_operation_row(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     row: SqliteRow,
 ) -> Result<AudioExtractOperationRecord, VoomError> {
     let operation = decode_operation(&row)?;
@@ -2356,7 +2359,7 @@ async fn load_record_for_operation_row(
         operation.id,
         concat!(module_path!(), ": ", stringify!(operation.id)),
     )?)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("audio_extract_operation_outputs list", error))?;
     let outputs = rows

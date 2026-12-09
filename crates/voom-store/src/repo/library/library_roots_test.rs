@@ -14,7 +14,7 @@ async fn repo() -> (SqliteLibraryRepo, voom_test_support::TempDatabase) {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteLibraryRepo::new(pool), tmp)
+    (SqliteLibraryRepo::new(pool.into()), tmp)
 }
 
 fn at(seconds: i64) -> OffsetDateTime {

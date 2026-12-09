@@ -7,6 +7,7 @@ use super::{
     insert_identity_evidence,
 };
 use crate::StorePool;
+use crate::StoreTx;
 use crate::tx::begin_read_then_write;
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -73,7 +74,7 @@ pub trait IngestRepo: Repository {
     // Ingest / rename.
     async fn record_discovered_file_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         discovered: DiscoveredFile,
         alias_proof: Option<AliasProof>,
     ) -> Result<IngestOutcome, VoomError>;
@@ -90,7 +91,7 @@ pub trait IngestRepo: Repository {
     /// matches. #249.
     async fn attach_local_hardlink_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         file_version_id: FileVersionId,
         storage_root_id: StorageRootId,
         provider_relative_locator: &ProviderRelativeLocator,
@@ -99,7 +100,7 @@ pub trait IngestRepo: Repository {
 
     async fn reconcile_rename_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         proof: RenameProof,
         observed: ObservedBytes,
         observed_at: OffsetDateTime,
@@ -116,7 +117,7 @@ pub trait IngestRepo: Repository {
 impl IngestRepo for SqliteIdentityRepo {
     async fn record_discovered_file_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         discovered: DiscoveredFile,
         alias_proof: Option<AliasProof>,
     ) -> Result<IngestOutcome, VoomError> {
@@ -185,7 +186,7 @@ impl IngestRepo for SqliteIdentityRepo {
 
     async fn attach_local_hardlink_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         file_version_id: FileVersionId,
         storage_root_id: StorageRootId,
         provider_relative_locator: &ProviderRelativeLocator,
@@ -204,7 +205,7 @@ impl IngestRepo for SqliteIdentityRepo {
 
     async fn reconcile_rename_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         proof: RenameProof,
         observed: ObservedBytes,
         observed_at: OffsetDateTime,
@@ -244,7 +245,7 @@ pub(super) enum AliasValidation {
 }
 
 pub(super) async fn validate_alias_proof(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     discovered: &DiscoveredFile,
     proof: &AliasProof,
 ) -> Result<AliasValidation, VoomError> {
@@ -346,7 +347,7 @@ pub(super) fn verify_discovered_proof_matches_alias_proof(
 }
 
 pub(super) async fn ingest_new_file_asset(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     discovered: &DiscoveredFile,
     fallback_from_alias_mismatch: Option<()>,
 ) -> Result<IngestOutcome, VoomError> {
@@ -379,13 +380,13 @@ pub(super) async fn ingest_new_file_asset(
 }
 
 pub(super) async fn insert_ingested_asset_and_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     discovered: &DiscoveredFile,
     observed_at: &str,
 ) -> Result<(FileAssetId, FileVersionId), VoomError> {
     let asset_res = sqlx::query("INSERT INTO file_assets (created_at) VALUES (?)")
         .bind(observed_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_assets insert", e))?;
     let asset_id = FileAssetId(u64_from_i64(
@@ -408,7 +409,7 @@ pub(super) async fn insert_ingested_asset_and_version(
     .bind(&discovered.content_hash)
     .bind(size_i64)
     .bind(observed_at)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("file_versions insert", e))?;
     let version_id = FileVersionId(u64_from_i64(
@@ -419,7 +420,7 @@ pub(super) async fn insert_ingested_asset_and_version(
 }
 
 pub(super) async fn record_hash_match_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     discovered: &DiscoveredFile,
     version_id: FileVersionId,
 ) -> Result<Option<EvidenceId>, VoomError> {
@@ -429,7 +430,7 @@ pub(super) async fn record_hash_match_evidence(
     )
     .bind(&discovered.content_hash)
     .bind(i64_from_u64(version_id.0, "file_versions.id")?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("file_versions hash-match probe", e))?;
     let Some((prior_version_raw, prior_asset_raw)) = prior else {
@@ -465,7 +466,7 @@ pub(super) async fn record_hash_match_evidence(
 }
 
 pub(super) async fn record_path_rule_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     discovered: &DiscoveredFile,
     version_id: FileVersionId,
     alias_mismatch: bool,
@@ -506,7 +507,7 @@ pub(super) struct ResolvedRenameProof {
 }
 
 pub(super) async fn reconcile_rename_impl(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     proof: &RenameProof,
     observed: &ObservedBytes,
     observed_at: OffsetDateTime,
@@ -578,7 +579,7 @@ pub(super) fn resolve_rename_proof(proof: &RenameProof) -> ResolvedRenameProof {
 }
 
 pub(super) async fn validate_rename_source(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     proof: &ResolvedRenameProof,
     observed: &ObservedBytes,
 ) -> Result<FileVersion, VoomError> {
@@ -632,7 +633,7 @@ pub(super) async fn validate_rename_source(
 }
 
 pub(super) async fn retire_rename_source_location(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     prior_location_id: FileLocationId,
     observed_at: OffsetDateTime,
 ) -> Result<(), VoomError> {
@@ -646,7 +647,7 @@ pub(super) async fn retire_rename_source_location(
         prior_location_id.0,
         concat!(module_path!(), ": ", stringify!(prior_location_id.0)),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("reconcile_rename retire", e))?;
     if retire_res.rows_affected() != 1 {
@@ -658,7 +659,7 @@ pub(super) async fn retire_rename_source_location(
 }
 
 pub(super) async fn record_rename_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     proof: &ResolvedRenameProof,
     new_location_id: FileLocationId,
     observed_at: OffsetDateTime,

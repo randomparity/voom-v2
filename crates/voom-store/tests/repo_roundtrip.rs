@@ -11,7 +11,7 @@ use voom_test_support::TempDatabase;
 async fn set_then_get_returns_value() {
     let tmp = TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let repo = SqliteSchemaMetaRepo::new(pool);
+    let repo = SqliteSchemaMetaRepo::new(pool.into());
     repo.set("hello", "world").await.unwrap();
     assert_eq!(repo.get("hello").await.unwrap().as_deref(), Some("world"));
 }
@@ -20,7 +20,7 @@ async fn set_then_get_returns_value() {
 async fn get_missing_key_returns_none() {
     let tmp = TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let repo = SqliteSchemaMetaRepo::new(pool);
+    let repo = SqliteSchemaMetaRepo::new(pool.into());
     assert!(repo.get("nope").await.unwrap().is_none());
 }
 
@@ -28,7 +28,7 @@ async fn get_missing_key_returns_none() {
 async fn set_twice_overwrites() {
     let tmp = TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let repo = SqliteSchemaMetaRepo::new(pool);
+    let repo = SqliteSchemaMetaRepo::new(pool.into());
     repo.set("k", "v1").await.unwrap();
     repo.set("k", "v2").await.unwrap();
     assert_eq!(repo.get("k").await.unwrap().as_deref(), Some("v2"));

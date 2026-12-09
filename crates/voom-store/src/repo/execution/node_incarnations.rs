@@ -1,6 +1,8 @@
 //! Durable node-process incarnations and their worker ownership boundary.
 
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use crate::StorePool;
+use crate::StoreTx;
+use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime, UtcOffset};
 use voom_core::{
     NodeId, NodeIncarnationEndReason, NodeIncarnationId, NodeIncarnationStatus, VoomError,
@@ -37,8 +39,10 @@ pub struct SqliteNodeIncarnationRepo {
 
 impl SqliteNodeIncarnationRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Insert one active incarnation in the caller's transaction.
@@ -49,7 +53,7 @@ impl SqliteNodeIncarnationRepo {
     /// [`VoomError::Internal`] when the timestamp cannot be encoded.
     pub async fn insert_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewNodeIncarnation,
     ) -> Result<NodeIncarnation, VoomError> {
         let started_at = iso8601(input.started_at)?;
@@ -62,7 +66,7 @@ impl SqliteNodeIncarnationRepo {
         .bind(i64_from_u64(input.node_id.0, "node_incarnations.node_id")?)
         .bind(&started_at)
         .bind(&started_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("node incarnation insert", error))?;
         self.get_in_tx(tx, input.id).await?.ok_or_else(|| {
@@ -80,7 +84,7 @@ impl SqliteNodeIncarnationRepo {
     /// Returns [`VoomError::Database`] when persisted fields are corrupt.
     pub async fn get_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeIncarnationId,
     ) -> Result<Option<NodeIncarnation>, VoomError> {
         let row = sqlx::query(
@@ -92,7 +96,7 @@ impl SqliteNodeIncarnationRepo {
              GROUP BY ni.incarnation_id",
         )
         .bind(id.to_string())
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("node incarnation get", error))?;
         row.as_ref().map(row_to_incarnation).transpose()
@@ -134,7 +138,7 @@ impl SqliteNodeIncarnationRepo {
     /// encoded.
     pub async fn count_started_at_or_after_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         lower_bound: OffsetDateTime,
         count_limit: u32,
@@ -187,7 +191,7 @@ impl SqliteNodeIncarnationRepo {
     /// Returns database/internal errors for query, timestamp, or persisted-data failures.
     pub async fn terminal_before_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         cutoff: OffsetDateTime,
         protected_started_at: OffsetDateTime,
@@ -201,7 +205,7 @@ impl SqliteNodeIncarnationRepo {
              GROUP BY ni.incarnation_id",
         )
         .bind(i64_from_u64(node_id.0, "node incarnation prune node id")?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("node incarnation prune list", error))?;
         let mut candidates = rows
@@ -223,7 +227,7 @@ impl SqliteNodeIncarnationRepo {
     /// Returns database/internal errors for query or timestamp failures.
     pub async fn delete_terminal_if_empty_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         incarnation_id: NodeIncarnationId,
         cutoff: OffsetDateTime,
@@ -248,7 +252,7 @@ impl SqliteNodeIncarnationRepo {
         .bind(i64_from_u64(node_id.0, "node incarnation prune node id")?)
         .bind(incarnation_id.to_string())
         .bind(incarnation_id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("node incarnation prune delete", error))?;
         match result.rows_affected() {
@@ -269,7 +273,7 @@ impl SqliteNodeIncarnationRepo {
     /// for corrupt storage or timestamp encoding.
     pub async fn heartbeat_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeIncarnationId,
         now: OffsetDateTime,
     ) -> Result<NodeIncarnation, VoomError> {
@@ -289,7 +293,7 @@ impl SqliteNodeIncarnationRepo {
         )
         .bind(now)
         .bind(id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("node incarnation heartbeat", error))?;
         if result.rows_affected() != 1 {
@@ -311,7 +315,7 @@ impl SqliteNodeIncarnationRepo {
     /// errors for invalid pairs, corrupt storage, or timestamp encoding.
     pub async fn end_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeIncarnationId,
         status: NodeIncarnationStatus,
         reason: NodeIncarnationEndReason,
@@ -337,7 +341,7 @@ impl SqliteNodeIncarnationRepo {
         .bind(&ended_at)
         .bind(reason.as_str())
         .bind(id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("node incarnation end", error))?;
         if result.rows_affected() != 1 {
@@ -354,7 +358,7 @@ impl SqliteNodeIncarnationRepo {
 impl Repository for SqliteNodeIncarnationRepo {}
 
 async fn count_started_in_lexical_range(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     node_id: i64,
     lower_bound: OffsetDateTime,
     count_limit: u32,
@@ -376,7 +380,7 @@ async fn count_started_in_lexical_range(
             .bind(lexical_upper_bound)
             .bind(started_at)
             .bind(incarnation_id)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
         } else {
             sqlx::query(
@@ -387,7 +391,7 @@ async fn count_started_in_lexical_range(
             .bind(node_id)
             .bind(lexical_lower_bound)
             .bind(lexical_upper_bound)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
         }
         .map_err(|error| VoomError::database_context("node incarnation activation count", error))?;

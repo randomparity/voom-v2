@@ -8,7 +8,6 @@ use crate::cases::execution::remote_execution::{
     RemoteAcquireInput, RemoteAcquireOutcome, RemoteLeaseDispatch, ReplayRoute,
     decode_acquire_replay,
 };
-use sqlx::{Sqlite, Transaction};
 use voom_core::{VoomError, WorkerId, owner_access_evidence::OwnerAccessEvidence};
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::execution::scheduler_decisions::{
@@ -80,7 +79,7 @@ impl ControlPlane {
     }
 
     async fn validate_acquire_replay_evidence_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         plane: &ControlPlane,
         input: &RemoteAcquireInput,
         outcome: &RemoteAcquireOutcome,
@@ -122,7 +121,7 @@ impl ControlPlane {
 
     /// An idle or no-candidate replay must name the decision that produced it.
     async fn validate_non_selected_decision_replay_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         plane: &ControlPlane,
         worker_id: WorkerId,
         scheduler_decision_id: u64,
@@ -155,7 +154,7 @@ impl ControlPlane {
         reason = "each identity binding of the stored acquisition is one explicit check"
     )]
     async fn validate_leased_replay_evidence_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         plane: &ControlPlane,
         input: &RemoteAcquireInput,
         dispatch: &RemoteLeaseDispatch,

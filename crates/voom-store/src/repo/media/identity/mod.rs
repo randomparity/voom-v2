@@ -26,6 +26,8 @@ pub use works::*;
 
 use super::Repository;
 use super::common::i64_from_u64;
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::SqlitePool;
 use voom_core::{ProviderRelativeLocator, StorageRootId, VoomError};
 
@@ -36,8 +38,10 @@ pub struct SqliteIdentityRepo {
 
 impl SqliteIdentityRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Resolve the live location at one rooted address in the caller's transaction.
@@ -45,7 +49,7 @@ impl SqliteIdentityRepo {
     /// # Errors
     /// Returns Database for query failures or malformed persisted location data.
     pub async fn find_live_file_location_at_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         storage_root_id: StorageRootId,
         provider_relative_locator: &ProviderRelativeLocator,
     ) -> Result<Option<FileLocation>, VoomError> {
@@ -58,7 +62,7 @@ impl SqliteIdentityRepo {
         )
         .bind(i64_from_u64(storage_root_id.0, "live location storage root")?)
         .bind(provider_relative_locator.as_str())
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("live rooted location lookup", error))?;
         row.as_ref().map(row_to_file_location).transpose()
