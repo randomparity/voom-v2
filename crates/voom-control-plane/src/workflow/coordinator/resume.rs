@@ -653,3 +653,7 @@ fn validate_seed_row(
 fn resume_incomplete(detail: impl std::fmt::Display) -> VoomError {
     VoomError::PolicyExecution(format!("resume state is incomplete: {detail}"))
 }
+
+#[cfg(test)]
+#[path = "resume_test.rs"]
+mod tests;

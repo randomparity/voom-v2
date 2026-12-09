@@ -1,0 +1,534 @@
+//! Phase-barrier entry points and owning-job lifecycle.
+
+use super::planning::{initial_phase_files, reject_unpublished_on_error};
+use super::resume::{PreparedResumeSeed, ResumePreparation};
+use super::{
+    CoordinatorError, CoordinatorOutcome, PhaseBarrierRunInputs, PhaseFile, PhaseLoopInputs,
+    PreparedResumeRunInputs, coordinator_cleanup_error, run_starts_for_files,
+};
+use voom_store::StorePool;
+
+use voom_core::{JobId, PolicyInputSetId, PolicyVersionId, VoomError};
+use voom_plan::{ExecutionPlan, PlanningContext};
+use voom_store::repo::execution::jobs::{JobState, NewJob};
+use voom_store::repo::execution::workflow_progress::NewFileProgress;
+use voom_store::repo::execution::workflow_summaries::{
+    FilePhaseSummary, NewFileRunHistory, NewFileRunStart,
+};
+
+use crate::ControlPlane;
+use crate::cases::commit_tx;
+use crate::cases::policy::compliance::ComplianceExecutionOptions;
+use crate::cases::policy::plans::plan_compiled_policy_with_input;
+use crate::cases::policy::tool_preflight::PolicyToolTarget;
+
+use crate::workflow::execution::WorkerRuntimeRegistry;
+use crate::workflow::execution::executor::WORKFLOW_JOB_KIND;
+use voom_store::tx::begin_write_first;
+
+impl ControlPlane {
+    /// Drive the existing workflow executor one phase at a time across every
+    /// file in a policy input set, phases acting as barriers across files
+    /// (issue #162, Sprint 16 §3/§6). The coordinator owns one job for the whole
+    /// run (ADR-0007) and persists a durable per-phase / per-`(file, phase)`
+    /// summary.
+    ///
+    /// # Errors
+    /// Returns [`CoordinatorError`] when durable inputs are missing, the policy
+    /// fails to compile, or a phase's tickets fail. Any error after the job
+    /// opens finalizes the job as `failed`.
+    pub async fn run_phase_barrier(
+        &self,
+        policy_version_id: PolicyVersionId,
+        input_set_id: PolicyInputSetId,
+        options: ComplianceExecutionOptions,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let runtimes = self.policy_runtime_registry().await?;
+        Box::pin(self.run_phase_barrier_with_runtimes(
+            policy_version_id,
+            input_set_id,
+            options,
+            runtimes,
+        ))
+        .await
+    }
+
+    /// [`Self::run_phase_barrier`] with an injected worker-runtime registry, so
+    /// tests can drive the loop against in-process fakes without discovering
+    /// workers.
+    ///
+    /// # Errors
+    /// See [`Self::run_phase_barrier`].
+    pub(crate) async fn run_phase_barrier_with_runtimes(
+        &self,
+        policy_version_id: PolicyVersionId,
+        input_set_id: PolicyInputSetId,
+        options: ComplianceExecutionOptions,
+        runtimes: WorkerRuntimeRegistry,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let (_, inputs) = self
+            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id)
+            .await?;
+        Box::pin(self.run_prepared_phase_barrier(inputs, options, runtimes)).await
+    }
+
+    pub(crate) async fn run_prepared_phase_barrier(
+        &self,
+        inputs: PhaseBarrierRunInputs,
+        options: ComplianceExecutionOptions,
+        runtimes: WorkerRuntimeRegistry,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let max_in_flight_files = options.file_window_limit()?;
+        let starts = run_starts_for_files(&inputs.files);
+        let (job, _) = self
+            .open_sliding_file_job(
+                &starts,
+                Vec::new(),
+                Vec::new(),
+                &inputs.files,
+                max_in_flight_files,
+            )
+            .await?;
+        let result = self
+            .run_phase_barrier_in_job(job.id, inputs, options, runtimes)
+            .await;
+        self.finish_phase_barrier_job(job.id, result).await
+    }
+
+    /// Resume a crashed or failed phase-barrier run (issue #165, spec §3/§8).
+    /// Opens a **new** job and reconciles each file against `prior_job_id`'s
+    /// per-`(file, phase)` rows (ADR-0009). Pass the **most-recently-failed**
+    /// run's job id (the latest [`CoordinatorError::partial`] outcome's
+    /// `job_id`).
+    ///
+    /// # Errors
+    /// Returns [`CoordinatorError`] when `prior_job_id` does not exist, durable
+    /// inputs are missing, the policy declares an unsupported `on_error`, or a
+    /// phase's tickets fail.
+    pub async fn resume_phase_barrier(
+        &self,
+        prior_job_id: JobId,
+        policy_version_id: PolicyVersionId,
+        input_set_id: PolicyInputSetId,
+        options: ComplianceExecutionOptions,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let runtimes = self.policy_runtime_registry().await?;
+        Box::pin(self.resume_phase_barrier_with_runtimes(
+            prior_job_id,
+            policy_version_id,
+            input_set_id,
+            options,
+            runtimes,
+        ))
+        .await
+    }
+
+    /// [`Self::resume_phase_barrier`] with an injected worker-runtime registry, so
+    /// tests can drive resume against in-process fakes.
+    ///
+    /// # Errors
+    /// See [`Self::resume_phase_barrier`].
+    pub(crate) async fn resume_phase_barrier_with_runtimes(
+        &self,
+        prior_job_id: JobId,
+        policy_version_id: PolicyVersionId,
+        input_set_id: PolicyInputSetId,
+        options: ComplianceExecutionOptions,
+        runtimes: WorkerRuntimeRegistry,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        if self.jobs.get(prior_job_id).await?.is_none() {
+            return Err(VoomError::NotFound(format!(
+                "resume: prior job {prior_job_id} does not exist"
+            ))
+            .into());
+        }
+        let (_, inputs) = self
+            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id)
+            .await?;
+        let prepared = self
+            .prepare_resume_phase_barrier_run_inputs(prior_job_id, inputs)
+            .await?;
+        Box::pin(self.run_prepared_resume_phase_barrier(prepared, options, runtimes)).await
+    }
+
+    pub(crate) async fn prepare_resume_phase_barrier_run_inputs(
+        &self,
+        prior_job_id: JobId,
+        inputs: PhaseBarrierRunInputs,
+    ) -> Result<PreparedResumeRunInputs, VoomError> {
+        let phase_count = u32::try_from(inputs.policy.phase_order.len())
+            .map_err(|e| VoomError::Internal(format!("phase count overflow: {e}")))?;
+        let preparation = self
+            .prepare_resume(prior_job_id, inputs.files, phase_count)
+            .await?;
+        Ok(PreparedResumeRunInputs {
+            policy: inputs.policy,
+            context: inputs.context,
+            base_draft: inputs.base_draft,
+            preparation,
+        })
+    }
+
+    pub(crate) async fn run_prepared_resume_phase_barrier(
+        &self,
+        inputs: PreparedResumeRunInputs,
+        options: ComplianceExecutionOptions,
+        runtimes: WorkerRuntimeRegistry,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let max_in_flight_files = options.file_window_limit()?;
+        let PreparedResumeRunInputs {
+            policy,
+            context,
+            base_draft,
+            preparation:
+                ResumePreparation {
+                    files,
+                    run_starts,
+                    history,
+                    seeds,
+                    terminal_progress,
+                    max_in_flight_files: prior_max_in_flight_files,
+                },
+        } = inputs;
+        if max_in_flight_files != prior_max_in_flight_files {
+            return Err(VoomError::Conflict(format!(
+                "resume file window {max_in_flight_files} does not match prior durable window \
+                 {prior_max_in_flight_files}"
+            ))
+            .into());
+        }
+        let (job, seed_file_phases) = self
+            .open_sliding_file_job_with_terminal_progress(
+                &run_starts,
+                history,
+                seeds,
+                &files,
+                terminal_progress,
+                max_in_flight_files,
+            )
+            .await?;
+        let result = self
+            .drive_phase_loop(PhaseLoopInputs {
+                job_id: job.id,
+                policy,
+                context,
+                base_draft,
+                files,
+                seed_file_phases,
+                options,
+                runtimes,
+            })
+            .await;
+        self.finish_phase_barrier_job(job.id, result).await
+    }
+
+    /// Prepare all shared phase-barrier inputs that are independent of the new
+    /// job. Both fresh and resume runs use the same policy/input identity,
+    /// projected planning context, base draft, and active branch-id set.
+    pub(crate) async fn prepare_phase_barrier_run_inputs(
+        &self,
+        policy_version_id: PolicyVersionId,
+        input_set_id: PolicyInputSetId,
+    ) -> Result<(ExecutionPlan, PhaseBarrierRunInputs), VoomError> {
+        let inputs = self
+            .load_current_accepted_policy_and_input(policy_version_id, input_set_id)
+            .await?;
+        let mut policy = self.compiled_policy_for_version(&inputs.version).await?;
+        reject_unpublished_on_error(&policy)?;
+        let stored = self
+            .resolve_stored_planning_input(&policy, inputs.input)
+            .await?;
+        if stored.files.is_empty() {
+            crate::cases::policy::tool_preflight::normalize_policy_tool_requirements(&mut policy)?;
+        } else {
+            let targets = stored
+                .files
+                .iter()
+                .map(|file| PolicyToolTarget {
+                    ordinal: file.ordinal,
+                    file_version_id: file.selected_version_id,
+                })
+                .collect::<Vec<_>>();
+            self.preflight_policy_tools(&mut policy, &targets).await?;
+            self.ensure_policy_verifier(&policy).await?;
+        }
+        let context = PlanningContext {
+            policy_document_id: Some(inputs.version.policy_document_id),
+            policy_version_id: Some(policy_version_id),
+            policy_input_set_id: Some(input_set_id),
+            ..PlanningContext::default()
+        };
+        let initial_plan =
+            plan_compiled_policy_with_input(policy.clone(), stored.draft.clone(), context.clone())?;
+        let selected = stored
+            .files
+            .iter()
+            .map(|file| file.selected_version_id)
+            .collect::<Vec<_>>();
+        let branch_ids = self.selected_branch_ids(&selected).await?;
+        let files = initial_phase_files(stored.files, branch_ids)?;
+        Ok((
+            initial_plan,
+            PhaseBarrierRunInputs {
+                policy,
+                context,
+                base_draft: stored.draft,
+                files,
+            },
+        ))
+    }
+
+    async fn ensure_policy_verifier(
+        &self,
+        policy: &voom_policy::CompiledPolicy,
+    ) -> Result<(), VoomError> {
+        let needs_verifier = policy.phases.iter().any(|phase| {
+            phase.operations.iter().any(|operation| {
+                matches!(operation, voom_policy::CompiledOperation::VerifyArtifact(_))
+            })
+        });
+        if !needs_verifier {
+            return Ok(());
+        }
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "coordinator: ensure_policy_verifier",
+        )
+        .await?;
+        crate::artifact::bootstrap::ensure_builtin_verify_artifact_worker_in_tx(self, &mut tx)
+            .await?;
+        commit_tx(tx).await
+    }
+
+    /// Open the owned workflow job, run the supplied in-job phase-barrier work,
+    /// and fail the job on every error that escapes after opening.
+    #[cfg(test)]
+    pub(super) async fn with_phase_barrier_job<F, Fut>(
+        &self,
+        run: F,
+    ) -> Result<CoordinatorOutcome, CoordinatorError>
+    where
+        F: FnOnce(JobId) -> Fut,
+        Fut: Future<Output = Result<CoordinatorOutcome, CoordinatorError>>,
+    {
+        let (job, _) = self
+            .open_sliding_file_job(&[], Vec::new(), Vec::new(), &[], 1)
+            .await?;
+        let result = run(job.id).await;
+        self.finish_phase_barrier_job(job.id, result).await
+    }
+
+    pub(super) async fn open_sliding_file_job(
+        &self,
+        run_starts: &[NewFileRunStart],
+        history: Vec<NewFileRunHistory>,
+        seeds: Vec<PreparedResumeSeed>,
+        files: &[PhaseFile],
+        max_in_flight_files: u32,
+    ) -> Result<
+        (
+            voom_store::repo::execution::jobs::Job,
+            Vec<FilePhaseSummary>,
+        ),
+        VoomError,
+    > {
+        self.open_sliding_file_job_with_terminal_progress(
+            run_starts,
+            history,
+            seeds,
+            files,
+            Vec::new(),
+            max_in_flight_files,
+        )
+        .await
+    }
+
+    pub(super) async fn open_sliding_file_job_with_terminal_progress(
+        &self,
+        run_starts: &[NewFileRunStart],
+        history: Vec<NewFileRunHistory>,
+        seeds: Vec<PreparedResumeSeed>,
+        files: &[PhaseFile],
+        terminal_progress: Vec<NewFileProgress>,
+        max_in_flight_files: u32,
+    ) -> Result<
+        (
+            voom_store::repo::execution::jobs::Job,
+            Vec<FilePhaseSummary>,
+        ),
+        VoomError,
+    > {
+        let now = self.clock().now();
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "coordinator: open_sliding_file_job_with_terminal_progress",
+        )
+        .await?;
+        let job = self
+            .open_job_in_tx(
+                &mut tx,
+                NewJob {
+                    kind: WORKFLOW_JOB_KIND.to_owned(),
+                    priority: 0,
+                    created_at: now,
+                },
+            )
+            .await?;
+        self.workflow_summaries
+            .insert_file_run_starts_in_tx(&mut tx, job.id, run_starts)
+            .await?;
+        self.workflow_summaries
+            .insert_file_run_history_in_tx(&mut tx, job.id, &history)
+            .await?;
+        let mut progress = files
+            .iter()
+            .map(|file| NewFileProgress {
+                branch_id: file.branch_id.clone(),
+                input_ordinal: file.ordinal,
+                admission_tier: file.admission_tier,
+                next_phase_ordinal: file.resume_ordinal,
+            })
+            .collect::<Vec<_>>();
+        let terminal_branches = terminal_progress
+            .iter()
+            .map(|row| row.branch_id.clone())
+            .collect::<Vec<_>>();
+        progress.extend(terminal_progress);
+        self.workflow_progress
+            .insert_file_window_in_tx(&mut tx, job.id, max_in_flight_files, &progress, now)
+            .await?;
+        self.workflow_progress
+            .mark_file_progress_terminal_in_tx(&mut tx, job.id, &terminal_branches, now)
+            .await?;
+        let mut rows = Vec::with_capacity(seeds.len());
+        for seed in seeds {
+            rows.push(
+                self.workflow_summaries
+                    .upsert_file_phase_summary_in_tx(
+                        &mut tx,
+                        seed.produced.seed(
+                            job.id,
+                            seed.phase_ordinal,
+                            seed.branch_id,
+                            seed.ticket_ids,
+                            seed.outcome,
+                        ),
+                        now,
+                    )
+                    .await?,
+            );
+        }
+        commit_tx(tx).await?;
+        Ok((job, rows))
+    }
+
+    pub(super) async fn finish_phase_barrier_job(
+        &self,
+        job_id: JobId,
+        result: Result<CoordinatorOutcome, CoordinatorError>,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        // Job-cleanup contract: once the job is open, every error path finalizes
+        // it as `failed` rather than orphaning it in `open`. A dispatch failure
+        // already failed the job inside `run_plan_in_job` (and `fail_job` is a
+        // no-op on an already-failed job), so this `fail_job` only matters for
+        // pre-dispatch errors that leave the job open. Committed per-`(file,
+        // phase)` rows are durable before the error returns (queryable via
+        // `file_phases_for_job` and carried in `partial`), satisfying ADR-0007.
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => self.finalize_failed_phase_barrier_job(job_id, err).await,
+        }
+    }
+
+    async fn finalize_failed_phase_barrier_job(
+        &self,
+        job_id: JobId,
+        err: CoordinatorError,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let state = match self.jobs.get(job_id).await {
+            Ok(Some(job)) => job.state,
+            Ok(None) => {
+                return Err(coordinator_cleanup_error(
+                    err,
+                    job_id,
+                    &VoomError::NotFound(format!("job {job_id}")),
+                ));
+            }
+            Err(cleanup) => return Err(coordinator_cleanup_error(err, job_id, &cleanup)),
+        };
+        match state {
+            JobState::Open => {
+                if let Err(cleanup) = self
+                    .fail_job(job_id, err.source.to_string(), self.clock().now())
+                    .await
+                {
+                    return Err(coordinator_cleanup_error(err, job_id, &cleanup));
+                }
+                Err(err)
+            }
+            JobState::Failed | JobState::Cancelled => Err(err),
+            JobState::Succeeded => Err(coordinator_cleanup_error(
+                err,
+                job_id,
+                &VoomError::Conflict(format!(
+                    "coordinator error cannot finalize succeeded job {job_id}"
+                )),
+            )),
+        }
+    }
+
+    async fn run_phase_barrier_in_job(
+        &self,
+        job_id: JobId,
+        inputs: PhaseBarrierRunInputs,
+        options: ComplianceExecutionOptions,
+        runtimes: WorkerRuntimeRegistry,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let PhaseBarrierRunInputs {
+            policy,
+            context,
+            base_draft,
+            files,
+        } = inputs;
+        if files.is_empty() || policy.phase_order.is_empty() {
+            return Ok(self.finalize_zero_phase_run(job_id, Vec::new()).await?);
+        }
+        self.drive_phase_loop(PhaseLoopInputs {
+            job_id,
+            policy,
+            context,
+            base_draft,
+            files,
+            seed_file_phases: Vec::new(),
+            options,
+            runtimes,
+        })
+        .await
+    }
+
+    /// Run the phase loop across `files`, each file participating only in phases
+    /// at or above its `resume_ordinal` (`0` for a fresh run). `seed_file_phases`
+    /// pre-loads rows a resume backfilled before the loop. Files below their
+    /// `resume_ordinal` pass through a phase untouched and rejoin at their own
+    /// resume phase (#165).
+    pub(super) async fn drive_phase_loop(
+        &self,
+        inputs: PhaseLoopInputs,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        if inputs.files.is_empty() || inputs.policy.phase_order.is_empty() {
+            let PhaseLoopInputs {
+                job_id,
+                seed_file_phases,
+                ..
+            } = inputs;
+            return Ok(self
+                .finalize_zero_phase_run(job_id, seed_file_phases)
+                .await?);
+        }
+        self.run_sliding_file_window(inputs).await
+    }
+}
+
+#[cfg(test)]
+#[path = "barrier_test.rs"]
+mod tests;
