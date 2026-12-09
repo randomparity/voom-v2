@@ -73,7 +73,7 @@ async fn run() -> Result<(), StartupDiagnostic> {
     let pool = voom_store::connect(&runtime_config.database_url)
         .await
         .map_err(|error| database_diagnostic("open_health_database", &error))?;
-    let health_plane = HealthPlane::from_pool(pool.clone());
+    let health_plane = HealthPlane::from_pool(pool.clone().into());
     let control_plane = ControlPlane::open_with_pool(pool.into(), Arc::new(SystemClock))
         .await
         .map_err(|error| database_diagnostic("open_control_plane_database", &error))?;

@@ -1,8 +1,11 @@
 //! Artifact access resolution tests.
 
+use crate::StoreConn;
 use crate::repo::execution::artifact_access_resolution::{
-    AccessResolutionError, resolve_active_incarnation, resolve_file_location,
-    resolve_file_locations, resolve_storage_root,
+    AccessResolutionError, ResolvedLocation, ResolvedRoot,
+    resolve_active_incarnation as resolve_active_incarnation_on,
+    resolve_file_location as resolve_file_location_on, resolve_file_locations,
+    resolve_storage_root as resolve_storage_root_on,
 };
 use sqlx::SqlitePool;
 use voom_core::ids::{FileLocationId, StorageRootId};
@@ -15,6 +18,32 @@ async fn setup_test_pool() -> (SqlitePool, TempDatabase) {
     let tmp = TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
     (pool, tmp)
+}
+
+/// Pool-level wrappers over the connection-scoped resolvers.
+async fn resolve_storage_root(
+    pool: &SqlitePool,
+    id: StorageRootId,
+) -> Result<ResolvedRoot, AccessResolutionError> {
+    let mut conn = pool.acquire().await.unwrap();
+    resolve_storage_root_on(&mut StoreConn::from_raw(&mut conn), id).await
+}
+
+async fn resolve_file_location(
+    pool: &SqlitePool,
+    id: FileLocationId,
+    root: StorageRootId,
+) -> Result<ResolvedLocation, AccessResolutionError> {
+    let mut conn = pool.acquire().await.unwrap();
+    resolve_file_location_on(&mut StoreConn::from_raw(&mut conn), id, root).await
+}
+
+async fn resolve_active_incarnation(
+    pool: &SqlitePool,
+    owner_node_id: i64,
+) -> Result<String, AccessResolutionError> {
+    let mut conn = pool.acquire().await.unwrap();
+    resolve_active_incarnation_on(&mut StoreConn::from_raw(&mut conn), owner_node_id).await
 }
 
 #[tokio::test]
@@ -315,9 +344,12 @@ async fn test_resolution_composes_inside_a_caller_transaction() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let root = resolve_storage_root(&mut *tx, test_support::TEST_STORAGE_ROOT_ID)
-        .await
-        .unwrap();
+    let root = resolve_storage_root_on(
+        &mut StoreConn::from_raw(&mut tx),
+        test_support::TEST_STORAGE_ROOT_ID,
+    )
+    .await
+    .unwrap();
     assert_eq!(root.root_epoch, 42);
     tx.rollback().await.unwrap();
 

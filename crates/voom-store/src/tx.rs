@@ -84,19 +84,20 @@ impl From<StoreTxError> for Box<dyn std::error::Error + Send + Sync + 'static> {
 pub struct StoreConn<'c>(&'c mut SqliteConnection);
 
 impl<'c> StoreConn<'c> {
-    /// Wrap a raw connection.
-    ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Wrap a raw connection (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
     pub fn from_raw(conn: &'c mut SqliteConnection) -> Self {
         Self(conn)
     }
 
-    /// Borrow the raw connection.
-    ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Borrow the raw connection (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
     pub fn as_raw_mut(&mut self) -> &mut SqliteConnection {
+        self.0
+    }
+
+    /// Borrow the raw connection for repository implementations inside this crate.
+    pub(crate) fn raw_conn(&mut self) -> &mut SqliteConnection {
         self.0
     }
 }
