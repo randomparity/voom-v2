@@ -9,12 +9,11 @@ durable-workflow-providers = { max-threads = 1 }
 filter = 'package(voom-control-plane) & test(/^workflow::durable_workflow::tests::/)'
 test-group = 'durable-workflow-providers'
 
-# These tests swap the ffprobe binary that sits next to the workers in the
+# These binaries swap the ffprobe binary that sits next to the workers in the
 # shared target directory. Their own file lock orders them against each other,
 # but tests that only spawn workers do not take it, so nothing else may run
-# while they do. cargo test got this for free by running binaries one at a time.
-# `gates` holds only such tests; `flows` also holds unrelated ones, so only its
-# `staged_artifact_flow` module is exclusive.
+# while they do. cargo test got this for free by running binaries one at a time,
+# so `staged_artifact_flow` stays its own binary instead of joining `flows`.
 [[profile.default.overrides]]
-filter = 'binary_id(voom-control-plane::gates) | (binary_id(voom-control-plane::flows) & test(/^staged_artifact_flow::/))'
+filter = 'binary_id(voom-control-plane::gates) | binary_id(voom-control-plane::staged_artifact_flow)'
 threads-required = 'num-test-threads'
