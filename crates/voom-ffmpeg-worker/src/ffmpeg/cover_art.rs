@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{
-    FfmpegConfig, FfmpegError, disposition_bool, probe_json, run_ffmpeg_command, stream_tag,
-};
+use super::audio_probe::{disposition_bool, stream_tag};
+use super::probe::probe_json;
+use super::process::run_ffmpeg_command;
+use super::{FfmpegConfig, FfmpegError};
 use crate::observe::observe_file_facts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
