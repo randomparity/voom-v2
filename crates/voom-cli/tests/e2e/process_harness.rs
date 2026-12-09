@@ -3,8 +3,7 @@
     reason = "integration tests fail loudly with captured process output"
 )]
 
-#[path = "support/process.rs"]
-mod process;
+use crate::process;
 
 use std::process::Command;
 use std::time::{Duration, Instant};

@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "E2E support helpers are shared across ignored cases"
-)]
-
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};

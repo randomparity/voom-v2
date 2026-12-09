@@ -6,14 +6,8 @@
     reason = "integration tests fail loudly with scenario and child-process diagnostics"
 )]
 
-#[path = "support/media_inspect.rs"]
-mod media_inspect;
-#[path = "support/process.rs"]
-mod process;
-#[path = "support/published_grammar_execution.rs"]
-mod published_grammar_execution;
-#[path = "support/published_grammar_media.rs"]
-mod published_grammar_media;
+use crate::published_grammar_execution;
+use crate::published_grammar_media;
 
 // Each scenario generates its own media and runs against its own database and
 // owner emulator, so libtest executes the four in parallel.

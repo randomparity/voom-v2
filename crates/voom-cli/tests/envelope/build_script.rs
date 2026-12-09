@@ -3,7 +3,7 @@
     reason = "integration tests favor unwrap over plumbing Result<()> through every assertion"
 )]
 
-#[path = "../build.rs"]
+#[path = "../../build.rs"]
 mod build_script;
 
 #[test]

@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "E2E support helpers are introduced before every test uses them"
-)]
-
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};

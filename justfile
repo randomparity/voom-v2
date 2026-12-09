@@ -333,7 +333,7 @@ chaos-e2e-ci:
 _chaos-e2e-ci:
     cd third_party/chaos-librarian && uv sync --locked
     cargo build -p voom-cli -p voom-api -p voom-node-agent -p voom-scan-worker -p voom-hash-worker -p voom-ffprobe-worker -p voom-verify-artifact-worker -p voom-ffmpeg-worker -p voom-mkvtoolnix-worker
-    cargo test -p voom-cli --test chaos_librarian_e2e -- --ignored --nocapture
+    cargo test -p voom-cli --test e2e chaos_librarian_e2e:: -- --ignored --nocapture
 
 # Run a short local-only Chaos Librarian wall-clock churn scenario.
 chaos-e2e-local:

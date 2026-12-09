@@ -9,11 +9,6 @@
 //! workers and their own suites; the corpus here proves grammar
 //! executability end to end through the CLI.
 
-#![allow(
-    dead_code,
-    reason = "execution helpers are shared as corpus scenarios are added serially"
-)]
-
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,11 +22,8 @@ use voom_test_support::TempDatabase;
 use voom_test_support::scan_seed::{SeedFile, SeededSource, seed_scanned_files};
 use voom_test_support::worker::cargo_build_package;
 
-#[path = "owner_node.rs"]
-mod owner_node;
-
+use crate::owner_node::OwnerNodeEmulator;
 use crate::published_grammar_media::ScenarioMedia;
-use owner_node::OwnerNodeEmulator;
 
 pub struct WorkerBinaryGuard;
 
@@ -489,7 +481,7 @@ fn wait_for_owner_tooling(url: &str) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(owner_node::wait_for_owner_tooling(url))
+    runtime.block_on(crate::owner_node::wait_for_owner_tooling(url))
 }
 
 // --- shared execution-shape assertions ---
@@ -728,23 +720,6 @@ fn policy_fixture(file_name: &str) -> io::Result<PathBuf> {
     Ok(workspace
         .join("crates/voom-control-plane/tests/fixtures/policies")
         .join(file_name))
-}
-
-fn files_under(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut files = Vec::new();
-    while let Some(path) = pending.pop() {
-        for entry in std::fs::read_dir(path)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
 }
 
 fn array<'a>(value: &'a Value, what: &str) -> io::Result<&'a Vec<Value>> {

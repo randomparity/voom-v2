@@ -19,7 +19,7 @@ use voom_store::test_support::{
 use voom_test_support::TempDatabase;
 
 const MIGRATION_ROLLBACK_RUNBOOK: &str =
-    include_str!("../../../docs/runbooks/migration-rollback.md");
+    include_str!("../../../../docs/runbooks/migration-rollback.md");
 const CURRENT_HEALTH_JQ: &str = r#".schema_version == "0" and
 .command == "health" and
 .status == "ok" and

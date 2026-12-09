@@ -216,7 +216,7 @@ Adding a new crate: add it to `[workspace] members`, set `version.workspace = tr
 - Living design specs: `docs/specs/`
 - Working specs: `docs/workflow/specs/`, reviewed for removal after about 60 days from their last content change (ADR 0156); `just stale-specs` lists the ones past that window. Implementation plans are not committed.
 - Migrations: `migrations/*.sql` (embedded privately by `voom-store`)
-- Insta snapshots: `crates/voom-cli/tests/snapshots/`
+- Insta snapshots: `crates/voom-cli/tests/<group>/snapshots/`
 - Clippy/lints config: `[workspace.lints]` in root `Cargo.toml` (pedantic on, panic/unwrap/expect denied)
 
 ## Testing layout
@@ -239,7 +239,9 @@ use super::*;
 fn something() { /* ... */ }
 ```
 
-Integration tests stay in `crates/*/tests/` (no change). The
+Integration tests stay in `crates/*/tests/`; `voom-cli` groups them into the
+`tests/envelope/` and `tests/e2e/` binaries (`main.rs` plus one module per former
+test file) so `tests/support` compiles once per group. The
 feature-gated helper `crates/voom-store/src/test_support.rs` stays
 as-is and is classified as test code by SonarCloud.
 

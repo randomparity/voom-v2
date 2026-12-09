@@ -31,8 +31,7 @@ use voom_test_support::TempDatabase;
 use voom_test_support::scan_seed::{SeedFile, seed_scanned_files};
 use voom_test_support::worker::cargo_bin_or_build;
 
-#[path = "support/owner_node.rs"]
-mod owner_node;
+use crate::owner_node;
 
 /// `compliance execute` drives a two-phase transcode policy to completion through
 /// the CLI, and `compliance report --job-id` reads the durable two-phase chain back: two `completed` phases, two `committed` per-file rows, phase 1 rooted at

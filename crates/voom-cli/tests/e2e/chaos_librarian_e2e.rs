@@ -3,18 +3,15 @@
     reason = "E2E tests fail loudly and preserve paths for diagnosis"
 )]
 
-mod support;
+use crate::support;
 
-#[path = "support/owner_node.rs"]
-mod owner_node;
-
-#[path = "support/track_matrix.rs"]
+#[path = "../support/track_matrix.rs"]
 mod track_matrix;
 
-#[path = "support/structural_matrix.rs"]
+#[path = "../support/structural_matrix.rs"]
 mod structural_matrix;
 
-#[path = "support/corpus_matrix.rs"]
+#[path = "../support/corpus_matrix.rs"]
 mod corpus_matrix;
 
 use std::path::Path;

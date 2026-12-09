@@ -31,8 +31,7 @@ use voom_test_support::worker::{
     TestWorkerConfig, TestWorkerLaunch, cargo_bin_or_build, target_debug_binary,
 };
 
-#[path = "support/owner_node.rs"]
-mod owner_node;
+use crate::owner_node;
 
 /// The sample policy remuxes to MKV, then transcodes video to HEVC in a dependent
 /// phase: the proven dependent two-mutation shape.
