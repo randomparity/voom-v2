@@ -1,4 +1,3 @@
-use sqlx::Acquire;
 use voom_core::{
     NodeId, ProviderRelativeLocator, ScanSessionId, ScanSessionStatus, ScanTerminalReason,
     StorageRootId, VoomError,
@@ -25,8 +24,8 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "abababababababababababababababab").await;
     remove_batch_parent_frontier_guard(&pool).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -53,7 +52,7 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
          FROM numbers ORDER BY value ASC",
     )
     .bind(i64::try_from(session.id.0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     sqlx::query(
@@ -68,7 +67,7 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
              '1970-01-01T00:00:00Z' FROM numbers ORDER BY value ASC",
     )
     .bind(i64::try_from(session.id.0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     sqlx::query(
@@ -77,7 +76,7 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
     )
     .bind(i64::try_from(MAX_SCAN_SESSION_OBSERVATIONS - 1).unwrap())
     .bind(i64::try_from(session.id.0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     let at_limit = batch(session.id, 100, 'a', vec![observation("capacity/last.mkv")]);
@@ -105,7 +104,7 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
          FROM scan_sessions WHERE id = ?",
     )
     .bind(i64::try_from(session.id.0).unwrap())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
     let error = repo
@@ -122,7 +121,7 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
          FROM scan_sessions WHERE id = ?",
     )
     .bind(i64::try_from(session.id.0).unwrap())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
     assert_eq!(after, before);
@@ -132,7 +131,7 @@ async fn scan_session_capacity_accepts_the_limit_replays_and_rejects_crossing_at
     )
     .bind(i64::try_from(session.id.0).unwrap())
     .bind(i64::try_from(session.id.0).unwrap())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
     assert_eq!(counts, (101, 100_000));
@@ -155,7 +154,7 @@ async fn scan_session_capacity_typed_read_rejects_coherent_over_cap_counters() {
     })
     .await
     .unwrap();
-    let error = SqliteScanSessionRepo::new(pool)
+    let error = SqliteScanSessionRepo::new(pool.into())
         .get(ScanSessionId(u64::try_from(id).unwrap()))
         .await
         .unwrap_err();
@@ -185,7 +184,7 @@ async fn insert_requested_session(pool: &sqlx::SqlitePool) -> i64 {
 async fn scan_session_row_decoder_preserves_typed_ids_and_rejects_corruption() {
     let (pool, _tmp) = fresh_pool().await;
     let id = insert_requested_session(&pool).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
     let decoded = repo
         .get(ScanSessionId(u64::try_from(id).unwrap()))
         .await
@@ -709,8 +708,8 @@ async fn request_snapshots_root_and_start_binds_incarnation_and_high_watermark()
         .unwrap();
     seed_rooted_location(&pool, other_root, "other.mkv").await;
     seed_incarnation(&pool, "11111111111111111111111111111111").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let requested = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
@@ -762,8 +761,8 @@ async fn request_snapshots_root_and_start_binds_incarnation_and_high_watermark()
 async fn request_rejects_timeout_bounds_before_inserting() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     for timeout in [0, 86_401] {
         let error = repo
@@ -790,7 +789,7 @@ async fn request_rejects_timeout_bounds_before_inserting() {
         .unwrap();
     assert_eq!(accepted.idle_timeout_seconds, 86_400);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_sessions")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     assert_eq!(count, 1);
@@ -804,8 +803,8 @@ async fn concurrent_requests_have_one_same_root_winner_and_independent_roots_bot
     let request = |storage_root_id| {
         let pool = pool.clone();
         async move {
-            let repo = SqliteScanSessionRepo::new(pool.clone());
-            let mut tx = pool.begin().await.unwrap();
+            let repo = SqliteScanSessionRepo::new(pool.clone().into());
+            let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
             let result = repo
                 .insert_requested_in_tx(&mut tx, new_session(storage_root_id))
                 .await;
@@ -823,8 +822,8 @@ async fn concurrent_requests_have_one_same_root_winner_and_independent_roots_bot
     };
     let (left, right) = tokio::join!(request(root), request(root));
     assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let active = repo
         .active_for_root_in_tx(&mut tx, root)
         .await
@@ -850,8 +849,8 @@ async fn stale_expiry_is_set_based_at_the_exact_deadline_and_returns_post_transi
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     let other_root = seed_second_root(&pool).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let requested = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -889,8 +888,8 @@ async fn stale_expiry_is_set_based_at_the_exact_deadline_and_returns_post_transi
 async fn stale_expiry_compares_valid_non_utc_deadlines_chronologically() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let requested = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -898,7 +897,7 @@ async fn stale_expiry_compares_valid_non_utc_deadlines_chronologically() {
     sqlx::query("UPDATE scan_sessions SET progress_deadline_at = ? WHERE id = ?")
         .bind("1970-01-01T01:00:00+01:00")
         .bind(i64::try_from(requested.id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
 
@@ -913,8 +912,8 @@ async fn assert_malformed_deadline_rejects_without_partial_staleness(deadline: &
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     let other_root = seed_second_root(&pool).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let valid = repo
         .insert_requested_in_tx(
             &mut tx,
@@ -932,7 +931,7 @@ async fn assert_malformed_deadline_rejects_without_partial_staleness(deadline: &
     sqlx::query("UPDATE scan_sessions SET progress_deadline_at = ? WHERE id = ?")
         .bind(deadline)
         .bind(i64::try_from(malformed.id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
 
@@ -965,8 +964,8 @@ async fn stale_running_for_incarnation_returns_checked_rows_in_id_order() {
     let incarnation = "22222222222222222222222222222222";
     seed_incarnation(&pool, incarnation).await;
     let incarnation = incarnation.parse().unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let first = repo
         .insert_requested_in_tx(&mut tx, new_session(first_root))
         .await
@@ -1014,8 +1013,8 @@ async fn stale_running_for_incarnation_decodes_all_running_rows_before_mutation(
     let second_root = seed_second_root(&pool).await;
     let target = "22222222222222222222222222222222";
     seed_incarnation(&pool, target).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let target_session = repo
         .insert_requested_in_tx(&mut tx, new_session(first_root))
         .await
@@ -1063,7 +1062,7 @@ async fn stale_running_for_incarnation_decodes_all_running_rows_before_mutation(
     })
     .await
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let error = repo
         .stale_running_for_incarnation_in_tx(
@@ -1094,8 +1093,8 @@ async fn mutation_and_recovery_reads_reject_cross_node_incarnation_before_update
     let other_incarnation = "34343434343434343434343434343434";
     seed_incarnation(&pool, owner_incarnation).await;
     seed_other_node_incarnation(&pool, other_incarnation).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1117,7 +1116,7 @@ async fn mutation_and_recovery_reads_reject_cross_node_incarnation_before_update
     corrupt_session_owner_incarnation(&pool, session.id, other_incarnation).await;
 
     for incarnation_scope in [false, true] {
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         let error = if incarnation_scope {
             repo.stale_running_for_incarnation_in_tx(
                 &mut tx,
@@ -1136,7 +1135,7 @@ async fn mutation_and_recovery_reads_reject_cross_node_incarnation_before_update
         tx.rollback().await.unwrap();
     }
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .accepted_batch_in_tx(&mut tx, accepted)
         .await
@@ -1144,7 +1143,7 @@ async fn mutation_and_recovery_reads_reject_cross_node_incarnation_before_update
     assert!(matches!(error, VoomError::Database { .. }));
     tx.rollback().await.unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .terminalize_in_tx(
             &mut tx,
@@ -1174,8 +1173,8 @@ async fn start_read_rejects_cross_node_incarnation_with_foreign_keys_disabled() 
     let root = seed_test_storage_root(&pool).await.unwrap();
     let other_incarnation = "45454545454545454545454545454545";
     seed_other_node_incarnation(&pool, other_incarnation).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1188,7 +1187,9 @@ async fn start_read_rejects_cross_node_incarnation_with_foreign_keys_disabled() 
         .execute(&mut *connection)
         .await
         .unwrap();
-    let mut tx = connection.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx_on(&mut connection)
+        .await
+        .unwrap();
     let error = repo
         .start_in_tx(
             &mut tx,
@@ -1213,8 +1214,8 @@ async fn batch_acceptance_replays_the_same_session_sequence_and_rejects_conflict
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "22222222222222222222222222222222").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1304,7 +1305,7 @@ async fn batch_acceptance_replays_the_same_session_sequence_and_rejects_conflict
         .unwrap_err();
     assert!(matches!(conflict, VoomError::Conflict(_)));
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_observations")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     assert_eq!(count, 1_001);
@@ -1315,8 +1316,8 @@ async fn batch_locator_conflict_leaves_no_partial_ledger_row_when_the_caller_com
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "33333333333333333333333333333333").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1414,8 +1415,8 @@ async fn existing_locator_conflict_rolls_back_earlier_rows_of_the_same_batch() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "33333333333333333333333333333333").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1464,8 +1465,8 @@ async fn batch_rejections_and_cross_session_hash_reuse_preserve_each_sessions_co
     let first_root = seed_test_storage_root(&pool).await.unwrap();
     let second_root = seed_second_root(&pool).await;
     seed_incarnation(&pool, "44444444444444444444444444444444").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let first = repo
         .insert_requested_in_tx(&mut tx, new_session(first_root))
         .await
@@ -1535,7 +1536,7 @@ async fn batch_rejections_and_cross_session_hash_reuse_preserve_each_sessions_co
     })
     .await
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let regression = batch(first.id, 1, 'd', vec![observation("regression.mkv")]);
     assert!(matches!(
         repo.accepted_batch_in_tx(&mut tx, regression)
@@ -1549,14 +1550,14 @@ async fn batch_rejections_and_cross_session_hash_reuse_preserve_each_sessions_co
         .execute(&pool)
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let batch_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_observation_batches")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     let observation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_observations")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     assert_eq!((batch_count, observation_count), (2, 2));
@@ -1590,8 +1591,8 @@ async fn assert_batch_replay_rejects_corruption(case: BatchLedgerCorruption) {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "66666666666666666666666666666666").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1641,7 +1642,7 @@ async fn assert_batch_replay_rejects_corruption(case: BatchLedgerCorruption) {
     })
     .await
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     if matches!(case, BatchLedgerCorruption::PublicationMark) {
         input.request_hash = "b".repeat(64);
         let next = batch(session.id, 1, 'c', vec![observation("next.mkv")]);
@@ -1673,8 +1674,8 @@ async fn batch_insert_rejects_a_frontier_not_owned_by_the_parent_session() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "67676767676767676767676767676767").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1696,7 +1697,7 @@ async fn batch_insert_rejects_a_frontier_not_owned_by_the_parent_session() {
     )
     .bind(i64::try_from(session.id.0).unwrap())
     .bind("a".repeat(64))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap_err();
     assert!(error.to_string().contains("parent frontier mismatch"));
@@ -1707,8 +1708,8 @@ async fn batch_replay_rejects_a_cached_outcome_ahead_of_the_parent_frontier() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "68686868686868686868686868686868").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1744,7 +1745,7 @@ async fn batch_replay_rejects_a_cached_outcome_ahead_of_the_parent_frontier() {
     .unwrap();
 
     let input = batch(session.id, 0, 'a', vec![observation("ahead.mkv")]);
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo.accepted_batch_in_tx(&mut tx, input).await.unwrap_err();
     assert!(matches!(error, VoomError::Database { .. }));
     assert!(error.to_string().contains("does not match parent frontier"));
@@ -1755,8 +1756,8 @@ async fn older_batch_replay_rejects_a_missing_parent_frontier_batch() {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "69696969696969696969696969696969").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1790,7 +1791,7 @@ async fn older_batch_replay_rejects_a_missing_parent_frontier_batch() {
         .await
         .unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo.accepted_batch_in_tx(&mut tx, first).await.unwrap_err();
     assert!(matches!(error, VoomError::Database { .. }));
     assert!(error.to_string().contains("missing frontier batch 1"));
@@ -1806,8 +1807,8 @@ async fn assert_batch_link_corruption_rejected(case: BatchLinkCorruption) {
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "56565656565656565656565656565656").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1871,7 +1872,7 @@ async fn assert_batch_link_corruption_rejected(case: BatchLinkCorruption) {
     .await
     .unwrap();
     let third = batch(session.id, 2, 'c', vec![observation("chain/third.mkv")]);
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     for input in [second.clone(), third.clone()] {
         let error = repo.accepted_batch_in_tx(&mut tx, input).await.unwrap_err();
         assert!(matches!(error, VoomError::Database { .. }));
@@ -1913,7 +1914,7 @@ async fn assert_batch_link_corruption_rejected(case: BatchLinkCorruption) {
             .unwrap();
         }
     }
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert_eq!(
         repo.accepted_batch_in_tx(&mut tx, second)
             .await
@@ -1949,8 +1950,8 @@ async fn completion_global_backstop_rejects_deeper_batch_link_corruption() {
     let incarnation = "90909090909090909090909090909090";
     seed_incarnation(&pool, incarnation).await;
     let incarnation_id = incarnation.parse().unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -1988,7 +1989,7 @@ async fn completion_global_backstop_rejects_deeper_batch_link_corruption() {
     .await
     .unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .complete_in_tx(
             &mut tx,
@@ -2027,8 +2028,8 @@ async fn missing_batch_below_coherent_progress_is_database_and_repair_accepts_sa
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "77777777777777777777777777777777").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -2066,7 +2067,7 @@ async fn missing_batch_below_coherent_progress_is_database_and_repair_accepts_sa
     .unwrap();
 
     let input = batch(session.id, 1, 'b', vec![observation("repairable.mkv")]);
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .accepted_batch_in_tx(&mut tx, input.clone())
         .await
@@ -2098,7 +2099,7 @@ async fn missing_batch_below_coherent_progress_is_database_and_repair_accepts_sa
     .execute(&pool)
     .await
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let outcome = repo.accepted_batch_in_tx(&mut tx, input).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(outcome.sequence, 1);
@@ -2108,7 +2109,7 @@ async fn missing_batch_below_coherent_progress_is_database_and_repair_accepts_sa
 #[tokio::test]
 async fn batch_validation_rejects_bounds_overflow_and_reversed_stability_before_sql() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
     let observation = ScanObservation {
         provider_relative_locator: ProviderRelativeLocator::new("one.mkv".to_owned()).unwrap(),
         provider_object_identity: "identity".to_owned(),
@@ -2126,7 +2127,7 @@ async fn batch_validation_rejects_bounds_overflow_and_reversed_stability_before_
         accepted_at: T0,
         next_progress_deadline_at: T0,
     };
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let too_many = vec![observation.clone(); 1_001];
     assert!(matches!(
         repo.accepted_batch_in_tx(&mut tx, batch(too_many))
@@ -2168,8 +2169,8 @@ async fn session_list_uses_ascending_exclusive_keyset_pagination_and_validates_l
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     let other_root = seed_second_root(&pool).await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let first = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -2282,9 +2283,9 @@ async fn reconciliation_pages_in_location_order_with_an_exclusive_cursor() {
         .execute(&pool)
         .await
         .unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
 
-    let mut transaction = pool.begin().await.unwrap();
+    let mut transaction = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let transactional_page = repo
         .reconciliation_page_in_tx(
             &mut transaction,
@@ -2373,7 +2374,7 @@ async fn reconciliation_rejects_off_page_nanosecond_timestamp_corruption() {
     )
     .await;
 
-    let repo = SqliteScanSessionRepo::new(pool);
+    let repo = SqliteScanSessionRepo::new(pool.into());
     let error = repo
         .reconciliation_page(ScanReconciliationQuery {
             scan_session_id: session,
@@ -2388,7 +2389,7 @@ async fn reconciliation_rejects_off_page_nanosecond_timestamp_corruption() {
 #[tokio::test]
 async fn reconciliation_rejects_limits_outside_one_through_one_hundred() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteScanSessionRepo::new(pool);
+    let repo = SqliteScanSessionRepo::new(pool.into());
     for limit in [0, 101] {
         let error = repo
             .reconciliation_page(ScanReconciliationQuery {
@@ -2437,8 +2438,8 @@ async fn lifecycle_and_batch_mutations_remain_owned_by_the_callers_transaction()
     let (pool, _tmp) = fresh_pool().await;
     let root = seed_test_storage_root(&pool).await.unwrap();
     seed_incarnation(&pool, "55555555555555555555555555555555").await;
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -2485,8 +2486,8 @@ async fn completion_compare_and_set_rejects_non_running_session_without_reconcil
     let incarnation = "55555555555555555555555555555555";
     seed_incarnation(&pool, incarnation).await;
     let incarnation_id = incarnation.parse().unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let requested = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -2503,7 +2504,7 @@ async fn completion_compare_and_set_rejects_non_running_session_without_reconcil
     sqlx::query("UPDATE scan_sessions SET status = 'succeeded', terminal_at = ? WHERE id = ?")
         .bind("1970-01-01T00:01:00Z")
         .bind(i64::try_from(requested.id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
 
@@ -2627,8 +2628,8 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
     let incarnation = "77777777777777777777777777777777";
     seed_incarnation(&pool, incarnation).await;
     let incarnation_id = incarnation.parse().unwrap();
-    let repo = SqliteScanSessionRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let session = repo
         .insert_requested_in_tx(&mut tx, new_session(root))
         .await
@@ -2652,7 +2653,7 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
     corrupt_completion_ledger(&pool, session.id, case).await;
 
     let (last_sequence, observation_count) = corrupted_completion_watermark(case);
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .complete_in_tx(
             &mut tx,
@@ -2677,7 +2678,7 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
         "SELECT status, terminal_at, retired_location_count FROM scan_sessions WHERE id = ?",
     )
     .bind(i64::try_from(session.id.0).unwrap())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
     assert_eq!(state, ("running".to_owned(), None, 0));
@@ -2686,14 +2687,14 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
     )
     .bind(observed)
     .bind(absent)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
     assert_eq!(retired, 0);
     let pointer: Option<i64> =
         sqlx::query_scalar("SELECT last_scan_session_id FROM library_roots WHERE id = ?")
             .bind(i64::try_from(root.0).unwrap())
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .unwrap();
     assert_eq!(pointer, None);
@@ -2758,7 +2759,7 @@ async fn assert_root_pointer_corruption(case: RootPointerCorruption) {
         .execute(&pool)
         .await
         .unwrap();
-    let repo = SqliteScanSessionRepo::new(pool);
+    let repo = SqliteScanSessionRepo::new(pool.into());
     assert!(matches!(
         repo.latest_succeeded_for_root(root).await.unwrap_err(),
         VoomError::Database { .. }
@@ -2891,7 +2892,7 @@ async fn assert_location_pointer_corruption(case: LocationPointerCorruption) {
     };
     attribute_location(&pool, attributed, session, retired_at).await;
     apply_location_pointer_detail(&pool, session, case).await;
-    let repo = SqliteScanSessionRepo::new(pool);
+    let repo = SqliteScanSessionRepo::new(pool.into());
     assert!(matches!(
         repo.reconciliation_page(ScanReconciliationQuery {
             scan_session_id: session,
@@ -2941,7 +2942,7 @@ async fn session_get_and_list_reject_a_mismatched_attributed_retirement_count() 
         .await
         .unwrap();
 
-    let repo = SqliteScanSessionRepo::new(pool);
+    let repo = SqliteScanSessionRepo::new(pool.into());
     let get_error = repo.get(session).await.unwrap_err();
     let list_error = repo
         .list(ScanSessionListQuery {

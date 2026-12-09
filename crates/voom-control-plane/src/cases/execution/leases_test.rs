@@ -790,10 +790,12 @@ async fn a_retired_vaapi_owner_releases_its_device_to_a_replacement() {
     let (cp, clock, _tmp) = cp_at_t0().await;
     let operation = TicketOperation::new("transcode_video").unwrap();
     let tickets = ready_transcode_tickets(&cp, 2).await;
-    let claims = SqliteAcceleratorClaimRepo::new(cp.pool_for_test().clone());
+    let claims = SqliteAcceleratorClaimRepo::new(cp.pool_for_test().clone().into());
     let dead = vaapi_worker(&cp, "vaapi-dead", &operation, "0000:f4:00.0", 1).await;
     let dead_claim = claim_for(dead.id, "0000:f4:00.0", 4242, 1, dead.registered_at);
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     claims.claim_in_tx(&mut tx, dead_claim).await.unwrap();
     tx.commit().await.unwrap();
     cp.acquire_lease(NewLease {
@@ -847,7 +849,9 @@ async fn a_retired_vaapi_owner_releases_its_device_to_a_replacement() {
     );
 
     let replacement_claim_input = claim_for(replacement.id, "0000:f4:00.0", 5353, 1, clock.now());
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     claims
         .claim_in_tx(&mut tx, replacement_claim_input)
         .await

@@ -11,6 +11,7 @@ use voom_core::{OperationKind, PolicyInputSetId, PolicyVersionId, VoomError};
 use voom_events::{Event, SubjectType, payload::IssueLifecyclePayload};
 use voom_plan::{ExecutionPlan, PlanOperationKind};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::issues::{
     PolicyIssueDraft, PolicyIssueMutation, PolicyIssueMutationKind, PolicyIssueStatus,
 };
@@ -282,7 +283,7 @@ impl ControlPlane {
 
     async fn resolve_safety_issue(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         dedupe_key: &str,
         policy_version_id: PolicyVersionId,
         now: time::OffsetDateTime,
@@ -335,7 +336,7 @@ fn safety_issue_draft(dedupe_key: &str, slug: &str, blocks: &[SafetyBlock]) -> P
 
 async fn emit_safety_issue_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     mutation: &PolicyIssueMutation,
     policy_version_id: PolicyVersionId,
     now: time::OffsetDateTime,

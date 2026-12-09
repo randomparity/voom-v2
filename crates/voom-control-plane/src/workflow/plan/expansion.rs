@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 
 use serde_json::Value;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::OperationKind;
 use voom_core::{
@@ -447,7 +447,7 @@ fn dedupe_specs(specs: Vec<TicketSpec>) -> Vec<TicketSpec> {
 }
 
 async fn ensure_dependency_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     tickets: &SqliteTicketRepo,
     ticket_id: TicketId,
     depends_on: TicketId,

@@ -7,7 +7,7 @@ use voom_core::FileVersionId;
 pub(super) async fn fresh() -> (SqliteIdentityRepo, voom_test_support::TempDatabase) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    (SqliteIdentityRepo::new(pool), tmp)
+    (SqliteIdentityRepo::new(pool.into()), tmp)
 }
 
 pub(super) async fn create_location(

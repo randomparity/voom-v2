@@ -531,12 +531,12 @@ impl StagedOutputSettlement<'_> {
         let checksum = format!("blake3:{}", blake3::hash(&bytes).to_hex());
 
         let now = time::OffsetDateTime::now_utc();
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|error| db(&error))?;
-        let artifacts = SqliteArtifactRepo::new(self.pool.clone());
+        let mut tx = voom_store::tx::begin_read_then_write(
+            &voom_store::StorePool::wrap(self.pool),
+            "owner_node fixture transaction",
+        )
+        .await?;
+        let artifacts = SqliteArtifactRepo::new(self.pool.clone().into());
         let handle = artifacts
             .create_handle_in_tx(
                 &mut tx,
@@ -572,7 +572,7 @@ impl StagedOutputSettlement<'_> {
                 },
             )
             .await?;
-        tx.commit().await.map_err(|error| db(&error))?;
+        tx.commit().await.map_err(|error| db(error.as_raw()))?;
 
         let verification = self
             .cp

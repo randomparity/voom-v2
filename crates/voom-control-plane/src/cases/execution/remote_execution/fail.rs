@@ -1,7 +1,7 @@
 //! Remote lease failure: failure-status mapping and lease-failure transitions.
 
-use sqlx::{Sqlite, Transaction};
 use voom_core::VoomError;
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 use voom_store::repo::media::artifact_access_plans::ArtifactAccessPlanStatus;
 
@@ -107,7 +107,7 @@ impl ControlPlane {
 
     async fn remote_fail_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteFailInput,
     ) -> Result<RemoteFailPrepared, VoomError> {
         let worker = self
@@ -136,7 +136,7 @@ impl ControlPlane {
 
     async fn remote_fail_mutation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteFailInput,
         route_key: &str,
         prepared: RemoteFailPrepared,

@@ -18,8 +18,8 @@ async fn fresh() -> (
 ) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let id_repo = SqliteIdentityRepo::new(pool.clone());
-    let bun_repo = SqliteBundleRepo::new(pool.clone());
+    let id_repo = SqliteIdentityRepo::new(pool.clone().into());
+    let bun_repo = SqliteBundleRepo::new(pool.clone().into());
     let mw = id_repo
         .create_media_work(NewMediaWork {
             kind: MediaWorkKind::Movie,
@@ -138,7 +138,7 @@ async fn add_member_then_remove_member() {
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].file_asset_id, a);
     // Remove succeeds.
-    let mut tx = bun.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&bun.pool).await.unwrap();
     bun.remove_member_in_tx(&mut tx, bundle.id, a)
         .await
         .unwrap();
@@ -229,7 +229,7 @@ async fn get_member_by_file_asset_in_tx_returns_existing_membership() {
     .await
     .unwrap();
 
-    let mut tx = bun.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&bun.pool).await.unwrap();
     let found = bun
         .get_member_by_file_asset_in_tx(&mut tx, a)
         .await
@@ -252,7 +252,7 @@ async fn remove_member_for_unknown_pair_returns_not_found() {
         })
         .await
         .unwrap();
-    let mut tx = bun.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&bun.pool).await.unwrap();
     let err = bun
         .remove_member_in_tx(&mut tx, bundle.id, a)
         .await
@@ -271,7 +271,7 @@ async fn update_display_name_bumps_epoch_and_gate_on_stale_epoch() {
         })
         .await
         .unwrap();
-    let mut tx = bun.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&bun.pool).await.unwrap();
     let updated = bun
         .update_display_name_in_tx(&mut tx, bundle.id, "after".to_owned(), 0)
         .await
@@ -279,7 +279,7 @@ async fn update_display_name_bumps_epoch_and_gate_on_stale_epoch() {
     tx.commit().await.unwrap();
     assert_eq!(updated.display_name, "after");
     assert_eq!(updated.epoch, 1);
-    let mut tx = bun.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&bun.pool).await.unwrap();
     let err = bun
         .update_display_name_in_tx(&mut tx, bundle.id, "x".to_owned(), 0)
         .await

@@ -1,8 +1,9 @@
 //! Durable node-owned storage roots and their library scan configuration.
 
 use crate::StorePool;
+use crate::StoreTx;
+use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     LibraryId, NodeId, NodeStatus, ProviderLocator, ScanSessionId, StorageProviderKind,
@@ -187,7 +188,7 @@ impl SqliteLibraryRepo {
 
     pub async fn create_library_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLibraryRoot,
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
@@ -220,7 +221,7 @@ impl SqliteLibraryRepo {
 
     pub async fn get_library_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
     ) -> Result<Option<LibraryRoot>, VoomError> {
         get_root_in_tx(tx, id).await
@@ -229,14 +230,14 @@ impl SqliteLibraryRepo {
     /// Decode this owner's complete root set before lifecycle classification.
     pub async fn list_owned_library_roots_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         owner_node_id: NodeId,
     ) -> Result<Vec<LibraryRoot>, VoomError> {
         let rows = sqlx::query(&format!(
             "SELECT {ROOT_COLS} FROM library_roots r WHERE r.owner_node_id = ? ORDER BY r.id"
         ))
         .bind(node_i64(owner_node_id)?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("library_roots list owned", error))?;
         rows.iter().map(row_to_root).collect()
@@ -287,7 +288,7 @@ impl SqliteLibraryRepo {
 
     pub async fn effective_library_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
     ) -> Result<Option<EffectiveLibraryRoot>, VoomError> {
         let row = sqlx::query(&format!(
@@ -300,7 +301,7 @@ impl SqliteLibraryRepo {
              WHERE r.id = ?"
         ))
         .bind(root_i64(id)?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("library_roots availability in transaction", error)
@@ -384,7 +385,7 @@ impl SqliteLibraryRepo {
 
     pub async fn assign_library_root_owner_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
         owner_node_id: NodeId,
         now: OffsetDateTime,
@@ -407,7 +408,7 @@ impl SqliteLibraryRepo {
         .bind(node_i64(owner_node_id)?)
         .bind(iso8601(now)?)
         .bind(root_i64(id)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| map_root_write_error(id, "assign owner", error))?;
         require_one_row(result.rows_affected(), id, "assign owner")?;
@@ -416,7 +417,7 @@ impl SqliteLibraryRepo {
 
     pub async fn activate_library_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
         activation_identity: String,
         now: OffsetDateTime,
@@ -443,7 +444,7 @@ impl SqliteLibraryRepo {
         .bind(iso8601(now)?)
         .bind(root_i64(id)?)
         .bind(current.state.as_str())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("library_roots activate", error))?;
         require_one_row(result.rows_affected(), id, "activate")?;
@@ -452,7 +453,7 @@ impl SqliteLibraryRepo {
 
     pub async fn mark_library_root_unavailable_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
@@ -461,7 +462,7 @@ impl SqliteLibraryRepo {
 
     pub async fn retire_library_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: StorageRootId,
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
@@ -477,7 +478,7 @@ impl SqliteLibraryRepo {
         )
         .bind(iso8601(now)?)
         .bind(root_i64(id)?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("library_roots retire", error))?;
         require_one_row(result.rows_affected(), id, "retire")?;
@@ -495,7 +496,7 @@ fn validate_activation_identity(value: &str) -> Result<(), VoomError> {
 }
 
 async fn insert_root(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewLibraryRoot,
     timestamp: &str,
     include: &str,
@@ -531,14 +532,14 @@ async fn insert_root(
     .bind(i64::from(input.enabled))
     .bind(timestamp)
     .bind(timestamp)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| map_root_insert_error(input, error))?;
     Ok(result.last_insert_rowid())
 }
 
 async fn transition_state(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: StorageRootId,
     from: &str,
     to: &str,
@@ -556,7 +557,7 @@ async fn transition_state(
     .bind(iso8601(now)?)
     .bind(root_i64(id)?)
     .bind(from)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context(format!("library_roots {operation}"), error))?;
     require_one_row(result.rows_affected(), id, operation)?;
@@ -566,7 +567,7 @@ async fn transition_state(
 /// Refuse retiring a root that another non-retired root still names as a default (#626).
 /// Self-references retire with the root; retired referencers can no longer be updated.
 async fn require_no_live_default_references(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: StorageRootId,
 ) -> Result<(), VoomError> {
     let rows = sqlx::query(
@@ -578,7 +579,7 @@ async fn require_no_live_default_references(
          ORDER BY id",
     )
     .bind(root_i64(id)?)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("library_roots default references", error))?;
     if rows.is_empty() {
@@ -619,7 +620,7 @@ const RETIRE_BLOCKER_LIST_LIMIT: i64 = 5;
 /// whose placement is `staged` or `retained` (#678, ADR 0103 section 6). `placed` results
 /// and withdrawn (retired) locations never block.
 async fn require_no_unplaced_committed_results(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: StorageRootId,
 ) -> Result<(), VoomError> {
     let rows = sqlx::query(
@@ -632,7 +633,7 @@ async fn require_no_unplaced_committed_results(
     )
     .bind(root_i64(id)?)
     .bind(RETIRE_BLOCKER_LIST_LIMIT)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("library_roots committed results", error))?;
     let Some(first) = rows.first() else {
@@ -665,21 +666,21 @@ async fn require_no_unplaced_committed_results(
 }
 
 async fn get_root_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: StorageRootId,
 ) -> Result<Option<LibraryRoot>, VoomError> {
     let row = sqlx::query(&format!(
         "SELECT {ROOT_COLS} FROM library_roots r WHERE r.id = ?"
     ))
     .bind(root_i64(id)?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("library_roots get in tx", error))?;
     row.as_ref().map(row_to_root).transpose()
 }
 
 async fn required_root_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: StorageRootId,
 ) -> Result<LibraryRoot, VoomError> {
     get_root_in_tx(tx, id)
@@ -688,12 +689,12 @@ async fn required_root_in_tx(
 }
 
 async fn require_owner_not_retired(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: NodeId,
 ) -> Result<NodeStatus, VoomError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM nodes WHERE id = ?")
         .bind(node_i64(id)?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("storage root owner lookup", error))?;
     let status = status
@@ -707,10 +708,7 @@ async fn require_owner_not_retired(
     Ok(status)
 }
 
-async fn require_owner_active(
-    tx: &mut Transaction<'_, Sqlite>,
-    id: NodeId,
-) -> Result<(), VoomError> {
+async fn require_owner_active(tx: &mut StoreTx<'_>, id: NodeId) -> Result<(), VoomError> {
     let status = require_owner_not_retired(tx, id).await?;
     if status != NodeStatus::Active {
         return Err(VoomError::Conflict(format!(
@@ -722,7 +720,7 @@ async fn require_owner_active(
 }
 
 async fn require_defaults_in_library(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     library_id: LibraryId,
     input: &NewLibraryRoot,
 ) -> Result<(), VoomError> {
@@ -739,7 +737,7 @@ async fn require_defaults_in_library(
 }
 
 async fn require_default_ids_in_library(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     library_id: LibraryId,
     defaults: &[Option<StorageRootId>; 3],
 ) -> Result<(), VoomError> {
@@ -749,7 +747,7 @@ async fn require_default_ids_in_library(
         )
         .bind(root_i64(*root_id)?)
         .bind(i64_from_u64(library_id.0, "libraries.id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("storage root default lookup", error))?;
         if found.is_none() {
@@ -762,7 +760,7 @@ async fn require_default_ids_in_library(
 }
 
 async fn update_root_settings(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: StorageRootId,
     update: &LibraryRootUpdate,
     timestamp: &str,
@@ -813,7 +811,7 @@ async fn update_root_settings(
     .bind(optional_root_i64(update.default_backup_root_id.flatten())?)
     .bind(timestamp)
     .bind(root_i64(id)?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("library_roots update", error))?;
     require_one_row(result.rows_affected(), id, "update")

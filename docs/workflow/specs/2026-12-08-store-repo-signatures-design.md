@@ -13,7 +13,7 @@ repository. This step moves those signatures onto the boundary types.
 In: every `Sqlite*Repo::new` and repo-level constructor in `crates/voom-store/src/repo/**`
 takes `StorePool`; every public `*_in_tx` method (trait declarations, implementations, and
 inherent methods) takes `&mut StoreTx<'_>`; implementations reach `sqlx` through two
-crate-internal accessors (`StorePool::into_inner`, `StoreTx::raw_mut`), not the
+crate-internal accessors (`StorePool::into_inner`, `StoreTx::raw_conn`), not the
 `# Transitional` public items; voom-store unit tests, integration tests and
 `test_support` fixtures; the minimum type plumbing in every dependent crate whose code no longer compiles (`voom-control-plane`, `voom-api`,
 `voom-test-support`, `voom-cli`, `voom-fakes`, `voom-node-agent`; `voom-artifact` only if a hit
@@ -30,7 +30,7 @@ lock-mode, transaction-boundary or error-mapping change (none).
 Ownership: repository policy stays in the repo modules. Repositories keep their private
 `pool: SqlitePool` field (#1028 owns the field); constructors unwrap the argument with the
 crate-internal accessor. Private helpers that only run SQL keep taking a raw `&mut Transaction` or
-`&mut SqliteConnection`, fed by `StoreTx::raw_mut`; private helpers that call a public
+`&mut SqliteConnection`, fed by `StoreTx::raw_conn`; private helpers that call a public
 `*_in_tx` method take `&mut StoreTx` too. No compatibility path is added.
 `Deref` on `StoreTx` stays for out-of-crate callers; it is removed temporarily during the
 work to find in-crate uses, then restored.

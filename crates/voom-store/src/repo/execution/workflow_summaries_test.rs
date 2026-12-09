@@ -21,7 +21,7 @@ async fn repo() -> (SqliteWorkflowSummaryRepo, voom_test_support::TempDatabase) 
         .await
         .unwrap();
     seed_refs(&pool).await;
-    (SqliteWorkflowSummaryRepo::new(pool), tmp)
+    (SqliteWorkflowSummaryRepo::new(pool.into()), tmp)
 }
 
 async fn progress_repos() -> (
@@ -35,8 +35,8 @@ async fn progress_repos() -> (
         .unwrap();
     seed_refs(&pool).await;
     (
-        SqliteWorkflowProgressRepo::new(pool.clone()),
-        SqliteWorkflowSummaryRepo::new(pool),
+        SqliteWorkflowProgressRepo::new(pool.clone().into()),
+        SqliteWorkflowSummaryRepo::new(pool.into()),
         tmp,
     )
 }

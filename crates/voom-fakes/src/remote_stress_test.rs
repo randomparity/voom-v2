@@ -501,7 +501,7 @@ async fn stress_process_seed_keeps_only_the_selected_prefix_ready_until_release(
 
     let mut workload = seed_workload(&cp, &config).await.unwrap();
     assert_eq!(workload.process_ticket_ids, workload.ticket_ids[..1]);
-    let repo = SqliteTicketRepo::new(voom_store::connect(&url).await.unwrap());
+    let repo = SqliteTicketRepo::new(voom_store::connect(&url).await.unwrap().into());
     let selected = repo
         .get(workload.process_ticket_ids[0])
         .await
@@ -864,7 +864,7 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
             })
             .await
             .map_err(|error| error.to_string())?;
-        SqliteSchedulerNodeLimitRepo::new(pool.clone())
+        SqliteSchedulerNodeLimitRepo::new(pool.clone().into())
             .set_node_limit(registered.node.id, 1, STRESS_START)
             .await
             .map_err(|error| error.to_string())?;
@@ -954,7 +954,7 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
             .ok()
             .and_then(|workers| workers.checked_mul(config.max_parallel))
             .ok_or_else(|| "stress node parallelism exceeds u32".to_owned())?;
-        SqliteSchedulerNodeLimitRepo::new(pool.clone())
+        SqliteSchedulerNodeLimitRepo::new(pool.clone().into())
             .set_node_limit(registered.node.id, node_parallelism, STRESS_START)
             .await
             .map_err(|error| error.to_string())?;
@@ -998,7 +998,7 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
     loop {
         ensure_sessions_running(&mut tasks)?;
         recover_abandoned(&cp, &pool, &clock, &sessions, &executions, &mut recovered).await?;
-        let tickets = SqliteTicketRepo::new(pool.clone())
+        let tickets = SqliteTicketRepo::new(pool.clone().into())
             .list(
                 TicketFilter::default(),
                 None,
@@ -1006,7 +1006,7 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let held = SqliteLeaseRepo::new(pool.clone())
+        let held = SqliteLeaseRepo::new(pool.clone().into())
             .list(
                 LeaseFilter {
                     state: Some(LeaseState::Held),
@@ -1249,7 +1249,7 @@ async fn recover_abandoned(
     for session in sessions {
         guards.push(session.recovery_guard().await);
     }
-    let held = SqliteLeaseRepo::new(pool.clone())
+    let held = SqliteLeaseRepo::new(pool.clone().into())
         .list(
             LeaseFilter {
                 state: Some(LeaseState::Held),
@@ -1339,15 +1339,15 @@ async fn collect_conservation(
 ) -> Result<ConservationInput, String> {
     let ticket_limit = u32::try_from(workload.ticket_ids.len())
         .map_err(|_| "ticket count exceeds u32".to_owned())?;
-    let tickets = SqliteTicketRepo::new(pool.clone())
+    let tickets = SqliteTicketRepo::new(pool.clone().into())
         .list(TicketFilter::default(), None, ticket_limit)
         .await
         .map_err(|error| error.to_string())?;
-    let leases = SqliteLeaseRepo::new(pool.clone())
+    let leases = SqliteLeaseRepo::new(pool.clone().into())
         .list(LeaseFilter::default(), None, 10_000)
         .await
         .map_err(|error| error.to_string())?;
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     let mut cursor = None;
     let mut events = Vec::new();
     let mut page_count = 0_usize;

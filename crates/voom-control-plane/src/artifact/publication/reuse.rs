@@ -2,11 +2,11 @@
 //! or a fabricated owner access-plan consumption.
 
 use serde_json::{Value, json};
-use sqlx::{Sqlite, Transaction};
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
     ArtifactHandleId, FileLocationId, FileVersionId, MediaSnapshotId, NodeId, VoomError, WorkerId,
 };
+use voom_store::StoreTx;
 use voom_store::repo::execution::leases::Lease;
 use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::media::artifacts::{
@@ -69,7 +69,7 @@ fn validate_identity(identity: &AudioCommitIdentity) -> Result<(), VoomError> {
 
 async fn validate_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     owner: NodeId,
     identity: &AudioCommitIdentity,
     worker_result: &Value,
@@ -190,7 +190,7 @@ fn current_result(
 
 pub(super) async fn extraction_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     owner: NodeId,
     ticket: &Ticket,
     lease: &Lease,
@@ -288,7 +288,7 @@ pub(super) async fn extraction_in_tx(
 
 pub(super) async fn synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     owner: NodeId,
     ticket: &Ticket,
     lease: &Lease,
@@ -357,7 +357,7 @@ pub(super) async fn synthesis_in_tx(
 
 async fn validate_original_provenance_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification: &ArtifactVerification,
     snapshot: &MediaSnapshot,
     version: &FileVersion,

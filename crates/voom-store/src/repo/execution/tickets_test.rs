@@ -21,7 +21,7 @@ struct TicketFixture {
 
 async fn ticket_fixture() -> TicketFixture {
     let (pool, tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool);
+    let repo = SqliteTicketRepo::new(pool.into());
     TicketFixture {
         repo,
         _tmp: tmp,
@@ -70,8 +70,8 @@ fn ticket_op(value: &str) -> TicketOperation {
 #[tokio::test]
 async fn succeeded_results_for_job_and_operation_selects_succeeded_rows_in_ticket_order() {
     let (pool, _tmp) = pool().await;
-    let jobs = SqliteJobRepo::new(pool.clone());
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let jobs = SqliteJobRepo::new(pool.clone().into());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let job = jobs.create(sample_job()).await.unwrap();
     let other_job = jobs.create(sample_job()).await.unwrap();
     let operation = ticket_op("synthetic.workflow.operation.extract_audio");
@@ -116,8 +116,8 @@ async fn succeeded_results_for_job_and_operation_selects_succeeded_rows_in_ticke
 #[tokio::test]
 async fn succeeded_results_for_job_and_operation_rejects_malformed_result_json() {
     let (pool, _tmp) = pool().await;
-    let jobs = SqliteJobRepo::new(pool.clone());
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let jobs = SqliteJobRepo::new(pool.clone().into());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let job = jobs.create(sample_job()).await.unwrap();
     let operation = ticket_op("synthetic.workflow.operation.extract_audio");
     let ticket = create_ticket_for_job(&repo, job.id, operation.clone()).await;
@@ -161,7 +161,7 @@ async fn create_ticket_for_job(
 #[tokio::test]
 async fn keyset_list_is_newest_first_and_pages_by_after_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let first = repo.create(sample_new_ticket()).await.unwrap();
     let second = repo.create(sample_new_ticket()).await.unwrap();
     let third = repo.create(sample_new_ticket()).await.unwrap();
@@ -210,7 +210,7 @@ async fn keyset_list_is_newest_first_and_pages_by_after_id() {
 #[tokio::test]
 async fn create_starts_in_pending_state() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let t = repo.create(sample_new_ticket()).await.unwrap();
     assert!(t.id.0 > 0);
     assert_eq!(t.state, TicketState::Pending);
@@ -309,7 +309,7 @@ async fn offset_eligibility_full_offset_range_preserves_the_ceiled_instant() {
 #[tokio::test]
 async fn offset_eligibility_readers_preserve_invalid_clock_errors() {
     let fixture = ticket_fixture().await;
-    let job = SqliteJobRepo::new(fixture.repo.pool.clone())
+    let job = SqliteJobRepo::new(fixture.repo.pool.clone().into())
         .create(sample_job())
         .await
         .unwrap();
@@ -360,7 +360,7 @@ async fn offset_eligibility_rejects_genuinely_out_of_range_storage() {
 #[tokio::test]
 async fn offset_eligibility_local_selection_applies_limit_after_filtering() {
     let fixture = ticket_fixture().await;
-    let job = SqliteJobRepo::new(fixture.repo.pool.clone())
+    let job = SqliteJobRepo::new(fixture.repo.pool.clone().into())
         .create(sample_job())
         .await
         .unwrap();
@@ -521,8 +521,8 @@ async fn next_ready_for_operations_uses_ticket_id_as_final_tiebreaker() {
 #[tokio::test]
 async fn ready_for_operations_excludes_cancelled_job_tickets() {
     let (pool, _tmp) = pool().await;
-    let jobs = SqliteJobRepo::new(pool.clone());
-    let tickets = SqliteTicketRepo::new(pool.clone());
+    let jobs = SqliteJobRepo::new(pool.clone().into());
+    let tickets = SqliteTicketRepo::new(pool.clone().into());
     let open_job = jobs.create(sample_job()).await.unwrap();
     let cancelled_job = jobs.create(sample_job()).await.unwrap();
     jobs.cancel(cancelled_job.id, OffsetDateTime::UNIX_EPOCH)
@@ -532,7 +532,7 @@ async fn ready_for_operations_excludes_cancelled_job_tickets() {
     let cancelled = ready_ticket_for_job(&tickets, Some(cancelled_job.id)).await;
     let jobless = ready_ticket_for_job(&tickets, None).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let selected = tickets
         .ready_for_operations_in_tx(
             &mut tx,
@@ -583,7 +583,7 @@ async fn ready_ticket_for_job(tickets: &SqliteTicketRepo, job_id: Option<JobId>)
 #[tokio::test]
 async fn mark_ready_if_unblocked_promotes_pending_with_no_deps_to_ready() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let t = repo.create(sample_new_ticket()).await.unwrap();
     let promoted = repo
         .mark_ready_if_unblocked(t.id, OffsetDateTime::UNIX_EPOCH)
@@ -597,7 +597,7 @@ async fn mark_ready_if_unblocked_promotes_pending_with_no_deps_to_ready() {
 #[tokio::test]
 async fn mark_ready_keeps_pending_when_unsucceeded_dep_remains() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let b = repo.create(sample_new_ticket()).await.unwrap();
     repo.add_dependency(b.id, a.id).await.unwrap();
@@ -623,7 +623,7 @@ async fn mark_ready_cascades_to_dependents_when_target_was_already_succeeded() {
     // (target alone). Cascade-on-success is exercised at the ControlPlane
     // layer via release_lease in Task 14's tests.
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let b = repo.create(sample_new_ticket()).await.unwrap();
     repo.add_dependency(b.id, a.id).await.unwrap();
@@ -645,7 +645,7 @@ async fn mark_ready_cascades_to_dependents_when_target_was_already_succeeded() {
 #[tokio::test]
 async fn add_dependency_rejects_self_reference() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let err = repo.add_dependency(a.id, a.id).await.unwrap_err();
     assert!(matches!(err, VoomError::DependencyCycle(_)));
@@ -655,7 +655,7 @@ async fn add_dependency_rejects_self_reference() {
 async fn add_dependency_detects_cycle_via_multi_edge_walk() {
     // a -> b -> c, then attempt c -> a (would form cycle)
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let b = repo.create(sample_new_ticket()).await.unwrap();
     let c = repo.create(sample_new_ticket()).await.unwrap();
@@ -669,7 +669,7 @@ async fn add_dependency_detects_cycle_via_multi_edge_walk() {
 async fn add_dependency_accepts_dag() {
     // a -> b, c -> b (diamond top: b has two dependents) is fine
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let b = repo.create(sample_new_ticket()).await.unwrap();
     let c = repo.create(sample_new_ticket()).await.unwrap();
@@ -684,7 +684,7 @@ async fn add_dependency_rejects_ready_dependent() {
     // 'ready'`. The gate must surface this as Conflict, not silently
     // insert.
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let b = repo.create(sample_new_ticket()).await.unwrap();
     let _ = repo
@@ -713,9 +713,9 @@ async fn add_dependency_rejects_leased_dependent() {
     use time::Duration;
 
     let (pool, _tmp) = pool().await;
-    let trepo = SqliteTicketRepo::new(pool.clone());
-    let wrepo = SqliteWorkerRepo::new(pool.clone());
-    let lrepo = SqliteLeaseRepo::new(pool.clone());
+    let trepo = SqliteTicketRepo::new(pool.clone().into());
+    let wrepo = SqliteWorkerRepo::new(pool.clone().into());
+    let lrepo = SqliteLeaseRepo::new(pool.clone().into());
     let a = trepo.create(sample_new_ticket()).await.unwrap();
     let b = trepo.create(sample_new_ticket()).await.unwrap();
     trepo
@@ -781,7 +781,7 @@ async fn add_dependency_rejects_missing_dependent() {
     use voom_core::TicketId;
 
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let b = repo.create(sample_new_ticket()).await.unwrap();
     let missing = TicketId(99_999);
     let err = repo.add_dependency(missing, b.id).await.unwrap_err();
@@ -791,7 +791,7 @@ async fn add_dependency_rejects_missing_dependent() {
 #[tokio::test]
 async fn list_dependents_returns_tickets_that_depend_on_this_one() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let a = repo.create(sample_new_ticket()).await.unwrap();
     let b = repo.create(sample_new_ticket()).await.unwrap();
     let c = repo.create(sample_new_ticket()).await.unwrap();
@@ -810,7 +810,9 @@ async fn pre_lease_failure_transition_returns_terminal_and_retry_ticket_rows() {
     let retry_source = fixture.ready_ticket("retry", 0, 0).await;
     let terminal_at = fixture.now + Duration::seconds(1);
     let retry_at = fixture.now + Duration::seconds(30);
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
 
     let terminal = fixture
         .repo
@@ -851,7 +853,9 @@ async fn pre_lease_failure_transition_returns_terminal_and_retry_ticket_rows() {
 async fn pre_lease_failure_transition_rejects_a_changed_previous_attempt() {
     let fixture = ticket_fixture().await;
     let ticket = fixture.ready_ticket("stale-attempt", 0, 0).await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
 
     let err = fixture
         .repo
@@ -873,8 +877,11 @@ async fn pre_lease_failure_transition_rejects_a_changed_previous_attempt() {
 #[tokio::test]
 async fn succeeded_workflow_node_ids_are_ordered_and_deduplicated() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let job = SqliteJobRepo::new(pool).create(sample_job()).await.unwrap();
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let job = SqliteJobRepo::new(pool.into())
+        .create(sample_job())
+        .await
+        .unwrap();
     create_workflow_ticket(&repo, job.id, "wf", "root", "zeta", TicketState::Succeeded).await;
     create_workflow_ticket(&repo, job.id, "wf", "root", "alpha", TicketState::Succeeded).await;
     create_workflow_ticket(
@@ -907,8 +914,8 @@ async fn succeeded_workflow_node_ids_are_ordered_and_deduplicated() {
 #[tokio::test]
 async fn workflow_ticket_exists_in_tx_uses_full_node_identity() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let jobs = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let jobs = SqliteJobRepo::new(pool.clone().into());
     let job = jobs.create(sample_job()).await.unwrap();
     let other_job = jobs.create(sample_job()).await.unwrap();
     create_workflow_ticket(&repo, job.id, "wf", "branch", "node", TicketState::Pending).await;
@@ -921,7 +928,7 @@ async fn workflow_ticket_exists_in_tx_uses_full_node_identity() {
         TicketState::Pending,
     )
     .await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     assert!(
         repo.workflow_ticket_exists_in_tx(&mut tx, job.id, "wf", "branch", "node")
@@ -964,8 +971,11 @@ async fn workflow_ticket_exists_in_tx_uses_full_node_identity() {
 #[tokio::test]
 async fn ready_workflow_tickets_are_typed_and_use_scheduling_order() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let job = SqliteJobRepo::new(pool).create(sample_job()).await.unwrap();
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let job = SqliteJobRepo::new(pool.into())
+        .create(sample_job())
+        .await
+        .unwrap();
     let first = create_workflow_ticket(&repo, job.id, "wf", "a", "first", TicketState::Ready).await;
     let second =
         create_workflow_ticket(&repo, job.id, "wf", "b", "second", TicketState::Ready).await;
@@ -994,8 +1004,11 @@ async fn ready_workflow_tickets_are_typed_and_use_scheduling_order() {
 #[tokio::test]
 async fn workflow_ticket_facts_distinguish_each_execution_state() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let job = SqliteJobRepo::new(pool).create(sample_job()).await.unwrap();
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let job = SqliteJobRepo::new(pool.into())
+        .create(sample_job())
+        .await
+        .unwrap();
     for (node_id, state) in [
         ("pending", TicketState::Pending),
         ("ready", TicketState::Ready),
@@ -1032,8 +1045,11 @@ async fn workflow_ticket_facts_distinguish_each_execution_state() {
 #[tokio::test]
 async fn workflow_ticket_facts_count_ready_node_local_media_operations() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let job = SqliteJobRepo::new(pool).create(sample_job()).await.unwrap();
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let job = SqliteJobRepo::new(pool.into())
+        .create(sample_job())
+        .await
+        .unwrap();
     // Two ready tickets: one envelope-gated media operation, one ordinary
     // synthetic operation. Only the media operation counts as node-local.
     for (node_id, operation) in [("media", "transcode_video"), ("plain", "score_quality")] {
@@ -1069,8 +1085,11 @@ async fn workflow_ticket_facts_count_ready_node_local_media_operations() {
 #[tokio::test]
 async fn first_failed_workflow_ticket_uses_lowest_ticket_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let job = SqliteJobRepo::new(pool).create(sample_job()).await.unwrap();
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let job = SqliteJobRepo::new(pool.into())
+        .create(sample_job())
+        .await
+        .unwrap();
     let first =
         create_workflow_ticket(&repo, job.id, "wf", "a", "first", TicketState::Failed).await;
     create_workflow_ticket(&repo, job.id, "other", "b", "ignored", TicketState::Failed).await;
@@ -1089,8 +1108,11 @@ async fn first_failed_workflow_ticket_uses_lowest_ticket_id() {
 #[tokio::test]
 async fn retry_eligible_at_returns_earliest_future_ready_timestamp() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let job = SqliteJobRepo::new(pool).create(sample_job()).await.unwrap();
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let job = SqliteJobRepo::new(pool.into())
+        .create(sample_job())
+        .await
+        .unwrap();
     let past = create_workflow_ticket(&repo, job.id, "wf", "a", "past", TicketState::Ready).await;
     let later = create_workflow_ticket(&repo, job.id, "wf", "b", "later", TicketState::Ready).await;
     let earlier =
@@ -1120,8 +1142,8 @@ async fn retry_eligible_at_returns_earliest_future_ready_timestamp() {
 #[tokio::test]
 async fn find_workflow_ticket_id_in_tx_uses_full_phase_identity() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let jobs = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let jobs = SqliteJobRepo::new(pool.clone().into());
     let job = jobs.create(sample_job()).await.unwrap();
     let other_job = jobs.create(sample_job()).await.unwrap();
     let target = create_identity_ticket(&repo, job.id, "wf", "branch", "node", Some(7)).await;
@@ -1130,7 +1152,7 @@ async fn find_workflow_ticket_id_in_tx_uses_full_phase_identity() {
     create_identity_ticket(&repo, job.id, "wf", "other", "node", Some(7)).await;
     create_identity_ticket(&repo, job.id, "wf", "branch", "other", Some(7)).await;
     create_identity_ticket(&repo, job.id, "wf", "branch", "node", Some(8)).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let found = repo
         .find_workflow_ticket_id_in_tx(
@@ -1153,14 +1175,14 @@ async fn find_workflow_ticket_id_in_tx_uses_full_phase_identity() {
 #[tokio::test]
 async fn dependency_exists_in_tx_matches_both_ticket_ids() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let dependent = repo.create(sample_new_ticket()).await.unwrap();
     let dependency = repo.create(sample_new_ticket()).await.unwrap();
     let other = repo.create(sample_new_ticket()).await.unwrap();
     repo.add_dependency(dependent.id, dependency.id)
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     assert!(
         repo.dependency_exists_in_tx(&mut tx, dependent.id, dependency.id)
@@ -1179,8 +1201,8 @@ async fn dependency_exists_in_tx_matches_both_ticket_ids() {
 #[tokio::test]
 async fn list_for_job_returns_all_typed_tickets_in_id_order() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteTicketRepo::new(pool.clone());
-    let jobs = SqliteJobRepo::new(pool);
+    let repo = SqliteTicketRepo::new(pool.clone().into());
+    let jobs = SqliteJobRepo::new(pool.into());
     let job = jobs.create(sample_job()).await.unwrap();
     let other_job = jobs.create(sample_job()).await.unwrap();
     let first =
@@ -1287,8 +1309,8 @@ async fn create_workflow_ticket(
 #[tokio::test]
 async fn workflow_phase_ticket_projections_preserve_each_scope() {
     let (pool, _tmp) = pool().await;
-    let jobs = SqliteJobRepo::new(pool.clone());
-    let repo = SqliteTicketRepo::new(pool);
+    let jobs = SqliteJobRepo::new(pool.clone().into());
+    let repo = SqliteTicketRepo::new(pool.into());
     let job = jobs.create(sample_job()).await.unwrap();
     let other_job = jobs.create(sample_job()).await.unwrap();
     let exact = create_identity_ticket(
@@ -1387,8 +1409,8 @@ async fn workflow_phase_ticket_projections_preserve_each_scope() {
 #[tokio::test]
 async fn succeeded_workflow_phase_file_operation_projection_filters_state_and_kind() {
     let (pool, _tmp) = pool().await;
-    let jobs = SqliteJobRepo::new(pool.clone());
-    let repo = SqliteTicketRepo::new(pool);
+    let jobs = SqliteJobRepo::new(pool.clone().into());
+    let repo = SqliteTicketRepo::new(pool.into());
     let job = jobs.create(sample_job()).await.unwrap();
     let operation = ticket_op("synthetic.workflow.operation.verify_artifact");
     let succeeded = create_identity_ticket(
@@ -1453,7 +1475,7 @@ async fn ready_matching_aliases_keep_order_and_exclude_unsupported_tokens() {
     let exhausted = fixture.ready_ticket("probe_file", 100, 0).await;
     let future = fixture.ready_ticket("probe_file", 100, 0).await;
     let closed = fixture.ready_ticket("probe_file", 100, 0).await;
-    let jobs = SqliteJobRepo::new(fixture.repo.pool.clone());
+    let jobs = SqliteJobRepo::new(fixture.repo.pool.clone().into());
     let job = jobs.create(sample_job()).await.unwrap();
     jobs.cancel(job.id, fixture.now).await.unwrap();
     for (sql, id, value) in [
@@ -1480,7 +1502,9 @@ async fn ready_matching_aliases_keep_order_and_exclude_unsupported_tokens() {
         query.execute(&fixture.repo.pool).await.unwrap();
     }
 
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let tickets = fixture
         .repo
         .ready_for_operations_in_tx(
@@ -1507,7 +1531,7 @@ async fn scan_recovery_ticket(pool: &sqlx::SqlitePool) -> (SqliteTicketRepo, Tic
         .unwrap();
     let session: i64 = sqlx::query_scalar("INSERT INTO scan_sessions (storage_root_id, root_epoch, owner_node_id, status, idle_timeout_seconds, progress_deadline_at, requested_at, terminal_at, terminal_reason) VALUES (9000001, 1, 9000001, 'failed', 3600, '1970-01-01T01:00:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:01Z', 'history') RETURNING id")
         .fetch_one(pool).await.unwrap();
-    let repo = SqliteTicketRepo::new(pool.clone());
+    let repo = SqliteTicketRepo::new(pool.clone().into());
     let ticket = repo.create(NewTicket {
         kind: ticket_op("synthetic.workflow.operation.scan_library"),
         payload: serde_json::json!({"workflow_id": "scan-run", "plan_id": session.to_string(), "branch_id": format!("scan-run-{session}"), "node_id": "9000001", "rendered_payload": {"scan_session_id": session.to_string(), "source_storage_root_id": 9_000_001}}),

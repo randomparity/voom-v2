@@ -12,7 +12,9 @@ use voom_core::PolicyVersionId;
 async fn record_and_get_identity_evidence() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let evidence = repo
         .record_identity_evidence_in_tx(
             &mut tx,
@@ -45,7 +47,9 @@ async fn record_and_get_identity_evidence() {
 async fn accept_then_re_accept_returns_conflict() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let evidence = repo
         .record_identity_evidence_in_tx(
             &mut tx,
@@ -103,7 +107,9 @@ async fn accept_rejects_superseded_evidence() {
     // cannot stamp acceptance on an obsolete assertion.
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let old = repo
         .record_identity_evidence_in_tx(
             &mut tx,
@@ -160,7 +166,7 @@ async fn accept_rejects_superseded_evidence() {
 #[tokio::test]
 async fn accept_rejects_policy_input_set_id_as_policy_version_id() {
     let (repo, _tmp) = fresh().await;
-    let policy_inputs = SqlitePolicyInputRepo::new(repo.pool.clone());
+    let policy_inputs = SqlitePolicyInputRepo::new(repo.pool.clone().into());
     let input_set = policy_inputs
         .create_input_set(
             voom_policy::load_fixture(voom_policy::FixtureName::SyntheticCompliantBaseline)
@@ -169,7 +175,9 @@ async fn accept_rejects_policy_input_set_id_as_policy_version_id() {
         .await
         .unwrap();
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let evidence = repo
         .record_identity_evidence_in_tx(
             &mut tx,
@@ -217,7 +225,7 @@ async fn accept_rejects_policy_input_set_id_as_policy_version_id() {
 #[tokio::test]
 async fn accept_stamps_real_policy_version_id() {
     let (repo, _tmp) = fresh().await;
-    let policies = SqlitePolicyRepo::new(repo.pool.clone());
+    let policies = SqlitePolicyRepo::new(repo.pool.clone().into());
     let created = policies
         .create_document_with_version(NewPolicyDocumentVersion {
             slug: "identity-policy".to_owned(),
@@ -228,7 +236,9 @@ async fn accept_stamps_real_policy_version_id() {
         .await
         .unwrap();
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let evidence = repo
         .record_identity_evidence_in_tx(
             &mut tx,
@@ -276,7 +286,9 @@ async fn accept_stamps_real_policy_version_id() {
 async fn supersede_inserts_new_row_and_marks_old() {
     let (repo, _tmp) = fresh().await;
     let asset = repo.create_file_asset(T0).await.unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let old = repo
         .record_identity_evidence_in_tx(
             &mut tx,

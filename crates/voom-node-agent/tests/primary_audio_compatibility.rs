@@ -789,7 +789,8 @@ async fn compatibility_retry_reuses_committed_result() {
         .await;
     let first_path = fixture.final_path(&first).await;
     let before = synthesis_state(&fixture).await;
-    let tickets = voom_store::repo::execution::tickets::SqliteTicketRepo::new(fixture.pool.clone());
+    let tickets =
+        voom_store::repo::execution::tickets::SqliteTicketRepo::new(fixture.pool.clone().into());
     let first_ticket = first
         .file_phases
         .iter()
@@ -951,7 +952,7 @@ async fn assert_exact_generation(fixture: &CompatibilityFixture) {
         .unwrap();
     let repo =
         voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo::new(
-            fixture.pool.clone(),
+            fixture.pool.clone().into(),
         );
     let record = repo.get_by_key(&key).await.unwrap().unwrap();
     let mut transaction = voom_store::tx::begin_read_only(

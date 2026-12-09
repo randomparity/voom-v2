@@ -321,7 +321,7 @@ mod inspection_envelope {
     }
 
     async fn seed_jobs(pool: &sqlx::SqlitePool, count: u32) {
-        let repo = SqliteJobRepo::new(pool.clone());
+        let repo = SqliteJobRepo::new(pool.clone().into());
         for i in 0..count {
             repo.create(NewJob {
                 kind: "probe_file".to_owned(),
@@ -353,10 +353,10 @@ mod inspection_envelope {
     }
 
     async fn seed_events(pool: &sqlx::SqlitePool, count: u32) {
-        let repo = SqliteEventRepo::new(pool.clone());
+        let repo = SqliteEventRepo::new(pool.clone().into());
         for i in 0..count {
             let at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(i64::from(i) * 10);
-            let mut tx = pool.begin().await.unwrap();
+            let mut tx = voom_store::test_support::begin_test_tx(pool).await.unwrap();
             repo.append_in_tx(
                 &mut tx,
                 EventEnvelope {

@@ -9,6 +9,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::{Job, NewJob};
 
 use crate::ControlPlane;
@@ -23,7 +24,7 @@ impl ControlPlane {
     /// Propagates job insertion and event append failures.
     pub(crate) async fn open_job_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewJob,
     ) -> Result<Job, VoomError> {
         let job = self.jobs.create_in_tx(tx, input.clone()).await?;

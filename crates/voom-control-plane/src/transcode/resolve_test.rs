@@ -5,7 +5,7 @@ async fn seeded_repo() -> (SqliteVideoProfileRepo, voom_test_support::TempDataba
     let url = format!("sqlite://{}", tmp.path().display());
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    (SqliteVideoProfileRepo::new(pool), tmp)
+    (SqliteVideoProfileRepo::new(pool.into()), tmp)
 }
 
 fn inline_av1_settings() -> VideoProfileSettings {
@@ -74,7 +74,7 @@ async fn descriptor_invalid_named_profile_is_config_invalid() {
     .execute(&pool)
     .await
     .unwrap();
-    let repo = SqliteVideoProfileRepo::new(pool);
+    let repo = SqliteVideoProfileRepo::new(pool.into());
 
     let err = resolve_video_profile_ref(
         &repo,

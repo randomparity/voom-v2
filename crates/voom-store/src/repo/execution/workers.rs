@@ -1,6 +1,7 @@
 //! `SqliteWorkerRepo` — owns workers + `worker_capabilities` + `worker_grants`.
 
 use crate::StorePool;
+use crate::StoreTx;
 use std::collections::BTreeSet;
 
 use serde_json::Value as JsonValue;
@@ -182,8 +183,10 @@ pub struct SqliteWorkerRepo {
 
 impl SqliteWorkerRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Return runtime metadata for ready workers declaring one of the operations.
@@ -299,7 +302,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Internal`] if the registration timestamp cannot be encoded.
     pub async fn register_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewWorker,
     ) -> Result<Worker, VoomError> {
         let ts = iso8601(input.registered_at)?;
@@ -317,7 +320,7 @@ impl SqliteWorkerRepo {
                 .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
                 .transpose()?,
         )
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("workers insert", e))?;
         Ok(Worker {
@@ -345,7 +348,7 @@ impl SqliteWorkerRepo {
     /// and [`VoomError::Internal`] if the timestamp cannot be encoded.
     pub async fn register_builtin_if_missing_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewWorker,
     ) -> Result<Worker, VoomError> {
         let registered_at = iso8601(input.registered_at)?;
@@ -364,7 +367,7 @@ impl SqliteWorkerRepo {
                 .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
                 .transpose()?,
         )
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("workers insert built-in", error))?;
         get_by_name_in_tx(tx, &input.name).await?.ok_or_else(|| {
@@ -399,7 +402,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Database`] for corrupt persisted ownership.
     pub async fn bind_incarnation_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         node_id: NodeId,
         incarnation_id: NodeIncarnationId,
@@ -420,7 +423,7 @@ impl SqliteWorkerRepo {
         let row =
             sqlx::query("SELECT node_id, status FROM node_incarnations WHERE incarnation_id = ?")
                 .bind(incarnation_id.to_string())
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.raw_conn())
                 .await
                 .map_err(|error| VoomError::database_context("worker incarnation lookup", error))?
                 .ok_or_else(|| VoomError::NotFound(format!("node incarnation {incarnation_id}")))?;
@@ -450,7 +453,7 @@ impl SqliteWorkerRepo {
         .bind(incarnation_id.to_string())
         .bind(i64_from_u64(worker_id.0, "workers.id")?)
         .bind(i64_from_u64(node_id.0, "workers.node_id")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("worker incarnation bind", error))?;
         if result.rows_affected() != 1 {
@@ -476,7 +479,7 @@ impl SqliteWorkerRepo {
     /// stored-data failures.
     pub async fn set_remote_readiness_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         node_id: NodeId,
         incarnation_id: NodeIncarnationId,
@@ -512,7 +515,7 @@ impl SqliteWorkerRepo {
         .bind(i64_from_u64(worker_id.0, "workers.id")?)
         .bind(i64_from_u64(node_id.0, "workers.node_id")?)
         .bind(incarnation_id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("worker readiness transition", error))?;
         if result.rows_affected() != 1 {
@@ -535,7 +538,7 @@ impl SqliteWorkerRepo {
     /// corruption detected while decoding incarnation ownership.
     pub async fn retire_live_for_incarnation_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         incarnation_id: NodeIncarnationId,
         now: OffsetDateTime,
     ) -> Result<Vec<Worker>, VoomError> {
@@ -544,7 +547,7 @@ impl SqliteWorkerRepo {
              WHERE node_incarnation_id = ? AND status != 'retired' ORDER BY id ASC",
         )
         .bind(incarnation_id.to_string())
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("worker incarnation live list", error))?;
         let mut retired = Vec::with_capacity(rows.len());
@@ -574,7 +577,7 @@ impl SqliteWorkerRepo {
     /// Returns database errors for query failures and corrupt worker identifiers/counts.
     pub async fn prune_retired_for_incarnation_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         incarnation_id: NodeIncarnationId,
     ) -> Result<u32, VoomError> {
         let rows = sqlx::query(
@@ -582,7 +585,7 @@ impl SqliteWorkerRepo {
              WHERE node_incarnation_id = ? AND status = 'retired' ORDER BY id ASC",
         )
         .bind(incarnation_id.to_string())
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("worker activation-history prune list", error)
@@ -611,7 +614,7 @@ impl SqliteWorkerRepo {
             )
             .bind(raw_id)
             .bind(raw_id)
-            .fetch_one(&mut **tx)
+            .fetch_one(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("worker activation-history prune scheduler hold", error)
@@ -621,7 +624,7 @@ impl SqliteWorkerRepo {
             }
             match sqlx::query("DELETE FROM workers WHERE id = ? AND status = 'retired'")
                 .bind(raw_id)
-                .execute(&mut **tx)
+                .execute(tx.raw_conn())
                 .await
             {
                 Ok(result) => {
@@ -658,7 +661,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Internal`] if capability fields cannot be serialized.
     pub async fn record_capability_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewCapability,
     ) -> Result<Capability, VoomError> {
         let codecs = serialize_json(&input.codecs, "codecs")?;
@@ -679,7 +682,7 @@ impl SqliteWorkerRepo {
         .bind(hw)
         .bind(access)
         .bind(extra)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker_capabilities insert", e))?;
         Ok(Capability {
@@ -716,7 +719,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Internal`] if grant fields cannot be serialized.
     pub async fn record_grant_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewGrant,
     ) -> Result<Grant, VoomError> {
         let ce = serialize_json(&input.can_execute, "can_execute")?;
@@ -738,7 +741,7 @@ impl SqliteWorkerRepo {
         .bind(cw)
         .bind(d)
         .bind(mp)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker_grants insert", e))?;
         Ok(Grant {
@@ -776,7 +779,7 @@ impl SqliteWorkerRepo {
     /// if the updated row cannot be encoded or re-read.
     pub async fn retire_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: WorkerId,
         expected_epoch: u64,
         now: OffsetDateTime,
@@ -802,7 +805,7 @@ impl SqliteWorkerRepo {
                 id.0,
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("accelerator_claims release", e))?;
         let res = sqlx::query(
@@ -820,7 +823,7 @@ impl SqliteWorkerRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("workers update", e))?;
         if res.rows_affected() == 0 {
@@ -888,7 +891,7 @@ impl SqliteWorkerRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn get_by_name_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         name: &str,
     ) -> Result<Option<Worker>, VoomError> {
         get_by_name_in_tx(tx, name).await
@@ -916,7 +919,7 @@ impl SqliteWorkerRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn list_live_by_name_namespace_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         legacy_name: &str,
         incarnation_prefix: &str,
     ) -> Result<Vec<Worker>, VoomError> {
@@ -933,7 +936,7 @@ impl SqliteWorkerRepo {
         .bind(legacy_name)
         .bind(incarnation_prefix)
         .bind(incarnation_prefix)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("workers list live name namespace", e))?;
         rows.iter().map(row_to_worker).collect()
@@ -1095,7 +1098,7 @@ impl SqliteWorkerRepo {
     /// cannot be queried or decoded.
     pub async fn operation_eligibility_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         operation: &TicketOperation,
     ) -> Result<WorkerOperationEligibility, VoomError> {
@@ -1113,7 +1116,7 @@ impl SqliteWorkerRepo {
         )?)
         .bind(operations.first().map(TicketOperation::as_str))
         .bind(operations.get(1).map(TicketOperation::as_str))
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker_capabilities eligibility", e))?;
 
@@ -1132,7 +1135,7 @@ impl SqliteWorkerRepo {
             worker_id.0,
             concat!(module_path!(), ": ", stringify!(worker_id.0)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker_grants eligibility", e))?;
 
@@ -1198,7 +1201,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Database`] when an operation is outside the stored vocabulary.
     pub async fn candidate_operations_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
     ) -> Result<Vec<TicketOperation>, VoomError> {
         let worker_id = i64_from_u64(worker_id.0, "worker candidate operations.worker_id")?;
@@ -1206,7 +1209,7 @@ impl SqliteWorkerRepo {
             "SELECT operation FROM worker_capabilities WHERE worker_id = ? ORDER BY id",
         )
         .bind(worker_id)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker candidate operations", e))?;
         let mut operations = BTreeSet::new();
@@ -1219,7 +1222,7 @@ impl SqliteWorkerRepo {
             "SELECT can_execute, denies FROM worker_grants WHERE worker_id = ? ORDER BY id",
         )
         .bind(worker_id)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker candidate grants", e))?;
         let mut denied = BTreeSet::new();
@@ -1251,7 +1254,7 @@ impl SqliteWorkerRepo {
     /// cannot be read.
     pub async fn require_live_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
     ) -> Result<Worker, VoomError> {
         let worker = get_in_tx(tx, worker_id)
@@ -1276,7 +1279,7 @@ impl SqliteWorkerRepo {
     /// accelerator capability omits its required hardware token.
     pub async fn operation_capacity_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         operation: &TicketOperation,
     ) -> Result<WorkerOperationCapacity, VoomError> {
@@ -1310,7 +1313,7 @@ impl SqliteWorkerRepo {
         )?)
         .bind(operation.as_str())
         .bind(workflow_operation)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("worker operation active lease count", e))?;
         Ok(WorkerOperationCapacity {
@@ -1393,11 +1396,11 @@ impl SqliteWorkerRepo {
 
     async fn operation_candidates_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         operation: &TicketOperation,
     ) -> Result<Vec<WorkerOperationCandidate>, VoomError> {
         let rows = sqlx::query("SELECT id AS worker_id FROM workers ORDER BY id ASC")
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("worker operation candidates", e))?;
         let mut candidates = Vec::new();
@@ -1434,7 +1437,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Database`] if the row cannot be queried or decoded.
     pub async fn node_owned_worker_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         node_id: NodeId,
     ) -> Result<Worker, VoomError> {
@@ -1463,7 +1466,7 @@ impl SqliteWorkerRepo {
     /// [`VoomError::Database`] when persisted ownership is corrupt.
     pub async fn incarnation_owned_worker_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         node_id: NodeId,
         incarnation_id: NodeIncarnationId,
@@ -1506,7 +1509,7 @@ const ACCELERATOR_ACTIVE_LEASES_SQL: &str = "SELECT COUNT(DISTINCT leases.id) FR
 /// defines capacity across "every worker advertising the same stable hardware
 /// token", so it is also the correct grouping key.
 async fn accelerator_operation_capacity(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     worker_id: WorkerId,
 ) -> Result<Option<WorkerOperationCapacity>, VoomError> {
     let row = sqlx::query(
@@ -1521,7 +1524,7 @@ async fn accelerator_operation_capacity(
         worker_id.0,
         concat!(module_path!(), ": ", stringify!(worker_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("accelerator capacity descriptor", error))?;
     let Some(row) = row else {
@@ -1546,12 +1549,12 @@ async fn accelerator_operation_capacity(
            AND json_extract(hardware, '$[0]') = ?",
     )
     .bind(&hardware_token)
-    .fetch_one(&mut **tx)
+    .fetch_one(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("accelerator capacity limit", error))?;
     let active_leases = sqlx::query_scalar::<_, i64>(ACCELERATOR_ACTIVE_LEASES_SQL)
         .bind(hardware_token)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("accelerator active lease count", error))?;
     Ok(Some(WorkerOperationCapacity {
@@ -1561,7 +1564,7 @@ async fn accelerator_operation_capacity(
 }
 
 async fn operation_capability_details_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     worker_id: WorkerId,
     operation: &TicketOperation,
 ) -> Result<(Vec<String>, Vec<JsonValue>), VoomError> {
@@ -1576,7 +1579,7 @@ async fn operation_capability_details_in_tx(
     )?)
     .bind(operations.first().map(TicketOperation::as_str))
     .bind(operations.get(1).map(TicketOperation::as_str))
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("worker capability details", error))?;
     let mut hardware = Vec::new();
@@ -1607,7 +1610,7 @@ fn worker_candidate_id(row: &sqlx::sqlite::SqliteRow) -> Result<WorkerId, VoomEr
 }
 
 async fn max_parallel_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     worker_id: WorkerId,
     operation: &TicketOperation,
 ) -> Result<u32, VoomError> {
@@ -1617,7 +1620,7 @@ async fn max_parallel_in_tx(
                 worker_id.0,
                 concat!(module_path!(), ": ", stringify!(worker_id.0)),
             )?)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("worker max_parallel read", e))?;
     let mut operation_limit = None;
@@ -1666,10 +1669,7 @@ fn positive_u32(value: Option<&JsonValue>, field: &'static str) -> Result<Option
         .map_err(|_| VoomError::database(format!("{field} does not fit u32")))
 }
 
-async fn get_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    id: WorkerId,
-) -> Result<Option<Worker>, VoomError> {
+async fn get_in_tx(tx: &mut StoreTx<'_>, id: WorkerId) -> Result<Option<Worker>, VoomError> {
     let row = sqlx::query(
         "SELECT w.id, w.node_id, w.name, w.kind, w.status, w.registered_at, \
          w.last_seen_at, w.retired_at, w.epoch, w.node_incarnation_id, \
@@ -1682,16 +1682,13 @@ async fn get_in_tx(
         id.0,
         concat!(module_path!(), ": ", stringify!(id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("workers reload", e))?;
     row.as_ref().map(row_to_worker).transpose()
 }
 
-async fn get_by_name_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    name: &str,
-) -> Result<Option<Worker>, VoomError> {
+async fn get_by_name_in_tx(tx: &mut StoreTx<'_>, name: &str) -> Result<Option<Worker>, VoomError> {
     let row = sqlx::query(
         "SELECT w.id, w.node_id, w.name, w.kind, w.status, w.registered_at, \
          w.last_seen_at, w.retired_at, w.epoch, w.node_incarnation_id, \
@@ -1701,7 +1698,7 @@ async fn get_by_name_in_tx(
          WHERE w.name = ?",
     )
     .bind(name)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("workers get by name", e))?;
     row.as_ref().map(row_to_worker).transpose()

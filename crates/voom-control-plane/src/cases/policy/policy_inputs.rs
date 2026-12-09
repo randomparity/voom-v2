@@ -5,6 +5,7 @@ use voom_policy::{
     ValidatedPolicyInputSetDraft,
 };
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::{
     media::identity::{
         FileLocationAddress, FileLocationRepo, FileVersion, FileVersionRepo,
@@ -440,7 +441,7 @@ impl ControlPlane {
 
     async fn file_version_has_available_root_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
     ) -> Result<bool, VoomError> {
         let location_ids = self

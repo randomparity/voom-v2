@@ -1,3 +1,5 @@
+use crate::StorePool;
+use crate::StoreTx;
 use std::fmt::Write as _;
 
 use sqlx::{Row, SqlitePool};
@@ -91,8 +93,10 @@ pub struct SqliteIssueRepo {
 
 impl SqliteIssueRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -101,7 +105,7 @@ impl Repository for SqliteIssueRepo {}
 impl SqliteIssueRepo {
     pub async fn upsert_policy_noncompliant_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         draft: PolicyIssueDraft,
         now: OffsetDateTime,
     ) -> Result<PolicyIssueMutation, VoomError> {
@@ -120,7 +124,7 @@ impl SqliteIssueRepo {
         .bind(&timestamp)
         .bind(&timestamp)
         .bind(&draft.dedupe_key)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await;
 
         let existing = match inserted {
@@ -172,7 +176,7 @@ impl SqliteIssueRepo {
             existing.row.id.0,
             concat!(module_path!(), ": ", stringify!(existing.row.id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues update", e))?;
 
@@ -189,7 +193,7 @@ impl SqliteIssueRepo {
 
     pub async fn resolve_policy_noncompliant_by_dedupe_key_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         dedupe_key: &str,
         title: &str,
         body: &str,
@@ -213,7 +217,7 @@ impl SqliteIssueRepo {
             existing.id.0,
             concat!(module_path!(), ": ", stringify!(existing.id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues resolve", e))?;
 
@@ -229,7 +233,7 @@ impl SqliteIssueRepo {
 
     pub async fn list_live_policy_noncompliant_by_dedupe_prefix_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         dedupe_prefix: &str,
     ) -> Result<Vec<PolicyIssueRow>, VoomError> {
         let rows = sqlx::query(
@@ -241,7 +245,7 @@ impl SqliteIssueRepo {
              ORDER BY id ASC",
         )
         .bind(dedupe_prefix)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues list live", e))?;
 
@@ -262,7 +266,7 @@ impl SqliteIssueRepo {
     /// conflict, and the `issue_links` inserts.
     pub async fn open_terminal_failure_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         draft: TerminalFailureIssueDraft,
         now: OffsetDateTime,
     ) -> Result<IssueId, VoomError> {
@@ -283,7 +287,7 @@ impl SqliteIssueRepo {
         .bind(&timestamp)
         .bind(&timestamp)
         .bind(&dedupe_key)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await;
 
         let issue_id = match inserted {
@@ -329,7 +333,7 @@ impl SqliteIssueRepo {
     /// link naming this ticket, at most one `lease` link, and nothing else.
     pub async fn terminal_failure_provenance_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
     ) -> Result<Option<TerminalFailureProvenance>, VoomError> {
         let Some(issue_id) =
@@ -345,7 +349,7 @@ impl SqliteIssueRepo {
             issue_id.0,
             concat!(module_path!(), ": ", stringify!(issue_id.0)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("terminal_failure issue links", e))?;
         let corrupt = || {
@@ -378,14 +382,14 @@ fn terminal_failure_dedupe_key(ticket_id: TicketId) -> String {
 }
 
 async fn select_terminal_failure_id(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     dedupe_key: &str,
 ) -> Result<Option<IssueId>, VoomError> {
     let id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM issues WHERE kind = 'terminal_failure' AND dedupe_key = ?",
     )
     .bind(dedupe_key)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("terminal_failure issue select", e))?;
     id.map(|id| u64_from_i64(id, concat!(module_path!(), ": ", stringify!(id))).map(IssueId))
@@ -393,7 +397,7 @@ async fn select_terminal_failure_id(
 }
 
 async fn insert_issue_link(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     issue_id: IssueId,
     link_kind: &str,
     target_id: u64,
@@ -414,7 +418,7 @@ async fn insert_issue_link(
         concat!(module_path!(), ": ", stringify!(target_id)),
     )?)
     .bind(timestamp)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("issue_link insert", e))?;
     Ok(())
@@ -429,7 +433,7 @@ struct PolicyIssueDetail {
 }
 
 async fn select_issue_detail(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     dedupe_key: &str,
 ) -> Result<Option<PolicyIssueDetail>, VoomError> {
     let row = sqlx::query(
@@ -437,14 +441,14 @@ async fn select_issue_detail(
          FROM issues WHERE kind = 'policy_noncompliant' AND dedupe_key = ?",
     )
     .bind(dedupe_key)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("issues select detail", e))?;
     row.as_ref().map(row_to_policy_issue_detail).transpose()
 }
 
 async fn select_live_policy_issue(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     dedupe_key: &str,
 ) -> Result<Option<PolicyIssueRow>, VoomError> {
     let row = sqlx::query(
@@ -455,7 +459,7 @@ async fn select_live_policy_issue(
            AND status IN ('open', 'planned')",
     )
     .bind(dedupe_key)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("issues select live", e))?;
     row.as_ref().map(row_to_policy_issue).transpose()
@@ -681,7 +685,7 @@ impl SqliteIssueRepo {
     /// Propagates database errors.
     pub async fn update_priority_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: IssueId,
         priority: IssuePriority,
         priority_reason: Option<&str>,
@@ -714,7 +718,7 @@ impl SqliteIssueRepo {
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?),
         }
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues update priority", e))?;
         self.record_after_transition(tx, id, result.rows_affected())
@@ -728,7 +732,7 @@ impl SqliteIssueRepo {
     /// Propagates database errors.
     pub async fn resolve_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: IssueId,
         now: OffsetDateTime,
     ) -> Result<Option<IssueRecord>, VoomError> {
@@ -745,7 +749,7 @@ impl SqliteIssueRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues resolve", e))?;
         self.record_after_transition(tx, id, result.rows_affected())
@@ -759,7 +763,7 @@ impl SqliteIssueRepo {
     /// Propagates database errors.
     pub async fn suppress_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: IssueId,
         until: OffsetDateTime,
         now: OffsetDateTime,
@@ -778,7 +782,7 @@ impl SqliteIssueRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues suppress", e))?;
         self.record_after_transition(tx, id, result.rows_affected())
@@ -792,7 +796,7 @@ impl SqliteIssueRepo {
     /// Propagates database errors.
     pub async fn accept_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: IssueId,
         now: OffsetDateTime,
     ) -> Result<Option<IssueRecord>, VoomError> {
@@ -808,7 +812,7 @@ impl SqliteIssueRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues accept", e))?;
         self.record_after_transition(tx, id, result.rows_affected())
@@ -819,7 +823,7 @@ impl SqliteIssueRepo {
     /// UPDATE matched no row (unknown id).
     async fn record_after_transition(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: IssueId,
         rows_affected: u64,
     ) -> Result<Option<IssueRecord>, VoomError> {
@@ -831,7 +835,7 @@ impl SqliteIssueRepo {
 }
 
 async fn select_issue_record_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: IssueId,
 ) -> Result<Option<IssueRecord>, VoomError> {
     let row = sqlx::query(&format!("SELECT {ISSUE_COLUMNS} FROM issues WHERE id = ?"))
@@ -839,7 +843,7 @@ async fn select_issue_record_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("issues select record", e))?;
     row.as_ref().map(row_to_issue_record).transpose()

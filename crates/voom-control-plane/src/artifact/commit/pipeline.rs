@@ -2,6 +2,7 @@ use time::OffsetDateTime;
 use voom_core::ids::ArtifactCommitRecordId;
 use voom_core::{ArtifactHandleId, VoomError};
 use voom_events::{Event, EventEnvelope, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::audit::events::{EventRepo, SqliteEventRepo};
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitRepo, NewArtifactCommitRecord,
@@ -16,7 +17,7 @@ pub enum PendingCommitRecordError {
 pub async fn create_pending_commit_with_started_event_in_tx<R>(
     artifacts: &R,
     events: &SqliteEventRepo,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: NewArtifactCommitRecord,
     started_event: impl FnOnce(ArtifactCommitRecordId) -> Event,
 ) -> Result<ArtifactCommitRecord, PendingCommitRecordError>
@@ -54,7 +55,7 @@ pub struct RecoveryRequiredCommit {
 pub async fn mark_recovery_required_with_event_in_tx<R>(
     artifacts: &R,
     events: &SqliteEventRepo,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: RecoveryRequiredCommit,
 ) -> Result<ArtifactCommitRecord, VoomError>
 where
@@ -81,7 +82,7 @@ where
 
 pub async fn append_commit_event_in_tx(
     events: &SqliteEventRepo,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     occurred_at: OffsetDateTime,
     payload: Event,

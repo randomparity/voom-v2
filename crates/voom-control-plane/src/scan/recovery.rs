@@ -1,12 +1,12 @@
 //! Couple failed canonical routing tickets to their active scan sessions.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     NodeId, OperationKind, ScanSessionId, ScanSessionStatus, ScanTerminalReason, StorageRootId,
     VoomError,
 };
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::tx::begin_read_then_write;
 
@@ -18,7 +18,7 @@ use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 impl ControlPlane {
     pub(crate) async fn fail_scan_for_failed_ticket_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: &Ticket,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {

@@ -5,6 +5,7 @@ use super::{
     NewArtifactCommitRecord, NewSidecarArtifactCommit, OffsetDateTime, SidecarArtifactCommit,
     SqliteArtifactRepo, VoomError, parse_error_code, parse_failure_class,
 };
+use crate::StoreTx;
 use sqlx::Row;
 
 use super::super::common::{
@@ -77,7 +78,7 @@ impl From<CommitVerificationRow> for CommitVerificationFacts {
 }
 
 async fn validate_commit_verification(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewArtifactCommitRecord,
 ) -> Result<(), VoomError> {
     let row: Option<CommitVerificationRow> = sqlx::query_as(
@@ -98,7 +99,7 @@ async fn validate_commit_verification(
         input.verification_id.0,
         concat!(module_path!(), ": ", stringify!(input.verification_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("artifact_verifications commit lookup", e))?;
     let Some(row) = row else {
@@ -160,7 +161,7 @@ fn is_successful_live_staging_verification(
 }
 
 async fn validate_committed_result(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     commit_id: ArtifactCommitRecordId,
     result_file_version_id: FileVersionId,
     result_file_location_id: FileLocationId,
@@ -185,7 +186,7 @@ struct PendingCommitTarget {
 }
 
 async fn pending_commit_target(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     commit_id: ArtifactCommitRecordId,
 ) -> Result<PendingCommitTarget, VoomError> {
     // Accept `recovery_required` as well as `pending`: the recovery entrypoint
@@ -198,7 +199,7 @@ async fn pending_commit_target(
         commit_id.0,
         concat!(module_path!(), ": ", stringify!(commit_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("artifact_commit_records pending lookup", e))?;
     let (source_version_id, target_path, report) = pending_row.ok_or_else(|| {
@@ -243,7 +244,7 @@ async fn pending_commit_target(
 }
 
 async fn validate_result_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     result_file_version_id: FileVersionId,
     source_version_id: u64,
 ) -> Result<(), VoomError> {
@@ -254,7 +255,7 @@ async fn validate_result_version(
         result_file_version_id.0,
         concat!(module_path!(), ": ", stringify!(result_file_version_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("file_versions commit-result lookup", e))?;
     let Some((produced_by, produced_from_version_id, result_retired_at)) = version_row else {
@@ -281,7 +282,7 @@ async fn validate_result_version(
 type CommitResultLocationRow = (i64, String, Option<i64>, Option<String>, Option<String>);
 
 async fn validate_result_location(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     result_file_location_id: FileLocationId,
     result_file_version_id: FileVersionId,
     target: &PendingCommitTarget,
@@ -296,7 +297,7 @@ async fn validate_result_location(
         result_file_location_id.0,
         concat!(module_path!(), ": ", stringify!(result_file_location_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("file_locations commit-result lookup", e))?;
     let (location_version_id, address_state, storage_root_id, relative_locator, retired_at) =
@@ -335,7 +336,7 @@ async fn validate_result_location(
 }
 
 async fn get_active_commit_record_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: ArtifactCommitRecordId,
 ) -> Result<ArtifactCommitRecord, VoomError> {
     let sql = SELECT_ARTIFACT_COMMIT_RECORD_COLS.to_owned()
@@ -346,7 +347,7 @@ async fn get_active_commit_record_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_records pending get", e))?;
     row.as_ref()
@@ -389,7 +390,7 @@ fn checked_sqlite_id(value: u64, context: &str) -> Result<i64, VoomError> {
 impl SqliteArtifactRepo {
     pub async fn create_pending_commit_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactCommitRecord,
     ) -> Result<ArtifactCommitRecord, VoomError> {
         validate_commit_verification(tx, &input).await?;
@@ -422,7 +423,7 @@ impl SqliteArtifactRepo {
         .bind(&input.temp_path)
         .bind(report)
         .bind(&started_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| map_commit_insert_err(&e, input.artifact_handle_id, &input.target_path))?;
 
@@ -454,7 +455,7 @@ impl SqliteArtifactRepo {
 
     pub async fn mark_commit_committed_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitRecordId,
         result_file_version_id: FileVersionId,
         result_file_location_id: FileLocationId,
@@ -489,7 +490,7 @@ impl SqliteArtifactRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_records commit", e))?;
         changed_commit_record(tx, id, res.rows_affected(), "commit").await
@@ -497,7 +498,7 @@ impl SqliteArtifactRepo {
 
     pub async fn mark_commit_failed_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitRecordId,
         failure: ArtifactCommitFailure,
     ) -> Result<ArtifactCommitRecord, VoomError> {
@@ -519,7 +520,7 @@ impl SqliteArtifactRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_records fail", e))?;
         changed_commit_record(tx, id, res.rows_affected(), "fail").await
@@ -527,7 +528,7 @@ impl SqliteArtifactRepo {
 
     pub async fn mark_commit_recovery_required_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitRecordId,
         failure: ArtifactCommitFailure,
         recovery_reason: String,
@@ -549,7 +550,7 @@ impl SqliteArtifactRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_records recovery_required", e))?;
         changed_commit_record(tx, id, res.rows_affected(), "recovery_required").await
@@ -558,7 +559,7 @@ impl SqliteArtifactRepo {
     /// Replace a pending commit report in the caller's transaction.
     pub async fn update_pending_commit_report_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitRecordId,
         report: &JsonValue,
     ) -> Result<(), VoomError> {
@@ -568,7 +569,7 @@ impl SqliteArtifactRepo {
         )
         .bind(report)
         .bind(checked_sqlite_id(id.0, "artifact commit id")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("artifact_commit_records report update", error)
@@ -600,14 +601,14 @@ impl SqliteArtifactRepo {
 
     pub async fn get_commit_record_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitRecordId,
     ) -> Result<Option<ArtifactCommitRecord>, VoomError> {
         let sql = SELECT_ARTIFACT_COMMIT_RECORD_COLS.to_owned()
             + " FROM artifact_commit_records c WHERE c.id = ?";
         let row = sqlx::query(&sql)
             .bind(i64_from_u64(id.0, "artifact commit record id")?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("artifact commit record get in tx", error)
@@ -649,7 +650,7 @@ impl SqliteArtifactRepo {
     /// `Conflict` when the record is not committed and `staged`.
     pub async fn mark_result_placed_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitRecordId,
     ) -> Result<ArtifactCommitRecord, VoomError> {
         let res = sqlx::query(
@@ -657,7 +658,7 @@ impl SqliteArtifactRepo {
              WHERE id = ? AND state = 'committed' AND placement_state = 'staged'",
         )
         .bind(i64_from_u64(id.0, "artifact_commit_records.id")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_records place", e))?;
         if res.rows_affected() != 1 {
@@ -693,14 +694,14 @@ impl SqliteArtifactRepo {
 
     pub async fn list_commit_records_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         handle_id: ArtifactHandleId,
     ) -> Result<Vec<ArtifactCommitRecord>, VoomError> {
         let sql = SELECT_ARTIFACT_COMMIT_RECORD_COLS.to_owned()
             + " FROM artifact_commit_records c WHERE c.artifact_handle_id = ? ORDER BY c.id ASC";
         let rows = sqlx::query(&sql)
             .bind(i64_from_u64(handle_id.0, "artifact handle id")?)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("artifact commit records list in tx", error)
@@ -734,7 +735,7 @@ impl SqliteArtifactRepo {
 
     pub async fn record_verified_sidecar_commit_rows_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewSidecarArtifactCommit,
     ) -> Result<SidecarArtifactCommit, VoomError> {
         let pending = validate_sidecar_commit_input(tx, &input).await?;
@@ -750,7 +751,7 @@ impl SqliteArtifactRepo {
 
         let asset_res = sqlx::query("INSERT INTO file_assets (created_at) VALUES (?)")
             .bind(&created_at)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("file_assets sidecar insert", e))?;
         let file_asset_id = FileAssetId(u64_from_i64(
@@ -775,7 +776,7 @@ impl SqliteArtifactRepo {
             "file_versions.produced_from_version_id",
         )?)
         .bind(&created_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_versions sidecar insert", e))?;
         let file_version_id = FileVersionId(u64_from_i64(
@@ -799,7 +800,7 @@ impl SqliteArtifactRepo {
         )?)
         .bind(input.provider_relative_locator.as_str())
         .bind(&created_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_locations sidecar insert", e))?;
         let file_location_id = FileLocationId(u64_from_i64(
@@ -826,7 +827,7 @@ impl SqliteArtifactRepo {
 }
 
 async fn finalize_sidecar_commit_record_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     commit_record_id: ArtifactCommitRecordId,
     file_version_id: FileVersionId,
     file_location_id: FileLocationId,
@@ -853,14 +854,14 @@ async fn finalize_sidecar_commit_record_in_tx(
         commit_record_id.0,
         "artifact_commit_records.id",
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("artifact_commit_records sidecar commit", e))?;
     changed_commit_record(tx, commit_record_id, res.rows_affected(), "sidecar_commit").await
 }
 
 async fn validate_sidecar_commit_input(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewSidecarArtifactCommit,
 ) -> Result<ArtifactCommitRecord, VoomError> {
     let pending = get_active_commit_record_in_tx(tx, input.commit_record_id).await?;
@@ -894,7 +895,7 @@ async fn validate_sidecar_commit_input(
 }
 
 async fn changed_commit_record(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: ArtifactCommitRecordId,
     rows_affected: u64,
     operation: &str,
@@ -912,7 +913,7 @@ async fn changed_commit_record(
 }
 
 async fn get_commit_record_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: ArtifactCommitRecordId,
 ) -> Result<Option<ArtifactCommitRecord>, VoomError> {
     let sql = SELECT_ARTIFACT_COMMIT_RECORD_COLS.to_owned()
@@ -922,7 +923,7 @@ async fn get_commit_record_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_records get", e))?;
     row.as_ref().map(row_to_commit_record).transpose()

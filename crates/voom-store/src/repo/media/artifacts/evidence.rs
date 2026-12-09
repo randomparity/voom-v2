@@ -8,6 +8,7 @@ use super::{
     ProviderRelativeLocator, ResultLeaseEvidence, SqliteArtifactRepo, StorageRootId, TicketId,
     VerifiedTicketEvidence, VoomError, checked_sqlite_id,
 };
+use crate::StoreTx;
 use sqlx::Row;
 
 use super::super::common::{i64_from_u64, parse_iso8601, serialize_json, u64_from_i64};
@@ -144,7 +145,7 @@ impl SqliteArtifactRepo {
 impl SqliteArtifactRepo {
     pub async fn resolve_policy_artifact_target_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
         file_location_id: Option<FileLocationId>,
         owner_resolved_path: &str,
@@ -180,7 +181,7 @@ impl SqliteArtifactRepo {
 
     async fn resolve_policy_artifact_handle(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         version: &PolicyFileVersion,
         location: &PolicyFileLocation,
         now: OffsetDateTime,
@@ -234,7 +235,7 @@ impl SqliteArtifactRepo {
 
     async fn resolve_policy_artifact_location(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         handle_id: ArtifactHandleId,
         owner_resolved_path: &str,
         now: OffsetDateTime,
@@ -251,7 +252,7 @@ impl SqliteArtifactRepo {
             concat!(module_path!(), ": ", stringify!(handle_id.0)),
         )?)
         .bind(owner_resolved_path)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|err| VoomError::database_context("policy artifact location lookup", err))?;
         match rows.as_slice() {
@@ -280,7 +281,7 @@ impl SqliteArtifactRepo {
 }
 
 async fn require_active_policy_file_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: FileVersionId,
 ) -> Result<PolicyFileVersion, VoomError> {
     let row: Option<(i64, String, i64, i64)> = sqlx::query_as(
@@ -295,7 +296,7 @@ async fn require_active_policy_file_version(
         id.0,
         concat!(module_path!(), ": ", stringify!(id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|err| VoomError::database_context("policy file version lookup", err))?;
     let Some((row_id, content_hash, size_bytes, active_id)) = row else {
@@ -322,7 +323,7 @@ async fn require_active_policy_file_version(
 }
 
 async fn select_policy_file_location(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     version_id: FileVersionId,
     selected_id: Option<FileLocationId>,
 ) -> Result<PolicyFileLocation, VoomError> {
@@ -337,7 +338,7 @@ async fn select_policy_file_location(
             location_id.0,
             concat!(module_path!(), ": ", stringify!(location_id.0)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|err| VoomError::database_context("policy file location lookup", err))?
     } else {
@@ -352,7 +353,7 @@ async fn select_policy_file_location(
             version_id.0,
             concat!(module_path!(), ": ", stringify!(version_id.0)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|err| VoomError::database_context("policy local path lookup", err))?
     };
@@ -390,7 +391,7 @@ async fn select_policy_file_location(
 }
 
 async fn latest_policy_media_snapshot(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     version_id: FileVersionId,
 ) -> Result<MediaSnapshotId, VoomError> {
     let id: Option<i64> =
@@ -399,7 +400,7 @@ async fn latest_policy_media_snapshot(
                 version_id.0,
                 concat!(module_path!(), ": ", stringify!(version_id.0)),
             )?)
-            .fetch_one(&mut **tx)
+            .fetch_one(tx.raw_conn())
             .await
             .map_err(|err| VoomError::database_context("policy media snapshot lookup", err))?;
     id.map(|value| {
@@ -414,7 +415,7 @@ async fn latest_policy_media_snapshot(
 }
 
 async fn policy_committed_handles(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     version_id: FileVersionId,
 ) -> Result<Vec<ArtifactHandle>, VoomError> {
     let rows = sqlx::query(
@@ -429,14 +430,14 @@ async fn policy_committed_handles(
         version_id.0,
         concat!(module_path!(), ": ", stringify!(version_id.0)),
     )?)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|err| VoomError::database_context("policy committed artifact lookup", err))?;
     rows.iter().map(row_to_handle).collect()
 }
 
 async fn policy_canonical_handle(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     version_id: FileVersionId,
 ) -> Result<Option<ArtifactHandle>, VoomError> {
     let rows = sqlx::query(
@@ -451,7 +452,7 @@ async fn policy_canonical_handle(
         version_id.0,
         concat!(module_path!(), ": ", stringify!(version_id.0)),
     )?)
-    .fetch_all(&mut **tx)
+    .fetch_all(tx.raw_conn())
     .await
     .map_err(|err| VoomError::database_context("policy canonical artifact lookup", err))?;
     match rows.as_slice() {
@@ -465,7 +466,7 @@ async fn policy_canonical_handle(
 }
 
 async fn require_policy_handle_facts(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     handle_id: ArtifactHandleId,
     version: &PolicyFileVersion,
 ) -> Result<(), VoomError> {
@@ -477,7 +478,7 @@ async fn require_policy_handle_facts(
 }
 
 async fn require_policy_handle_content_facts(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     handle_id: ArtifactHandleId,
     version: &PolicyFileVersion,
 ) -> Result<Option<u64>, VoomError> {
@@ -489,7 +490,7 @@ async fn require_policy_handle_content_facts(
         handle_id.0,
         concat!(module_path!(), ": ", stringify!(handle_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|err| VoomError::database_context("policy artifact facts lookup", err))?;
     let Some((size_bytes, checksum, file_version_id)) = row else {

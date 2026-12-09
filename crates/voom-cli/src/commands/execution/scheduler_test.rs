@@ -15,8 +15,9 @@ async fn decision_data_maps_full_record() {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     seed_refs(&pool).await;
-    let repo =
-        voom_store::repo::execution::scheduler_decisions::SqliteSchedulerDecisionRepo::new(pool);
+    let repo = voom_store::repo::execution::scheduler_decisions::SqliteSchedulerDecisionRepo::new(
+        pool.into(),
+    );
     let created = repo
         .create(NewSchedulerDecision {
             decision_kind: SchedulerDecisionKind::LeaseAcquire,

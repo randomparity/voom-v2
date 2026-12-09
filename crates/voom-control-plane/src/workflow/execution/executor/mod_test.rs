@@ -2160,7 +2160,9 @@ async fn failed_undecodable_ticket_of_another_class_is_internal() {
         .execute(&fixture.cp.pool)
         .await
         .unwrap();
-    let mut tx = fixture.cp.pool.begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(&fixture.cp.pool)
+        .await
+        .unwrap();
     voom_store::repo::audit::events::EventRepo::append_in_tx(
         &fixture.cp.events,
         &mut tx,
@@ -2229,7 +2231,9 @@ async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
         .unwrap();
     let job_id = fixture.open_workflow_job().await;
     // Hold the write lock so the call under test contends.
-    let mut promoter = fixture.cp.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut promoter = voom_store::test_support::begin_test_immediate_tx(&fixture.cp.pool)
+        .await
+        .unwrap();
     let current = fixture
         .cp
         .identity

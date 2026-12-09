@@ -1305,7 +1305,7 @@ async fn artifact_abandoned_extraction_can_be_planned_again() {
     let group = prepare_group(&seeded, dir.path()).await;
     bind_group(&seeded, &group).await;
     let pool = voom_store::connect(&seeded.url).await.unwrap();
-    let repo = SqliteAudioExtractOperationRepo::new(pool.clone());
+    let repo = SqliteAudioExtractOperationRepo::new(pool.clone().into());
     let now = time::OffsetDateTime::UNIX_EPOCH;
 
     // While the group is live, another plan over its targets is a typed conflict.

@@ -1,7 +1,8 @@
 //! Live workflow file admission, cursor advancement, and terminalization.
 
 use crate::StorePool;
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use crate::StoreTx;
+use sqlx::{Sqlite, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{JobId, MediaSnapshotId, VoomError};
 
@@ -122,8 +123,10 @@ impl Repository for SqliteWorkflowProgressRepo {}
 
 impl SqliteWorkflowProgressRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Insert a job's durable file-window capacity and initial pending cursors.
@@ -157,7 +160,7 @@ impl SqliteWorkflowProgressRepo {
     /// Insert window and progress rows in the caller's job-open transaction.
     pub async fn insert_file_window_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         job_id: JobId,
         max_in_flight_files: u32,
         progress: &[NewFileProgress],
@@ -179,7 +182,7 @@ impl SqliteWorkflowProgressRepo {
         )?)
         .bind(i64::from(max_in_flight_files))
         .bind(&timestamp)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("workflow file window insert", error))?;
         for input in progress {
@@ -196,7 +199,7 @@ impl SqliteWorkflowProgressRepo {
             .bind(i64::from(input.input_ordinal))
             .bind(input.admission_tier.as_i64())
             .bind(i64::from(input.next_phase_ordinal))
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("workflow file progress insert", error))?;
         }
@@ -206,7 +209,7 @@ impl SqliteWorkflowProgressRepo {
     /// Project already-completed branches as terminal in a newly opened resume job.
     pub async fn mark_file_progress_terminal_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         job_id: JobId,
         branches: &[String],
         now: OffsetDateTime,
@@ -225,7 +228,7 @@ impl SqliteWorkflowProgressRepo {
                 concat!(module_path!(), ": ", stringify!(job_id.0)),
             )?)
             .bind(branch_id)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("resume terminal progress projection", error)
@@ -274,7 +277,7 @@ impl SqliteWorkflowProgressRepo {
                 job_id.0,
                 concat!(module_path!(), ": ", stringify!(job_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("file admission", error))?;
         if row.is_none() {
@@ -287,7 +290,7 @@ impl SqliteWorkflowProgressRepo {
                 job_id.0,
                 concat!(module_path!(), ": ", stringify!(job_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("file window existence", error))?;
             match state.as_deref() {
@@ -359,7 +362,7 @@ impl SqliteWorkflowProgressRepo {
             "workflow_progress: upsert_file_phase_summary_and_advance",
         )
         .await?;
-        let summary_repo = SqliteWorkflowSummaryRepo::new(self.pool.clone());
+        let summary_repo = SqliteWorkflowSummaryRepo::new(self.pool.clone().into());
         let row = summary_repo
             .upsert_file_phase_summary_in_tx(&mut tx, input, now)
             .await?;
@@ -372,7 +375,7 @@ impl SqliteWorkflowProgressRepo {
         )
         .await?;
         if !advanced {
-            let progress = fetch_file_progress(&mut **tx, row.job_id, &row.branch_id)
+            let progress = fetch_file_progress(tx.raw_conn(), row.job_id, &row.branch_id)
                 .await?
                 .ok_or_else(|| {
                     VoomError::NotFound(format!("file progress {}/{}", row.job_id, row.branch_id))
@@ -617,7 +620,7 @@ impl SqliteWorkflowProgressRepo {
 }
 
 async fn advance_file_progress_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     job_id: JobId,
     branch_id: &str,
     expected_phase_ordinal: u32,
@@ -635,7 +638,7 @@ async fn advance_file_progress_in_tx(
     )?)
     .bind(branch_id)
     .bind(i64::from(expected_phase_ordinal))
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("file progress advance", error))?;
     Ok(result.rows_affected() == 1)

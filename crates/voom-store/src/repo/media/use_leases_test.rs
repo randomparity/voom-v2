@@ -12,7 +12,7 @@ use crate::test_support::{T0, fresh_initialized_pool_at};
 async fn pool_with_asset() -> (SqlitePool, TempDatabase, FileAssetId) {
     let tmp = TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let asset = SqliteIdentityRepo::new(pool.clone())
+    let asset = SqliteIdentityRepo::new(pool.clone().into())
         .create_file_asset(T0)
         .await
         .unwrap();
@@ -22,14 +22,14 @@ async fn pool_with_asset() -> (SqlitePool, TempDatabase, FileAssetId) {
 #[tokio::test]
 async fn get_returns_none_for_unknown_id() {
     let (pool, _tmp, _asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     assert!(repo.get(UseLeaseId(99999)).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn list_for_scope_returns_empty_on_clean_db() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let listed = repo.list_for_scope(LeaseScope::Asset(asset)).await.unwrap();
     assert!(listed.is_empty());
 }
@@ -39,7 +39,7 @@ async fn list_for_scope_returns_empty_on_clean_db() {
 #[tokio::test]
 async fn acquire_ttl_bound_persists_expires_at() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -62,7 +62,7 @@ async fn acquire_ttl_bound_persists_expires_at() {
 #[tokio::test]
 async fn acquire_manual_lock_has_no_expires_at() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -82,7 +82,7 @@ async fn acquire_manual_lock_has_no_expires_at() {
 #[tokio::test]
 async fn acquire_ttl_bound_with_no_ttl_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     // `Playback` is a TTL-bound kind; passing `ttl: None` is a contract
     // violation surfaced as Config (callers picked the wrong combination).
     let err = repo
@@ -103,7 +103,7 @@ async fn acquire_ttl_bound_with_no_ttl_is_rejected() {
 #[tokio::test]
 async fn acquire_validates_ttl_before_scope_lookup() {
     let (pool, _tmp, _real_asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool.clone());
+    let repo = SqliteUseLeaseRepo::new(pool.clone().into());
     let err = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -127,7 +127,7 @@ async fn acquire_validates_ttl_before_scope_lookup() {
 #[tokio::test]
 async fn acquire_manual_lock_with_ttl_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let err = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -146,7 +146,7 @@ async fn acquire_manual_lock_with_ttl_is_rejected() {
 #[tokio::test]
 async fn acquire_zero_or_negative_ttl_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     for ttl in [Duration::ZERO, Duration::seconds(-1)] {
         let err = repo
             .acquire(NewUseLease {
@@ -170,7 +170,7 @@ async fn acquire_zero_or_negative_ttl_is_rejected() {
 #[tokio::test]
 async fn acquire_against_unknown_asset_is_not_found() {
     let (pool, _tmp, _real_asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let err = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -199,7 +199,7 @@ async fn acquire_against_retired_asset_is_conflict() {
         .execute(&pool)
         .await
         .unwrap();
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let err = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -235,7 +235,7 @@ fn playback_lease(asset: FileAssetId, ttl: Duration) -> NewUseLease {
 #[tokio::test]
 async fn acquire_with_unrepresentable_expiry_errors_without_writing() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool.clone());
+    let repo = SqliteUseLeaseRepo::new(pool.clone().into());
 
     let error = repo
         .acquire(playback_lease(
@@ -256,7 +256,7 @@ async fn acquire_with_unrepresentable_expiry_errors_without_writing() {
 #[tokio::test]
 async fn acquire_with_expiry_at_latest_instant_succeeds() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
 
     let lease = repo
         .acquire(playback_lease(asset, latest_instant() - T0))
@@ -271,7 +271,7 @@ async fn acquire_with_expiry_at_latest_instant_succeeds() {
 #[tokio::test]
 async fn heartbeat_with_unrepresentable_expiry_errors_without_writing() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(playback_lease(asset, Duration::seconds(60)))
         .await
@@ -292,7 +292,7 @@ async fn heartbeat_with_unrepresentable_expiry_errors_without_writing() {
 #[tokio::test]
 async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(playback_lease(asset, Duration::seconds(60)))
         .await
@@ -311,7 +311,7 @@ async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
 #[tokio::test]
 async fn heartbeat_extends_expires_at_by_original_ttl() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -339,7 +339,7 @@ async fn heartbeat_twice_does_not_inflate_ttl() {
     // The anchor must be `last_heartbeat_at` once set, falling back to
     // `acquired_at` only on the first heartbeat.
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -370,7 +370,7 @@ async fn heartbeat_twice_does_not_inflate_ttl() {
 #[tokio::test]
 async fn heartbeat_against_manual_lock_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -393,7 +393,7 @@ async fn heartbeat_against_manual_lock_is_rejected() {
 #[tokio::test]
 async fn heartbeat_against_terminal_lease_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -423,7 +423,7 @@ async fn heartbeat_against_terminal_lease_is_rejected() {
 #[tokio::test]
 async fn heartbeat_against_unknown_id_is_not_found() {
     let (pool, _tmp, _asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let err = repo.heartbeat(UseLeaseId(99_999), T0).await.unwrap_err();
     assert!(matches!(err, VoomError::NotFound(_)), "got {err:?}");
 }
@@ -433,7 +433,7 @@ async fn heartbeat_against_unknown_id_is_not_found() {
 #[tokio::test]
 async fn release_with_released_marks_terminal() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -465,7 +465,7 @@ async fn release_with_released_marks_terminal() {
 #[tokio::test]
 async fn release_with_superseded_marks_terminal() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -495,7 +495,7 @@ async fn release_with_superseded_marks_terminal() {
 #[tokio::test]
 async fn release_with_expired_reason_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -522,7 +522,7 @@ async fn release_with_expired_reason_is_rejected() {
 #[tokio::test]
 async fn release_with_force_released_or_issuer_lost_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -550,7 +550,7 @@ async fn release_with_force_released_or_issuer_lost_is_rejected() {
 #[tokio::test]
 async fn release_against_already_released_is_conflict() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -586,7 +586,7 @@ async fn release_against_already_released_is_conflict() {
 #[tokio::test]
 async fn force_release_marks_terminal_with_force_released() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -613,7 +613,7 @@ async fn force_release_marks_terminal_with_force_released() {
 #[tokio::test]
 async fn force_release_accepts_manual_locks_too() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -639,7 +639,7 @@ async fn force_release_accepts_manual_locks_too() {
 #[tokio::test]
 async fn force_release_against_terminal_is_conflict() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -671,7 +671,7 @@ async fn force_release_against_terminal_is_conflict() {
 #[tokio::test]
 async fn expire_due_transitions_overdue_leases() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let a = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -708,7 +708,7 @@ async fn expire_due_transitions_overdue_leases() {
 #[tokio::test]
 async fn expire_due_skips_manual_locks() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let _m = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -728,7 +728,7 @@ async fn expire_due_skips_manual_locks() {
 #[tokio::test]
 async fn expire_due_on_clean_db_is_empty() {
     let (pool, _tmp, _asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let report = repo.expire_due(T0 + Duration::hours(1)).await.unwrap();
     assert!(report.expired.is_empty());
 }
@@ -738,7 +738,7 @@ async fn expire_due_on_clean_db_is_empty() {
 #[tokio::test]
 async fn recover_stale_issuer_on_manual_lock_marks_issuer_lost() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -762,7 +762,7 @@ async fn recover_stale_issuer_on_manual_lock_marks_issuer_lost() {
 #[tokio::test]
 async fn recover_stale_issuer_on_ttl_lease_is_rejected() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -785,7 +785,7 @@ async fn recover_stale_issuer_on_ttl_lease_is_rejected() {
 #[tokio::test]
 async fn recover_stale_issuer_against_terminal_is_conflict() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let l = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -855,7 +855,7 @@ async fn reanchor_on_move_updates_all_live_leases() {
     let loc_old = FileLocationId(u64::try_from(loc_old).unwrap());
     let loc_new = FileLocationId(u64::try_from(loc_new).unwrap());
 
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     // Two leases on the old location: one TTL-bound blocking, one manual advisory.
     let a = repo
         .acquire(NewUseLease {
@@ -947,7 +947,7 @@ async fn reanchor_skips_terminal_leases() {
     let loc_old = FileLocationId(u64::try_from(loc_old).unwrap());
     let loc_new = FileLocationId(u64::try_from(loc_new).unwrap());
 
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -1017,7 +1017,7 @@ async fn reanchor_on_move_with_no_matching_leases_is_empty() {
     .await
     .unwrap()
     .last_insert_rowid();
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let report = repo
         .reanchor_on_move(
             FileLocationId(u64::try_from(loc_old).unwrap()),
@@ -1067,7 +1067,7 @@ async fn reanchor_on_move_with_same_location_is_noop() {
     .last_insert_rowid();
     let loc = FileLocationId(u64::try_from(loc).unwrap());
 
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     let lease = repo
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -1098,7 +1098,7 @@ async fn reanchor_on_move_with_same_location_is_noop() {
 #[tokio::test]
 async fn list_live_manual_locks_returns_only_live_manual_locks() {
     let (pool, _tmp, asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
 
     // A live manual lock — must be listed.
     let manual = repo
@@ -1153,6 +1153,6 @@ async fn list_live_manual_locks_returns_only_live_manual_locks() {
 #[tokio::test]
 async fn list_live_manual_locks_is_empty_on_clean_db() {
     let (pool, _tmp, _asset) = pool_with_asset().await;
-    let repo = SqliteUseLeaseRepo::new(pool);
+    let repo = SqliteUseLeaseRepo::new(pool.into());
     assert!(repo.list_live_manual_locks().await.unwrap().is_empty());
 }

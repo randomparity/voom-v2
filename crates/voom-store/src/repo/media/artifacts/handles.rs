@@ -5,6 +5,7 @@ use super::{
     OffsetDateTime, SqliteArtifactRepo, VoomError, checked_sqlite_id,
 };
 use crate::StorePool;
+use crate::StoreTx;
 use sqlx::Row;
 
 use super::super::common::{
@@ -15,7 +16,7 @@ use crate::tx::{begin_read_only, begin_write_first};
 impl SqliteArtifactRepo {
     pub async fn create_handle_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactHandle,
     ) -> Result<ArtifactHandle, VoomError> {
         let access = serialize_json(
@@ -47,7 +48,7 @@ impl SqliteArtifactRepo {
                 .transpose()?,
         )
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_handles insert", e))?;
         Ok(ArtifactHandle {
@@ -82,7 +83,7 @@ impl SqliteArtifactRepo {
 
     pub async fn record_location_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactLocation,
     ) -> Result<ArtifactLocation, VoomError> {
         let ts = iso8601(input.observed_at)?;
@@ -97,7 +98,7 @@ impl SqliteArtifactRepo {
         .bind(input.kind.as_str())
         .bind(&input.value)
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_locations insert", e))?;
         Ok(ArtifactLocation {
@@ -131,7 +132,7 @@ impl SqliteArtifactRepo {
 
     pub async fn retire_location_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         location_id: ArtifactLocationId,
         now: OffsetDateTime,
     ) -> Result<ArtifactHandleId, VoomError> {
@@ -145,7 +146,7 @@ impl SqliteArtifactRepo {
             location_id.0,
             concat!(module_path!(), ": ", stringify!(location_id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_locations retire", e))?;
         if res.rows_affected() == 0 {
@@ -162,7 +163,7 @@ impl SqliteArtifactRepo {
                     location_id.0,
                     concat!(module_path!(), ": ", stringify!(location_id.0)),
                 )?)
-                .fetch_one(&mut **tx)
+                .fetch_one(tx.raw_conn())
                 .await
                 .map_err(|e| VoomError::database_context("artifact_locations handle lookup", e))?;
         Ok(ArtifactHandleId(u64_from_i64(
@@ -192,7 +193,7 @@ impl SqliteArtifactRepo {
 
     pub async fn record_lineage_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactLineage,
     ) -> Result<ArtifactLineage, VoomError> {
         let ts = iso8601(input.recorded_at)?;
@@ -211,7 +212,7 @@ impl SqliteArtifactRepo {
         )?)
         .bind(&input.operation)
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_lineage insert", e))?;
         Ok(ArtifactLineage {
@@ -352,7 +353,7 @@ impl SqliteArtifactRepo {
     /// Return complete expected artifact facts in the caller's transaction.
     pub async fn require_expected_facts_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         handle_id: ArtifactHandleId,
     ) -> Result<ArtifactExpectedFacts, VoomError> {
         type ExpectedFactsRow = (Option<i64>, Option<i64>, Option<i64>, Option<String>);
@@ -363,7 +364,7 @@ impl SqliteArtifactRepo {
              FROM artifact_handles WHERE id = ?",
         )
         .bind(checked_sqlite_id(handle_id.0, "artifact handle id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("artifact_handles expected facts", error))?;
         let Some((source_file_version_id, source_file_location_id, size_bytes, checksum)) = row
@@ -414,7 +415,7 @@ impl SqliteArtifactRepo {
     /// Return the sole live location of `kind`, conflicting on ambiguity.
     pub async fn live_location_of_kind_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         handle_id: ArtifactHandleId,
         kind: ArtifactLocationKind,
     ) -> Result<Option<LiveArtifactLocation>, VoomError> {
@@ -425,7 +426,7 @@ impl SqliteArtifactRepo {
         )
         .bind(checked_sqlite_id(handle_id.0, "artifact handle id")?)
         .bind(kind.as_str())
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("artifact_locations live kind", error))?;
         match rows.as_slice() {
@@ -447,7 +448,7 @@ impl SqliteArtifactRepo {
     /// Require one selected location to retain its exact live identity.
     pub async fn require_live_location_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         handle_id: ArtifactHandleId,
         location_id: ArtifactLocationId,
         kind: ArtifactLocationKind,
@@ -458,7 +459,7 @@ impl SqliteArtifactRepo {
              FROM artifact_locations WHERE id = ?",
         )
         .bind(checked_sqlite_id(location_id.0, "artifact location id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("artifact_locations require live", error))?;
         let Some((owner_id, stored_kind, stored_value, retired_at)) = selected else {

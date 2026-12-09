@@ -1,7 +1,6 @@
 //! Remote lease completion: success path and complete-evidence validation.
 
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use voom_core::{FailureClass, NodeId, VoomError, WorkerId};
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
@@ -156,7 +155,7 @@ impl ControlPlane {
 
     async fn remote_complete_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteCompleteInput,
     ) -> Result<RemoteCompletePrepared, VoomError> {
         let worker = self
@@ -186,7 +185,7 @@ impl ControlPlane {
 
     async fn remote_complete_mutation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteCompleteInput,
         route_key: &str,
         prepared: RemoteCompletePrepared,
@@ -226,7 +225,7 @@ impl ControlPlane {
 
     pub(crate) async fn complete_remote_ok_in_tx<T>(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         route_key: &str,
         worker_id: Option<WorkerId>,
@@ -254,7 +253,7 @@ impl ControlPlane {
 
     pub(crate) async fn complete_remote_error_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         route_key: &str,
         worker_id: Option<WorkerId>,

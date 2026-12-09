@@ -1,3 +1,4 @@
+use crate::StorePool;
 use sqlx::SqlitePool;
 use voom_core::VoomError;
 
@@ -10,8 +11,10 @@ pub struct SqliteSchemaMetaRepo {
 
 impl SqliteSchemaMetaRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

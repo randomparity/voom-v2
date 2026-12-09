@@ -285,7 +285,7 @@ pub(super) struct ReceiptlessScope {
 /// `intent` (ADR 0139). Missing rows and contradictions are database errors.
 pub(super) async fn read_receiptless_scope_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
 ) -> Result<ReceiptlessScope, VoomError> {
     let record = cp
@@ -321,7 +321,7 @@ pub(super) async fn read_receiptless_scope_in_tx(
 /// live at the intent's pinned epoch, in the caller's transaction.
 pub(super) async fn settle_receiptless_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
     failure: ArtifactCommitFailure,
@@ -413,7 +413,7 @@ fn validate_abort_staging(
 }
 
 pub(super) async fn guard_retired_staging_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     prepared_address: &(voom_core::StorageRootId, voom_core::ProviderRelativeLocator),
 ) -> Result<(), VoomError> {
@@ -605,7 +605,7 @@ pub(super) fn extraction_group_conflict(
 
 async fn mark_extraction_recovery_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation_id: u64,
     claim: &voom_store::repo::media::audio_extract_operations::NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
@@ -639,7 +639,7 @@ async fn mark_extraction_recovery_in_tx(
 
 async fn read_extraction_members_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationRecord,
 ) -> Result<Vec<(ArtifactCommitIntent, ArtifactCommitRecord)>, VoomError> {
     let mut members = Vec::with_capacity(operation.outputs.len());

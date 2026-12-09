@@ -131,6 +131,17 @@ impl<'a> StoreTx<'a> {
         StoreConn(&mut self.0)
     }
 
+    /// Wrap a raw transaction opened on a caller-chosen connection (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
+    pub(crate) fn from_raw(tx: Transaction<'a, Sqlite>) -> Self {
+        Self(tx)
+    }
+
+    /// Borrow the raw connection for repository implementations inside this crate.
+    pub(crate) fn raw_conn(&mut self) -> &mut SqliteConnection {
+        &mut self.0
+    }
+
     /// Unwrap into the raw transaction.
     ///
     /// # Transitional

@@ -8,6 +8,7 @@
 //! Unwired today: nothing in the running system consumes these records. They are
 //! retained for the daemon (#1026), which is their consumer (ADR 0028).
 
+use crate::StorePool;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -96,8 +97,10 @@ pub struct SqliteSchedulingPolicyRepo {
 
 impl SqliteSchedulingPolicyRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

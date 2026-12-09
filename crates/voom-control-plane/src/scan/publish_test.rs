@@ -20,7 +20,9 @@ async fn publish(
     session: ScanSessionId,
 ) -> Result<PublicationSummary, VoomError> {
     stage_session(cp, session, u64::try_from(observations.len()).unwrap_or(1)).await;
-    let mut tx = cp.pool.begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(&cp.pool)
+        .await
+        .unwrap();
     // The publication input loader reads persisted rows, so stage them first.
     for observation in &observations {
         insert_observation(cp, session, observation).await;

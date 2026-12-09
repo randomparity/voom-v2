@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 #[tokio::test]
 async fn create_handle_returns_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let h = repo.create_handle(sample_new_handle()).await.unwrap();
     assert!(h.id.0 > 0);
 }
@@ -18,7 +18,7 @@ async fn create_handle_returns_id() {
 #[tokio::test]
 async fn list_handle_ids_pages_newest_first_by_exclusive_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
     let first = repo.create_handle(sample_new_handle()).await.unwrap();
     let second = repo.create_handle(sample_new_handle()).await.unwrap();
     let third = repo.create_handle(sample_new_handle()).await.unwrap();
@@ -36,7 +36,7 @@ async fn list_handle_ids_pages_newest_first_by_exclusive_id() {
 #[tokio::test]
 async fn handle_facts_preserves_optional_inspection_values() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
     let mut input = sample_new_handle();
     input.size_bytes = None;
     input.checksum = None;
@@ -57,7 +57,7 @@ async fn handle_facts_preserves_optional_inspection_values() {
 #[tokio::test]
 async fn handle_facts_rejects_negative_persisted_source_version_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let mut connection = pool.acquire().await.unwrap();
     sqlx::query("PRAGMA foreign_keys = OFF")
@@ -84,7 +84,7 @@ async fn handle_facts_rejects_negative_persisted_source_version_id() {
 #[tokio::test]
 async fn require_expected_facts_returns_typed_values_inside_and_outside_transaction() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let (source_version_id, _) = source_version_and_location(&pool).await;
     let handle = create_staged_handle(&repo, source_version_id).await;
     let expected = ArtifactExpectedFacts {
@@ -98,7 +98,7 @@ async fn require_expected_facts_returns_typed_values_inside_and_outside_transact
         repo.require_expected_facts(handle.id).await.unwrap(),
         expected
     );
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert_eq!(
         repo.require_expected_facts_in_tx(&mut tx, handle.id)
             .await
@@ -111,7 +111,7 @@ async fn require_expected_facts_returns_typed_values_inside_and_outside_transact
 #[tokio::test]
 async fn require_expected_facts_rejects_missing_size_and_checksum_with_context() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
     for (size_bytes, checksum, missing_field) in [
         (None, Some("abc".to_owned()), "size_bytes"),
         (Some(1024), None, "checksum"),
@@ -133,7 +133,7 @@ async fn require_expected_facts_rejects_missing_size_and_checksum_with_context()
 #[tokio::test]
 async fn require_expected_facts_rejects_negative_persisted_size_as_database_error() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     sqlx::query("UPDATE artifact_handles SET size_bytes = -1 WHERE id = ?")
         .bind(i64::try_from(handle.id.0).unwrap())
@@ -150,7 +150,7 @@ async fn require_expected_facts_rejects_negative_persisted_size_as_database_erro
 #[tokio::test]
 async fn get_handle_rejects_unknown_persisted_access_mode() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     sqlx::query(
         "UPDATE artifact_handles SET allowed_access_modes = '[\"read\",\"future_mode\"]' \
@@ -170,7 +170,7 @@ async fn get_handle_rejects_unknown_persisted_access_mode() {
 #[tokio::test]
 async fn get_handle_rejects_malformed_persisted_access_modes() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let handle_id = i64::try_from(handle.id.0).unwrap();
     with_check_constraints_disabled(&pool, move |connection| {
@@ -196,7 +196,7 @@ async fn get_handle_rejects_malformed_persisted_access_modes() {
 #[tokio::test]
 async fn list_locations_rejects_unknown_persisted_kind() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
         .record_location(NewArtifactLocation {
@@ -229,7 +229,7 @@ async fn list_locations_rejects_unknown_persisted_kind() {
 #[tokio::test]
 async fn require_expected_facts_rejects_negative_size_before_missing_checksum() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     sqlx::query("UPDATE artifact_handles SET size_bytes = -1, checksum = NULL WHERE id = ?")
         .bind(i64::try_from(handle.id.0).unwrap())
@@ -246,7 +246,7 @@ async fn require_expected_facts_rejects_negative_size_before_missing_checksum() 
 #[tokio::test]
 async fn live_location_of_kind_selects_the_exact_single_live_location() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
         .record_location(NewArtifactLocation {
@@ -257,7 +257,7 @@ async fn live_location_of_kind_selects_the_exact_single_live_location() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     assert_eq!(
         repo.live_location_of_kind_in_tx(&mut tx, handle.id, ArtifactLocationKind::Staging)
@@ -275,7 +275,7 @@ async fn live_location_of_kind_selects_the_exact_single_live_location() {
 #[tokio::test]
 async fn live_location_of_kind_conflicts_when_multiple_locations_are_live() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     for value in ["/staging/first.mkv", "/staging/second.mkv"] {
         repo.record_location(NewArtifactLocation {
@@ -287,7 +287,7 @@ async fn live_location_of_kind_conflicts_when_multiple_locations_are_live() {
         .await
         .unwrap();
     }
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let error = repo
         .live_location_of_kind_in_tx(&mut tx, handle.id, ArtifactLocationKind::Staging)
@@ -302,7 +302,7 @@ async fn live_location_of_kind_conflicts_when_multiple_locations_are_live() {
 #[tokio::test]
 async fn require_live_location_rejects_retired_or_replaced_rows() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let old = repo
         .record_location(NewArtifactLocation {
@@ -324,7 +324,7 @@ async fn require_live_location_rejects_retired_or_replaced_rows() {
     })
     .await
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let error = repo
         .require_live_location_in_tx(
@@ -344,7 +344,7 @@ async fn require_live_location_rejects_retired_or_replaced_rows() {
 #[tokio::test]
 async fn require_live_location_rejects_wrong_owner_kind_and_value() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let other = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
@@ -356,7 +356,7 @@ async fn require_live_location_rejects_wrong_owner_kind_and_value() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     for (owner, kind, value) in [
         (
@@ -388,7 +388,7 @@ async fn require_live_location_rejects_wrong_owner_kind_and_value() {
 async fn create_staged_handle_links_to_source_file_version() {
     let (pool, _tmp) = pool().await;
     let (source_version_id, _source_location_id) = source_version_and_location(&pool).await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
 
     let mut input = sample_new_handle();
     input.file_version_id = Some(source_version_id);
@@ -406,7 +406,7 @@ async fn create_staged_handle_links_to_source_file_version() {
 #[tokio::test]
 async fn record_location_attaches_to_handle() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let h = repo.create_handle(sample_new_handle()).await.unwrap();
     let loc = repo
         .record_location(NewArtifactLocation {
@@ -425,7 +425,7 @@ async fn record_location_attaches_to_handle() {
 #[tokio::test]
 async fn retire_location_sets_retired_at() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let h = repo.create_handle(sample_new_handle()).await.unwrap();
     let loc = repo
         .record_location(NewArtifactLocation {
@@ -449,7 +449,7 @@ async fn retire_location_sets_retired_at() {
 #[tokio::test]
 async fn record_lineage_links_two_handles() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let parent = repo.create_handle(sample_new_handle()).await.unwrap();
     let child = repo.create_handle(sample_new_handle()).await.unwrap();
     let edge = repo
@@ -467,7 +467,7 @@ async fn record_lineage_links_two_handles() {
 #[tokio::test]
 async fn record_lineage_rejects_self_edge() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let h = repo.create_handle(sample_new_handle()).await.unwrap();
     let err = repo
         .record_lineage(NewArtifactLineage {

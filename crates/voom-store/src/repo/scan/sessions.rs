@@ -1,6 +1,7 @@
 use crate::StorePool;
+use crate::StoreTx;
 use serde::{Deserialize, Serialize};
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{
     FileLocationId, NodeId, NodeIncarnationId, ProviderRelativeLocator, ScanObservationEvidence,
@@ -23,8 +24,10 @@ pub struct SqliteScanSessionRepo {
 
 impl SqliteScanSessionRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     pub async fn get(&self, id: ScanSessionId) -> Result<Option<ScanSession>, VoomError> {
@@ -80,7 +83,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn insert_requested_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewScanSession,
     ) -> Result<ScanSession, VoomError> {
         validate_new_session(&input)?;
@@ -101,7 +104,7 @@ impl SqliteScanSessionRepo {
         .bind(i64::from(input.idle_timeout_seconds))
         .bind(iso8601(input.progress_deadline_at)?)
         .bind(iso8601(input.requested_at)?)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await;
         match row {
             Ok(row) => row_to_scan_session(&row),
@@ -134,12 +137,12 @@ impl SqliteScanSessionRepo {
 
     pub async fn get_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ScanSessionId,
     ) -> Result<Option<ScanSession>, VoomError> {
         let row = sqlx::query(SELECT_SCAN_SESSION_COLS)
             .bind(i64_from_u64(id.0, "scan_sessions.id")?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("scan_sessions get in transaction", error)
@@ -149,12 +152,12 @@ impl SqliteScanSessionRepo {
 
     async fn mutation_session_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ScanSessionId,
     ) -> Result<Option<ScanSession>, VoomError> {
         let row = sqlx::query(MUTATION_SELECT_SCAN_SESSION)
             .bind(i64_from_u64(id.0, "scan_sessions.id")?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("scan session mutation read", error))?;
         row.as_ref().map(row_to_mutation_session).transpose()
@@ -162,7 +165,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn active_for_root_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         storage_root_id: StorageRootId,
     ) -> Result<Option<ScanSession>, VoomError> {
         let row = sqlx::query(&format!(
@@ -173,7 +176,7 @@ impl SqliteScanSessionRepo {
             storage_root_id.0,
             "scan_sessions.storage_root_id",
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions active root", error))?;
         row.as_ref().map(row_to_scan_session).transpose()
@@ -181,7 +184,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn stale_expired_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         now: OffsetDateTime,
     ) -> Result<Vec<ScanSession>, VoomError> {
         let active_rows = sqlx::query(&format!(
@@ -190,7 +193,7 @@ impl SqliteScanSessionRepo {
                ON incarnation.incarnation_id = session.owner_incarnation_id \
              WHERE session.status IN ('requested', 'running') ORDER BY session.id ASC"
         ))
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions active expiry", error))?;
         let active = active_rows
@@ -217,7 +220,7 @@ impl SqliteScanSessionRepo {
         ))
         .bind(&now)
         .bind(expired_ids)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions stale expired", error))?
         .iter()
@@ -235,7 +238,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn stale_running_for_incarnation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         incarnation_id: NodeIncarnationId,
         reason: ScanTerminalReason,
         now: OffsetDateTime,
@@ -246,7 +249,7 @@ impl SqliteScanSessionRepo {
                ON incarnation.incarnation_id = session.owner_incarnation_id \
              WHERE session.status = 'running' ORDER BY session.id ASC"
         ))
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions running incarnation", error))?;
         let running = rows
@@ -271,7 +274,7 @@ impl SqliteScanSessionRepo {
         .bind(iso8601(now)?)
         .bind(reason.as_str())
         .bind(session_ids)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions stale incarnation", error))?
         .iter()
@@ -289,7 +292,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn start_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ScanSessionId,
         incarnation_id: NodeIncarnationId,
         deadline: OffsetDateTime,
@@ -313,7 +316,7 @@ impl SqliteScanSessionRepo {
             session.storage_root_id.0,
             "file_locations.storage_root_id",
         )?)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions start high watermark", error))?
         .try_get::<Option<i64>, _>("id")
@@ -334,7 +337,7 @@ impl SqliteScanSessionRepo {
         .bind(iso8601(deadline)?)
         .bind(iso8601(now)?)
         .bind(i64_from_u64(id.0, "scan_sessions.id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan_sessions start", error))?;
         row.as_ref()
@@ -345,7 +348,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn accepted_batch_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewScanObservationBatch,
     ) -> Result<ScanBatchOutcome, VoomError> {
         let input = PreparedBatch::new(input)?;
@@ -405,7 +408,7 @@ impl SqliteScanSessionRepo {
         let next_sequence_i64 = i64_from_u64(next_sequence, "scan_sessions.next_sequence")?;
         let batch_count_i64 = i64_from_u64(batch_count, "scan_sessions.batch_count")?;
         sqlx::query("SAVEPOINT scan_batch_accept")
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("begin scan batch savepoint", error))?;
         let persisted = persist_new_batch_in_tx(
@@ -432,7 +435,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn terminalize_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ScanSessionId,
         status: ScanSessionStatus,
         reason: ScanTerminalReason,
@@ -471,7 +474,7 @@ impl SqliteScanSessionRepo {
         .bind(reason.as_str())
         .bind(iso8601(now)?)
         .bind(i64_from_u64(id.0, "scan_sessions.id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan session terminalize", error))?;
         row.as_ref()
@@ -484,7 +487,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn complete_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: CompleteScanSessionInput,
     ) -> Result<ScanCompletionRecord, VoomError> {
         let session = completion_session_in_tx(tx, &input).await?;
@@ -524,7 +527,7 @@ impl SqliteScanSessionRepo {
     /// carry their strict evidence payload, decoded and validated here so the
     /// control plane never trusts raw persisted JSON.
     pub async fn session_observations_in_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         scan_session_id: ScanSessionId,
     ) -> Result<Vec<ScanObservation>, VoomError> {
         let session_id = i64_from_u64(scan_session_id.0, "scan session ID")?;
@@ -539,7 +542,7 @@ impl SqliteScanSessionRepo {
                 .bind(after_sequence)
                 .bind(after_ordinal)
                 .bind(COMPLETION_LEDGER_PAGE_SIZE)
-                .fetch_all(&mut **tx)
+                .fetch_all(tx.raw_conn())
                 .await
                 .map_err(|error| {
                     VoomError::database_context("scan session observation page", error)
@@ -622,7 +625,7 @@ impl SqliteScanSessionRepo {
 
     pub async fn reconciliation_page_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         query: ScanReconciliationQuery,
     ) -> Result<ScanReconciliationPage, VoomError> {
         let limit = checked_page_limit(query.limit, "scan reconciliation")?;
@@ -656,7 +659,7 @@ impl SqliteScanSessionRepo {
 
     async fn validate_reconciliation_integrity_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         session: &ScanSession,
     ) -> Result<(), VoomError> {
         let session_id = i64_from_u64(session.id.0, "file_locations.retired_by_scan_session_id")?;
@@ -672,7 +675,7 @@ impl SqliteScanSessionRepo {
 
     async fn reject_invalid_reconciliation_locations_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         session: &ScanSession,
         session_id: i64,
     ) -> Result<(), VoomError> {
@@ -696,7 +699,7 @@ impl SqliteScanSessionRepo {
             .bind(high_watermark)
             .bind(high_watermark)
             .bind(session_id)
-            .fetch_one(&mut **tx)
+            .fetch_one(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("scan reconciliation integrity", error))?;
         if invalid != 0 {
@@ -710,7 +713,7 @@ impl SqliteScanSessionRepo {
 
     async fn reconciliation_page_rows_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         query: &ScanReconciliationQuery,
         fetch_limit: i64,
     ) -> Result<Vec<sqlx::sqlite::SqliteRow>, VoomError> {
@@ -723,13 +726,13 @@ impl SqliteScanSessionRepo {
                 .bind(session_id)
                 .bind(i64_from_u64(after_id.0, "file_locations.id")?)
                 .bind(fetch_limit)
-                .fetch_all(&mut **tx)
+                .fetch_all(tx.raw_conn())
                 .await
         } else {
             sqlx::query(RECONCILIATION_PAGE_FIRST_SQL)
                 .bind(session_id)
                 .bind(fetch_limit)
-                .fetch_all(&mut **tx)
+                .fetch_all(tx.raw_conn())
                 .await
         };
         rows.map_err(|error| VoomError::database_context("scan reconciliation page", error))
@@ -737,7 +740,7 @@ impl SqliteScanSessionRepo {
 }
 
 async fn validate_incarnation_owner_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     incarnation_id: NodeIncarnationId,
     owner_node_id: NodeId,
 ) -> Result<(), VoomError> {
@@ -747,7 +750,7 @@ async fn validate_incarnation_owner_in_tx(
     )
     .bind(incarnation_id.to_string())
     .bind(i64_from_u64(owner_node_id.0, "node_incarnations.node_id")?)
-    .fetch_one(&mut **tx)
+    .fetch_one(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("scan start incarnation owner", error))?;
     if valid != 1 {
@@ -1010,12 +1013,12 @@ const COMPLETION_OBSERVATION_DISTRIBUTION_SQL: &str = "SELECT (EXISTS( \
 const COMPLETION_COMMIT_LOCK_PREFIX: &str = "transient scan completion commit lock: ";
 
 async fn completion_session_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &CompleteScanSessionInput,
 ) -> Result<ScanSession, VoomError> {
     let row = sqlx::query(MUTATION_SELECT_SCAN_SESSION)
         .bind(i64_from_u64(input.scan_session_id.0, "scan_sessions.id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan completion session read", error))?;
     let Some(row) = row else {
@@ -1067,7 +1070,7 @@ struct CompletionLedgerSummary {
 }
 
 async fn validate_completion_ledger_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
 ) -> Result<(), VoomError> {
     if session.batch_count != session.next_sequence {
@@ -1097,7 +1100,7 @@ async fn validate_completion_ledger_in_tx(
 }
 
 async fn validate_completion_batches_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
 ) -> Result<CompletionLedgerSummary, VoomError> {
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
@@ -1112,7 +1115,7 @@ async fn validate_completion_batches_in_tx(
             .bind(after_sequence)
             .bind(after_sequence)
             .bind(COMPLETION_LEDGER_PAGE_SIZE)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|error| VoomError::database_context("scan completion batch ledger", error))?;
         if rows.is_empty() {
@@ -1189,13 +1192,13 @@ fn validate_completion_batch_row(
 }
 
 async fn validate_completion_observation_distribution_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
 ) -> Result<(), VoomError> {
     let invalid: i64 = sqlx::query_scalar(COMPLETION_OBSERVATION_DISTRIBUTION_SQL)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("scan completion observation distribution", error)
@@ -1210,7 +1213,7 @@ async fn validate_completion_observation_distribution_in_tx(
 }
 
 async fn validate_completion_observations_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
 ) -> Result<u64, VoomError> {
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
@@ -1225,7 +1228,7 @@ async fn validate_completion_observations_in_tx(
             .bind(after_sequence)
             .bind(after_ordinal)
             .bind(COMPLETION_LEDGER_PAGE_SIZE)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("scan completion observation ledger", error)
@@ -1267,7 +1270,7 @@ fn completion_next_sequence(last_sequence: Option<u64>) -> Result<u64, VoomError
 }
 
 async fn validate_completion_high_watermark_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
 ) -> Result<(), VoomError> {
     let Some(high_watermark_id) = session.location_high_watermark_id else {
@@ -1278,7 +1281,7 @@ async fn validate_completion_high_watermark_in_tx(
             high_watermark_id.0,
             "scan completion high-water location ID",
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| {
             VoomError::database_context("scan completion high-water root binding", error)
@@ -1313,7 +1316,7 @@ async fn validate_completion_high_watermark_in_tx(
 }
 
 async fn completion_candidates_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
 ) -> Result<Vec<FileLocationId>, VoomError> {
     let rows = sqlx::query(COMPLETION_CANDIDATES_SQL)
@@ -1323,7 +1326,7 @@ async fn completion_candidates_in_tx(
         )?)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
         .bind(completion_high_watermark(session)?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan completion candidates", error))?;
     let mut candidates = Vec::with_capacity(rows.len());
@@ -1354,7 +1357,7 @@ fn completion_high_watermark(session: &ScanSession) -> Result<Option<i64>, VoomE
 }
 
 async fn retire_completion_candidates_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
     input: &CompleteScanSessionInput,
     candidate_count: usize,
@@ -1368,7 +1371,7 @@ async fn retire_completion_candidates_in_tx(
         .bind(completion_high_watermark(session)?)
         .bind(iso8601(input.completed_at)?)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("retire scan completion candidates", error))?;
     let expected = u64::try_from(candidate_count)
@@ -1383,7 +1386,7 @@ async fn retire_completion_candidates_in_tx(
 }
 
 async fn mark_completion_succeeded_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
     input: &CompleteScanSessionInput,
     candidate_count: usize,
@@ -1425,7 +1428,7 @@ async fn mark_completion_succeeded_in_tx(
         "scan completion observation count",
     )?)
     .bind(completion_high_watermark(session)?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("mark scan session succeeded", error))?;
     let Some(row) = row else {
@@ -1438,7 +1441,7 @@ async fn mark_completion_succeeded_in_tx(
 }
 
 async fn update_completion_root_pointer_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
     input: &CompleteScanSessionInput,
 ) -> Result<(), VoomError> {
@@ -1459,7 +1462,7 @@ async fn update_completion_root_pointer_in_tx(
         input.expected_owner_node_id.0,
         "scan completion owner node ID",
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("update scan completion root pointer", error))?;
     if result.rows_affected() != 1 {
@@ -1802,7 +1805,7 @@ fn input_i64(value: u64, field: &str) -> Result<i64, VoomError> {
 }
 
 async fn batch_replay_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &PreparedBatch,
 ) -> Result<Option<ScanBatchOutcome>, VoomError> {
     let row = batch_with_predecessor_in_tx(tx, input.session_id, input.sequence_i64).await?;
@@ -1829,7 +1832,7 @@ async fn batch_replay_in_tx(
 }
 
 async fn validate_batch_replay_parent_frontier_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
     outcome: &ScanBatchOutcome,
 ) -> Result<(), VoomError> {
@@ -1879,7 +1882,7 @@ async fn validate_batch_replay_parent_frontier_in_tx(
 }
 
 async fn validate_new_batch_predecessor_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session: &ScanSession,
     sequence: u64,
 ) -> Result<(), VoomError> {
@@ -1916,7 +1919,7 @@ async fn validate_new_batch_predecessor_in_tx(
 }
 
 async fn batch_with_predecessor_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     session_id: i64,
     sequence: i64,
 ) -> Result<Option<sqlx::sqlite::SqliteRow>, VoomError> {
@@ -1933,7 +1936,7 @@ async fn batch_with_predecessor_in_tx(
     )
     .bind(session_id)
     .bind(sequence)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("scan batch predecessor lookup", error))
 }
@@ -1987,7 +1990,7 @@ fn invalid_batch_link(session_id: ScanSessionId, sequence: u64) -> VoomError {
 }
 
 async fn insert_batch_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &PreparedBatch,
     cumulative_count: i64,
 ) -> Result<(), VoomError> {
@@ -2003,14 +2006,14 @@ async fn insert_batch_in_tx(
     .bind(input.observation_count_i64)
     .bind(&input.accepted_at)
     .bind(cumulative_count)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("scan batch insert", error))?;
     Ok(())
 }
 
 async fn persist_new_batch_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &PreparedBatch,
     next_sequence: i64,
     batch_count: i64,
@@ -2036,24 +2039,24 @@ async fn persist_new_batch_in_tx(
     insert_observations_in_tx(tx, input).await
 }
 
-async fn rollback_batch_savepoint(tx: &mut Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn rollback_batch_savepoint(tx: &mut StoreTx<'_>) -> Result<(), VoomError> {
     sqlx::query("ROLLBACK TO scan_batch_accept")
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("rollback scan batch savepoint", error))?;
     release_batch_savepoint(tx).await
 }
 
-async fn release_batch_savepoint(tx: &mut Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn release_batch_savepoint(tx: &mut StoreTx<'_>) -> Result<(), VoomError> {
     sqlx::query("RELEASE scan_batch_accept")
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("release scan batch savepoint", error))?;
     Ok(())
 }
 
 async fn insert_observations_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &PreparedBatch,
 ) -> Result<(), VoomError> {
     for observation in &input.observations {
@@ -2072,7 +2075,7 @@ async fn insert_observations_in_tx(
         .bind(&observation.stability_started_at)
         .bind(&observation.stability_confirmed_at)
         .bind(&observation.evidence_json)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await;
         if let Err(error) = inserted {
             if is_unique_violation(&error) {
@@ -2092,7 +2095,7 @@ async fn insert_observations_in_tx(
 }
 
 async fn update_batch_progress_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &PreparedBatch,
     next_sequence: i64,
     batch_count: i64,
@@ -2111,7 +2114,7 @@ async fn update_batch_progress_in_tx(
     .bind(input.session_id)
     .bind(input.sequence_i64)
     .bind(current_count)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("scan session batch progress", error))
 }

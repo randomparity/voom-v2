@@ -1,6 +1,7 @@
 //! `SqliteJobRepo` — durable journal of operator-initiated work.
 
 use crate::StorePool;
+use crate::StoreTx;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{JobId, VoomError};
@@ -72,8 +73,10 @@ pub struct SqliteJobRepo {
 
 impl SqliteJobRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -82,7 +85,7 @@ impl Repository for SqliteJobRepo {}
 impl SqliteJobRepo {
     pub async fn create_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewJob,
     ) -> Result<Job, VoomError> {
         let created = iso8601(input.created_at)?;
@@ -94,7 +97,7 @@ impl SqliteJobRepo {
         .bind(input.priority)
         .bind(&created)
         .bind(&created)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("jobs insert", e))?;
         Ok(Job {
@@ -139,7 +142,7 @@ impl SqliteJobRepo {
     /// protects observe the same state.
     pub async fn get_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: JobId,
     ) -> Result<Option<Job>, VoomError> {
         let row = sqlx::query(
@@ -150,7 +153,7 @@ impl SqliteJobRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("jobs get_in_tx", e))?;
         row.as_ref().map(row_to_job).transpose()
@@ -203,7 +206,7 @@ impl SqliteJobRepo {
 
     pub async fn succeed_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: JobId,
         now: OffsetDateTime,
     ) -> Result<Job, VoomError> {
@@ -221,7 +224,7 @@ impl SqliteJobRepo {
 
     pub async fn fail_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: JobId,
         now: OffsetDateTime,
     ) -> Result<Job, VoomError> {
@@ -239,7 +242,7 @@ impl SqliteJobRepo {
 
     pub async fn cancel_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: JobId,
         now: OffsetDateTime,
     ) -> Result<Job, VoomError> {
@@ -257,7 +260,7 @@ impl SqliteJobRepo {
 }
 
 async fn transition_open_to(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: JobId,
     next: JobState,
     now: OffsetDateTime,
@@ -273,7 +276,7 @@ async fn transition_open_to(
         id.0,
         concat!(module_path!(), ": ", stringify!(id.0)),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("jobs update", e))?;
     if res.rows_affected() == 0 {
@@ -282,7 +285,7 @@ async fn transition_open_to(
                 id.0,
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("jobs transition state read", e))?;
         let Some(state) = state else {
@@ -304,7 +307,7 @@ async fn transition_open_to(
         id.0,
         concat!(module_path!(), ": ", stringify!(id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("jobs reload", e))?;
     row.as_ref().map(row_to_job).transpose()?.ok_or_else(|| {

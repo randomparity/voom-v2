@@ -43,7 +43,7 @@ async fn dependency_produced_version_and_location(
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let location = identity
         .create_file_location_in_tx(
             &mut tx,
@@ -66,11 +66,11 @@ async fn dependency_produced_version_and_location(
 #[tokio::test]
 async fn policy_target_resolution_creates_then_reuses_active_artifact() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let (version_id, location_id) = source_version_and_location(&pool).await;
     record_media_snapshot(&pool, version_id).await;
 
-    let mut first_tx = pool.begin().await.unwrap();
+    let mut first_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let first = repo
         .resolve_policy_artifact_target_in_tx(
             &mut first_tx,
@@ -83,7 +83,7 @@ async fn policy_target_resolution_creates_then_reuses_active_artifact() {
         .unwrap();
     first_tx.commit().await.unwrap();
 
-    let mut second_tx = pool.begin().await.unwrap();
+    let mut second_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let second = repo
         .resolve_policy_artifact_target_in_tx(
             &mut second_tx,
@@ -122,8 +122,8 @@ async fn policy_target_resolution_creates_then_reuses_active_artifact() {
 #[tokio::test]
 async fn policy_target_resolution_reuses_dependency_committed_handle() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let (source_version_id, _) = source_version_and_location(&pool).await;
     let (version_id, location_id) =
         dependency_produced_version_and_location(&pool, &identity, source_version_id).await;
@@ -143,7 +143,7 @@ async fn policy_target_resolution_reuses_dependency_committed_handle() {
         .await
         .unwrap();
     let worker_id = verification_worker(&pool).await;
-    let mut verification_tx = pool.begin().await.unwrap();
+    let mut verification_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut verification_tx,
@@ -188,7 +188,7 @@ async fn policy_target_resolution_reuses_dependency_committed_handle() {
     .await
     .unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let resolved = repo
         .resolve_policy_artifact_target_in_tx(
             &mut tx,
@@ -213,8 +213,8 @@ async fn policy_target_resolution_reuses_dependency_committed_handle() {
 #[tokio::test]
 async fn policy_target_resolution_rejects_superseded_version() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let (version_id, location_id) = source_version_and_location(&pool).await;
     let asset_id = source_asset_id(&identity, version_id).await;
     identity
@@ -229,7 +229,7 @@ async fn policy_target_resolution_rejects_superseded_version() {
         .await
         .unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .resolve_policy_artifact_target_in_tx(
             &mut tx,
@@ -244,7 +244,7 @@ async fn policy_target_resolution_rejects_superseded_version() {
     assert!(matches!(error, VoomError::Conflict(_)));
     assert!(error.to_string().contains("superseded"));
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_handles")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     assert_eq!(count, 0);
@@ -253,12 +253,12 @@ async fn policy_target_resolution_rejects_superseded_version() {
 #[tokio::test]
 async fn policy_target_resolution_rejects_retired_or_mismatched_location() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let (version_id, location_id) = source_version_and_location(&pool).await;
     let (_, other_location_id) = source_version_and_location(&pool).await;
     record_media_snapshot(&pool, version_id).await;
 
-    let mut mismatched_tx = pool.begin().await.unwrap();
+    let mut mismatched_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let mismatched = repo
         .resolve_policy_artifact_target_in_tx(
             &mut mismatched_tx,
@@ -277,7 +277,7 @@ async fn policy_target_resolution_rejects_retired_or_mismatched_location() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut retired_tx = pool.begin().await.unwrap();
+    let mut retired_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let retired = repo
         .resolve_policy_artifact_target_in_tx(
             &mut retired_tx,
@@ -289,7 +289,7 @@ async fn policy_target_resolution_rejects_retired_or_mismatched_location() {
         .await
         .unwrap_err();
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_handles")
-        .fetch_one(&mut *retired_tx)
+        .fetch_one(&mut **retired_tx)
         .await
         .unwrap();
 
@@ -300,11 +300,11 @@ async fn policy_target_resolution_rejects_retired_or_mismatched_location() {
 #[tokio::test]
 async fn policy_target_resolution_rejects_ambiguous_unpinned_local_path() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let (version_id, _) = source_version_and_location(&pool).await;
     record_media_snapshot(&pool, version_id).await;
-    let mut location_tx = pool.begin().await.unwrap();
+    let mut location_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     identity
         .create_file_location_in_tx(
             &mut location_tx,
@@ -322,7 +322,7 @@ async fn policy_target_resolution_rejects_ambiguous_unpinned_local_path() {
         .unwrap();
     location_tx.commit().await.unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .resolve_policy_artifact_target_in_tx(
             &mut tx,
@@ -342,7 +342,7 @@ async fn policy_target_resolution_rejects_ambiguous_unpinned_local_path() {
 async fn committed_ticket_evidence_decodes_typed_joined_facts() {
     let (pool, _tmp) = pool().await;
     seed_workflow_evidence(&pool).await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let rows = repo
         .committed_ticket_evidence(&[TicketId(1)])
@@ -377,7 +377,7 @@ async fn committed_ticket_evidence_decodes_typed_joined_facts() {
 async fn committed_ticket_evidence_preserves_absent_joins_and_rejects_corruption() {
     let (pool, _tmp) = pool().await;
     seed_workflow_evidence(&pool).await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     sqlx::query(
         "UPDATE tickets SET result = json_set(result, '$.commit_record_id', 999) WHERE id = 1",
     )
@@ -413,7 +413,7 @@ async fn committed_ticket_evidence_preserves_absent_joins_and_rejects_corruption
 async fn verified_ticket_evidence_decodes_verification_and_optional_location() {
     let (pool, _tmp) = pool().await;
     seed_workflow_evidence(&pool).await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let evidence = repo
         .verified_ticket_evidence(
@@ -459,7 +459,7 @@ async fn verified_ticket_evidence_decodes_verification_and_optional_location() {
 async fn verified_ticket_evidence_exposes_mismatched_ticket_for_caller_validation() {
     let (pool, _tmp) = pool().await;
     seed_workflow_evidence(&pool).await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let evidence = repo
         .verified_ticket_evidence(
@@ -479,7 +479,7 @@ async fn verified_ticket_evidence_exposes_mismatched_ticket_for_caller_validatio
 async fn verified_ticket_evidence_exposes_mismatched_handle_for_caller_validation() {
     let (pool, _tmp) = pool().await;
     seed_workflow_evidence(&pool).await;
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let evidence = repo
         .verified_ticket_evidence(
@@ -512,7 +512,7 @@ async fn verified_ticket_evidence_rejects_negative_persisted_ticket_id() {
         .await
         .unwrap();
     drop(connection);
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let error = repo
         .verified_ticket_evidence(
@@ -542,7 +542,7 @@ async fn verified_ticket_evidence_rejects_negative_persisted_handle_id() {
         .await
         .unwrap();
     drop(connection);
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let error = repo
         .verified_ticket_evidence(
@@ -576,7 +576,7 @@ async fn verified_ticket_evidence_rejects_lease_owned_by_different_ticket() {
         .execute(&pool)
         .await
         .unwrap();
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let error = repo
         .verified_ticket_evidence(
@@ -606,7 +606,7 @@ async fn verified_ticket_evidence_rejects_missing_workflow_lease() {
         .await
         .unwrap();
     drop(connection);
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let error = repo
         .verified_ticket_evidence(
@@ -658,7 +658,7 @@ async fn committed_ticket_evidence_expands_outputs_and_preserves_sidecar_assets(
         .execute(&pool)
         .await
         .unwrap();
-    let repo = SqliteArtifactRepo::new(pool);
+    let repo = SqliteArtifactRepo::new(pool.into());
 
     let rows = repo
         .committed_ticket_evidence(&[TicketId(1)])
@@ -707,7 +707,7 @@ async fn committed_ticket_evidence_rejects_each_corrupt_durable_kind() {
         })
         .await
         .unwrap();
-        let error = SqliteArtifactRepo::new(pool)
+        let error = SqliteArtifactRepo::new(pool.into())
             .committed_ticket_evidence(&[TicketId(1)])
             .await
             .unwrap_err();

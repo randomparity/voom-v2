@@ -1,8 +1,8 @@
 //! Remote node and lease heartbeat refresh.
 
-use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::VoomError;
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 
 use crate::ControlPlane;
@@ -269,7 +269,7 @@ impl ControlPlane {
 
     async fn remote_lease_heartbeat_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteLeaseHeartbeatInput,
     ) -> Result<(), VoomError> {
         super::recover::require_positive_ttl(input.lease_ttl_seconds)?;
@@ -286,7 +286,7 @@ impl ControlPlane {
 
     async fn remote_lease_heartbeat_mutation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteLeaseHeartbeatInput,
         now: time::OffsetDateTime,
     ) -> Result<RemoteLeaseHeartbeatOutcome, VoomError> {

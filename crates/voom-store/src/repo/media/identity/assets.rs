@@ -2,6 +2,7 @@ use super::super::Repository;
 use super::super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
 use super::{MediaSnapshot, ProducedBy, SqliteIdentityRepo, row_to_active_snapshot};
 use crate::StorePool;
+use crate::StoreTx;
 use crate::tx::{begin_read_then_write, begin_write_first};
 use async_trait::async_trait;
 use sqlx::Row;
@@ -46,14 +47,14 @@ pub trait FileAssetRepo: Repository {
     // an asset directly, e.g. tests).
     async fn create_file_asset_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         created_at: OffsetDateTime,
     ) -> Result<FileAsset, VoomError>;
     async fn create_file_asset(&self, created_at: OffsetDateTime) -> Result<FileAsset, VoomError>;
     async fn get_file_asset(&self, id: FileAssetId) -> Result<Option<FileAsset>, VoomError>;
     async fn retire_file_asset_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileAssetId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -64,7 +65,7 @@ pub trait FileAssetRepo: Repository {
 pub trait FileVersionRepo: Repository {
     async fn create_file_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewFileVersion,
     ) -> Result<FileVersion, VoomError>;
     async fn create_file_version(&self, input: NewFileVersion) -> Result<FileVersion, VoomError>;
@@ -75,7 +76,7 @@ pub trait FileVersionRepo: Repository {
     /// open tx).
     async fn get_file_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileVersionId,
     ) -> Result<Option<FileVersion>, VoomError>;
     async fn list_file_versions_by_asset(
@@ -92,7 +93,7 @@ pub trait FileVersionRepo: Repository {
     /// its file asset inside the caller's transaction.
     async fn require_active_file_versions_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         expected: &[(FileAssetId, FileVersionId)],
     ) -> Result<(), VoomError>;
     /// List every live (non-retired) `file_versions` row in id order.
@@ -102,7 +103,7 @@ pub trait FileVersionRepo: Repository {
     async fn list_live_file_versions(&self) -> Result<Vec<FileVersion>, VoomError>;
     async fn retire_file_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileVersionId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -113,13 +114,13 @@ pub trait FileVersionRepo: Repository {
 impl FileAssetRepo for SqliteIdentityRepo {
     async fn create_file_asset_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         created_at: OffsetDateTime,
     ) -> Result<FileAsset, VoomError> {
         let ts = iso8601(created_at)?;
         let res = sqlx::query("INSERT INTO file_assets (created_at) VALUES (?)")
             .bind(&ts)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("file_assets insert", e))?;
         let id = FileAssetId(u64_from_i64(
@@ -155,7 +156,7 @@ impl FileAssetRepo for SqliteIdentityRepo {
 
     async fn retire_file_asset_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileAssetId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -174,7 +175,7 @@ impl FileAssetRepo for SqliteIdentityRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_assets retire", e))?;
         if res.rows_affected() != 1 {
@@ -192,7 +193,7 @@ impl FileAssetRepo for SqliteIdentityRepo {
 impl FileVersionRepo for SqliteIdentityRepo {
     async fn create_file_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewFileVersion,
     ) -> Result<FileVersion, VoomError> {
         // Repo-side lineage check: non-(ingest|external_observed) producers
@@ -211,7 +212,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
                         parent_id.0,
                         concat!(module_path!(), ": ", stringify!(parent_id.0)),
                     )?)
-                    .fetch_optional(&mut **tx)
+                    .fetch_optional(tx.raw_conn())
                     .await
                     .map_err(|e| VoomError::database_context("file_versions parent lookup", e))?;
             let parent_asset = parent_asset.ok_or_else(|| {
@@ -254,7 +255,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
                 .transpose()?,
         )
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_versions insert", e))?;
         let id = FileVersionId(u64_from_i64(
@@ -293,7 +294,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
 
     async fn get_file_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileVersionId,
     ) -> Result<Option<FileVersion>, VoomError> {
         get_file_version_in_tx(tx, id).await
@@ -353,7 +354,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
 
     async fn require_active_file_versions_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         expected: &[(FileAssetId, FileVersionId)],
     ) -> Result<(), VoomError> {
         for &(asset_id, expected_version_id) in expected {
@@ -366,7 +367,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
                 asset_id.0,
                 concat!(module_path!(), ": ", stringify!(asset_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|error| {
                 VoomError::database_context("active file version dispatch guard", error)
@@ -405,7 +406,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
 
     async fn retire_file_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileVersionId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -424,7 +425,7 @@ impl FileVersionRepo for SqliteIdentityRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_versions retire", e))?;
         if res.rows_affected() != 1 {
@@ -442,7 +443,7 @@ pub(super) const SELECT_FILE_ASSET_COLS: &str =
     "SELECT id, created_at, retired_at, epoch FROM file_assets WHERE id = ?";
 
 pub(super) async fn get_file_asset_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: FileAssetId,
 ) -> Result<Option<FileAsset>, VoomError> {
     let row = sqlx::query(SELECT_FILE_ASSET_COLS)
@@ -450,7 +451,7 @@ pub(super) async fn get_file_asset_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_assets get_in_tx", e))?;
     row.as_ref().map(row_to_file_asset).transpose()
@@ -485,7 +486,7 @@ pub(super) const SELECT_FILE_VERSION_COLS: &str = "SELECT id, file_asset_id, con
      FROM file_versions WHERE id = ?";
 
 pub(super) async fn get_file_version_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: FileVersionId,
 ) -> Result<Option<FileVersion>, VoomError> {
     let row = sqlx::query(SELECT_FILE_VERSION_COLS)
@@ -493,7 +494,7 @@ pub(super) async fn get_file_version_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_versions get_in_tx", e))?;
     row.as_ref().map(row_to_file_version).transpose()

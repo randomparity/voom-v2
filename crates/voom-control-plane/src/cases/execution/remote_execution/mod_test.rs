@@ -2769,7 +2769,9 @@ async fn fixture_with_options(
         .await
         .unwrap();
     let incarnation_id: NodeIncarnationId = "0123456789abcdef0123456789abcdef".parse().unwrap();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     cp.node_incarnations
         .insert_in_tx(
             &mut tx,
@@ -3879,7 +3881,9 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
                 .parse()
                 .unwrap();
 
-        let mut tx = cp.pool_for_test().begin().await.unwrap();
+        let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+            .await
+            .unwrap();
         cp.node_incarnations
             .insert_in_tx(
                 &mut tx,

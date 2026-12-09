@@ -52,13 +52,15 @@ pub async fn seed_staged_artifact(
     staging_path: &Path,
 ) -> Result<SeededStagedArtifact, VoomError> {
     let now = OffsetDateTime::now_utc();
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     // BEGIN IMMEDIATE: the tx writes (handle insert) after reads; a deferred
     // start deadlocks into SQLITE_BUSY under parallel test load when the
     // upgrade races a concurrent writer.
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|error| {
-        VoomError::database_context("seed_staged_artifact begin transaction", error)
-    })?;
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &voom_store::StorePool::wrap(pool),
+        "seed_staged_artifact begin transaction",
+    )
+    .await?;
     let version = identity
         .get_file_version_in_tx(&mut tx, file_version_id)
         .await?
@@ -86,7 +88,7 @@ pub async fn seed_staged_artifact(
     let checksum = format!("blake3:{}", blake3::hash(&bytes).to_hex());
     require_matching_version_facts(&version, size_bytes, &checksum)?;
 
-    let artifacts = SqliteArtifactRepo::new(pool.clone());
+    let artifacts = SqliteArtifactRepo::new(pool.clone().into());
     let handle = artifacts
         .create_handle_in_tx(
             &mut tx,

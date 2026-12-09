@@ -3,9 +3,9 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{FileVersionId, MediaSnapshotId, ProviderRelativeLocator, VoomError};
+use voom_store::StoreTx;
 use voom_store::repo::execution::leases::Lease;
 use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::media::audio_extract_operations::{
@@ -36,7 +36,7 @@ pub(crate) enum AudioAdmission {
 
 pub(crate) async fn admit_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     ticket: &Ticket,
     lease: &Lease,
     now: OffsetDateTime,
@@ -144,7 +144,7 @@ enum AdmissionDecision {
 
 async fn admit_extraction_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &mut voom_worker_protocol::MediaExtractAudioDispatch,
@@ -227,7 +227,7 @@ async fn admit_extraction_in_tx(
 
 async fn admit_synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &mut voom_worker_protocol::MediaTranscodeAudioDispatch,
@@ -359,7 +359,7 @@ pub(super) enum AdmittedAudio {
 }
 
 pub(super) async fn guard_binding_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &super::RemoteMediaCompletionContext,
     verification: &voom_store::repo::media::artifacts::ArtifactVerification,
     now: OffsetDateTime,
@@ -659,7 +659,7 @@ pub(super) struct AudioStage {
 }
 
 pub(super) async fn bind_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admitted: &AdmittedAudio,
     raw: &Value,
     stages: &[AudioStage],
@@ -679,7 +679,7 @@ pub(super) async fn bind_in_tx(
 /// operation and attempt rows, rather than trusting completion-supplied paths.
 pub(super) async fn resolve_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     dispatch: &mut MediaDispatch,
     context: &super::RemoteMediaCompletionContext,
 ) -> Result<Option<AdmittedAudio>, VoomError> {
@@ -775,7 +775,7 @@ pub(super) async fn resolve_in_tx(
 /// The refusal for a synthesis completion whose lease claims no producer: a
 /// conflict when abandonment superseded its generation (#936), else corruption.
 async fn unclaimed_synthesis_completion(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     lease_id: voom_core::LeaseId,
 ) -> VoomError {
     match SqliteAudioSynthesisOperationRepo::lease_attempt_superseded_in_tx(tx, lease_id).await {
@@ -792,7 +792,7 @@ async fn unclaimed_synthesis_completion(
 
 pub(super) async fn rooted_path_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     root_id: voom_core::StorageRootId,
     path: &str,
 ) -> Result<ProviderRelativeLocator, VoomError> {
@@ -812,7 +812,7 @@ pub(super) async fn rooted_path_in_tx(
 
 pub(super) async fn finish_synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &super::RemoteMediaCompletionContext,
     commit: &voom_store::repo::media::artifacts::ArtifactCommitRecord,
     identity: &super::PublishedMediaIdentity,
@@ -930,7 +930,7 @@ pub(super) fn synthesis_reports(
 
 async fn plan_extraction_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &voom_worker_protocol::MediaExtractAudioDispatch,
@@ -1042,7 +1042,7 @@ fn extraction_descriptors(
 
 async fn plan_synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &voom_worker_protocol::MediaTranscodeAudioDispatch,
@@ -1121,7 +1121,7 @@ async fn plan_synthesis_in_tx(
 }
 
 async fn bind_extraction_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     record: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationRecord,
     claim: &NewAudioExtractClaim,
     raw: &Value,
@@ -1197,7 +1197,7 @@ async fn bind_extraction_in_tx(
 }
 
 async fn bind_synthesis_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     record: &voom_store::repo::media::audio_synthesis_operations::AudioSynthesisOperationRecord,
     claim: &NewAudioSynthesisClaim,
     raw: &Value,

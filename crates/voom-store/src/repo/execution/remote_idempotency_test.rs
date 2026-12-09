@@ -41,7 +41,7 @@ async fn fixture() -> Fixture {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    let repo = SqliteRemoteIdempotencyRepo::new(pool.clone());
+    let repo = SqliteRemoteIdempotencyRepo::new(pool.clone().into());
 
     let node_id = NodeId(
         sqlx::query(
@@ -90,7 +90,9 @@ async fn same_scope_key_and_hash_replays_stored_response() {
     let worker_id = fixture.worker_id;
     let now = OffsetDateTime::UNIX_EPOCH;
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let first = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -121,7 +123,9 @@ async fn same_scope_key_and_hash_replays_stored_response() {
     .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let replay = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -152,7 +156,9 @@ async fn same_scope_key_and_hash_replays_stored_error_response() {
     let worker_id = fixture.worker_id;
     let now = OffsetDateTime::UNIX_EPOCH;
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let first = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -184,7 +190,9 @@ async fn same_scope_key_and_hash_replays_stored_error_response() {
     .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let replay = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -218,7 +226,9 @@ async fn completed_row_with_malformed_replay_payload_is_database_error() {
     let route_key = "POST /v1/execution/lease/1/malformed";
     let idempotency_key = "malformed-key";
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let first = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -245,12 +255,14 @@ async fn completed_row_with_malformed_replay_payload_is_database_error() {
     .bind(route_key)
     .bind(i64::try_from(worker_id.0).unwrap())
     .bind(idempotency_key)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let err = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -277,7 +289,9 @@ async fn same_scope_key_with_different_hash_is_conflict() {
     let worker_id = fixture.worker_id;
     let now = OffsetDateTime::UNIX_EPOCH;
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     repo.reserve_or_replay_in_tx(
         &mut tx,
         RemoteIdempotencyInput {
@@ -305,7 +319,9 @@ async fn same_scope_key_with_different_hash_is_conflict() {
     .unwrap();
     tx.commit().await.unwrap();
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let err = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -335,7 +351,9 @@ async fn same_scope_key_and_hash_while_in_progress_is_conflict() {
     let worker_id = fixture.worker_id;
     let now = OffsetDateTime::UNIX_EPOCH;
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let first = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -353,7 +371,9 @@ async fn same_scope_key_and_hash_while_in_progress_is_conflict() {
     assert_eq!(first, IdempotencyOutcome::Reserved);
     tx.commit().await.unwrap();
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let err = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -386,7 +406,9 @@ async fn unscoped_key_uses_zero_scope_and_does_not_collide_with_worker_scope() {
     let route_key = "POST /v1/execution/node-action";
     let idempotency_key = "scope-key";
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let unscoped = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -454,7 +476,9 @@ async fn repoint_completed_replay_overwrites_stored_response() {
     let now = OffsetDateTime::UNIX_EPOCH;
     let route = "POST /v1/execution/lease/acquire";
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     repo.reserve_or_replay_in_tx(
         &mut tx,
         RemoteIdempotencyInput {
@@ -483,7 +507,9 @@ async fn repoint_completed_replay_overwrites_stored_response() {
     tx.commit().await.unwrap();
 
     // Repoint the completed row to a terminal Error.
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     repo.repoint_completed_replay_in_tx(
         &mut tx,
         node_id,
@@ -500,7 +526,9 @@ async fn repoint_completed_replay_overwrites_stored_response() {
     tx.commit().await.unwrap();
 
     // A subsequent replay returns the terminal Error, not the original Ok.
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let replay = repo
         .reserve_or_replay_in_tx(
             &mut tx,
@@ -534,7 +562,9 @@ async fn repoint_completed_replay_rejects_unknown_or_in_progress_key() {
     let route = "POST /v1/execution/lease/acquire";
 
     // Reserve only (status stays 'in_progress', never completed).
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     repo.reserve_or_replay_in_tx(
         &mut tx,
         RemoteIdempotencyInput {
@@ -569,7 +599,7 @@ async fn repoint_completed_replay_rejects_unknown_or_in_progress_key() {
 #[tokio::test]
 async fn lookup_replay_does_not_reserve_and_preserves_exact_response() {
     let f = fixture().await;
-    let mut tx = f.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&f.pool).await.unwrap();
     let input = RemoteIdempotencyInput {
         node_id: f.node_id,
         worker_id: Some(f.worker_id),
@@ -583,7 +613,7 @@ async fn lookup_replay_does_not_reserve_and_preserves_exact_response() {
         None
     );
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM remote_idempotency_keys")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     assert_eq!(
@@ -629,7 +659,9 @@ async fn lookup_replay_does_not_reserve_and_preserves_exact_response() {
 #[tokio::test]
 async fn lookup_replay_decodes_corrupt_response_before_request_conflict() {
     let fixture = fixture().await;
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let mut input = RemoteIdempotencyInput {
         node_id: fixture.node_id,
         worker_id: Some(fixture.worker_id),
@@ -645,7 +677,7 @@ async fn lookup_replay_decodes_corrupt_response_before_request_conflict() {
         .unwrap();
     sqlx::query("UPDATE remote_idempotency_keys SET status = 'completed', response_json = ?")
         .bind(r#"{"status":"ok","data":{},"unknown":true}"#)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
     input.request_hash = "different".to_owned();

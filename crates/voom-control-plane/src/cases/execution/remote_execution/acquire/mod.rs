@@ -1,6 +1,7 @@
 //! Remote lease acquire: scoring, capacity recheck, decision and plan building.
 
 use std::collections::HashMap;
+use voom_store::StoreTx;
 
 use crate::ControlPlane;
 use crate::cases::commit_tx;
@@ -10,7 +11,6 @@ use crate::cases::execution::remote_execution::{
 };
 use crate::scheduler::{SchedulerCandidate, SchedulerScorer, ScoreDecision, ScoreOutcome};
 use crate::workflow::plan::artifact_access_resolution::AccessResolution;
-use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::{ArtifactAccessDeclaration, TicketId, TicketOperation, VoomError};
 use voom_store::repo::execution::leases::{
@@ -186,7 +186,7 @@ impl ControlPlane {
 
     async fn remote_acquire_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteAcquireInput,
         now: time::OffsetDateTime,
     ) -> Result<RemoteAcquirePrepared, VoomError> {
@@ -291,7 +291,7 @@ impl ControlPlane {
 
     async fn remote_acquire_selected_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteAcquireInput,
         candidate_set: &RemoteAcquireCandidateSet,
         score: &ScoreDecision,
@@ -359,7 +359,7 @@ impl ControlPlane {
 
     async fn remote_acquire_candidates_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteAcquireInput,
         tickets: Vec<Ticket>,
         locality_by_ticket: HashMap<TicketId, (ArtifactAccessDeclaration, AccessResolution)>,
@@ -419,7 +419,7 @@ impl ControlPlane {
 
     async fn recheck_selected_remote_capacity_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteAcquireInput,
         selected_candidate: &SchedulerCandidate,
         ticket: &Ticket,
@@ -479,7 +479,7 @@ impl ControlPlane {
 
     async fn capacity_no_candidate_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteAcquireInput,
         capacity: SelectedCapacityFull<'_>,
         now: time::OffsetDateTime,
@@ -515,7 +515,7 @@ impl ControlPlane {
     )]
     async fn remote_acquire_leased_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteAcquireInput,
         ticket: Ticket,
         eligibility: WorkerOperationEligibility,

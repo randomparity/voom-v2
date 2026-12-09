@@ -12,7 +12,6 @@
 //! `begin_tx` here: a single opener shared by read-then-write and write-first
 //! callers is exactly the information loss that hid the ADR 0083 violations.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::VoomError;
 use voom_events::{Event, EventEnvelope, SubjectType};
@@ -61,7 +60,7 @@ pub(crate) fn require_audit_field(name: &str, value: &str) -> Result<(), VoomErr
 
 pub(crate) async fn append_event(
     events: &SqliteEventRepo,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     subject_type: SubjectType,
     subject_id: Option<u64>,
     occurred_at: OffsetDateTime,

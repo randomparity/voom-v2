@@ -1,6 +1,6 @@
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{FailureClass, IssueId, LeaseId, TicketId, VoomError};
+use voom_store::StoreTx;
 use voom_store::repo::issues::TerminalFailureIssueDraft;
 
 use crate::ControlPlane;
@@ -26,7 +26,7 @@ impl ControlPlane {
     /// Propagates `SqliteIssueRepo::open_terminal_failure_in_tx` errors.
     pub(crate) async fn open_terminal_failure_issue_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         lease_id: Option<LeaseId>,
         class: FailureClass,

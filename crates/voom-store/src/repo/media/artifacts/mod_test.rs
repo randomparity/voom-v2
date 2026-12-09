@@ -36,7 +36,7 @@ pub(super) fn sample_new_handle() -> NewArtifactHandle {
 pub(super) async fn source_version_and_location(
     pool: &sqlx::SqlitePool,
 ) -> (FileVersionId, FileLocationId) {
-    let identity = SqliteIdentityRepo::new(pool.clone());
+    let identity = SqliteIdentityRepo::new(pool.clone().into());
     let asset = identity
         .create_file_asset(OffsetDateTime::UNIX_EPOCH)
         .await
@@ -52,7 +52,7 @@ pub(super) async fn source_version_and_location(
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let source_location = identity
         .create_file_location_in_tx(
             &mut tx,
@@ -74,7 +74,7 @@ pub(super) async fn source_version_and_location(
 }
 
 pub(super) async fn verification_worker(pool: &sqlx::SqlitePool) -> voom_core::WorkerId {
-    let workers = SqliteWorkerRepo::new(pool.clone());
+    let workers = SqliteWorkerRepo::new(pool.clone().into());
     workers
         .register(NewWorker {
             name: "verifier".to_owned(),
@@ -134,7 +134,7 @@ async fn artifact_handles_carries_identity_link_columns() {
 #[tokio::test]
 async fn artifact_projections_reject_ids_above_sqlite_integer_range() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let invalid_handle_id = ArtifactHandleId(u64::MAX);
     let invalid_location_id = ArtifactLocationId(u64::MAX);
 
@@ -148,7 +148,7 @@ async fn artifact_projections_reject_ids_above_sqlite_integer_range() {
             .unwrap_err(),
         VoomError::Internal(_)
     ));
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert!(matches!(
         repo.live_location_of_kind_in_tx(
             &mut tx,

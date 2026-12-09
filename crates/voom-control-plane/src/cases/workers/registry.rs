@@ -4,7 +4,6 @@
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use time::OffsetDateTime;
 use voom_core::{NodeId, TicketOperation, VoomError, WorkerId, WorkerKind};
@@ -14,6 +13,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::nodes::NodeStatus;
 use voom_store::repo::execution::workers::{
     Capability, Grant, NewCapability, NewGrant, NewWorker, Worker, WorkerInspection, WorkerStatus,
@@ -136,7 +136,7 @@ impl ControlPlane {
 
     pub(crate) async fn register_supervisor_worker_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewWorker,
     ) -> Result<Worker, VoomError> {
         validate_supervisor_worker(&input)?;
@@ -145,7 +145,7 @@ impl ControlPlane {
 
     async fn register_worker_with_event_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewWorker,
     ) -> Result<Worker, VoomError> {
         let registered_at = input.registered_at;
@@ -283,7 +283,7 @@ impl ControlPlane {
 
     async fn record_capability_drafts(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         drafts: Vec<NewWorkerCapabilityDraft>,
         now: OffsetDateTime,
@@ -323,7 +323,7 @@ impl ControlPlane {
 
     async fn record_grant_drafts(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         drafts: Vec<NewWorkerGrantDraft>,
         now: OffsetDateTime,

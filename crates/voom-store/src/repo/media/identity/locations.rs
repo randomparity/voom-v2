@@ -3,6 +3,7 @@ use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
 use super::{LocationProof, SqliteIdentityRepo};
+use crate::StoreTx;
 use async_trait::async_trait;
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -74,7 +75,7 @@ pub struct LiveChainTipLocation {
 pub trait FileLocationRepo: Repository {
     async fn create_file_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewFileLocation,
     ) -> Result<FileLocation, VoomError>;
     async fn get_file_location(
@@ -84,7 +85,7 @@ pub trait FileLocationRepo: Repository {
     /// In-tx getter — see `get_file_version_in_tx` for rationale.
     async fn get_file_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileLocationId,
     ) -> Result<Option<FileLocation>, VoomError>;
     async fn list_file_locations_by_version(
@@ -109,12 +110,12 @@ pub trait FileLocationRepo: Repository {
     /// the full row body.
     async fn list_live_file_locations_by_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         version_id: FileVersionId,
     ) -> Result<Vec<FileLocationId>, VoomError>;
     async fn retire_file_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileLocationId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -126,7 +127,7 @@ pub trait FileLocationRepo: Repository {
     /// `expected_epoch` is stale.
     async fn update_file_location_address_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileLocationId,
         expected_epoch: u64,
         storage_root_id: StorageRootId,
@@ -139,7 +140,7 @@ pub trait FileLocationRepo: Repository {
 impl FileLocationRepo for SqliteIdentityRepo {
     async fn create_file_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewFileLocation,
     ) -> Result<FileLocation, VoomError> {
         let id = insert_file_location(
@@ -173,7 +174,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
 
     async fn get_file_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileLocationId,
     ) -> Result<Option<FileLocation>, VoomError> {
         get_file_location_in_tx(tx, id).await
@@ -283,7 +284,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
 
     async fn list_live_file_locations_by_version_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         version_id: FileVersionId,
     ) -> Result<Vec<FileLocationId>, VoomError> {
         let rows: Vec<i64> = sqlx::query_scalar(
@@ -295,7 +296,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
             version_id.0,
             concat!(module_path!(), ": ", stringify!(version_id.0)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_locations list live in_tx", e))?;
         rows.into_iter()
@@ -305,7 +306,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
 
     async fn retire_file_location_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileLocationId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -324,7 +325,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_locations retire", e))?;
         if res.rows_affected() != 1 {
@@ -339,7 +340,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
 
     async fn update_file_location_address_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: FileLocationId,
         expected_epoch: u64,
         storage_root_id: StorageRootId,
@@ -366,7 +367,7 @@ impl FileLocationRepo for SqliteIdentityRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_locations address update", e))?;
         if res.rows_affected() != 1 {
@@ -390,7 +391,7 @@ pub(super) fn checked_identity_u64(value: i64, field: &str) -> Result<u64, VoomE
 }
 
 pub(super) async fn insert_file_location(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_version_id: FileVersionId,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
@@ -414,7 +415,7 @@ pub(super) async fn insert_file_location(
 }
 
 pub(super) async fn insert_file_location_with_raw_proof(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_version_id: FileVersionId,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
@@ -441,7 +442,7 @@ pub(super) async fn insert_file_location_with_raw_proof(
     .bind(proof_kind)
     .bind(proof_value)
     .bind(&ts)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("file_locations insert", e))?;
     Ok(FileLocationId(u64_from_i64(
@@ -457,7 +458,7 @@ pub(super) const SELECT_FILE_LOCATION_COLS: &str = concat!(
 );
 
 pub(super) async fn get_file_location_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: FileLocationId,
 ) -> Result<Option<FileLocation>, VoomError> {
     let row = sqlx::query(SELECT_FILE_LOCATION_COLS)
@@ -465,7 +466,7 @@ pub(super) async fn get_file_location_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("file_locations get_in_tx", e))?;
     row.as_ref().map(row_to_file_location).transpose()

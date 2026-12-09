@@ -35,7 +35,9 @@ async fn update_media_work_provisional_bumps_epoch_and_gate_on_stale_epoch() {
         .await
         .unwrap();
     // Happy path: epoch 0 → 1.
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let updated = repo
         .update_media_work_provisional_in_tx(&mut tx, mw.id, false, 0)
         .await
@@ -44,7 +46,9 @@ async fn update_media_work_provisional_bumps_epoch_and_gate_on_stale_epoch() {
     assert!(!updated.provisional);
     assert_eq!(updated.epoch, 1);
     // Stale epoch → Conflict.
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let err = repo
         .update_media_work_provisional_in_tx(&mut tx, mw.id, true, 0)
         .await

@@ -3,6 +3,7 @@ use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
 use super::SqliteIdentityRepo;
+use crate::StoreTx;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::Row;
@@ -64,7 +65,7 @@ impl MediaSnapshotFileVersionQuery {
 pub trait MediaSnapshotRepo: Repository {
     async fn record_media_snapshot_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewMediaSnapshot,
     ) -> Result<MediaSnapshot, VoomError>;
     async fn get_media_snapshot(
@@ -73,14 +74,14 @@ pub trait MediaSnapshotRepo: Repository {
     ) -> Result<Option<MediaSnapshot>, VoomError>;
     async fn get_media_snapshot_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: MediaSnapshotId,
     ) -> Result<Option<MediaSnapshot>, VoomError>;
     /// Resolve existing snapshot IDs to their exact file-version IDs in one
     /// deterministic set read. Missing snapshots are omitted.
     async fn get_media_snapshot_file_versions_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         query: &MediaSnapshotFileVersionQuery,
     ) -> Result<Vec<(MediaSnapshotId, FileVersionId)>, VoomError>;
     async fn list_media_snapshots_by_version(
@@ -93,7 +94,7 @@ pub trait MediaSnapshotRepo: Repository {
 impl MediaSnapshotRepo for SqliteIdentityRepo {
     async fn record_media_snapshot_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewMediaSnapshot,
     ) -> Result<MediaSnapshot, VoomError> {
         let payload_str = serialize_json(&input.payload, "media_snapshots.payload")?;
@@ -114,7 +115,7 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
         )
         .bind(&ts)
         .bind(payload_str)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_snapshots insert", e))?;
         let id = MediaSnapshotId(u64_from_i64(
@@ -143,7 +144,7 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
 
     async fn get_media_snapshot_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: MediaSnapshotId,
     ) -> Result<Option<MediaSnapshot>, VoomError> {
         get_media_snapshot_in_tx(tx, id).await
@@ -151,7 +152,7 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
 
     async fn get_media_snapshot_file_versions_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         query: &MediaSnapshotFileVersionQuery,
     ) -> Result<Vec<(MediaSnapshotId, FileVersionId)>, VoomError> {
         let Some(encoded_ids) = query.encoded_ids() else {
@@ -159,7 +160,7 @@ impl MediaSnapshotRepo for SqliteIdentityRepo {
         };
         let rows = sqlx::query(MEDIA_SNAPSHOT_FILE_VERSION_QUERY_SQL)
             .bind(encoded_ids)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("media snapshot provenance lookup", e))?;
         rows.iter()
@@ -210,7 +211,7 @@ pub(super) const MEDIA_SNAPSHOT_FILE_VERSION_QUERY_SQL: &str = "SELECT id, file_
      WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id";
 
 pub(super) async fn get_media_snapshot_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: MediaSnapshotId,
 ) -> Result<Option<MediaSnapshot>, VoomError> {
     let row = sqlx::query(SELECT_MEDIA_SNAPSHOT_COLS)
@@ -218,7 +219,7 @@ pub(super) async fn get_media_snapshot_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_snapshots get_in_tx", e))?;
     row.as_ref().map(row_to_media_snapshot).transpose()

@@ -123,7 +123,9 @@ async fn count(cp: &ControlPlane, sql: &str) -> i64 {
 }
 
 async fn append(cp: &ControlPlane, ticket: &Ticket, payload: Event) {
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     cp.events()
         .append_in_tx(
             &mut tx,

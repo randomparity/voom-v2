@@ -13,7 +13,9 @@ const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 async fn ensure_builtin_verify_artifact_worker_reuses_existing_live_row() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
 
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let first = ensure_builtin_verify_artifact_worker_in_tx(&cp, &mut tx)
         .await
         .unwrap();
@@ -55,7 +57,9 @@ async fn concurrent_first_bootstrap_reuses_one_builtin_worker_row() {
 
     let (left, right) = tokio::join!(
         async move {
-            let mut tx = left_cp.pool_for_test().begin().await.unwrap();
+            let mut tx = voom_store::test_support::begin_test_tx(left_cp.pool_for_test())
+                .await
+                .unwrap();
             let worker = ensure_builtin_verify_artifact_worker_in_tx(&left_cp, &mut tx)
                 .await
                 .unwrap();
@@ -63,7 +67,9 @@ async fn concurrent_first_bootstrap_reuses_one_builtin_worker_row() {
             worker
         },
         async move {
-            let mut tx = right_cp.pool_for_test().begin().await.unwrap();
+            let mut tx = voom_store::test_support::begin_test_tx(right_cp.pool_for_test())
+                .await
+                .unwrap();
             let worker = ensure_builtin_verify_artifact_worker_in_tx(&right_cp, &mut tx)
                 .await
                 .unwrap();
@@ -85,7 +91,9 @@ async fn concurrent_first_bootstrap_reuses_one_builtin_worker_row() {
 async fn retired_builtin_verify_artifact_worker_fails_loudly() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
 
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let worker = ensure_builtin_verify_artifact_worker_in_tx(&cp, &mut tx)
         .await
         .unwrap();
@@ -96,7 +104,9 @@ async fn retired_builtin_verify_artifact_worker_fails_loudly() {
         .await
         .unwrap();
 
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let err = ensure_builtin_verify_artifact_worker_in_tx(&cp, &mut tx)
         .await
         .unwrap_err();
@@ -117,7 +127,9 @@ async fn conflicting_builtin_verify_artifact_worker_shape_fails_loudly() {
         .await
         .unwrap();
 
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let err = ensure_builtin_verify_artifact_worker_in_tx(&cp, &mut tx)
         .await
         .unwrap_err();
@@ -129,7 +141,9 @@ async fn conflicting_builtin_verify_artifact_worker_shape_fails_loudly() {
 async fn denied_builtin_verify_artifact_execute_grant_fails_loudly() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
 
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let worker = ensure_builtin_verify_artifact_worker_in_tx(&cp, &mut tx)
         .await
         .unwrap();
@@ -147,7 +161,9 @@ async fn denied_builtin_verify_artifact_execute_grant_fails_loudly() {
         .await
         .unwrap();
 
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let err = ensure_builtin_verify_artifact_worker_in_tx(&cp, &mut tx)
         .await
         .unwrap_err();

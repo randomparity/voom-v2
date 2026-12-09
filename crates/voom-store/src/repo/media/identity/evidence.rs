@@ -3,6 +3,7 @@ use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
 use super::{IdentityEvidenceTarget, SqliteIdentityRepo};
+use crate::StoreTx;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::Row;
@@ -62,7 +63,7 @@ pub struct AcceptedPin {
 pub trait IdentityEvidenceRepo: Repository {
     async fn record_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewIdentityEvidence,
     ) -> Result<IdentityEvidence, VoomError>;
     async fn get_identity_evidence(
@@ -72,7 +73,7 @@ pub trait IdentityEvidenceRepo: Repository {
     /// In-tx getter — see `get_file_version_in_tx` for rationale.
     async fn get_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: EvidenceId,
     ) -> Result<Option<IdentityEvidence>, VoomError>;
     /// In-tx list — required by case handlers that need to enumerate
@@ -81,7 +82,7 @@ pub trait IdentityEvidenceRepo: Repository {
     /// evidence events).
     async fn list_identity_evidence_by_target_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         target_type: IdentityEvidenceTarget,
         target_id: u64,
     ) -> Result<Vec<IdentityEvidence>, VoomError>;
@@ -97,7 +98,7 @@ pub trait IdentityEvidenceRepo: Repository {
     ) -> Result<Vec<IdentityEvidence>, VoomError>;
     async fn accept_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: EvidenceId,
         actor: Option<String>,
         accepted_at: OffsetDateTime,
@@ -105,7 +106,7 @@ pub trait IdentityEvidenceRepo: Repository {
     ) -> Result<IdentityEvidence, VoomError>;
     async fn supersede_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         old_id: EvidenceId,
         new_input: NewIdentityEvidence,
         superseded_at: OffsetDateTime,
@@ -116,7 +117,7 @@ pub trait IdentityEvidenceRepo: Repository {
 impl IdentityEvidenceRepo for SqliteIdentityRepo {
     async fn record_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         input: NewIdentityEvidence,
     ) -> Result<IdentityEvidence, VoomError> {
         let id = insert_identity_evidence(tx, &input).await?;
@@ -142,7 +143,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
 
     async fn get_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: EvidenceId,
     ) -> Result<Option<IdentityEvidence>, VoomError> {
         get_identity_evidence_in_tx(tx, id).await
@@ -150,7 +151,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
 
     async fn list_identity_evidence_by_target_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         target_type: IdentityEvidenceTarget,
         target_id: u64,
     ) -> Result<Vec<IdentityEvidence>, VoomError> {
@@ -166,7 +167,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
             target_id,
             concat!(module_path!(), ": ", stringify!(target_id)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("identity_evidence list_in_tx", e))?;
         rows.iter().map(row_to_identity_evidence).collect()
@@ -221,7 +222,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
 
     async fn accept_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         id: EvidenceId,
         actor: Option<String>,
         accepted_at: OffsetDateTime,
@@ -270,7 +271,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("identity_evidence accept", e))?;
         if res.rows_affected() != 1 {
@@ -285,7 +286,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
 
     async fn supersede_identity_evidence_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         old_id: EvidenceId,
         new_input: NewIdentityEvidence,
         superseded_at: OffsetDateTime,
@@ -308,7 +309,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
             old_id.0,
             concat!(module_path!(), ": ", stringify!(old_id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("identity_evidence supersede", e))?;
         if res.rows_affected() != 1 {
@@ -327,7 +328,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
 }
 
 pub(super) async fn insert_identity_evidence(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewIdentityEvidence,
 ) -> Result<EvidenceId, VoomError> {
     let provenance_str = serialize_json(&input.provenance, "identity_evidence.provenance")?;
@@ -361,7 +362,7 @@ pub(super) async fn insert_identity_evidence(
     .bind(input.confidence)
     .bind(provenance_str)
     .bind(&ts)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("identity_evidence insert", e))?;
     Ok(EvidenceId(u64_from_i64(
@@ -377,7 +378,7 @@ pub(super) const SELECT_IDENTITY_EVIDENCE_COLS: &str = "SELECT id, target_type, 
      FROM identity_evidence WHERE id = ?";
 
 pub(super) async fn get_identity_evidence_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: EvidenceId,
 ) -> Result<Option<IdentityEvidence>, VoomError> {
     let row = sqlx::query(SELECT_IDENTITY_EVIDENCE_COLS)
@@ -385,14 +386,14 @@ pub(super) async fn get_identity_evidence_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("identity_evidence get_in_tx", e))?;
     row.as_ref().map(row_to_identity_evidence).transpose()
 }
 
 pub(super) async fn ensure_policy_version_exists(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: PolicyVersionId,
 ) -> Result<(), VoomError> {
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM policy_versions WHERE id = ?")
@@ -400,7 +401,7 @@ pub(super) async fn ensure_policy_version_exists(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_versions existence check", e))?;
     if exists.is_none() {

@@ -1,6 +1,8 @@
 //! `EventRepo` — the single write path into the `events` table.
 //! Read methods (`list`, `tail`, `get`) serve the M3 inspection CLI.
 
+use crate::StorePool;
+use crate::StoreTx;
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
@@ -46,7 +48,7 @@ pub struct EventPage {
 pub trait EventRepo: Repository {
     async fn append_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         envelope: EventEnvelope,
     ) -> Result<EventId, VoomError>;
 
@@ -62,8 +64,10 @@ pub struct SqliteEventRepo {
 
 impl SqliteEventRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Return the latest typed terminal or retriable failure event for a ticket.
@@ -87,10 +91,10 @@ impl SqliteEventRepo {
     /// Same as [`Self::latest_ticket_failure`].
     pub async fn latest_ticket_failure_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
     ) -> Result<Option<EventEnvelope>, VoomError> {
-        latest_ticket_failure_with(&mut **tx, ticket_id).await
+        latest_ticket_failure_with(tx.raw_conn(), ticket_id).await
     }
 }
 
@@ -136,7 +140,7 @@ impl Repository for SqliteEventRepo {}
 impl EventRepo for SqliteEventRepo {
     async fn append_in_tx<'tx>(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'tx>,
         env: EventEnvelope,
     ) -> Result<EventId, VoomError> {
         // The on-disk payload is the typed `Event`'s JSON. We strip the
@@ -164,7 +168,7 @@ impl EventRepo for SqliteEventRepo {
         )
         .bind(env.trace_id.as_ref().map(|t| t.0.clone()))
         .bind(payload_json)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("events append", e))?;
         Ok(EventId(u64_from_i64(

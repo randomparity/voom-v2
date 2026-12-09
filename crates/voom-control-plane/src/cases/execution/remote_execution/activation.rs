@@ -2,9 +2,9 @@
 
 use std::collections::BTreeSet;
 use voom_store::StorePool;
+use voom_store::StoreTx;
 
 use serde_json::json;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     NodeIncarnationEndReason, NodeIncarnationStatus, OperationKind, ScanTerminalReason,
@@ -268,7 +268,7 @@ impl ControlPlane {
 
     async fn activate_declared_roots_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -318,7 +318,7 @@ impl ControlPlane {
 
     async fn activate_manifest_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         previous: Option<voom_core::NodeIncarnationId>,
         now: OffsetDateTime,
@@ -369,7 +369,7 @@ impl ControlPlane {
 
     async fn register_declared_worker_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         declaration: &RemoteWorkerDeclaration,
         now: OffsetDateTime,
@@ -410,7 +410,7 @@ impl ControlPlane {
 
     async fn append_worker_registration_events(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker: &voom_store::repo::execution::workers::Worker,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -445,7 +445,7 @@ impl ControlPlane {
 
     async fn record_declared_capability_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         declaration: &RemoteWorkerDeclaration,
         operation: voom_core::OperationKind,
@@ -504,7 +504,7 @@ impl ControlPlane {
 
     async fn record_declared_grant_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         declaration: &RemoteWorkerDeclaration,
         now: OffsetDateTime,
@@ -544,7 +544,7 @@ impl ControlPlane {
 
     pub(crate) async fn end_incarnation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: voom_core::NodeId,
         incarnation_id: voom_core::NodeIncarnationId,
         status: NodeIncarnationStatus,
@@ -600,7 +600,7 @@ impl ControlPlane {
 
     async fn reserve_activation_replay(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         route_key: &str,
         now: OffsetDateTime,
@@ -622,7 +622,7 @@ impl ControlPlane {
 
     async fn reserve_deactivation_replay(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteDeactivateInput,
         route_key: &str,
         now: OffsetDateTime,

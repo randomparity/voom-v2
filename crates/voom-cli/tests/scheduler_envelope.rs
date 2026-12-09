@@ -79,7 +79,7 @@ mod scheduler_envelope {
         voom_store::init(&url).await.unwrap();
         let pool = voom_store::connect(&url).await.unwrap();
         seed_refs(&pool).await;
-        let repo = SqliteSchedulerDecisionRepo::new(pool);
+        let repo = SqliteSchedulerDecisionRepo::new(pool.into());
         let declaration = ArtifactAccessDeclaration::new(vec![ArtifactAccessEntry {
             target: ArtifactAccessTarget::StorageRoot(StorageRootAccess {
                 storage_root_id: StorageRootId(7),

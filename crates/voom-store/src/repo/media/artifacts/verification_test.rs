@@ -11,7 +11,7 @@ use voom_core::{ErrorCode, FailureClass, LeaseId, TicketId};
 #[tokio::test]
 async fn list_verifications_rejects_unknown_persisted_failure_class() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
@@ -23,7 +23,7 @@ async fn list_verifications_rejects_unknown_persisted_failure_class() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let verification = repo
         .record_verification_in_tx(
             &mut tx,
@@ -58,7 +58,7 @@ async fn list_verifications_rejects_unknown_persisted_failure_class() {
 #[tokio::test]
 async fn record_verification_persists_success_and_failure_rows() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
@@ -70,7 +70,7 @@ async fn record_verification_persists_success_and_failure_rows() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let succeeded = repo
         .record_verification_in_tx(
@@ -135,7 +135,7 @@ async fn record_verification_persists_success_and_failure_rows() {
 #[tokio::test]
 async fn latest_successful_verification_uses_live_staging_location() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let old_location = repo
@@ -162,7 +162,7 @@ async fn latest_successful_verification_uses_live_staging_location() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let retired_success = repo
         .record_verification_in_tx(
             &mut tx,
@@ -235,7 +235,7 @@ async fn latest_successful_verification_uses_live_staging_location() {
 #[tokio::test]
 async fn workflow_verification_is_unique_per_lease_but_allows_ticket_retry() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
@@ -261,7 +261,7 @@ async fn workflow_verification_is_unique_per_lease_but_allows_ticket_retry() {
     first.workflow_lease_id = Some(LeaseId(1));
     let mut half_owned = first.clone();
     half_owned.workflow_lease_id = None;
-    let mut invalid_tx = pool.begin().await.unwrap();
+    let mut invalid_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let invalid = repo
         .record_verification_in_tx(&mut invalid_tx, half_owned)
         .await
@@ -269,7 +269,7 @@ async fn workflow_verification_is_unique_per_lease_but_allows_ticket_retry() {
     assert!(matches!(invalid, VoomError::Config(_)));
     invalid_tx.rollback().await.unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let first_verification = repo
         .record_verification_in_tx(&mut tx, first.clone())
         .await
@@ -287,7 +287,7 @@ async fn workflow_verification_is_unique_per_lease_but_allows_ticket_retry() {
             .contains("CHECK constraint failed")
     );
 
-    let mut duplicate_tx = pool.begin().await.unwrap();
+    let mut duplicate_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let duplicate = repo
         .record_verification_in_tx(&mut duplicate_tx, first)
         .await
@@ -305,7 +305,7 @@ async fn workflow_verification_is_unique_per_lease_but_allows_ticket_retry() {
     );
     retry.workflow_ticket_id = Some(TicketId(1));
     retry.workflow_lease_id = Some(LeaseId(2));
-    let mut retry_tx = pool.begin().await.unwrap();
+    let mut retry_tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.record_verification_in_tx(&mut retry_tx, retry)
         .await
         .unwrap();
@@ -345,7 +345,7 @@ async fn seed_ticket_and_leases(pool: &sqlx::SqlitePool, worker_id: WorkerId) {
 #[tokio::test]
 async fn verification_location_must_belong_to_same_handle() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let other_handle = repo.create_handle(sample_new_handle()).await.unwrap();
@@ -358,7 +358,7 @@ async fn verification_location_must_belong_to_same_handle() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let err = repo
         .record_verification_in_tx(
@@ -391,7 +391,7 @@ async fn verification_location_must_belong_to_same_handle() {
 #[tokio::test]
 async fn verification_path_must_match_location_value() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteArtifactRepo::new(pool.clone());
+    let repo = SqliteArtifactRepo::new(pool.clone().into());
     let worker_id = verification_worker(&pool).await;
     let handle = repo.create_handle(sample_new_handle()).await.unwrap();
     let location = repo
@@ -403,7 +403,7 @@ async fn verification_path_must_match_location_value() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let err = repo
         .record_verification_in_tx(

@@ -5,6 +5,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use voom_store::StoreTx;
 
 use voom_core::{FileLocationId, FileVersionId, ProviderRelativeLocator, StorageRootId, VoomError};
 use voom_store::repo::library::library_roots::{EffectiveLibraryRoot, LibraryRoot};
@@ -74,7 +75,7 @@ pub(crate) async fn select_location(
 /// pool read cannot see that uncommitted retirement.
 pub(crate) async fn select_location_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_version_id: FileVersionId,
 ) -> Result<FileLocation, VoomError> {
     let mut rooted_locations = Vec::new();
