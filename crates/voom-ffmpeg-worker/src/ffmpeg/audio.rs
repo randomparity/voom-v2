@@ -1,0 +1,577 @@
+use serde_json::Value;
+use std::path::Path;
+use tokio::process::Command;
+use voom_worker_protocol::{ExtractAudioRequest, TranscodeAudioRequest};
+
+use super::audio_args::{
+    append_audio_encoding, append_audio_metadata, audio_container_format, audio_encoder,
+    pcm_precision, validate_ac3_source_facts, validate_eac3_source_facts,
+};
+use super::audio_probe::{
+    audio_facts_from_probe, disposition_bool, probe_audio_output, probe_audio_streams,
+    selected_source_streams, stream_tag,
+};
+use super::audio_verify::{
+    verify_extract_audio_probe, verify_synthesize_audio_probe, verify_transcode_audio_probe,
+};
+use super::copied_audio;
+use super::probe::probe_json;
+use super::process::run_ffmpeg_command;
+use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
+
+pub async fn run_ffmpeg_transcode_audio(
+    config: &FfmpegConfig,
+    input: &Path,
+    output: &Path,
+    request: &TranscodeAudioRequest,
+) -> Result<AudioOutputProbe, FfmpegError> {
+    if request.audio.add_track {
+        return run_ffmpeg_synthesize_audio(config, input, output, request).await;
+    }
+    let source_streams = probe_audio_streams(config, input).await?;
+    let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
+    validate_ac3_source_facts(request, &selected)?;
+    validate_eac3_source_facts(request, &selected)?;
+    let mut command = Command::new(&config.ffmpeg_path);
+    command.args(["-copyts"]);
+    if pcm_precision(&request.audio.target_codec).is_some() {
+        // Copied PCM with unknown layout must not acquire a channel-count guess.
+        command.args(["-guess_layout_max", "0"]);
+    }
+    command
+        .args(["-hide_banner", "-nostdin", "-n", "-i"])
+        .arg(input)
+        .arg("-map")
+        .arg("0")
+        .arg("-c")
+        .arg("copy");
+
+    for source in &selected {
+        command
+            .arg(format!("-c:a:{}", source.audio_ordinal))
+            .arg(audio_encoder(&request.audio.target_codec)?);
+        append_audio_encoding(&mut command, source.audio_ordinal, source, request)?;
+        append_audio_metadata(&mut command, source.audio_ordinal, source);
+    }
+    if pcm_precision(&request.audio.target_codec).is_some() {
+        command.args(["-pcm_wavex", "1"]);
+    }
+    command.args(["-avoid_negative_ts", "disabled"]);
+    if config.has_audio_duration() {
+        command.args(["-preserve_audio_duration", "1"]);
+    }
+    command
+        .arg("-map_metadata")
+        .arg("0")
+        .arg("-f")
+        .arg(audio_container_format(&request.output.container)?)
+        .arg(output)
+        .kill_on_drop(true);
+
+    run_ffmpeg_command(config, command).await?;
+    let probe = probe_audio_output(
+        config,
+        output,
+        &request.output.container,
+        &request.selection.selected_streams,
+        Some(&request.audio.target_codec),
+    )
+    .await?;
+    verify_transcode_audio_probe(
+        &selected,
+        &request.selection.selected_streams,
+        request,
+        &probe,
+    )?;
+    copied_audio::verify(
+        config,
+        input,
+        output,
+        &request.selection.selected_streams,
+        false,
+    )
+    .await?;
+    Ok(probe)
+}
+
+/// `synthesize audio` (ADR 0026, #276): keep every source stream (`-map 0 -c
+/// copy`) and *append* a downmixed companion (`-ac <target_channels>`) per
+/// selected source. Each companion is tagged with the request's (new) snapshot
+/// stream id so the output probe and lineage can identify the derived track.
+async fn run_ffmpeg_synthesize_audio(
+    config: &FfmpegConfig,
+    input: &Path,
+    output: &Path,
+    request: &TranscodeAudioRequest,
+) -> Result<AudioOutputProbe, FfmpegError> {
+    let target_channels = request.audio.target_channels.ok_or_else(|| {
+        FfmpegError::OutputFactsMismatch("synthesize audio requires target_channels".to_owned())
+    })?;
+    if request.audio.target_codec == "ac3" && !matches!(target_channels, 1 | 2 | 6) {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "AC-3 synthesis supports only mono/1, stereo/2 or 5.1/6 target channels".to_owned(),
+        ));
+    }
+    let input_probe = probe_json(config, input).await?;
+    let source_streams = audio_facts_from_probe(&input_probe)?;
+    if request.audio.compatibility.is_some() {
+        validate_compatibility_source(request, &source_streams)?;
+    } else if source_streams
+        .iter()
+        .filter(|source| {
+            request
+                .selection
+                .selected_streams
+                .iter()
+                .any(|selected| selected.provider_stream_index == source.provider_stream_index)
+        })
+        .any(|source| {
+            source
+                .channels
+                .is_none_or(|channels| target_channels >= channels)
+        })
+    {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "ordinary synthesis requires a strict downmix".to_owned(),
+        ));
+    }
+    let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
+    validate_ac3_source_facts(request, &selected)?;
+    let mut command = Command::new(&config.ffmpeg_path);
+    command.args(["-copyts"]);
+    if pcm_precision(&request.audio.target_codec).is_some() {
+        // Copied PCM with unknown layout must not acquire a channel-count guess.
+        command.args(["-guess_layout_max", "0"]);
+    }
+    command
+        .args(["-hide_banner", "-nostdin", "-n", "-i"])
+        .arg(input)
+        .arg("-map")
+        .arg("0")
+        .arg("-map")
+        .arg("-0:t?")
+        .arg("-c")
+        .arg("copy");
+    append_synthesis_tracks(
+        &mut command,
+        request,
+        &selected,
+        &source_streams,
+        target_channels,
+    )?;
+    if let Some(compatibility) = &request.audio.compatibility {
+        append_compatibility_identities(&mut command, &input_probe, compatibility, request)?;
+    }
+    if pcm_precision(&request.audio.target_codec).is_some() {
+        command.args(["-pcm_wavex", "1"]);
+    }
+    command.args(["-avoid_negative_ts", "disabled"]);
+    if config.has_audio_duration() {
+        command.args(["-preserve_audio_duration", "1"]);
+    }
+    command
+        .arg("-map")
+        .arg("0:t?")
+        .arg("-map_metadata")
+        .arg("0")
+        .arg("-f")
+        .arg(audio_container_format(&request.output.container)?)
+        .arg(output)
+        .kill_on_drop(true);
+
+    run_ffmpeg_command(config, command).await?;
+    let probe = probe_audio_output(
+        config,
+        output,
+        &request.output.container,
+        &request.selection.selected_streams,
+        Some(&request.audio.target_codec),
+    )
+    .await?;
+    verify_synthesize_audio_probe(&selected, request, target_channels, &probe)?;
+    if let Some(compatibility) = &request.audio.compatibility {
+        let actual = probe_json(config, output).await?;
+        verify_compatibility_identities(&input_probe, &actual, compatibility, request)?;
+    }
+    copied_audio::verify(
+        config,
+        input,
+        output,
+        &request.selection.selected_streams,
+        true,
+    )
+    .await?;
+    Ok(probe)
+}
+
+fn append_synthesis_tracks(
+    command: &mut Command,
+    request: &TranscodeAudioRequest,
+    selected: &[SourceAudioFact],
+    source_streams: &[SourceAudioFact],
+    target_channels: u64,
+) -> Result<(), FfmpegError> {
+    // Explicit original defaults also prevent FFmpeg from choosing a default
+    // automatically when the source has none. Relative flags retain other bits.
+    for source in source_streams {
+        command
+            .arg(format!("-disposition:a:{}", source.audio_ordinal))
+            .arg(if source.default == Some(true) {
+                "+default"
+            } else {
+                "-default"
+            });
+    }
+    // Companions are appended after the copied originals, so their output audio
+    // ordinal starts at the original audio-stream count.
+    let original_audio_count = source_streams.len();
+
+    let preserve_observed_ids = source_streams
+        .iter()
+        .any(|source| source.snapshot_stream_id.is_some());
+    for (offset, (source, selected_ref)) in selected
+        .iter()
+        .zip(&request.selection.selected_streams)
+        .enumerate()
+    {
+        let out_ordinal = original_audio_count + offset;
+        command
+            .arg("-map")
+            .arg(format!("0:{}", source.provider_stream_index))
+            .arg(format!("-c:a:{out_ordinal}"))
+            .arg(audio_encoder(&request.audio.target_codec)?)
+            .arg(format!("-ac:a:{out_ordinal}"))
+            .arg(target_channels.to_string());
+        append_audio_encoding(command, out_ordinal, source, request)?;
+        append_audio_metadata(command, out_ordinal, source);
+        if let Some(compatibility) = &request.audio.compatibility {
+            command
+                .arg(format!("-channel_layout:a:{out_ordinal}"))
+                .arg(&compatibility.target_channel_layout)
+                .arg(format!("-metadata:s:a:{out_ordinal}"))
+                .arg(format!(
+                    "voom_compatibility_source_stream_id={}",
+                    compatibility.source_snapshot_stream_id
+                ));
+            command
+                .arg(format!("-metadata:s:a:{}", source.audio_ordinal))
+                .arg(format!(
+                    "snapshot_stream_id={}",
+                    compatibility.source_snapshot_stream_id
+                ));
+        } else if preserve_observed_ids {
+            // Tagged inputs carry observed identities. A new ordinary companion
+            // must neither duplicate its source ID nor impersonate its association.
+            command
+                .arg(format!("-metadata:s:a:{out_ordinal}"))
+                .arg(format!(
+                    "voom_compatibility_stream_id={}",
+                    selected_ref.snapshot_stream_id
+                ))
+                .arg(format!("-metadata:s:a:{out_ordinal}"))
+                .arg("voom_compatibility_source_stream_id=");
+        }
+        // A companion inherits metadata, but must not compete with the source's
+        // default selection. Keep ordinary transcode metadata handling unchanged.
+        command
+            .arg(format!("-disposition:a:{out_ordinal}"))
+            .arg("-default");
+    }
+    Ok(())
+}
+
+fn validate_compatibility_source(
+    request: &TranscodeAudioRequest,
+    sources: &[SourceAudioFact],
+) -> Result<(), FfmpegError> {
+    let Some(settings) = &request.audio.compatibility else {
+        return Ok(());
+    };
+    let [selected] = request.selection.selected_streams.as_slice() else {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "compatibility requires one selected source".to_owned(),
+        ));
+    };
+    let source = sources
+        .iter()
+        .find(|source| source.provider_stream_index == selected.provider_stream_index)
+        .ok_or_else(|| {
+            FfmpegError::OutputFactsMismatch(
+                "compatibility source absent from actual probe".to_owned(),
+            )
+        })?;
+    let layout = settings.source_channel_layout.as_str();
+    let channels = settings.source_channels;
+    let supported = matches!(
+        (channels, layout),
+        (1, "mono")
+            | (2, "stereo")
+            | (3, "2.1" | "3.0" | "3.0(back)")
+            | (
+                4,
+                "3.1" | "4.0" | "quad" | "quad(side)" | "4 channels (FL+FR+LFE+BC)"
+            )
+            | (5, "4.1" | "5.0" | "5.0(side)")
+            | (6, "5.1" | "5.1(side)")
+            | (8, "7.1")
+    );
+    let target_layout = match layout {
+        "quad" => "quad(side)",
+        "5.0" => "5.0(side)",
+        "5.1" | "7.1" => "5.1(side)",
+        other => other,
+    };
+    if !supported
+        || !request.audio.add_track
+        || source.channels != Some(u64::from(channels))
+        || source.channel_layout.as_deref() != Some(layout)
+        || source
+            .snapshot_stream_id
+            .as_deref()
+            .is_some_and(|id| id != settings.source_snapshot_stream_id)
+        || settings.source_snapshot_stream_id == selected.snapshot_stream_id
+        || request.audio.target_codec != if channels <= 2 { "aac" } else { "eac3" }
+        || request.audio.target_channels
+            != Some(u64::from(if channels == 8 { 6 } else { channels }))
+        || settings.target_channel_layout != target_layout
+    {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "compatibility source or target differs from actual supported source facts".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn retained_compatibility_streams<'a>(
+    probe: &'a Value,
+    settings: &'a voom_worker_protocol::AudioCompatibilitySettings,
+) -> Result<
+    Vec<(
+        &'a Value,
+        &'a voom_worker_protocol::CompatibilityStreamIdentity,
+    )>,
+    FfmpegError,
+> {
+    let invalid = || {
+        FfmpegError::OutputFactsMismatch(
+            "compatibility retained inventory differs from actual input".to_owned(),
+        )
+    };
+    let streams = probe
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if streams.len() != settings.retained_streams.len() {
+        return Err(invalid());
+    }
+    let mut pairs = Vec::with_capacity(streams.len());
+    let mut ids = std::collections::BTreeSet::new();
+    let mut previous = None;
+    for identity in &settings.retained_streams {
+        if identity.snapshot_stream_id.trim().is_empty()
+            || !ids.insert(&identity.snapshot_stream_id)
+            || previous.is_some_and(|index| index >= identity.provider_stream_index)
+        {
+            return Err(invalid());
+        }
+        let mut matches = streams.iter().filter(|stream| {
+            stream.get("index").and_then(Value::as_u64)
+                == Some(u64::from(identity.provider_stream_index))
+        });
+        let stream = matches.next().ok_or_else(invalid)?;
+        if matches.next().is_some()
+            || stream_tag(stream, "voom_compatibility_stream_id")
+                .is_some_and(|id| id != identity.snapshot_stream_id)
+        {
+            return Err(invalid());
+        }
+        pairs.push((stream, identity));
+        previous = Some(identity.provider_stream_index);
+    }
+    // Synthesis maps non-attachments, appends one companion, then attachments.
+    pairs.sort_by_key(|(stream, identity)| {
+        (
+            stream.get("codec_type").and_then(Value::as_str) == Some("attachment"),
+            identity.provider_stream_index,
+        )
+    });
+    Ok(pairs)
+}
+
+fn append_compatibility_identities(
+    command: &mut Command,
+    probe: &Value,
+    settings: &voom_worker_protocol::AudioCompatibilitySettings,
+    request: &TranscodeAudioRequest,
+) -> Result<(), FfmpegError> {
+    let retained = retained_compatibility_streams(probe, settings)?;
+    let companion_index = retained
+        .iter()
+        .filter(|(stream, _)| {
+            stream.get("codec_type").and_then(Value::as_str) != Some("attachment")
+        })
+        .count();
+    for (ordinal, (stream, identity)) in retained.iter().enumerate() {
+        let output_index = ordinal + usize::from(ordinal >= companion_index);
+        command
+            .arg(format!("-metadata:s:{output_index}"))
+            .arg(format!(
+                "voom_compatibility_stream_id={}",
+                identity.snapshot_stream_id
+            ));
+        command.arg(format!("-disposition:{output_index}")).arg(
+            if disposition_bool(stream, "default") == Some(true) {
+                "+default"
+            } else {
+                "-default"
+            },
+        );
+    }
+    let [selected] = request.selection.selected_streams.as_slice() else {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "compatibility requires one companion".to_owned(),
+        ));
+    };
+    if retained
+        .iter()
+        .any(|(_, identity)| identity.snapshot_stream_id == selected.snapshot_stream_id)
+        || !retained.iter().any(|(_, identity)| {
+            identity.snapshot_stream_id == settings.source_snapshot_stream_id
+                && identity.provider_stream_index == selected.provider_stream_index
+        })
+    {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "compatibility source/result inventory disagrees".to_owned(),
+        ));
+    }
+    command
+        .arg(format!("-metadata:s:{companion_index}"))
+        .arg(format!(
+            "voom_compatibility_stream_id={}",
+            selected.snapshot_stream_id
+        ));
+    Ok(())
+}
+
+fn verify_compatibility_identities(
+    input: &Value,
+    actual: &Value,
+    settings: &voom_worker_protocol::AudioCompatibilitySettings,
+    request: &TranscodeAudioRequest,
+) -> Result<(), FfmpegError> {
+    let retained = retained_compatibility_streams(input, settings)?;
+    let invalid = || {
+        FfmpegError::OutputFactsMismatch(
+            "compatibility output lost retained identity or facts".to_owned(),
+        )
+    };
+    let streams = actual
+        .get("streams")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if streams.len() != retained.len() + 1 {
+        return Err(invalid());
+    }
+    for (source, identity) in retained {
+        let matches = streams
+            .iter()
+            .filter(|stream| {
+                stream_tag(stream, "voom_compatibility_stream_id").as_deref()
+                    == Some(identity.snapshot_stream_id.as_str())
+            })
+            .collect::<Vec<_>>();
+        let [observed] = matches.as_slice() else {
+            return Err(invalid());
+        };
+        for key in ["codec_type", "codec_name", "channels", "channel_layout"] {
+            if source.get(key) != observed.get(key) {
+                return Err(invalid());
+            }
+        }
+        for key in ["language", "title", "filename", "mimetype"] {
+            if stream_tag(source, key) != stream_tag(observed, key) {
+                return Err(invalid());
+            }
+        }
+        for key in ["default", "forced", "comment"] {
+            if disposition_bool(source, key) != disposition_bool(observed, key) {
+                return Err(invalid());
+            }
+        }
+    }
+    let [selected] = request.selection.selected_streams.as_slice() else {
+        return Err(invalid());
+    };
+    let matches = streams
+        .iter()
+        .filter(|stream| {
+            stream_tag(stream, "voom_compatibility_stream_id").as_deref()
+                == Some(selected.snapshot_stream_id.as_str())
+        })
+        .collect::<Vec<_>>();
+    let [derived] = matches.as_slice() else {
+        return Err(invalid());
+    };
+    if stream_tag(derived, "snapshot_stream_id").as_deref()
+        != Some(selected.snapshot_stream_id.as_str())
+        || stream_tag(derived, "voom_compatibility_source_stream_id").as_deref()
+            != Some(settings.source_snapshot_stream_id.as_str())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub async fn run_ffmpeg_extract_audio(
+    config: &FfmpegConfig,
+    input: &Path,
+    output: &Path,
+    request: &ExtractAudioRequest,
+) -> Result<AudioOutputProbe, FfmpegError> {
+    let source_streams = probe_audio_streams(config, input).await?;
+    let selected =
+        selected_source_streams(&source_streams, std::slice::from_ref(&request.selection))?;
+    let source = selected.first().ok_or_else(|| {
+        FfmpegError::OutputFactsMismatch("selected audio stream missing".to_owned())
+    })?;
+    let mut command = Command::new(&config.ffmpeg_path);
+    command
+        .arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-n")
+        .arg("-i")
+        .arg(input)
+        .arg("-map")
+        .arg(format!("0:{}", source.provider_stream_index))
+        .arg("-c:a")
+        .arg(audio_encoder(&request.output.audio_codec)?);
+    if request.output.audio_codec == "opus" && source.channels.is_some_and(|channels| channels > 2)
+    {
+        command.arg("-mapping_family").arg("1");
+        if source.channels == Some(6) {
+            command.arg("-channel_layout").arg("5.1");
+        }
+    }
+    append_audio_metadata(&mut command, 0, source);
+    command
+        .arg("-f")
+        .arg(audio_container_format(&request.output.container)?)
+        .arg(output)
+        .kill_on_drop(true);
+
+    run_ffmpeg_command(config, command).await?;
+    let probe = probe_audio_output(
+        config,
+        output,
+        &request.output.container,
+        std::slice::from_ref(&request.selection),
+        Some(&request.output.audio_codec),
+    )
+    .await?;
+    verify_extract_audio_probe(source, request, &probe)?;
+    Ok(probe)
+}
+
+#[cfg(test)]
+#[path = "audio_test.rs"]
+mod tests;

@@ -1,0 +1,322 @@
+use std::ffi::OsString;
+use voom_core::VideoEncoderBackend;
+use voom_worker_protocol::TranscodeVideoProfile;
+
+use super::{FfmpegError, VAAPI_HEVC_ENCODER};
+
+/// Returns the video codec arguments for the given profile.
+///
+/// When `copy_video` is true, emits `-c:v copy` regardless of encoder. Otherwise
+/// it dispatches on the encoder's declared backend, like every other hardware
+/// branch in this file, so adding a backend fails to compile here rather than
+/// falling into a catch-all. The encoder *name* still discriminates inside the
+/// software arm, because three software encoders share one backend and take
+/// different flags — but that arm's fallthrough can now only be reached by a
+/// software encoder, which needs no device arguments at all.
+///
+/// # Errors
+/// Returns `FfmpegError::OutputFactsMismatch` for an encoder with no descriptor,
+/// and for a software encoder this function has no flags for. Both are defensive:
+/// the handler's contract validation rejects unknown encoders first, and neither
+/// may silently pass through.
+pub fn video_codec_args(
+    profile: &TranscodeVideoProfile,
+    copy_video: bool,
+) -> Result<Vec<OsString>, FfmpegError> {
+    if copy_video {
+        return Ok(vec![OsString::from("-c:v"), OsString::from("copy")]);
+    }
+    let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
+        FfmpegError::OutputFactsMismatch(format!("unknown video encoder `{}`", profile.encoder))
+    })?;
+    match descriptor.backend {
+        VideoEncoderBackend::Nvidia => video_codec_args_nvenc(profile),
+        VideoEncoderBackend::Vaapi => video_codec_args_vaapi(profile),
+        VideoEncoderBackend::VideoToolbox => video_codec_args_videotoolbox(profile),
+        VideoEncoderBackend::Software => match profile.encoder.as_str() {
+            "libx265" => video_codec_args_x265(profile),
+            "libsvtav1" => video_codec_args_svtav1(profile),
+            "libaom-av1" => video_codec_args_libaom(profile),
+            other => Err(FfmpegError::OutputFactsMismatch(format!(
+                "unknown video encoder `{other}`"
+            ))),
+        },
+    }
+}
+
+fn video_codec_args_x265(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
+    let mut args = vec![
+        OsString::from("-c:v"),
+        OsString::from("libx265"),
+        OsString::from("-crf"),
+        required_quality(profile.crf, "crf", &profile.encoder)?,
+        OsString::from("-preset"),
+        required_preset(profile)?,
+    ];
+    if let Some(tune) = &profile.tune {
+        args.push(OsString::from("-tune"));
+        args.push(OsString::from(tune));
+    }
+    if let Some(codec_profile) = &profile.codec_profile {
+        args.push(OsString::from("-profile:v"));
+        args.push(OsString::from(codec_profile));
+    }
+    if let Some(level) = &profile.codec_level {
+        args.push(OsString::from("-level"));
+        args.push(OsString::from(level));
+    }
+    append_pixel_format_arg(&mut args, profile);
+    Ok(args)
+}
+
+fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
+    let mut args = vec![
+        OsString::from("-c:v"),
+        OsString::from("libsvtav1"),
+        OsString::from("-crf"),
+        required_quality(profile.crf, "crf", &profile.encoder)?,
+        OsString::from("-preset"),
+        required_preset(profile)?,
+    ];
+    if let Some(codec_profile) = &profile.codec_profile {
+        args.push(OsString::from("-profile:v"));
+        args.push(OsString::from(codec_profile));
+    }
+    // tune and level go via -svtav1-params for libsvtav1
+    let mut svt_params: Vec<String> = Vec::new();
+    if let Some(tune) = &profile.tune {
+        svt_params.push(format!("tune={tune}"));
+    }
+    if let Some(level) = &profile.codec_level {
+        svt_params.push(format!("level={level}"));
+    }
+    if !svt_params.is_empty() {
+        args.push(OsString::from("-svtav1-params"));
+        args.push(OsString::from(svt_params.join(":")));
+    }
+    append_pixel_format_arg(&mut args, profile);
+    Ok(args)
+}
+
+fn video_codec_args_libaom(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
+    let mut args = vec![
+        OsString::from("-c:v"),
+        OsString::from("libaom-av1"),
+        OsString::from("-crf"),
+        required_quality(profile.crf, "crf", &profile.encoder)?,
+        OsString::from("-b:v"),
+        OsString::from("0"),
+        OsString::from("-cpu-used"),
+        required_preset(profile)?,
+    ];
+    if let Some(tune) = &profile.tune {
+        args.push(OsString::from("-tune"));
+        args.push(OsString::from(tune));
+    }
+    if let Some(codec_profile) = &profile.codec_profile {
+        args.push(OsString::from("-profile:v"));
+        args.push(OsString::from(codec_profile));
+    }
+    append_pixel_format_arg(&mut args, profile);
+    Ok(args)
+}
+
+fn video_codec_args_nvenc(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
+    let mut args = vec![
+        OsString::from("-c:v"),
+        OsString::from("hevc_nvenc"),
+        OsString::from("-rc"),
+        OsString::from("vbr"),
+        OsString::from("-cq"),
+        required_quality(profile.cq, "cq", &profile.encoder)?,
+        OsString::from("-b:v"),
+        OsString::from("0"),
+        OsString::from("-preset"),
+        required_preset(profile)?,
+    ];
+    if let Some(tune) = &profile.tune {
+        args.push(OsString::from("-tune"));
+        args.push(OsString::from(tune));
+    }
+    if let Some(codec_profile) = &profile.codec_profile {
+        args.push(OsString::from("-profile:v"));
+        args.push(OsString::from(codec_profile));
+    }
+    if let Some(level) = &profile.codec_level {
+        args.push(OsString::from("-level"));
+        args.push(OsString::from(level));
+    }
+    Ok(args)
+}
+
+/// `hevc_vaapi` encoder arguments (spec §7).
+///
+/// `-rc_mode CQP` is always stated: `auto` is `FFmpeg`'s default, so relying on it
+/// would let rate control move with an `FFmpeg` or driver upgrade (ADR 0052 §5).
+/// `-profile:v` carries the operator's `codec_profile` **by name** — the option is
+/// int-typed but has named constants, so `FFmpeg` resolves `main10` and rejects an
+/// unknown name, which is exactly the behavior we want and needs no mapping table
+/// here. It is emitted only when set, because the uploaded surface format already
+/// selects the profile (spec §2.2) and inventing one would state a choice the
+/// operator did not make. There is no `-preset` (the encoder has none), no
+/// `-b:v 0` (CQP needs none), and no `-pix_fmt`: a VAAPI pixel format names a
+/// hardware surface and is carried by the upload filter.
+fn video_codec_args_vaapi(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
+    if let Some(level) = &profile.codec_level {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "encoder `{VAAPI_HEVC_ENCODER}` accepts no codec_level; got `{level}`"
+        )));
+    }
+    let mut args = vec![
+        OsString::from("-c:v"),
+        OsString::from(VAAPI_HEVC_ENCODER),
+        OsString::from("-rc_mode"),
+        OsString::from("CQP"),
+        OsString::from("-qp"),
+        required_quality(profile.qp, "qp", &profile.encoder)?,
+    ];
+    if let Some(codec_profile) = &profile.codec_profile {
+        args.push(OsString::from("-profile:v"));
+        args.push(OsString::from(codec_profile));
+    }
+    Ok(args)
+}
+
+fn video_codec_args_videotoolbox(
+    profile: &TranscodeVideoProfile,
+) -> Result<Vec<OsString>, FfmpegError> {
+    let bitrate_kbps = profile.bitrate_kbps.ok_or_else(|| {
+        FfmpegError::OutputFactsMismatch(format!(
+            "encoder `{}` requires `bitrate_kbps`",
+            profile.encoder
+        ))
+    })?;
+    let mut args = vec![
+        OsString::from("-c:v"),
+        OsString::from(&profile.encoder),
+        OsString::from("-allow_sw"),
+        OsString::from("0"),
+        OsString::from("-b:v"),
+        OsString::from(format!("{bitrate_kbps}k")),
+    ];
+    if let Some(codec_profile) = &profile.codec_profile {
+        args.push(OsString::from("-profile:v"));
+        args.push(OsString::from(codec_profile));
+    }
+    if let Some(level) = &profile.codec_level {
+        args.push(OsString::from("-level"));
+        args.push(OsString::from(level));
+    }
+    Ok(args)
+}
+
+/// Every encoder reaching this module has a speed knob, so a missing `preset` is a
+/// contract violation to report — never a value to substitute.
+fn required_preset(profile: &TranscodeVideoProfile) -> Result<OsString, FfmpegError> {
+    let Some(preset) = &profile.preset else {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "encoder `{}` requires `preset`",
+            profile.encoder
+        )));
+    };
+    Ok(OsString::from(preset))
+}
+
+fn required_quality(
+    value: Option<u8>,
+    field: &str,
+    encoder: &str,
+) -> Result<OsString, FfmpegError> {
+    let Some(value) = value else {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "encoder `{encoder}` requires `{field}`"
+        )));
+    };
+    Ok(OsString::from(value.to_string()))
+}
+
+fn append_pixel_format_arg(args: &mut Vec<OsString>, profile: &TranscodeVideoProfile) {
+    if let Some(pixel_format) = &profile.pixel_format {
+        args.push(OsString::from("-pix_fmt"));
+        args.push(OsString::from(pixel_format));
+    }
+}
+
+/// Returns container/format arguments for the given container and video codec.
+///
+/// - `mkv` → `-f matroska`
+/// - `mp4` + `h264` → `-f mp4 -tag:v avc1`
+/// - `mp4` + `hevc` → `-f mp4 -tag:v hvc1`
+/// - `mp4` + `av1` → `-f mp4 -tag:v av01`
+///
+/// # Errors
+/// Returns `FfmpegError::OutputFactsMismatch` for an mp4 container with a video
+/// codec that has no defined mp4 tag, or for any container other than mkv/mp4.
+/// `validate_request_contract` already gates the container to mkv/mp4, so an
+/// unsupported container here means an upstream contract was bypassed; we fail
+/// loud rather than pass an unvalidated `-f <container>` to ffmpeg.
+pub fn container_args(container: &str, codec: &str) -> Result<Vec<OsString>, FfmpegError> {
+    match container {
+        "mkv" => Ok(vec![OsString::from("-f"), OsString::from("matroska")]),
+        "mp4" => {
+            let tag = match codec {
+                "h264" => "avc1",
+                "hevc" => "hvc1",
+                "av1" => "av01",
+                other => {
+                    return Err(FfmpegError::OutputFactsMismatch(format!(
+                        "unsupported mp4 video codec {other}"
+                    )));
+                }
+            };
+            Ok(vec![
+                OsString::from("-f"),
+                OsString::from("mp4"),
+                OsString::from("-tag:v"),
+                OsString::from(tag),
+            ])
+        }
+        other => Err(FfmpegError::OutputFactsMismatch(format!(
+            "unsupported transcode_video output container `{other}` (mkv or mp4)"
+        ))),
+    }
+}
+
+/// Returns the scale filter arguments for aspect-preserving downscale-only.
+///
+/// Only emits `-vf scale=...` when the source dimensions exceed the profile's
+/// caps. A missing cap is treated as unbounded so a single-dimension cap is
+/// honored independently (matching policy validation and the planner, which
+/// treat `max_width` and `max_height` as independent). The filter forces even
+/// dimensions (required by most codecs).
+#[must_use]
+pub fn scale_args(profile: &TranscodeVideoProfile, src_w: u32, src_h: u32) -> Vec<OsString> {
+    software_scale_filter(profile, src_w, src_h)
+        .map(|filter| vec![OsString::from("-vf"), OsString::from(filter)])
+        .unwrap_or_default()
+}
+
+pub(super) fn software_scale_filter(
+    profile: &TranscodeVideoProfile,
+    src_w: u32,
+    src_h: u32,
+) -> Option<String> {
+    if profile.max_width.is_none() && profile.max_height.is_none() {
+        return None;
+    }
+    let cap_w = profile.max_width.unwrap_or(u32::MAX);
+    let cap_h = profile.max_height.unwrap_or(u32::MAX);
+    if src_w <= cap_w && src_h <= cap_h {
+        return None;
+    }
+    // Downscale-only, preserve aspect, force even dims.
+    // See also: voom-plan/src/planner.rs for the dimension-cap logic.
+    Some(format!(
+        "scale='min({cap_w},iw)':'min({cap_h},ih)':force_original_aspect_ratio=decrease,\
+         scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    ))
+}
+
+#[cfg(test)]
+#[path = "args_test.rs"]
+mod tests;

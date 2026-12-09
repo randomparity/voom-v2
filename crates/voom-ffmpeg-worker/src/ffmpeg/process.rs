@@ -1,0 +1,110 @@
+use tokio::process::Command;
+use tokio::time::{Duration, timeout};
+use voom_worker_protocol::bounded_error_diagnostic;
+
+use super::{FfmpegConfig, FfmpegError};
+
+/// Diagnostics that mean the *input bytes* are structurally unusable regardless
+/// of the ffmpeg build — a permanent `FailureClass::MalformedMedia`, not a
+/// transient tool failure. Deliberately narrow (precision over recall): a missed
+/// signature degrades to the pre-existing retriable `FfmpegFailed`/`FfprobeFailed`
+/// mapping, whereas a false positive would wrongly condemn a transient failure.
+/// See `docs/adr/0024`. Kept in sync with the ffprobe worker's copy.
+fn is_malformed_media_stderr(stderr: &str) -> bool {
+    const SIGNATURES: [&str; 4] = [
+        "invalid data found when processing input",
+        "moov atom not found",
+        "error opening input",
+        "header missing",
+    ];
+    let lowered = stderr.to_ascii_lowercase();
+    SIGNATURES
+        .iter()
+        .any(|signature| lowered.contains(signature))
+}
+
+/// Classify a non-zero process exit. A structural-input-fault stderr on a real
+/// exit (not a signal kill) is a permanent [`FfmpegError::MalformedMedia`];
+/// anything else takes the caller's transient constructor
+/// (`FfmpegFailed`/`FfprobeFailed`).
+pub(super) fn classify_process_failure(
+    output: &std::process::Output,
+    transient: impl Fn(String) -> FfmpegError,
+) -> FfmpegError {
+    let malformed = output.status.code().is_some()
+        && is_malformed_media_stderr(&String::from_utf8_lossy(&output.stderr));
+    let message = command_error(output);
+    if malformed {
+        return FfmpegError::MalformedMedia(message);
+    }
+    transient(message)
+}
+
+pub(super) fn is_text_file_busy(err: &std::io::Error) -> bool {
+    // ETXTBSY: attempted to exec a file currently open for writing. Transient in
+    // a multithreaded process when a sibling thread's fork briefly inherited a
+    // writable fd to a freshly written executable; it clears once that child
+    // exec()s. 26 on Linux and macOS.
+    const ETXTBSY: i32 = 26;
+    err.raw_os_error() == Some(ETXTBSY)
+}
+
+/// Run `command` to completion, retrying a bounded number of times on ETXTBSY
+/// with a short backoff. See [`is_text_file_busy`] for why the condition is
+/// transient. A real ffmpeg binary is never rewritten, so this only fires in
+/// tests that stub the executable.
+pub(super) async fn output_retrying_etxtbsy(
+    command: &mut Command,
+) -> std::io::Result<std::process::Output> {
+    const MAX_ATTEMPTS: u32 = 5;
+    command.env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string());
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        match command.output().await {
+            Err(err) if is_text_file_busy(&err) && attempt < MAX_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+pub(super) async fn run_ffmpeg_command(
+    config: &FfmpegConfig,
+    mut command: Command,
+) -> Result<(), FfmpegError> {
+    let process_output = timeout(
+        config.process_timeout,
+        output_retrying_etxtbsy(&mut command),
+    )
+    .await
+    .map_err(|_| FfmpegError::FfmpegFailed("ffmpeg timed out".to_owned()))?
+    .map_err(|err| FfmpegError::FfmpegFailed(err.to_string()))?;
+    if !process_output.status.success() {
+        return Err(classify_process_failure(
+            &process_output,
+            FfmpegError::FfmpegFailed,
+        ));
+    }
+    Ok(())
+}
+
+fn command_error(output: &std::process::Output) -> String {
+    format!(
+        "status {}: {}",
+        output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+        bounded_error_diagnostic(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    )
+}
+
+#[cfg(test)]
+#[path = "process_test.rs"]
+mod tests;
