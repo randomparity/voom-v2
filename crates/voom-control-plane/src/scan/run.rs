@@ -65,12 +65,15 @@ impl ControlPlane {
         validate_idle_timeout(idle_timeout_seconds)?;
         let mut tx = begin_read_then_write(&self.pool, "run: request_scan_run").await?;
         let now = self.clock().now();
-        let expired = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
+        let expired = self
+            .scan_session_repo()
+            .stale_expired_in_tx(&mut tx, now)
+            .await?;
         for session in &expired {
             append_lifecycle_event(self, &mut tx, session, now).await?;
         }
         let effective = self
-            .libraries
+            .libraries()
             .effective_library_root_in_tx(&mut tx, storage_root_id)
             .await?;
         let Some(effective) = effective else {
@@ -96,7 +99,7 @@ impl ControlPlane {
         })?;
 
         let session = self
-            .scan_sessions
+            .scan_session_repo()
             .insert_requested_in_tx(
                 &mut tx,
                 NewScanSession {

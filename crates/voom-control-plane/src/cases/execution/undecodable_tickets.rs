@@ -55,7 +55,7 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "tickets: fail_undecodable_workflow_ticket").await?;
         let ticket = self
-            .tickets
+            .tickets()
             .get_in_tx(&mut tx, ticket_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("ticket {ticket_id}")))?;
@@ -142,7 +142,7 @@ impl ControlPlane {
         let corrupt =
             |what: String| VoomError::database(format!("failed ticket {ticket_id} {what}"));
         let event = self
-            .events
+            .events()
             .latest_ticket_failure_in_tx(tx, ticket_id)
             .await?
             .ok_or_else(|| corrupt("has no ticket failure event".to_owned()))?;
@@ -165,7 +165,7 @@ impl ControlPlane {
             .issue_id
             .ok_or_else(|| corrupt("has a terminal event without an issue".to_owned()))?;
         let provenance = self
-            .issues
+            .issues()
             .terminal_failure_provenance_in_tx(tx, ticket_id)
             .await?
             .ok_or_else(|| corrupt(format!("has no terminal_failure issue {event_issue}")))?;
@@ -187,7 +187,7 @@ impl ControlPlane {
         ticket: &Ticket,
     ) -> Result<(), VoomError> {
         match self
-            .leases
+            .leases()
             .concluded_lease_for_ticket_in_tx(tx, ticket.id)
             .await?
         {

@@ -190,7 +190,7 @@ impl ControlPlane {
         plan: &ExecutionPlan,
         backup_root_present: bool,
     ) -> Result<Vec<SafetyBlock>, VoomError> {
-        let Some(policy) = self.safety_policies.get_by_slug(slug).await? else {
+        let Some(policy) = self.safety_policies().get_by_slug(slug).await? else {
             return Ok(vec![SafetyBlock::PolicyNotFound]);
         };
         if !policy.is_current_schema() {
@@ -218,7 +218,10 @@ impl ControlPlane {
         }
         for file_version_id in plan_file_version_targets(plan) {
             if policy.block_on_failed_records {
-                let latest = self.backups.latest_by_file_version(file_version_id).await?;
+                let latest = self
+                    .backups()
+                    .latest_by_file_version(file_version_id)
+                    .await?;
                 if latest.is_some_and(|b| b.status == BackupStatus::Failed) {
                     blocks.push(SafetyBlock::BlockedByFailedRecord {
                         source_file_version_id: file_version_id.0,
@@ -227,7 +230,7 @@ impl ControlPlane {
             }
             if policy.block_on_recovery_required_records
                 && self
-                    .artifacts
+                    .artifacts()
                     .has_recovery_required_for_source_version(file_version_id)
                     .await?
             {
@@ -266,7 +269,7 @@ impl ControlPlane {
         }
         let draft = safety_issue_draft(&dedupe_key, slug, &blocks);
         let mutation = self
-            .issues
+            .issues()
             .upsert_policy_noncompliant_in_tx(&mut tx, draft, now)
             .await?;
         emit_safety_issue_event(self, &mut tx, &mutation, policy_version_id, now).await?;
@@ -285,7 +288,7 @@ impl ControlPlane {
         now: time::OffsetDateTime,
     ) -> Result<(), VoomError> {
         if let Some(mutation) = self
-            .issues
+            .issues()
             .resolve_policy_noncompliant_by_dedupe_key_in_tx(
                 tx,
                 dedupe_key,
@@ -352,7 +355,7 @@ async fn emit_safety_issue_event(
         PolicyIssueMutationKind::Unchanged => return Ok(()),
     };
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::System,
         Some(mutation.row.id.0),

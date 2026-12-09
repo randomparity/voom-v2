@@ -24,7 +24,7 @@ impl ControlPlane {
     /// # Errors
     /// Returns `Conflict` for a duplicate slug; propagates repository errors.
     pub async fn create_library(&self, input: NewLibrary) -> Result<Library, VoomError> {
-        self.libraries
+        self.libraries()
             .create_library(input, self.clock().now())
             .await
     }
@@ -34,7 +34,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn get_library(&self, id: LibraryId) -> Result<Option<Library>, VoomError> {
-        self.libraries.get_library(id).await
+        self.libraries().get_library(id).await
     }
 
     /// List libraries in creation order.
@@ -42,7 +42,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn list_libraries(&self) -> Result<Vec<Library>, VoomError> {
-        self.libraries.list_libraries().await
+        self.libraries().list_libraries().await
     }
 
     /// Apply a partial update to a library.
@@ -54,7 +54,7 @@ impl ControlPlane {
         id: LibraryId,
         update: LibraryUpdate,
     ) -> Result<Library, VoomError> {
-        self.libraries
+        self.libraries()
             .update_library(id, update, self.clock().now())
             .await
     }
@@ -68,7 +68,7 @@ impl ControlPlane {
         id: LibraryId,
         enabled: bool,
     ) -> Result<Library, VoomError> {
-        self.libraries
+        self.libraries()
             .set_library_enabled(id, enabled, self.clock().now())
             .await
     }
@@ -86,7 +86,7 @@ impl ControlPlane {
         profile_name: Option<&str>,
     ) -> Result<Library, VoomError> {
         if let Some(name) = profile_name {
-            match self.quality_scoring_profiles.get_by_name(name).await? {
+            match self.quality_scoring_profiles().get_by_name(name).await? {
                 Some(profile) if profile.retired_at.is_none() => {}
                 Some(_) => {
                     return Err(VoomError::NotFound(format!(
@@ -100,7 +100,7 @@ impl ControlPlane {
                 }
             }
         }
-        self.libraries
+        self.libraries()
             .set_default_scoring_profile(id, profile_name, self.clock().now())
             .await
     }
@@ -111,7 +111,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn delete_library(&self, id: LibraryId) -> Result<bool, VoomError> {
-        self.libraries.delete_library(id).await
+        self.libraries().delete_library(id).await
     }
 
     /// Create a configured node-owned library root and its lifecycle fact in
@@ -128,11 +128,11 @@ impl ControlPlane {
         let mut tx = begin_read_then_write(&self.pool, "libraries: create_library_root").await?;
         let result = async {
             let root = self
-                .libraries
+                .libraries()
                 .create_library_root_in_tx(&mut tx, input, now)
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::StorageRoot,
                 Some(root.id.0),
@@ -163,7 +163,7 @@ impl ControlPlane {
         &self,
         id: StorageRootId,
     ) -> Result<Option<LibraryRoot>, VoomError> {
-        self.libraries.get_library_root(id).await
+        self.libraries().get_library_root(id).await
     }
 
     /// List library roots, optionally filtered to one library.
@@ -174,7 +174,7 @@ impl ControlPlane {
         &self,
         library_id: Option<LibraryId>,
     ) -> Result<Vec<LibraryRoot>, VoomError> {
-        self.libraries.list_library_roots(library_id).await
+        self.libraries().list_library_roots(library_id).await
     }
 
     /// Read a root with the parent-library and owner-node availability overlay.
@@ -182,7 +182,7 @@ impl ControlPlane {
         &self,
         id: StorageRootId,
     ) -> Result<Option<EffectiveLibraryRoot>, VoomError> {
-        self.libraries.effective_library_root(id).await
+        self.libraries().effective_library_root(id).await
     }
 
     /// Apply a partial update to a library root.
@@ -194,7 +194,7 @@ impl ControlPlane {
         id: StorageRootId,
         update: LibraryRootUpdate,
     ) -> Result<LibraryRoot, VoomError> {
-        self.libraries
+        self.libraries()
             .update_library_root(id, update, self.clock().now())
             .await
     }
@@ -208,7 +208,7 @@ impl ControlPlane {
         id: StorageRootId,
         enabled: bool,
     ) -> Result<LibraryRoot, VoomError> {
-        self.libraries
+        self.libraries()
             .set_library_root_enabled(id, enabled, self.clock().now())
             .await
     }
@@ -224,11 +224,11 @@ impl ControlPlane {
             begin_read_then_write(&self.pool, "libraries: assign_library_root_owner").await?;
         let result = async {
             let root = self
-                .libraries
+                .libraries()
                 .assign_library_root_owner_in_tx(&mut tx, id, owner_node_id, now)
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::StorageRoot,
                 Some(id.0),
@@ -270,12 +270,12 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
         let prior = self
-            .libraries
+            .libraries()
             .get_library_root_in_tx(tx, id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("library root {id} not found")))?;
         let root = self
-            .libraries
+            .libraries()
             .activate_library_root_in_tx(tx, id, activation_identity.clone(), now)
             .await?;
         let owner_node_id = required_root_owner(&root)?;
@@ -295,7 +295,7 @@ impl ControlPlane {
             })
         };
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::StorageRoot,
             Some(id.0),
@@ -334,12 +334,12 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
         let root = self
-            .libraries
+            .libraries()
             .mark_library_root_unavailable_in_tx(tx, id, now)
             .await?;
         let owner_node_id = required_root_owner(&root)?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::StorageRoot,
             Some(id.0),
@@ -361,11 +361,11 @@ impl ControlPlane {
         let mut tx = begin_read_then_write(&self.pool, "libraries: retire_library_root").await?;
         let result = async {
             let root = self
-                .libraries
+                .libraries()
                 .retire_library_root_in_tx(&mut tx, id, now)
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::StorageRoot,
                 Some(id.0),

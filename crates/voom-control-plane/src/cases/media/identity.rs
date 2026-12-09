@@ -50,7 +50,7 @@ impl ControlPlane {
         let observed_at = discovered.observed_at;
         let mut tx = begin_read_then_write(&self.pool, "identity: record_discovered_file").await?;
         let outcome = self
-            .identity
+            .identity()
             .record_discovered_file_in_tx(&mut tx, discovered, alias_proof)
             .await?;
         match &outcome {
@@ -62,7 +62,7 @@ impl ControlPlane {
                 path_rule_evidence,
             } => {
                 append_event(
-                    &self.events,
+                    &self.events(),
                     &mut tx,
                     SubjectType::FileAsset,
                     Some(file_asset_id.0),
@@ -73,7 +73,7 @@ impl ControlPlane {
                 )
                 .await?;
                 let version = self
-                    .identity
+                    .identity()
                     .get_file_version_in_tx(&mut tx, *file_version_id)
                     .await?
                     .ok_or_else(|| {
@@ -82,7 +82,7 @@ impl ControlPlane {
                         ))
                     })?;
                 append_event(
-                    &self.events,
+                    &self.events(),
                     &mut tx,
                     SubjectType::FileVersion,
                     Some(version.id.0),
@@ -98,7 +98,7 @@ impl ControlPlane {
                 )
                 .await?;
                 let location = self
-                    .identity
+                    .identity()
                     .get_file_location_in_tx(&mut tx, *file_location_id)
                     .await?
                     .ok_or_else(|| {
@@ -108,7 +108,7 @@ impl ControlPlane {
                     })?;
                 let (storage_root_id, provider_relative_locator) = location.rooted_address()?;
                 append_event(
-                    &self.events,
+                    &self.events(),
                     &mut tx,
                     SubjectType::FileLocation,
                     Some(location.id.0),
@@ -133,7 +133,7 @@ impl ControlPlane {
                     .flatten()
                 {
                     let e = self
-                        .identity
+                        .identity()
                         .get_identity_evidence_in_tx(&mut tx, *ev_id)
                         .await?
                         .ok_or_else(|| {
@@ -142,7 +142,7 @@ impl ControlPlane {
                             ))
                         })?;
                     append_event(
-                        &self.events,
+                        &self.events(),
                         &mut tx,
                         SubjectType::IdentityEvidence,
                         Some(e.id.0),
@@ -166,7 +166,7 @@ impl ControlPlane {
                 new_file_location_id,
             } => {
                 let location = self
-                    .identity
+                    .identity()
                     .get_file_location_in_tx(&mut tx, *new_file_location_id)
                     .await?
                     .ok_or_else(|| {
@@ -176,7 +176,7 @@ impl ControlPlane {
                     })?;
                 let (storage_root_id, provider_relative_locator) = location.rooted_address()?;
                 append_event(
-                    &self.events,
+                    &self.events(),
                     &mut tx,
                     SubjectType::FileLocation,
                     Some(location.id.0),
@@ -218,11 +218,11 @@ impl ControlPlane {
     ) -> Result<RenameReconciledOutcome, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "identity: reconcile_rename").await?;
         let outcome = self
-            .identity
+            .identity()
             .reconcile_rename_in_tx(&mut tx, proof, observed, observed_at)
             .await?;
         let new_location = self
-            .identity
+            .identity()
             .get_file_location_in_tx(&mut tx, outcome.new_file_location_id)
             .await?
             .ok_or_else(|| {
@@ -232,7 +232,7 @@ impl ControlPlane {
                 ))
             })?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::FileLocation,
             Some(outcome.retired_location_id.0),
@@ -245,7 +245,7 @@ impl ControlPlane {
         )
         .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::FileLocation,
             Some(new_location.id.0),
@@ -263,7 +263,7 @@ impl ControlPlane {
         // The repo already wrote one path_rule_match evidence row;
         // emit its identity_evidence.recorded event.
         let evidence_rows = self
-            .identity
+            .identity()
             .list_identity_evidence_by_target_in_tx(
                 &mut tx,
                 IdentityEvidenceTarget::FileLocation,
@@ -272,7 +272,7 @@ impl ControlPlane {
             .await?;
         for e in &evidence_rows {
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::IdentityEvidence,
                 Some(e.id.0),
@@ -300,7 +300,7 @@ impl ControlPlane {
         // atomically with the replacement location.
         loop {
             let batch = self
-                .use_leases
+                .use_leases()
                 .reanchor_on_move_in_tx(
                     &mut tx,
                     outcome.retired_location_id,
@@ -313,7 +313,7 @@ impl ControlPlane {
             }
             for &lease_id in &batch.reanchored {
                 append_event(
-                    &self.events,
+                    &self.events(),
                     &mut tx,
                     SubjectType::AssetUseLease,
                     Some(lease_id.0),
@@ -347,11 +347,11 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "identity: accept_identity_evidence").await?;
         let updated = self
-            .identity
+            .identity()
             .accept_identity_evidence_in_tx(&mut tx, id, actor.clone(), accepted_at, pinned)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::IdentityEvidence,
             Some(updated.id.0),
@@ -383,11 +383,11 @@ impl ControlPlane {
     ) -> Result<IdentityEvidence, VoomError> {
         let mut tx = begin_write_first(&self.pool, "identity: supersede_identity_evidence").await?;
         let new = self
-            .identity
+            .identity()
             .supersede_identity_evidence_in_tx(&mut tx, old_id, new_input, superseded_at)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::IdentityEvidence,
             Some(new.id.0),
@@ -405,7 +405,7 @@ impl ControlPlane {
         )
         .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::IdentityEvidence,
             Some(old_id.0),
@@ -458,11 +458,11 @@ impl ControlPlane {
         let created_at = input.created_at;
         let mut tx = begin_write_first(&self.pool, "identity: create_media_work").await?;
         let mw = self
-            .identity
+            .identity()
             .create_media_work_in_tx(&mut tx, input)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::MediaWork,
             Some(mw.id.0),
@@ -490,11 +490,11 @@ impl ControlPlane {
         let created_at = input.created_at;
         let mut tx = begin_write_first(&self.pool, "identity: create_media_variant").await?;
         let mv = self
-            .identity
+            .identity()
             .create_media_variant_in_tx(&mut tx, input)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::MediaVariant,
             Some(mv.id.0),
@@ -522,11 +522,11 @@ impl ControlPlane {
     ) -> Result<FileAsset, VoomError> {
         let mut tx = begin_write_first(&self.pool, "identity: create_file_asset").await?;
         let asset = self
-            .identity
+            .identity()
             .create_file_asset_in_tx(&mut tx, created_at)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::FileAsset,
             Some(asset.id.0),
@@ -551,11 +551,11 @@ impl ControlPlane {
         let observed_at = input.created_at;
         let mut tx = begin_read_then_write(&self.pool, "identity: create_file_version").await?;
         let v = self
-            .identity
+            .identity()
             .create_file_version_in_tx(&mut tx, input)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::FileVersion,
             Some(v.id.0),
@@ -585,12 +585,12 @@ impl ControlPlane {
         let observed_at = input.observed_at;
         let mut tx = begin_write_first(&self.pool, "identity: create_file_location").await?;
         let loc = self
-            .identity
+            .identity()
             .create_file_location_in_tx(&mut tx, input)
             .await?;
         let (storage_root_id, provider_relative_locator) = loc.rooted_address()?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::FileLocation,
             Some(loc.id.0),
@@ -615,7 +615,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `SqliteIdentityRepo::get_media_work` errors.
     pub async fn get_media_work(&self, id: MediaWorkId) -> Result<Option<MediaWork>, VoomError> {
-        self.identity.get_media_work(id).await
+        self.identity().get_media_work(id).await
     }
 
     /// Get a media variant by id.
@@ -626,7 +626,7 @@ impl ControlPlane {
         &self,
         id: MediaVariantId,
     ) -> Result<Option<MediaVariant>, VoomError> {
-        self.identity.get_media_variant(id).await
+        self.identity().get_media_variant(id).await
     }
 
     /// List every file version of an asset (live and retired), id order.
@@ -637,7 +637,7 @@ impl ControlPlane {
         &self,
         asset_id: FileAssetId,
     ) -> Result<Vec<FileVersion>, VoomError> {
-        self.identity.list_file_versions_by_asset(asset_id).await
+        self.identity().list_file_versions_by_asset(asset_id).await
     }
 
     /// List the live file locations of a file version.
@@ -648,7 +648,7 @@ impl ControlPlane {
         &self,
         version_id: FileVersionId,
     ) -> Result<Vec<FileLocation>, VoomError> {
-        self.identity
+        self.identity()
             .list_live_file_locations_by_version(version_id)
             .await
     }

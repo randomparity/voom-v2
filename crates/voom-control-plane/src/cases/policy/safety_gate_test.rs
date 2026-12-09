@@ -377,11 +377,11 @@ async fn latest_failed_backup_blocks_and_a_later_verified_clears_it() {
         destination_path: "/b".to_owned(),
     };
     let failed = cp
-        .backups
+        .backups()
         .insert_pending(new_backup(), at(0))
         .await
         .unwrap();
-    cp.backups
+    cp.backups()
         .mark_failed(
             failed.id,
             &BackupFailureDetail {
@@ -409,11 +409,11 @@ async fn latest_failed_backup_blocks_and_a_later_verified_clears_it() {
 
     // A later verified backup supersedes the failed one — self-clearing.
     let retried = cp
-        .backups
+        .backups()
         .insert_pending(new_backup(), at(2))
         .await
         .unwrap();
-    cp.backups
+    cp.backups()
         .mark_verified(retried.id, 1, "blake3:1", at(3))
         .await
         .unwrap();

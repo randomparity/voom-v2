@@ -176,8 +176,8 @@ async fn create_prepared_record(
         placement_intent: draft.placement_intent,
     };
     let record = create_pending_commit_with_started_event_in_tx(
-        &cp.artifacts,
-        &cp.events,
+        &cp.artifacts(),
+        &cp.events(),
         tx,
         pending_input,
         |commit_record_id| {
@@ -323,7 +323,7 @@ async fn agree_commit_scope(
     let (staging_root_id, staging_locator, staging_root_owner) =
         resolve_staging_rooted_address(cp, staged_path, context).await?;
     let target_root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, inputs_target_storage_root_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -378,7 +378,7 @@ async fn pin_staging_and_record_intent(
     now: time::OffsetDateTime,
 ) -> Result<PinnedStagingIntent, PrepareCommitError> {
     let staging_location = cp
-        .identity
+        .identity()
         .create_file_location_in_tx(
             tx,
             NewFileLocation {
@@ -392,7 +392,7 @@ async fn pin_staging_and_record_intent(
         .await
         .map_err(PrepareCommitError::AfterPending)?;
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .create_pending_in_tx(
             tx,
             NewArtifactCommitIntent {
@@ -415,7 +415,7 @@ async fn pin_staging_and_record_intent(
         .await
         .map_err(PrepareCommitError::AfterPending)?;
     append_commit_event_in_tx(
-        &cp.events,
+        &cp.events(),
         tx,
         draft.artifact_handle_id,
         now,
@@ -476,7 +476,7 @@ pub(crate) async fn evaluate_commit_safety_gate(
 ) -> Result<Vec<voom_core::UseLeaseId>, VoomError> {
     let check = check_lineage_commit_leases_in_tx(
         tx,
-        &cp.identity,
+        &cp.identity(),
         source_file_asset_id,
         source_file_version_id,
         now,
@@ -514,7 +514,7 @@ pub(super) async fn read_commit_source_facts(
     context: &PreMutationContext,
 ) -> Result<CommitSourceFacts, PrepareCommitError> {
     let handle = cp
-        .artifacts
+        .artifacts()
         .require_expected_facts_in_tx(tx, artifact_handle_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?;
@@ -527,7 +527,7 @@ pub(super) async fn read_commit_source_facts(
         ));
     };
     let Some(source) = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, source_file_version_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -552,7 +552,7 @@ pub(super) async fn read_commit_source_facts(
         )
     })?;
     let source_location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, source_location_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -592,7 +592,7 @@ pub(super) async fn read_verified_staging_facts(
     context: &PreMutationContext,
 ) -> Result<VerifiedStagingFacts, PrepareCommitError> {
     let staging = cp
-        .artifacts
+        .artifacts()
         .live_location_of_kind_in_tx(tx, artifact_handle_id, ArtifactLocationKind::Staging)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -606,7 +606,7 @@ pub(super) async fn read_verified_staging_facts(
             )
         })?;
     let Some(verification) = cp
-        .artifacts
+        .artifacts()
         .latest_successful_verification_for_live_staging_in_tx(tx, artifact_handle_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -777,7 +777,7 @@ async fn append_failed_pre_mutation(
     occurred_at: time::OffsetDateTime,
 ) -> Result<(), VoomError> {
     append_commit_event_in_tx(
-        &cp.events,
+        &cp.events(),
         tx,
         failure.artifact_handle_id,
         occurred_at,
@@ -804,7 +804,7 @@ pub(crate) async fn prepare_owner_media_in_tx(
     now: time::OffsetDateTime,
 ) -> Result<voom_core::ids::ArtifactCommitRecordId, VoomError> {
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, staging_root_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("storage root {staging_root_id}")))?;
@@ -825,11 +825,11 @@ pub(crate) async fn prepare_owner_media_in_tx(
     };
     let result = async {
         let source = read_commit_source_facts(cp, tx, artifact_handle_id, &context).await?;
-        let source_root = cp.libraries.get_library_root_in_tx(tx, source.source_storage_root_id).await
+        let source_root = cp.libraries().get_library_root_in_tx(tx, source.source_storage_root_id).await
             .map_err(PrepareCommitError::AfterPending)?
             .ok_or_else(|| pre_mutation_error(&context, &VoomError::NotFound("media source root".to_owned())))?;
         let configured = if let Some(id) = source_root.default_staging_root_id { Some(id) } else {
-            cp.libraries.list_owned_library_roots_in_tx(tx, owner).await
+            cp.libraries().list_owned_library_roots_in_tx(tx, owner).await
                 .map_err(PrepareCommitError::AfterPending)?.iter()
                 .find_map(|naming| (naming.default_staging_root_id == Some(source_root.id))
                     .then_some(source_root.id))
@@ -848,7 +848,7 @@ pub(crate) async fn prepare_owner_media_in_tx(
         check_commit_safety_gate(cp, tx, &source, &verified.context, now).await?;
         let source_location_id = source.handle.source_file_location_id
             .ok_or_else(|| pre_mutation_error(&context, &VoomError::Config("media handle lacks source location".to_owned())))?;
-        let source_location = cp.identity.get_file_location_in_tx(tx, source_location_id).await
+        let source_location = cp.identity().get_file_location_in_tx(tx, source_location_id).await
             .map_err(PrepareCommitError::AfterPending)?
             .ok_or_else(|| pre_mutation_error(&context, &VoomError::NotFound("media source location".to_owned())))?;
         let (source_storage_root_id, source_locator) = source_location.rooted_address()

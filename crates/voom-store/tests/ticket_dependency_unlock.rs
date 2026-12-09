@@ -49,7 +49,7 @@ async fn linear_chain_unlocks_in_order() {
     let operations = (0..10)
         .map(|i| ticket_op(&format!("step-{i}")))
         .collect::<Vec<_>>();
-    record_worker_eligibility(cp.workers(), w.id, &operations)
+    record_worker_eligibility(&cp.workers(), w.id, &operations)
         .await
         .unwrap();
 

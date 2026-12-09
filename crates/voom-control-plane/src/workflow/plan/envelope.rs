@@ -139,7 +139,7 @@ pub(crate) async fn location_source(
     VoomError,
 > {
     let location = cp
-        .identity
+        .identity()
         .get_file_location(file_location_id)
         .await?
         .ok_or_else(|| {
@@ -208,12 +208,12 @@ pub(crate) async fn destination_root(
     role: media_dispatch::DestinationRole,
     configured_root_id: StorageRootId,
 ) -> Result<StorageRootId, VoomError> {
-    if let Some(root) = cp.libraries.get_library_root(configured_root_id).await?
+    if let Some(root) = cp.libraries().get_library_root(configured_root_id).await?
         && let Some(direct) = root_default(&root, role)
     {
         return Ok(direct);
     }
-    let roots = cp.libraries.list_library_roots(None).await?;
+    let roots = cp.libraries().list_library_roots(None).await?;
     roots
         .iter()
         .filter(|root| names_default(root, configured_root_id, role))
@@ -244,7 +244,7 @@ async fn snapshot_for(
             ))
         })?;
     let snapshot = cp
-        .identity
+        .identity()
         .get_media_snapshot(voom_core::ids::MediaSnapshotId(id))
         .await?
         .ok_or_else(|| {
@@ -283,7 +283,7 @@ pub(crate) async fn policy_envelope(
 ) -> Result<Option<Value>, VoomError> {
     let (source_ref, _) = location_source(cp, source.storage_root_id, source.location_id).await?;
     let version = cp
-        .identity
+        .identity()
         .get_file_version(source.file_version_id)
         .await?
         .ok_or_else(|| {
@@ -673,7 +673,7 @@ pub(crate) async fn expansion_envelope(
         }
         OperationKind::Remux => {
             let snapshot = cp
-                .identity
+                .identity()
                 .list_media_snapshots_by_version(version_id)
                 .await?
                 .into_iter()

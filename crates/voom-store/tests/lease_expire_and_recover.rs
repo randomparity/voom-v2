@@ -54,7 +54,7 @@ async fn expire_due_handles_bulk_overdue_leases() {
     let operations = (0..N)
         .map(|i| ticket_op(&format!("k-{i}")))
         .collect::<Vec<_>>();
-    record_worker_eligibility(cp.workers(), w.id, &operations)
+    record_worker_eligibility(&cp.workers(), w.id, &operations)
         .await
         .unwrap();
     for operation in operations {
@@ -151,7 +151,7 @@ async fn expire_due_handles_backlog_above_chunk_size() {
     let operations = (0..N_BACKLOG)
         .map(|i| ticket_op(&format!("k-{i}")))
         .collect::<Vec<_>>();
-    record_worker_eligibility(cp.workers(), w.id, &operations)
+    record_worker_eligibility(&cp.workers(), w.id, &operations)
         .await
         .unwrap();
     for operation in operations {
@@ -210,7 +210,7 @@ async fn expire_due_drains_backlog_above_batch_limit() {
     let operations = (0..total)
         .map(|i| ticket_op(&format!("k-{i}")))
         .collect::<Vec<_>>();
-    record_worker_eligibility(cp.workers(), w.id, &operations)
+    record_worker_eligibility(&cp.workers(), w.id, &operations)
         .await
         .unwrap();
     for operation in operations {

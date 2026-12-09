@@ -41,9 +41,8 @@ use voom_store::repo::{
     media::{
         artifact_access_plans::SqliteArtifactAccessPlanRepo,
         artifact_commit_intents::SqliteArtifactCommitIntentRepo, artifacts::SqliteArtifactRepo,
-        audio_extract_operations::SqliteAudioExtractOperationRepo,
-        audio_synthesis_operations::SqliteAudioSynthesisOperationRepo, backups::SqliteBackupRepo,
-        bundles::SqliteBundleRepo, identity::SqliteIdentityRepo, use_leases::SqliteUseLeaseRepo,
+        backups::SqliteBackupRepo, bundles::SqliteBundleRepo, identity::SqliteIdentityRepo,
+        use_leases::SqliteUseLeaseRepo,
     },
     policy::{
         policies::SqlitePolicyRepo, policy_inputs::SqlitePolicyInputRepo,
@@ -152,37 +151,6 @@ pub struct ControlPlane {
     clock: Arc<dyn Clock>,
     rng: SharedRng,
     local_node_id: Option<NodeId>,
-    pub(crate) events: SqliteEventRepo,
-    pub(crate) jobs: SqliteJobRepo,
-    pub(crate) tickets: SqliteTicketRepo,
-    pub(crate) workers: SqliteWorkerRepo,
-    pub(crate) nodes: SqliteNodeRepo,
-    pub(crate) node_incarnations: SqliteNodeIncarnationRepo,
-    pub(crate) leases: SqliteLeaseRepo,
-    pub(crate) remote_idempotency: SqliteRemoteIdempotencyRepo,
-    pub(crate) scan_sessions: SqliteScanSessionRepo,
-    pub(crate) artifact_commit_intents: SqliteArtifactCommitIntentRepo,
-    pub(crate) artifact_access_plans: SqliteArtifactAccessPlanRepo,
-    pub(crate) artifacts: SqliteArtifactRepo,
-    pub(crate) audio_extract_operations: SqliteAudioExtractOperationRepo,
-    pub(crate) audio_synthesis_operations: SqliteAudioSynthesisOperationRepo,
-    pub(crate) issues: SqliteIssueRepo,
-    pub(crate) identity: SqliteIdentityRepo,
-    pub(crate) bundles: SqliteBundleRepo,
-    pub(crate) use_leases: SqliteUseLeaseRepo,
-    pub(crate) policy_inputs: SqlitePolicyInputRepo,
-    pub(crate) policies: SqlitePolicyRepo,
-    pub(crate) video_profiles: SqliteVideoProfileRepo,
-    pub(crate) scheduler_decisions: SqliteSchedulerDecisionRepo,
-    pub(crate) scheduler_node_limits: SqliteSchedulerNodeLimitRepo,
-    pub(crate) workflow_progress: SqliteWorkflowProgressRepo,
-    pub(crate) workflow_summaries: SqliteWorkflowSummaryRepo,
-    pub(crate) backups: SqliteBackupRepo,
-    pub(crate) libraries: SqliteLibraryRepo,
-    pub(crate) scheduling_policies: SqliteSchedulingPolicyRepo,
-    pub(crate) safety_policies: SqliteSafetyPolicyRepo,
-    pub(crate) quality_scoring_profiles: SqliteQualityScoringProfileRepo,
-    pub(crate) external_systems: SqliteExternalSystemRepo,
     pub(crate) publication_wake: crate::artifact::publication::PublicationWake,
 }
 
@@ -197,40 +165,6 @@ impl std::fmt::Debug for ControlPlane {
             .field("clock", &"<dyn Clock>")
             .field("rng", &"<dyn RngCore>")
             .field("local_node_id", &self.local_node_id)
-            .field("events", &self.events)
-            .field("jobs", &self.jobs)
-            .field("tickets", &self.tickets)
-            .field("workers", &self.workers)
-            .field("nodes", &self.nodes)
-            .field("node_incarnations", &self.node_incarnations)
-            .field("leases", &self.leases)
-            .field("artifact_commit_intents", &self.artifact_commit_intents)
-            .field("remote_idempotency", &self.remote_idempotency)
-            .field("scan_sessions", &self.scan_sessions)
-            .field("artifact_access_plans", &self.artifact_access_plans)
-            .field("artifacts", &self.artifacts)
-            .field("audio_extract_operations", &self.audio_extract_operations)
-            .field(
-                "audio_synthesis_operations",
-                &self.audio_synthesis_operations,
-            )
-            .field("issues", &self.issues)
-            .field("identity", &self.identity)
-            .field("bundles", &self.bundles)
-            .field("use_leases", &self.use_leases)
-            .field("policy_inputs", &self.policy_inputs)
-            .field("policies", &self.policies)
-            .field("video_profiles", &self.video_profiles)
-            .field("scheduler_decisions", &self.scheduler_decisions)
-            .field("scheduler_node_limits", &self.scheduler_node_limits)
-            .field("workflow_progress", &self.workflow_progress)
-            .field("workflow_summaries", &self.workflow_summaries)
-            .field("backups", &self.backups)
-            .field("libraries", &self.libraries)
-            .field("scheduling_policies", &self.scheduling_policies)
-            .field("safety_policies", &self.safety_policies)
-            .field("quality_scoring_profiles", &self.quality_scoring_profiles)
-            .field("external_systems", &self.external_systems)
             .field("publication_wake", &self.publication_wake)
             .finish()
     }
@@ -319,37 +253,6 @@ impl ControlPlane {
 
     fn new_unchecked(pool: StorePool, clock: Arc<dyn Clock>, rng: SharedRng) -> Self {
         Self {
-            events: SqliteEventRepo::new(pool.clone()),
-            jobs: SqliteJobRepo::new(pool.clone()),
-            tickets: SqliteTicketRepo::new(pool.clone()),
-            workers: SqliteWorkerRepo::new(pool.clone()),
-            nodes: SqliteNodeRepo::new(pool.clone()),
-            node_incarnations: SqliteNodeIncarnationRepo::new(pool.clone()),
-            leases: SqliteLeaseRepo::new(pool.clone()),
-            remote_idempotency: SqliteRemoteIdempotencyRepo::new(pool.clone()),
-            artifact_commit_intents: SqliteArtifactCommitIntentRepo::new(pool.clone()),
-            scan_sessions: SqliteScanSessionRepo::new(pool.clone()),
-            artifact_access_plans: SqliteArtifactAccessPlanRepo::new(pool.clone()),
-            artifacts: SqliteArtifactRepo::new(pool.clone()),
-            audio_extract_operations: SqliteAudioExtractOperationRepo::new(pool.clone()),
-            audio_synthesis_operations: SqliteAudioSynthesisOperationRepo::new(pool.clone()),
-            issues: SqliteIssueRepo::new(pool.clone()),
-            identity: SqliteIdentityRepo::new(pool.clone()),
-            bundles: SqliteBundleRepo::new(pool.clone()),
-            use_leases: SqliteUseLeaseRepo::new(pool.clone()),
-            policy_inputs: SqlitePolicyInputRepo::new(pool.clone()),
-            policies: SqlitePolicyRepo::new(pool.clone()),
-            video_profiles: SqliteVideoProfileRepo::new(pool.clone()),
-            scheduler_decisions: SqliteSchedulerDecisionRepo::new(pool.clone()),
-            scheduler_node_limits: SqliteSchedulerNodeLimitRepo::new(pool.clone()),
-            workflow_progress: SqliteWorkflowProgressRepo::new(pool.clone()),
-            workflow_summaries: SqliteWorkflowSummaryRepo::new(pool.clone()),
-            backups: SqliteBackupRepo::new(pool.clone()),
-            libraries: SqliteLibraryRepo::new(pool.clone()),
-            scheduling_policies: SqliteSchedulingPolicyRepo::new(pool.clone()),
-            safety_policies: SqliteSafetyPolicyRepo::new(pool.clone()),
-            quality_scoring_profiles: SqliteQualityScoringProfileRepo::new(pool.clone()),
-            external_systems: SqliteExternalSystemRepo::new(pool.clone()),
             publication_wake: crate::artifact::publication::PublicationWake::new(),
             pool,
             clock,
@@ -387,73 +290,73 @@ impl ControlPlane {
             value: guard.next_u32(),
         }
     }
+}
 
-    // Test-support accessors let integration tests seed and inspect durable
-    // state directly; production code uses the fields inside case handlers.
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn events(&self) -> &SqliteEventRepo {
-        &self.events
+/// Defines one on-demand repository view per entry: a repository is a thin
+/// wrapper over a [`StorePool`] handle, so each call builds a fresh view
+/// instead of `ControlPlane` storing one clone of the pool per repository.
+macro_rules! repo_views {
+    (crate_only { $($name:ident: $repo:ty,)* } test_visible { $($tname:ident: $trepo:ty,)* }) => {
+        impl ControlPlane {
+            $(
+                #[must_use]
+                pub(crate) fn $name(&self) -> $repo {
+                    <$repo>::new(self.pool.clone())
+                }
+            )*
+
+            // Integration tests seed and inspect durable state directly;
+            // production code reaches the same views crate-privately.
+            $(
+                #[must_use]
+                #[cfg(any(test, feature = "test"))]
+                pub fn $tname(&self) -> $trepo {
+                    <$trepo>::new(self.pool.clone())
+                }
+
+                #[must_use]
+                #[cfg(not(any(test, feature = "test")))]
+                pub(crate) fn $tname(&self) -> $trepo {
+                    <$trepo>::new(self.pool.clone())
+                }
+            )*
+        }
+    };
+}
+
+repo_views! {
+    crate_only {
+        jobs: SqliteJobRepo,
+        nodes: SqliteNodeRepo,
+        node_incarnations: SqliteNodeIncarnationRepo,
+        remote_idempotency: SqliteRemoteIdempotencyRepo,
+        scan_session_repo: SqliteScanSessionRepo,
+        artifact_commit_intents: SqliteArtifactCommitIntentRepo,
+        issues: SqliteIssueRepo,
+        bundles: SqliteBundleRepo,
+        policies: SqlitePolicyRepo,
+        video_profiles: SqliteVideoProfileRepo,
+        scheduler_decision_repo: SqliteSchedulerDecisionRepo,
+        scheduler_node_limits: SqliteSchedulerNodeLimitRepo,
+        backups: SqliteBackupRepo,
+        libraries: SqliteLibraryRepo,
+        scheduling_policies: SqliteSchedulingPolicyRepo,
+        safety_policies: SqliteSafetyPolicyRepo,
+        quality_scoring_profiles: SqliteQualityScoringProfileRepo,
+        external_systems: SqliteExternalSystemRepo,
     }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn tickets(&self) -> &SqliteTicketRepo {
-        &self.tickets
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn workers(&self) -> &SqliteWorkerRepo {
-        &self.workers
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn leases(&self) -> &SqliteLeaseRepo {
-        &self.leases
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn artifact_access_plans(&self) -> &SqliteArtifactAccessPlanRepo {
-        &self.artifact_access_plans
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn artifacts(&self) -> &SqliteArtifactRepo {
-        &self.artifacts
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn identity(&self) -> &SqliteIdentityRepo {
-        &self.identity
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn workflow_summaries(&self) -> &SqliteWorkflowSummaryRepo {
-        &self.workflow_summaries
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn workflow_progress(&self) -> &SqliteWorkflowProgressRepo {
-        &self.workflow_progress
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn use_leases(&self) -> &SqliteUseLeaseRepo {
-        &self.use_leases
-    }
-
-    #[cfg(any(test, feature = "test"))]
-    #[must_use]
-    pub fn policy_inputs(&self) -> &SqlitePolicyInputRepo {
-        &self.policy_inputs
+    test_visible {
+        events: SqliteEventRepo,
+        tickets: SqliteTicketRepo,
+        workers: SqliteWorkerRepo,
+        leases: SqliteLeaseRepo,
+        artifact_access_plans: SqliteArtifactAccessPlanRepo,
+        artifacts: SqliteArtifactRepo,
+        identity: SqliteIdentityRepo,
+        workflow_summaries: SqliteWorkflowSummaryRepo,
+        workflow_progress: SqliteWorkflowProgressRepo,
+        use_leases: SqliteUseLeaseRepo,
+        policy_inputs: SqlitePolicyInputRepo,
     }
 }
 

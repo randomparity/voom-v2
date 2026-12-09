@@ -2566,7 +2566,7 @@ async fn backup_evidence_for_plan_surfaces_seeded_backups() {
     );
 
     let backup = cp
-        .backups
+        .backups()
         .insert_pending(
             voom_store::repo::media::backups::NewBackup {
                 source_file_version_id: file_version_id,
@@ -2579,7 +2579,7 @@ async fn backup_evidence_for_plan_surfaces_seeded_backups() {
         )
         .await
         .unwrap();
-    cp.backups
+    cp.backups()
         .mark_verified(backup.id, 3, "blake3:source", T0)
         .await
         .unwrap();

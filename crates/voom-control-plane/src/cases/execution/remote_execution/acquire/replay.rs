@@ -130,7 +130,7 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         Self::require_replay_id(scheduler_decision_id, "scheduler decision id")?;
         let decision = plane
-            .scheduler_decisions
+            .scheduler_decision_repo()
             .get_in_tx(tx, scheduler_decision_id)
             .await?
             .ok_or_else(|| {
@@ -171,7 +171,7 @@ impl ControlPlane {
         // Identity only: lease state and plan status legitimately change after
         // terminal processing, so replay must not depend on them (ADR 0073).
         let lease = plane
-            .leases
+            .leases()
             .get_in_tx(tx, dispatch.lease_id)
             .await?
             .ok_or_else(|| {
@@ -189,7 +189,7 @@ impl ControlPlane {
         }
 
         let plan = plane
-            .artifact_access_plans
+            .artifact_access_plans()
             .get_by_lease_in_tx(tx, dispatch.lease_id)
             .await?
             .ok_or_else(|| {
@@ -226,7 +226,7 @@ impl ControlPlane {
         }
 
         let decision = plane
-            .scheduler_decisions
+            .scheduler_decision_repo()
             .get_in_tx(tx, dispatch.scheduler_decision_id)
             .await?
             .ok_or_else(|| {
@@ -249,7 +249,7 @@ impl ControlPlane {
         }
 
         let ticket = plane
-            .tickets
+            .tickets()
             .get_in_tx(tx, dispatch.ticket_id)
             .await?
             .ok_or_else(|| {

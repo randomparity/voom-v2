@@ -55,9 +55,9 @@ impl ControlPlane {
         tx: &mut StoreTx<'_>,
         input: NewTicket,
     ) -> Result<Ticket, VoomError> {
-        let ticket = self.tickets.create_in_tx(tx, input.clone()).await?;
+        let ticket = self.tickets().create_in_tx(tx, input.clone()).await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Ticket,
             Some(ticket.id.0),
@@ -122,12 +122,12 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<Vec<Ticket>, VoomError> {
         let promoted = self
-            .tickets
+            .tickets()
             .mark_ready_if_unblocked_in_tx(tx, ticket_id, now)
             .await?;
         for t in &promoted {
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Ticket,
                 Some(t.id.0),
@@ -162,7 +162,7 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "tickets: record_pre_lease_ticket_failure").await?;
         let ticket = self
-            .tickets
+            .tickets()
             .get_in_tx(&mut tx, ticket_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("ticket {ticket_id}")))?;
@@ -217,7 +217,7 @@ impl ControlPlane {
             );
             PreLeaseFailureTransition::RetryAt(now + backoff)
         };
-        self.tickets
+        self.tickets()
             .transition_ready_before_lease_failure_in_tx(
                 tx,
                 ticket.id,
@@ -246,7 +246,7 @@ impl ControlPlane {
                 .open_terminal_failure_issue_in_tx(tx, ticket.id, None, class, reason, now)
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Ticket,
                 Some(ticket.id.0),
@@ -264,7 +264,7 @@ impl ControlPlane {
             Ok(Some(issue_id))
         } else {
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Ticket,
                 Some(ticket.id.0),
@@ -301,7 +301,7 @@ impl ControlPlane {
         let Some(job_id) = ticket.job_id else {
             return Ok(false);
         };
-        let job = self.jobs.get_in_tx(tx, job_id).await?.ok_or_else(|| {
+        let job = self.jobs().get_in_tx(tx, job_id).await?.ok_or_else(|| {
             VoomError::database(format!(
                 "ticket {} references missing job {job_id}",
                 ticket.id
@@ -315,7 +315,11 @@ impl ControlPlane {
         tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
     ) -> Result<(), VoomError> {
-        if self.leases.has_held_for_ticket_in_tx(tx, ticket_id).await? {
+        if self
+            .leases()
+            .has_held_for_ticket_in_tx(tx, ticket_id)
+            .await?
+        {
             return Err(VoomError::Conflict(format!(
                 "pre-lease failure rejected: ticket {ticket_id} has an active lease"
             )));

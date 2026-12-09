@@ -134,8 +134,8 @@ impl ControlPlane {
         });
         job_run
             .refresh_counts(
-                &self.tickets,
-                &self.leases,
+                &self.tickets(),
+                &self.leases(),
                 inputs.job_id,
                 started.elapsed(),
             )
@@ -161,7 +161,7 @@ impl ControlPlane {
 
     async fn file_window_job_error(&self, job_id: JobId) -> Result<Option<VoomError>, VoomError> {
         let job = self
-            .jobs
+            .jobs()
             .get(job_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("sliding-window job {job_id}")))?;
@@ -245,7 +245,7 @@ impl ControlPlane {
         inputs: &PhaseLoopInputs,
     ) -> Result<(Vec<PhaseSummary>, Vec<FilePhaseSummary>), VoomError> {
         let file_phases = self
-            .workflow_summaries
+            .workflow_summaries()
             .file_phases_for_job(inputs.job_id)
             .await?;
         let observations = self
@@ -300,7 +300,7 @@ impl ControlPlane {
                 })
                 .collect::<Vec<_>>();
             phases.push(
-                self.workflow_summaries
+                self.workflow_summaries()
                     .upsert_phase_summary(
                         NewPhaseSummary {
                             job_id: inputs.job_id,
@@ -323,14 +323,14 @@ impl ControlPlane {
         file_phases: &[FilePhaseSummary],
     ) -> Result<Vec<FilePhaseObservation>, VoomError> {
         let progress = self
-            .workflow_progress
+            .workflow_progress()
             .file_progress_for_job(inputs.job_id)
             .await?
             .into_iter()
             .map(|row| (row.branch_id, row.input_ordinal))
             .collect::<BTreeMap<_, _>>();
         let entries = self
-            .workflow_progress
+            .workflow_progress()
             .file_phase_entries_for_job(inputs.job_id)
             .await?;
         let completed_snapshots = file_phases
@@ -366,7 +366,7 @@ impl ControlPlane {
                 .copied()
                 .unwrap_or(entry.media_snapshot_id);
             let snapshot = self
-                .identity
+                .identity()
                 .get_media_snapshot(snapshot_id)
                 .await?
                 .ok_or_else(|| {
@@ -396,7 +396,7 @@ impl ControlPlane {
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let now = self.clock().now();
         let summary = self
-            .workflow_summaries
+            .workflow_summaries()
             .insert_summary(job_grain_summary(job_id, last_run), now)
             .await?;
         Err(CoordinatorError {

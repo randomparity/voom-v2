@@ -39,7 +39,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -111,15 +111,15 @@ impl ControlPlane {
         input: &RemoteFailInput,
     ) -> Result<RemoteFailPrepared, VoomError> {
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases
+        self.leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         let plan = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .get_by_lease_in_tx(tx, input.lease_id)
             .await?
             .ok_or_else(|| {
@@ -143,7 +143,7 @@ impl ControlPlane {
         now: time::OffsetDateTime,
     ) -> Result<RemoteFailOutcome, VoomError> {
         let marked = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .mark_status_in_tx(
                 tx,
                 prepared.plan_id,

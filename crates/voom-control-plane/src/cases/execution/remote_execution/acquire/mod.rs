@@ -72,7 +72,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -192,16 +192,16 @@ impl ControlPlane {
     ) -> Result<RemoteAcquirePrepared, VoomError> {
         super::recover::require_positive_ttl(input.lease_ttl_seconds)?;
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
         let operations = self
-            .workers
+            .workers()
             .candidate_operations_in_tx(tx, input.worker_id)
             .await?;
         let mut tickets = self
-            .tickets
+            .tickets()
             .ready_for_operations_in_tx(tx, &operations, now)
             .await?;
         // Owner-local gate: reject non-owner and mixed-owner byte work before
@@ -227,7 +227,7 @@ impl ControlPlane {
                     evidence,
                     fingerprint,
                 } => {
-                    self.scheduler_decisions
+                    self.scheduler_decision_repo()
                         .create_or_suppress_in_tx(
                             tx,
                             gate_rejection_decision(input, &ticket, &evidence, &fingerprint, now),
@@ -247,7 +247,7 @@ impl ControlPlane {
             let mut score = SchedulerScorer::default().score(&[])?;
             set_operation_set(&mut score.explanation, &operations);
             let decision = self
-                .scheduler_decisions
+                .scheduler_decision_repo()
                 .create_or_suppress_in_tx(
                     tx,
                     decision_from_score(input, &score, None, Ok(None), now)?,
@@ -269,7 +269,7 @@ impl ControlPlane {
             )),
             ScoreOutcome::NoEligibleCandidate => {
                 let decision = self
-                    .scheduler_decisions
+                    .scheduler_decision_repo()
                     .create_or_suppress_in_tx(
                         tx,
                         decision_from_score(input, &score, None, Ok(None), now)?,
@@ -367,11 +367,11 @@ impl ControlPlane {
         let mut eligibility_by_operation = HashMap::new();
         let mut capacity_by_operation = HashMap::new();
         let node_limit = self
-            .scheduler_node_limits
+            .scheduler_node_limits()
             .node_limit_in_tx(tx, input.node_id)
             .await?;
         let node_active_leases = self
-            .leases
+            .leases()
             .active_count_for_node_in_tx(tx, input.node_id)
             .await?;
         let mut candidates = Vec::with_capacity(tickets.len());
@@ -381,7 +381,7 @@ impl ControlPlane {
                     eligibility
                 } else {
                     let eligibility = self
-                        .workers
+                        .workers()
                         .operation_eligibility_in_tx(tx, input.worker_id, &ticket.kind)
                         .await?;
                     eligibility_by_operation.insert(ticket.kind.clone(), eligibility.clone());
@@ -392,7 +392,7 @@ impl ControlPlane {
                 *capacity
             } else {
                 let capacity = self
-                    .workers
+                    .workers()
                     .operation_capacity_in_tx(tx, input.worker_id, &ticket.kind)
                     .await?;
                 capacity_by_operation.insert(ticket.kind.clone(), capacity);
@@ -429,7 +429,7 @@ impl ControlPlane {
         // worker and node before lease creation so capacity decisions use the
         // current transaction view.
         let capacity = self
-            .workers
+            .workers()
             .operation_capacity_in_tx(tx, input.worker_id, &ticket.kind)
             .await?;
         if !capacity.has_capacity() {
@@ -450,11 +450,11 @@ impl ControlPlane {
         }
 
         let node_active = self
-            .leases
+            .leases()
             .active_count_for_node_in_tx(tx, input.node_id)
             .await?;
         let node_limit = self
-            .scheduler_node_limits
+            .scheduler_node_limits()
             .node_limit_in_tx(tx, input.node_id)
             .await?;
         if node_active >= node_limit {
@@ -485,7 +485,7 @@ impl ControlPlane {
         now: time::OffsetDateTime,
     ) -> Result<RemoteAcquireOutcome, VoomError> {
         let decision = self
-            .scheduler_decisions
+            .scheduler_decision_repo()
             .create_or_suppress_in_tx(
                 tx,
                 capacity_decision(
@@ -555,7 +555,7 @@ impl ControlPlane {
                 // decision carrying the documented stable reason (ADR 0072).
                 let reason_code = outcome_reason_code(rejected);
                 let decision = self
-                    .scheduler_decisions
+                    .scheduler_decision_repo()
                     .create_or_suppress_in_tx(
                         tx,
                         changed_gate_decision(
@@ -598,7 +598,7 @@ impl ControlPlane {
                 }
             };
         let plan = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .create_selected_in_tx(
                 tx,
                 artifact_plan_input(
@@ -616,7 +616,7 @@ impl ControlPlane {
             .map(|(declaration, resolution)| decision_owner_evidence(declaration, resolution))
             .transpose()?;
         let scheduler_decision = self
-            .scheduler_decisions
+            .scheduler_decision_repo()
             .create_in_tx(
                 tx,
                 decision_from_score(

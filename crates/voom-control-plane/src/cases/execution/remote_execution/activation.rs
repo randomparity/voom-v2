@@ -79,7 +79,7 @@ impl ControlPlane {
             }
         }
         if self
-            .node_incarnations
+            .node_incarnations()
             .get_in_tx(&mut tx, input.incarnation_id)
             .await?
             .is_some()
@@ -90,7 +90,7 @@ impl ControlPlane {
             )));
         }
         let activation_count = self
-            .node_incarnations
+            .node_incarnations()
             .count_started_at_or_after_in_tx(
                 &mut tx,
                 input.node_id,
@@ -174,7 +174,7 @@ impl ControlPlane {
                     .await;
             }
         }
-        self.nodes
+        self.nodes()
             .require_active_incarnation_in_tx(&mut tx, input.node_id, input.incarnation_id)
             .await?;
         let retired_worker_ids = self
@@ -188,7 +188,7 @@ impl ControlPlane {
             )
             .await?;
         let node = self
-            .nodes
+            .nodes()
             .clear_incarnation_in_tx(&mut tx, input.node_id, input.incarnation_id)
             .await?;
         let outcome = RemoteDeactivateOutcome {
@@ -221,7 +221,7 @@ impl ControlPlane {
         node_id: voom_core::NodeId,
         limit: u32,
     ) -> Result<Vec<NodeIncarnation>, VoomError> {
-        self.node_incarnations.list_for_node(node_id, limit).await
+        self.node_incarnations().list_for_node(node_id, limit).await
     }
 
     /// Prune eligible terminal activation history for one logical node.
@@ -242,14 +242,14 @@ impl ControlPlane {
         let quota_floor = self.clock().now() - ACTIVATION_WINDOW;
         let effective_cutoff = cutoff.min(quota_floor);
         let candidates = self
-            .node_incarnations
+            .node_incarnations()
             .terminal_before_in_tx(&mut tx, node_id, effective_cutoff, quota_floor)
             .await?;
         for candidate in candidates {
-            self.workers
+            self.workers()
                 .prune_retired_for_incarnation_in_tx(&mut tx, candidate.id)
                 .await?;
-            self.node_incarnations
+            self.node_incarnations()
                 .delete_terminal_if_empty_in_tx(
                     &mut tx,
                     node_id,
@@ -270,7 +270,7 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         for proof in &input.storage_roots {
             let root = self
-                .libraries
+                .libraries()
                 .effective_library_root_in_tx(tx, proof.storage_root_id)
                 .await?
                 .ok_or_else(|| {
@@ -295,7 +295,7 @@ impl ControlPlane {
             .map(|proof| proof.storage_root_id)
             .collect();
         for root in self
-            .libraries
+            .libraries()
             .list_owned_library_roots_in_tx(tx, input.node_id)
             .await?
         {
@@ -319,7 +319,7 @@ impl ControlPlane {
         previous: Option<voom_core::NodeIncarnationId>,
         now: OffsetDateTime,
     ) -> Result<RemoteActivateOutcome, VoomError> {
-        self.node_incarnations
+        self.node_incarnations()
             .insert_in_tx(
                 tx,
                 NewNodeIncarnation {
@@ -330,7 +330,7 @@ impl ControlPlane {
             )
             .await?;
         let node = self
-            .nodes
+            .nodes()
             .activate_incarnation_in_tx(tx, input.node_id, previous, input.incarnation_id, now)
             .await?;
         let mut workers = Vec::with_capacity(input.workers.len());
@@ -341,7 +341,7 @@ impl ControlPlane {
             );
         }
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Node,
             Some(node.id.0),
@@ -371,7 +371,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<ActivatedWorker, VoomError> {
         let worker = self
-            .workers
+            .workers()
             .register_in_tx(
                 tx,
                 NewWorker {
@@ -386,7 +386,7 @@ impl ControlPlane {
             )
             .await?;
         let worker = self
-            .workers
+            .workers()
             .bind_incarnation_in_tx(tx, worker.id, input.node_id, input.incarnation_id)
             .await?;
         self.append_worker_registration_events(tx, &worker, now)
@@ -411,7 +411,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -424,7 +424,7 @@ impl ControlPlane {
         )
         .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -466,7 +466,7 @@ impl ControlPlane {
             None => (Vec::new(), json!({})),
         };
         let capability = self
-            .workers
+            .workers()
             .record_capability_in_tx(
                 tx,
                 NewCapability {
@@ -484,7 +484,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker_id.0),
@@ -506,7 +506,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         let grant = self
-            .workers
+            .workers()
             .record_grant_in_tx(
                 tx,
                 NewGrant {
@@ -525,7 +525,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker_id.0),
@@ -550,12 +550,12 @@ impl ControlPlane {
         let stale_reason =
             ScanTerminalReason::new(format!("owner incarnation ended: {}", reason.as_str()))?;
         let retired = self
-            .workers
+            .workers()
             .retire_live_for_incarnation_in_tx(tx, incarnation_id, now)
             .await?;
         for worker in &retired {
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Worker,
                 Some(worker.id.0),
@@ -567,17 +567,17 @@ impl ControlPlane {
             .await?;
         }
         let stale_sessions = self
-            .scan_sessions
+            .scan_session_repo()
             .stale_running_for_incarnation_in_tx(tx, incarnation_id, stale_reason, now)
             .await?;
         append_scan_stale_events_in_tx(self, tx, &stale_sessions, now).await?;
         let ended = self
-            .node_incarnations
+            .node_incarnations()
             .end_in_tx(tx, incarnation_id, status, reason, now)
             .await?;
         let retired_worker_ids: Vec<WorkerId> = retired.iter().map(|worker| worker.id).collect();
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Node,
             Some(node_id.0),
@@ -601,7 +601,7 @@ impl ControlPlane {
         route_key: &str,
         now: OffsetDateTime,
     ) -> Result<IdempotencyOutcome, VoomError> {
-        self.remote_idempotency
+        self.remote_idempotency()
             .reserve_or_replay_in_tx(
                 tx,
                 RemoteIdempotencyInput {
@@ -623,7 +623,7 @@ impl ControlPlane {
         route_key: &str,
         now: OffsetDateTime,
     ) -> Result<IdempotencyOutcome, VoomError> {
-        self.remote_idempotency
+        self.remote_idempotency()
             .reserve_or_replay_in_tx(
                 tx,
                 RemoteIdempotencyInput {

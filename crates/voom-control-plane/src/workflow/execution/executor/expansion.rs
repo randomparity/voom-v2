@@ -30,7 +30,7 @@ impl WorkflowExecutor {
     ) -> Result<(), VoomError> {
         let ticket = self
             .control_plane
-            .tickets
+            .tickets()
             .get(ticket_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("ticket {ticket_id}")))?;
@@ -112,7 +112,7 @@ impl WorkflowExecutor {
     ) -> Result<HashSet<String>, VoomError> {
         Ok(self
             .control_plane
-            .tickets
+            .tickets()
             .succeeded_workflow_node_ids(job_id, workflow_id)
             .await?
             .into_iter()
@@ -132,7 +132,7 @@ impl WorkflowExecutor {
             begin_read_only(&self.control_plane.pool, "expansion: node_ticket_exists").await?;
         let exists = self
             .control_plane
-            .tickets
+            .tickets()
             .workflow_ticket_exists_in_tx(&mut tx, job_id, workflow_id, "root", node_id)
             .await?;
         commit_tx(tx).await?;
@@ -153,7 +153,7 @@ impl WorkflowExecutor {
         let held_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
         let mut tickets = self
             .control_plane
-            .tickets
+            .tickets()
             .ready_workflow_tickets(
                 job_id,
                 workflow_id,
@@ -173,7 +173,7 @@ impl WorkflowExecutor {
     ) -> Result<bool, VoomError> {
         let facts = self
             .control_plane
-            .tickets
+            .tickets()
             .workflow_ticket_facts(job_id, workflow_id)
             .await?;
         Ok(facts.unfinished == 0)
@@ -186,7 +186,7 @@ impl WorkflowExecutor {
     ) -> Result<WorkflowIdleState, VoomError> {
         let facts = self
             .control_plane
-            .tickets
+            .tickets()
             .workflow_ticket_facts(job_id, workflow_id)
             .await?;
         if facts.unfinished == 0 {

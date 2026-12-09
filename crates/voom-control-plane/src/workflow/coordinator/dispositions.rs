@@ -137,7 +137,7 @@ impl ControlPlane {
             super::finalize::phase_workflow_scope(job_id, phase_ordinal);
         let mut tickets_by_node: HashMap<(&str, FileVersionId), Vec<TicketId>> = HashMap::new();
         let refs = self
-            .tickets
+            .tickets()
             .ticket_refs_for_workflow_phase(&WorkflowPhaseScope {
                 job_id,
                 exact_workflow_id: &workflow_id,
@@ -178,7 +178,7 @@ impl ControlPlane {
             .flatten()
             .map(|(_, ticket_id)| *ticket_id)
             .collect();
-        let ticket_states = self.tickets.ticket_states(&wanted).await?;
+        let ticket_states = self.tickets().ticket_states(&wanted).await?;
         let mut resolved = Vec::with_capacity(dispositions.len());
         for (disposition, tickets) in dispositions.iter().zip(&planned_tickets) {
             if !matches!(disposition, Disposition::Planned { .. }) {

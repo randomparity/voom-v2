@@ -20,7 +20,7 @@ pub(crate) fn spawn_auto_driver(
     tokio::spawn(async move {
         loop {
             let pending = cp
-                .artifact_commit_intents
+                .artifact_commit_intents()
                 .list_pending_intent_ids(1)
                 .await
                 .unwrap();

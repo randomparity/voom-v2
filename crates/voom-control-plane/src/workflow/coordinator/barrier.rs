@@ -135,7 +135,7 @@ impl ControlPlane {
         options: ComplianceExecutionOptions,
         runtimes: WorkerRuntimeRegistry,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
-        if self.jobs.get(prior_job_id).await?.is_none() {
+        if self.jobs().get(prior_job_id).await?.is_none() {
             return Err(VoomError::NotFound(format!(
                 "resume: prior job {prior_job_id} does not exist"
             ))
@@ -369,10 +369,10 @@ impl ControlPlane {
                 },
             )
             .await?;
-        self.workflow_summaries
+        self.workflow_summaries()
             .insert_file_run_starts_in_tx(&mut tx, job.id, run_starts)
             .await?;
-        self.workflow_summaries
+        self.workflow_summaries()
             .insert_file_run_history_in_tx(&mut tx, job.id, &history)
             .await?;
         let mut progress = files
@@ -389,16 +389,16 @@ impl ControlPlane {
             .map(|row| row.branch_id.clone())
             .collect::<Vec<_>>();
         progress.extend(terminal_progress);
-        self.workflow_progress
+        self.workflow_progress()
             .insert_file_window_in_tx(&mut tx, job.id, max_in_flight_files, &progress, now)
             .await?;
-        self.workflow_progress
+        self.workflow_progress()
             .mark_file_progress_terminal_in_tx(&mut tx, job.id, &terminal_branches, now)
             .await?;
         let mut rows = Vec::with_capacity(seeds.len());
         for seed in seeds {
             rows.push(
-                self.workflow_summaries
+                self.workflow_summaries()
                     .upsert_file_phase_summary_in_tx(
                         &mut tx,
                         seed.produced.seed(
@@ -440,7 +440,7 @@ impl ControlPlane {
         job_id: JobId,
         err: CoordinatorError,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
-        let state = match self.jobs.get(job_id).await {
+        let state = match self.jobs().get(job_id).await {
             Ok(Some(job)) => job.state,
             Ok(None) => {
                 return Err(coordinator_cleanup_error(

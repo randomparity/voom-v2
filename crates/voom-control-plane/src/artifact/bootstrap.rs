@@ -12,7 +12,7 @@ pub async fn ensure_builtin_verify_artifact_worker_in_tx(
     tx: &mut StoreTx<'_>,
 ) -> Result<Worker, VoomError> {
     let worker = control_plane
-        .workers
+        .workers()
         .register_builtin_if_missing_in_tx(
             tx,
             NewWorker {
@@ -28,7 +28,7 @@ pub async fn ensure_builtin_verify_artifact_worker_in_tx(
 
     let operation = TicketOperation::from(OperationKind::VerifyArtifact);
     let eligibility = control_plane
-        .workers
+        .workers()
         .operation_eligibility_in_tx(tx, worker.id, &operation)
         .await?;
 
@@ -42,7 +42,7 @@ pub async fn ensure_builtin_verify_artifact_worker_in_tx(
 
     if !eligibility.has_capability {
         control_plane
-            .workers
+            .workers()
             .record_capability_in_tx(
                 tx,
                 NewCapability {
@@ -59,7 +59,7 @@ pub async fn ensure_builtin_verify_artifact_worker_in_tx(
 
     if !eligibility.has_grant {
         control_plane
-            .workers
+            .workers()
             .record_grant_in_tx(
                 tx,
                 NewGrant {

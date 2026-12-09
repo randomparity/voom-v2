@@ -317,7 +317,7 @@ async fn validate_extract_result_in_tx(
         .first()
         .ok_or_else(|| malformed("extraction result has no outputs"))?;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, dispatch.source.storage_root_id)
         .await?
         .ok_or_else(|| VoomError::database("extraction source root missing".to_owned()))?;
@@ -462,7 +462,7 @@ async fn guard_plan(
         .ok_or_else(|| malformed("media access plan lacks owner proof"))?;
     for epoch in &evidence.root_epochs {
         let root = cp
-            .libraries
+            .libraries()
             .get_library_root_in_tx(tx, epoch.storage_root_id)
             .await?
             .ok_or_else(|| VoomError::NotFound("media access root".to_owned()))?;
@@ -495,7 +495,7 @@ pub(crate) async fn finish_scalar_in_tx(
     location_id: FileLocationId,
 ) -> Result<(), VoomError> {
     let verification = cp
-        .artifacts
+        .artifacts()
         .get_verification_in_tx(tx, record.verification_id)
         .await?
         .ok_or_else(|| VoomError::database("commit verification missing".to_owned()))?;
@@ -576,7 +576,7 @@ pub(crate) async fn finish_in_tx(
         &plan,
     )?;
     match cp
-        .remote_idempotency
+        .remote_idempotency()
         .reserve_or_replay_in_tx(tx, context.replay_input(now))
         .await?
     {
@@ -588,7 +588,7 @@ pub(crate) async fn finish_in_tx(
         }
     }
     let consumed = cp
-        .artifact_access_plans
+        .artifact_access_plans()
         .mark_status_in_tx(
             tx,
             plan.id,
@@ -636,7 +636,7 @@ impl PendingMedia {
             let mut tx =
                 voom_store::tx::begin_read_only(&cp.pool, "owner media completion wait").await?;
             let replay = cp
-                .remote_idempotency
+                .remote_idempotency()
                 .lookup_replay_in_tx(&mut tx, &self.context.replay_input(cp.clock().now()))
                 .await?;
             if let Some(replay) = replay {
@@ -649,21 +649,21 @@ impl PendingMedia {
             guard_context_in_tx(cp, &mut tx, &self.context, cp.clock().now()).await?;
             for id in &self.commits {
                 let record = cp
-                    .artifacts
+                    .artifacts()
                     .get_commit_record_in_tx(&mut tx, *id)
                     .await?
                     .ok_or_else(|| {
                         VoomError::database("waiting owner commit disappeared".to_owned())
                     })?;
                 let intent = cp
-                    .artifact_commit_intents
+                    .artifact_commit_intents()
                     .get_by_commit_record_in_tx(&mut tx, *id)
                     .await?
                     .ok_or_else(|| {
                         VoomError::database("waiting owner intent disappeared".to_owned())
                     })?;
                 let verification = cp
-                    .artifacts
+                    .artifacts()
                     .get_verification_in_tx(&mut tx, intent.verification_id)
                     .await?
                     .ok_or_else(|| {
@@ -726,7 +726,7 @@ async fn read_owner_verification_in_tx(
     VoomError,
 > {
     let verification = cp
-        .artifacts
+        .artifacts()
         .get_verification_in_tx(tx, verification_id)
         .await?
         .ok_or_else(|| VoomError::database("commit verification missing".to_owned()))?;
@@ -789,11 +789,11 @@ async fn validate_persisted_source_in_tx(
     context: &RemoteMediaCompletionContext,
 ) -> Result<(), VoomError> {
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, context.source_location_id)
         .await?
         .ok_or_else(|| VoomError::database("owner media source location missing".to_owned()))?;
-    cp.identity
+    cp.identity()
         .get_file_version_in_tx(tx, context.source_file_version_id)
         .await?
         .ok_or_else(|| VoomError::database("owner media source version missing".to_owned()))?;
@@ -946,7 +946,7 @@ async fn guard_context_in_tx(
 ) -> Result<ArtifactAccessPlan, VoomError> {
     context.validate()?;
     let node = cp
-        .nodes
+        .nodes()
         .require_active_incarnation_in_tx(tx, context.node_id, context.incarnation_id)
         .await?;
     crate::cases::execution::remote_execution::validate_remote_node_freshness(
@@ -957,7 +957,7 @@ async fn guard_context_in_tx(
         now,
         false,
     )?;
-    cp.workers
+    cp.workers()
         .incarnation_owned_worker_in_tx(
             tx,
             context.worker_id,
@@ -966,7 +966,7 @@ async fn guard_context_in_tx(
         )
         .await?;
     let lease = cp
-        .leases
+        .leases()
         .get_held_for_worker_in_tx(tx, context.lease_id, context.worker_id)
         .await?;
     if lease.ticket_id != context.ticket_id || lease.expires_at <= now {
@@ -975,7 +975,7 @@ async fn guard_context_in_tx(
         ));
     }
     let plan = cp
-        .artifact_access_plans
+        .artifact_access_plans()
         .get_by_lease_in_tx(tx, context.lease_id)
         .await?
         .ok_or_else(|| {
@@ -984,12 +984,12 @@ async fn guard_context_in_tx(
     guard_plan(cp, tx, &plan, context).await?;
 
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, context.source_location_id)
         .await?
         .ok_or_else(|| VoomError::Conflict("media source location disappeared".to_owned()))?;
     let source = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, context.source_file_version_id)
         .await?
         .ok_or_else(|| VoomError::Conflict("media source version disappeared".to_owned()))?;
@@ -1011,7 +1011,7 @@ async fn guard_context_in_tx(
     }
 
     let ticket = cp
-        .tickets
+        .tickets()
         .get_in_tx(tx, context.ticket_id)
         .await?
         .ok_or_else(|| VoomError::database("media source ticket missing".to_owned()))?;
@@ -1051,7 +1051,7 @@ async fn completion_context_in_tx(
         "source_location_id",
     )?);
     let source_location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, source_location_id)
         .await?
         .ok_or_else(|| VoomError::NotFound("media source location".to_owned()))?;
@@ -1091,7 +1091,7 @@ async fn existing_pending_in_tx(
     let existing = if let Some(audio) = admitted_audio {
         if let Some(verification_id) = audio.verification_id() {
             Some(
-                cp.artifacts
+                cp.artifacts()
                     .get_verification_in_tx(tx, verification_id)
                     .await?
                     .ok_or_else(|| {
@@ -1102,7 +1102,7 @@ async fn existing_pending_in_tx(
             None
         }
     } else {
-        cp.artifacts
+        cp.artifacts()
             .verification_for_workflow_lease_in_tx(tx, input.lease_id)
             .await?
     };
@@ -1129,7 +1129,7 @@ async fn existing_pending_in_tx(
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             let records = cp
-                .artifacts
+                .artifacts()
                 .list_commit_records_in_tx(tx, existing.artifact_handle_id)
                 .await?;
             let matching: Vec<_> = records
@@ -1231,7 +1231,7 @@ async fn create_staged_handle_in_tx(
 > {
     let ValidatedOwnerOutput { observed, path, .. } = validated;
     let handle = cp
-        .artifacts
+        .artifacts()
         .create_handle_in_tx(
             tx,
             NewArtifactHandle {
@@ -1254,7 +1254,7 @@ async fn create_staged_handle_in_tx(
         )
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::ArtifactHandle,
         Some(handle.id.0),
@@ -1268,7 +1268,7 @@ async fn create_staged_handle_in_tx(
     )
     .await?;
     let staged = cp
-        .artifacts
+        .artifacts()
         .record_location_in_tx(
             tx,
             NewArtifactLocation {
@@ -1280,7 +1280,7 @@ async fn create_staged_handle_in_tx(
         )
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::ArtifactLocation,
         Some(staged.id.0),
@@ -1321,7 +1321,7 @@ async fn create_owner_verification_in_tx(
         observed, snapshot, ..
     } = validated;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::ArtifactHandle,
         Some(handle_id.0),
@@ -1340,7 +1340,7 @@ async fn create_owner_verification_in_tx(
         .ok_or_else(|| malformed("validated probe disappeared"))?;
     probe.result.snapshot = snapshot.clone();
     let verification = cp
-        .artifacts
+        .artifacts()
         .record_verification_in_tx(
             tx,
             NewArtifactVerification {
@@ -1367,7 +1367,7 @@ async fn create_owner_verification_in_tx(
         )
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::ArtifactHandle,
         Some(handle_id.0),
@@ -1417,12 +1417,12 @@ async fn validate_owner_evidence_in_tx(
         }
     }
     let source = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, context.source_file_version_id)
         .await?
         .ok_or_else(|| VoomError::NotFound("media source version".to_owned()))?;
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, context.source_location_id)
         .await?
         .ok_or_else(|| VoomError::NotFound("media source location".to_owned()))?;
@@ -1504,7 +1504,7 @@ async fn validate_outputs_in_tx(
             .probe
             .as_ref()
             .ok_or_else(|| malformed("required output has no attributed probe"))?;
-        cp.workers
+        cp.workers()
             .incarnation_owned_worker_in_tx(
                 tx,
                 probe.worker_id,
@@ -1513,7 +1513,7 @@ async fn validate_outputs_in_tx(
             )
             .await?;
         if !cp
-            .workers
+            .workers()
             .operation_eligibility_in_tx(tx, probe.worker_id, &TicketOperation::new("probe_file")?)
             .await?
             .is_eligible()
@@ -1547,7 +1547,7 @@ async fn validate_outputs_in_tx(
             snapshot = normalized_snapshot(snapshot)?;
         }
         let root = cp
-            .libraries
+            .libraries()
             .get_library_root_in_tx(tx, output.storage_root_id)
             .await?
             .ok_or_else(|| VoomError::NotFound("media output root".to_owned()))?;
@@ -1580,7 +1580,7 @@ async fn validate_stored_completion_in_tx(
     probe: &OwnerProbeEvidence,
 ) -> Result<(), VoomError> {
     let ticket = cp
-        .tickets
+        .tickets()
         .get_in_tx(tx, context.ticket_id)
         .await?
         .ok_or_else(|| VoomError::database("owner completion source ticket missing".to_owned()))?;
@@ -1666,19 +1666,19 @@ async fn prepared_output_index_in_tx(
     observed: &OwnerObservedEvidence,
 ) -> Result<(usize, voom_core::StorageRootId), VoomError> {
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(tx, commit_id)
         .await?
         .ok_or_else(|| VoomError::database("owner verification intent missing".to_owned()))?;
     let record = cp
-        .artifacts
+        .artifacts()
         .get_commit_record_in_tx(tx, commit_id)
         .await?
         .ok_or_else(|| VoomError::database("owner verification commit missing".to_owned()))?;
     let (prepared_root, prepared_locator) =
         crate::artifact::commit::prepared_staging_address(&record)?;
     let staging = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, intent.staging_location_id)
         .await?
         .ok_or_else(|| VoomError::database("owner verification staging pin missing".to_owned()))?;

@@ -35,7 +35,7 @@ impl WorkflowExecutor {
     ) -> Result<Option<VoomError>, VoomError> {
         let Some(ticket) = self
             .control_plane
-            .tickets
+            .tickets()
             .first_failed_workflow_ticket(job_id, workflow_id)
             .await?
         else {
@@ -73,7 +73,7 @@ impl WorkflowExecutor {
     ) -> Result<Option<FailureClass>, VoomError> {
         let Some(event) = self
             .control_plane
-            .events
+            .events()
             .latest_ticket_failure(ticket_id)
             .await?
         else {
@@ -97,7 +97,7 @@ impl WorkflowExecutor {
     ) -> Result<Option<Duration>, VoomError> {
         let Some(next_eligible) = self
             .control_plane
-            .tickets
+            .tickets()
             .retry_eligible_at(job_id, workflow_id, now)
             .await?
         else {

@@ -354,7 +354,7 @@ async fn create_missing_tickets(
     for spec in specs {
         if let Some(ticket_id) = ctx
             .control
-            .tickets
+            .tickets()
             .find_workflow_ticket_id_in_tx(
                 &mut tx,
                 WorkflowTicketIdentity {
@@ -367,7 +367,7 @@ async fn create_missing_tickets(
             )
             .await?
         {
-            ensure_dependency_in_tx(&mut tx, &ctx.control.tickets, ticket_id, spec.depends_on)
+            ensure_dependency_in_tx(&mut tx, &ctx.control.tickets(), ticket_id, spec.depends_on)
                 .await?;
             expected_ids.push(ticket_id);
             continue;
@@ -382,11 +382,11 @@ async fn create_missing_tickets(
         };
         let ticket = ctx
             .control
-            .tickets
+            .tickets()
             .create_in_tx(&mut tx, input.clone())
             .await?;
         append_event(
-            &ctx.control.events,
+            &ctx.control.events(),
             &mut tx,
             SubjectType::Ticket,
             Some(ticket.id.0),
@@ -401,7 +401,7 @@ async fn create_missing_tickets(
         )
         .await?;
         ctx.control
-            .tickets
+            .tickets()
             .add_dependency_in_tx(&mut tx, ticket.id, spec.depends_on)
             .await?;
         expected_ids.push(ticket.id);
@@ -418,7 +418,7 @@ async fn create_missing_tickets(
     let mut refreshed = Vec::new();
     for ticket_id in created_ids {
         let ticket =
-            ctx.control.tickets.get(ticket_id).await?.ok_or_else(|| {
+            ctx.control.tickets().get(ticket_id).await?.ok_or_else(|| {
                 VoomError::Internal(format!("created ticket {ticket_id} vanished"))
             })?;
         refreshed.push(ticket);

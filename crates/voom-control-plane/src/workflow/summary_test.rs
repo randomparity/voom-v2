@@ -50,7 +50,7 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
     let mut summary = WorkflowRunSummary::empty(JobId(71), Duration::from_secs(3));
 
     summary
-        .refresh_counts(&control.tickets, &control.leases, JobId(71), elapsed)
+        .refresh_counts(&control.tickets(), &control.leases(), JobId(71), elapsed)
         .await
         .unwrap();
 
@@ -67,8 +67,8 @@ async fn refresh_counts_fails_loudly_when_the_pool_is_closed() {
 
     let result = summary
         .refresh_counts(
-            &control.tickets,
-            &control.leases,
+            &control.tickets(),
+            &control.leases(),
             JobId(71),
             Duration::from_secs(20),
         )
@@ -159,8 +159,8 @@ async fn an_undecodable_ticket_is_counted_in_the_total_and_missing_from_per_oper
     let mut summary = WorkflowRunSummary::empty(JobId(73), Duration::from_secs(3));
     summary
         .refresh_counts(
-            &control.tickets,
-            &control.leases,
+            &control.tickets(),
+            &control.leases(),
             JobId(73),
             Duration::from_secs(3),
         )

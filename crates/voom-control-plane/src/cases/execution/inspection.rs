@@ -21,7 +21,7 @@ impl ControlPlane {
         &self,
         id: u64,
     ) -> Result<Option<SchedulerDecision>, VoomError> {
-        self.scheduler_decisions.get(id).await
+        self.scheduler_decision_repo().get(id).await
     }
 
     /// List durable scheduler decisions through a read-only `ControlPlane`
@@ -33,7 +33,7 @@ impl ControlPlane {
         &self,
         filter: SchedulerDecisionFilter,
     ) -> Result<Vec<SchedulerDecision>, VoomError> {
-        self.scheduler_decisions.list(filter).await
+        self.scheduler_decision_repo().list(filter).await
     }
 
     /// Keyset-paginated durable event inspection for `voom event list`
@@ -51,7 +51,7 @@ impl ControlPlane {
             limit,
             cursor: after_id,
         };
-        Ok(self.events.tail(filter, page).await?.items)
+        Ok(self.events().tail(filter, page).await?.items)
     }
 
     /// Read one durable event by id (`voom event show`).
@@ -59,7 +59,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates event repository read errors.
     pub async fn get_event(&self, id: u64) -> Result<Option<EventRow>, VoomError> {
-        self.events.get(EventId(id)).await
+        self.events().get(EventId(id)).await
     }
 
     /// Keyset-paginated durable job inspection for `voom job list` (ADR 0031).
@@ -72,7 +72,7 @@ impl ControlPlane {
         after_id: Option<u64>,
         limit: u32,
     ) -> Result<Vec<Job>, VoomError> {
-        self.jobs.list(filter, after_id, limit).await
+        self.jobs().list(filter, after_id, limit).await
     }
 
     /// Read one durable job by id (`voom job show`).
@@ -80,7 +80,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates job repository read errors.
     pub async fn get_job(&self, id: u64) -> Result<Option<Job>, VoomError> {
-        self.jobs.get(JobId(id)).await
+        self.jobs().get(JobId(id)).await
     }
 
     /// Keyset-paginated durable ticket inspection for `voom ticket list`
@@ -94,7 +94,7 @@ impl ControlPlane {
         after_id: Option<u64>,
         limit: u32,
     ) -> Result<Vec<Ticket>, VoomError> {
-        self.tickets.list(filter, after_id, limit).await
+        self.tickets().list(filter, after_id, limit).await
     }
 
     /// Read one durable ticket by id (`voom ticket show`).
@@ -102,7 +102,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates ticket repository read errors.
     pub async fn get_ticket(&self, id: u64) -> Result<Option<Ticket>, VoomError> {
-        self.tickets.get(TicketId(id)).await
+        self.tickets().get(TicketId(id)).await
     }
 
     /// Keyset-paginated durable scheduler-lease inspection for
@@ -117,7 +117,7 @@ impl ControlPlane {
         after_id: Option<u64>,
         limit: u32,
     ) -> Result<Vec<Lease>, VoomError> {
-        self.leases.list(filter, after_id, limit).await
+        self.leases().list(filter, after_id, limit).await
     }
 
     /// Read one durable scheduler lease by id (`voom scheduler leases show`).
@@ -125,7 +125,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates lease repository read errors.
     pub async fn get_scheduler_lease(&self, id: u64) -> Result<Option<Lease>, VoomError> {
-        self.leases.get(LeaseId(id)).await
+        self.leases().get(LeaseId(id)).await
     }
 }
 

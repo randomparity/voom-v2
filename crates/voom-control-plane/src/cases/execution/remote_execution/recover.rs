@@ -50,7 +50,10 @@ impl ControlPlane {
     ) -> Result<Vec<voom_core::ScanSessionId>, VoomError> {
         let mut tx =
             begin_read_then_write(&self.pool, "recover: recover_expired_scan_sessions").await?;
-        let stale = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
+        let stale = self
+            .scan_session_repo()
+            .stale_expired_in_tx(&mut tx, now)
+            .await?;
         append_scan_stale_events_in_tx(self, &mut tx, &stale, now).await?;
         let ids = stale.iter().map(|session| session.id).collect();
         commit_tx(tx).await?;
@@ -97,7 +100,7 @@ impl ControlPlane {
         token: &SecretString,
     ) -> Result<NodeAuthRecord, VoomError> {
         let auth = self
-            .nodes
+            .nodes()
             .auth_record_in_tx(tx, node_id)
             .await?
             .ok_or_else(|| VoomError::Unauthorized(REMOTE_NODE_AUTH_FAILURE.to_owned()))?;
@@ -121,11 +124,11 @@ impl ControlPlane {
         let auth = self
             .verify_remote_node_token_in_tx(tx, node_id, token)
             .await?;
-        self.nodes
+        self.nodes()
             .require_active_incarnation_in_tx(tx, node_id, incarnation_id)
             .await?;
         if let Some(worker_id) = worker_id {
-            self.workers
+            self.workers()
                 .incarnation_owned_worker_in_tx(tx, worker_id, node_id, incarnation_id)
                 .await?;
         }

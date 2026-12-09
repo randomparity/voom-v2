@@ -54,7 +54,7 @@ impl ControlPlane {
             )));
         }
         let session = self
-            .scan_sessions
+            .scan_session_repo()
             .get_in_tx(tx, session_id)
             .await?
             .ok_or_else(|| {
@@ -70,7 +70,7 @@ impl ControlPlane {
             ScanSessionStatus::Requested | ScanSessionStatus::Running
         ) {
             let failed = self
-                .scan_sessions
+                .scan_session_repo()
                 .terminalize_in_tx(
                     tx,
                     session_id,
@@ -91,7 +91,7 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "scan: recover failed routing tickets").await?;
         let candidates = self
-            .tickets
+            .tickets()
             .failed_scan_run_candidates_in_tx(&mut tx)
             .await?;
         for ticket in &candidates {

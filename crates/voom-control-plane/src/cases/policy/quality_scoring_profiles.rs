@@ -22,7 +22,7 @@ impl ControlPlane {
         &self,
         input: NewQualityScoringProfile,
     ) -> Result<QualityScoringProfile, VoomError> {
-        self.quality_scoring_profiles
+        self.quality_scoring_profiles()
             .create(input, self.clock().now())
             .await
     }
@@ -35,7 +35,7 @@ impl ControlPlane {
         &self,
         name: &str,
     ) -> Result<Option<QualityScoringProfile>, VoomError> {
-        self.quality_scoring_profiles.get_by_name(name).await
+        self.quality_scoring_profiles().get_by_name(name).await
     }
 
     /// List active (non-retired) scoring profiles ordered by name.
@@ -43,7 +43,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn list_scoring_profiles(&self) -> Result<Vec<QualityScoringProfile>, VoomError> {
-        self.quality_scoring_profiles.list().await
+        self.quality_scoring_profiles().list().await
     }
 
     /// Full-replace update of the scoring profile keyed by `input.name`.
@@ -55,7 +55,7 @@ impl ControlPlane {
         &self,
         input: NewQualityScoringProfile,
     ) -> Result<Option<QualityScoringProfile>, VoomError> {
-        self.quality_scoring_profiles.update(input).await
+        self.quality_scoring_profiles().update(input).await
     }
 
     /// Soft-retire a scoring profile by name (idempotent). Returns `Ok(None)`
@@ -67,7 +67,7 @@ impl ControlPlane {
         &self,
         name: &str,
     ) -> Result<Option<QualityScoringProfile>, VoomError> {
-        self.quality_scoring_profiles
+        self.quality_scoring_profiles()
             .retire(name, self.clock().now())
             .await
     }

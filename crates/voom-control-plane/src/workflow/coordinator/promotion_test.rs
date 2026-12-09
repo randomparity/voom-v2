@@ -1804,7 +1804,7 @@ async fn derived_result(
     use voom_store::repo::media::identity::{NewFileLocation, NewFileVersion, ProducedBy};
     use voom_store::test_support::{TEST_STORAGE_ROOT_ID, test_relative_locator};
     let original_location = cp
-        .identity
+        .identity()
         .get_file_location(original.location_id)
         .await
         .unwrap()

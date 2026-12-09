@@ -143,12 +143,15 @@ impl ControlPlane {
         validate_idle_timeout(idle_timeout_seconds)?;
         let mut tx = begin_read_then_write(&self.pool, "sessions: request_scan_session").await?;
         let now = self.clock().now();
-        let expired = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
+        let expired = self
+            .scan_session_repo()
+            .stale_expired_in_tx(&mut tx, now)
+            .await?;
         for session in &expired {
             append_lifecycle_event(self, &mut tx, session, now).await?;
         }
         let effective = self
-            .libraries
+            .libraries()
             .effective_library_root_in_tx(&mut tx, storage_root_id)
             .await?;
         let Some(effective) = effective else {
@@ -167,7 +170,7 @@ impl ControlPlane {
             ))
         })?;
         let session = self
-            .scan_sessions
+            .scan_session_repo()
             .insert_requested_in_tx(
                 &mut tx,
                 NewScanSession {
@@ -246,7 +249,7 @@ impl ControlPlane {
                 .await;
         }
         let started = self
-            .scan_sessions
+            .scan_session_repo()
             .start_in_tx(
                 &mut tx,
                 session.id,
@@ -348,7 +351,7 @@ impl ControlPlane {
                 .await;
         }
         let failed = self
-            .scan_sessions
+            .scan_session_repo()
             .terminalize_in_tx(
                 &mut tx,
                 session.id,
@@ -421,7 +424,7 @@ impl ControlPlane {
         let mut tx = begin_read_then_write(&self.pool, "sessions: cancel_scan_session").await?;
         let now = self.clock().now();
         let session = self
-            .scan_sessions
+            .scan_session_repo()
             .get_in_tx(&mut tx, id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("scan session {id} not found")))?;
@@ -447,7 +450,7 @@ impl ControlPlane {
             return Err(error_with_stale_context(error, stale.id));
         }
         let cancelled = self
-            .scan_sessions
+            .scan_session_repo()
             .terminalize_in_tx(&mut tx, id, ScanSessionStatus::Cancelled, reason, now)
             .await?;
         append_lifecycle_event(self, &mut tx, &cancelled, now).await?;
@@ -456,7 +459,7 @@ impl ControlPlane {
     }
 
     pub async fn scan_session(&self, id: ScanSessionId) -> Result<ScanSession, VoomError> {
-        self.scan_sessions
+        self.scan_session_repo()
             .get(id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("scan session {id} not found")))
@@ -466,14 +469,14 @@ impl ControlPlane {
         &self,
         query: ScanSessionListQuery,
     ) -> Result<ScanSessionPage, VoomError> {
-        self.scan_sessions.list(query).await
+        self.scan_session_repo().list(query).await
     }
 
     pub async fn scan_reconciliation(
         &self,
         query: ScanReconciliationQuery,
     ) -> Result<ScanReconciliationPage, VoomError> {
-        self.scan_sessions.reconciliation_page(query).await
+        self.scan_session_repo().reconciliation_page(query).await
     }
 
     pub async fn inspect_remote_scan_session(
@@ -501,7 +504,7 @@ impl ControlPlane {
         self.owned_scan_session_in_tx(&mut tx, input.auth.scan_session_id, input.auth.node_id)
             .await?;
         let page = self
-            .scan_sessions
+            .scan_session_repo()
             .reconciliation_page_in_tx(
                 &mut tx,
                 ScanReconciliationQuery {
@@ -539,7 +542,7 @@ impl ControlPlane {
         )
         .await?;
         let completion = self
-            .scan_sessions
+            .scan_session_repo()
             .complete_in_tx(
                 &mut mutation,
                 CompleteScanSessionInput {
@@ -599,7 +602,7 @@ impl ControlPlane {
                 .await;
         }
         let outcome = self
-            .scan_sessions
+            .scan_session_repo()
             .accepted_batch_in_tx(
                 &mut tx,
                 NewScanObservationBatch {
@@ -634,7 +637,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<RemoteScanBatchOutcome, VoomError> {
         let outcome = self
-            .scan_sessions
+            .scan_session_repo()
             .accepted_batch_in_tx(
                 &mut tx,
                 NewScanObservationBatch {
@@ -680,7 +683,7 @@ impl ControlPlane {
         node_id: NodeId,
     ) -> Result<ScanSession, VoomError> {
         let session = self
-            .scan_sessions
+            .scan_session_repo()
             .get_in_tx(tx, id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("scan session {id} not found")))?;
@@ -700,7 +703,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<Option<VoomError>, VoomError> {
         let effective = self
-            .libraries
+            .libraries()
             .effective_library_root_in_tx(tx, session.storage_root_id)
             .await?
             .ok_or_else(|| {
@@ -721,7 +724,7 @@ impl ControlPlane {
             return Ok(None);
         };
         let result = self
-            .nodes
+            .nodes()
             .require_active_incarnation_in_tx(tx, session.owner_node_id, incarnation_id)
             .await;
         match result {
@@ -741,7 +744,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<ScanSession, VoomError> {
         let stale = self
-            .scan_sessions
+            .scan_session_repo()
             .terminalize_in_tx(
                 tx,
                 session.id,
@@ -774,7 +777,7 @@ impl ControlPlane {
         now: OffsetDateTime,
     ) -> Result<Option<RemoteMutationReplay>, VoomError> {
         let outcome = self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 tx,
                 RemoteIdempotencyInput {
@@ -804,7 +807,7 @@ impl ControlPlane {
     {
         let data = serde_json::to_value(outcome)
             .map_err(|error| VoomError::database_context("serialize scan replay outcome", error))?;
-        self.remote_idempotency
+        self.remote_idempotency()
             .complete_in_tx(
                 tx,
                 replay.node_id,
@@ -837,7 +840,7 @@ impl ControlPlane {
         error: VoomError,
     ) -> Result<T, VoomError> {
         if is_remote_replayable_error(&error) {
-            self.remote_idempotency
+            self.remote_idempotency()
                 .complete_in_tx(
                     &mut tx,
                     replay.node_id,
@@ -1078,7 +1081,7 @@ pub(super) async fn append_lifecycle_event(
         }
     };
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::ScanSession,
         Some(session.id.0),
@@ -1095,7 +1098,7 @@ async fn append_batch_event(
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::ScanSession,
         Some(outcome.scan_session_id.0),
@@ -1118,7 +1121,7 @@ async fn append_completion_event(
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::ScanSession,
         Some(outcome.scan_session_id.0),

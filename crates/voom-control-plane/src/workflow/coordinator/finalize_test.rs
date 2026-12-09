@@ -674,7 +674,7 @@ async fn finalization_rejects_unrelated_tip_when_job_has_no_commit_evidence() {
 
     assert!(matches!(error, VoomError::StaleIdentityEvidence(_)));
     assert!(
-        cp.workflow_summaries
+        cp.workflow_summaries()
             .file_phases_for_job(job.id)
             .await
             .unwrap()
@@ -724,7 +724,7 @@ async fn finalization_rejects_every_mismatched_result_provenance_field() {
 
         assert!(matches!(error, VoomError::Conflict(_)), "{field}: {error}");
         assert!(
-            cp.workflow_summaries
+            cp.workflow_summaries()
                 .file_phases_for_job(job.id)
                 .await
                 .unwrap()
@@ -790,13 +790,13 @@ async fn failed_phase_reports_only_exact_job_commit_evidence() {
         Some(evidence.artifact_handle_id)
     );
     let durable = cp
-        .workflow_summaries
+        .workflow_summaries()
         .file_phases_for_job(job.id)
         .await
         .unwrap();
     assert_eq!(durable, file_phases);
     assert_eq!(
-        cp.workflow_progress
+        cp.workflow_progress()
             .file_progress(job.id, "produced")
             .await
             .unwrap()
@@ -897,7 +897,7 @@ async fn activate_file_progress(
     job_id: voom_core::JobId,
     file: &PhaseFile,
 ) {
-    cp.workflow_summaries
+    cp.workflow_summaries()
         .insert_file_run_starts(
             job_id,
             vec![NewFileRunStart {
@@ -908,7 +908,7 @@ async fn activate_file_progress(
         )
         .await
         .unwrap();
-    cp.workflow_progress
+    cp.workflow_progress()
         .insert_file_window(
             job_id,
             1,
@@ -922,7 +922,7 @@ async fn activate_file_progress(
         )
         .await
         .unwrap();
-    cp.workflow_progress
+    cp.workflow_progress()
         .admit_next_file(job_id, T0)
         .await
         .unwrap()

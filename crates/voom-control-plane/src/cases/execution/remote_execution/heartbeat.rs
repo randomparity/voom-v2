@@ -44,7 +44,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -86,7 +86,7 @@ impl ControlPlane {
         let node = self
             .heartbeat_node_in_tx(&mut tx, input.node_id, now)
             .await?;
-        self.node_incarnations
+        self.node_incarnations()
             .heartbeat_in_tx(&mut tx, input.incarnation_id, now)
             .await?;
         let outcome = RemoteNodeHeartbeatOutcome {
@@ -140,7 +140,7 @@ impl ControlPlane {
             .await?;
         super::recover::validate_remote_node_live(&auth, input.node_id, now, true)?;
         let worker = self
-            .workers
+            .workers()
             .set_remote_readiness_in_tx(
                 &mut tx,
                 input.worker_id,
@@ -189,7 +189,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -274,11 +274,11 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         super::recover::require_positive_ttl(input.lease_ttl_seconds)?;
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases
+        self.leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         Ok(())

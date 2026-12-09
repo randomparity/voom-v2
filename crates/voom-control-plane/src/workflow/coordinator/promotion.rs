@@ -723,7 +723,7 @@ impl ControlPlane {
     /// silent. Log only: the run's outcome and events do not change.
     async fn warn_if_staged_tip_is_skipped(&self, artifact: &WorkingDirArtifact, current: &Path) {
         let record = match self
-            .artifacts
+            .artifacts()
             .get_commit_record_by_result_location(artifact.location_id)
             .await
         {
@@ -875,7 +875,7 @@ impl ControlPlane {
             let TargetRef::FileVersion { id } = snapshot.target else {
                 continue;
             };
-            let version = self.identity.get_file_version(id).await?.ok_or_else(|| {
+            let version = self.identity().get_file_version(id).await?.ok_or_else(|| {
                 VoomError::NotFound(format!("promotion source file version {id}"))
             })?;
             let source_dir = self
@@ -912,7 +912,7 @@ impl ControlPlane {
         }
         let dirs = resolve_promotion_dirs(plan).await?;
         for location_id in candidates {
-            let Some(location) = self.identity.get_file_location(location_id).await? else {
+            let Some(location) = self.identity().get_file_location(location_id).await? else {
                 continue;
             };
             if location.retired_at.is_some()
@@ -952,7 +952,7 @@ impl ControlPlane {
         }
         let mut tx =
             begin_write_first(&self.pool, "promotion: reclaim_intermediate_location").await?;
-        self.identity
+        self.identity()
             .retire_file_location_in_tx(&mut tx, location.id, self.clock().now(), location.epoch)
             .await?;
         commit_tx(tx).await
@@ -1028,7 +1028,7 @@ impl ControlPlane {
             return Ok(source_dir.starts_with(working));
         }
         let Some(record) = self
-            .artifacts
+            .artifacts()
             .get_commit_record_by_result_location(location_id)
             .await?
         else {
@@ -1070,7 +1070,7 @@ impl ControlPlane {
         };
         if scoped_location_ids.contains(&location.id)
             && let Some(record) = self
-                .artifacts
+                .artifacts()
                 .get_commit_record_by_result_location(location.id)
                 .await?
         {
@@ -1092,12 +1092,15 @@ impl ControlPlane {
         &self,
         asset_id: FileAssetId,
     ) -> Result<Option<FileLocation>, VoomError> {
-        let versions = self.identity.list_file_versions_by_asset(asset_id).await?;
+        let versions = self
+            .identity()
+            .list_file_versions_by_asset(asset_id)
+            .await?;
         let Some(first) = versions.first() else {
             return Ok(None);
         };
         let locations = self
-            .identity
+            .identity()
             .list_file_locations_by_version(first.id)
             .await?;
         Ok(locations
@@ -1133,7 +1136,7 @@ impl ControlPlane {
         };
         let dest = dest_dir.join(file_name);
         let record = self
-            .artifacts
+            .artifacts()
             .get_commit_record_by_result_location(artifact.location_id)
             .await?;
         if let Some(record) = &record
@@ -1186,7 +1189,7 @@ impl ControlPlane {
         }
         let (target_storage_root_id, target_relative_locator, _) = target;
         let mut tx = begin_write_first(&self.pool, "promotion: promote_artifact").await?;
-        self.identity
+        self.identity()
             .update_file_location_address_in_tx(
                 &mut tx,
                 artifact.location_id,
@@ -1197,7 +1200,7 @@ impl ControlPlane {
             )
             .await?;
         if let Some(record) = record {
-            self.artifacts
+            self.artifacts()
                 .mark_result_placed_in_tx(&mut tx, record.id)
                 .await?;
         }
@@ -1215,14 +1218,14 @@ impl ControlPlane {
         targets: Vec<(StorageRootId, ProviderRelativeLocator, PathBuf)>,
     ) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
         let location = self
-            .identity
+            .identity()
             .get_file_location(location_id)
             .await?
             .ok_or_else(|| {
                 VoomError::database(format!("promotion location {location_id} vanished"))
             })?;
         let version = self
-            .identity
+            .identity()
             .get_file_version(location.file_version_id)
             .await?
             .ok_or_else(|| {

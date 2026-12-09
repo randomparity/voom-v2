@@ -277,7 +277,7 @@ impl<'a> PhaseLoop<'a> {
             )));
         };
         self.control_plane
-            .workflow_progress
+            .workflow_progress()
             .upsert_file_phase_entry(
                 NewFilePhaseEntry {
                     job_id: self.job_id,
@@ -300,7 +300,7 @@ impl<'a> PhaseLoop<'a> {
             )
         })?;
         self.control_plane
-            .workflow_progress
+            .workflow_progress()
             .begin_file_terminalization(self.job_id, &branch_id)
             .await
             .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
@@ -332,7 +332,7 @@ impl<'a> PhaseLoop<'a> {
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
         }
         self.control_plane
-            .workflow_progress
+            .workflow_progress()
             .mark_file_terminal(self.job_id, &branch_id, self.control_plane.clock().now())
             .await
             .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;

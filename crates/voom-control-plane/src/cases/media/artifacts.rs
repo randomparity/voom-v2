@@ -30,9 +30,9 @@ impl ControlPlane {
     ) -> Result<ArtifactHandle, VoomError> {
         let mut tx = begin_write_first(&self.pool, "artifacts: create_artifact_handle").await?;
         let occurred = input.created_at;
-        let handle = self.artifacts.create_handle_in_tx(&mut tx, input).await?;
+        let handle = self.artifacts().create_handle_in_tx(&mut tx, input).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ArtifactHandle,
             Some(handle.id.0),
@@ -59,9 +59,12 @@ impl ControlPlane {
     ) -> Result<ArtifactLocation, VoomError> {
         let mut tx = begin_write_first(&self.pool, "artifacts: record_artifact_location").await?;
         let occurred = input.observed_at;
-        let location = self.artifacts.record_location_in_tx(&mut tx, input).await?;
+        let location = self
+            .artifacts()
+            .record_location_in_tx(&mut tx, input)
+            .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ArtifactLocation,
             Some(location.id.0),
@@ -92,11 +95,11 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         let mut tx = begin_write_first(&self.pool, "artifacts: retire_artifact_location").await?;
         let handle_id = self
-            .artifacts
+            .artifacts()
             .retire_location_in_tx(&mut tx, id, now)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ArtifactLocation,
             Some(id.0),
@@ -124,9 +127,12 @@ impl ControlPlane {
         let parent = input.parent_artifact_id.0;
         let child = input.child_artifact_id.0;
         let op = input.operation.clone();
-        let lineage = self.artifacts.record_lineage_in_tx(&mut tx, input).await?;
+        let lineage = self
+            .artifacts()
+            .record_lineage_in_tx(&mut tx, input)
+            .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ArtifactHandle,
             Some(child),

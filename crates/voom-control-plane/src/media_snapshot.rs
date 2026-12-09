@@ -17,11 +17,11 @@ pub(crate) async fn record_with_event_in_tx(
     input: NewMediaSnapshot,
 ) -> Result<MediaSnapshot, VoomError> {
     let snapshot = control_plane
-        .identity
+        .identity()
         .record_media_snapshot_in_tx(tx, input)
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::MediaSnapshot,
         Some(snapshot.id.0),
