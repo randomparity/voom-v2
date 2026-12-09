@@ -96,7 +96,7 @@ pub(super) async fn resolve_ticket_owner_locality_in_tx(
 }
 
 /// Stable rejection evidence for the failing reference resolution reported.
-pub(super) fn failure_evidence(
+fn failure_evidence(
     target: &voom_core::ArtifactAccessTarget,
     error: &AccessResolutionError,
 ) -> Result<AccessRejectionEvidence, VoomError> {
@@ -137,7 +137,7 @@ pub(super) fn failure_evidence(
 
 /// Rejection evidence when resolution succeeded but its common owner is not
 /// the acquiring node.
-pub(super) fn owner_mismatch_evidence(
+fn owner_mismatch_evidence(
     declaration: &voom_core::ArtifactAccessDeclaration,
 ) -> Result<AccessRejectionEvidence, VoomError> {
     AccessRejectionEvidence::new(vec![
@@ -152,8 +152,6 @@ pub(super) fn owner_mismatch_evidence(
 /// Canonical locality fingerprint for a suppression key: the compact JSON of
 /// the declaration alone. A failed resolution produced no trustworthy epochs,
 /// so only the locality claim is hashed.
-pub(super) fn declaration_fingerprint(
-    declaration: &voom_core::ArtifactAccessDeclaration,
-) -> String {
+fn declaration_fingerprint(declaration: &voom_core::ArtifactAccessDeclaration) -> String {
     serde_json::to_string(declaration).unwrap_or_else(|_| "opaque".to_owned())
 }

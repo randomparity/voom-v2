@@ -656,7 +656,7 @@ impl ControlPlane {
     clippy::large_enum_variant,
     reason = "Task 3 carries the selected scheduler decision through prepared state for lease linking"
 )]
-pub(super) enum RemoteAcquirePrepared {
+enum RemoteAcquirePrepared {
     Idle(RemoteAcquireOutcome),
     NoCandidate(RemoteAcquireOutcome),
     Leased {
@@ -668,7 +668,7 @@ pub(super) enum RemoteAcquirePrepared {
 }
 
 #[derive(Debug)]
-pub(super) struct RemoteAcquireCandidateSet {
+struct RemoteAcquireCandidateSet {
     tickets: Vec<Ticket>,
     candidates: Vec<SchedulerCandidate>,
     eligibility_by_operation: HashMap<TicketOperation, WorkerOperationEligibility>,
@@ -678,14 +678,14 @@ pub(super) struct RemoteAcquireCandidateSet {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SelectedCapacityFull<'a> {
+struct SelectedCapacityFull<'a> {
     reason_code: StoreSchedulerReasonCode,
     selected_candidate: &'a SchedulerCandidate,
     observed_active: u32,
     observed_limit: u32,
 }
 
-pub(super) fn heartbeat_after_seconds(ttl_seconds: i64) -> i64 {
+fn heartbeat_after_seconds(ttl_seconds: i64) -> i64 {
     (ttl_seconds / 2).max(1)
 }
 

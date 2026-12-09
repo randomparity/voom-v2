@@ -144,7 +144,7 @@ pub(in super::super) fn score_remote_candidates(
         .ok_or_else(|| VoomError::Internal("remote acquire scorer returned no decision".to_owned()))
 }
 
-pub(super) fn aggregate_score_decision(
+fn aggregate_score_decision(
     mut base: ScoreDecision,
     group_scores: &[ScoreDecision],
     candidate_count: usize,
@@ -182,7 +182,7 @@ pub(super) fn aggregate_score_decision(
     base
 }
 
-pub(super) fn first_rejection_reason(explanation: &JsonValue) -> ScoreReasonCode {
+fn first_rejection_reason(explanation: &JsonValue) -> ScoreReasonCode {
     explanation
         .get("candidates")
         .and_then(JsonValue::as_array)
@@ -196,7 +196,7 @@ pub(super) fn first_rejection_reason(explanation: &JsonValue) -> ScoreReasonCode
         .unwrap_or(ScoreReasonCode::NoEligibleCandidate)
 }
 
-pub(super) fn selected_candidate_for_score(
+fn selected_candidate_for_score(
     score: &crate::scheduler::ScoreDecision,
     candidates: &[SchedulerCandidate],
 ) -> Result<SchedulerCandidate, VoomError> {
@@ -220,7 +220,7 @@ pub(super) fn selected_candidate_for_score(
         })
 }
 
-pub(super) fn selected_score_is_better(
+fn selected_score_is_better(
     challenger: &ScoreDecision,
     challenger_candidate: &SchedulerCandidate,
     incumbent: &ScoreDecision,
@@ -240,7 +240,7 @@ pub(super) fn selected_score_is_better(
                 < selected_candidate_key(incumbent_candidate))
 }
 
-pub(super) fn selected_candidate_key(
+fn selected_candidate_key(
     candidate: &SchedulerCandidate,
 ) -> (std::cmp::Reverse<i64>, i64, u64, u64, u64) {
     (
