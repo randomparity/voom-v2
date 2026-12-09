@@ -73,7 +73,7 @@ pub(in super::super) fn capacity_suppression_key(
     )
 }
 
-pub(super) fn remote_acquire_suppression_key(
+fn remote_acquire_suppression_key(
     input: &RemoteAcquireInput,
     reason: &str,
     operation_fingerprint: &str,
@@ -105,7 +105,7 @@ pub(super) fn set_operation_set(explanation: &mut JsonValue, operations: &[Ticke
     }
 }
 
-pub(super) fn operation_fingerprint(explanation: &JsonValue) -> String {
+fn operation_fingerprint(explanation: &JsonValue) -> String {
     let mut operations = explanation
         .get("operation_set")
         .and_then(JsonValue::as_array)
