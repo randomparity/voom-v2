@@ -55,7 +55,7 @@ use voom_test_support::TempDatabase;
 /// warm fixture below; the control arm is what detects it if upstream ever moves it.
 const POLL_SWEEP: std::ops::RangeInclusive<usize> = 1..=8;
 
-/// Sweeps per arm. A single sweep is not a reliable observation — in the cold
+/// Sweeps for the fixed arm. A single sweep is not a reliable observation — in the cold
 /// fixture measured during design, 11 of 40 sweeps contained no leaking *N* at all,
 /// so asserting "fails at some *N*" on one sweep would go red about a quarter of the
 /// time for a reason unrelated to upstream. At the worst measured per-sweep miss
@@ -68,10 +68,11 @@ const REPEATS: usize = 5;
 /// number of sweeps fails some runner some day for a reason unrelated to the code
 /// (issue #1111). The control instead sweeps until the first stranded observation,
 /// which on the design host arrives in the first sweep, and fails only when this
-/// deadline passes with none. At the worst measured per-sweep miss rate of 0.275 a
-/// sweep that finds no leak costs about a second, so 60s allows dozens of sweeps:
-/// the chance every one misses is below 1e-30. An upstream fix that closes the
-/// window still fails the arm, after this deadline.
+/// deadline passes with none. A sweep that finds no leak takes on the order of a
+/// second (eight settles of `SETTLE`), so 60s allows dozens of sweeps; the bound is
+/// deliberately generous rather than a computed probability, because misses on a
+/// loaded runner are correlated. If upstream closes the window the arm costs the
+/// full deadline plus at most one sweep before failing.
 const CONTROL_DEADLINE: Duration = Duration::from_mins(1);
 
 /// Gap between the cancellation and the observer's first attempt. It stops the
