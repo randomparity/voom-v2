@@ -282,6 +282,23 @@ fn vaapi_ten_bit_requirement_needs_a_proven_p010_encode_format() {
     }
 }
 
+/// The historical recovery projection applies the same encode-format rule as live
+/// selection, for the same three descriptor shapes.
+#[test]
+fn historical_projection_agrees_with_live_selection_on_ten_bit_vaapi() {
+    let conflicts = HashSet::new();
+    let ten_bit = vaapi_ten_bit_requirement();
+    for formats in [Some(&["nv12", "p010"][..]), Some(&["nv12"][..]), None] {
+        let candidate = vaapi_candidate_proving("0000:f4:00.0", formats);
+        let descriptor: VideoAcceleratorDescriptor =
+            serde_json::from_value(candidate.capability_extra[0]["accelerator"].clone()).unwrap();
+        let live = compatible_assignment(&candidate, Some(&ten_bit), &conflicts)
+            != CandidateCompatibility::Incompatible;
+        assert_eq!(historical_descriptor_matches(&ten_bit, &descriptor), live);
+        assert_eq!(live, formats.is_some_and(|f| f.contains(&"p010")));
+    }
+}
+
 fn vaapi_profile_payload(pixel_format: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "resolved_profile": {
