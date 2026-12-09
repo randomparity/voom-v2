@@ -438,7 +438,7 @@ pub(super) fn phase_ordinal(index: usize) -> Result<u32, VoomError> {
     u32::try_from(index).map_err(|e| VoomError::Internal(format!("phase ordinal overflow: {e}")))
 }
 
-fn phase_workflow_scope(job_id: JobId, phase_ordinal: u32) -> (String, String) {
+pub(super) fn phase_workflow_scope(job_id: JobId, phase_ordinal: u32) -> (String, String) {
     (
         format!("workflow-{}-phase-{phase_ordinal}", job_id.0),
         format!("workflow-{}-file-*-phase-{phase_ordinal}", job_id.0),
@@ -1170,23 +1170,6 @@ impl ControlPlane {
             .await
     }
 
-    /// Ticket ids whose invocation and payload `node_id` match a phase node.
-    pub(super) async fn ticket_ids_for_phase_node(
-        &self,
-        job_id: JobId,
-        phase_ordinal: u32,
-        workflow_node_id: &str,
-        file_version_id: FileVersionId,
-    ) -> Result<Vec<TicketId>, VoomError> {
-        self.ticket_ids_for_phase_scope(
-            job_id,
-            phase_ordinal,
-            workflow_node_id,
-            Some(file_version_id),
-        )
-        .await
-    }
-
     async fn ticket_ids_for_phase_file(
         &self,
         job_id: JobId,
@@ -1201,27 +1184,6 @@ impl ControlPlane {
                     exact_workflow_id: &workflow_id,
                     file_workflow_pattern: &workflow_pattern,
                 },
-                file_version_id,
-            )
-            .await
-    }
-
-    pub(super) async fn ticket_ids_for_phase_scope(
-        &self,
-        job_id: JobId,
-        phase_ordinal: u32,
-        workflow_node_id: &str,
-        file_version_id: Option<FileVersionId>,
-    ) -> Result<Vec<TicketId>, VoomError> {
-        let (workflow_id, workflow_pattern) = phase_workflow_scope(job_id, phase_ordinal);
-        self.tickets
-            .ticket_ids_for_workflow_phase_scope(
-                &WorkflowPhaseScope {
-                    job_id,
-                    exact_workflow_id: &workflow_id,
-                    file_workflow_pattern: &workflow_pattern,
-                },
-                workflow_node_id,
                 file_version_id,
             )
             .await

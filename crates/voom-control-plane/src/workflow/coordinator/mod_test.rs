@@ -9,7 +9,7 @@ use time::format_description::well_known::Iso8601;
 use voom_core::{FileLocationId, FileVersionId, JobId, TicketOperation};
 use voom_policy::{FixtureName, TargetRef, load_fixture, load_policy_fixture};
 use voom_store::repo::execution::jobs::NewJob;
-use voom_store::repo::execution::tickets::{NewTicket, TicketState};
+use voom_store::repo::execution::tickets::{NewTicket, TicketState, WorkflowPhaseScope};
 use voom_store::repo::execution::workflow_progress::{
     FileAdmissionTier, FileProgressState, NewFilePhaseEntry, NewFileProgress,
 };
@@ -27,7 +27,7 @@ use crate::cases::cp;
 use crate::cases::policy::compliance::ComplianceExecutionOptions;
 use crate::workflow::execution::executor::WorkflowFailureDisposition;
 
-use super::PhaseFile;
+use super::{Disposition, PhaseFile};
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
@@ -3703,12 +3703,197 @@ async fn phase_ticket_lookup_ignores_matching_nodes_from_other_invocations() {
         );
     }
 
+    let (workflow_id, workflow_pattern) = super::finalize::phase_workflow_scope(job.id, 1);
     let found = cp
-        .ticket_ids_for_phase_scope(job.id, 1, "policy-node-normalize", None)
+        .tickets
+        .ticket_refs_for_workflow_phase(&WorkflowPhaseScope {
+            job_id: job.id,
+            exact_workflow_id: &workflow_id,
+            file_workflow_pattern: &workflow_pattern,
+        })
         .await
         .unwrap();
 
-    assert_eq!(found, vec![tickets[1].id]);
+    assert_eq!(
+        found
+            .iter()
+            .map(|r| (r.ticket_id, r.node_id.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![(tickets[1].id, Some("policy-node-normalize"))]
+    );
+}
+
+fn synthetic_phase_file(version: u64) -> PhaseFile {
+    PhaseFile {
+        asset_id: voom_core::FileAssetId(version),
+        version_id: FileVersionId(version),
+        snapshot: voom_store::repo::media::identity::MediaSnapshot {
+            id: voom_core::MediaSnapshotId(version),
+            file_version_id: FileVersionId(version),
+            probed_by: None,
+            probed_at: T0,
+            payload: json!({}),
+        },
+        branch_id: format!("branch-{version}"),
+        ordinal: 1,
+        admission_tier: FileAdmissionTier::Pending,
+        resume_ordinal: 0,
+        phase_history: BTreeMap::new(),
+    }
+}
+
+async fn phase_node_ticket(
+    cp: &crate::ControlPlane,
+    job_id: JobId,
+    phase_ordinal: u32,
+    node: &str,
+    version: u64,
+    state: TicketState,
+) -> voom_core::TicketId {
+    let ticket = cp
+        .create_ticket(NewTicket {
+            job_id: Some(job_id),
+            kind: TicketOperation::new("synthetic.workflow.operation.test").unwrap(),
+            priority: 0,
+            payload: json!({
+                "workflow_id": format!("workflow-{}-phase-{phase_ordinal}", job_id.0),
+                "node_id": format!("policy-node_{node}"),
+                "rendered_payload": {"source_file_version_id": version}
+            }),
+            max_attempts: 1,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET state = ? WHERE id = ?")
+        .bind(state.as_str())
+        .bind(i64::try_from(ticket.id.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    ticket.id
+}
+
+fn planned(nodes: &[&str]) -> Disposition {
+    Disposition::Planned {
+        node_ids: nodes.iter().map(|n| (*n).to_owned()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn continued_dispositions_resolve_each_file_from_its_own_nodes_in_file_order() {
+    let (cp, _db) = cp().await;
+    let job = cp
+        .open_job(NewJob {
+            kind: "synthetic.workflow".to_owned(),
+            priority: 0,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    // File 11: two nodes, all succeeded. File 12: one node with a failed ticket.
+    // File 13: skipped. File 14 shares node `a` but its ticket is for another phase.
+    phase_node_ticket(&cp, job.id, 2, "a", 11, TicketState::Succeeded).await;
+    phase_node_ticket(&cp, job.id, 2, "b", 11, TicketState::Succeeded).await;
+    phase_node_ticket(&cp, job.id, 2, "a", 12, TicketState::Succeeded).await;
+    phase_node_ticket(&cp, job.id, 2, "a", 12, TicketState::Failed).await;
+    phase_node_ticket(&cp, job.id, 1, "a", 14, TicketState::Failed).await;
+    phase_node_ticket(&cp, job.id, 2, "a", 14, TicketState::Succeeded).await;
+    let files: Vec<_> = [11, 12, 13, 14].map(synthetic_phase_file).into();
+    let dispositions = vec![
+        planned(&["a", "b"]),
+        planned(&["a"]),
+        Disposition::Skipped,
+        planned(&["a"]),
+    ];
+
+    let resolved = cp
+        .continued_dispositions(job.id, 2, &files, &dispositions)
+        .await
+        .unwrap();
+
+    let shape: Vec<_> = resolved
+        .iter()
+        .map(|d| match d {
+            Disposition::Blocked => "blocked".to_owned(),
+            Disposition::Skipped => "skipped".to_owned(),
+            Disposition::Planned { node_ids } => format!("planned {}", node_ids.join(",")),
+        })
+        .collect();
+    assert_eq!(shape, ["planned a,b", "blocked", "skipped", "planned a"]);
+}
+
+#[tokio::test]
+async fn continued_dispositions_reject_missing_and_non_terminal_tickets() {
+    let (cp, _db) = cp().await;
+    let job = cp
+        .open_job(NewJob {
+            kind: "synthetic.workflow".to_owned(),
+            priority: 0,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    let files = vec![synthetic_phase_file(21)];
+
+    let none = cp
+        .continued_dispositions(job.id, 2, &files, &[planned(&["a"])])
+        .await
+        .unwrap_err();
+    assert_eq!(none.code(), "INTERNAL");
+    assert!(
+        none.to_string()
+            .contains("no tickets for planned nodes `a`")
+    );
+
+    phase_node_ticket(&cp, job.id, 2, "a", 21, TicketState::Ready).await;
+    let pending = cp
+        .continued_dispositions(job.id, 2, &files, &[planned(&["a"])])
+        .await
+        .unwrap_err();
+    assert!(
+        pending
+            .to_string()
+            .contains("non-terminal ticket state `ready`")
+    );
+}
+
+/// Continued-phase resolution costs the same number of statements for 2 files
+/// as for 12 (#1037).
+#[tokio::test]
+async fn continued_dispositions_do_not_grow_with_file_count() {
+    let mut counts = Vec::new();
+    for file_count in [2_u64, 12] {
+        let (cp, _db, gate) = crate::query_counter::cp_with_statement_events().await;
+        let job = cp
+            .open_job(NewJob {
+                kind: "synthetic.workflow".to_owned(),
+                priority: 0,
+                created_at: T0,
+            })
+            .await
+            .unwrap();
+        let mut files = Vec::new();
+        let mut dispositions = Vec::new();
+        for version in 1..=file_count {
+            phase_node_ticket(&cp, job.id, 2, "a", version, TicketState::Succeeded).await;
+            phase_node_ticket(&cp, job.id, 2, "b", version, TicketState::Succeeded).await;
+            files.push(synthetic_phase_file(version));
+            dispositions.push(planned(&["a", "b"]));
+        }
+        let (resolved, count) = crate::query_counter::count_statements(
+            &gate,
+            cp.continued_dispositions(job.id, 2, &files, &dispositions),
+        )
+        .await;
+        assert_eq!(resolved.unwrap().len(), files.len());
+        counts.push(count);
+    }
+    assert_eq!(counts[0], counts[1]);
+    assert_eq!(
+        counts[0], 2,
+        "one ticket-ref read and one ticket-state read"
+    );
 }
 
 /// A whole-library run over two sources that share a basename across

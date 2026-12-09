@@ -14,7 +14,7 @@
 //! - [`finalize`] — per-file/per-phase durable row writing and payload/sqlite helpers.
 //! - [`resume`] — resume reconciliation and chain-tip/snapshot projection.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,11 +24,13 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use voom_store::StorePool;
 
-use voom_core::{FileAssetId, FileVersionId, JobId, PolicyInputSetId, PolicyVersionId, VoomError};
+use voom_core::{
+    FileAssetId, FileVersionId, JobId, PolicyInputSetId, PolicyVersionId, TicketId, VoomError,
+};
 use voom_plan::{ExecutionPlan, PlanningContext, PlanningRequest};
 use voom_policy::PolicyInputSetDraft;
 use voom_store::repo::execution::jobs::{JobState, NewJob};
-use voom_store::repo::execution::tickets::TicketState;
+use voom_store::repo::execution::tickets::{TicketState, WorkflowPhaseScope};
 use voom_store::repo::execution::workflow_progress::{
     FileAdmissionTier, FileProgress, NewFilePhaseEntry, NewFileProgress,
 };
@@ -942,31 +944,71 @@ impl ControlPlane {
                 dispositions.len()
             )));
         }
-        let mut resolved = Vec::with_capacity(dispositions.len());
+        if !dispositions
+            .iter()
+            .any(|disposition| matches!(disposition, Disposition::Planned { .. }))
+        {
+            return Ok(dispositions.to_vec());
+        }
+        let (workflow_id, workflow_pattern) = finalize::phase_workflow_scope(job_id, phase_ordinal);
+        let mut tickets_by_node: HashMap<(&str, FileVersionId), Vec<TicketId>> = HashMap::new();
+        let refs = self
+            .tickets
+            .ticket_refs_for_workflow_phase(&WorkflowPhaseScope {
+                job_id,
+                exact_workflow_id: &workflow_id,
+                file_workflow_pattern: &workflow_pattern,
+            })
+            .await?;
+        for phase_ticket in &refs {
+            if let (Some(node_id), Some(version_id)) =
+                (&phase_ticket.node_id, phase_ticket.source_file_version_id)
+            {
+                tickets_by_node
+                    .entry((node_id, version_id))
+                    .or_default()
+                    .push(phase_ticket.ticket_id);
+            }
+        }
+        let mut planned_tickets: Vec<Vec<(&str, TicketId)>> = Vec::with_capacity(files.len());
         for (file, disposition) in files.iter().zip(dispositions) {
-            let Disposition::Planned { node_ids } = disposition else {
+            let mut tickets = Vec::new();
+            if let Disposition::Planned { node_ids } = disposition {
+                for node_id in node_ids {
+                    let workflow_node_id =
+                        super::plan::policy_bridge::policy_workflow_node_id(node_id);
+                    let key = (workflow_node_id.as_str(), file.version_id);
+                    tickets.extend(
+                        tickets_by_node
+                            .get(&key)
+                            .into_iter()
+                            .flatten()
+                            .map(|ticket_id| (node_id.as_str(), *ticket_id)),
+                    );
+                }
+            }
+            planned_tickets.push(tickets);
+        }
+        let wanted: Vec<TicketId> = planned_tickets
+            .iter()
+            .flatten()
+            .map(|(_, ticket_id)| *ticket_id)
+            .collect();
+        let ticket_states = self.tickets.ticket_states(&wanted).await?;
+        let mut resolved = Vec::with_capacity(dispositions.len());
+        for (disposition, tickets) in dispositions.iter().zip(&planned_tickets) {
+            if !matches!(disposition, Disposition::Planned { .. }) {
                 resolved.push(disposition.clone());
                 continue;
-            };
-            let mut states = Vec::with_capacity(node_ids.len());
-            for node_id in node_ids {
-                let workflow_node_id = super::plan::policy_bridge::policy_workflow_node_id(node_id);
-                let ticket_ids = self
-                    .ticket_ids_for_phase_node(
-                        job_id,
-                        phase_ordinal,
-                        &workflow_node_id,
-                        file.version_id,
-                    )
-                    .await?;
-                for ticket_id in ticket_ids {
-                    let ticket = self.tickets.get(ticket_id).await?.ok_or_else(|| {
-                        VoomError::NotFound(format!(
-                            "continued phase ticket {ticket_id} for node `{node_id}`"
-                        ))
-                    })?;
-                    states.push(ticket.state);
-                }
+            }
+            let mut states = Vec::with_capacity(tickets.len());
+            for (node_id, ticket_id) in tickets {
+                let state = ticket_states.get(ticket_id).ok_or_else(|| {
+                    VoomError::NotFound(format!(
+                        "continued phase ticket {ticket_id} for node `{node_id}`"
+                    ))
+                })?;
+                states.push(*state);
             }
             resolved.push(continued_disposition(disposition, &states)?);
         }

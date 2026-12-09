@@ -504,5 +504,9 @@ impl RngCore for SnapshotRng {
 }
 
 #[cfg(test)]
+#[path = "query_counter_test_support.rs"]
+mod query_counter;
+
+#[cfg(test)]
 #[path = "lib_test.rs"]
 mod tests;

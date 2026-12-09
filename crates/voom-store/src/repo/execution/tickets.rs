@@ -3,6 +3,8 @@
 use crate::StorePool;
 use rand::RngCore;
 use serde_json::Value as JsonValue;
+use std::collections::HashMap;
+
 use sqlx::{QueryBuilder, Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
 use voom_core::{FileVersionId, JobId, TicketId, TicketOperation, VoomError};
@@ -21,6 +23,14 @@ const WORKFLOW_READY_SCOPE_SQL: &str = "FROM tickets WHERE job_id = ? AND state 
 /// Default backoff window: capped exponential with full jitter.
 const DEFAULT_BACKOFF_BASE_SECS: u64 = 5;
 const DEFAULT_BACKOFF_CAP_SECS: u64 = 300;
+
+/// One ticket of a workflow phase and the node/version it was rendered for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseTicketRef {
+    pub ticket_id: TicketId,
+    pub node_id: Option<String>,
+    pub source_file_version_id: Option<FileVersionId>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
@@ -321,34 +331,92 @@ impl SqliteTicketRepo {
         decode_ticket_ids(rows, "workflow phase file ticket id")
     }
 
-    pub async fn ticket_ids_for_workflow_phase_scope(
+    /// Every ticket of one workflow phase with the planning node and source
+    /// version it was rendered for, in ticket-id order. Tickets lacking either
+    /// payload field carry `None`.
+    ///
+    /// # Errors
+    /// Returns Database for query failures or malformed persisted ids.
+    pub async fn ticket_refs_for_workflow_phase(
         &self,
         scope: &WorkflowPhaseScope<'_>,
-        workflow_node_id: &str,
-        file_version_id: Option<FileVersionId>,
-    ) -> Result<Vec<TicketId>, VoomError> {
-        let file_version_id = file_version_id
-            .map(|id| workflow_sqlite_id(id.0, "workflow phase source version id"))
-            .transpose()?;
-        let rows: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM tickets WHERE job_id = ? \
+    ) -> Result<Vec<PhaseTicketRef>, VoomError> {
+        let rows = sqlx::query(
+            "SELECT id, json_extract(payload, '$.node_id') AS node_id, \
+                    json_extract(payload, '$.rendered_payload.source_file_version_id') \
+                        AS source_file_version_id \
+             FROM tickets WHERE job_id = ? \
              AND (json_extract(payload, '$.workflow_id') = ? \
-                  OR json_extract(payload, '$.workflow_id') GLOB ?) \
-             AND json_extract(payload, '$.node_id') = ? \
-             AND (? IS NULL OR \
-                  json_extract(payload, '$.rendered_payload.source_file_version_id') = ?) \
-             ORDER BY id ASC",
+                  OR json_extract(payload, '$.workflow_id') GLOB ?) ORDER BY id ASC",
         )
         .bind(workflow_sqlite_id(scope.job_id.0, "workflow phase job id")?)
         .bind(scope.exact_workflow_id)
         .bind(scope.file_workflow_pattern)
-        .bind(workflow_node_id)
-        .bind(file_version_id)
-        .bind(file_version_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| VoomError::database_context("workflow phase scope ticket ids", error))?;
-        decode_ticket_ids(rows, "workflow phase scope ticket id")
+        .map_err(|error| VoomError::database_context("workflow phase ticket refs", error))?;
+        rows.iter()
+            .map(|row| {
+                let id: i64 = row
+                    .try_get("id")
+                    .map_err(|error| map_row_err("workflow phase ticket ref id", error))?;
+                let node_id: Option<String> = row
+                    .try_get("node_id")
+                    .map_err(|error| map_row_err("workflow phase ticket ref node", error))?;
+                let version: Option<i64> = row
+                    .try_get("source_file_version_id")
+                    .map_err(|error| map_row_err("workflow phase ticket ref version", error))?;
+                Ok(PhaseTicketRef {
+                    ticket_id: TicketId(u64_from_i64(
+                        id,
+                        concat!(module_path!(), ": ", stringify!(id)),
+                    )?),
+                    node_id,
+                    source_file_version_id: version
+                        .map(|v| {
+                            u64_from_i64(v, concat!(module_path!(), ": ", stringify!(v)))
+                                .map(FileVersionId)
+                        })
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Current state of each existing ticket in `ticket_ids`. Missing ids are
+    /// absent from the result.
+    ///
+    /// # Errors
+    /// Returns Database for query failures or malformed persisted rows.
+    pub async fn ticket_states(
+        &self,
+        ticket_ids: &[TicketId],
+    ) -> Result<HashMap<TicketId, TicketState>, VoomError> {
+        if ticket_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = ticket_ids
+            .iter()
+            .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, state FROM tickets WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serialize_json(&ids, "ticket state ids")?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| VoomError::database_context("ticket states", error))?;
+        rows.into_iter()
+            .map(|(id, state)| {
+                Ok((
+                    TicketId(u64_from_i64(
+                        id,
+                        concat!(module_path!(), ": ", stringify!(id)),
+                    )?),
+                    TicketState::parse(&state)?,
+                ))
+            })
+            .collect()
     }
 
     pub async fn succeeded_ticket_ids_for_workflow_phase_file_and_operation(

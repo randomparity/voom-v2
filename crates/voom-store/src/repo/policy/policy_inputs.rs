@@ -158,7 +158,7 @@ pub struct PolicyIssueInput {
 
 #[derive(Debug, Clone)]
 pub struct SqlitePolicyInputRepo {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl SqlitePolicyInputRepo {

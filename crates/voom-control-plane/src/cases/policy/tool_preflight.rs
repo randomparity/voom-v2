@@ -1,20 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use voom_core::{
-    FileVersionId, NodeId, OperationKind, TicketOperation, VideoDecodeMode, VideoEncoderBackend,
-    VoomError, WorkerId,
+    FileVersionId, NodeId, OperationKind, StorageRootId, TicketOperation, VideoDecodeMode,
+    VideoEncoderBackend, VoomError, WorkerId,
 };
 use voom_policy::compiled::CompiledTranscodeVideoOperation;
 use voom_policy::{CompiledOperation, CompiledPolicy, PolicyTool, VideoProfileRef};
 use voom_store::repo::execution::artifact_access_resolution::{
-    AccessResolutionError, resolve_file_location,
+    AccessResolutionError, ResolvedLocation, resolve_file_locations,
 };
 use voom_store::repo::execution::nodes::NodeStatus;
 use voom_store::repo::execution::workers::{Worker, WorkerOperationCandidate};
+use voom_store::repo::policy::scan_candidates::LiveRootedLocation;
 use voom_worker_protocol::VideoAcceleratorDescriptor;
 
 use crate::ControlPlane;
-use crate::operation_source::select_location;
+use crate::operation_source::single_live_rooted;
 use crate::video_hardware::candidate_accelerator_descriptor;
 
 const LEGACY_REQUIRES_TOOLS_WARNING: &str = "metadata_requires_tools_deferred";
@@ -117,8 +118,8 @@ impl ControlPlane {
 
         let mut unavailable = Vec::new();
         let mut owners: BTreeSet<NodeId> = BTreeSet::new();
-        for target in targets {
-            match self.resolve_target_owner(target).await? {
+        for owner in self.resolve_target_owners(targets).await? {
+            match owner {
                 TargetOwner::Owned(node_id) => {
                     owners.insert(node_id);
                 }
@@ -142,63 +143,106 @@ impl ControlPlane {
             .await
     }
 
-    /// Resolve one stored target to the node that owns its storage.
+    /// Resolve every stored target to the node that owns its storage, in
+    /// target order, with a bounded number of queries.
     ///
     /// A target that can never dispatch — no live rooted location, or a root
     /// nobody owns — is an unavailable observation rather than a host guess
     /// (ADR 0076 §1). Database failures propagate and abort observation.
-    async fn resolve_target_owner(
+    async fn resolve_target_owners(
         &self,
-        target: &PolicyToolTarget,
-    ) -> Result<TargetOwner, VoomError> {
-        let subject = format!("target {}", target.ordinal);
-        let location = match select_location(self, target.file_version_id, None).await {
-            Ok(location) => location,
-            Err(error @ VoomError::Config(_)) => {
-                return Ok(TargetOwner::Unavailable(UnavailableTool {
-                    subject,
-                    reason: error.to_string(),
-                    guidance: "re-scan or re-ingest the file onto an owned storage root",
-                }));
-            }
-            Err(error) => return Err(error),
-        };
-        let (storage_root_id, _) = location.rooted_address()?;
-        let resolved = match resolve_file_location(&self.pool, location.id, storage_root_id).await {
-            Ok(resolved) => resolved,
-            Err(
-                error @ (AccessResolutionError::InvalidRootState { .. }
-                | AccessResolutionError::InvalidLocationState { .. }),
-            ) => {
-                return Ok(TargetOwner::Unavailable(UnavailableTool {
-                    subject: format!("{subject} (storage root {})", storage_root_id.0),
-                    reason: error.to_string(),
-                    guidance: "restore the storage root before executing",
-                }));
-            }
-            Err(
-                error @ (AccessResolutionError::InvalidRootEpoch { .. }
-                | AccessResolutionError::DatabaseError(_)
-                | AccessResolutionError::StorageRootNotFound { .. }
-                | AccessResolutionError::FileLocationNotFound { .. }
-                | AccessResolutionError::LocationRootInvalid { .. }
-                | AccessResolutionError::MixedOwner { .. }
-                | AccessResolutionError::NoActiveIncarnation { .. }),
-            ) => {
-                return Err(VoomError::database(format!(
-                    "resolve policy target storage owner: {error}"
-                )));
-            }
-        };
-        let owner_node_id = u64::try_from(resolved.owner_node_id).map_err(|_| {
-            VoomError::database(format!(
-                "storage root {} owner node id was negative: {}",
-                storage_root_id.0, resolved.owner_node_id
-            ))
-        })?;
-        Ok(TargetOwner::Owned(NodeId(owner_node_id)))
+        targets: &[PolicyToolTarget],
+    ) -> Result<Vec<TargetOwner>, VoomError> {
+        let versions: Vec<FileVersionId> = targets.iter().map(|t| t.file_version_id).collect();
+        let mut rooted: HashMap<FileVersionId, Vec<LiveRootedLocation>> = HashMap::new();
+        for location in self
+            .policy_inputs
+            .list_live_rooted_locations_for_versions(&versions)
+            .await?
+        {
+            rooted
+                .entry(location.file_version_id)
+                .or_default()
+                .push(location);
+        }
+        let located = targets
+            .iter()
+            .map(|target| {
+                let locations = rooted.remove(&target.file_version_id).unwrap_or_default();
+                match single_live_rooted(target.file_version_id, locations) {
+                    Ok(location) => Ok(Ok((target, location))),
+                    Err(error @ VoomError::Config(_)) => Ok(Err(UnavailableTool {
+                        subject: format!("target {}", target.ordinal),
+                        reason: error.to_string(),
+                        guidance: "re-scan or re-ingest the file onto an owned storage root",
+                    })),
+                    Err(error) => Err(error),
+                }
+            })
+            .collect::<Result<Vec<_>, VoomError>>()?;
+        let requests: Vec<_> = located
+            .iter()
+            .flatten()
+            .map(|(_, l)| (l.file_location_id, l.storage_root_id))
+            .collect();
+        let mut resolutions = resolve_file_locations(&self.pool, &requests)
+            .await
+            .map_err(|error| owner_resolution_database_error(&error))?
+            .into_iter();
+        let mut owners = Vec::with_capacity(located.len());
+        for entry in located {
+            owners.push(match entry {
+                Ok((target, location)) => {
+                    let resolved = resolutions.next().ok_or_else(missing_resolution)?;
+                    owner_from_resolution(target, location.storage_root_id, resolved)?
+                }
+                Err(unavailable) => TargetOwner::Unavailable(unavailable),
+            });
+        }
+        Ok(owners)
     }
+}
 
+fn missing_resolution() -> VoomError {
+    VoomError::Internal("policy target owner resolution lost a located target".to_owned())
+}
+
+fn owner_resolution_database_error(error: &AccessResolutionError) -> VoomError {
+    VoomError::database(format!("resolve policy target storage owner: {error}"))
+}
+
+fn owner_from_resolution(
+    target: &PolicyToolTarget,
+    storage_root_id: StorageRootId,
+    resolved: Result<ResolvedLocation, AccessResolutionError>,
+) -> Result<TargetOwner, VoomError> {
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(
+            error @ (AccessResolutionError::InvalidRootState { .. }
+            | AccessResolutionError::InvalidLocationState { .. }),
+        ) => {
+            return Ok(TargetOwner::Unavailable(UnavailableTool {
+                subject: format!(
+                    "target {} (storage root {})",
+                    target.ordinal, storage_root_id.0
+                ),
+                reason: error.to_string(),
+                guidance: "restore the storage root before executing",
+            }));
+        }
+        Err(error) => return Err(owner_resolution_database_error(&error)),
+    };
+    let owner_node_id = u64::try_from(resolved.owner_node_id).map_err(|_| {
+        VoomError::database(format!(
+            "storage root {} owner node id was negative: {}",
+            storage_root_id.0, resolved.owner_node_id
+        ))
+    })?;
+    Ok(TargetOwner::Owned(NodeId(owner_node_id)))
+}
+
+impl ControlPlane {
     /// Observe every required tool against one owner node (ADR 0076 §2).
     ///
     /// Every unavailable finding is appended; database errors propagate and
