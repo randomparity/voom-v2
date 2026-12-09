@@ -192,7 +192,7 @@ async fn health_reports_schema_change_made_after_startup_through_shared_pool() {
     let url = sqlite_url_for(tmp.path());
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let app = router(HealthPlane::from_pool(pool.clone()));
+    let app = router(HealthPlane::from_pool(pool.clone().into()));
 
     let res = app
         .clone()

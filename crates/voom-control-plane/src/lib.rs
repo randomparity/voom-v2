@@ -283,7 +283,7 @@ impl ControlPlane {
         clock: Arc<dyn Clock>,
         rng: SharedRng,
     ) -> Result<Self, VoomError> {
-        let probe = probe_schema(pool.as_raw()).await?;
+        let probe = probe_schema(&pool).await?;
         match probe {
             SchemaState::Current { .. } => {}
             SchemaState::TooNew { applied, expected } => {

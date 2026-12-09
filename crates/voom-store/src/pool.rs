@@ -113,12 +113,15 @@ impl StorePool {
         Self(pool.clone())
     }
 
-    /// Borrow the raw pool.
-    ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Borrow the raw pool (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
     #[must_use]
     pub fn as_raw(&self) -> &SqlitePool {
+        &self.0
+    }
+
+    /// Borrow the raw pool for repository implementations inside this crate.
+    pub(crate) fn raw_pool(&self) -> &SqlitePool {
         &self.0
     }
 
