@@ -15,6 +15,10 @@ use voom_core::{
 };
 
 use super::Repository;
+use super::audio_operation_shared::{
+    AudioDispatchAttemptStatus, NewAudioOperationClaim, lease_id_param, optional_row_u64, row_u32,
+    row_u64,
+};
 use super::common::{i64_from_u64, iso8601, map_row_err, u32_from_i64, u64_from_i64};
 use crate::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
@@ -208,14 +212,7 @@ pub struct AudioExtractOperationRecord {
     pub outputs: Vec<AudioExtractOperationOutput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewAudioExtractClaim {
-    pub operation_key: String,
-    pub expected_generation: u32,
-    pub lease_id: LeaseId,
-    pub claim_token: String,
-    pub expires_at: OffsetDateTime,
-}
+pub type NewAudioExtractClaim = NewAudioOperationClaim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAudioExtractDispatchAttempt {
@@ -226,13 +223,7 @@ pub struct NewAudioExtractDispatchAttempt {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioExtractDispatchAttemptStatus {
-    Active,
-    Terminal,
-    Quarantined,
-    Quiesced,
-}
+pub type AudioExtractDispatchAttemptStatus = AudioDispatchAttemptStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioExtractDispatchAttempt {
@@ -372,19 +363,18 @@ impl SqliteAudioExtractOperationRepo {
         .await
         .map_err(|error| VoomError::database_context("abort extraction membership", error))?;
         for row in &rows {
-            let id = u64_from_i64(
-                row.try_get("id").map_err(output_row_err)?,
-                "abort membership output id",
-            )?;
-            let operation = u64_from_i64(
-                row.try_get("operation_id").map_err(output_row_err)?,
+            let id = row_u64(row, "id", "abort membership output id", output_row_err)?;
+            let operation = AudioExtractOperationId(row_u64(
+                row,
+                "operation_id",
                 "abort membership operation id",
-            )?;
+                output_row_err,
+            )?);
             let parent = optional_id(
                 row,
                 "parent_id",
                 "abort membership parent id",
-                std::convert::identity,
+                AudioExtractOperationId,
             )?;
             let commit = optional_id(
                 row,
@@ -656,10 +646,7 @@ impl SqliteAudioExtractOperationRepo {
             concat!(module_path!(), ": ", stringify!(input.operation_id)),
         )?)
         .bind(i64::from(input.claim.expected_generation))
-        .bind(i64_from_u64(
-            input.claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(input.claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(input.claim.lease_id)?)
         .bind(&input.claim.claim_token)
         .bind(iso8601(input.observed_at)?)
         .execute(tx.raw_conn())
@@ -721,10 +708,7 @@ impl SqliteAudioExtractOperationRepo {
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .execute(tx.raw_conn())
@@ -775,10 +759,7 @@ impl SqliteAudioExtractOperationRepo {
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(&finished_at)
         .execute(tx.raw_conn())
@@ -808,10 +789,7 @@ impl SqliteAudioExtractOperationRepo {
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .execute(tx.raw_conn())
@@ -975,19 +953,13 @@ impl SqliteAudioExtractOperationRepo {
              AND (claim_token IS NULL OR claim_expires_at <= ? \
                   OR (claim_lease_id = ? AND claim_token = ?))",
         )
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(expires_at)
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
         .bind(now)
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .execute(tx.raw_conn())
         .await
@@ -1015,10 +987,7 @@ impl SqliteAudioExtractOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .fetch_one(&self.pool)
@@ -1041,10 +1010,7 @@ impl SqliteAudioExtractOperationRepo {
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let lease_id = i64_from_u64(
-            lease_id.0,
-            concat!(module_path!(), ": ", stringify!(lease_id.0)),
-        )?;
+        let lease_id = lease_id_param(lease_id)?;
         let now = iso8601(now)?;
         let claimed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audio_extract_operations \
@@ -1099,10 +1065,7 @@ impl SqliteAudioExtractOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .execute(&self.pool)
         .await
@@ -1286,10 +1249,7 @@ impl SqliteAudioExtractOperationRepo {
         )?)
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .execute(tx.raw_conn())
@@ -1327,10 +1287,7 @@ impl SqliteAudioExtractOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .bind(i64_from_u64(
@@ -2046,10 +2003,7 @@ async fn require_live_planned_claim(
     )
     .bind(&claim.operation_key)
     .bind(i64::from(claim.expected_generation))
-    .bind(i64_from_u64(
-        claim.lease_id.0,
-        concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-    )?)
+    .bind(lease_id_param(claim.lease_id)?)
     .bind(&claim.claim_token)
     .bind(now)
     .fetch_optional(tx.raw_conn())
@@ -2145,36 +2099,33 @@ async fn load_dispatch_attempt(
     .map_err(|error| VoomError::database_context("audio dispatch attempt paths", error))?;
     let status: String = row.try_get("status").map_err(dispatch_row_err)?;
     Ok(AudioExtractDispatchAttempt {
-        id: AudioExtractDispatchAttemptId(u64_from_i64(
-            row.try_get("id").map_err(dispatch_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("id").map_err(dispatch_row_err)?)
-            ),
+        id: AudioExtractDispatchAttemptId(row_u64(
+            &row,
+            "id",
+            "audio_extract_dispatch_attempts.id",
+            dispatch_row_err,
         )?),
-        operation_id: AudioExtractOperationId(u64_from_i64(
-            row.try_get("operation_id").map_err(dispatch_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("operation_id").map_err(dispatch_row_err)?)
-            ),
+        operation_id: AudioExtractOperationId(row_u64(
+            &row,
+            "operation_id",
+            "audio_extract_dispatch_attempts.operation_id",
+            dispatch_row_err,
         )?),
-        generation: u32_from_i64(row.try_get("generation").map_err(dispatch_row_err)?)?,
-        worker_id: WorkerId(u64_from_i64(
-            row.try_get("worker_id").map_err(dispatch_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("worker_id").map_err(dispatch_row_err)?)
-            ),
+        generation: row_u32(&row, "generation", dispatch_row_err)?,
+        worker_id: WorkerId(row_u64(
+            &row,
+            "worker_id",
+            "audio_extract_dispatch_attempts.worker_id",
+            dispatch_row_err,
         )?),
-        worker_epoch: u32_from_i64(row.try_get("worker_epoch").map_err(dispatch_row_err)?)?,
+        worker_epoch: row_u32(&row, "worker_epoch", dispatch_row_err)?,
         idempotency_key: row.try_get("idempotency_key").map_err(dispatch_row_err)?,
         attempt_directory: row.try_get("attempt_directory").map_err(dispatch_row_err)?,
         paths,
-        status: AudioExtractDispatchAttemptStatus::parse(&status)?,
+        status: AudioDispatchAttemptStatus::parse(
+            "audio_extract_dispatch_attempts.status",
+            &status,
+        )?,
     })
 }
 
@@ -2207,10 +2158,12 @@ async fn require_unreserved_targets(
         let Some(holder) = holder else {
             continue;
         };
-        let id = u64_from_i64(
-            holder.try_get("id").map_err(operation_row_err)?,
+        let id = AudioExtractOperationId(row_u64(
+            &holder,
+            "id",
             "audio_extract_operations.id",
-        )?;
+            operation_row_err,
+        )?);
         let state: String = holder.try_get("state").map_err(operation_row_err)?;
         AudioExtractOperationState::parse(&state)?;
         return Err(VoomError::Conflict(format!(
@@ -2375,25 +2328,31 @@ async fn load_record_for_operation_row(
 fn decode_operation(row: &SqliteRow) -> Result<AudioExtractOperation, VoomError> {
     let state: String = row.try_get("state").map_err(operation_row_err)?;
     Ok(AudioExtractOperation {
-        id: AudioExtractOperationId(u64_from_i64(
-            row.try_get("id").map_err(operation_row_err)?,
+        id: AudioExtractOperationId(row_u64(
+            row,
+            "id",
             "audio_extract_operations.id",
+            operation_row_err,
         )?),
         operation_key: row.try_get("operation_key").map_err(operation_row_err)?,
         operation_id: row.try_get("operation_id").map_err(operation_row_err)?,
-        source_file_version_id: FileVersionId(u64_from_i64(
-            row.try_get("source_file_version_id")
-                .map_err(operation_row_err)?,
+        source_file_version_id: FileVersionId(row_u64(
+            row,
+            "source_file_version_id",
             "audio_extract_operations.source_file_version_id",
+            operation_row_err,
         )?),
-        source_bundle_id: BundleId(u64_from_i64(
-            row.try_get("source_bundle_id").map_err(operation_row_err)?,
+        source_bundle_id: BundleId(row_u64(
+            row,
+            "source_bundle_id",
             "audio_extract_operations.source_bundle_id",
+            operation_row_err,
         )?),
-        source_media_snapshot_id: MediaSnapshotId(u64_from_i64(
-            row.try_get("source_media_snapshot_id")
-                .map_err(operation_row_err)?,
+        source_media_snapshot_id: MediaSnapshotId(row_u64(
+            row,
+            "source_media_snapshot_id",
             "audio_extract_operations.source_media_snapshot_id",
+            operation_row_err,
         )?),
         state: AudioExtractOperationState::parse(&state)?,
         dispatch_generation: u32_from_i64(
@@ -2415,15 +2374,19 @@ fn decode_operation(row: &SqliteRow) -> Result<AudioExtractOperation, VoomError>
 }
 
 fn decode_output(row: &SqliteRow) -> Result<AudioExtractOperationOutput, VoomError> {
-    let id = u64_from_i64(
-        row.try_get("id").map_err(output_row_err)?,
+    let id = row_u64(
+        row,
+        "id",
         "audio_extract_operation_outputs.id",
+        output_row_err,
     )?;
-    let operation_id = AudioExtractOperationId(u64_from_i64(
-        row.try_get("operation_id").map_err(output_row_err)?,
+    let operation_id = AudioExtractOperationId(row_u64(
+        row,
+        "operation_id",
         "audio_extract_operation_outputs.operation_id",
+        output_row_err,
     )?);
-    let ordinal = u32_from_i64(row.try_get("ordinal").map_err(output_row_err)?)?;
+    let ordinal = row_u32(row, "ordinal", output_row_err)?;
     let output_id = row.try_get("output_id").map_err(output_row_err)?;
     let source_snapshot_stream_id = row
         .try_get("source_snapshot_stream_id")
@@ -2588,11 +2551,7 @@ fn optional_id<T>(
     field: &'static str,
     constructor: impl FnOnce(u64) -> T,
 ) -> Result<Option<T>, VoomError> {
-    row.try_get::<Option<i64>, _>(column)
-        .map_err(output_row_err)?
-        .map(|value| u64_from_i64(value, field))
-        .transpose()
-        .map(|id| id.map(constructor))
+    optional_row_u64(row, column, field, output_row_err).map(|id| id.map(constructor))
 }
 
 fn require_exact_replay(
@@ -2650,20 +2609,6 @@ impl AudioExtractOperationState {
             "abandoned" => Ok(Self::Abandoned),
             other => Err(VoomError::database(format!(
                 "audio_extract_operations.state {other:?} not in vocab"
-            ))),
-        }
-    }
-}
-
-impl AudioExtractDispatchAttemptStatus {
-    fn parse(value: &str) -> Result<Self, VoomError> {
-        match value {
-            "active" => Ok(Self::Active),
-            "terminal" => Ok(Self::Terminal),
-            "quarantined" => Ok(Self::Quarantined),
-            "quiesced" => Ok(Self::Quiesced),
-            other => Err(VoomError::database(format!(
-                "audio_extract_dispatch_attempts.status {other:?} not in vocab"
             ))),
         }
     }

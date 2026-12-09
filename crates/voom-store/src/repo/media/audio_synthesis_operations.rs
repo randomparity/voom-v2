@@ -18,6 +18,10 @@ use voom_core::{
 };
 
 use super::Repository;
+use super::audio_operation_shared::{
+    AudioDispatchAttemptStatus, NewAudioOperationClaim, lease_id_param, optional_row_u64, row_u32,
+    row_u64,
+};
 use super::common::{i64_from_u64, iso8601, map_row_err, u32_from_i64, u64_from_i64};
 use crate::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
@@ -101,14 +105,7 @@ pub struct AudioSynthesisOperationRecord {
     pub companions: Vec<AudioSynthesisCompanion>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewAudioSynthesisClaim {
-    pub operation_key: String,
-    pub expected_generation: u32,
-    pub lease_id: LeaseId,
-    pub claim_token: String,
-    pub expires_at: OffsetDateTime,
-}
+pub type NewAudioSynthesisClaim = NewAudioOperationClaim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAudioSynthesisDispatchAttempt {
@@ -166,37 +163,7 @@ pub struct FinalizeAudioSynthesisOperation {
     pub recorded_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioSynthesisDispatchAttemptStatus {
-    Active,
-    Terminal,
-    Quarantined,
-    Quiesced,
-}
-
-impl AudioSynthesisDispatchAttemptStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Terminal => "terminal",
-            Self::Quarantined => "quarantined",
-            Self::Quiesced => "quiesced",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self, VoomError> {
-        match value {
-            "active" => Ok(Self::Active),
-            "terminal" => Ok(Self::Terminal),
-            "quarantined" => Ok(Self::Quarantined),
-            "quiesced" => Ok(Self::Quiesced),
-            other => Err(VoomError::database(format!(
-                "audio_synthesis_dispatch_attempts.status {other:?} not in vocab"
-            ))),
-        }
-    }
-}
+pub type AudioSynthesisDispatchAttemptStatus = AudioDispatchAttemptStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSynthesisDispatchAttempt {
@@ -548,10 +515,7 @@ impl SqliteAudioSynthesisOperationRepo {
             input.operation_id.0,
             concat!(module_path!(), ": ", stringify!(input.operation_id)),
         )?)
-        .bind(i64_from_u64(
-            input.claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(input.claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(input.claim.lease_id)?)
         .bind(&input.claim.claim_token)
         .bind(iso8601(now)?)
         .execute(tx.raw_conn())
@@ -817,19 +781,13 @@ impl SqliteAudioSynthesisOperationRepo {
              AND (claim_token IS NULL OR claim_expires_at <= ? \
                   OR (claim_lease_id = ? AND claim_token = ?))",
         )
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(claim.expires_at)?)
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
         .bind(iso8601(now)?)
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .execute(tx.raw_conn())
         .await
@@ -852,10 +810,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .fetch_one(&self.pool)
@@ -876,10 +831,7 @@ impl SqliteAudioSynthesisOperationRepo {
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let lease_id = i64_from_u64(
-            lease_id.0,
-            concat!(module_path!(), ": ", stringify!(lease_id.0)),
-        )?;
+        let lease_id = lease_id_param(lease_id)?;
         let now = iso8601(now)?;
         let claimed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audio_synthesis_operations \
@@ -931,10 +883,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .execute(&self.pool)
         .await
@@ -959,10 +908,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .execute(&self.pool)
@@ -1131,10 +1077,7 @@ impl SqliteAudioSynthesisOperationRepo {
         .bind(AudioSynthesisDispatchAttemptStatus::Active.as_str())
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(&now)
         .execute(tx.raw_conn())
@@ -1174,10 +1117,7 @@ impl SqliteAudioSynthesisOperationRepo {
         .bind(i64::from(claim.expected_generation))
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(&now)
         .execute(tx.raw_conn())
@@ -1198,10 +1138,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )
         .bind(&claim.operation_key)
         .bind(i64::from(claim.expected_generation))
-        .bind(i64_from_u64(
-            claim.lease_id.0,
-            concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-        )?)
+        .bind(lease_id_param(claim.lease_id)?)
         .bind(&claim.claim_token)
         .bind(&now)
         .execute(tx.raw_conn())
@@ -1373,13 +1310,11 @@ async fn load_record_from_row(
 }
 
 fn decode_operation(row: &SqliteRow) -> Result<AudioSynthesisOperation, VoomError> {
-    let id = AudioSynthesisOperationId(u64_from_i64(
-        row.try_get("id").map_err(synthesis_row_err)?,
-        concat!(
-            module_path!(),
-            ": ",
-            stringify!(row.try_get("id").map_err(synthesis_row_err)?)
-        ),
+    let id = AudioSynthesisOperationId(row_u64(
+        row,
+        "id",
+        "audio_synthesis_operations.id",
+        synthesis_row_err,
     )?);
     Ok(AudioSynthesisOperation {
         id,
@@ -1387,32 +1322,20 @@ fn decode_operation(row: &SqliteRow) -> Result<AudioSynthesisOperation, VoomErro
         planned_operation_id: row
             .try_get("planned_operation_id")
             .map_err(synthesis_row_err)?,
-        source_file_version_id: FileVersionId(u64_from_i64(
-            row.try_get("source_file_version_id")
-                .map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(
-                    row.try_get("source_file_version_id")
-                        .map_err(synthesis_row_err)?
-                )
-            ),
+        source_file_version_id: FileVersionId(row_u64(
+            row,
+            "source_file_version_id",
+            "audio_synthesis_operations.source_file_version_id",
+            synthesis_row_err,
         )?),
-        source_media_snapshot_id: MediaSnapshotId(u64_from_i64(
-            row.try_get("source_media_snapshot_id")
-                .map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(
-                    row.try_get("source_media_snapshot_id")
-                        .map_err(synthesis_row_err)?
-                )
-            ),
+        source_media_snapshot_id: MediaSnapshotId(row_u64(
+            row,
+            "source_media_snapshot_id",
+            "audio_synthesis_operations.source_media_snapshot_id",
+            synthesis_row_err,
         )?),
         target_codec: row.try_get("target_codec").map_err(synthesis_row_err)?,
-        target_channels: u32_from_i64(row.try_get("target_channels").map_err(synthesis_row_err)?)?,
+        target_channels: row_u32(row, "target_channels", synthesis_row_err)?,
         container: row.try_get("container").map_err(synthesis_row_err)?,
         target_path: row.try_get("target_path").map_err(synthesis_row_err)?,
         state: AudioSynthesisOperationState::parse(
@@ -1441,23 +1364,19 @@ fn decode_operation(row: &SqliteRow) -> Result<AudioSynthesisOperation, VoomErro
 
 fn decode_companion(row: &SqliteRow) -> Result<AudioSynthesisCompanion, VoomError> {
     Ok(AudioSynthesisCompanion {
-        id: u64_from_i64(
-            row.try_get("id").map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("id").map_err(synthesis_row_err)?)
-            ),
+        id: row_u64(
+            row,
+            "id",
+            "audio_synthesis_companions.id",
+            synthesis_row_err,
         )?,
-        operation_id: AudioSynthesisOperationId(u64_from_i64(
-            row.try_get("operation_id").map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("operation_id").map_err(synthesis_row_err)?)
-            ),
+        operation_id: AudioSynthesisOperationId(row_u64(
+            row,
+            "operation_id",
+            "audio_synthesis_companions.operation_id",
+            synthesis_row_err,
         )?),
-        ordinal: u32_from_i64(row.try_get("ordinal").map_err(synthesis_row_err)?)?,
+        ordinal: row_u32(row, "ordinal", synthesis_row_err)?,
         companion_id: row.try_get("companion_id").map_err(synthesis_row_err)?,
         source_snapshot_stream_id: row
             .try_get("source_snapshot_stream_id")
@@ -1489,10 +1408,7 @@ fn optional_u32(row: &SqliteRow, field: &str) -> Result<Option<u32>, VoomError> 
 }
 
 fn optional_u64(row: &SqliteRow, field: &str) -> Result<Option<u64>, VoomError> {
-    row.try_get::<Option<i64>, _>(field)
-        .map_err(synthesis_row_err)?
-        .map(|value| u64_from_i64(value, field))
-        .transpose()
+    optional_row_u64(row, field, field, synthesis_row_err)
 }
 
 fn optional_bool(row: &SqliteRow, field: &str) -> Result<Option<bool>, VoomError> {
@@ -1749,10 +1665,7 @@ async fn require_live_planned_claim(
     )
     .bind(&claim.operation_key)
     .bind(i64::from(claim.expected_generation))
-    .bind(i64_from_u64(
-        claim.lease_id.0,
-        concat!(module_path!(), ": ", stringify!(claim.lease_id.0)),
-    )?)
+    .bind(lease_id_param(claim.lease_id)?)
     .bind(&claim.claim_token)
     .bind(iso8601(now)?)
     .fetch_optional(tx.raw_conn())
@@ -1777,50 +1690,39 @@ async fn load_dispatch_attempt(
         .await
         .map_err(|error| VoomError::database_context("load audio synthesis dispatch", error))?;
     Ok(AudioSynthesisDispatchAttempt {
-        id: AudioSynthesisDispatchAttemptId(u64_from_i64(
-            row.try_get("id").map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("id").map_err(synthesis_row_err)?)
-            ),
+        id: AudioSynthesisDispatchAttemptId(row_u64(
+            &row,
+            "id",
+            "audio_synthesis_dispatch_attempts.id",
+            synthesis_row_err,
         )?),
-        operation_id: AudioSynthesisOperationId(u64_from_i64(
-            row.try_get("operation_id").map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("operation_id").map_err(synthesis_row_err)?)
-            ),
+        operation_id: AudioSynthesisOperationId(row_u64(
+            &row,
+            "operation_id",
+            "audio_synthesis_dispatch_attempts.operation_id",
+            synthesis_row_err,
         )?),
-        generation: u32_from_i64(row.try_get("generation").map_err(synthesis_row_err)?)?,
-        dispatch_lease_id: LeaseId(u64_from_i64(
-            row.try_get("dispatch_lease_id")
-                .map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(
-                    row.try_get("dispatch_lease_id")
-                        .map_err(synthesis_row_err)?
-                )
-            ),
+        generation: row_u32(&row, "generation", synthesis_row_err)?,
+        dispatch_lease_id: LeaseId(row_u64(
+            &row,
+            "dispatch_lease_id",
+            "audio_synthesis_dispatch_attempts.dispatch_lease_id",
+            synthesis_row_err,
         )?),
-        worker_id: u64_from_i64(
-            row.try_get("worker_id").map_err(synthesis_row_err)?,
-            concat!(
-                module_path!(),
-                ": ",
-                stringify!(row.try_get("worker_id").map_err(synthesis_row_err)?)
-            ),
+        worker_id: row_u64(
+            &row,
+            "worker_id",
+            "audio_synthesis_dispatch_attempts.worker_id",
+            synthesis_row_err,
         )?,
-        worker_epoch: u32_from_i64(row.try_get("worker_epoch").map_err(synthesis_row_err)?)?,
+        worker_epoch: row_u32(&row, "worker_epoch", synthesis_row_err)?,
         idempotency_key: row.try_get("idempotency_key").map_err(synthesis_row_err)?,
         attempt_directory: row
             .try_get("attempt_directory")
             .map_err(synthesis_row_err)?,
         staging_path: row.try_get("staging_path").map_err(synthesis_row_err)?,
-        status: AudioSynthesisDispatchAttemptStatus::parse(
+        status: AudioDispatchAttemptStatus::parse(
+            "audio_synthesis_dispatch_attempts.status",
             &row.try_get::<String, _>("status")
                 .map_err(synthesis_row_err)?,
         )?,
