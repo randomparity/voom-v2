@@ -1,5 +1,6 @@
 //! `SqliteTicketRepo` — owns tickets + `ticket_dependencies`.
 
+use crate::StorePool;
 use rand::RngCore;
 use serde_json::Value as JsonValue;
 use sqlx::{QueryBuilder, Row, SqlitePool};
@@ -220,7 +221,7 @@ impl SqliteTicketRepo {
     /// Returns the errors documented by [`Self::create_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn create(&self, input: NewTicket) -> Result<Ticket, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "tickets: create").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "tickets: create").await?;
         let out = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -477,7 +478,8 @@ impl SqliteTicketRepo {
         ticket_id: TicketId,
         depends_on: TicketId,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "tickets: add_dependency").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "tickets: add_dependency").await?;
         self.add_dependency_in_tx(&mut tx, ticket_id, depends_on)
             .await?;
         tx.commit()
@@ -600,7 +602,11 @@ impl SqliteTicketRepo {
         ticket_id: TicketId,
         now: OffsetDateTime,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "tickets: mark_ready_if_unblocked").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "tickets: mark_ready_if_unblocked",
+        )
+        .await?;
         let out = self
             .mark_ready_if_unblocked_in_tx(&mut tx, ticket_id, now)
             .await?;
@@ -1216,7 +1222,11 @@ impl SqliteTicketRepo {
         operations: &[TicketOperation],
         now: OffsetDateTime,
     ) -> Result<Option<Ticket>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "tickets: next_ready_for_operations").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "tickets: next_ready_for_operations",
+        )
+        .await?;
         let out = self
             .next_ready_for_operations_in_tx(&mut tx, operations, now)
             .await?;

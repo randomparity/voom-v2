@@ -1,5 +1,6 @@
 //! Durable operation ledger for recoverable audio synthesis.
 
+use crate::StorePool;
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -410,7 +411,11 @@ impl SqliteAudioSynthesisOperationRepo {
         now: OffsetDateTime,
     ) -> Result<AudioSynthesisOperationRecord, VoomError> {
         validate_new_operation(&input, companions)?;
-        let mut tx = begin_read_then_write(&self.pool, "audio_synthesis: create_planned").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "audio_synthesis: create_planned",
+        )
+        .await?;
         let record = Self::create_planned_in_tx(&mut tx, &input, companions, now).await?;
         tx.commit()
             .await
@@ -440,7 +445,8 @@ impl SqliteAudioSynthesisOperationRepo {
         &self,
         operation_key: &str,
     ) -> Result<Option<AudioSynthesisOperationRecord>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "audio_synthesis: get_by_key").await?;
+        let mut tx =
+            begin_read_only(&StorePool::wrap(&self.pool), "audio_synthesis: get_by_key").await?;
         let record = load_record_by_key(&mut tx, operation_key).await?;
         tx.commit()
             .await
@@ -552,7 +558,11 @@ impl SqliteAudioSynthesisOperationRepo {
         &self,
         input: &ValidateAudioSynthesisOperation,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_write_first(&self.pool, "audio_synthesis: record_validation").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "audio_synthesis: record_validation",
+        )
+        .await?;
         Self::record_validation_in_tx(&mut tx, input).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio synthesis validation commit", error)
@@ -777,7 +787,11 @@ impl SqliteAudioSynthesisOperationRepo {
         claim: &NewAudioSynthesisClaim,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "audio_synthesis: acquire_claim").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "audio_synthesis: acquire_claim",
+        )
+        .await?;
         Self::acquire_claim_in_tx(&mut tx, claim, now).await?;
         tx.commit()
             .await
@@ -965,8 +979,11 @@ impl SqliteAudioSynthesisOperationRepo {
         attempt: &NewAudioSynthesisDispatchAttempt,
         now: OffsetDateTime,
     ) -> Result<AudioSynthesisDispatchAttempt, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "audio_synthesis: record_dispatch_attempt").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "audio_synthesis: record_dispatch_attempt",
+        )
+        .await?;
         let stored = Self::record_dispatch_attempt_in_tx(&mut tx, claim, attempt, now).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio synthesis dispatch commit", error)
@@ -1029,7 +1046,11 @@ impl SqliteAudioSynthesisOperationRepo {
         operation_id: u64,
         generation: u32,
     ) -> Result<Option<AudioSynthesisDispatchAttempt>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "audio_synthesis: get_dispatch_attempt").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "audio_synthesis: get_dispatch_attempt",
+        )
+        .await?;
         let attempt = Self::get_dispatch_attempt_in_tx(&mut tx, operation_id, generation).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio synthesis dispatch attempt get commit", error)
@@ -1069,7 +1090,11 @@ impl SqliteAudioSynthesisOperationRepo {
         attempt_id: u64,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_write_first(&self.pool, "audio_synthesis: dispatch terminal").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "audio_synthesis: dispatch terminal",
+        )
+        .await?;
         Self::mark_dispatch_terminal_in_tx(&mut tx, claim, attempt_id, now).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("audio synthesis dispatch terminal commit", error)
@@ -1122,7 +1147,7 @@ impl SqliteAudioSynthesisOperationRepo {
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         let mut tx = begin_write_first(
-            &self.pool,
+            &StorePool::wrap(&self.pool),
             "audio_synthesis: quarantine_and_advance_generation",
         )
         .await?;
@@ -1149,7 +1174,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|error| {
             VoomError::database_context("quarantine audio synthesis dispatch", error)
@@ -1173,7 +1198,7 @@ impl SqliteAudioSynthesisOperationRepo {
         )?)
         .bind(&claim.claim_token)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|error| {
             VoomError::database_context("advance audio synthesis generation", error)

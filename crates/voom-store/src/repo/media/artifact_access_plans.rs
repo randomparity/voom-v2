@@ -2,6 +2,7 @@
 //! (issue #477, ADR 0071). Each row persists the resolved owner-local proof:
 //! the acquiring node as common owner plus canonical locator-free evidence.
 
+use crate::StorePool;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -163,8 +164,11 @@ impl SqliteArtifactAccessPlanRepo {
         &self,
         input: NewArtifactAccessPlan,
     ) -> Result<ArtifactAccessPlan, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "artifact_access_plans: create_selected").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "artifact_access_plans: create_selected",
+        )
+        .await?;
         let plan = self.create_selected_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -229,7 +233,11 @@ impl SqliteArtifactAccessPlanRepo {
         evidence: JsonValue,
         now: OffsetDateTime,
     ) -> Result<ArtifactAccessPlan, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "artifact_access_plans: mark_status").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "artifact_access_plans: mark_status",
+        )
+        .await?;
         let plan = self
             .mark_status_in_tx(&mut tx, id, status, reason, evidence, now)
             .await?;

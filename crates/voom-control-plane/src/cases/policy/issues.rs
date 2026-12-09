@@ -13,6 +13,7 @@ use time::{Duration, OffsetDateTime};
 use voom_core::{IssueId, IssuePriority, VoomError};
 use voom_events::payload::IssueLifecyclePayload;
 use voom_events::{Event, SubjectType};
+use voom_store::StorePool;
 use voom_store::repo::issues::{IssueFilter, IssueListPage, IssueRecord};
 
 use crate::ControlPlane;
@@ -53,7 +54,11 @@ impl ControlPlane {
         priority_reason: Option<String>,
     ) -> Result<Option<IssueRecord>, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "issues: update_issue_priority").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "issues: update_issue_priority",
+        )
+        .await?;
         let record = self
             .issues
             .update_priority_in_tx(&mut tx, id, priority, priority_reason.as_deref(), now)
@@ -72,7 +77,8 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub async fn resolve_issue(&self, id: IssueId) -> Result<Option<IssueRecord>, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "issues: resolve_issue").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "issues: resolve_issue").await?;
         let record = self.issues.resolve_in_tx(&mut tx, id, now).await?;
         if let Some(record) = &record {
             self.emit_issue_event(&mut tx, record, true, now).await?;
@@ -93,7 +99,8 @@ impl ControlPlane {
     ) -> Result<Option<IssueRecord>, VoomError> {
         let now = self.clock().now();
         let until = now + Duration::days(i64::from(days));
-        let mut tx = begin_write_first(&self.pool, "issues: suppress_issue").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "issues: suppress_issue").await?;
         let record = self.issues.suppress_in_tx(&mut tx, id, until, now).await?;
         if let Some(record) = &record {
             self.emit_issue_event(&mut tx, record, false, now).await?;
@@ -109,7 +116,8 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub async fn accept_issue(&self, id: IssueId) -> Result<Option<IssueRecord>, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "issues: accept_issue").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "issues: accept_issue").await?;
         let record = self.issues.accept_in_tx(&mut tx, id, now).await?;
         if let Some(record) = &record {
             self.emit_issue_event(&mut tx, record, false, now).await?;

@@ -410,3 +410,9 @@ that calls `pool.begin_with` itself is outside this invariant.
   101 unthrottled runs did not reproduce. judgment: its cost is not only stalled
   writers until the process restarts but the silent-lost-write path in Context —
   a deferred opener handed the poisoned connection is told its commit succeeded.
+
+## Later decision: StorePool and StoreTx boundary types
+
+[ADR 0157](0157-store-pool-and-tx-boundary-types.md) (issue #1044) moves this record's rule onto the
+opaque `voom_store::StorePool` and `voom_store::StoreTx` types: the named openers take
+`&StorePool` and return `StoreTx`. The decision above is otherwise unchanged.

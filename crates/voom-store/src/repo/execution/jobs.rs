@@ -1,5 +1,6 @@
 //! `SqliteJobRepo` — durable journal of operator-initiated work.
 
+use crate::StorePool;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{JobId, VoomError};
@@ -111,7 +112,7 @@ impl SqliteJobRepo {
     }
 
     pub async fn create(&self, input: NewJob) -> Result<Job, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "jobs: create").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "jobs: create").await?;
         let out = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -210,7 +211,7 @@ impl SqliteJobRepo {
     }
 
     pub async fn succeed(&self, id: JobId, now: OffsetDateTime) -> Result<Job, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "jobs: succeed").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "jobs: succeed").await?;
         let out = self.succeed_in_tx(&mut tx, id, now).await?;
         tx.commit()
             .await
@@ -228,7 +229,7 @@ impl SqliteJobRepo {
     }
 
     pub async fn fail(&self, id: JobId, now: OffsetDateTime) -> Result<Job, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "jobs: fail").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "jobs: fail").await?;
         let out = self.fail_in_tx(&mut tx, id, now).await?;
         tx.commit()
             .await
@@ -246,7 +247,7 @@ impl SqliteJobRepo {
     }
 
     pub async fn cancel(&self, id: JobId, now: OffsetDateTime) -> Result<Job, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "jobs: cancel").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "jobs: cancel").await?;
         let out = self.cancel_in_tx(&mut tx, id, now).await?;
         tx.commit()
             .await

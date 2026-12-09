@@ -8,6 +8,7 @@
 //! finalize/resume backfill paths never collide. Shape and rationale:
 //! `docs/adr/0006-workflow-summary-schema.md`.
 
+use crate::StorePool;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -338,8 +339,11 @@ impl SqliteWorkflowSummaryRepo {
         job_id: JobId,
         inputs: Vec<NewFileRunStart>,
     ) -> Result<Vec<FileRunStart>, VoomError> {
-        let mut tx =
-            begin_write_first(&self.pool, "workflow_summaries: insert_file_run_starts").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_summaries: insert_file_run_starts",
+        )
+        .await?;
         self.insert_file_run_starts_in_tx(&mut tx, job_id, &inputs)
             .await?;
         commit(tx).await?;
@@ -356,8 +360,11 @@ impl SqliteWorkflowSummaryRepo {
         job_id: JobId,
         inputs: Vec<NewFileRunHistory>,
     ) -> Result<Vec<FileRunHistory>, VoomError> {
-        let mut tx =
-            begin_write_first(&self.pool, "workflow_summaries: insert_file_run_history").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_summaries: insert_file_run_history",
+        )
+        .await?;
         self.insert_file_run_history_in_tx(&mut tx, job_id, &inputs)
             .await?;
         commit(tx).await?;
@@ -421,7 +428,11 @@ impl SqliteWorkflowSummaryRepo {
         input: NewWorkflowSummary,
         now: OffsetDateTime,
     ) -> Result<WorkflowSummary, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "workflow_summaries: insert_summary").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_summaries: insert_summary",
+        )
+        .await?;
         let out = self.insert_summary_in_tx(&mut tx, input, now).await?;
         commit(tx).await?;
         Ok(out)
@@ -491,8 +502,11 @@ impl SqliteWorkflowSummaryRepo {
         input: NewPhaseSummary,
         now: OffsetDateTime,
     ) -> Result<PhaseSummary, VoomError> {
-        let mut tx =
-            begin_write_first(&self.pool, "workflow_summaries: upsert_phase_summary").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_summaries: upsert_phase_summary",
+        )
+        .await?;
         let out = self.upsert_phase_summary_in_tx(&mut tx, input, now).await?;
         commit(tx).await?;
         Ok(out)
@@ -601,8 +615,11 @@ impl SqliteWorkflowSummaryRepo {
         input: NewFilePhaseSummary,
         now: OffsetDateTime,
     ) -> Result<FilePhaseSummary, VoomError> {
-        let mut tx =
-            begin_write_first(&self.pool, "workflow_summaries: upsert_file_phase_summary").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_summaries: upsert_file_phase_summary",
+        )
+        .await?;
         let out = self
             .upsert_file_phase_summary_in_tx(&mut tx, input, now)
             .await?;
@@ -748,7 +765,7 @@ impl SqliteWorkflowSummaryRepo {
     }
 }
 
-async fn commit(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn commit(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))

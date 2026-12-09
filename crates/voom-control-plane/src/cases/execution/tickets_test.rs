@@ -1,6 +1,7 @@
 use super::*;
 
 use std::sync::Arc;
+use voom_store::StorePool;
 
 use time::{Duration as TDuration, OffsetDateTime};
 use voom_core::{FailureClass, TicketOperation, VoomError, WorkerKind};
@@ -175,9 +176,12 @@ async fn mark_ready_reserves_writer_lock_before_repository_reads() {
 #[tokio::test]
 async fn ticket_lifecycle_in_tx_commits_multiple_ready_roots_and_events() {
     let (cp, _tmp) = cp().await;
-    let mut tx = begin_write_first(&cp.pool, "tickets_test: ticket_lifecycle_commits")
-        .await
-        .unwrap();
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "tickets_test: ticket_lifecycle_commits",
+    )
+    .await
+    .unwrap();
     let mut created = Vec::new();
 
     for kind in ["root.one", "root.two"] {
@@ -202,9 +206,12 @@ async fn ticket_lifecycle_in_tx_commits_multiple_ready_roots_and_events() {
 #[tokio::test]
 async fn ticket_lifecycle_in_tx_rolls_back_rows_and_events_together() {
     let (cp, _tmp) = cp().await;
-    let mut tx = begin_write_first(&cp.pool, "tickets_test: ticket_lifecycle_rolls_back")
-        .await
-        .unwrap();
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "tickets_test: ticket_lifecycle_rolls_back",
+    )
+    .await
+    .unwrap();
     let ticket = cp
         .create_ticket_in_tx(&mut tx, ticket("root.rollback"))
         .await

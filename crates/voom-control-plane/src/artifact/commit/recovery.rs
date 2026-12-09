@@ -22,6 +22,7 @@ use voom_store::repo::media::artifacts::{
 };
 use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
 use voom_store::repo::media::identity::FileLocationRepo;
+use voom_store::{StorePool, StoreTx};
 
 use crate::ControlPlane;
 use crate::artifact::commit::intent::{RESOLVED_NOT_APPLIED_REASON, guard_intent_scope_in_tx};
@@ -38,7 +39,8 @@ pub(super) async fn abort_commit(
 ) -> Result<CommitArtifactReport, VoomError> {
     // Serialize the receipt checks with every node journal writer. The named
     // generation is never replaced with whichever intent currently owns the handle.
-    let mut tx = begin_read_then_write(&cp.pool, "recovery: abort_commit").await?;
+    let mut tx =
+        begin_read_then_write(&StorePool::wrap(&cp.pool), "recovery: abort_commit").await?;
     let intent = cp
         .artifact_commit_intents
         .require_intent_in_tx(&mut tx, intent_id)
@@ -114,7 +116,11 @@ pub(super) async fn abandon_extraction_group(
     use voom_store::repo::media::audio_extract_operations::{
         AudioExtractOperationState, SqliteAudioExtractOperationRepo,
     };
-    let mut tx = begin_read_then_write(&cp.pool, "recovery: abandon_extraction_group").await?;
+    let mut tx = begin_read_then_write(
+        &StorePool::wrap(&cp.pool),
+        "recovery: abandon_extraction_group",
+    )
+    .await?;
     let operation = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, operation_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("audio extraction operation {operation_id}")))?;
@@ -447,7 +453,8 @@ pub(super) async fn recover_commit(
             ))
         })?;
     let (intent, extraction_group) = {
-        let mut tx = begin_read_only(&cp.pool, "recovery: recover_commit").await?;
+        let mut tx =
+            begin_read_only(&StorePool::wrap(&cp.pool), "recovery: recover_commit").await?;
         let intent = cp
             .artifact_commit_intents
             .get_by_commit_record_in_tx(&mut tx, record.id)
@@ -480,7 +487,8 @@ pub(super) async fn recover_commit(
         ArtifactCommitIntentState::Authorized => {
             // A receipt-bearing authorized intent enters recovery_required
             // before classification (never silently on a timer).
-            let mut tx = begin_write_first(&cp.pool, "recovery: recover_commit").await?;
+            let mut tx =
+                begin_write_first(&StorePool::wrap(&cp.pool), "recovery: recover_commit").await?;
             let now = cp.clock().now();
             cp.artifact_commit_intents
                 .mark_recovery_required_in_tx(&mut tx, intent.id, now)
@@ -514,7 +522,8 @@ async fn recover_extraction_group(
     use voom_store::repo::media::audio_extract_operations::{
         AudioExtractOperationState, SqliteAudioExtractOperationRepo,
     };
-    let mut tx = begin_read_then_write(&cp.pool, "recovery: extraction operation").await?;
+    let mut tx =
+        begin_read_then_write(&StorePool::wrap(&cp.pool), "recovery: extraction operation").await?;
     let now = cp.clock().now();
     let (operation, claim) =
         SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(&mut tx, requested.id)
@@ -703,7 +712,8 @@ async fn finalize_recovered(
     record: &ArtifactCommitRecord,
     intent: &ArtifactCommitIntent,
 ) -> Result<CommitArtifactReport, VoomError> {
-    let mut tx = begin_read_then_write(&cp.pool, "recovery: finalize_recovered").await?;
+    let mut tx =
+        begin_read_then_write(&StorePool::wrap(&cp.pool), "recovery: finalize_recovered").await?;
     let now = cp.clock().now();
     guard_intent_scope_in_tx(cp, &mut tx, intent, intent.owner_node_id).await?;
     let source_asset_id =
@@ -754,7 +764,11 @@ pub(super) async fn abort_and_reprepare_report(
     classified_intent_epoch: u64,
 ) -> Result<CommitArtifactReport, VoomError> {
     let now: OffsetDateTime = cp.clock().now();
-    let mut tx = begin_read_then_write(&cp.pool, "recovery: abort_and_reprepare_report").await?;
+    let mut tx = begin_read_then_write(
+        &StorePool::wrap(&cp.pool),
+        "recovery: abort_and_reprepare_report",
+    )
+    .await?;
     let current = cp
         .artifact_commit_intents
         .require_intent_in_tx(&mut tx, intent.id)
@@ -858,7 +872,11 @@ pub(super) async fn abort_prepared_after_hook_failure(
     err: VoomError,
 ) -> Result<CommitArtifactReport, crate::artifact::commit::CommitArtifactCommandError> {
     let now = cp.clock().now();
-    let mut tx = begin_write_first(&cp.pool, "recovery: abort_prepared_after_hook_failure").await?;
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "recovery: abort_prepared_after_hook_failure",
+    )
+    .await?;
     let _ = cp
         .artifact_commit_intents
         .mark_aborted_in_tx(&mut tx, prepared.intent_id, now)
@@ -919,7 +937,7 @@ pub(super) fn durable_recovery_report(
 
 async fn classify_extraction_members_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationRecord,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
     now: OffsetDateTime,

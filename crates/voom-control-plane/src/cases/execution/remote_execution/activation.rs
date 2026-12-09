@@ -1,6 +1,7 @@
 //! Atomic remote-node incarnation activation and deactivation.
 
 use std::collections::BTreeSet;
+use voom_store::StorePool;
 
 use serde_json::json;
 use sqlx::{Sqlite, Transaction};
@@ -237,8 +238,11 @@ impl ControlPlane {
         node_id: voom_core::NodeId,
         cutoff: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "activation: prune_node_activation_history").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "activation: prune_node_activation_history",
+        )
+        .await?;
         let quota_floor = self.clock().now() - ACTIVATION_WINDOW;
         let effective_cutoff = cutoff.min(quota_floor);
         let candidates = self

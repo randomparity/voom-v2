@@ -1,5 +1,6 @@
 //! Live workflow file admission, cursor advancement, and terminalization.
 
+use crate::StorePool;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use time::OffsetDateTime;
 use voom_core::{JobId, MediaSnapshotId, VoomError};
@@ -142,7 +143,11 @@ impl SqliteWorkflowProgressRepo {
                 "max_in_flight_files must be positive".to_owned(),
             ));
         }
-        let mut tx = begin_write_first(&self.pool, "workflow_progress: insert_file_window").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_progress: insert_file_window",
+        )
+        .await?;
         self.insert_file_window_in_tx(&mut tx, job_id, max_in_flight_files, &progress, now)
             .await?;
         commit(tx).await?;
@@ -240,7 +245,11 @@ impl SqliteWorkflowProgressRepo {
         job_id: JobId,
         now: OffsetDateTime,
     ) -> Result<Option<FileProgress>, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "workflow_progress: admit_next_file").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_progress: admit_next_file",
+        )
+        .await?;
         let timestamp = iso8601(now)?;
         let sql = format!(
             "UPDATE workflow_file_progress SET state = 'active', admitted_at = ? \
@@ -265,7 +274,7 @@ impl SqliteWorkflowProgressRepo {
                 job_id.0,
                 concat!(module_path!(), ": ", stringify!(job_id.0)),
             )?)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(|error| VoomError::database_context("file admission", error))?;
         if row.is_none() {
@@ -278,7 +287,7 @@ impl SqliteWorkflowProgressRepo {
                 job_id.0,
                 concat!(module_path!(), ": ", stringify!(job_id.0)),
             )?)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(|error| VoomError::database_context("file window existence", error))?;
             match state.as_deref() {
@@ -321,8 +330,11 @@ impl SqliteWorkflowProgressRepo {
         expected_phase_ordinal: u32,
         next_phase_ordinal: u32,
     ) -> Result<bool, VoomError> {
-        let mut tx =
-            begin_write_first(&self.pool, "workflow_progress: advance_file_progress").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "workflow_progress: advance_file_progress",
+        )
+        .await?;
         let advanced = advance_file_progress_in_tx(
             &mut tx,
             job_id,
@@ -343,7 +355,7 @@ impl SqliteWorkflowProgressRepo {
         now: OffsetDateTime,
     ) -> Result<FilePhaseSummary, VoomError> {
         let mut tx = begin_write_first(
-            &self.pool,
+            &StorePool::wrap(&self.pool),
             "workflow_progress: upsert_file_phase_summary_and_advance",
         )
         .await?;
@@ -360,7 +372,7 @@ impl SqliteWorkflowProgressRepo {
         )
         .await?;
         if !advanced {
-            let progress = fetch_file_progress(&mut *tx, row.job_id, &row.branch_id)
+            let progress = fetch_file_progress(&mut **tx, row.job_id, &row.branch_id)
                 .await?
                 .ok_or_else(|| {
                     VoomError::NotFound(format!("file progress {}/{}", row.job_id, row.branch_id))
@@ -675,7 +687,7 @@ fn decode_file_phase_entry(
     })
 }
 
-async fn commit(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn commit(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|error| VoomError::database_context("commit workflow progress transaction", error))

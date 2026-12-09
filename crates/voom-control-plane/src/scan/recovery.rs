@@ -6,6 +6,7 @@ use voom_core::{
     NodeId, OperationKind, ScanSessionId, ScanSessionStatus, ScanTerminalReason, StorageRootId,
     VoomError,
 };
+use voom_store::StorePool;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::tx::begin_read_then_write;
 
@@ -88,8 +89,11 @@ impl ControlPlane {
         &self,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "scan: recover failed routing tickets").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "scan: recover failed routing tickets",
+        )
+        .await?;
         let candidates = self
             .tickets
             .failed_scan_run_candidates_in_tx(&mut tx)

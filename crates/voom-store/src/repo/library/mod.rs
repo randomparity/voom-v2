@@ -2,7 +2,7 @@
 //! (Sprint 17, T11). Operator config for what a future daemon may observe.
 //! Shape and rationale: `docs/adr/0027-library-root-and-scan-configuration.md`.
 
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::SqlitePool;
 use voom_core::VoomError;
 
 use super::Repository;
@@ -52,13 +52,13 @@ impl SqliteLibraryRepo {
 
 impl Repository for SqliteLibraryRepo {}
 
-async fn commit(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn commit(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))
 }
 
-async fn rollback(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn rollback(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.rollback()
         .await
         .map_err(|e| VoomError::database_context("rollback", e))

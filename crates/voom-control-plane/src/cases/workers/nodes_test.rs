@@ -6,6 +6,7 @@ use sqlx::Row;
 use time::{Duration, OffsetDateTime};
 use voom_core::{ErrorCode, NodeId, clock_test_support::FrozenClock};
 use voom_events::{Event, EventKind, SubjectType};
+use voom_store::StorePool;
 use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
 use voom_store::repo::execution::nodes::{Node, NodeKind, NodeStatus};
 
@@ -93,9 +94,12 @@ async fn nodes_heartbeat_in_tx_rolls_back_with_caller_transaction() {
         .register_node(register_input("synthetic-a"))
         .await
         .unwrap();
-    let mut tx = begin_write_first(&cp.pool, "nodes_test: heartbeat_node_in_tx")
-        .await
-        .unwrap();
+    let mut tx = begin_write_first(
+        &StorePool::wrap(&cp.pool),
+        "nodes_test: heartbeat_node_in_tx",
+    )
+    .await
+    .unwrap();
 
     let node = cp
         .heartbeat_node_in_tx(&mut tx, registered.node.id, now)

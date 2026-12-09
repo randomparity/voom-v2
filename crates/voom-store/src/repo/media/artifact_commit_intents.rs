@@ -6,6 +6,7 @@
 //! at completion; the node discovers its work through
 //! [`SqliteArtifactCommitIntentRepo::list_open_for_roots_in_tx`].
 
+use crate::StorePool;
 use rand::TryRngCore;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -517,7 +518,11 @@ impl SqliteArtifactCommitIntentRepo {
         &self,
         id: ArtifactCommitIntentId,
     ) -> Result<ArtifactCommitIntent, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "artifact_commit_intents: require_intent").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "artifact_commit_intents: require_intent",
+        )
+        .await?;
         self.require_intent_in_tx(&mut tx, id).await
     }
 

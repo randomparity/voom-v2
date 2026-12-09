@@ -10,6 +10,7 @@
 //! not consult that lock; it preserves existing lease scope as file locations
 //! move.
 
+use crate::StorePool;
 use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
 use voom_core::{BundleId, FileAssetId, FileLocationId, FileVersionId, UseLeaseId, VoomError};
@@ -272,7 +273,7 @@ impl Repository for SqliteUseLeaseRepo {}
 
 // ----- shared helpers -------------------------------------------------------
 
-async fn commit_tx(tx: sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), VoomError> {
+async fn commit_tx(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))
@@ -608,7 +609,8 @@ impl SqliteUseLeaseRepo {
     }
 
     pub async fn acquire(&self, input: NewUseLease) -> Result<UseLease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "use_leases: acquire").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "use_leases: acquire").await?;
         let out = self.acquire_in_tx(&mut tx, input).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -704,7 +706,8 @@ impl SqliteUseLeaseRepo {
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "use_leases: heartbeat").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "use_leases: heartbeat").await?;
         let out = self.heartbeat_in_tx(&mut tx, lease_id, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -756,7 +759,7 @@ impl SqliteUseLeaseRepo {
         reason: UseLeaseReleaseReason,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: release").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "use_leases: release").await?;
         let out = self.release_in_tx(&mut tx, lease_id, reason, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -794,7 +797,8 @@ impl SqliteUseLeaseRepo {
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: force_release").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "use_leases: force_release").await?;
         let out = self.force_release_in_tx(&mut tx, lease_id, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -845,7 +849,8 @@ impl SqliteUseLeaseRepo {
     }
 
     pub async fn expire_due(&self, now: OffsetDateTime) -> Result<ExpireReport, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: expire_due").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "use_leases: expire_due").await?;
         let out = self.expire_due_in_tx(&mut tx, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -922,7 +927,11 @@ impl SqliteUseLeaseRepo {
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: recover_stale_issuer").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "use_leases: recover_stale_issuer",
+        )
+        .await?;
         let out = self
             .recover_stale_issuer_in_tx(&mut tx, lease_id, now)
             .await?;
@@ -995,7 +1004,8 @@ impl SqliteUseLeaseRepo {
         new: FileLocationId,
         now: OffsetDateTime,
     ) -> Result<ReanchorReport, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: reanchor_on_move").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "use_leases: reanchor_on_move").await?;
         let out = self
             .reanchor_on_move_in_tx(&mut tx, retired, new, now)
             .await?;

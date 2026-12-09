@@ -4,6 +4,7 @@ use super::{
     LiveArtifactLocation, NewArtifactHandle, NewArtifactLineage, NewArtifactLocation,
     OffsetDateTime, SqliteArtifactRepo, VoomError, checked_sqlite_id,
 };
+use crate::StorePool;
 use sqlx::Row;
 
 use super::super::common::{
@@ -67,7 +68,11 @@ impl SqliteArtifactRepo {
         &self,
         input: NewArtifactHandle,
     ) -> Result<ArtifactHandle, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "artifacts_handles: create_handle").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "artifacts_handles: create_handle",
+        )
+        .await?;
         let out = self.create_handle_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -112,7 +117,11 @@ impl SqliteArtifactRepo {
         &self,
         input: NewArtifactLocation,
     ) -> Result<ArtifactLocation, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "artifacts_handles: record_location").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "artifacts_handles: record_location",
+        )
+        .await?;
         let out = self.record_location_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -167,7 +176,11 @@ impl SqliteArtifactRepo {
         location_id: ArtifactLocationId,
         now: OffsetDateTime,
     ) -> Result<ArtifactHandleId, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "artifacts_handles: retire_location").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "artifacts_handles: retire_location",
+        )
+        .await?;
         let out = self
             .retire_location_in_tx(&mut tx, location_id, now)
             .await?;
@@ -213,7 +226,11 @@ impl SqliteArtifactRepo {
         &self,
         input: NewArtifactLineage,
     ) -> Result<ArtifactLineage, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "artifacts_handles: record_lineage").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "artifacts_handles: record_lineage",
+        )
+        .await?;
         let out = self.record_lineage_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -318,8 +335,11 @@ impl SqliteArtifactRepo {
         &self,
         handle_id: ArtifactHandleId,
     ) -> Result<ArtifactExpectedFacts, VoomError> {
-        let mut tx =
-            begin_read_only(&self.pool, "artifacts_handles: require_expected_facts").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "artifacts_handles: require_expected_facts",
+        )
+        .await?;
         let facts = self
             .require_expected_facts_in_tx(&mut tx, handle_id)
             .await?;

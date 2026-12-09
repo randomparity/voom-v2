@@ -3,6 +3,7 @@
 use serde_json::Value as JsonValue;
 use sqlx::{Sqlite, Transaction};
 use voom_core::{FailureClass, NodeId, VoomError, WorkerId};
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
@@ -112,7 +113,7 @@ impl ControlPlane {
 
     async fn remote_complete_after_preflight(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         input: RemoteCompleteInput,
         prepared: RemoteCompletePrepared,
         replay_input: RemoteIdempotencyInput,

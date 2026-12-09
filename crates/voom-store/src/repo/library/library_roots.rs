@@ -1,5 +1,6 @@
 //! Durable node-owned storage roots and their library scan configuration.
 
+use crate::StorePool;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, Transaction};
 use time::OffsetDateTime;
@@ -163,8 +164,11 @@ impl SqliteLibraryRepo {
         input: NewLibraryRoot,
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "library_roots: create_library_root").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "library_roots: create_library_root",
+        )
+        .await?;
         let root = match self.create_library_root_in_tx(&mut tx, input, now).await {
             Ok(root) => root,
             Err(error) => {
@@ -320,8 +324,11 @@ impl SqliteLibraryRepo {
             update.default_backup_root_id.flatten(),
         ];
         let timestamp = iso8601(now)?;
-        let mut tx =
-            begin_read_then_write(&self.pool, "library_roots: update_library_root").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "library_roots: update_library_root",
+        )
+        .await?;
         let update_result = async {
             require_default_ids_in_library(&mut tx, current.library_id, &updated_defaults).await?;
             update_root_settings(&mut tx, id, &update, &timestamp).await

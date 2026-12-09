@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use serde_json::json;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::ids::ArtifactCommitIntentId;
 use voom_core::{
@@ -17,6 +16,7 @@ use voom_core::{
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::repo::scan::sessions::ScanObservation;
 use voom_store::tx::begin_read_then_write;
+use voom_store::{StorePool, StoreTx};
 
 use crate::ControlPlane;
 use crate::artifact_commit::{RemoteCommitApplyingInput, RemoteCommitIntentsOpenInput};
@@ -36,7 +36,7 @@ struct Fixture {
     cp: ControlPlane,
     node_id: NodeId,
     token: SecretString,
-    writer: Transaction<'static, Sqlite>,
+    writer: StoreTx<'static>,
     _database: voom_test_support::TempDatabase,
 }
 
@@ -55,7 +55,7 @@ async fn fixture() -> Fixture {
         .await
         .unwrap();
     let writer_pool = voom_store::connect(&url).await.unwrap();
-    let writer = begin_read_then_write(&writer_pool, "test: hold the write lock")
+    let writer = begin_read_then_write(&StorePool::wrap(&writer_pool), "test: hold the write lock")
         .await
         .unwrap();
     Fixture {

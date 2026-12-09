@@ -9,6 +9,7 @@ use voom_core::{
     },
     ids::{ArtifactHandleId, FileLocationId, StorageRootId},
 };
+use voom_store::StoreConn;
 use voom_store::test_support;
 
 use super::super::artifact_access_resolution::{
@@ -25,7 +26,7 @@ async fn resolve_artifact_access(
         target: declaration.entries()[0].target.clone(),
         error: AccessResolutionError::DatabaseError(format!("failed to acquire connection: {e}")),
     })?;
-    resolve_artifact_access_in_tx(&mut conn, declaration).await
+    resolve_artifact_access_in_tx(&mut StoreConn::from_raw(&mut conn), declaration).await
 }
 
 async fn setup_test_pool() -> (SqlitePool, TempDir) {

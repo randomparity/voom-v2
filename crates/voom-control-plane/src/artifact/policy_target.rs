@@ -1,6 +1,7 @@
 use voom_core::{FileLocationId, FileVersionId, VoomError};
 use voom_events::payload::{ArtifactHandleCreatedPayload, ArtifactLocationRecordedPayload};
 use voom_events::{Event, SubjectType};
+use voom_store::StorePool;
 use voom_store::repo::media::artifacts::PolicyArtifactTarget;
 
 use crate::ControlPlane;
@@ -26,9 +27,11 @@ impl ControlPlane {
                 "policy artifact verification canonical path must be valid UTF-8".into(),
             )
         })?;
-        let mut tx =
-            begin_read_then_write(&self.pool, "policy_target: resolve_policy_artifact_target")
-                .await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "policy_target: resolve_policy_artifact_target",
+        )
+        .await?;
         let now = self.clock().now();
         let resolution = self
             .artifacts

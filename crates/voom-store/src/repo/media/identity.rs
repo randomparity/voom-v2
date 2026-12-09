@@ -8,6 +8,7 @@
 //! (`SqliteBundleRepo`) because the membership UNIQUE constraint and the
 //! variant scoping make the surface noticeably different.
 
+use crate::StorePool;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
@@ -920,7 +921,11 @@ impl IngestRepo for SqliteIdentityRepo {
         discovered: DiscoveredFile,
         alias_proof: Option<AliasProof>,
     ) -> Result<IngestOutcome, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "identity: record_discovered_file").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "identity: record_discovered_file",
+        )
+        .await?;
         let out = self
             .record_discovered_file_in_tx(&mut tx, discovered, alias_proof)
             .await?;
@@ -965,7 +970,9 @@ impl IngestRepo for SqliteIdentityRepo {
         observed: ObservedBytes,
         observed_at: OffsetDateTime,
     ) -> Result<RenameReconciledOutcome, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "identity: reconcile_rename").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "identity: reconcile_rename")
+                .await?;
         let out = self
             .reconcile_rename_in_tx(&mut tx, proof, observed, observed_at)
             .await?;
@@ -1005,7 +1012,8 @@ impl MediaWorkRepo for SqliteIdentityRepo {
     }
 
     async fn create_media_work(&self, input: NewMediaWork) -> Result<MediaWork, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "identity: create_media_work").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "identity: create_media_work").await?;
         let out = self.create_media_work_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -1106,7 +1114,11 @@ impl MediaVariantRepo for SqliteIdentityRepo {
         &self,
         input: NewMediaVariant,
     ) -> Result<MediaVariant, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "identity: create_media_variant").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "identity: create_media_variant",
+        )
+        .await?;
         let out = self.create_media_variant_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -1204,7 +1216,8 @@ impl FileAssetRepo for SqliteIdentityRepo {
     }
 
     async fn create_file_asset(&self, created_at: OffsetDateTime) -> Result<FileAsset, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "identity: create_file_asset").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "identity: create_file_asset").await?;
         let out = self.create_file_asset_in_tx(&mut tx, created_at).await?;
         tx.commit()
             .await
@@ -1338,7 +1351,11 @@ impl FileVersionRepo for SqliteIdentityRepo {
     }
 
     async fn create_file_version(&self, input: NewFileVersion) -> Result<FileVersion, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "identity: create_file_version").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "identity: create_file_version",
+        )
+        .await?;
         let out = self.create_file_version_in_tx(&mut tx, input).await?;
         tx.commit()
             .await

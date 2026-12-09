@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::error::Error;
 
 use time::OffsetDateTime;
@@ -649,9 +650,10 @@ async fn compatibility_reuse_rejects_corrupt_canonical_lineage() {
 #[tokio::test]
 async fn reset_abandoned_ignores_an_unbound_verification() {
     let fixture = fixture().await;
-    let mut tx = crate::tx::begin_read_then_write(&fixture.pool, "test: reset unbound")
-        .await
-        .unwrap();
+    let mut tx =
+        crate::tx::begin_read_then_write(&StorePool::wrap(&fixture.pool), "test: reset unbound")
+            .await
+            .unwrap();
     SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
         &mut tx,
         ArtifactVerificationId(1),

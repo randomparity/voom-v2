@@ -1,5 +1,6 @@
 //! `SqliteWorkerRepo` — owns workers + `worker_capabilities` + `worker_grants`.
 
+use crate::StorePool;
 use std::collections::BTreeSet;
 
 use serde_json::Value as JsonValue;
@@ -381,7 +382,7 @@ impl SqliteWorkerRepo {
     /// Returns the errors documented by [`Self::register_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn register(&self, input: NewWorker) -> Result<Worker, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "workers: register").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "workers: register").await?;
         let out = self.register_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -698,7 +699,8 @@ impl SqliteWorkerRepo {
     /// Returns the errors documented by [`Self::record_capability_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn record_capability(&self, input: NewCapability) -> Result<Capability, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "workers: record_capability").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "workers: record_capability").await?;
         let out = self.record_capability_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -755,7 +757,8 @@ impl SqliteWorkerRepo {
     /// Returns the errors documented by [`Self::record_grant_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn record_grant(&self, input: NewGrant) -> Result<Grant, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "workers: record_grant").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "workers: record_grant").await?;
         let out = self.record_grant_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -846,7 +849,7 @@ impl SqliteWorkerRepo {
         expected_epoch: u64,
         now: OffsetDateTime,
     ) -> Result<Worker, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "workers: retire").await?;
+        let mut tx = begin_read_then_write(&StorePool::wrap(&self.pool), "workers: retire").await?;
         let out = self.retire_in_tx(&mut tx, id, expected_epoch, now).await?;
         tx.commit()
             .await
@@ -898,7 +901,7 @@ impl SqliteWorkerRepo {
     /// Returns [`VoomError::Database`] if the transaction, query, or row
     /// decoding fails.
     pub async fn get_by_name(&self, name: &str) -> Result<Option<Worker>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "workers: get_by_name").await?;
+        let mut tx = begin_read_only(&StorePool::wrap(&self.pool), "workers: get_by_name").await?;
         let out = self.get_by_name_in_tx(&mut tx, name).await?;
         tx.commit()
             .await
@@ -1171,7 +1174,11 @@ impl SqliteWorkerRepo {
         worker_id: WorkerId,
         operation: &TicketOperation,
     ) -> Result<WorkerOperationEligibility, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "workers: operation_eligibility").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "workers: operation_eligibility",
+        )
+        .await?;
         let out = self
             .operation_eligibility_in_tx(&mut tx, worker_id, operation)
             .await?;
@@ -1326,7 +1333,11 @@ impl SqliteWorkerRepo {
         &self,
         operation: &TicketOperation,
     ) -> Result<Vec<WorkerOperationCandidate>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "workers: operation_candidates").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "workers: operation_candidates",
+        )
+        .await?;
         let out = self.operation_candidates_in_tx(&mut tx, operation).await?;
         tx.commit()
             .await

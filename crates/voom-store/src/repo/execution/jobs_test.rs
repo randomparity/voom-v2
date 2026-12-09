@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::error::Error;
 
 use super::*;
@@ -227,7 +228,7 @@ async fn get_in_tx_observes_state_inside_the_transaction() {
     let (pool, _tmp) = pool().await;
     let repo = SqliteJobRepo::new(pool.clone());
     let job = repo.create(sample_new_job()).await.unwrap();
-    let mut tx = crate::tx::begin_write_first(&pool, "jobs_test: get_in_tx")
+    let mut tx = crate::tx::begin_write_first(&StorePool::wrap(&pool), "jobs_test: get_in_tx")
         .await
         .unwrap();
     repo.cancel_in_tx(&mut tx, job.id, OffsetDateTime::UNIX_EPOCH)

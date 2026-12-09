@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
+use voom_store::StorePool;
 
 use voom_core::{FileAssetId, FileVersionId, JobId, PolicyInputSetId, PolicyVersionId, VoomError};
 use voom_plan::{ExecutionPlan, PlanningContext, PlanningRequest};
@@ -1235,7 +1236,11 @@ impl ControlPlane {
         if !needs_verifier {
             return Ok(());
         }
-        let mut tx = begin_write_first(&self.pool, "coordinator: ensure_policy_verifier").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "coordinator: ensure_policy_verifier",
+        )
+        .await?;
         crate::artifact::bootstrap::ensure_builtin_verify_artifact_worker_in_tx(self, &mut tx)
             .await?;
         commit_tx(tx).await
@@ -1301,7 +1306,7 @@ impl ControlPlane {
     > {
         let now = self.clock().now();
         let mut tx = begin_write_first(
-            &self.pool,
+            &StorePool::wrap(&self.pool),
             "coordinator: open_sliding_file_job_with_terminal_progress",
         )
         .await?;
