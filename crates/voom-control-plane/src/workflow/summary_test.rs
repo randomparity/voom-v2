@@ -8,7 +8,7 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
          VALUES (71, 'workflow', 'open', 0, '2026-01-01T00:00:00Z', \
                  '2026-01-01T00:00:00Z')",
     )
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
     sqlx::query(
@@ -17,7 +17,7 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
          (81, 'summary-worker', 'synthetic', 'active', \
           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
     sqlx::query(
@@ -29,7 +29,7 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
          (92, 71, 'synthetic.workflow.operation.test', 'succeeded', '{}', 1, 1, \
           '2026-01-01T00:00:05Z', '2026-01-01T00:00:05Z', '2026-01-01T00:00:15Z')",
     )
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
     sqlx::query(
@@ -43,7 +43,7 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
           '2026-01-01T00:01:05Z', '2026-01-01T00:00:05Z', 60, 'succeeded', \
           '2026-01-01T00:00:15Z')",
     )
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
     let elapsed = Duration::from_secs(20);
@@ -63,7 +63,7 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
 async fn refresh_counts_fails_loudly_when_the_pool_is_closed() {
     let (control, _db) = crate::cases::cp().await;
     let mut summary = WorkflowRunSummary::empty(JobId(71), Duration::from_secs(3));
-    control.pool.close().await;
+    control.pool_for_test().close().await;
 
     let result = summary
         .refresh_counts(
@@ -95,7 +95,7 @@ async fn an_undecodable_ticket_is_counted_in_the_total_and_missing_from_per_oper
          VALUES (73, 'workflow', 'open', 0, '2026-01-01T00:00:00Z', \
                  '2026-01-01T00:00:00Z')",
     )
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
     let decodable = crate::workflow::plan::ticket_payload::WorkflowTicketPayload::new_for_test(
@@ -117,7 +117,7 @@ async fn an_undecodable_ticket_is_counted_in_the_total_and_missing_from_per_oper
           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:10Z')",
     )
     .bind(&decodable)
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
     // A pre-upgrade row, built to be undecodable for exactly the ADR 0069 reason and
@@ -152,7 +152,7 @@ async fn an_undecodable_ticket_is_counted_in_the_total_and_missing_from_per_oper
           '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:10Z')",
     )
     .bind(pre_upgrade.to_string())
-    .execute(&control.pool)
+    .execute(control.pool_for_test())
     .await
     .unwrap();
 

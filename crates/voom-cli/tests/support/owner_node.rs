@@ -199,13 +199,15 @@ pub async fn wait_for_owner_tooling(url: &str) -> std::io::Result<()> {
 /// ends.
 async fn run_media_settlement(url: String) {
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp =
-        ControlPlane::open_with_pool(pool.clone(), std::sync::Arc::new(voom_core::SystemClock))
-            .await
-            .unwrap()
-            .with_local_node_id(Some(voom_core::NodeId(
-                voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
-            )));
+    let cp = ControlPlane::open_with_pool(
+        pool.clone().into(),
+        std::sync::Arc::new(voom_core::SystemClock),
+    )
+    .await
+    .unwrap()
+    .with_local_node_id(Some(voom_core::NodeId(
+        voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
+    )));
     ensure_emulator_worker(&cp, &pool).await.unwrap();
 
     let mut tick = tokio::time::interval(POLL_INTERVAL);

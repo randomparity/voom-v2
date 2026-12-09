@@ -74,7 +74,7 @@ async fn run() -> Result<(), StartupDiagnostic> {
         .await
         .map_err(|error| database_diagnostic("open_health_database", &error))?;
     let health_plane = HealthPlane::from_pool(pool.clone());
-    let control_plane = ControlPlane::open_with_pool(pool, Arc::new(SystemClock))
+    let control_plane = ControlPlane::open_with_pool(pool.into(), Arc::new(SystemClock))
         .await
         .map_err(|error| database_diagnostic("open_control_plane_database", &error))?;
     let termination = termination_signal()?;

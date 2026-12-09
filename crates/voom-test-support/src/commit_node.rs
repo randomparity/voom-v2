@@ -354,7 +354,7 @@ pub fn install_and_spawn_driver(pool: &SqlitePool) {
             let node = SimulatedOwnerNode::new().unwrap();
             node.install(&driver_pool).await.unwrap();
             let driver_cp = voom_control_plane::ControlPlane::open_with_pool(
-                driver_pool.clone(),
+                driver_pool.clone().into(),
                 std::sync::Arc::new(voom_core::SystemClock),
             )
             .await

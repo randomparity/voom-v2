@@ -115,7 +115,7 @@ mod node_envelope {
         let seeded = seed().await;
         let registered = register_node_kind(&seeded.url, "remote-a", "remote");
         let pool = voom_store::connect(&seeded.url).await.unwrap();
-        let cp = ControlPlane::open_with_pool(pool, Arc::new(FixedClock))
+        let cp = ControlPlane::open_with_pool(pool.into(), Arc::new(FixedClock))
             .await
             .unwrap();
         activate_incarnation(

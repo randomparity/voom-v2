@@ -25,7 +25,7 @@ async fn cp() -> (ControlPlane, voom_test_support::TempDatabase) {
     let url = format!("sqlite://{}", tmp.path().display());
     let _ = voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp = ControlPlane::open_with_pool(pool, Arc::new(SystemClock))
+    let cp = ControlPlane::open_with_pool(pool.into(), Arc::new(SystemClock))
         .await
         .unwrap();
     (cp, tmp)

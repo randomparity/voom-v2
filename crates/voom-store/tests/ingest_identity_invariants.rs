@@ -33,7 +33,7 @@ async fn cp() -> (ControlPlane, voom_test_support::TempDatabase) {
         .await
         .unwrap();
     let rng = Arc::new(Mutex::new(FrozenRng::new(0)));
-    let cp = ControlPlane::open_with_pool_and_rng(pool, Arc::new(SystemClock), rng)
+    let cp = ControlPlane::open_with_pool_and_rng(pool.into(), Arc::new(SystemClock), rng)
         .await
         .unwrap()
         .with_local_node_id(Some(NodeId(9_000_001)));

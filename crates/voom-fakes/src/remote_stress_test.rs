@@ -830,7 +830,7 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let clock = Arc::new(ManualClock::new(STRESS_START));
-    let cp = ControlPlane::open_with_pool(pool.clone(), clock.clone())
+    let cp = ControlPlane::open_with_pool(pool.clone().into(), clock.clone())
         .await
         .map_err(|error| error.to_string())?;
     let health = HealthPlane::open(&url)

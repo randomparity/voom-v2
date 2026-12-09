@@ -253,7 +253,7 @@ async fn waiter_fixture() -> WaitFixture {
     });
     let pool = gated_pool(&url, gate.clone()).await;
     let cp = ControlPlane::open_with_pool(
-        pool.clone(),
+        pool.clone().into(),
         Arc::new(voom_core::clock_test_support::FrozenClock::new(
             OffsetDateTime::UNIX_EPOCH,
         )),
@@ -424,7 +424,7 @@ async fn waiter_observes_publication(
         gate.first_read_started.notified().await;
         // The pool holds one connection: this returns only after the waiter's first read
         // released it, so the waiter has seen no replay yet and is about to park.
-        drop(cp.pool.acquire().await.unwrap());
+        drop(cp.pool_for_test().acquire().await.unwrap());
         let mut tx =
             voom_store::tx::begin_write_first(&StorePool::wrap(&publisher), "waiter test publish")
                 .await

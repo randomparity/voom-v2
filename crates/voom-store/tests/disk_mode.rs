@@ -30,7 +30,7 @@ async fn m1_fixture_flow_persists_across_reconnect() {
     let _report = init(&url).await.unwrap();
     let (tid, lid, wid) = {
         let pool = connect(&url).await.unwrap();
-        let cp = ControlPlane::open_with_pool(pool.clone(), Arc::new(SystemClock))
+        let cp = ControlPlane::open_with_pool(pool.clone().into(), Arc::new(SystemClock))
             .await
             .unwrap();
         let t = cp
@@ -73,7 +73,7 @@ async fn m1_fixture_flow_persists_across_reconnect() {
 
     // Reopen: confirm rows survived the close.
     let pool2 = connect(&url).await.unwrap();
-    let cp2 = ControlPlane::open_with_pool(pool2, Arc::new(SystemClock))
+    let cp2 = ControlPlane::open_with_pool(pool2.into(), Arc::new(SystemClock))
         .await
         .unwrap();
     let t = cp2.tickets().get(tid).await.unwrap().unwrap();

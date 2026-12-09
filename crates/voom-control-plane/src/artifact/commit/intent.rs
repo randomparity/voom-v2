@@ -15,6 +15,7 @@ use voom_events::Event;
 use voom_events::payload::{
     ArtifactCommitIntentAuthorizedPayload, ArtifactCommitReceiptReportedPayload,
 };
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
@@ -26,7 +27,6 @@ use voom_store::repo::media::artifact_commit_intents::{
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
 };
-use voom_store::{StorePool, StoreTx};
 
 use crate::ControlPlane;
 use crate::artifact::commit::finalize;
@@ -1148,11 +1148,8 @@ async fn settle_refused_authorization_alone(
     refusal: &VoomError,
 ) {
     let settled = async {
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&cp.pool),
-            "intent: remote_authorize_commit_intent",
-        )
-        .await?;
+        let mut tx =
+            begin_read_then_write(&cp.pool, "intent: remote_authorize_commit_intent").await?;
         settle_refused_authorization(cp, &mut tx, input, now, refusal).await;
         cp.commit_and_wake(tx).await
     }

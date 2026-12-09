@@ -86,7 +86,7 @@ async fn active_version_with_snapshot_skips_retired_tip() {
     sqlx::query("UPDATE file_versions SET retired_at = ? WHERE id = ?")
         .bind(&retired_at)
         .bind(i64::try_from(v2.id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -382,7 +382,7 @@ async fn resume_validates_window_cursor_and_terminalization_state() {
     record_run_start(&cp, prior, "missing", version, 0).await;
     sqlx::query("DELETE FROM workflow_file_progress WHERE job_id = ?")
         .bind(i64::try_from(prior.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
     assert_resume_incomplete(
@@ -403,7 +403,7 @@ async fn resume_validates_window_cursor_and_terminalization_state() {
     record_run_start(&cp, prior, "disagree", version, 0).await;
     sqlx::query("UPDATE workflow_file_progress SET next_phase_ordinal = 1 WHERE job_id = ?")
         .bind(i64::try_from(prior.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
     assert_resume_incomplete(
@@ -754,7 +754,7 @@ async fn resume_rejects_pre_migration_file_job_without_opening_another_job() {
 
     assert_resume_incomplete(&error);
     let job_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(job_count, 1);
@@ -868,7 +868,7 @@ async fn resume_rejects_rows_after_blocked_and_invalid_seed_shape() {
          WHERE job_id = ? AND branch_id = 'movie'",
     )
     .bind(i64::try_from(prior.0).unwrap())
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
     let error = cp
@@ -1094,7 +1094,7 @@ async fn resume_phase_barrier_rejects_unknown_prior_job() {
         .unwrap_err();
     assert_eq!(err.source.code(), "NOT_FOUND");
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(jobs, 0, "no job opens when the prior job is unknown");
@@ -1120,13 +1120,13 @@ async fn resume_loads_legacy_continue_before_resume_state_validation() {
     // Simulate a row created by an older binary. Production rows are immutable
     // after insertion, including across binary upgrades.
     sqlx::query("DROP TRIGGER policy_versions_are_immutable")
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
     sqlx::query("UPDATE policy_versions SET compiled_json = ? WHERE id = ?")
         .bind(serde_json::to_string(&legacy).unwrap())
         .bind(i64::try_from(created.version.id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
     let stored = cp
@@ -1165,7 +1165,7 @@ async fn resume_loads_legacy_continue_before_resume_state_validation() {
     // Resume validation still precedes opening the replacement job, so only the
     // pre-existing prior job remains.
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     assert_eq!(jobs, 1, "resume opened no job beyond the prior one");

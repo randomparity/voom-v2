@@ -3,7 +3,6 @@
 //! children share.
 
 use std::collections::HashSet;
-use voom_store::StorePool;
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -66,7 +65,7 @@ impl WorkflowExecutor {
         // promoter commits. A WAL reader that does not wait for it passes on
         // the pre-promotion snapshot and dispatches a superseded run.
         let mut guard_tx = begin_serialized_read(
-            &StorePool::wrap(&self.control_plane.pool),
+            &self.control_plane.pool,
             "tickets: create_guarded_root_tickets",
         )
         .await?;
@@ -87,7 +86,7 @@ impl WorkflowExecutor {
         }
 
         let mut tx = begin_write_first(
-            &StorePool::wrap(&self.control_plane.pool),
+            &self.control_plane.pool,
             "tickets: create_guarded_root_tickets",
         )
         .await?;

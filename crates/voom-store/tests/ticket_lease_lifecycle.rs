@@ -35,7 +35,7 @@ async fn cp() -> (ControlPlane, voom_test_support::TempDatabase) {
     // `next_eligible_at` arithmetic deterministic (window equals
     // `min(cap, base * 2^attempt)` seconds, e.g. 10s at attempt=1).
     let rng = Arc::new(Mutex::new(FrozenRng::new(u32::MAX)));
-    let cp = ControlPlane::open_with_pool_and_rng(pool, Arc::new(SystemClock), rng)
+    let cp = ControlPlane::open_with_pool_and_rng(pool.into(), Arc::new(SystemClock), rng)
         .await
         .unwrap();
     (cp, tmp)

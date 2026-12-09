@@ -293,7 +293,7 @@ async fn fixture() -> Fixture {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(T0));
-    let cp = ControlPlane::open_with_pool(pool.clone(), clock.clone())
+    let cp = ControlPlane::open_with_pool(pool.clone().into(), clock.clone())
         .await
         .unwrap();
     let registered = cp
@@ -780,7 +780,7 @@ async fn scan_recovery_reopens_and_converges_concurrently_once() {
     ))
     .await
     .unwrap();
-    let reopened = ControlPlane::open_with_pool(reopened_pool, fixture.clock.clone())
+    let reopened = ControlPlane::open_with_pool(reopened_pool.into(), fixture.clock.clone())
         .await
         .unwrap();
     let now = T0 + Duration::seconds(2);

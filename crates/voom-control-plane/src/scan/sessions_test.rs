@@ -1249,7 +1249,7 @@ async fn reconciliation_fence(fixture: &Fixture) -> ReconciliationFence {
         .unwrap();
     let barrier_pool = pool.clone();
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         fixture.clock.clone(),
         Arc::new(Mutex::new(FrozenRng::new(420))),
     )
@@ -2134,7 +2134,7 @@ async fn fixture() -> Fixture {
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(T0));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock.clone(),
         Arc::new(Mutex::new(FrozenRng::new(419))),
     )

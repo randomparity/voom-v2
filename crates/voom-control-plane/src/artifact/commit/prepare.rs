@@ -6,7 +6,6 @@
 //! [`ArtifactVerification`]; the control plane never observes staged bytes.
 
 use std::path::{Path, PathBuf};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 
 use serde_json::json;
@@ -40,8 +39,7 @@ pub(super) async fn prepare_commit(
     cp: &ControlPlane,
     input: CommitArtifactInput,
 ) -> Result<PreparedCommit, CommitArtifactCommandError> {
-    let mut tx =
-        begin_read_then_write(&StorePool::wrap(&cp.pool), "prepare: prepare_commit").await?;
+    let mut tx = begin_read_then_write(&cp.pool, "prepare: prepare_commit").await?;
     let now = cp.clock().now();
     let prepared_result = prepare_commit_in_tx(cp, &mut tx, input, now).await;
     match prepared_result {
