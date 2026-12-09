@@ -1,0 +1,1172 @@
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use time::format_description::well_known::Iso8601;
+use voom_core::JobId;
+use voom_policy::load_policy_fixture;
+use voom_store::repo::execution::workflow_progress::FileProgressState;
+use voom_store::repo::execution::workflow_summaries::{
+    FilePhaseOutcome, NewFileRunHistory, NewFileRunStart,
+};
+use voom_store::repo::media::identity::{FileVersionRepo, NewFileVersion, ProducedBy};
+
+use crate::cases::cp;
+use crate::cases::policy::compliance::ComplianceExecutionOptions;
+
+use crate::workflow::coordinator::PhaseLoopInputs;
+use crate::workflow::coordinator::PreparedResumeRunInputs;
+use crate::workflow::coordinator::tests::*;
+
+#[tokio::test]
+async fn active_version_with_snapshot_picks_latest_committed_tip() {
+    let (cp, _tmp) = crate::cases::cp().await;
+    let v1 = seed_version(&cp, "/srv/b.mkv", "hash-b1", reprobe_payload("hevc")).await;
+    let asset_id = cp
+        .identity()
+        .get_file_version(v1)
+        .await
+        .unwrap()
+        .unwrap()
+        .file_asset_id;
+    let v2 = cp
+        .create_file_version(NewFileVersion {
+            file_asset_id: asset_id,
+            content_hash: "hash-b2".to_owned(),
+            size_bytes: 2048,
+            produced_by: ProducedBy::Transcode,
+            produced_from_version_id: Some(v1),
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    let v2_snapshot = cp
+        .record_media_snapshot(v2.id, None, reprobe_payload("h264"), T0)
+        .await
+        .unwrap();
+
+    let (tip, snapshot) = cp
+        .identity()
+        .get_active_version_with_snapshot(asset_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(tip.id, v2.id);
+    assert_eq!(snapshot.id, v2_snapshot.id);
+    assert_eq!(snapshot.payload["streams"][0]["codec_name"], "h264");
+}
+
+#[tokio::test]
+async fn active_version_with_snapshot_skips_retired_tip() {
+    let (cp, _tmp) = cp().await;
+    let v1 = seed_version(&cp, "/srv/c.mkv", "hash-c1", reprobe_payload("hevc")).await;
+    let v1_snapshot = latest_snapshot(&cp, v1).await;
+    let asset_id = cp
+        .identity()
+        .get_file_version(v1)
+        .await
+        .unwrap()
+        .unwrap()
+        .file_asset_id;
+    let v2 = cp
+        .create_file_version(NewFileVersion {
+            file_asset_id: asset_id,
+            content_hash: "hash-c2".to_owned(),
+            size_bytes: 2048,
+            produced_by: ProducedBy::Transcode,
+            produced_from_version_id: Some(v1),
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    cp.record_media_snapshot(v2.id, None, reprobe_payload("h264"), T0)
+        .await
+        .unwrap();
+    let retired_at = T0.format(&Iso8601::DEFAULT).unwrap();
+    sqlx::query("UPDATE file_versions SET retired_at = ? WHERE id = ?")
+        .bind(&retired_at)
+        .bind(i64::try_from(v2.id.0).unwrap())
+        .execute(&cp.pool)
+        .await
+        .unwrap();
+
+    let (tip, snapshot) = cp
+        .identity()
+        .get_active_version_with_snapshot(asset_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(tip.id, v1);
+    assert_eq!(snapshot.id, v1_snapshot.id);
+}
+
+#[tokio::test]
+async fn active_version_with_snapshot_returns_none_for_unknown_asset() {
+    let (cp, _tmp) = cp().await;
+
+    let result = cp
+        .identity()
+        .get_active_version_with_snapshot(voom_core::FileAssetId(9_999))
+        .await
+        .unwrap();
+
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn reconcile_resume_resumes_after_highest_recorded_phase() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await;
+    let v = seed_version(&cp, "/lib/r/movie.mkv", "hash-r1", reprobe_payload("h264")).await;
+    record_run_start(&cp, prior, "movie", v, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Committed, Some(v)).await;
+    record_file_phase(&cp, prior, 1, "movie", FilePhaseOutcome::Committed, Some(v)).await;
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v, "movie").await], 4)
+        .await
+        .unwrap();
+
+    assert_eq!(prepared.files.len(), 1);
+    assert_eq!(
+        prepared.files[0].resume_ordinal, 2,
+        "highest recorded (1) + 1"
+    );
+    assert_eq!(
+        prepared.seeds.len(),
+        2,
+        "terminalization retains both committed phase rows"
+    );
+    assert_eq!(prepared.run_starts[0].starting_phase_ordinal, 2);
+}
+
+#[tokio::test]
+async fn resume_carries_phase_history_across_repeated_new_jobs() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await;
+    let version = seed_version(
+        &cp,
+        "/lib/history-carry/movie.mkv",
+        "hash-history-carry",
+        reprobe_payload("h264"),
+    )
+    .await;
+    record_run_start(&cp, prior, "movie", version, 0).await;
+    record_file_phase(
+        &cp,
+        prior,
+        0,
+        "movie",
+        FilePhaseOutcome::Committed,
+        Some(version),
+    )
+    .await;
+    record_file_phase(&cp, prior, 1, "movie", FilePhaseOutcome::Skipped, None).await;
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.files[0].phase_history,
+        BTreeMap::from([
+            (0, FilePhaseOutcome::Committed),
+            (1, FilePhaseOutcome::Skipped),
+        ])
+    );
+    assert_eq!(
+        prepared.history,
+        vec![
+            NewFileRunHistory {
+                branch_id: "movie".to_owned(),
+                phase_ordinal: 0,
+                outcome: FilePhaseOutcome::Committed,
+            },
+            NewFileRunHistory {
+                branch_id: "movie".to_owned(),
+                phase_ordinal: 1,
+                outcome: FilePhaseOutcome::Skipped,
+            },
+        ]
+    );
+
+    let (next_job, _) = cp
+        .open_sliding_file_job(
+            &prepared.run_starts,
+            prepared.history.clone(),
+            prepared.seeds,
+            &prepared.files,
+            4,
+        )
+        .await
+        .unwrap();
+    let repeated = cp
+        .prepare_resume(
+            next_job.id,
+            vec![phase_file(&cp, version, "movie").await],
+            4,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        repeated.files[0].phase_history,
+        prepared.files[0].phase_history
+    );
+    assert_eq!(repeated.history, prepared.history);
+    assert_eq!(repeated.files[0].resume_ordinal, 2);
+}
+
+#[tokio::test]
+async fn repeated_resume_preserves_completed_and_incomplete_branch_sets() {
+    let (cp, _tmp) = cp().await;
+    let completed = seed_version(
+        &cp,
+        "/lib/repeated/completed.mkv",
+        "hash-repeated-completed",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let incomplete = seed_version(
+        &cp,
+        "/lib/repeated/incomplete.mkv",
+        "hash-repeated-incomplete",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let first_job = open_workflow_job(&cp).await;
+    record_run_starts(
+        &cp,
+        first_job,
+        vec![
+            NewFileRunStart {
+                branch_id: "completed".to_owned(),
+                starting_file_version_id: completed,
+                starting_phase_ordinal: 0,
+            },
+            NewFileRunStart {
+                branch_id: "incomplete".to_owned(),
+                starting_file_version_id: incomplete,
+                starting_phase_ordinal: 0,
+            },
+        ],
+    )
+    .await;
+    record_file_phase(
+        &cp,
+        first_job,
+        0,
+        "completed",
+        FilePhaseOutcome::Blocked,
+        None,
+    )
+    .await;
+    cp.workflow_progress()
+        .begin_file_terminalization(first_job, "completed")
+        .await
+        .unwrap();
+    cp.workflow_progress()
+        .mark_file_terminal(first_job, "completed", T0)
+        .await
+        .unwrap();
+    record_file_phase(
+        &cp,
+        first_job,
+        0,
+        "incomplete",
+        FilePhaseOutcome::Committed,
+        Some(incomplete),
+    )
+    .await;
+    let first_preparation = cp
+        .prepare_resume(
+            first_job,
+            vec![
+                phase_file(&cp, completed, "completed").await,
+                phase_file(&cp, incomplete, "incomplete").await,
+            ],
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_preparation.run_starts.len(), 2);
+    assert_eq!(first_preparation.files.len(), 1);
+    let (second_job, _) = cp
+        .open_sliding_file_job_with_terminal_progress(
+            &first_preparation.run_starts,
+            first_preparation.history,
+            first_preparation.seeds,
+            &first_preparation.files,
+            first_preparation.terminal_progress,
+            4,
+        )
+        .await
+        .unwrap();
+
+    let repeated = cp
+        .prepare_resume(
+            second_job.id,
+            vec![
+                phase_file(&cp, completed, "completed").await,
+                phase_file(&cp, incomplete, "incomplete").await,
+            ],
+            2,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(repeated.run_starts.len(), 2);
+    assert_eq!(repeated.files.len(), 1);
+    assert_eq!(repeated.files[0].branch_id, "incomplete");
+}
+
+#[tokio::test]
+async fn reconcile_resume_keeps_blocked_file_until_terminalization_replays() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await;
+    let v = seed_version(&cp, "/lib/b/movie.mkv", "hash-b1", reprobe_payload("h264")).await;
+    record_run_start(&cp, prior, "movie", v, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Blocked, None).await;
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v, "movie").await], 4)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        prepared.files[0].resume_ordinal, 4,
+        "blocked phase work is complete but terminalization is not"
+    );
+    assert_eq!(prepared.seeds.len(), 1);
+    assert_eq!(prepared.seeds[0].outcome, FilePhaseOutcome::Blocked);
+    assert_eq!(prepared.run_starts[0].starting_phase_ordinal, 4);
+}
+
+#[tokio::test]
+async fn reconcile_resume_keeps_fully_recorded_file_until_terminalization_replays() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await;
+    let v = seed_version(&cp, "/lib/c/movie.mkv", "hash-c1", reprobe_payload("h264")).await;
+    record_run_start(&cp, prior, "movie", v, 0).await;
+    for ordinal in 0..2 {
+        record_file_phase(
+            &cp,
+            prior,
+            ordinal,
+            "movie",
+            FilePhaseOutcome::Committed,
+            Some(v),
+        )
+        .await;
+    }
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v, "movie").await], 2)
+        .await
+        .unwrap();
+    assert_eq!(prepared.files[0].resume_ordinal, 2);
+    assert_eq!(prepared.run_starts[0].starting_phase_ordinal, 2);
+}
+
+#[tokio::test]
+async fn resume_validates_window_cursor_and_terminalization_state() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/cursor/missing.mkv",
+        "hash-cursor-missing",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "missing", version, 0).await;
+    sqlx::query("DELETE FROM workflow_file_progress WHERE job_id = ?")
+        .bind(i64::try_from(prior.0).unwrap())
+        .execute(&cp.pool)
+        .await
+        .unwrap();
+    assert_resume_incomplete(
+        &cp.prepare_resume(prior, vec![phase_file(&cp, version, "missing").await], 2)
+            .await
+            .unwrap_err(),
+    );
+
+    let (cp, _tmp) = crate::cases::cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/cursor/disagree.mkv",
+        "hash-cursor-disagree",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "disagree", version, 0).await;
+    sqlx::query("UPDATE workflow_file_progress SET next_phase_ordinal = 1 WHERE job_id = ?")
+        .bind(i64::try_from(prior.0).unwrap())
+        .execute(&cp.pool)
+        .await
+        .unwrap();
+    assert_resume_incomplete(
+        &cp.prepare_resume(prior, vec![phase_file(&cp, version, "disagree").await], 2)
+            .await
+            .unwrap_err(),
+    );
+
+    let (cp, _tmp) = crate::cases::cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/cursor/terminalizing.mkv",
+        "hash-cursor-terminalizing",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "terminalizing", version, 0).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "terminalizing")
+        .await
+        .unwrap();
+    assert_resume_incomplete(
+        &cp.prepare_resume(
+            prior,
+            vec![phase_file(&cp, version, "terminalizing").await],
+            2,
+        )
+        .await
+        .unwrap_err(),
+    );
+}
+
+#[tokio::test]
+async fn terminalizing_completed_branch_replays_but_terminal_branch_does_not() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/terminalize/movie.mkv",
+        "hash-terminalize",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", version, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Blocked, None).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "movie")
+        .await
+        .unwrap();
+
+    let replay = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 2)
+        .await
+        .unwrap();
+    assert_eq!(replay.files[0].resume_ordinal, 2);
+
+    cp.workflow_progress()
+        .mark_file_terminal(prior, "movie", T0)
+        .await
+        .unwrap();
+    let completed = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 2)
+        .await
+        .unwrap();
+    assert!(completed.files.is_empty());
+}
+
+#[tokio::test]
+async fn terminalizing_skipped_branch_replays_through_resume_runner() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/terminalize/skipped.mkv",
+        "hash-terminalize-skipped",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "skipped", version, 0).await;
+    record_file_phase(&cp, prior, 0, "skipped", FilePhaseOutcome::Skipped, None).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "skipped")
+        .await
+        .unwrap();
+    let file = phase_file(&cp, version, "skipped").await;
+    let snapshot = file.snapshot.clone();
+    let policy = policy_with_on_error(None);
+    let preparation = cp.prepare_resume(prior, vec![file], 1).await.unwrap();
+
+    let outcome = cp
+        .run_prepared_resume_phase_barrier(
+            PreparedResumeRunInputs {
+                policy,
+                context: voom_plan::PlanningContext::default(),
+                base_draft: file_draft("terminalization-replay", &[snapshot]),
+                preparation,
+            },
+            ComplianceExecutionOptions::default(),
+            crate::workflow::WorkerRuntimeRegistry::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.file_phases.len(), 1);
+    assert_eq!(outcome.file_phases[0].outcome, FilePhaseOutcome::Skipped);
+    let progress = cp
+        .workflow_progress()
+        .file_progress(outcome.job_id, "skipped")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.state, FileProgressState::Terminal);
+}
+
+#[tokio::test]
+async fn terminalizing_blocked_resume_does_not_promote_committed_intermediate() {
+    let (cp, _db) = cp().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let staging_root = root.join("stage");
+    let working = staging_root.join(".committed").join("transcode");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&working).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let artifact_path = working.join("Movie.phase-zero.mkv");
+    std::fs::write(&artifact_path, b"withheld-blocked-output").unwrap();
+    let version = seed_version(
+        &cp,
+        &artifact_path.display().to_string(),
+        "hash-terminalizing-blocked",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "Movie", version, 0).await;
+    record_file_phase(
+        &cp,
+        prior,
+        0,
+        "Movie",
+        FilePhaseOutcome::Committed,
+        Some(version),
+    )
+    .await;
+    record_file_phase(&cp, prior, 1, "Movie", FilePhaseOutcome::Blocked, None).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "Movie")
+        .await
+        .unwrap();
+    let file = phase_file(&cp, version, "Movie").await;
+    let snapshot = file.snapshot.clone();
+    let preparation = cp.prepare_resume(prior, vec![file], 2).await.unwrap();
+    let options = ComplianceExecutionOptions {
+        transcode_staging_root: staging_root,
+        transcode_target_dir: out_dir.clone(),
+        ..ComplianceExecutionOptions::default()
+    };
+
+    cp.run_prepared_resume_phase_barrier(
+        PreparedResumeRunInputs {
+            policy: policy_with_run_if(voom_policy::RunIfTrigger::Completed),
+            context: voom_plan::PlanningContext::default(),
+            base_draft: file_draft("terminalizing-blocked", &[snapshot]),
+            preparation,
+        },
+        options,
+        crate::workflow::WorkerRuntimeRegistry::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        artifact_path.is_file(),
+        "terminalizing blocked output must remain withheld"
+    );
+    assert!(
+        !out_dir.join("Movie.phase-zero.mkv").exists(),
+        "terminalizing replay must not publish a blocked branch"
+    );
+}
+
+#[tokio::test]
+async fn phase_complete_terminalizing_resume_rejects_unrelated_chain_tip() {
+    let (cp, _tmp) = cp().await;
+    let original = seed_version(
+        &cp,
+        "/lib/terminalize/unrelated.mkv",
+        "hash-terminalize-original",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "unrelated", original, 0).await;
+    record_file_phase(
+        &cp,
+        prior,
+        0,
+        "unrelated",
+        FilePhaseOutcome::Committed,
+        Some(original),
+    )
+    .await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "unrelated")
+        .await
+        .unwrap();
+    let unrelated = advance_chain_tip(
+        &cp,
+        original,
+        "hash-terminalize-unrelated",
+        reprobe_payload("av1"),
+    )
+    .await;
+
+    let error = cp
+        .prepare_resume(
+            prior,
+            vec![phase_file(&cp, unrelated, "unrelated").await],
+            1,
+        )
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+    assert!(
+        error
+            .to_string()
+            .contains("phase-complete branch unrelated")
+    );
+}
+
+#[tokio::test]
+async fn reconcile_resume_rejects_unproven_committed_tip_without_row() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await;
+    let v0 = seed_version(&cp, "/lib/d/movie.mkv", "hash-d0", reprobe_payload("h264")).await;
+    record_run_start(&cp, prior, "movie", v0, 0).await;
+    record_file_phase(
+        &cp,
+        prior,
+        0,
+        "movie",
+        FilePhaseOutcome::Committed,
+        Some(v0),
+    )
+    .await;
+    let v1 = advance_chain_tip(&cp, v0, "hash-d1", reprobe_payload("hevc")).await;
+
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v0, "movie").await], 4)
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+    assert!(
+        error
+            .to_string()
+            .contains("without committed prior-job evidence")
+    );
+    assert_eq!(active_version_id(&cp, v0).await, v1);
+}
+
+#[tokio::test]
+async fn reconcile_resume_zero_rows_rejects_unproven_advanced_tip() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await; // no rows at all under this job
+    let v0 = seed_version(&cp, "/lib/e/movie.mkv", "hash-e0", reprobe_payload("h264")).await;
+    record_run_start(&cp, prior, "movie", v0, 0).await;
+    let _v1 = advance_chain_tip(&cp, v0, "hash-e1", reprobe_payload("hevc")).await;
+
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v0, "movie").await], 4)
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+    assert!(
+        error
+            .to_string()
+            .contains("without committed prior-job evidence")
+    );
+}
+
+#[tokio::test]
+async fn resume_uses_durable_start_instead_of_historical_input_selection() {
+    let (cp, _tmp) = cp().await;
+    let v0 = seed_version(
+        &cp,
+        "/lib/history/movie.mkv",
+        "hash-h0",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let v1 = advance_chain_tip(&cp, v0, "hash-h1", reprobe_payload("hevc")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", v1, 0).await;
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v0, "movie").await], 4)
+        .await
+        .unwrap();
+
+    assert!(prepared.seeds.is_empty());
+    assert_eq!(prepared.files[0].version_id, v1);
+    assert_eq!(prepared.files[0].resume_ordinal, 0);
+}
+
+#[tokio::test]
+async fn empty_resumed_run_retains_nonzero_starting_ordinal() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/chained/movie.mkv",
+        "hash-chain",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", version, 2).await;
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 4)
+        .await
+        .unwrap();
+
+    assert!(prepared.seeds.is_empty());
+    assert_eq!(prepared.files[0].resume_ordinal, 2);
+    assert_eq!(prepared.run_starts[0].starting_phase_ordinal, 2);
+}
+
+#[tokio::test]
+async fn resume_rejects_pre_migration_file_job_without_opening_another_job() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/legacy/movie.mkv",
+        "hash-legacy",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 4)
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+    let job_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+        .fetch_one(&cp.pool)
+        .await
+        .unwrap();
+    assert_eq!(job_count, 1);
+}
+
+#[tokio::test]
+async fn resume_rejects_mismatched_current_and_prior_branch_sets() {
+    let (cp, _tmp) = cp().await;
+    let a = seed_version(&cp, "/lib/set/a.mkv", "hash-set-a", reprobe_payload("h264")).await;
+    let b = seed_version(&cp, "/lib/set/b.mkv", "hash-set-b", reprobe_payload("h264")).await;
+    let c = seed_version(&cp, "/lib/set/c.mkv", "hash-set-c", reprobe_payload("h264")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_starts(
+        &cp,
+        prior,
+        vec![
+            NewFileRunStart {
+                branch_id: "a".to_owned(),
+                starting_file_version_id: a,
+                starting_phase_ordinal: 0,
+            },
+            NewFileRunStart {
+                branch_id: "c".to_owned(),
+                starting_file_version_id: c,
+                starting_phase_ordinal: 0,
+            },
+        ],
+    )
+    .await;
+
+    let error = cp
+        .prepare_resume(
+            prior,
+            vec![phase_file(&cp, a, "a").await, phase_file(&cp, b, "b").await],
+            4,
+        )
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+}
+
+#[tokio::test]
+async fn resume_rejects_gapped_and_out_of_range_phase_rows() {
+    for (start, row, phase_count) in [(0, 1, 4), (0, 2, 2), (2, 0, 4)] {
+        let (cp, _tmp) = cp().await;
+        let version = seed_version(
+            &cp,
+            &format!("/lib/shape/{start}-{row}.mkv"),
+            &format!("hash-shape-{start}-{row}"),
+            reprobe_payload("h264"),
+        )
+        .await;
+        let prior = open_workflow_job(&cp).await;
+        record_run_start(&cp, prior, "movie", version, start).await;
+        record_file_phase(&cp, prior, row, "movie", FilePhaseOutcome::Skipped, None).await;
+
+        let error = cp
+            .prepare_resume(
+                prior,
+                vec![phase_file(&cp, version, "movie").await],
+                phase_count,
+            )
+            .await
+            .unwrap_err();
+        assert_resume_incomplete(&error);
+    }
+}
+
+#[tokio::test]
+async fn resume_rejects_rows_after_blocked_and_invalid_seed_shape() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/shape/blocked.mkv",
+        "hash-blocked",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", version, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Blocked, None).await;
+    record_file_phase(&cp, prior, 1, "movie", FilePhaseOutcome::Skipped, None).await;
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 4)
+        .await
+        .unwrap_err();
+    assert_resume_incomplete(&error);
+
+    let (cp, _tmp) = crate::cases::cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/shape/seed.mkv",
+        "hash-seed",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", version, 2).await;
+    record_file_phase(
+        &cp,
+        prior,
+        1,
+        "movie",
+        FilePhaseOutcome::Committed,
+        Some(version),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE workflow_file_phase_summaries SET ticket_ids = '[1]' \
+         WHERE job_id = ? AND branch_id = 'movie'",
+    )
+    .bind(i64::try_from(prior.0).unwrap())
+    .execute(&cp.pool)
+    .await
+    .unwrap();
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 4)
+        .await
+        .unwrap_err();
+    assert_resume_incomplete(&error);
+}
+
+#[tokio::test]
+async fn resume_rejects_start_beyond_phase_count_and_cross_lineage_versions() {
+    let (cp, _tmp) = cp().await;
+    let a = seed_version(
+        &cp,
+        "/lib/lineage/a.mkv",
+        "hash-lineage-a",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let b = seed_version(
+        &cp,
+        "/lib/lineage/b.mkv",
+        "hash-lineage-b",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", a, 5).await;
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, a, "movie").await], 4)
+        .await
+        .unwrap_err();
+    assert_resume_incomplete(&error);
+
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", b, 0).await;
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, a, "movie").await], 4)
+        .await
+        .unwrap_err();
+    assert_resume_incomplete(&error);
+}
+
+#[tokio::test]
+async fn resume_rejects_cross_lineage_committed_row_and_changed_terminal_tip() {
+    let (cp, _tmp) = cp().await;
+    let a = seed_version(
+        &cp,
+        "/lib/row-lineage/a.mkv",
+        "hash-row-a",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let b = seed_version(
+        &cp,
+        "/lib/row-lineage/b.mkv",
+        "hash-row-b",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", a, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Committed, Some(b)).await;
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, a, "movie").await], 4)
+        .await
+        .unwrap_err();
+    assert_resume_incomplete(&error);
+
+    let (cp, _tmp) = crate::cases::cp().await;
+    let v0 = seed_version(
+        &cp,
+        "/lib/terminal/movie.mkv",
+        "hash-terminal-0",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", v0, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Blocked, None).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "movie")
+        .await
+        .unwrap();
+    cp.workflow_progress()
+        .mark_file_terminal(prior, "movie", T0)
+        .await
+        .unwrap();
+    let _v1 = advance_chain_tip(&cp, v0, "hash-terminal-1", reprobe_payload("hevc")).await;
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v0, "movie").await], 4)
+        .await
+        .unwrap_err();
+    assert_resume_incomplete(&error);
+}
+
+#[tokio::test]
+async fn zero_survivor_resume_does_not_promote_blocked_branch() {
+    use crate::workflow::execution::WorkerRuntimeRegistry;
+
+    let (cp, _db) = cp().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let staging_root = root.join("stage");
+    let working = staging_root.join(".committed").join("transcode");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&working).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let artifact_path = working.join("Movie.phase-zero.mkv");
+    std::fs::write(&artifact_path, b"incomplete-phase-zero").unwrap();
+
+    let version = seed_version(
+        &cp,
+        &artifact_path.display().to_string(),
+        "hash-blocked-zero-survivor",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "Movie", version, 0).await;
+    record_file_phase(
+        &cp,
+        prior,
+        0,
+        "Movie",
+        FilePhaseOutcome::Committed,
+        Some(version),
+    )
+    .await;
+    record_file_phase(&cp, prior, 1, "Movie", FilePhaseOutcome::Blocked, None).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "Movie")
+        .await
+        .unwrap();
+    cp.workflow_progress()
+        .mark_file_terminal(prior, "Movie", T0)
+        .await
+        .unwrap();
+    let seed_file_phases = cp
+        .workflow_summaries()
+        .file_phases_for_job(prior)
+        .await
+        .unwrap();
+    let options = ComplianceExecutionOptions {
+        transcode_staging_root: staging_root,
+        transcode_target_dir: out_dir.clone(),
+        ..ComplianceExecutionOptions::default()
+    };
+    let runner = cp.clone();
+
+    cp.with_phase_barrier_job(move |job_id| {
+        Box::pin(async move {
+            runner
+                .drive_phase_loop(PhaseLoopInputs {
+                    job_id,
+                    policy: policy_with_on_error(None),
+                    context: voom_plan::PlanningContext::default(),
+                    base_draft: file_draft("blocked-zero-survivor", &[]),
+                    files: Vec::new(),
+                    seed_file_phases,
+                    options,
+                    runtimes: WorkerRuntimeRegistry::new(),
+                })
+                .await
+        })
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        artifact_path.is_file(),
+        "a terminal blocked branch must keep its withheld intermediate"
+    );
+    assert!(
+        !out_dir.join("Movie.phase-zero.mkv").exists(),
+        "a zero-survivor resume must not publish a blocked branch"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_resume_resumes_after_skipped_phase() {
+    let (cp, _tmp) = cp().await;
+    let prior = open_workflow_job(&cp).await;
+    let v = seed_version(&cp, "/lib/pt/movie.mkv", "hash-pt", reprobe_payload("h264")).await;
+    record_run_start(&cp, prior, "movie", v, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Skipped, None).await;
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, v, "movie").await], 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.files[0].resume_ordinal, 1,
+        "skipped row at 0 => resume at 1"
+    );
+    assert_eq!(prepared.seeds.len(), 1);
+    assert_eq!(prepared.seeds[0].outcome, FilePhaseOutcome::Skipped);
+}
+
+#[tokio::test]
+async fn resume_phase_barrier_rejects_unknown_prior_job() {
+    let (cp, _tmp) = cp().await;
+    let source = load_policy_fixture("fixtures/policies/container-metadata.voom").unwrap();
+    let created = cp
+        .create_policy_document("container-metadata", &source)
+        .await
+        .unwrap();
+    let v = seed_version(&cp, "/lib/u/movie.mkv", "hash-u1", reprobe_payload("h264")).await;
+    let s = latest_snapshot(&cp, v).await;
+    let input = cp
+        .create_policy_input_set(file_draft("unknown-prior", &[s]))
+        .await
+        .unwrap();
+
+    let err = cp
+        .resume_phase_barrier(
+            JobId(999_999),
+            created.version.id,
+            input.id,
+            ComplianceExecutionOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.source.code(), "NOT_FOUND");
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+        .fetch_one(&cp.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0, "no job opens when the prior job is unknown");
+}
+
+#[tokio::test]
+async fn resume_loads_legacy_continue_before_resume_state_validation() {
+    let (cp, _tmp) = cp().await;
+    let source = "policy \"on-error-guard\" {\n  config {\n    \
+        languages: [\"eng\"]\n    on_error: continue\n  }\n  \
+        phase normalize {\n    container mkv\n  }\n  \
+        phase finalize {\n    depends_on: [normalize]\n    on_error: abort\n  }\n}\n";
+    let created = cp
+        .create_policy_document("on-error-guard", source)
+        .await
+        .unwrap();
+    let mut legacy = created.version.compiled_json;
+    legacy["config"] = json!({
+        "languages": "languages audio: [eng]",
+        "on_error": "on_error continue"
+    });
+    legacy["phases"][0]["on_error"] = Value::Null;
+    // Simulate a row created by an older binary. Production rows are immutable
+    // after insertion, including across binary upgrades.
+    sqlx::query("DROP TRIGGER policy_versions_are_immutable")
+        .execute(&cp.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE policy_versions SET compiled_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&legacy).unwrap())
+        .bind(i64::try_from(created.version.id.0).unwrap())
+        .execute(&cp.pool)
+        .await
+        .unwrap();
+    let stored = cp
+        .get_policy_version(created.version.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let loaded = cp.compiled_policy_for_version(&stored).await.unwrap();
+    assert_eq!(
+        loaded.phases[0].on_error,
+        Some(voom_policy::ErrorStrategy::Continue)
+    );
+    assert_eq!(
+        loaded.phases[1].on_error,
+        Some(voom_policy::ErrorStrategy::Abort)
+    );
+    let v = seed_version(&cp, "/lib/o/movie.mkv", "hash-o1", reprobe_payload("h264")).await;
+    let s = latest_snapshot(&cp, v).await;
+    let input = cp
+        .create_policy_input_set(file_draft("on-error", &[s]))
+        .await
+        .unwrap();
+    let prior = open_workflow_job(&cp).await;
+
+    let err = cp
+        .resume_phase_barrier(
+            prior,
+            created.version.id,
+            input.id,
+            ComplianceExecutionOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.source.code(), "POLICY_EXECUTION_ERROR");
+    assert!(err.source.to_string().contains("resume state"));
+    // Resume validation still precedes opening the replacement job, so only the
+    // pre-existing prior job remains.
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+        .fetch_one(&cp.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1, "resume opened no job beyond the prior one");
+}
