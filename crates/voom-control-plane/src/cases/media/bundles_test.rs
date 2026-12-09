@@ -1,11 +1,11 @@
 use time::{Duration, OffsetDateTime};
 use voom_events::payload::AssetBundleMemberRemovedPayload;
 use voom_events::{Event, EventKind};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::bundles::{BundleMemberRole, NewAssetBundle};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileVersionRepo, IngestOutcome, MediaWorkKind, NewFileVersion, NewMediaVariant,
-    NewMediaWork, ProducedBy,
+    DiscoveredFile, IngestOutcome, MediaWorkKind, NewFileVersion, NewMediaVariant, NewMediaWork,
+    ProducedBy,
 };
 
 use crate::cases::{commit_tx, count, cp};

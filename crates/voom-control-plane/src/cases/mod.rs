@@ -1,5 +1,5 @@
 //! Request-scoped `ControlPlane` use cases. Each audited mutation composes a
-//! repository `_in_tx` write with `EventRepo::append_in_tx` inside one
+//! repository `_in_tx` write with `SqliteEventRepo::append_in_tx` inside one
 //! transaction so the state transition and its event remain atomic.
 //!
 //! `commit_tx` and `append_event` are the shared transaction-and-event
@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use voom_core::VoomError;
 use voom_events::{Event, EventEnvelope, SubjectType};
 use voom_store::StoreTx;
-use voom_store::repo::audit::events::{EventRepo, SqliteEventRepo};
+use voom_store::repo::audit::events::SqliteEventRepo;
 
 pub(crate) mod config;
 pub(crate) mod execution;

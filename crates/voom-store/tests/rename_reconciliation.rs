@@ -15,9 +15,9 @@ use voom_control_plane::ControlPlane;
 use voom_core::rng_test_support::FrozenRng;
 use voom_core::{NodeId, SystemClock, VoomError};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, IngestOutcome, LocationProof, ObservedBytes, RenameProof,
+    DiscoveredFile, IngestOutcome, LocationProof, ObservedBytes, RenameProof,
 };
 use voom_store::repo::media::use_leases::{
     BlockingMode, IssuerKind, LeaseScope, NewUseLease, UseLeaseKind,

@@ -1,6 +1,6 @@
 //! Worker-lifecycle use cases. Each method opens a transaction, calls the
 //! `SqliteWorkerRepo` `_in_tx` form, emits the matching event via
-//! `EventRepo::append_in_tx`, then commits.
+//! `SqliteEventRepo::append_in_tx`, then commits.
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value as JsonValue;

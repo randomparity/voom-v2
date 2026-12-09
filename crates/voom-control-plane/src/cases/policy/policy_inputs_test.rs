@@ -1381,8 +1381,6 @@ async fn root_scoped_scan_members_follow_version_order() {
 /// statements for 2 versions as for 20 (#1037).
 #[tokio::test]
 async fn scan_planning_reads_do_not_grow_with_version_count() {
-    use voom_store::repo::media::identity::FileVersionRepo;
-
     let mut counts = Vec::new();
     for versions in [2_usize, 20] {
         let (cp, _tmp, gate) = crate::query_counter::cp_with_statement_events().await;

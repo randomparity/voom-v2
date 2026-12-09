@@ -19,7 +19,8 @@ use voom_core::VoomError;
 use voom_core::ids::{BundleId, FileAssetId, FileLocationId, FileVersionId, UseLeaseId};
 
 use crate::repo::common::{i64_from_u64, iso8601, u64_from_i64};
-use crate::repo::media::identity::FileLocationRepo;
+
+use crate::repo::media::identity::SqliteIdentityRepo;
 use crate::repo::media::use_leases::LeaseScope;
 
 /// The identity rows a lineage commit's lease check covers: the source asset,
@@ -63,7 +64,7 @@ pub struct LineageCommitLeaseCheck {
 /// query). Callers treat an error as fail-closed — the commit must not proceed.
 pub async fn check_lineage_commit_leases_in_tx(
     tx: &mut StoreTx<'_>,
-    identity_repo: &dyn FileLocationRepo,
+    identity_repo: &SqliteIdentityRepo,
     file_asset_id: FileAssetId,
     file_version_id: FileVersionId,
     now: OffsetDateTime,
@@ -85,7 +86,7 @@ pub async fn check_lineage_commit_leases_in_tx(
 /// resolver (none is registered in production).
 async fn build_lineage_closure(
     tx: &mut StoreTx<'_>,
-    identity_repo: &dyn FileLocationRepo,
+    identity_repo: &SqliteIdentityRepo,
     file_asset_id: FileAssetId,
     file_version_id: FileVersionId,
 ) -> Result<LineageCommitClosure, VoomError> {

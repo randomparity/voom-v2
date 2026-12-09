@@ -3,9 +3,9 @@ use voom_core::ids::ArtifactCommitRecordId;
 use voom_core::{ArtifactHandleId, VoomError};
 use voom_events::{Event, EventEnvelope, SubjectType};
 use voom_store::StoreTx;
-use voom_store::repo::audit::events::{EventRepo, SqliteEventRepo};
+use voom_store::repo::audit::events::SqliteEventRepo;
 use voom_store::repo::media::artifacts::{
-    ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitRepo, NewArtifactCommitRecord,
+    ArtifactCommitFailure, ArtifactCommitRecord, NewArtifactCommitRecord, SqliteArtifactRepo,
 };
 
 #[derive(Debug)]
@@ -14,16 +14,13 @@ pub enum PendingCommitRecordError {
     AfterPending(VoomError),
 }
 
-pub async fn create_pending_commit_with_started_event_in_tx<R>(
-    artifacts: &R,
+pub async fn create_pending_commit_with_started_event_in_tx(
+    artifacts: &SqliteArtifactRepo,
     events: &SqliteEventRepo,
     tx: &mut StoreTx<'_>,
     input: NewArtifactCommitRecord,
     started_event: impl FnOnce(ArtifactCommitRecordId) -> Event,
-) -> Result<ArtifactCommitRecord, PendingCommitRecordError>
-where
-    R: ArtifactCommitRepo + ?Sized,
-{
+) -> Result<ArtifactCommitRecord, PendingCommitRecordError> {
     let artifact_handle_id = input.artifact_handle_id;
     let started_at = input.started_at;
     let record = artifacts
@@ -52,15 +49,12 @@ pub struct RecoveryRequiredCommit {
     pub occurred_at: OffsetDateTime,
 }
 
-pub async fn mark_recovery_required_with_event_in_tx<R>(
-    artifacts: &R,
+pub async fn mark_recovery_required_with_event_in_tx(
+    artifacts: &SqliteArtifactRepo,
     events: &SqliteEventRepo,
     tx: &mut StoreTx<'_>,
     input: RecoveryRequiredCommit,
-) -> Result<ArtifactCommitRecord, VoomError>
-where
-    R: ArtifactCommitRepo + ?Sized,
-{
+) -> Result<ArtifactCommitRecord, VoomError> {
     let recovered = artifacts
         .mark_commit_recovery_required_in_tx(
             tx,

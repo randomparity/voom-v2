@@ -9,7 +9,6 @@ use time::OffsetDateTime;
 use voom_core::OperationKind;
 use voom_core::{JobId, TicketOperation, VoomError, WORKFLOW_OPERATION_NAMESPACE};
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
-use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo};
 
 use crate::cases::commit_tx;
 use crate::operation_source::{require_live_rooted, select_location};

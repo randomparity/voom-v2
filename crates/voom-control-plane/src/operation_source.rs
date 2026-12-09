@@ -9,7 +9,7 @@ use voom_store::StoreTx;
 
 use voom_core::{FileLocationId, FileVersionId, ProviderRelativeLocator, StorageRootId, VoomError};
 use voom_store::repo::library::library_roots::{EffectiveLibraryRoot, LibraryRoot};
-use voom_store::repo::media::identity::{FileLocation, FileLocationAddress, FileLocationRepo};
+use voom_store::repo::media::identity::{FileLocation, FileLocationAddress};
 
 use crate::ControlPlane;
 use crate::artifact::fs::{

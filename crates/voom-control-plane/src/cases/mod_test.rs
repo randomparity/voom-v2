@@ -1,5 +1,5 @@
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 
 pub(crate) async fn count(cp: &crate::ControlPlane, kind: EventKind) -> usize {
     cp.events()

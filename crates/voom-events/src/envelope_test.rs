@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 #[test]
 fn envelope_construction_round_trips_payload_via_serde_json() {
     // The envelope itself isn't serialized; only the Event payload is.
-    // This test pins the payload serde round-trip — EventRepo persists
+    // This test pins the payload serde round-trip — SqliteEventRepo persists
     // each envelope field separately and reassembles the Event from the
     // stored kind + payload columns. `kind` is derived from `payload`.
     let env = EventEnvelope {

@@ -2,8 +2,7 @@ use super::*;
 
 use crate::repo::execution::workers::{NewWorker, SqliteWorkerRepo, WorkerKind};
 use crate::repo::media::identity::{
-    FileAssetRepo, FileLocationRepo, FileVersionRepo, NewFileLocation, NewFileVersion, ProducedBy,
-    SqliteIdentityRepo,
+    NewFileLocation, NewFileVersion, ProducedBy, SqliteIdentityRepo,
 };
 use crate::test_support::fresh_initialized_pool_at;
 use serde_json::json;

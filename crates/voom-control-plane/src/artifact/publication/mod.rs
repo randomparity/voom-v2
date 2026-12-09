@@ -27,7 +27,7 @@ use voom_store::repo::media::artifacts::{
     ArtifactCommitRecord, ArtifactHandleAccessMode, ArtifactLocationKind,
     ArtifactVerificationStatus, NewArtifactHandle, NewArtifactLocation, NewArtifactVerification,
 };
-use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo, NewMediaSnapshot};
+use voom_store::repo::media::identity::NewMediaSnapshot;
 use voom_worker_protocol::{
     MediaDispatch, MediaPlannedOutput, OwnerObservedEvidence, OwnerProbeEvidence,
     decode_media_dispatch,

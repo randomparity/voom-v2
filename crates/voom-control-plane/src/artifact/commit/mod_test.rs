@@ -11,14 +11,13 @@ use voom_core::{
     StorageRootId, VoomError, rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitState, ArtifactLocationKind, CommitPlacementState,
     NewArtifactCommitRecord, NewArtifactLocation,
 };
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, LocationProof,
-    NewFileLocation, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, LocationProof, NewFileLocation, NewFileVersion, ProducedBy,
 };
 
 use crate::ControlPlane;

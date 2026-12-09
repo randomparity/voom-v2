@@ -18,7 +18,6 @@ use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, FilePhaseSummary, NewPhaseSummary, PhaseSummary,
 };
-use voom_store::repo::media::identity::MediaSnapshotRepo;
 
 use crate::ControlPlane;
 

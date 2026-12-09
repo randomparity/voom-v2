@@ -809,7 +809,7 @@ impl ControlPlane {
         &self,
         input: RemoteCommitIntentsOpenInput,
     ) -> Result<RemoteCommitIntentsOpenOutcome, VoomError> {
-        use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
+        use voom_store::repo::media::identity::FileLocationAddress;
 
         let now = self.clock().now();
         let mut tx = self
@@ -1344,7 +1344,7 @@ pub(super) async fn guard_intent_scope_in_tx(
     intent: &ArtifactCommitIntent,
     node_id: NodeId,
 ) -> Result<StagingAddress, VoomError> {
-    use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
+    use voom_store::repo::media::identity::FileLocationAddress;
 
     crate::artifact::publication::guard_verification_source_in_tx(
         cp,
@@ -1645,7 +1645,6 @@ pub(crate) async fn intent_source_asset_id(
     tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
 ) -> Result<voom_core::FileAssetId, VoomError> {
-    use voom_store::repo::media::identity::FileVersionRepo;
     cp.identity
         .get_file_version_in_tx(tx, intent.source_file_version_id)
         .await?

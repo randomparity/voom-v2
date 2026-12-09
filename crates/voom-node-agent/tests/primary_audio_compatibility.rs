@@ -24,7 +24,6 @@ use voom_node_agent::config::{
     AgentConfig, LoadedAgentConfig, StorageRootBinding, TokenSource, WorkerConfig,
 };
 use voom_node_agent::runtime::AgentRuntime;
-use voom_store::repo::media::identity::{FileLocationRepo, MediaSnapshotRepo};
 use voom_test_support::TempDatabase;
 
 const HANG_GUARD: Duration = Duration::from_mins(2);

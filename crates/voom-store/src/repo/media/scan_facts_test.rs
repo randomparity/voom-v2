@@ -1,6 +1,4 @@
-use super::super::identity::{
-    DiscoveredFile, FileLocationRepo, IngestOutcome, IngestRepo, SqliteIdentityRepo,
-};
+use super::super::identity::{DiscoveredFile, IngestOutcome, SqliteIdentityRepo};
 use super::*;
 use crate::test_support::{T0, fresh_initialized_pool_at};
 use sqlx::SqlitePool;

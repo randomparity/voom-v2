@@ -6,7 +6,7 @@ use sqlx::Row;
 use time::{Duration, OffsetDateTime};
 use voom_core::{ErrorCode, NodeId, clock_test_support::FrozenClock};
 use voom_events::{Event, EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::nodes::{Node, NodeKind, NodeStatus};
 
 use crate::node_auth::hash_node_token;

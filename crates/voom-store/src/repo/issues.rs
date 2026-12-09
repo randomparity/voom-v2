@@ -585,7 +585,7 @@ pub struct IssueFilter {
 
 /// One keyset page of issues plus the cursor to resume after it. `next_cursor`
 /// is the id of the last row returned (`None` only for an empty page), matching
-/// the forward-list convention of `EventRepo::list`.
+/// the forward-list convention of `SqliteEventRepo::list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueListPage {
     pub items: Vec<IssueRecord>,

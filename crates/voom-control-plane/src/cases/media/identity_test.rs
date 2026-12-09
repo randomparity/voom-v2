@@ -1,7 +1,7 @@
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::identity::{
     DiscoveredFile, IngestOutcome, LocationProof, MediaWorkKind, NewMediaWork,
 };
