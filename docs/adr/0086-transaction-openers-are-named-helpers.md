@@ -27,7 +27,7 @@ production crates that touch `sqlx` found **186 pool-level transactions**:
 
 Control-plane already has the pattern this record generalises, and is 99%
 consistent with it. It does not construct SQL — `check-control-plane-sql-boundary`
-enforces that — but it does own the *transaction boundary*, because a use case
+enforces that (since replaced by `check-control-plane-sqlx-dev-only`, see ADR 0157) — but it does own the *transaction boundary*, because a use case
 composes several repository calls that must commit atomically:
 
 ```rust

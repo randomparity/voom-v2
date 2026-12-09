@@ -65,21 +65,12 @@ repos:
         pass_filenames: false
         files: '^(scripts/check-paused-time-db.*\.sh|justfile)$'
 
-      - id: check-control-plane-sql-boundary
-        name: just check-control-plane-sql-boundary
-        entry: just check-control-plane-sql-boundary
+      - id: check-control-plane-sqlx-dev-only
+        name: just check-control-plane-sqlx-dev-only
+        entry: just check-control-plane-sqlx-dev-only
         language: system
         pass_filenames: false
-        files: "^(crates/voom-control-plane/src/.*\\.rs|\
-          scripts/check-control-plane-sql-boundary.*\\.sh|justfile)$"
-
-      - id: check-control-plane-sql-boundary-selftest
-        name: just check-control-plane-sql-boundary-selftest
-        entry: just check-control-plane-sql-boundary-selftest
-        language: system
-        pass_filenames: false
-        files: "^(crates/voom-control-plane/src/.*\\.rs|\
-          scripts/check-control-plane-sql-boundary.*\\.sh|justfile)$"
+        files: '^(crates/voom-control-plane/Cargo\.toml|Cargo\.(toml|lock)|justfile)$'
 
       - id: check-check-constraint-bypass
         name: just check-check-constraint-bypass
