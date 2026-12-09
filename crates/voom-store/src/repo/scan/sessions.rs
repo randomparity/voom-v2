@@ -390,7 +390,6 @@ impl SqliteScanSessionRepo {
                 input.observation_count
             )));
         }
-        ensure_new_locators_in_tx(tx, &input).await?;
         let next_sequence = session
             .next_sequence
             .checked_add(1)
@@ -1985,31 +1984,6 @@ fn invalid_batch_link(session_id: ScanSessionId, sequence: u64) -> VoomError {
     VoomError::database(format!(
         "scan session {session_id} batch {sequence} has invalid predecessor relationship"
     ))
-}
-
-async fn ensure_new_locators_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    input: &PreparedBatch,
-) -> Result<(), VoomError> {
-    for observation in &input.observations {
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM scan_observations WHERE scan_session_id = ? \
-             AND provider_relative_locator = ?)",
-        )
-        .bind(input.session_id)
-        .bind(observation.provider_relative_locator.as_str())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|error| VoomError::database_context("scan observation locator check", error))?;
-        if exists != 0 {
-            return Err(VoomError::Conflict(format!(
-                "scan session {} already contains provider-relative locator {}",
-                input.scan_session_id,
-                observation.provider_relative_locator.as_str()
-            )));
-        }
-    }
-    Ok(())
 }
 
 async fn insert_batch_in_tx(

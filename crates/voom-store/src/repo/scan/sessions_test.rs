@@ -1368,14 +1368,94 @@ async fn batch_locator_conflict_leaves_no_partial_ledger_row_when_the_caller_com
         .await
         .unwrap_err();
     assert!(matches!(error, VoomError::Conflict(_)));
-    assert!(error.to_string().contains("same.mkv"));
-    assert!(!error.to_string().contains("second-identity"));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "conflict: scan session {} already contains provider-relative locator same.mkv",
+            session.id
+        )
+    );
     tx.commit().await.unwrap();
-    let batch_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_observation_batches")
-        .fetch_one(&pool)
+    assert_session_unchanged_after_rejection(&pool, session.id, 1, 1).await;
+}
+
+async fn assert_session_unchanged_after_rejection(
+    pool: &sqlx::SqlitePool,
+    session_id: ScanSessionId,
+    expected_batches: i64,
+    expected_observations: i64,
+) {
+    let id = i64::try_from(session_id.0).unwrap();
+    let (next_sequence, batch_count, observation_count): (i64, i64, i64) = sqlx::query_as(
+        "SELECT next_sequence, batch_count, observation_count FROM scan_sessions WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (next_sequence, batch_count, observation_count),
+        (expected_batches, expected_batches, expected_observations)
+    );
+    let ledger_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_observation_batches")
+        .fetch_one(pool)
         .await
         .unwrap();
-    assert_eq!(batch_count, 1);
+    let observation_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_observations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(ledger_rows, expected_batches);
+    assert_eq!(observation_rows, expected_observations);
+}
+
+#[tokio::test]
+async fn existing_locator_conflict_rolls_back_earlier_rows_of_the_same_batch() {
+    let (pool, _tmp) = fresh_pool().await;
+    let root = seed_test_storage_root(&pool).await.unwrap();
+    seed_incarnation(&pool, "33333333333333333333333333333333").await;
+    let repo = SqliteScanSessionRepo::new(pool.clone());
+    let mut tx = pool.begin().await.unwrap();
+    let session = repo
+        .insert_requested_in_tx(&mut tx, new_session(root))
+        .await
+        .unwrap();
+    repo.start_in_tx(
+        &mut tx,
+        session.id,
+        "33333333333333333333333333333333".parse().unwrap(),
+        T0 + time::Duration::minutes(10),
+        T0,
+    )
+    .await
+    .unwrap();
+    repo.accepted_batch_in_tx(
+        &mut tx,
+        batch(session.id, 0, 'a', vec![observation("dup.mkv")]),
+    )
+    .await
+    .unwrap();
+    let error = repo
+        .accepted_batch_in_tx(
+            &mut tx,
+            batch(
+                session.id,
+                1,
+                'b',
+                vec![observation("fresh.mkv"), observation("dup.mkv")],
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "conflict: scan session {} already contains provider-relative locator dup.mkv",
+            session.id
+        )
+    );
+    tx.commit().await.unwrap();
+    assert_session_unchanged_after_rejection(&pool, session.id, 1, 1).await;
 }
 
 #[tokio::test]
