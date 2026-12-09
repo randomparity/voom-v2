@@ -6,8 +6,8 @@ This file supplements the repository-root `AGENTS.md` for `voom-control-plane`.
 
 - The control plane coordinates repository capabilities; it does not own production SQL.
   `sqlx` is a dev-dependency only; `just check-control-plane-sqlx-dev-only` fails if it
-  becomes a normal or build dependency, so production code cannot name it. Extend `voom-store` with the
-  smallest capability that expresses the use case.
+  becomes a normal or build dependency, so production code cannot name it.
+  Extend `voom-store` with the smallest capability that expresses the use case.
 - Preserve caller-owned transactions and fact ordering when composing repository operations.
   If existing behavior mutates durable state before appending an event, or appends evidence
   before unlocking dependencies, encode that order in focused failure-path tests.
