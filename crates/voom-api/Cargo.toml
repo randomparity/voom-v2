@@ -33,6 +33,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 voom-control-plane = { workspace = true }
 voom-core = { workspace = true }
+voom-store = { workspace = true }
 
 [dev-dependencies]
 hyper = { workspace = true }
