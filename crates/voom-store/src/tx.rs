@@ -210,7 +210,7 @@ async fn begin_detached(
     pool: &StorePool,
     context: &'static str,
 ) -> Result<StoreTx<'static>, VoomError> {
-    let pool: SqlitePool = pool.as_raw().clone();
+    let pool: SqlitePool = pool.raw_pool().clone();
     let (sender, receiver) = oneshot::channel();
 
     tokio::spawn(
@@ -295,7 +295,7 @@ pub async fn begin_write_first(
     pool: &StorePool,
     context: &'static str,
 ) -> Result<StoreTx<'static>, VoomError> {
-    pool.as_raw()
+    pool.raw_pool()
         .begin()
         .await
         .map(StoreTx)
@@ -317,7 +317,7 @@ pub async fn begin_read_only(
     pool: &StorePool,
     context: &'static str,
 ) -> Result<StoreTx<'static>, VoomError> {
-    pool.as_raw()
+    pool.raw_pool()
         .begin()
         .await
         .map(StoreTx)

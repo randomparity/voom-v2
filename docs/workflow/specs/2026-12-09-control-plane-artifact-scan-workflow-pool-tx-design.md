@@ -22,11 +22,15 @@ In:
 - Test helpers in both `_test.rs` files wrap the pool or transaction in a `StoreConn`.
 - `HealthPlane` (`health.rs`, the last non-test `sqlx` import, handed to #1047 by #1046) holds a
   `StorePool`; `from_pool` takes one and `voom-api` callers pass `.into()`.
+- `probe_schema` and `resolve_file_locations` take `&StorePool` (the former delegates to a
+  crate-private raw variant that `init` and in-crate tests use); `StorePool::as_raw` is gated to
+  `cfg(any(test, feature = "test"))` with a `pub(crate)` `raw_pool` for the store itself. The
+  control-plane callers (`lib.rs`, `health.rs`, `tool_preflight.rs`) drop `as_raw`.
 
-Out (owners): `resolve_file_locations` stays generic, called with `StorePool::as_raw` by
-`cases/policy/tool_preflight.rs` (#1019/#1028); `StorePool::as_raw`, `wrap`, `From<SqlitePool>`,
-`StoreTx` `Deref`/`into_raw`, `StoreTxError::as_raw` (#1019); dropping the `sqlx` dependency
-(#1019); any SQL, lock-mode, transaction-boundary or error-classification change (none).
+Out (owners): `StorePool::wrap` and `From<SqlitePool>` (non-test callers: repositories, `connect`;
+#1019/#1028); `StoreTx` `Deref`/`into_raw`, `StoreTxError::as_raw` (non-test callers remain;
+#1019); dropping the `sqlx` dependency (#1019); any SQL, lock-mode, transaction-boundary or
+error-classification change (none).
 
 Ownership: no policy moves; the resolvers stay in `voom-store`. Obsolete path removed: the
 non-test raw accessors on `StoreConn`, kept as test-only helpers; ADR 0157 still holds.
@@ -39,12 +43,12 @@ non-test raw accessors on `StoreConn`, kept as test-only helpers; ADR 0157 still
    transaction.
 3. Accepted: the three resolvers are a public `voom-store` signature change; the only external
    callers are in this workspace (pre-release, no published consumers).
-4. Covered elsewhere: remaining `StorePool::as_raw` reads (#1019, #1028).
+4. Covered elsewhere: remaining raw conversions listed under Out (#1019, #1028).
 
 ## Success
 
 1. `rg -n 'sqlx|SqlitePool|SqliteConnection|as_raw' crates/voom-control-plane/src/{artifact,scan,workflow} -g '!*_test.rs'` has no match; elsewhere in the crate only error-message strings name `sqlx`.
-2. `StoreConn::from_raw` and `as_raw_mut` do not exist without `test` or `cfg(test)`.
+2. `StoreConn::from_raw`, `as_raw_mut` and `StorePool::as_raw` do not exist without `test` or `cfg(test)`.
 3. The existing resolver tests (store and control-plane) pass unchanged in assertions,
    including resolution inside a caller transaction.
 4. `just ci` is green.

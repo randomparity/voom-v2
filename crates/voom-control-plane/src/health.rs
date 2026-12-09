@@ -63,7 +63,7 @@ impl HealthPlane {
 }
 
 async fn health_from_pool(pool: &StorePool) -> Result<HealthSnapshot, VoomError> {
-    let schema = probe_schema(pool.as_raw()).await?;
+    let schema = probe_schema(pool).await?;
     Ok(match schema {
         SchemaState::Uninitialized => HealthSnapshot::Uninitialized,
         SchemaState::Partial { applied, expected } => HealthSnapshot::Partial { applied, expected },

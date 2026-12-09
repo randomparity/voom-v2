@@ -4,10 +4,10 @@
 //! against persisted storage state. It proves one common configured owner for
 //! a ticket's declared artifact access using stable IDs and epochs only.
 
-use sqlx::{Executor, Row, Sqlite};
+use sqlx::Row;
 use voom_core::ids::{ArtifactHandleId, FileLocationId, StorageRootId};
 
-use crate::StoreConn;
+use crate::{StoreConn, StorePool};
 
 /// Result of resolving a ticket's artifact access declaration.
 ///
@@ -272,13 +272,10 @@ pub async fn resolve_file_location(
 /// [`resolve_file_location`] for many `(location, declared root)` pairs in one
 /// statement. The outer error is a database failure; each element carries its
 /// own pair's resolution, in request order.
-pub async fn resolve_file_locations<'e, E>(
-    executor: E,
+pub async fn resolve_file_locations(
+    pool: &StorePool,
     requests: &[(FileLocationId, StorageRootId)],
-) -> Result<Vec<Result<ResolvedLocation, AccessResolutionError>>, AccessResolutionError>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
+) -> Result<Vec<Result<ResolvedLocation, AccessResolutionError>>, AccessResolutionError> {
     if requests.is_empty() {
         return Ok(Vec::new());
     }
@@ -297,7 +294,7 @@ where
         "{RESOLVE_LOCATION_SELECT} WHERE fl.id IN (SELECT value FROM json_each(?1))"
     ))
     .bind(ids)
-    .fetch_all(executor)
+    .fetch_all(pool.raw_pool())
     .await?;
     let mut by_id = std::collections::HashMap::with_capacity(rows.len());
     for row in &rows {

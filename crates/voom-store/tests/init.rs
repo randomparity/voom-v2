@@ -5,7 +5,7 @@
 )]
 
 use voom_store::test_support::sqlite_url_for;
-use voom_store::{SchemaState, connect, expected_migrations, init, probe_schema};
+use voom_store::{SchemaState, StorePool, connect, expected_migrations, init, probe_schema};
 use voom_test_support::TempDatabase;
 
 // Integration tests use the disk-backed public `init(url)` exclusively.
@@ -21,7 +21,7 @@ async fn init_on_disk_creates_schema_meta() {
     assert!(!report.already_initialized);
 
     let pool = connect(&url).await.unwrap();
-    let state = probe_schema(&pool).await.unwrap();
+    let state = probe_schema(&StorePool::wrap(&pool)).await.unwrap();
     let SchemaState::Current {
         migration_count, ..
     } = state
@@ -136,7 +136,9 @@ async fn concurrent_init_on_same_disk_db_is_safe() {
 
     // Final state: exactly one migration applied, Current.
     let pool = voom_store::connect(&url).await.unwrap();
-    let state = voom_store::probe_schema(&pool).await.unwrap();
+    let state = voom_store::probe_schema(&StorePool::wrap(&pool))
+        .await
+        .unwrap();
     match state {
         voom_store::SchemaState::Current {
             migration_count, ..
@@ -194,7 +196,9 @@ async fn concurrent_init_stress() {
 
         // Final state: exactly one migration row.
         let pool = voom_store::connect(&url).await.unwrap();
-        let state = voom_store::probe_schema(&pool).await.unwrap();
+        let state = voom_store::probe_schema(&StorePool::wrap(&pool))
+            .await
+            .unwrap();
         match state {
             voom_store::SchemaState::Current {
                 migration_count, ..

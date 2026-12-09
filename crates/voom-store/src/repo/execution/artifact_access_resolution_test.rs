@@ -402,11 +402,18 @@ async fn test_resolve_file_locations_matches_each_single_resolution_in_request_o
         ),
     ];
 
-    let batched = resolve_file_locations(&pool, &requests).await.unwrap();
+    let batched = resolve_file_locations(&crate::StorePool::wrap(&pool), &requests)
+        .await
+        .unwrap();
 
     assert_eq!(batched.len(), requests.len());
     for ((id, root), batched) in requests.iter().zip(batched) {
         assert_eq!(batched, resolve_file_location(&pool, *id, *root).await);
     }
-    assert!(resolve_file_locations(&pool, &[]).await.unwrap().is_empty());
+    assert!(
+        resolve_file_locations(&crate::StorePool::wrap(&pool), &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

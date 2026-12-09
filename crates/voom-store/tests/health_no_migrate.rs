@@ -3,7 +3,7 @@
     reason = "integration tests favor unwrap over plumbing Result<()> through every assertion"
 )]
 
-use voom_store::{SchemaState, connect, probe_schema};
+use voom_store::{SchemaState, StorePool, connect, probe_schema};
 
 /// `connect()` and `probe_schema()` must NEVER create the migration tracking
 /// table. This is the contract that makes `voom health` safe to run against
@@ -12,13 +12,13 @@ use voom_store::{SchemaState, connect, probe_schema};
 async fn connect_then_probe_leaves_db_uninitialized() {
     let pool = connect("sqlite::memory:").await.unwrap();
     assert_eq!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema(&StorePool::wrap(&pool)).await.unwrap(),
         SchemaState::Uninitialized
     );
 
     // Re-probe; still uninitialized.
     assert_eq!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema(&StorePool::wrap(&pool)).await.unwrap(),
         SchemaState::Uninitialized
     );
 
