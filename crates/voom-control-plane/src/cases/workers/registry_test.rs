@@ -9,7 +9,7 @@ use voom_core::{
     Clock, ErrorCode, WorkerKind, clock_test_support::ManualClock, rng_test_support::FrozenRng,
 };
 use voom_events::{Event, EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::nodes::{NodeKind, NodeStatus};
 
 use crate::cases::cp;

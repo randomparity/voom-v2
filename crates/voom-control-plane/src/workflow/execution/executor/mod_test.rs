@@ -23,7 +23,7 @@ use voom_store::repo::execution::leases::NewLease;
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 use voom_store::repo::execution::workers::{NewCapability, NewGrant};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileAssetRepo, FileVersionRepo, IngestOutcome, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, NewFileVersion, ProducedBy,
 };
 use voom_worker_protocol::{
     ClientHandle, DispatchStream, HandshakeResponse, NdjsonReader, OperationKind, OperationRequest,
@@ -2163,7 +2163,7 @@ async fn failed_undecodable_ticket_of_another_class_is_internal() {
     let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
         .await
         .unwrap();
-    voom_store::repo::audit::events::EventRepo::append_in_tx(
+    voom_store::repo::audit::events::SqliteEventRepo::append_in_tx(
         &fixture.cp.events,
         &mut tx,
         voom_events::EventEnvelope {

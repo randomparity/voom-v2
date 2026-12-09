@@ -6,7 +6,7 @@ use voom_events::{Event, SubjectType};
 use voom_plan::planner::remux::is_cover_art;
 use voom_policy::{MediaSnapshotInput, TargetRef};
 use voom_store::StoreTx;
-use voom_store::repo::media::identity::{MediaSnapshot, MediaSnapshotRepo, NewMediaSnapshot};
+use voom_store::repo::media::identity::{MediaSnapshot, NewMediaSnapshot};
 
 use crate::ControlPlane;
 use crate::cases::append_event;

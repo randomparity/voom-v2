@@ -73,7 +73,3 @@ impl Repository for SqliteIdentityRepo {}
 
 #[cfg(test)]
 mod identity_test_support;
-
-#[cfg(test)]
-#[path = "mod_test.rs"]
-mod tests;

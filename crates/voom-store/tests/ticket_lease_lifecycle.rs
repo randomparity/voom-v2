@@ -5,7 +5,7 @@
 
 //! Drives the §7.5 worked example through the `ControlPlane` use cases
 //! added in Task 14. Every state transition is composed by the use case
-//! (repo `_in_tx` write + matching `EventRepo::append_in_tx` in one tx),
+//! (repo `_in_tx` write + matching `SqliteEventRepo::append_in_tx` in one tx),
 //! so the test only asserts on the resulting ticket state and event-row
 //! counts — it never appends events itself.
 
@@ -21,7 +21,7 @@ use voom_control_plane::workers::RegisterWorkerInput;
 use voom_core::rng_test_support::FrozenRng;
 use voom_core::{FailureClass, SystemClock, TicketOperation, WorkerKind};
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::leases::NewLease;
 use voom_store::repo::execution::tickets::{NewTicket, TicketState};
 use voom_store::test_support::{T0, record_worker_eligibility};

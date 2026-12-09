@@ -1,5 +1,5 @@
 //! Asset use-lease use cases (M3 Phase 1). Each method composes a
-//! `SqliteUseLeaseRepo` `_in_tx` write with `EventRepo::append_in_tx` inside
+//! `SqliteUseLeaseRepo` `_in_tx` write with `SqliteEventRepo::append_in_tx` inside
 //! the same transaction so the row write and its event row are atomic.
 //!
 //! `heartbeat_use_lease` is the single exception: per sprint-1 design

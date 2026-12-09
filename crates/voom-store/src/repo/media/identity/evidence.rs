@@ -1,10 +1,8 @@
-use super::super::Repository;
 use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
 use super::{IdentityEvidenceTarget, SqliteIdentityRepo};
 use crate::StoreTx;
-use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -59,65 +57,10 @@ pub struct AcceptedPin {
     pub policy_version_id: Option<PolicyVersionId>,
 }
 
-#[async_trait]
-pub trait IdentityEvidenceRepo: Repository {
-    async fn record_identity_evidence_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn record_identity_evidence_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
-        input: NewIdentityEvidence,
-    ) -> Result<IdentityEvidence, VoomError>;
-    async fn get_identity_evidence(
-        &self,
-        id: EvidenceId,
-    ) -> Result<Option<IdentityEvidence>, VoomError>;
-    /// In-tx getter — see `get_file_version_in_tx` for rationale.
-    async fn get_identity_evidence_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: EvidenceId,
-    ) -> Result<Option<IdentityEvidence>, VoomError>;
-    /// In-tx list — required by case handlers that need to enumerate
-    /// rows the same transaction just wrote (e.g.
-    /// `record_discovered_file` or `reconcile_rename` emitting
-    /// evidence events).
-    async fn list_identity_evidence_by_target_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        target_type: IdentityEvidenceTarget,
-        target_id: u64,
-    ) -> Result<Vec<IdentityEvidence>, VoomError>;
-    async fn list_identity_evidence_by_target(
-        &self,
-        target_type: IdentityEvidenceTarget,
-        target_id: u64,
-    ) -> Result<Vec<IdentityEvidence>, VoomError>;
-    async fn list_live_identity_evidence_by_target(
-        &self,
-        target_type: IdentityEvidenceTarget,
-        target_id: u64,
-    ) -> Result<Vec<IdentityEvidence>, VoomError>;
-    async fn accept_identity_evidence_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: EvidenceId,
-        actor: Option<String>,
-        accepted_at: OffsetDateTime,
-        pinned: AcceptedPin,
-    ) -> Result<IdentityEvidence, VoomError>;
-    async fn supersede_identity_evidence_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        old_id: EvidenceId,
-        new_input: NewIdentityEvidence,
-        superseded_at: OffsetDateTime,
-    ) -> Result<IdentityEvidence, VoomError>;
-}
-
-#[async_trait]
-impl IdentityEvidenceRepo for SqliteIdentityRepo {
-    async fn record_identity_evidence_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         input: NewIdentityEvidence,
     ) -> Result<IdentityEvidence, VoomError> {
         let id = insert_identity_evidence(tx, &input).await?;
@@ -126,7 +69,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn get_identity_evidence(
+    pub async fn get_identity_evidence(
         &self,
         id: EvidenceId,
     ) -> Result<Option<IdentityEvidence>, VoomError> {
@@ -141,17 +84,22 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
         row.as_ref().map(row_to_identity_evidence).transpose()
     }
 
-    async fn get_identity_evidence_in_tx<'tx>(
+    /// In-tx getter — see `get_file_version_in_tx` for rationale.
+    pub async fn get_identity_evidence_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: EvidenceId,
     ) -> Result<Option<IdentityEvidence>, VoomError> {
         get_identity_evidence_in_tx(tx, id).await
     }
 
-    async fn list_identity_evidence_by_target_in_tx<'tx>(
+    /// In-tx list — required by case handlers that need to enumerate
+    /// rows the same transaction just wrote (e.g.
+    /// `record_discovered_file` or `reconcile_rename` emitting
+    /// evidence events).
+    pub async fn list_identity_evidence_by_target_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         target_type: IdentityEvidenceTarget,
         target_id: u64,
     ) -> Result<Vec<IdentityEvidence>, VoomError> {
@@ -173,7 +121,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_identity_evidence).collect()
     }
 
-    async fn list_identity_evidence_by_target(
+    pub async fn list_identity_evidence_by_target(
         &self,
         target_type: IdentityEvidenceTarget,
         target_id: u64,
@@ -196,7 +144,7 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_identity_evidence).collect()
     }
 
-    async fn list_live_identity_evidence_by_target(
+    pub async fn list_live_identity_evidence_by_target(
         &self,
         target_type: IdentityEvidenceTarget,
         target_id: u64,
@@ -220,9 +168,9 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_identity_evidence).collect()
     }
 
-    async fn accept_identity_evidence_in_tx<'tx>(
+    pub async fn accept_identity_evidence_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: EvidenceId,
         actor: Option<String>,
         accepted_at: OffsetDateTime,
@@ -284,9 +232,9 @@ impl IdentityEvidenceRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn supersede_identity_evidence_in_tx<'tx>(
+    pub async fn supersede_identity_evidence_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         old_id: EvidenceId,
         new_input: NewIdentityEvidence,
         superseded_at: OffsetDateTime,

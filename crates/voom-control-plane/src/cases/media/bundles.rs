@@ -14,9 +14,7 @@ use voom_events::{Event, SubjectType};
 use voom_store::repo::media::bundles::{
     AssetBundle, BundleMember, BundleMemberRole, NewAssetBundle, NewBundleMember,
 };
-use voom_store::repo::media::identity::{
-    FileVersionRepo, MediaVariantRepo, MediaWorkKind, MediaWorkRepo, NewMediaVariant, NewMediaWork,
-};
+use voom_store::repo::media::identity::{MediaWorkKind, NewMediaVariant, NewMediaWork};
 
 use crate::ControlPlane;
 

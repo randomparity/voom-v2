@@ -5,8 +5,7 @@ use crate::repo::media::artifacts::tests::{
     pool, sample_new_handle, source_asset_id, source_version_and_location, verification_worker,
 };
 use crate::repo::media::identity::{
-    FileLocationRepo, FileVersionRepo, NewFileLocation, NewFileVersion, ProducedBy,
-    SqliteIdentityRepo,
+    NewFileLocation, NewFileVersion, ProducedBy, SqliteIdentityRepo,
 };
 use crate::test_support::with_check_constraints_disabled;
 use serde_json::json;

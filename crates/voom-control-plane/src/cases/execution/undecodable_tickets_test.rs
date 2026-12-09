@@ -4,7 +4,7 @@ use time::Duration as TDuration;
 use voom_core::{OperationKind, TicketOperation, WorkerId, WorkerKind};
 use voom_events::payload::{TicketFailedRetriablePayload, TicketFailedTerminalPayload};
 use voom_events::{EventEnvelope, EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::jobs::NewJob;
 use voom_store::repo::execution::leases::NewLease;
 use voom_store::repo::execution::tickets::NewTicket;

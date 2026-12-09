@@ -20,9 +20,7 @@ use voom_store::repo::execution::workflow_summaries::{
 use voom_store::repo::media::artifacts::{
     ArtifactCommitState, ArtifactVerificationStatus, CommittedTicketEvidence,
 };
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::MediaSnapshot;
 use voom_worker_protocol::{MediaDispatch, decode_media_dispatch};
 
 use crate::ControlPlane;

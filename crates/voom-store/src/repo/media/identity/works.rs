@@ -1,10 +1,8 @@
-use super::super::Repository;
 use super::super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
 use super::{MediaWorkKind, SqliteIdentityRepo};
 use crate::StorePool;
 use crate::StoreTx;
 use crate::tx::begin_write_first;
-use async_trait::async_trait;
 use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{MediaVariantId, MediaWorkId, VoomError};
@@ -45,56 +43,10 @@ pub struct MediaVariant {
     pub epoch: u64,
 }
 
-#[async_trait]
-pub trait MediaWorkRepo: Repository {
-    async fn create_media_work_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn create_media_work_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
-        input: NewMediaWork,
-    ) -> Result<MediaWork, VoomError>;
-    async fn create_media_work(&self, input: NewMediaWork) -> Result<MediaWork, VoomError>;
-    async fn get_media_work(&self, id: MediaWorkId) -> Result<Option<MediaWork>, VoomError>;
-    async fn list_media_works(&self, limit: u32) -> Result<Vec<MediaWork>, VoomError>;
-    async fn update_media_work_provisional_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: MediaWorkId,
-        provisional: bool,
-        expected_epoch: u64,
-    ) -> Result<MediaWork, VoomError>;
-}
-
-#[async_trait]
-pub trait MediaVariantRepo: Repository {
-    async fn create_media_variant_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        input: NewMediaVariant,
-    ) -> Result<MediaVariant, VoomError>;
-    async fn create_media_variant(&self, input: NewMediaVariant)
-    -> Result<MediaVariant, VoomError>;
-    async fn get_media_variant(
-        &self,
-        id: MediaVariantId,
-    ) -> Result<Option<MediaVariant>, VoomError>;
-    async fn list_media_variants(
-        &self,
-        media_work_id: MediaWorkId,
-    ) -> Result<Vec<MediaVariant>, VoomError>;
-    async fn update_media_variant_provisional_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: MediaVariantId,
-        provisional: bool,
-        expected_epoch: u64,
-    ) -> Result<MediaVariant, VoomError>;
-}
-
-#[async_trait]
-impl MediaWorkRepo for SqliteIdentityRepo {
-    async fn create_media_work_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         input: NewMediaWork,
     ) -> Result<MediaWork, VoomError> {
         let ts = iso8601(input.created_at)?;
@@ -118,7 +70,7 @@ impl MediaWorkRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn create_media_work(&self, input: NewMediaWork) -> Result<MediaWork, VoomError> {
+    pub async fn create_media_work(&self, input: NewMediaWork) -> Result<MediaWork, VoomError> {
         let mut tx =
             begin_write_first(&StorePool::wrap(&self.pool), "identity: create_media_work").await?;
         let out = self.create_media_work_in_tx(&mut tx, input).await?;
@@ -128,7 +80,7 @@ impl MediaWorkRepo for SqliteIdentityRepo {
         Ok(out)
     }
 
-    async fn get_media_work(&self, id: MediaWorkId) -> Result<Option<MediaWork>, VoomError> {
+    pub async fn get_media_work(&self, id: MediaWorkId) -> Result<Option<MediaWork>, VoomError> {
         let row = sqlx::query(SELECT_MEDIA_WORK_COLS)
             .bind(i64_from_u64(
                 id.0,
@@ -140,21 +92,9 @@ impl MediaWorkRepo for SqliteIdentityRepo {
         row.as_ref().map(row_to_media_work).transpose()
     }
 
-    async fn list_media_works(&self, limit: u32) -> Result<Vec<MediaWork>, VoomError> {
-        let rows = sqlx::query(
-            "SELECT id, kind, display_title, provisional, created_at, epoch \
-             FROM media_works ORDER BY id ASC LIMIT ?",
-        )
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("media_works list", e))?;
-        rows.iter().map(row_to_media_work).collect()
-    }
-
-    async fn update_media_work_provisional_in_tx<'tx>(
+    pub async fn update_media_work_provisional_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: MediaWorkId,
         provisional: bool,
         expected_epoch: u64,
@@ -186,11 +126,10 @@ impl MediaWorkRepo for SqliteIdentityRepo {
     }
 }
 
-#[async_trait]
-impl MediaVariantRepo for SqliteIdentityRepo {
-    async fn create_media_variant_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn create_media_variant_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         input: NewMediaVariant,
     ) -> Result<MediaVariant, VoomError> {
         let ts = iso8601(input.created_at)?;
@@ -217,7 +156,7 @@ impl MediaVariantRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn create_media_variant(
+    pub async fn create_media_variant(
         &self,
         input: NewMediaVariant,
     ) -> Result<MediaVariant, VoomError> {
@@ -233,7 +172,7 @@ impl MediaVariantRepo for SqliteIdentityRepo {
         Ok(out)
     }
 
-    async fn get_media_variant(
+    pub async fn get_media_variant(
         &self,
         id: MediaVariantId,
     ) -> Result<Option<MediaVariant>, VoomError> {
@@ -248,27 +187,9 @@ impl MediaVariantRepo for SqliteIdentityRepo {
         row.as_ref().map(row_to_media_variant).transpose()
     }
 
-    async fn list_media_variants(
+    pub async fn update_media_variant_provisional_in_tx(
         &self,
-        media_work_id: MediaWorkId,
-    ) -> Result<Vec<MediaVariant>, VoomError> {
-        let rows = sqlx::query(
-            "SELECT id, media_work_id, label, provisional, created_at, epoch \
-             FROM media_variants WHERE media_work_id = ? ORDER BY id ASC",
-        )
-        .bind(i64_from_u64(
-            media_work_id.0,
-            concat!(module_path!(), ": ", stringify!(media_work_id.0)),
-        )?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("media_variants list", e))?;
-        rows.iter().map(row_to_media_variant).collect()
-    }
-
-    async fn update_media_variant_provisional_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: MediaVariantId,
         provisional: bool,
         expected_epoch: u64,

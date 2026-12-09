@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::*;
 use crate::pool::connect;
-use crate::repo::audit::events::{EventFilter, EventRepo, Page, SqliteEventRepo};
+use crate::repo::audit::events::{EventFilter, Page, SqliteEventRepo};
 use crate::schema::{expected_migrations, probe_schema_raw};
 use sqlx::Connection;
 use sqlx::migrate::{Migrate, Migration, MigrationType, Migrator};

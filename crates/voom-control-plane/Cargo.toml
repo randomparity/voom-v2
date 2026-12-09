@@ -15,7 +15,7 @@ workspace = true
 # voom-store integration suite can drive state changes that don't have a
 # dedicated case handler (e.g. ticket_dependencies setup). Never enable in
 # production binaries — those callers must go through the case-handler
-# layer so every durable state change pairs with EventRepo::append_in_tx.
+# layer so every durable state change pairs with SqliteEventRepo::append_in_tx.
 test = ["voom-store/test"]
 
 [dependencies]

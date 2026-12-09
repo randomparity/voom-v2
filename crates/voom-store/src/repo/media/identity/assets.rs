@@ -1,10 +1,8 @@
-use super::super::Repository;
 use super::super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
 use super::{MediaSnapshot, ProducedBy, SqliteIdentityRepo, row_to_active_snapshot};
 use crate::StorePool;
 use crate::StoreTx;
 use crate::tx::{begin_read_then_write, begin_write_first};
-use async_trait::async_trait;
 use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{FileAssetId, FileVersionId, VoomError};
@@ -40,81 +38,10 @@ pub struct FileVersion {
     pub epoch: u64,
 }
 
-#[async_trait]
-pub trait FileAssetRepo: Repository {
-    // Creation is implicit in record_discovered_file; this
-    // is the explicit handle for the rare case where a caller wants to seed
-    // an asset directly, e.g. tests).
-    async fn create_file_asset_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn create_file_asset_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
-        created_at: OffsetDateTime,
-    ) -> Result<FileAsset, VoomError>;
-    async fn create_file_asset(&self, created_at: OffsetDateTime) -> Result<FileAsset, VoomError>;
-    async fn get_file_asset(&self, id: FileAssetId) -> Result<Option<FileAsset>, VoomError>;
-    async fn retire_file_asset_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: FileAssetId,
-        retired_at: OffsetDateTime,
-        expected_epoch: u64,
-    ) -> Result<FileAsset, VoomError>;
-}
-
-#[async_trait]
-pub trait FileVersionRepo: Repository {
-    async fn create_file_version_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        input: NewFileVersion,
-    ) -> Result<FileVersion, VoomError>;
-    async fn create_file_version(&self, input: NewFileVersion) -> Result<FileVersion, VoomError>;
-    async fn get_file_version(&self, id: FileVersionId) -> Result<Option<FileVersion>, VoomError>;
-    /// In-tx getter for `file_versions` — required by case-handler
-    /// composition so reads inside a transaction see writes the same
-    /// transaction made (sqlx-on-SQLite isolates pool reads from an
-    /// open tx).
-    async fn get_file_version_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: FileVersionId,
-    ) -> Result<Option<FileVersion>, VoomError>;
-    async fn list_file_versions_by_asset(
-        &self,
-        asset_id: FileAssetId,
-    ) -> Result<Vec<FileVersion>, VoomError>;
-    /// Read the greatest live version id for one file asset and the greatest
-    /// snapshot id belonging to that exact version in one database statement.
-    async fn get_active_version_with_snapshot(
-        &self,
-        asset_id: FileAssetId,
-    ) -> Result<Option<(FileVersion, MediaSnapshot)>, VoomError>;
-    /// Require each expected version to remain the greatest live version for
-    /// its file asset inside the caller's transaction.
-    async fn require_active_file_versions_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        expected: &[(FileAssetId, FileVersionId)],
-    ) -> Result<(), VoomError>;
-    /// List every live (non-retired) `file_versions` row in id order.
-    ///
-    /// Anchors whole-library operations that have no durable scan id:
-    /// the live file-versions are the set of "currently-scanned" files.
-    async fn list_live_file_versions(&self) -> Result<Vec<FileVersion>, VoomError>;
-    async fn retire_file_version_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
-        id: FileVersionId,
-        retired_at: OffsetDateTime,
-        expected_epoch: u64,
-    ) -> Result<FileVersion, VoomError>;
-}
-
-#[async_trait]
-impl FileAssetRepo for SqliteIdentityRepo {
-    async fn create_file_asset_in_tx<'tx>(
-        &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         created_at: OffsetDateTime,
     ) -> Result<FileAsset, VoomError> {
         let ts = iso8601(created_at)?;
@@ -132,7 +59,10 @@ impl FileAssetRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn create_file_asset(&self, created_at: OffsetDateTime) -> Result<FileAsset, VoomError> {
+    pub async fn create_file_asset(
+        &self,
+        created_at: OffsetDateTime,
+    ) -> Result<FileAsset, VoomError> {
         let mut tx =
             begin_write_first(&StorePool::wrap(&self.pool), "identity: create_file_asset").await?;
         let out = self.create_file_asset_in_tx(&mut tx, created_at).await?;
@@ -142,21 +72,9 @@ impl FileAssetRepo for SqliteIdentityRepo {
         Ok(out)
     }
 
-    async fn get_file_asset(&self, id: FileAssetId) -> Result<Option<FileAsset>, VoomError> {
-        let row = sqlx::query(SELECT_FILE_ASSET_COLS)
-            .bind(i64_from_u64(
-                id.0,
-                concat!(module_path!(), ": ", stringify!(id.0)),
-            )?)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| VoomError::database_context("file_assets get", e))?;
-        row.as_ref().map(row_to_file_asset).transpose()
-    }
-
-    async fn retire_file_asset_in_tx<'tx>(
+    pub async fn retire_file_asset_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: FileAssetId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,
@@ -189,11 +107,10 @@ impl FileAssetRepo for SqliteIdentityRepo {
     }
 }
 
-#[async_trait]
-impl FileVersionRepo for SqliteIdentityRepo {
-    async fn create_file_version_in_tx<'tx>(
+impl SqliteIdentityRepo {
+    pub async fn create_file_version_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         input: NewFileVersion,
     ) -> Result<FileVersion, VoomError> {
         // Repo-side lineage check: non-(ingest|external_observed) producers
@@ -267,7 +184,10 @@ impl FileVersionRepo for SqliteIdentityRepo {
         })
     }
 
-    async fn create_file_version(&self, input: NewFileVersion) -> Result<FileVersion, VoomError> {
+    pub async fn create_file_version(
+        &self,
+        input: NewFileVersion,
+    ) -> Result<FileVersion, VoomError> {
         let mut tx = begin_read_then_write(
             &StorePool::wrap(&self.pool),
             "identity: create_file_version",
@@ -280,7 +200,10 @@ impl FileVersionRepo for SqliteIdentityRepo {
         Ok(out)
     }
 
-    async fn get_file_version(&self, id: FileVersionId) -> Result<Option<FileVersion>, VoomError> {
+    pub async fn get_file_version(
+        &self,
+        id: FileVersionId,
+    ) -> Result<Option<FileVersion>, VoomError> {
         let row = sqlx::query(SELECT_FILE_VERSION_COLS)
             .bind(i64_from_u64(
                 id.0,
@@ -292,15 +215,19 @@ impl FileVersionRepo for SqliteIdentityRepo {
         row.as_ref().map(row_to_file_version).transpose()
     }
 
-    async fn get_file_version_in_tx<'tx>(
+    /// In-tx getter for `file_versions` — required by case-handler
+    /// composition so reads inside a transaction see writes the same
+    /// transaction made (sqlx-on-SQLite isolates pool reads from an
+    /// open tx).
+    pub async fn get_file_version_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: FileVersionId,
     ) -> Result<Option<FileVersion>, VoomError> {
         get_file_version_in_tx(tx, id).await
     }
 
-    async fn list_file_versions_by_asset(
+    pub async fn list_file_versions_by_asset(
         &self,
         asset_id: FileAssetId,
     ) -> Result<Vec<FileVersion>, VoomError> {
@@ -319,7 +246,9 @@ impl FileVersionRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_file_version).collect()
     }
 
-    async fn get_active_version_with_snapshot(
+    /// Read the greatest live version id for one file asset and the greatest
+    /// snapshot id belonging to that exact version in one database statement.
+    pub async fn get_active_version_with_snapshot(
         &self,
         asset_id: FileAssetId,
     ) -> Result<Option<(FileVersion, MediaSnapshot)>, VoomError> {
@@ -352,9 +281,11 @@ impl FileVersionRepo for SqliteIdentityRepo {
             .transpose()
     }
 
-    async fn require_active_file_versions_in_tx<'tx>(
+    /// Require each expected version to remain the greatest live version for
+    /// its file asset inside the caller's transaction.
+    pub async fn require_active_file_versions_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         expected: &[(FileAssetId, FileVersionId)],
     ) -> Result<(), VoomError> {
         for &(asset_id, expected_version_id) in expected {
@@ -392,7 +323,11 @@ impl FileVersionRepo for SqliteIdentityRepo {
         Ok(())
     }
 
-    async fn list_live_file_versions(&self) -> Result<Vec<FileVersion>, VoomError> {
+    /// List every live (non-retired) `file_versions` row in id order.
+    ///
+    /// Anchors whole-library operations that have no durable scan id:
+    /// the live file-versions are the set of "currently-scanned" files.
+    pub async fn list_live_file_versions(&self) -> Result<Vec<FileVersion>, VoomError> {
         let rows = sqlx::query(
             "SELECT id, file_asset_id, content_hash, size_bytes, produced_by, \
                     produced_from_version_id, created_at, retired_at, epoch \
@@ -404,9 +339,9 @@ impl FileVersionRepo for SqliteIdentityRepo {
         rows.iter().map(row_to_file_version).collect()
     }
 
-    async fn retire_file_version_in_tx<'tx>(
+    pub async fn retire_file_version_in_tx(
         &self,
-        tx: &mut StoreTx<'tx>,
+        tx: &mut StoreTx<'_>,
         id: FileVersionId,
         retired_at: OffsetDateTime,
         expected_epoch: u64,

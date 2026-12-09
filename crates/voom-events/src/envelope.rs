@@ -1,6 +1,6 @@
 //! `EventEnvelope` — the row shape stored in the `events` table.
 //!
-//! The envelope is never serialized as a whole — `EventRepo::append_in_tx`
+//! The envelope is never serialized as a whole — `SqliteEventRepo::append_in_tx`
 //! writes each field to its own column (`kind`, `subject_type`,
 //! `subject_id`, `trace_id`, `occurred_at`, and the serialized `payload`
 //! `Event`). The `kind` column value is derived from `payload.kind()`

@@ -15,9 +15,7 @@ use voom_core::{
 use voom_policy::{PolicyInputSetDraft, TargetRef};
 use voom_store::repo::execution::workflow_summaries::FilePhaseSummary;
 use voom_store::repo::media::artifacts::CommitPlacementState;
-use voom_store::repo::media::identity::{
-    FileLocation, FileLocationAddress, FileLocationRepo, FileVersionRepo,
-};
+use voom_store::repo::media::identity::{FileLocation, FileLocationAddress};
 
 use crate::ControlPlane;
 use crate::artifact::fs::{

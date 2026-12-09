@@ -9,7 +9,7 @@ use voom_core::{
     ArtifactHandleId, ErrorCode, FailureClass, FileVersionId, WorkerId, rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::artifacts::{ArtifactVerificationStatus, NewArtifactLocation};
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_worker_protocol::{

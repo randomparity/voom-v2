@@ -22,10 +22,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::repo::media::bundles::{BundleMemberRole, NewBundleMember};
-use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IdentityEvidenceRepo, IngestOutcome,
-    IngestRepo, NewMediaSnapshot,
-};
+use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome, NewMediaSnapshot};
 use voom_store::repo::media::scan_facts::{
     find_live_hardlink_location_in_tx, find_live_scanned_address_in_tx, record_scan_fact_in_tx,
 };

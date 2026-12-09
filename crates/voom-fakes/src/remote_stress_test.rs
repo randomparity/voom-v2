@@ -10,7 +10,7 @@ use voom_control_plane::workers::RegisterNodeInput;
 use voom_control_plane::{ControlPlane, HealthPlane};
 use voom_core::clock_test_support::ManualClock;
 use voom_core::{Clock, OperationKind, TicketId, TicketOperation};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page, SqliteEventRepo};
+use voom_store::repo::audit::events::{EventFilter, Page, SqliteEventRepo};
 use voom_store::repo::execution::leases::{Lease, LeaseFilter, LeaseState, SqliteLeaseRepo};
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::repo::execution::scheduler_node_limits::SqliteSchedulerNodeLimitRepo;

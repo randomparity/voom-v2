@@ -18,8 +18,7 @@ use voom_store::repo::execution::workflow_summaries::{
 };
 use voom_store::repo::media::identity::NewFileLocation;
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, MediaSnapshot,
-    MediaSnapshotRepo, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, MediaSnapshot, NewFileVersion, ProducedBy,
 };
 
 use crate::cases::policy::compliance::ComplianceExecutionOptions;

@@ -1,6 +1,6 @@
 //! Job-lifecycle use cases. Each method opens a transaction, calls the
 //! `SqliteJobRepo` `_in_tx` form, emits the matching event via
-//! `EventRepo::append_in_tx`, then commits.
+//! `SqliteEventRepo::append_in_tx`, then commits.
 
 use time::OffsetDateTime;
 use voom_core::{JobId, VoomError};
@@ -46,7 +46,7 @@ impl ControlPlane {
     /// Open a new job and emit `job.opened` in the same transaction.
     ///
     /// # Errors
-    /// Propagates `SqliteJobRepo::create_in_tx` and `EventRepo::append_in_tx` errors.
+    /// Propagates `SqliteJobRepo::create_in_tx` and `SqliteEventRepo::append_in_tx` errors.
     pub async fn open_job(&self, input: NewJob) -> Result<Job, VoomError> {
         let mut tx = begin_write_first(&self.pool, "jobs: open_job").await?;
         let job = self.open_job_in_tx(&mut tx, input).await?;

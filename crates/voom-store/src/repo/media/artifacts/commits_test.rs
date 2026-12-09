@@ -6,8 +6,7 @@ use crate::repo::media::artifacts::tests::{
     source_version_and_location, successful_verification, verification_worker,
 };
 use crate::repo::media::identity::{
-    FileLocationRepo, FileVersionRepo, NewFileLocation, NewFileVersion, ProducedBy,
-    SqliteIdentityRepo,
+    NewFileLocation, NewFileVersion, ProducedBy, SqliteIdentityRepo,
 };
 use serde_json::json;
 use time::OffsetDateTime;
