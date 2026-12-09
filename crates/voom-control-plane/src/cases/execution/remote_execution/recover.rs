@@ -4,9 +4,9 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::{NodeId, NodeIncarnationId, VoomError, WorkerId};
-use voom_store::StorePool;
 use voom_store::repo::execution::nodes::{NodeAuthRecord, NodeKind, NodeStatus};
 use voom_store::repo::execution::workers::{Worker, WorkerKind};
+use voom_store::{StorePool, StoreTx};
 
 use crate::ControlPlane;
 use crate::cases::commit_tx;
@@ -14,7 +14,7 @@ use crate::cases::execution::remote_execution::RemoteRecoverReport;
 use crate::node_auth::verify_node_token;
 
 use super::append_scan_stale_events_in_tx;
-use voom_store::tx::begin_read_then_write;
+use voom_store::tx::{begin_read_only, begin_read_then_write};
 
 const REMOTE_NODE_AUTH_FAILURE: &str = "remote node authentication failed";
 
@@ -59,6 +59,39 @@ impl ControlPlane {
         let ids = stale.iter().map(|session| session.id).collect();
         commit_tx(tx).await?;
         Ok(ids)
+    }
+
+    /// Open the write transaction for a node-authenticated remote route, after
+    /// verifying the bearer token in a read-only transaction.
+    ///
+    /// `begin_read_then_write` takes `SQLite`'s write lock (`BEGIN IMMEDIATE`), so an
+    /// unauthenticated caller must be refused before it, or any request with an
+    /// arbitrary bearer string could occupy a pooled connection and queue on the
+    /// lock (debt 0007). The read-only probe takes no write lock.
+    ///
+    /// The probe is not the fence: the caller still runs
+    /// [`Self::require_remote_incarnation_fence_in_tx`] (or the token check) inside
+    /// the returned transaction, which serializes the decision against concurrent
+    /// retirement, deactivation, and token rotation. A token revoked between the
+    /// two is refused there.
+    ///
+    /// # Errors
+    /// [`VoomError::Unauthorized`] when the token does not verify, or a database
+    /// error opening either transaction.
+    pub(crate) async fn begin_authenticated_remote_tx(
+        &self,
+        context: &'static str,
+        node_id: NodeId,
+        token: &SecretString,
+    ) -> Result<StoreTx<'static>, VoomError> {
+        let mut probe = begin_read_only(&StorePool::wrap(&self.pool), context).await?;
+        self.verify_remote_node_token_in_tx(&mut probe, node_id, token)
+            .await?;
+        probe
+            .rollback()
+            .await
+            .map_err(|e| VoomError::database_context(context, e))?;
+        begin_read_then_write(&StorePool::wrap(&self.pool), context).await
     }
 
     pub(crate) async fn verify_remote_node_token_in_tx(
@@ -167,3 +200,7 @@ pub(super) fn require_positive_ttl(ttl_seconds: i64) -> Result<(), VoomError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "recover_test.rs"]
+mod recover_test;

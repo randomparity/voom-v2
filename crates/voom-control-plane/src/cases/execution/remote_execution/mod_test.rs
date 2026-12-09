@@ -1,5 +1,9 @@
 use super::*;
 
+use crate::scheduler::{
+    NodeCandidate, SCORING_VERSION, SchedulerCandidate, ScoreDecision, ScoreOutcome,
+    ScoreReasonCode, TicketCandidate, WorkerCandidate,
+};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use voom_core::{
@@ -8,10 +12,6 @@ use voom_core::{
     StorageRootId, TicketId, TicketOperation, WorkerReadiness, clock_test_support::FrozenClock,
 };
 use voom_events::EventKind;
-use voom_scheduler::{
-    NodeCandidate, SCORING_VERSION, SchedulerCandidate, ScoreDecision, ScoreOutcome,
-    ScoreReasonCode, TicketCandidate, WorkerCandidate,
-};
 use voom_store::repo::execution::node_incarnations::NewNodeIncarnation;
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
@@ -4012,7 +4012,7 @@ async fn assert_losers_lost_on_readiness(
         // Redundant with the kind today — the `ScoreOutcome::Idle` arm is the only
         // producer of an Idle decision and its reason comes from scoring an empty
         // candidate slice, which is unconditionally `NoReadyTicket`
-        // (voom-scheduler/src/lib.rs:178-183). That redundancy is control-flow
+        // (scheduler/mod.rs:178-183). That redundancy is control-flow
         // dependent, and this half of the outcome is what #578 and #577 were told
         // the remote path produces, so it gets its own guard.
         assert_eq!(

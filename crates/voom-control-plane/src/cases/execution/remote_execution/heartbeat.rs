@@ -3,7 +3,6 @@
 use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::VoomError;
-use voom_store::StorePool;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 
 use crate::ControlPlane;
@@ -13,7 +12,6 @@ use crate::cases::execution::remote_execution::{
     RemoteNodeHeartbeatOutcome, RemoteWorkerReadinessInput, RemoteWorkerReadinessOutcome,
     ReplayRoute, decode_replay, is_remote_replayable_error,
 };
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Record a remote node heartbeat.
@@ -26,11 +24,13 @@ impl ControlPlane {
     ) -> Result<RemoteNodeHeartbeatOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_node_heartbeat(input.node_id);
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "heartbeat: remote_node_heartbeat",
-        )
-        .await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "heartbeat: remote_node_heartbeat",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -122,11 +122,13 @@ impl ControlPlane {
         input: RemoteWorkerReadinessInput,
     ) -> Result<RemoteWorkerReadinessOutcome, VoomError> {
         let now = self.clock().now();
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "heartbeat: remote_worker_readiness",
-        )
-        .await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "heartbeat: remote_worker_readiness",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -167,11 +169,13 @@ impl ControlPlane {
     ) -> Result<RemoteLeaseHeartbeatOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_lease_heartbeat(input.lease_id);
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "heartbeat: remote_lease_heartbeat",
-        )
-        .await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "heartbeat: remote_lease_heartbeat",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,

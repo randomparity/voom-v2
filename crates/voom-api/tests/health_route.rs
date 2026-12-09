@@ -185,3 +185,31 @@ async fn health_with_corrupted_schema_meta_returns_503_db_partial_schema() {
         "API must NEVER include local block"
     );
 }
+
+#[tokio::test]
+async fn health_reports_schema_change_made_after_startup_through_shared_pool() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = sqlite_url_for(tmp.path());
+    voom_store::init(&url).await.unwrap();
+    let pool = voom_store::connect(&url).await.unwrap();
+    let app = router(HealthPlane::from_pool(pool.clone()));
+
+    let res = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    insert_synthetic_migration(&pool, 99999, true)
+        .await
+        .unwrap();
+    let res = app
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["code"], "DB_SCHEMA_TOO_NEW");
+}

@@ -22,7 +22,7 @@ use voom_store::repo::media::artifacts::{
 use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo, NewFileLocation};
 use voom_store::repo::media::lineage_commit_leases::check_lineage_commit_leases_in_tx;
 
-use voom_artifact::commit_pipeline::{
+use super::pipeline::{
     PendingCommitRecordError, append_commit_event_in_tx,
     create_pending_commit_with_started_event_in_tx,
 };

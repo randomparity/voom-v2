@@ -115,11 +115,9 @@ Production crate responsibilities:
 - `voom-events`: durable event envelopes, subjects, assertions, and payload taxonomy.
 - `voom-policy`: policy DSL parsing, validation, compilation, fixtures, and profiles.
 - `voom-plan`: deterministic reports, execution plans, diagnostics, and plan hashing.
-- `voom-scheduler`: worker scoring, candidate selection, reasons, and decisions.
 - `voom-worker-protocol`: versioned worker contracts, payloads, progress, and transport.
 - `voom-store`: SQLite connections, migrations, schema probes, and repositories.
-- `voom-artifact`: pending-commit records, event glue, and commit-recovery data.
-- `voom-control-plane`: durable authority, commit authorization, and orchestration.
+- `voom-control-plane`: durable authority, commit authorization, orchestration, worker scoring/selection (`scheduler`), and pending-commit event glue (`artifact::commit::pipeline`).
 - `voom-api`: axum router, application-state wiring, and bounded TLS server binary.
 - `voom-node-agent`: authenticated pull execution and node-local worker supervision.
 - `voom-cli`: agent-facing commands, JSON envelopes, initialization, and presentation.
@@ -140,14 +138,11 @@ Internal normal edges that define the production layering and its exceptions:
 voom-events              → voom-core
 voom-policy              → voom-core
 voom-plan                → voom-core, voom-policy
-voom-scheduler           → voom-core
 voom-worker-protocol     → voom-core
 
 voom-store               → voom-core, voom-events, voom-policy
-voom-artifact            → voom-core, voom-events, voom-store
-voom-control-plane       → voom-artifact, voom-core, voom-events, voom-plan,
-                           voom-policy, voom-scheduler, voom-store,
-                           voom-worker-protocol
+voom-control-plane       → voom-core, voom-events, voom-plan, voom-policy,
+                           voom-store, voom-worker-protocol
 
 voom-api                 → voom-control-plane, voom-core
 voom-node-agent          → voom-core, voom-worker-protocol
@@ -219,7 +214,7 @@ Adding a new crate: add it to `[workspace] members`, set `version.workspace = tr
 
 - ADRs: `docs/adr/`
 - Living design specs: `docs/specs/`
-- Working specs: `docs/workflow/specs/`, kept about 60 days from their last content change (ADR 0156); `just stale-specs` lists the ones past that window. Implementation plans are not committed.
+- Working specs: `docs/workflow/specs/`, reviewed for removal after about 60 days from their last content change (ADR 0156); `just stale-specs` lists the ones past that window. Implementation plans are not committed.
 - Migrations: `migrations/*.sql` (embedded privately by `voom-store`)
 - Insta snapshots: `crates/voom-cli/tests/snapshots/`
 - Clippy/lints config: `[workspace.lints]` in root `Cargo.toml` (pedantic on, panic/unwrap/expect denied)

@@ -236,6 +236,7 @@ async fn activation_rejects_accelerators_without_transcode_or_stable_identity() 
             encoders: vec!["hevc_vaapi".to_owned()],
             decoders: vec!["hevc".to_owned()],
             max_sessions: 2,
+            encode_pixel_formats: vec!["nv12".to_owned()],
         },
     ));
 
@@ -282,6 +283,7 @@ async fn activation_rejects_invalid_descriptor_collections_before_persistence() 
                 encoders: vec!["hevc_vaapi".to_owned(), "hevc_vaapi".to_owned()],
                 decoders: vec!["hevc".to_owned()],
                 max_sessions: 2,
+                encode_pixel_formats: vec!["nv12".to_owned()],
             },
         )),
         max_parallel: 2,
@@ -311,6 +313,7 @@ async fn activation_persists_accelerator_only_on_the_transcode_capability() {
                 encoders: vec!["hevc_vaapi".to_owned()],
                 decoders: vec!["hevc".to_owned()],
                 max_sessions: 2,
+                encode_pixel_formats: vec!["nv12".to_owned()],
             },
         )),
         max_parallel: 2,

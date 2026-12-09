@@ -43,7 +43,15 @@ impl HealthPlane {
     /// Propagates `connect` errors.
     pub async fn open(database_url: &str) -> Result<Self, VoomError> {
         let pool = connect(database_url).await?;
-        Ok(Self { pool })
+        Ok(Self::from_pool(pool))
+    }
+
+    /// Diagnose through an already-connected pool, so a process that also
+    /// builds a [`ControlPlane`] can share one pool. The schema is probed on
+    /// every `health()` call, so changes made after construction are reported.
+    #[must_use]
+    pub const fn from_pool(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 
     /// Read-only health snapshot.

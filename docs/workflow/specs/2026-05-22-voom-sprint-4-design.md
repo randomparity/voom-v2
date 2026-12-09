@@ -6,8 +6,8 @@ date: 2026-05-22
 sprint: 4
 references:
   - docs/specs/voom-control-plane-design.md
-  - docs/workflow/specs/2026-05-22-voom-mvp-roadmap-rescope-design.md
-  - docs/workflow/specs/2026-05-22-voom-sprint-3-design.md
+  - https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-22-voom-mvp-roadmap-rescope-design.md
+  - https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-22-voom-sprint-3-design.md
   - <voom-v1-repo>/docs/dsl-reference.md
 ---
 

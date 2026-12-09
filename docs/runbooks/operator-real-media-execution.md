@@ -200,14 +200,15 @@ encoder list. That is why the worker proves each codec with a real encode at
 startup and never caches the result across restarts: a host driver change can
 move capability with no voom configuration change.
 
-##### Main10 is proven by acceptance, not by the startup probe
+##### Main10 is probed at startup, and still accepted end-to-end
 
-The startup probe encodes 8-bit (`nv12`) only. The descriptor has nowhere to
-record "Main10 proven", so probing 10-bit could only be a hard startup
-requirement, which would refuse an otherwise usable 8-bit device. A worker that
-became ready therefore guarantees `hevc_vaapi` 8-bit on that device and **does
-not** guarantee Main10. Main10 is verified end-to-end by
-`scripts/accept-vaapi-video-acceleration.sh` (below); run it before relying on a
+After the 8-bit (`nv12`) probe, the worker also tries one 10-bit (`p010`,
+Main10) encode. If it succeeds the descriptor records `p010` in
+`encode_pixel_formats` (ADR 0158). If it fails the device stays usable for 8-bit
+and the worker prints `VAAPI encode probe on PCI address ... did not prove p010`
+on stderr; that is not a startup failure. Scheduler exclusion of a `p010`
+profile from a device that did not prove it is not in place yet, so run
+`scripts/accept-vaapi-video-acceleration.sh` (below) before relying on a
 `p010` profile on a host whose driver build you have not previously exercised.
 
 ##### A VAAPI profile cannot downscale

@@ -14,6 +14,8 @@ fn vaapi_preflight() -> VaapiPreflight {
         encoders: vec!["hevc_vaapi".to_owned()],
         decoders: vec!["h264".to_owned(), "av1".to_owned()],
         decoder_diagnostics: vec!["hevc: probe failed".to_owned()],
+        encode_pixel_formats: vec!["nv12".to_owned(), "p010".to_owned()],
+        encode_diagnostics: Vec::new(),
     }
 }
 
@@ -34,6 +36,22 @@ fn vaapi_descriptor_advertises_only_what_the_probe_proved() {
         "the codec whose probe failed must not be advertised"
     );
     assert_eq!(descriptor.max_sessions, 2);
+    assert_eq!(descriptor.encode_pixel_formats, vec!["nv12", "p010"]);
+}
+
+/// A failed 10-bit probe is reported on stderr and names the device, since the device
+/// stays usable for 8-bit and nothing else would say why `p010` is missing (ADR 0158).
+#[test]
+fn unproven_ten_bit_encode_is_reported_with_the_device() {
+    let mut vaapi = vaapi_preflight();
+    vaapi.encode_diagnostics = vec!["p010: no usable profile".to_owned()];
+    let lines = unproven_encode_lines(&preflight_with(None, Some(vaapi)));
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("0000:f4:00.0") && lines[0].contains("p010"),
+        "{lines:?}"
+    );
+    assert!(unproven_encode_lines(&preflight_with(None, Some(vaapi_preflight()))).is_empty());
 }
 
 fn nvidia_preflight() -> preflight::NvidiaPreflight {

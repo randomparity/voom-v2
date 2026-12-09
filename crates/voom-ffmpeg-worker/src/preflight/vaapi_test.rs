@@ -229,6 +229,17 @@ fn vaapi_resolution_accepts_a_node_whose_readback_matches() {
 /// modes on a host whose real driver succeeds.
 #[cfg(unix)]
 fn vaapi_ffmpeg_stub(dir: &Path, encode_arm: &str, decode_arm: &str) -> PathBuf {
+    vaapi_ffmpeg_stub_with_p010(dir, encode_arm, encode_arm, decode_arm)
+}
+
+/// As [`vaapi_ffmpeg_stub`], with a separate arm for the 10-bit (`format=p010`) encode.
+#[cfg(unix)]
+fn vaapi_ffmpeg_stub_with_p010(
+    dir: &Path,
+    encode_arm: &str,
+    p010_arm: &str,
+    decode_arm: &str,
+) -> PathBuf {
     let encoders = format!("{ALL_ENCODERS} V..... hevc_vaapi H.265/HEVC (VAAPI)\n");
     let body = format!(
         "#!/bin/sh\n\
@@ -247,6 +258,7 @@ for AMD Radeon 8060S Graphics (radeonsi, strix_halo, ACO, DRM 3.64).' >&2 ;;\n\
          esac ;;\n\
          \x20 *hevc_vaapi*) case \"$*\" in \
            *'-vaapi_device /dev/null'*'-vf format=nv12,hwupload'*) {encode_arm} ;; \
+           *'-vaapi_device /dev/null'*'-vf format=p010,hwupload -profile:v main10'*) {p010_arm} ;; \
            *) echo 'VAAPI encode was not exact-device hwupload' >&2; exit 64 ;; \
          esac ;;\n\
          \x20 *) exit 2 ;;\n\
@@ -692,4 +704,52 @@ fn stub_bin(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     voom_test_support::executable::write_executable(&path, body).unwrap();
     path
+}
+
+/// ADR 0158: a device that encodes `p010` advertises it beside the 8-bit baseline.
+#[cfg(unix)]
+#[test]
+fn vaapi_preflight_proves_ten_bit_encode_when_it_encodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, config) = proven_device(temp.path());
+    let ffmpeg = vaapi_ffmpeg_stub(temp.path(), ENCODE_OK, "exit 0");
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let vaapi = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap()
+        .vaapi
+        .unwrap();
+
+    assert_eq!(vaapi.encode_pixel_formats, vec!["nv12", "p010"]);
+    assert!(vaapi.encode_diagnostics.is_empty());
+}
+
+/// A 10-bit failure is never a startup refusal: the device keeps its 8-bit proof and the
+/// reason is retained for stderr (ADR 0158).
+#[cfg(unix)]
+#[test]
+fn vaapi_preflight_keeps_eight_bit_when_ten_bit_encode_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, config) = proven_device(temp.path());
+    let ffmpeg = vaapi_ffmpeg_stub_with_p010(
+        temp.path(),
+        ENCODE_OK,
+        "echo 'No usable encoding profile found' >&2; exit 1",
+        "exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let vaapi = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap()
+        .vaapi
+        .unwrap();
+
+    assert_eq!(vaapi.encoders, vec!["hevc_vaapi".to_owned()]);
+    assert_eq!(vaapi.encode_pixel_formats, vec!["nv12"]);
+    assert_eq!(vaapi.encode_diagnostics.len(), 1);
+    assert!(
+        vaapi.encode_diagnostics[0].starts_with("p010:"),
+        "{:?}",
+        vaapi.encode_diagnostics
+    );
 }

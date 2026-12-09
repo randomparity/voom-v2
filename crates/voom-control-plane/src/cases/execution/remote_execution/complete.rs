@@ -3,7 +3,6 @@
 use serde_json::Value as JsonValue;
 use sqlx::{Sqlite, Transaction};
 use voom_core::{FailureClass, NodeId, VoomError, WorkerId};
-use voom_store::StorePool;
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
@@ -18,7 +17,6 @@ use crate::cases::execution::remote_execution::{
     RemoteCompleteInput, RemoteCompleteOutcome, ReplayRoute, ValidatedArtifactAccess,
     decode_replay, is_remote_replayable_error, remote_error_message, route_lease_complete,
 };
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Complete a held remote lease successfully.
@@ -32,9 +30,9 @@ impl ControlPlane {
     ) -> Result<RemoteCompleteOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = route_lease_complete(input.lease_id);
-        let mut tx =
-            begin_read_then_write(&StorePool::wrap(&self.pool), "complete: remote_complete")
-                .await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx("complete: remote_complete", input.node_id, &input.token)
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
