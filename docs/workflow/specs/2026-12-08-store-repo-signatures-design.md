@@ -15,9 +15,13 @@ takes `StorePool`; every public `*_in_tx` method (trait declarations, implementa
 inherent methods) takes `&mut StoreTx<'_>`; implementations reach `sqlx` through two
 crate-internal accessors (`StorePool::into_inner`, `StoreTx::raw_mut`), not the
 `# Transitional` public items; voom-store unit tests, integration tests and
-`test_support` fixtures; the minimum type plumbing in `voom-control-plane`, `voom-artifact`,
-`voom-api`, `voom-test-support` (wrapping a pool with `StorePool::wrap`/`.into()` at
-constructor calls, `&mut **tx` / `&mut tx` at `*_in_tx` calls) needed to compile.
+`test_support` fixtures; the minimum type plumbing in every dependent crate whose code no longer compiles (`voom-control-plane`, `voom-api`,
+`voom-test-support`, `voom-cli`, `voom-fakes`, `voom-node-agent`; `voom-artifact` only if a hit
+appears). The plumbing wraps a pool with `.into()` at constructor calls, rewrites
+`&mut *tx` to `&mut tx` at `*_in_tx` calls, and re-types a helper's `&mut sqlx::Transaction`
+parameter to `&mut StoreTx<'_>` only where that helper forwards its handle to a repository
+`*_in_tx` method (a raw `Transaction` cannot become a `StoreTx`). Re-typing changes no body
+logic beyond the extra deref the compiler requires.
 
 Out (owners): control-plane call-site migration proper (#1018, #1046, #1047); removing the
 transitional accessors and `Deref` (#1019); repository `pool` fields (#1028); any SQL,
@@ -25,8 +29,9 @@ lock-mode, transaction-boundary or error-mapping change (none).
 
 Ownership: repository policy stays in the repo modules. Repositories keep their private
 `pool: SqlitePool` field (#1028 owns the field); constructors unwrap the argument with the
-crate-internal accessor. Private helpers that take a raw `&mut Transaction` or
-`&mut SqliteConnection` stay, fed by `StoreTx::raw_mut`; no compatibility path is added.
+crate-internal accessor. Private helpers that only run SQL keep taking a raw `&mut Transaction` or
+`&mut SqliteConnection`, fed by `StoreTx::raw_mut`; private helpers that call a public
+`*_in_tx` method take `&mut StoreTx` too. No compatibility path is added.
 `Deref` on `StoreTx` stays for out-of-crate callers; it is removed temporarily during the
 work to find in-crate uses, then restored.
 
