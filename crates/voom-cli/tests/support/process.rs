@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "real-process helpers are shared by selected CLI integration tests"
-)]
-
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};

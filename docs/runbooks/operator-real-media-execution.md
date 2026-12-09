@@ -603,7 +603,7 @@ read-only while the run is in flight — reads never block the running writer.
 - **Live signals (while `execute` is running):**
   - `voom worker list` — the workers currently registered and leased for the run.
     This concurrent read against the live database is exercised by the operator
-    execution e2e test (`crates/voom-cli/tests/operator_execution_e2e.rs`), which
+    execution e2e test (`crates/voom-cli/tests/e2e/operator_execution_e2e.rs`), which
     runs `worker list` against the same database while `compliance execute` runs.
   - The run's tickets and append-only events reflect in-flight per-file progress
     as work is leased and completed.
@@ -733,7 +733,7 @@ and with nothing else interleaved (all logs go to stderr):
 
 A consumer can therefore read stdout as: one readiness line, then exactly one
 terminating envelope. This contract is enforced end-to-end by
-`crates/voom-cli/tests/run_local_stdout_contract.rs` and specified in
+`crates/voom-cli/tests/e2e/run_local_stdout_contract.rs` and specified in
 `docs/specs/run-local-stdout-contract.md`.
 
 For opt-in PCM16/24 in Matroska, build and configure the paired

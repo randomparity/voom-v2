@@ -5,8 +5,7 @@
     reason = "integration fixtures fail loudly on setup or evidence errors"
 )]
 
-#[path = "support/process.rs"]
-mod process;
+use crate::process;
 
 use std::process::Command;
 use std::time::Duration;

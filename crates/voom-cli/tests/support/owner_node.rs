@@ -20,11 +20,6 @@
 //! bytes on disk, real no-replace promotion. Only the child media process is
 //! synthetic — exactly the surface the deleted bundled pipeline used to own.
 
-#![allow(
-    dead_code,
-    reason = "this module is #[path]-included by several e2e binaries; not \
-              every one of them needs the readiness helper"
-)]
 #![expect(
     clippy::unwrap_used,
     reason = "background emulator threads cannot propagate Results; a failed \

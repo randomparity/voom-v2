@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test fixtures fail loudly on setup errors"
+)]
+
 use super::*;
 
 #[test]

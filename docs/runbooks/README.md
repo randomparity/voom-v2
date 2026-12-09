@@ -20,7 +20,7 @@ recovery path to a CLI/API command and a test. These runbooks are the
 
 - The **operator-real-media-execution** runbook is the human procedure behind the
   operator execution e2e test
-  (`crates/voom-cli/tests/operator_execution_e2e.rs`) and the `run-local`
+  (`crates/voom-cli/tests/e2e/operator_execution_e2e.rs`) and the `run-local`
   lifecycle tests. It is how an operator drives the node/worker-grant, policy,
   input-set, artifact, and report state families before any daemon automates
   them.

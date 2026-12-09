@@ -29,7 +29,7 @@ use voom_test_support::scan_seed::{SeedFile, SeededSource, seed_scanned_files};
 use voom_test_support::worker::cargo_bin_or_build;
 
 const BASIC_FFPROBE_JSON: &str =
-    include_str!("../../voom-ffprobe-worker/fixtures/ffprobe/basic-mp4.json");
+    include_str!("../../../voom-ffprobe-worker/fixtures/ffprobe/basic-mp4.json");
 
 #[tokio::test]
 async fn artifact_full_flow_outputs_committed_envelopes() {

@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "published grammar media helpers grow with the serial corpus test"
-)]
-
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
