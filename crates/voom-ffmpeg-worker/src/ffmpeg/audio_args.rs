@@ -51,7 +51,7 @@ fn audio_disposition_arg(source: &SourceAudioFact) -> Option<String> {
     })
 }
 
-pub(super) fn resolve_lossless_audio(
+fn resolve_lossless_audio(
     source: &SourceAudioFact,
     request: &TranscodeAudioRequest,
 ) -> Result<voom_worker_protocol::ResolvedLosslessAudioSettings, FfmpegError> {

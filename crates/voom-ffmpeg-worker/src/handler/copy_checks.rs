@@ -20,10 +20,7 @@ pub(super) fn validate_copy_video_preconditions(
     Ok(())
 }
 
-pub(super) fn validate_copy_codec(
-    target_codec: &str,
-    probe: &InputProbe,
-) -> Result<(), TranscodeVideoError> {
+fn validate_copy_codec(target_codec: &str, probe: &InputProbe) -> Result<(), TranscodeVideoError> {
     if codec_tokens_match(&probe.codec, target_codec) {
         return Ok(());
     }

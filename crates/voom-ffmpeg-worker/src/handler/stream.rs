@@ -146,7 +146,7 @@ pub(super) fn decode_payload<T: DeserializeOwned>(
     }
 }
 
-pub(super) fn error_frame(lease_id: LeaseId, err: &TranscodeVideoError, seq: u64) -> ProgressFrame {
+fn error_frame(lease_id: LeaseId, err: &TranscodeVideoError, seq: u64) -> ProgressFrame {
     ProgressFrame::Error {
         lease_id,
         seq,
@@ -158,7 +158,7 @@ pub(super) fn error_frame(lease_id: LeaseId, err: &TranscodeVideoError, seq: u64
     }
 }
 
-pub(super) fn body_from_frames(frames: &[ProgressFrame]) -> Result<Vec<u8>, ProtocolError> {
+fn body_from_frames(frames: &[ProgressFrame]) -> Result<Vec<u8>, ProtocolError> {
     let mut body = Vec::new();
     for frame in frames {
         body.extend_from_slice(&serde_json::to_vec(frame).map_err(|err| {
