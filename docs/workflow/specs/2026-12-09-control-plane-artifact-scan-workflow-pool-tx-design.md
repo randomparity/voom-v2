@@ -27,7 +27,7 @@ Out (owners): `resolve_file_locations` stays generic, called with `StorePool::as
 (#1019); any SQL, lock-mode, transaction-boundary or error-classification change (none).
 
 Ownership: no policy moves; the resolvers stay in `voom-store`. Obsolete path removed: the
-non-test raw accessors on `StoreConn`. No compatibility path is retained.
+non-test raw accessors on `StoreConn`, kept as test-only helpers; ADR 0157 still holds.
 
 ### Failure model
 
