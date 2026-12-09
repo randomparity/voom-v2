@@ -29,7 +29,7 @@ use voom_worker_protocol::{
 async fn main() -> Result<(), WorkerStartupError> {
     let credentials = load_worker_credentials_from_env()?;
     let preflight = preflight_from_process_env().map_err(WorkerStartupError::dependency)?;
-    report_unproven_decoders(&preflight);
+    report_unproven_capabilities(&preflight);
     let binding = bound_accelerator(&preflight)?;
     let accelerator = binding.as_ref().map(advertised_accelerator);
     let config = ffmpeg_config_from_preflight(preflight, binding);
@@ -81,10 +81,31 @@ async fn main() -> Result<(), WorkerStartupError> {
 /// rather than into the advertised descriptor: that descriptor is a durable
 /// `deny_unknown_fields` payload, and an unproven codec is an operator diagnostic,
 /// not a capability to persist.
-fn report_unproven_decoders(preflight: &preflight::FfmpegPreflight) {
-    for line in unproven_decoder_lines(preflight) {
+fn report_unproven_capabilities(preflight: &preflight::FfmpegPreflight) {
+    for line in unproven_decoder_lines(preflight)
+        .into_iter()
+        .chain(unproven_encode_lines(preflight))
+    {
         eprintln!("{line}");
     }
+}
+
+/// One line per VAAPI encode pixel format whose probe failed; the device stays usable for
+/// the formats it did prove (ADR 0158).
+fn unproven_encode_lines(preflight: &preflight::FfmpegPreflight) -> Vec<String> {
+    preflight
+        .vaapi
+        .iter()
+        .flat_map(|vaapi| {
+            vaapi.encode_diagnostics.iter().map(|diagnostic| {
+                format!(
+                    "VAAPI encode probe on PCI address `{}` did not prove {diagnostic}; \
+                 that pixel format is not advertised",
+                    vaapi.pci_address
+                )
+            })
+        })
+        .collect()
 }
 
 /// One line per unproven codec of the bound backend, each naming the backend, the
@@ -221,6 +242,7 @@ fn vaapi_accelerator_descriptor(
         encoders: vaapi.encoders,
         decoders: vaapi.decoders,
         max_sessions: vaapi.max_sessions,
+        encode_pixel_formats: vaapi.encode_pixel_formats,
     }
 }
 

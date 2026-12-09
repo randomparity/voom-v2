@@ -842,6 +842,7 @@ fn vaapi_descriptor_data() -> VaapiVideoAcceleratorDescriptor {
         encoders: vec!["hevc_vaapi".to_owned()],
         decoders: vec!["hevc".to_owned()],
         max_sessions: 2,
+        encode_pixel_formats: vec!["nv12".to_owned()],
     }
 }
 

@@ -294,6 +294,7 @@ async fn activation_descriptors_satisfy_owner_preflight_for_every_video_backend(
                 encoders: vec!["hevc_vaapi".to_owned()],
                 decoders: vec!["hevc".to_owned()],
                 max_sessions: 2,
+                encode_pixel_formats: vec!["nv12".to_owned()],
             }),
             vaapi_policy(" decode: vaapi"),
         ),
