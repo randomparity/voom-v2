@@ -681,6 +681,7 @@ impl WorkflowExecutor {
                     VideoAcceleratorDescriptor::Vaapi(device),
                 ) => {
                     device.encoders.contains(&required.encoder)
+                        && vaapi_encode_format_proven(required, device)
                         && required
                             .decoder
                             .as_ref()
@@ -793,9 +794,12 @@ fn video_hardware_requirement(
             &profile.encoder,
             nvidia_decode_requirement(&profile, payload)?,
         ))),
-        VideoEncoderBackend::Vaapi => Ok(Some(VideoHardwareRequirement::vaapi(
-            &profile.encoder,
-            vaapi_decode_requirement(&profile, payload)?,
+        VideoEncoderBackend::Vaapi => Ok(Some(VideoHardwareRequirement::Vaapi(
+            VaapiVideoHardwareRequirement {
+                encoder: profile.encoder.clone(),
+                decoder: vaapi_decode_requirement(&profile, payload)?,
+                encode_pixel_format: vaapi_encode_requirement(&profile),
+            },
         ))),
         VideoEncoderBackend::VideoToolbox => Ok(Some(VideoHardwareRequirement::video_toolbox(
             &profile.encoder,
@@ -820,6 +824,13 @@ fn nvidia_decode_requirement(
         ))
     })?;
     Ok(Some(decoder.to_owned()))
+}
+
+/// Only a ten-bit surface needs proof beyond the 8-bit baseline every device has;
+/// profile validation makes an absent `pixel_format` the 8-bit default.
+fn vaapi_encode_requirement(profile: &TranscodeVideoProfile) -> Option<String> {
+    let format = profile.pixel_format.as_deref()?;
+    (voom_core::video_pixel_format_depth(format) == Some(10)).then(|| format.to_owned())
 }
 
 /// A VAAPI decode requirement names the canonical *source codec*, not a decoder:
@@ -1008,6 +1019,18 @@ fn nvidia_compatibility(
     )))
 }
 
+/// A requirement naming an encode surface format matches only a device whose startup
+/// probe proved it (ADR 0158); no named format is the 8-bit baseline every device proves.
+fn vaapi_encode_format_proven(
+    required: &VaapiVideoHardwareRequirement,
+    device: &VaapiVideoAcceleratorDescriptor,
+) -> bool {
+    required
+        .encode_pixel_format
+        .as_ref()
+        .is_none_or(|format| device.encode_pixel_formats.contains(format))
+}
+
 /// A VAAPI requirement matches only a live, identity-verified VAAPI descriptor on
 /// the same device: the token derived from the descriptor's PCI address must be one
 /// the candidate still advertises in `hardware`, so the assignment names the device
@@ -1024,6 +1047,7 @@ fn vaapi_compatibility(
     if conflicts.contains(&token)
         || !candidate.hardware.contains(&token)
         || !device.encoders.contains(&required.encoder)
+        || !vaapi_encode_format_proven(required, device)
         || required
             .decoder
             .as_ref()
