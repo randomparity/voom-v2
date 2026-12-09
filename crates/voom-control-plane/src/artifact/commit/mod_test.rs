@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use voom_core::ids::{ArtifactCommitIntentId, ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
-    ArtifactHandleId, ErrorCode, FailureClass, FileVersionId, NodeId, StorageRootId, VoomError,
-    rng_test_support::FrozenRng,
+    ArtifactHandleId, AudioExtractOperationId, ErrorCode, FailureClass, FileVersionId, NodeId,
+    StorageRootId, VoomError, rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
 use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
@@ -3805,9 +3805,15 @@ async fn abandon_extraction_group_releases_every_member_and_the_claim() {
                 .is_err()
         );
 
-        let report = cp.abandon_extraction_group(900, 2).await.unwrap();
+        let report = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+            .unwrap();
 
-        assert_eq!((report.operation_id, report.dispatch_generation), (900, 2));
+        assert_eq!(
+            (report.operation_id, report.dispatch_generation),
+            (AudioExtractOperationId(900), 2)
+        );
         let records: Vec<_> = report.members.iter().map(|m| m.commit_record_id).collect();
         assert_eq!(
             records,
@@ -3871,7 +3877,10 @@ async fn abandon_extraction_group_admits_target_absent_member() {
     }
     bind_group(&cp, &group, "recovery_required").await;
 
-    let report = cp.abandon_extraction_group(900, 2).await.unwrap();
+    let report = cp
+        .abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap();
 
     assert!(
         report
@@ -3914,7 +3923,7 @@ fn extraction_group_refusal_names_operation_and_generation() {
         AudioExtractOperation, AudioExtractOperationState,
     };
     let operation = AudioExtractOperation {
-        id: 900,
+        id: AudioExtractOperationId(900),
         operation_key: "key".to_owned(),
         operation_id: None,
         source_file_version_id: voom_core::FileVersionId(1),
@@ -3949,7 +3958,7 @@ async fn abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_gr
         (u64::MAX, 2, ErrorCode::NotFound),
     ] {
         let error = cp
-            .abandon_extraction_group(operation, generation)
+            .abandon_extraction_group(AudioExtractOperationId(operation), generation)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3966,8 +3975,13 @@ async fn abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_gr
             ("prepared".to_owned(), Some(902))
         );
     }
-    cp.abandon_extraction_group(900, 2).await.unwrap();
-    let repeated = cp.abandon_extraction_group(900, 2).await.unwrap_err();
+    cp.abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap();
+    let repeated = cp
+        .abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap_err();
     assert_eq!(repeated.error_code(), ErrorCode::Conflict);
 }
 
@@ -4035,7 +4049,10 @@ async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
             }
         }
         bind_group(&cp, &group, "prepared").await;
-        let Err(error) = cp.abandon_extraction_group(900, 2).await else {
+        let Err(error) = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+        else {
             panic!("{receipt}: a member that may hold target bytes was abandoned");
         };
         assert_eq!(
@@ -4098,7 +4115,10 @@ async fn abandon_extraction_group_reports_contradiction_before_receipt_refusal()
                 .unwrap();
         }
         bind_group(&cp, &group, "prepared").await;
-        let error = cp.abandon_extraction_group(900, 2).await.unwrap_err();
+        let error = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.error_code(),
             ErrorCode::DbUnreachable,
@@ -4157,7 +4177,10 @@ async fn abandon_extraction_group_rejects_corrupt_membership() {
             .execute(cp.pool_for_test())
             .await
             .unwrap();
-        let error = cp.abandon_extraction_group(900, 2).await.unwrap_err();
+        let error = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.error_code(),
             ErrorCode::DbUnreachable,
@@ -4191,7 +4214,10 @@ async fn abandon_extraction_group_rolls_back_when_a_later_member_fails() {
     .execute(cp.pool_for_test())
     .await
     .unwrap();
-    let error = cp.abandon_extraction_group(900, 2).await.unwrap_err();
+    let error = cp
+        .abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap_err();
     assert!(
         error.to_string().contains("second member tripwire"),
         "{error}"

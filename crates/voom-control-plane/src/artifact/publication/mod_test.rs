@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
+use voom_core::{AudioExtractOperationId, AudioSynthesisOperationId};
 use voom_store::StorePool;
 
 #[test]
@@ -84,7 +85,7 @@ fn synthesis_probe_comparison_uses_exact_admitted_companion_projection() {
         .unwrap();
     let companions = [AudioSynthesisCompanion {
         id: 1,
-        operation_id: 1,
+        operation_id: AudioSynthesisOperationId(1),
         ordinal: 0,
         companion_id: "companion".to_owned(),
         source_snapshot_stream_id: "stream-1".to_owned(),
@@ -1101,7 +1102,7 @@ async fn extraction_admission_over_an_abandoned_predecessor_dispatches_a_fresh_o
     .unwrap();
     voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
-        u64::try_from(operation_id).unwrap(),
+        AudioExtractOperationId(u64::try_from(operation_id).unwrap()),
         0,
         OffsetDateTime::UNIX_EPOCH,
     )

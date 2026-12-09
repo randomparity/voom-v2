@@ -13,7 +13,7 @@
 //!    operator-required `Conflict`; the record stays `recovery_required`.
 
 use time::OffsetDateTime;
-use voom_core::{ErrorCode, FailureClass, VoomError};
+use voom_core::{AudioExtractOperationId, ErrorCode, FailureClass, VoomError};
 use voom_store::StoreTx;
 use voom_store::repo::media::artifact_commit_intents::{
     ArtifactCommitIntent, ArtifactCommitIntentState, CommitReceipt,
@@ -109,7 +109,7 @@ pub(super) async fn abort_commit(
 /// the operation and settle every member in this one transaction.
 pub(super) async fn abandon_extraction_group(
     cp: &ControlPlane,
-    operation_id: u64,
+    operation_id: AudioExtractOperationId,
     expected_generation: u32,
 ) -> Result<super::ExtractionGroupAbandonment, VoomError> {
     use voom_store::repo::media::audio_extract_operations::{
@@ -598,7 +598,7 @@ pub(super) fn extraction_group_conflict(
 async fn mark_extraction_recovery_in_tx(
     cp: &ControlPlane,
     tx: &mut StoreTx<'_>,
-    operation_id: u64,
+    operation_id: AudioExtractOperationId,
     claim: &voom_store::repo::media::audio_extract_operations::NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
     error: &VoomError,

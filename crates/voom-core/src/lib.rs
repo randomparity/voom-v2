@@ -59,11 +59,13 @@ pub mod failure {
 pub mod ids {
     pub use crate::taxonomy::ids::{
         ArtifactCommitIntentId, ArtifactCommitRecordId, ArtifactHandleId, ArtifactLocationId,
-        ArtifactVerificationId, BackupId, BundleId, EventId, EvidenceId, ExternalPathMappingId,
-        ExternalSystemId, ExternalSystemLinkId, FileAssetId, FileLocationId, FileVersionId,
-        IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId, MediaVariantId, MediaWorkId, NodeId,
-        NodeIncarnationId, PolicyDocumentId, PolicyInputSetId, PolicySyntheticTargetId,
-        PolicyVersionId, ScanSessionId, StorageRootId, TicketId, UseLeaseId, WorkerId,
+        ArtifactVerificationId, AudioExtractDispatchAttemptId, AudioExtractOperationId,
+        AudioSynthesisDispatchAttemptId, AudioSynthesisOperationId, BackupId, BundleId, EventId,
+        EvidenceId, ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId,
+        FileLocationId, FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId,
+        MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
+        PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId, TicketId,
+        UseLeaseId, WorkerId,
     };
 }
 
@@ -130,10 +132,11 @@ pub use encoder_caps::{
 pub use error::{ErrorCode, VoomError};
 pub use failure::{FailureClass, FailureRetryClass};
 pub use ids::{
-    ArtifactHandleId, ArtifactLocationId, BackupId, BundleId, EventId, EvidenceId,
-    ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId, FileLocationId,
-    FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId, MediaVariantId,
-    MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
+    ArtifactHandleId, ArtifactLocationId, AudioExtractDispatchAttemptId, AudioExtractOperationId,
+    AudioSynthesisDispatchAttemptId, AudioSynthesisOperationId, BackupId, BundleId, EventId,
+    EvidenceId, ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId,
+    FileLocationId, FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId,
+    MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
     PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId, TicketId, UseLeaseId,
     WorkerId,
 };
