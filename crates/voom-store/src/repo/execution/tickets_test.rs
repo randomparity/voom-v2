@@ -1343,18 +1343,27 @@ async fn workflow_phase_ticket_projections_preserve_each_scope() {
             .unwrap(),
         vec![exact.id, file.id]
     );
+    let refs = repo.ticket_refs_for_workflow_phase(&scope).await.unwrap();
     assert_eq!(
-        repo.ticket_ids_for_workflow_phase_scope(&scope, "verify", Some(FileVersionId(10)))
-            .await
-            .unwrap(),
-        vec![exact.id, file.id]
+        refs.iter()
+            .map(|r| (r.ticket_id, r.node_id.as_deref(), r.source_file_version_id))
+            .collect::<Vec<_>>(),
+        vec![
+            (exact.id, Some("verify"), Some(FileVersionId(10))),
+            (file.id, Some("verify"), Some(FileVersionId(10))),
+        ]
     );
-    assert!(
-        repo.ticket_ids_for_workflow_phase_scope(&scope, "other", None)
-            .await
-            .unwrap()
-            .is_empty()
+    let states = repo
+        .ticket_states(&[file.id, TicketId(9_999_999), exact.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        states.len(),
+        2,
+        "a missing ticket id is absent, not an error"
     );
+    assert_eq!(states[&exact.id], TicketState::Pending);
+    assert!(repo.ticket_states(&[]).await.unwrap().is_empty());
 }
 
 #[tokio::test]

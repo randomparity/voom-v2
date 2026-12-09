@@ -1771,3 +1771,74 @@ fn policy_requiring(tools: &[&str]) -> CompiledPolicy {
     .unwrap()
     .policy
 }
+
+#[tokio::test]
+async fn unavailable_targets_are_reported_in_target_order_before_tool_observation() {
+    let (cp, _tmp) = cp().await;
+    let owner = activate_owner_node(
+        &cp,
+        "ordered-owner",
+        &[("scanner", &[OperationKind::ScanLibrary])],
+    )
+    .await;
+    let owned = owned_root_with_file(&cp, owner.node_id).await;
+    let target = |ordinal, file_version_id| PolicyToolTarget {
+        ordinal,
+        file_version_id,
+    };
+
+    let error = cp
+        .preflight_policy_tools(
+            &mut policy_requiring(&["ffmpeg"]),
+            &[
+                target(7, FileVersionId(424_242)),
+                target(5, owned),
+                target(3, FileVersionId(424_243)),
+            ],
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "POLICY_EXECUTION_ERROR");
+    let message = error.to_string();
+    let seven = message.find("target 7").unwrap();
+    let three = message.find("target 3").unwrap();
+    let tools = message.find("ffmpeg on node \"ordered-owner\"").unwrap();
+    assert!(seven < three && three < tools, "{message}");
+    assert!(!message.contains("target 5"), "{message}");
+}
+
+/// Owner resolution costs the same number of statements for 2 targets as for 8
+/// (#1037).
+#[tokio::test]
+async fn target_owner_resolution_does_not_grow_with_target_count() {
+    let mut counts = Vec::new();
+    for targets in [2_usize, 8] {
+        let (cp, _tmp, gate) = crate::query_counter::cp_with_statement_events().await;
+        let owner = activate_owner_node(
+            &cp,
+            "counted-owner",
+            &[("scanner", &[OperationKind::ScanLibrary])],
+        )
+        .await;
+        let mut stored = Vec::new();
+        for ordinal in 0..targets {
+            stored.push(PolicyToolTarget {
+                ordinal: u32::try_from(ordinal).unwrap(),
+                file_version_id: owned_root_with_file(&cp, owner.node_id).await,
+            });
+        }
+        let (owners, count) =
+            crate::query_counter::count_statements(&gate, cp.resolve_target_owners(&stored)).await;
+        let owners = owners.unwrap();
+        assert!(
+            owners
+                .iter()
+                .all(|o| matches!(o, super::TargetOwner::Owned(id) if *id == owner.node_id))
+        );
+        assert_eq!(owners.len(), targets);
+        counts.push(count);
+    }
+    assert_eq!(counts[0], counts[1]);
+    assert_eq!(counts[0], 2, "one location read and one root resolution");
+}

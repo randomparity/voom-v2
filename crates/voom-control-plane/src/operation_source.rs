@@ -99,10 +99,11 @@ pub(crate) async fn select_location_in_tx(
     single_live_rooted(file_version_id, rooted_locations)
 }
 
-fn single_live_rooted(
+/// Exactly one live rooted location, failing closed on zero or several.
+pub(crate) fn single_live_rooted<T>(
     file_version_id: FileVersionId,
-    rooted_locations: Vec<FileLocation>,
-) -> Result<FileLocation, VoomError> {
+    rooted_locations: Vec<T>,
+) -> Result<T, VoomError> {
     let mut locations = rooted_locations.into_iter();
     match (locations.next(), locations.next()) {
         (Some(location), None) => Ok(location),

@@ -1,7 +1,8 @@
 //! Artifact access resolution tests.
 
 use crate::repo::execution::artifact_access_resolution::{
-    AccessResolutionError, resolve_active_incarnation, resolve_file_location, resolve_storage_root,
+    AccessResolutionError, resolve_active_incarnation, resolve_file_location,
+    resolve_file_locations, resolve_storage_root,
 };
 use sqlx::SqlitePool;
 use voom_core::ids::{FileLocationId, StorageRootId};
@@ -347,4 +348,33 @@ async fn test_concurrent_resolutions_stay_read_only_and_consistent() {
         assert_eq!(root.owner_node_id, 9_000_001);
         assert_eq!(root.root_epoch, 1);
     }
+}
+
+#[tokio::test]
+async fn test_resolve_file_locations_matches_each_single_resolution_in_request_order() {
+    let (pool, _temp_dir) = setup_test_pool().await;
+    test_support::seed_test_storage_root(&pool).await.unwrap();
+    test_support::seed_test_rooted_location(&pool)
+        .await
+        .unwrap();
+    let requests = [
+        (FileLocationId(999_999), test_support::TEST_STORAGE_ROOT_ID),
+        (
+            test_support::TEST_FILE_LOCATION_ID,
+            test_support::TEST_STORAGE_ROOT_ID,
+        ),
+        (test_support::TEST_FILE_LOCATION_ID, StorageRootId(888_888)),
+        (
+            test_support::TEST_FILE_LOCATION_ID,
+            test_support::TEST_STORAGE_ROOT_ID,
+        ),
+    ];
+
+    let batched = resolve_file_locations(&pool, &requests).await.unwrap();
+
+    assert_eq!(batched.len(), requests.len());
+    for ((id, root), batched) in requests.iter().zip(batched) {
+        assert_eq!(batched, resolve_file_location(&pool, *id, *root).await);
+    }
+    assert!(resolve_file_locations(&pool, &[]).await.unwrap().is_empty());
 }

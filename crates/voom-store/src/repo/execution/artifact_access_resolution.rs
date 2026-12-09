@@ -243,6 +243,15 @@ where
     })
 }
 
+const RESOLVE_LOCATION_SELECT: &str = r"
+        SELECT fl.id AS id, fl.storage_root_id AS storage_root_id,
+               fl.address_state AS address_state, fl.retired_at AS retired_at,
+               lr.owner_node_id AS owner_node_id, lr.state AS root_state,
+               lr.root_epoch AS root_epoch
+        FROM file_locations fl
+        LEFT JOIN library_roots lr ON lr.id = fl.storage_root_id
+";
+
 /// Resolve a file location by ID, enforcing the `storage_root_id` constraint.
 ///
 /// Returns the location's storage root, owner, and state, or an error if not found
@@ -255,24 +264,69 @@ pub async fn resolve_file_location<'e, E>(
 where
     E: Executor<'e, Database = Sqlite>,
 {
-    let row = sqlx::query(
-        r"
-        SELECT fl.id AS id, fl.storage_root_id AS storage_root_id,
-               fl.address_state AS address_state, fl.retired_at AS retired_at,
-               lr.owner_node_id AS owner_node_id, lr.state AS root_state,
-               lr.root_epoch AS root_epoch
-        FROM file_locations fl
-        LEFT JOIN library_roots lr ON lr.id = fl.storage_root_id
-        WHERE fl.id = ?1
-        ",
-    )
-    .bind(i64::try_from(file_location_id.0).map_err(|_| {
-        AccessResolutionError::DatabaseError("file_location_id overflow".to_string())
-    })?)
-    .fetch_optional(executor)
-    .await?
-    .ok_or(AccessResolutionError::FileLocationNotFound { file_location_id })?;
+    let row = sqlx::query(&format!("{RESOLVE_LOCATION_SELECT} WHERE fl.id = ?1"))
+        .bind(i64::try_from(file_location_id.0).map_err(|_| {
+            AccessResolutionError::DatabaseError("file_location_id overflow".to_string())
+        })?)
+        .fetch_optional(executor)
+        .await?;
+    resolved_location_from_row(row.as_ref(), file_location_id, declared_storage_root_id)
+}
 
+/// [`resolve_file_location`] for many `(location, declared root)` pairs in one
+/// statement. The outer error is a database failure; each element carries its
+/// own pair's resolution, in request order.
+pub async fn resolve_file_locations<'e, E>(
+    executor: E,
+    requests: &[(FileLocationId, StorageRootId)],
+) -> Result<Vec<Result<ResolvedLocation, AccessResolutionError>>, AccessResolutionError>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = requests
+        .iter()
+        .map(|(id, _)| {
+            i64::try_from(id.0).map_err(|_| {
+                AccessResolutionError::DatabaseError("file_location_id overflow".to_string())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = serde_json::to_string(&ids).map_err(|e| {
+        AccessResolutionError::DatabaseError(format!("encode file_location ids: {e}"))
+    })?;
+    let rows = sqlx::query(&format!(
+        "{RESOLVE_LOCATION_SELECT} WHERE fl.id IN (SELECT value FROM json_each(?1))"
+    ))
+    .bind(ids)
+    .fetch_all(executor)
+    .await?;
+    let mut by_id = std::collections::HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let id: i64 = row
+            .try_get("id")
+            .map_err(|e| AccessResolutionError::DatabaseError(format!("Failed to read id: {e}")))?;
+        by_id.insert(id, row);
+    }
+    Ok(requests
+        .iter()
+        .map(|&(id, declared)| {
+            let row = i64::try_from(id.0)
+                .ok()
+                .and_then(|id| by_id.get(&id).copied());
+            resolved_location_from_row(row, id, declared)
+        })
+        .collect())
+}
+
+fn resolved_location_from_row(
+    row: Option<&sqlx::sqlite::SqliteRow>,
+    file_location_id: FileLocationId,
+    declared_storage_root_id: StorageRootId,
+) -> Result<ResolvedLocation, AccessResolutionError> {
+    let row = row.ok_or(AccessResolutionError::FileLocationNotFound { file_location_id })?;
     let storage_root_id: i64 = row.try_get("storage_root_id").map_err(|e| {
         AccessResolutionError::DatabaseError(format!("Failed to read storage_root_id: {e}"))
     })?;

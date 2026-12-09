@@ -1287,3 +1287,127 @@ async fn scanned_snapshot_with_payload_on_root(
         .unwrap();
     (file_version_id, snapshot.id)
 }
+
+fn video_payload() -> serde_json::Value {
+    json!({
+        "container": "mp4",
+        "video_codec": "h264",
+        "streams": [{"id": "v-0", "index": 0, "kind": "video", "codec_name": "h264"}]
+    })
+}
+
+#[tokio::test]
+async fn whole_scan_members_follow_version_order_and_use_each_latest_snapshot() {
+    let (cp, _tmp) = cp().await;
+    let (first, _) =
+        scanned_snapshot_with_payload(&cp, "/srv/a.mp4", "hash-a", video_payload()).await;
+    let (second, second_snapshot) =
+        scanned_snapshot_with_payload(&cp, "/srv/b.mp4", "hash-b", video_payload()).await;
+    let (third, _) =
+        scanned_snapshot_with_payload(&cp, "/srv/c.mp4", "hash-c", video_payload()).await;
+    let first_latest = cp
+        .record_media_snapshot(first, None, video_payload(), T0)
+        .await
+        .unwrap();
+    // A later non-video snapshot supersedes the video one: the version is skipped.
+    cp.record_media_snapshot(third, None, json!({"streams": []}), T0)
+        .await
+        .unwrap();
+
+    let result = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "ordered".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!((result.included_count, result.skipped_count), (2, 1));
+    let input_set = cp
+        .get_policy_input_set(result.input_set_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let members: Vec<_> = input_set
+        .media_snapshots
+        .iter()
+        .map(|m| (m.ordinal, m.existing_media_snapshot_id))
+        .collect();
+    assert_eq!(
+        members,
+        vec![(1, Some(first_latest.id)), (2, Some(second_snapshot))]
+    );
+    assert_ne!(first, second);
+}
+
+#[tokio::test]
+async fn root_scoped_scan_members_follow_version_order() {
+    let (cp, _tmp) = cp().await;
+    let root_id = library_root_at(&cp, "films", "/media/films").await;
+    let mut expected = Vec::new();
+    for name in ["a", "b", "c"] {
+        let (_, snapshot) = scanned_snapshot_with_payload_on_root(
+            &cp,
+            root_id,
+            &format!("{name}.mp4"),
+            &format!("hash-{name}"),
+            video_payload(),
+        )
+        .await;
+        expected.push(Some(snapshot));
+    }
+
+    let result = cp
+        .create_policy_input_set_from_root(RootScopedScanInput {
+            slug: "ordered-root".to_owned(),
+            library_root_id: root_id,
+        })
+        .await
+        .unwrap();
+
+    let input_set = cp
+        .get_policy_input_set(result.input_set_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let members: Vec<_> = input_set
+        .media_snapshots
+        .iter()
+        .map(|m| m.existing_media_snapshot_id)
+        .collect();
+    assert_eq!(members, expected);
+}
+
+/// The planning reads behind both scan builders cost the same number of
+/// statements for 2 versions as for 20 (#1037).
+#[tokio::test]
+async fn scan_planning_reads_do_not_grow_with_version_count() {
+    use voom_store::repo::media::identity::FileVersionRepo;
+
+    let mut counts = Vec::new();
+    for versions in [2_usize, 20] {
+        let (cp, _tmp, gate) = crate::query_counter::cp_with_statement_events().await;
+        for i in 0..versions {
+            scanned_snapshot_with_payload(
+                &cp,
+                &format!("/srv/{i}.mp4"),
+                &format!("hash-{i}"),
+                video_payload(),
+            )
+            .await;
+        }
+        let live = cp.identity.list_live_file_versions().await.unwrap();
+        let ((), count) = crate::query_counter::count_statements(&gate, async {
+            let roots = cp.live_roots_by_version(&live).await.unwrap();
+            let eligible = live.iter().map(|v| v.id).collect();
+            let (members, included, _) = cp.video_scan_members(&live, &eligible).await.unwrap();
+            assert_eq!(
+                (members.len(), included as usize, roots.len()),
+                (versions, versions, versions)
+            );
+        })
+        .await;
+        counts.push(count);
+    }
+    assert_eq!(counts[0], counts[1]);
+    assert_eq!(counts[0], 2, "one location read and one snapshot read");
+}
