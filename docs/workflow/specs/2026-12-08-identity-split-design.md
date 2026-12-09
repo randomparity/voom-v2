@@ -1,36 +1,36 @@
 # Split voom-store repo/media/identity.rs by aggregate (#1021)
 
-Status: light spec. Pure move; no ADR (no decision meets the ADR trigger).
+## Problem
 
-## Charter
+`crates/voom-store/src/repo/media/identity.rs` is 3.2k lines holding the value types, the
+repository traits, `SqliteIdentityRepo` and the row codecs for five aggregates, so a change
+to one aggregate touches a file covering all of them.
 
-Break the 3.2k-line `crates/voom-store/src/repo/media/identity.rs` into an
-`identity/` module directory. No SQL, signature, error, transaction-boundary or
-failure-ordering change. The public surface of
-`voom_store::repo::media::identity` is unchanged.
+## Scope
 
-## Layout
+A pure move into an `identity/` module directory; no SQL, signature, error, transaction or
+failure-ordering change, and no ADR (no decision meets the ADR trigger).
 
-| File | Contents |
-|---|---|
-| `mod.rs` | module docs, `pub use` of every submodule, `SqliteIdentityRepo` struct, `new`, `find_live_file_location_at_in_tx`, `Repository` impl |
-| `vocab.rs` | `MediaWorkKind`, `ProducedBy`, `IdentityEvidenceTarget`, `LocationProof`, `AliasProof`, `RenameProof` |
-| `ingest.rs` | ingest value types, `IngestRepo` and impl, alias/rename helpers |
-| `works.rs` | `MediaWork`/`MediaVariant` types, traits, impls, row codecs |
-| `assets.rs` | `FileAsset`/`FileVersion` types, traits, impls, row codecs |
-| `locations.rs` | `FileLocation` types, `FileLocationRepo`, location inserts and codecs |
-| `evidence.rs` | `IdentityEvidence` types, `IdentityEvidenceRepo`, evidence insert and codec |
-| `snapshots.rs` | `MediaSnapshot` types, `MediaSnapshotRepo`, codecs |
-| `*_test.rs` | the former `identity_test.rs` tests, grouped by aggregate |
-| `identity_test_support.rs` | shared test helpers (`fresh`, `create_location`, `create_version`) |
+- `mod.rs`: module docs, `pub use` of every submodule, `SqliteIdentityRepo`, `Repository` impl.
+- `vocab.rs`, `ingest.rs`, `works.rs`, `assets.rs`, `locations.rs`, `evidence.rs`,
+  `snapshots.rs`: types, traits, impls and codecs per aggregate.
+- Former `identity_test.rs` tests move to sibling `*_test.rs` files per aggregate; shared
+  helpers go to `identity_test_support.rs`.
+- Items shared between submodules widen from private to `pub(super)`; nothing becomes `pub`.
+- One non-move edit: the shared test helper `create_location` opens its transaction through
+  `begin_write_first` because `check-transaction-openers` does not exempt the new support file.
 
-Each submodule is `mod` (private) and re-exported with `pub use`, so every
-public path is unchanged. Items that sibling submodules share (row codecs,
-`insert_*` helpers, `parse` on vocabularies) widen from private to
-`pub(super)`; nothing becomes `pub`.
+## Success
 
-## Verification
+- `voom_store::repo::media::identity` exports the same public paths; no caller is edited.
+- Every submodule is under about 800 lines.
+- The 54 tests of the old `identity_test.rs` exist unchanged in behavior.
 
-- Test count preserved: 54 tests before and after.
-- `cargo test -p voom-store`, `just lint`, `just check-test-layout`, `just ci`.
-- No caller outside `identity/` is edited.
+## Validation
+
+- Contract: public re-export surface and moved bodies = `task-test-not-applicable` (pure
+  relocation; the unchanged compile of all workspace callers and the existing behavioral
+  tests are the proof).
+- Contract: test-layout and transaction-opener structure = existing guards
+  (`just check-test-layout`, `just check-transaction-openers`).
+- Run `cargo test -p voom-store identity`, `just lint`, `just ci`.
