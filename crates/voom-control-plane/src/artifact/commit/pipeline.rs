@@ -13,15 +13,6 @@ pub enum PendingCommitRecordError {
     AfterPending(VoomError),
 }
 
-impl PendingCommitRecordError {
-    #[must_use]
-    pub fn into_inner(self) -> VoomError {
-        match self {
-            Self::BeforePending(err) | Self::AfterPending(err) => err,
-        }
-    }
-}
-
 pub async fn create_pending_commit_with_started_event_in_tx<R>(
     artifacts: &R,
     events: &SqliteEventRepo,

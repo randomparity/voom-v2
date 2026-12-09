@@ -226,6 +226,7 @@ fn vaapi_binding(root: &Path, decoders: Vec<String>) -> VaapiDeviceBinding {
             encoders: vec!["hevc_vaapi".to_owned()],
             decoders,
             max_sessions: 1,
+            encode_pixel_formats: vec!["nv12".to_owned()],
         },
     }
 }
