@@ -167,7 +167,10 @@ async fn drive_open_intents(
     let Some(listing) = until_shutdown(shutdown, open_commit_intents(context)).await else {
         return Ok(DrivePass::ShutdownObserved);
     };
-    let mut groups = std::collections::BTreeMap::<u64, Vec<OpenCommitIntent>>::new();
+    let mut groups = std::collections::BTreeMap::<
+        voom_core::AudioExtractOperationId,
+        Vec<OpenCommitIntent>,
+    >::new();
     for intent in listing?.intents {
         if *shutdown.borrow() != ShutdownKind::Running {
             return Ok(DrivePass::ShutdownObserved);

@@ -476,7 +476,7 @@ impl ControlPlaneClient {
 
     pub async fn complete_commit_group(
         &self,
-        operation_id: u64,
+        operation_id: voom_core::AudioExtractOperationId,
         request: &RetryRequest<CommitGroupCompleteRequest>,
     ) -> Result<voom_worker_protocol::CommitGroupCompleteOutcome, VoomError> {
         self.send(

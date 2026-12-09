@@ -187,6 +187,12 @@ define_id!(ExternalSystemId);
 define_id!(ExternalPathMappingId);
 define_id!(ExternalSystemLinkId);
 
+// --- Audio operations (#1048) ---
+define_id!(AudioExtractOperationId);
+define_id!(AudioExtractDispatchAttemptId);
+define_id!(AudioSynthesisOperationId);
+define_id!(AudioSynthesisDispatchAttemptId);
+
 #[cfg(test)]
 #[path = "ids_test.rs"]
 mod tests;

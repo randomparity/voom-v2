@@ -10,7 +10,7 @@ use voom_control_plane::artifact::{
     VerifyArtifactReport,
 };
 use voom_core::ids::ArtifactCommitIntentId;
-use voom_core::{ArtifactHandleId, ErrorCode};
+use voom_core::{ArtifactHandleId, AudioExtractOperationId, ErrorCode};
 use voom_store::repo::media::artifacts::{ArtifactCommitState, ArtifactVerificationStatus};
 
 use crate::cli::{ArtifactCommand, ArtifactStateArg};
@@ -401,7 +401,7 @@ async fn abandon_extraction_group(
         Err(code) => return Ok(code),
     };
     match cp
-        .abandon_extraction_group(operation_id, dispatch_generation)
+        .abandon_extraction_group(AudioExtractOperationId(operation_id), dispatch_generation)
         .await
     {
         Ok(group) => emit_ok(
@@ -525,7 +525,7 @@ impl From<CommitArtifactReport> for CommitArtifactData {
 impl From<ExtractionGroupAbandonment> for ExtractionGroupData {
     fn from(group: ExtractionGroupAbandonment) -> Self {
         Self {
-            operation_id: group.operation_id,
+            operation_id: group.operation_id.0,
             dispatch_generation: group.dispatch_generation,
             members: group
                 .members
