@@ -1,7 +1,7 @@
 //! Unit coverage for the pure [`LocalWorkerKind`] mappings. The full
 //! register -> spawn -> record -> retire lifecycle (which needs the bundled
 //! worker binary built as a sibling) lives in
-//! `tests/local_worker_lifecycle.rs`.
+//! `tests/flows/local_worker_lifecycle.rs`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
