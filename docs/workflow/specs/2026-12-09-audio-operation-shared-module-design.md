@@ -31,8 +31,8 @@ and failure ordering stay in the two repo modules.
   (it exists on synthesis today); the extract alias gains it as additive surface.
 - The abort-membership check and `require_unreserved_targets` in the extract repo hold the
   operation id as `AudioExtractOperationId` instead of bare `u64` (criterion 4).
-- Obsolete paths removed: both private `parse` for the attempt status, `optional_u64`
-  (synthesis), the 29 row-decode and 24 lease-bind `stringify!` context blocks. Deliberately unchanged: claim validation
+- Obsolete paths removed: both private `parse` for the attempt status; synthesis `optional_u64` is a
+  one-line wrapper over the shared helper, the 29 row-decode and 24 lease-bind `stringify!` context blocks. Deliberately unchanged: claim validation
   (`is_empty` vs `trim`, different messages), all SQL, `worker_id` typing (excluded).
 - Exclusion: synthesis attempt `worker_id` -> `WorkerId` (parent #1020).
 
