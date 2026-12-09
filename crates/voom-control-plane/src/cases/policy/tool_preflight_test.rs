@@ -1842,3 +1842,30 @@ async fn target_owner_resolution_does_not_grow_with_target_count() {
     assert_eq!(counts[0], counts[1]);
     assert_eq!(counts[0], 2, "one location read and one root resolution");
 }
+
+#[tokio::test]
+async fn targets_sharing_one_file_version_resolve_to_the_same_owner() {
+    let (cp, _tmp) = cp().await;
+    let owner = activate_owner_node(
+        &cp,
+        "shared-version-owner",
+        &[("scanner", &[OperationKind::ScanLibrary])],
+    )
+    .await;
+    let file = owned_root_with_file(&cp, owner.node_id).await;
+    let targets: Vec<_> = (0..2)
+        .map(|ordinal| PolicyToolTarget {
+            ordinal,
+            file_version_id: file,
+        })
+        .collect();
+
+    let owners = cp.resolve_target_owners(&targets).await.unwrap();
+
+    assert!(
+        owners
+            .iter()
+            .all(|o| matches!(o, super::TargetOwner::Owned(id) if *id == owner.node_id))
+    );
+    assert_eq!(owners.len(), 2);
+}

@@ -342,9 +342,13 @@ impl SqliteTicketRepo {
         scope: &WorkflowPhaseScope<'_>,
     ) -> Result<Vec<PhaseTicketRef>, VoomError> {
         let rows = sqlx::query(
-            "SELECT id, json_extract(payload, '$.node_id') AS node_id, \
-                    json_extract(payload, '$.rendered_payload.source_file_version_id') \
-                        AS source_file_version_id \
+            "SELECT id, \
+                    CASE WHEN json_type(payload, '$.node_id') = 'text' \
+                         THEN json_extract(payload, '$.node_id') END AS node_id, \
+                    CASE WHEN json_type(payload, '$.rendered_payload.source_file_version_id') \
+                              = 'integer' \
+                         THEN json_extract(payload, '$.rendered_payload.source_file_version_id') \
+                    END AS source_file_version_id \
              FROM tickets WHERE job_id = ? \
              AND (json_extract(payload, '$.workflow_id') = ? \
                   OR json_extract(payload, '$.workflow_id') GLOB ?) ORDER BY id ASC",

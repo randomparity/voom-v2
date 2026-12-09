@@ -1353,6 +1353,24 @@ async fn workflow_phase_ticket_projections_preserve_each_scope() {
             (file.id, Some("verify"), Some(FileVersionId(10))),
         ]
     );
+    sqlx::query(
+        "UPDATE tickets SET payload = json_set(payload, '$.node_id', 5, \
+         '$.rendered_payload.source_file_version_id', 'x') WHERE id = ?",
+    )
+    .bind(i64::try_from(file.id.0).unwrap())
+    .execute(&repo.pool)
+    .await
+    .unwrap();
+    let refs = repo.ticket_refs_for_workflow_phase(&scope).await.unwrap();
+    assert_eq!(
+        (
+            refs[1].ticket_id,
+            &refs[1].node_id,
+            refs[1].source_file_version_id
+        ),
+        (file.id, &None, None),
+        "a mistyped payload on one ticket is skipped, not an error"
+    );
     let states = repo
         .ticket_states(&[file.id, TicketId(9_999_999), exact.id])
         .await

@@ -168,7 +168,10 @@ impl ControlPlane {
         let located = targets
             .iter()
             .map(|target| {
-                let locations = rooted.remove(&target.file_version_id).unwrap_or_default();
+                let locations = rooted
+                    .get(&target.file_version_id)
+                    .cloned()
+                    .unwrap_or_default();
                 match single_live_rooted(target.file_version_id, locations) {
                     Ok(location) => Ok(Ok((target, location))),
                     Err(error @ VoomError::Config(_)) => Ok(Err(UnavailableTool {
