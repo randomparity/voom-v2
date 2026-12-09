@@ -9,6 +9,7 @@ use voom_events::payload::{
     NodeHeartbeatRecordedPayload, NodeMarkedStalePayload, NodeRegisteredPayload, NodeRetiredPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::StorePool;
 use voom_store::repo::execution::nodes::{NewNode, Node, NodeKind, NodeStatus};
 
 use crate::ControlPlane;
@@ -49,7 +50,8 @@ impl ControlPlane {
         }
         let generated = self.generate_node_token();
         let now = self.clock().now();
-        let mut tx = begin_write_first(&self.pool, "nodes: register_node").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "nodes: register_node").await?;
         let node = self
             .nodes
             .register_in_tx(
@@ -97,7 +99,8 @@ impl ControlPlane {
         // The token/status check reads before the heartbeat write. Node
         // heartbeats run on every agent's timer alongside `remote_recover`'s
         // writes to the same table, so this contends in practice (ADR 0083).
-        let mut tx = begin_read_then_write(&self.pool, "nodes: heartbeat_node").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "nodes: heartbeat_node").await?;
         let auth = self
             .nodes
             .auth_record_in_tx(&mut tx, node_id)
@@ -155,7 +158,8 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository and event-append errors.
     pub async fn mark_stale_nodes(&self, now: OffsetDateTime) -> Result<Vec<Node>, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "nodes: mark_stale_nodes").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "nodes: mark_stale_nodes").await?;
         let candidates = self.nodes.stale_candidates_in_tx(&mut tx).await?;
         let mut changed = Vec::new();
         for candidate in candidates {
@@ -226,7 +230,8 @@ impl ControlPlane {
         expected_epoch: u64,
         now: OffsetDateTime,
     ) -> Result<Node, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "nodes: retire_node").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "nodes: retire_node").await?;
         let current = self
             .nodes
             .active_context_in_tx(&mut tx, node_id)

@@ -8,6 +8,7 @@ mod media;
 
 use std::path::PathBuf;
 use std::time::Duration;
+use voom_store::StorePool;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -953,10 +954,12 @@ async fn assert_exact_generation(fixture: &CompatibilityFixture) {
             fixture.pool.clone(),
         );
     let record = repo.get_by_key(&key).await.unwrap().unwrap();
-    let mut transaction =
-        voom_store::tx::begin_read_only(&fixture.pool, "test: exact compatibility generation")
-            .await
-            .unwrap();
+    let mut transaction = voom_store::tx::begin_read_only(
+        &StorePool::wrap(&fixture.pool),
+        "test: exact compatibility generation",
+    )
+    .await
+    .unwrap();
     let canonical = voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo::require_committed_lineage_in_tx(&mut transaction, &record).await.unwrap();
     let mut stale = record.clone();
     stale.operation.dispatch_generation += 1;

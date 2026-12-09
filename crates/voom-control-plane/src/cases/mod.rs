@@ -16,6 +16,7 @@ use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::VoomError;
 use voom_events::{Event, EventEnvelope, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::audit::events::{EventRepo, SqliteEventRepo};
 
 pub(crate) mod config;
@@ -39,7 +40,7 @@ pub(crate) use tests::{
     transcodable_input,
 };
 
-pub(crate) async fn commit_tx(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+pub(crate) async fn commit_tx(tx: StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))

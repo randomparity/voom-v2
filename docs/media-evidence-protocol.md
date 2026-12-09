@@ -136,7 +136,7 @@ An `unavailable` physical-read measurement leaves this physical budget unverifie
 logical-read scheduling limits do not establish physical-budget compliance.
 
 A cell is one candidate configuration × one corpus × one cache state. A run that would exceed
-a budget is not started: the harness stops scheduling files past `--max-bytes`, and the
+a budget is not started: the harness stopped scheduling files past `--max-bytes`, and the
 operator splits or schedules the work instead.
 
 ## Comparison thresholds
@@ -159,8 +159,8 @@ of variation (sample standard deviation divided by mean) over its repetitions.
   into a speed comparison or a rate.
 
 Primary metrics, in priority order: first durable observation, complete library, total
-logical and physical bytes, then CPU and memory. The #788 replay harness cannot measure
-first durable observation, because it does not publish. A candidate owner comparing that
+logical and physical bytes, then CPU and memory. The #788 replay harness could not measure
+first durable observation, because it did not publish. A candidate owner comparing that
 metric first captures a stage-0 cell with the same instrument it will use for candidates,
 before any candidate run. Without that cell, the metric is reported inconclusive.
 
@@ -222,7 +222,7 @@ Exclusions recorded at freeze:
 
 ## How a capture was made
 
-The capture ran as follows, with the workers built at the commit under test:
+The capture ran as follows, with the workers built at the commit under test.
 
 The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
 

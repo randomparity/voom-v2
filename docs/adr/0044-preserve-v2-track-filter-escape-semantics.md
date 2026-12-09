@@ -31,7 +31,7 @@ It would also make upgrade and rollback behavior depend on which binary first
 accepted the source.
 
 Design:
-[`docs/workflow/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md`](../workflow/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md).
+[`2026-07-27-issue-358-track-filter-escape-semantics-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-27-issue-358-track-filter-escape-semantics-design.md).
 
 ## Decision
 

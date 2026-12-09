@@ -244,7 +244,7 @@ async fn verification_persistence_survives_a_concurrent_writer_attempt() {
     );
     let release_writer = async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        commit_tx(competing_writer).await.unwrap();
+        competing_writer.commit().await.unwrap();
     };
     let (report, ()) = tokio::join!(persistence, release_writer);
     let report = report.unwrap();

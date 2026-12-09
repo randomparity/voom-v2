@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::StorePool;
 use time::{Duration, OffsetDateTime};
 use voom_core::{FileVersionId, JobId, TicketOperation, VoomError};
 
@@ -404,9 +405,12 @@ async fn offset_eligibility_pre_lease_retry_accepts_due_positive_offset() {
         .execute(&fixture.repo.pool)
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&fixture.repo.pool, "test: offset retry")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&fixture.repo.pool),
+        "test: offset retry",
+    )
+    .await
+    .unwrap();
     let retry = fixture
         .repo
         .transition_ready_before_lease_failure_in_tx(
@@ -1512,7 +1516,7 @@ async fn scan_recovery_skips_terminal_history_before_candidate_cap() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_only(&pool, "scan recovery test")
+    let mut tx = crate::tx::begin_read_only(&StorePool::wrap(&pool), "scan recovery test")
         .await
         .unwrap();
     let selected = repo
@@ -1540,7 +1544,7 @@ async fn scan_recovery_bounds_candidates_and_retains_invalid_terminal_linkage() 
         .unwrap();
     sqlx::query("WITH RECURSIVE copies(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM copies WHERE n <= 1000) INSERT INTO tickets (kind, state, priority, payload, attempt, max_attempts, next_eligible_at, created_at, state_changed_at) SELECT kind, state, priority, payload, attempt, max_attempts, next_eligible_at, created_at, state_changed_at FROM tickets, copies WHERE tickets.id = ?")
         .bind(i64::try_from(ticket.id.0).unwrap()).execute(&pool).await.unwrap();
-    let mut tx = crate::tx::begin_read_only(&pool, "scan recovery test")
+    let mut tx = crate::tx::begin_read_only(&StorePool::wrap(&pool), "scan recovery test")
         .await
         .unwrap();
     let selected = repo
@@ -1556,7 +1560,7 @@ async fn scan_recovery_decodes_corrupt_selected_ticket_before_missing_link() {
     let (pool, _tmp) = pool().await;
     let (repo, _) = scan_recovery_ticket(&pool).await;
     sqlx::query("UPDATE tickets SET created_at = 'invalid timestamp', payload = json_set(payload, '$.rendered_payload.scan_session_id', '999999')").execute(&pool).await.unwrap();
-    let mut tx = crate::tx::begin_read_only(&pool, "scan recovery test")
+    let mut tx = crate::tx::begin_read_only(&StorePool::wrap(&pool), "scan recovery test")
         .await
         .unwrap();
     assert!(matches!(

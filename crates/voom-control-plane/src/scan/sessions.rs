@@ -10,6 +10,8 @@ use voom_events::payload::{
     ScanObservationBatchAcceptedPayload, ScanSessionLifecyclePayload, ScanSessionSucceededPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::StorePool;
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
@@ -141,7 +143,11 @@ impl ControlPlane {
         idle_timeout_seconds: u32,
     ) -> Result<ScanSession, VoomError> {
         validate_idle_timeout(idle_timeout_seconds)?;
-        let mut tx = begin_read_then_write(&self.pool, "sessions: request_scan_session").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "sessions: request_scan_session",
+        )
+        .await?;
         let now = self.clock().now();
         let expired = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
         for session in &expired {
@@ -418,7 +424,11 @@ impl ControlPlane {
         id: ScanSessionId,
         reason: ScanTerminalReason,
     ) -> Result<ScanSession, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "sessions: cancel_scan_session").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "sessions: cancel_scan_session",
+        )
+        .await?;
         let now = self.clock().now();
         let session = self
             .scan_sessions
@@ -480,7 +490,11 @@ impl ControlPlane {
         &self,
         input: RemoteScanInspectInput,
     ) -> Result<ScanSession, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "sessions: inspect_remote_scan_session").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "sessions: inspect_remote_scan_session",
+        )
+        .await?;
         self.require_scan_authority_in_tx(&mut tx, &input.scan_auth())
             .await?;
         let session = self
@@ -494,8 +508,11 @@ impl ControlPlane {
         &self,
         input: RemoteScanReconciliationInput,
     ) -> Result<ScanReconciliationPage, VoomError> {
-        let mut tx =
-            begin_read_only(&self.pool, "sessions: inspect_remote_scan_reconciliation").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "sessions: inspect_remote_scan_reconciliation",
+        )
+        .await?;
         self.require_scan_authority_in_tx(&mut tx, &input.auth.scan_auth())
             .await?;
         self.owned_scan_session_in_tx(&mut tx, input.auth.scan_session_id, input.auth.node_id)
@@ -519,7 +536,7 @@ impl ControlPlane {
 impl ControlPlane {
     async fn finish_new_scan_completion(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         input: RemoteScanCompleteInput,
         replay: ScanReplayIdentity,
         session: ScanSession,
@@ -579,7 +596,7 @@ impl ControlPlane {
 
     async fn accept_new_scan_batch(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         input: RemoteScanBatchInput,
         replay: ScanReplayIdentity,
         session: ScanSession,
@@ -628,7 +645,7 @@ impl ControlPlane {
 
     async fn finish_batch_ledger_replay(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         input: &RemoteScanBatchInput,
         replay: ScanReplayIdentity,
         now: OffsetDateTime,
@@ -756,7 +773,7 @@ impl ControlPlane {
 
     async fn stale_remote_scan<T>(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         replay: &ScanReplayIdentity,
         session: ScanSession,
         error: VoomError,
@@ -818,7 +835,7 @@ impl ControlPlane {
 
     async fn finish_scan_replay<T>(
         &self,
-        tx: Transaction<'_, Sqlite>,
+        tx: StoreTx<'_>,
         replay: &ScanReplayIdentity,
         stored: RemoteMutationReplay,
         label: &str,
@@ -832,7 +849,7 @@ impl ControlPlane {
 
     async fn finish_scan_error<T>(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         replay: &ScanReplayIdentity,
         error: VoomError,
     ) -> Result<T, VoomError> {
@@ -856,10 +873,7 @@ impl ControlPlane {
     }
 }
 
-async fn rollback_scan_error<T>(
-    tx: Transaction<'_, Sqlite>,
-    error: VoomError,
-) -> Result<T, VoomError> {
+async fn rollback_scan_error<T>(tx: StoreTx<'_>, error: VoomError) -> Result<T, VoomError> {
     match tx.rollback().await {
         Ok(()) => Err(error),
         Err(rollback_error) => Err(VoomError::database(format!(

@@ -1,3 +1,4 @@
+use crate::StorePool;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use time::OffsetDateTime;
@@ -608,7 +609,11 @@ impl SqliteScanSessionRepo {
         &self,
         query: ScanReconciliationQuery,
     ) -> Result<ScanReconciliationPage, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "scan_sessions: reconciliation_page").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "scan_sessions: reconciliation_page",
+        )
+        .await?;
         let page = self.reconciliation_page_in_tx(&mut tx, query).await?;
         tx.commit().await.map_err(|error| {
             VoomError::database_context("commit scan reconciliation transaction", error)

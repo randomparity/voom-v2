@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::Stdio;
 use std::time::Duration;
+use voom_store::StorePool;
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -545,8 +546,11 @@ impl ControlPlane {
         accelerator: Option<&ResolvedLocalVideoAcceleratorConfig>,
         profiles: (MediaToolProfile, MediaToolProfile),
     ) -> Result<(voom_store::repo::execution::workers::Worker, Child), VoomError> {
-        let mut tx =
-            begin_write_first(&self.pool, "local_worker: register_spawn_and_claim").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "local_worker: register_spawn_and_claim",
+        )
+        .await?;
         let worker = self
             .register_supervisor_worker_in_tx(
                 &mut tx,

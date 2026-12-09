@@ -3,6 +3,7 @@ use super::{
     ArtifactVerificationStatus, ErrorCode, FailureClass, JobId, LeaseId, NewArtifactVerification,
     SqliteArtifactRepo, TicketId, VoomError, WorkerId, parse_error_code, parse_failure_class,
 };
+use crate::StorePool;
 use sqlx::Row;
 
 use super::super::common::{
@@ -160,7 +161,9 @@ impl SqliteArtifactRepo {
         &self,
         lease_id: LeaseId,
     ) -> Result<Option<ArtifactVerification>, VoomError> {
-        let mut tx = crate::tx::begin_read_only(&self.pool, "verification workflow lease").await?;
+        let mut tx =
+            crate::tx::begin_read_only(&StorePool::wrap(&self.pool), "verification workflow lease")
+                .await?;
         let result = self
             .verification_for_workflow_lease_in_tx(&mut tx, lease_id)
             .await?;

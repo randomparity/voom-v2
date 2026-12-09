@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::StorePool;
 use serde_json::json;
 use time::Duration;
 use voom_core::{PolicyVersionId, ScanSessionId};
@@ -1660,9 +1661,10 @@ async fn fresh_with_one_live_location() -> (
 async fn live_rooted_location_lookup_preserves_retired_version_and_corruption_evidence() {
     let (repo, loc, _tmp) = fresh_with_one_live_location().await;
     let (root, locator) = loc.rooted_address().unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "rooted lookup fixture")
-        .await
-        .unwrap();
+    let mut tx =
+        crate::tx::begin_read_then_write(&StorePool::wrap(&repo.pool), "rooted lookup fixture")
+            .await
+            .unwrap();
     repo.retire_file_version_in_tx(&mut tx, loc.file_version_id, T0, 0)
         .await
         .unwrap();
@@ -1675,7 +1677,7 @@ async fn live_rooted_location_lookup_preserves_retired_version_and_corruption_ev
     assert_eq!(found.file_version_id, loc.file_version_id);
     sqlx::query("UPDATE file_locations SET observed_at = 'invalid' WHERE id = ?")
         .bind(i64::try_from(loc.id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
     assert!(matches!(
@@ -1685,7 +1687,7 @@ async fn live_rooted_location_lookup_preserves_retired_version_and_corruption_ev
     sqlx::query("UPDATE file_locations SET observed_at = ? WHERE id = ?")
         .bind(iso8601(T0).unwrap())
         .bind(i64::try_from(loc.id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
     repo.retire_file_location_in_tx(&mut tx, loc.id, T0, 0)

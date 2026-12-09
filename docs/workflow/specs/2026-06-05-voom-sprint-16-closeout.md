@@ -6,7 +6,7 @@ date: 2026-06-05
 sprint: 16
 references:
   - docs/specs/voom-control-plane-design.md
-  - docs/workflow/specs/2026-05-29-voom-sprint-16-design.md
+  - https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-05-29-voom-sprint-16-design.md
   - docs/superpowers/plans/2026-06-05-voom-sprint-16-closeout.md
   - docs/adr/0005-plan-phase-entry-point.md
   - docs/adr/0006-workflow-summary-schema.md

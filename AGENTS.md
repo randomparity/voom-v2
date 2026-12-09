@@ -214,7 +214,7 @@ Adding a new crate: add it to `[workspace] members`, set `version.workspace = tr
 
 - ADRs: `docs/adr/`
 - Living design specs: `docs/specs/`
-- Working specs: `docs/workflow/specs/`, kept about 60 days from their last content change (ADR 0156); `just stale-specs` lists the ones past that window. Implementation plans are not committed.
+- Working specs: `docs/workflow/specs/`, reviewed for removal after about 60 days from their last content change (ADR 0156); `just stale-specs` lists the ones past that window. Implementation plans are not committed.
 - Migrations: `migrations/*.sql` (embedded privately by `voom-store`)
 - Insta snapshots: `crates/voom-cli/tests/snapshots/`
 - Clippy/lints config: `[workspace.lints]` in root `Cargo.toml` (pedantic on, panic/unwrap/expect denied)

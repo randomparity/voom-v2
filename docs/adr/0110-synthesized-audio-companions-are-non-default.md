@@ -24,7 +24,7 @@ retains its existing metadata-preservation behavior.
 This partially supersedes only the default-equality requirement in
 [ADR 0043, Validate the complete companion set before publication](0043-recoverable-audio-synthesis-lineage.md#validate-the-complete-companion-set-before-publication)
 and item 6 of the historical design's
-[Complete result validation](../workflow/specs/2026-07-27-issue-333-audio-synthesis-lineage-design.md#complete-result-validation).
+[Complete result validation](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-27-issue-333-audio-synthesis-lineage-design.md#complete-result-validation).
 Their remaining metadata, lineage, fencing and validation decisions continue to govern.
 
 The FFmpeg synthesis worker explicitly sets dispositions and requires the actual

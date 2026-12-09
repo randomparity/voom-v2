@@ -34,7 +34,7 @@ process-launch timeout with **no** pool, so it is not an instance of the bad
 pattern.
 
 Design doc:
-[`docs/workflow/specs/2026-06-05-issue-187-paused-time-db-guardrail-design.md`](../workflow/specs/2026-06-05-issue-187-paused-time-db-guardrail-design.md).
+[`2026-06-05-issue-187-paused-time-db-guardrail-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-06-05-issue-187-paused-time-db-guardrail-design.md).
 
 ## Decision
 

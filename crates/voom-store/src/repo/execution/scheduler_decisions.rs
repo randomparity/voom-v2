@@ -1,5 +1,6 @@
 //! Durable scheduler decision logs.
 
+use crate::StorePool;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -248,7 +249,9 @@ impl SqliteSchedulerDecisionRepo {
         &self,
         input: NewSchedulerDecision,
     ) -> Result<SchedulerDecision, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "scheduler_decisions: create").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "scheduler_decisions: create")
+                .await?;
         let decision = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -281,8 +284,11 @@ impl SqliteSchedulerDecisionRepo {
         &self,
         input: NewSchedulerDecision,
     ) -> Result<SchedulerDecision, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "scheduler_decisions: create_or_suppress").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "scheduler_decisions: create_or_suppress",
+        )
+        .await?;
         let decision = self.create_or_suppress_in_tx(&mut tx, input).await?;
         tx.commit()
             .await

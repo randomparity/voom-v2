@@ -11,6 +11,7 @@ use voom_core::{
 };
 use voom_events::payload::ScanSessionLifecyclePayload;
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::scan::sessions::ScanSession;
 
@@ -409,7 +410,7 @@ impl ControlPlane {
     /// replays return a deterministic error instead of re-failing decode.
     pub(crate) async fn finish_replay_in_tx<T, F>(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         slot: ReplaySlot,
         replay: RemoteMutationReplay,
         decode: F,

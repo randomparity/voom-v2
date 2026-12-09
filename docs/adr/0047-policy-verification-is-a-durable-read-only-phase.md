@@ -20,7 +20,7 @@ the file chain, so mapping it to either existing success value would misstate op
 history and `run_if ... modified` semantics.
 
 Design:
-[`docs/workflow/specs/2026-07-27-issue-334-policy-verification-design.md`](../workflow/specs/2026-07-27-issue-334-policy-verification-design.md).
+[`2026-07-27-issue-334-policy-verification-design.md`](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-27-issue-334-policy-verification-design.md).
 
 ## Decision
 

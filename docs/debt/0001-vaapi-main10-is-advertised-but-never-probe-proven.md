@@ -2,7 +2,7 @@
 
 ## Status
 
-> **Resolved by the VAAPI 10-bit encode probe and `encode_pixel_formats` descriptor field (#1052, ADR 0158)** (2026-12-08). Spawn-time exclusion of an unproven device remains the following piece of #1034.
+> **Resolved by the VAAPI 10-bit encode probe and `encode_pixel_formats` descriptor field (#1052, ADR 0158)** (2026-12-08). Spawn-time exclusion of a device that did not prove the profile's encode format is done by #1053.
 
 ## Concern
 
@@ -75,4 +75,4 @@ target: docs/adr/0052-vaapi-device-identity-and-probe-proven-capability.md
 
 Raised by `/review-loop --base main` on the issue-409 VAAPI branch, run
 `challenge-409-r1`, 2026-07-30. Recorded as finding F9 in
-`docs/workflow/specs/2026-07-29-issue-409-vaapi-video-acceleration-plan.md`.
+<https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-07-29-issue-409-vaapi-video-acceleration-plan.md>.

@@ -496,9 +496,12 @@ async fn execution_routes_use_one_unauthorized_bearer_response() {
 async fn bogus_bearer_tokens_never_wait_on_the_write_lock() {
     let fixture = api_fixture().await;
     let pool = voom_store::connect(&fixture.url).await.unwrap();
-    let writer = voom_store::tx::begin_read_then_write(&pool, "test: hold the write lock")
-        .await
-        .unwrap();
+    let writer = voom_store::tx::begin_read_then_write(
+        &voom_store::StorePool::wrap(&pool),
+        "test: hold the write lock",
+    )
+    .await
+    .unwrap();
 
     for (path, command, body) in fixture.execution_routes() {
         let settled = tokio::time::timeout(

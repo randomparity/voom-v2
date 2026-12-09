@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::error::Error as _;
 use std::num::TryFromIntError;
 
@@ -1291,11 +1292,12 @@ async fn get_by_id_reads_the_operation_and_misses_unknown_ids() {
 #[tokio::test]
 async fn create_planned_waits_for_a_concurrent_writer_instead_of_failing_busy() {
     let fixture = fixture().await;
-    let mut holder = crate::tx::begin_read_then_write(&fixture.pool, "test: holder")
-        .await
-        .unwrap();
+    let mut holder =
+        crate::tx::begin_read_then_write(&StorePool::wrap(&fixture.pool), "test: holder")
+            .await
+            .unwrap();
     sqlx::query("UPDATE workers SET last_seen_at = last_seen_at")
-        .execute(&mut *holder)
+        .execute(&mut **holder)
         .await
         .unwrap();
     let repo = fixture.repo.clone();

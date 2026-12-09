@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
+use voom_store::StorePool;
 
 #[test]
 fn stored_compatibility_corruption_is_database_error() {
@@ -341,13 +342,14 @@ async fn waiter_replays_publication_committed_between_snapshots() {
     };
     let publish = async {
         gate.at_boundary.notified().await;
-        let mut tx = voom_store::tx::begin_write_first(&publisher, "waiter test publish")
-            .await
-            .unwrap();
+        let mut tx =
+            voom_store::tx::begin_write_first(&StorePool::wrap(&publisher), "waiter test publish")
+                .await
+                .unwrap();
         sqlx::query("UPDATE leases SET state='released',release_reason='released',released_at='1970-01-01T00:00:00Z' WHERE id=1")
-            .execute(&mut *tx).await.unwrap();
+            .execute(&mut **tx).await.unwrap();
         sqlx::query("UPDATE tickets SET state='succeeded' WHERE id=1")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .unwrap();
         let replay = context.replay_input(OffsetDateTime::UNIX_EPOCH);
@@ -423,13 +425,14 @@ async fn waiter_observes_publication(
         // The pool holds one connection: this returns only after the waiter's first read
         // released it, so the waiter has seen no replay yet and is about to park.
         drop(cp.pool.acquire().await.unwrap());
-        let mut tx = voom_store::tx::begin_write_first(&publisher, "waiter test publish")
-            .await
-            .unwrap();
+        let mut tx =
+            voom_store::tx::begin_write_first(&StorePool::wrap(&publisher), "waiter test publish")
+                .await
+                .unwrap();
         sqlx::query("UPDATE leases SET state='released',release_reason='released',released_at='1970-01-01T00:00:00Z' WHERE id=1")
-            .execute(&mut *tx).await.unwrap();
+            .execute(&mut **tx).await.unwrap();
         sqlx::query("UPDATE tickets SET state='succeeded' WHERE id=1")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .unwrap();
         let replay = context.replay_input(OffsetDateTime::UNIX_EPOCH);
@@ -570,9 +573,10 @@ async fn owner_commit() -> OwnerCommit {
     .unwrap();
     let input = owner_completion_input(&fixture.owner);
     let ticket = fixture.cp.tickets.get(TicketId(1)).await.unwrap().unwrap();
-    let mut tx = voom_store::tx::begin_read_then_write(pool, "test: owner publication")
-        .await
-        .unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_then_write(&StorePool::wrap(pool), "test: owner publication")
+            .await
+            .unwrap();
     let pending = stage_in_tx(
         &fixture.cp,
         &mut tx,
@@ -585,7 +589,7 @@ async fn owner_commit() -> OwnerCommit {
     .unwrap();
     tx.commit().await.unwrap();
     let commit = pending.commits[0];
-    let mut tx = voom_store::tx::begin_read_only(pool, "test: owner intent")
+    let mut tx = voom_store::tx::begin_read_only(&StorePool::wrap(pool), "test: owner intent")
         .await
         .unwrap();
     let intent = fixture
@@ -812,8 +816,11 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
 async fn admit_synthesis(cp: &ControlPlane, lease: LeaseId) -> Result<(), VoomError> {
     let ticket = cp.tickets.get(TicketId(1)).await?.unwrap();
     let lease = cp.leases.get(lease).await?.unwrap();
-    let mut tx =
-        voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: admit synthesis").await?;
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: admit synthesis",
+    )
+    .await?;
     let admitted =
         admit_audio_in_tx(cp, &mut tx, &ticket, &lease, OffsetDateTime::UNIX_EPOCH).await?;
     assert!(matches!(admitted, AudioAdmission::Dispatch(_)));
@@ -881,9 +888,12 @@ async fn abandoned_synthesis_commit_readmits_a_fresh_generation() {
         "{error}"
     );
     let ticket = cp.tickets.get(TicketId(1)).await.unwrap().unwrap();
-    let mut tx = voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: late completion")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: late completion",
+    )
+    .await
+    .unwrap();
     let error = stage_in_tx(
         cp,
         &mut tx,
@@ -989,8 +999,11 @@ async fn extraction_ticket(fixture: &WaitFixture) {
 async fn admit_extraction(cp: &ControlPlane, lease: LeaseId) -> Result<Vec<String>, VoomError> {
     let ticket = cp.tickets.get(TicketId(1)).await?.unwrap();
     let lease = cp.leases.get(lease).await?.unwrap();
-    let mut tx =
-        voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: admit extraction").await?;
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: admit extraction",
+    )
+    .await?;
     let admitted =
         admit_audio_in_tx(cp, &mut tx, &ticket, &lease, OffsetDateTime::UNIX_EPOCH).await?;
     commit_tx(tx).await?;
@@ -1080,9 +1093,12 @@ async fn extraction_admission_over_an_abandoned_predecessor_dispatches_a_fresh_o
         .fetch_one(&fixture.publisher)
         .await
         .unwrap();
-    let mut tx = voom_store::tx::begin_read_then_write(&fixture.publisher, "test: abandon")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(&fixture.publisher),
+        "test: abandon",
+    )
+    .await
+    .unwrap();
     voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
         u64::try_from(operation_id).unwrap(),

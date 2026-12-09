@@ -124,3 +124,9 @@ auditing them mechanically instead.
   expired and which tickets it requeued, and those IDs come from the scan.
   Restructuring the query to derive them from `RETURNING` would rewrite working
   batch and retry-accounting logic to avoid a one-word change to `BEGIN`.
+
+## Later decision: StorePool and StoreTx boundary types
+
+[ADR 0157](0157-store-pool-and-tx-boundary-types.md) (issue #1044) moves this record's rule onto the
+opaque `voom_store::StorePool` and `voom_store::StoreTx` types: the named openers take
+`&StorePool` and return `StoreTx`. The decision above is otherwise unchanged.
