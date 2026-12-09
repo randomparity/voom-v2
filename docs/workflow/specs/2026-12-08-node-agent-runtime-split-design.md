@@ -38,7 +38,8 @@ HeldLeaseGuard}` still resolve.
 
 ## Validation
 
-- Public and `pub(crate)` re-exports: focused-test: the crate and its integration tests compile
-  and pass against unchanged call sites.
+- Public and `pub(crate)` re-exports: task-test-not-applicable: pure relocation with no new
+  behavior to drive red; the crate and its integration tests compiling and passing against
+  unchanged call sites is the check.
 - Moved test bodies: task-test-not-applicable: pure relocation, checked by a normalized
   line-multiset diff against the pre-split files and by equal test counts.
