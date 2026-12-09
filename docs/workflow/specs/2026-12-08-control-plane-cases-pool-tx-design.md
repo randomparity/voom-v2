@@ -20,10 +20,13 @@ In:
   with `StoreTx::conn`.
 - Minimum plumbing so the workspace compiles: `.into()` at every `open_with_pool*` call
   (tests, `voom-api`, `voom-test-support`, `voom-fakes`); `&StorePool::wrap(&cp.pool)` becomes
-  `&cp.pool` wherever the crate reads the field; two raw-pool reads (`probe_schema`,
-  `resolve_file_locations`) use `StorePool::as_raw`; sibling test files reach the raw pool
-  for SQL fixtures through the `#[cfg(test)]` `ControlPlane::pool_for_test`, now defined in
-  `lib_test.rs`.
+  `&cp.pool` wherever the crate reads the field (including non-test code in `artifact/`,
+  `scan/`, `workflow/` and `local_worker.rs`, which only drop the wrap or an import);
+  the raw-pool reads that remain use `StorePool::as_raw` because the voom-store function takes
+  an `sqlx` handle: `probe_schema` and the `#[cfg(test)]` `seed_test_storage_root` in
+  `open_with_pool_and_rng`, `ControlPlane::health`, and `resolve_file_locations` in
+  `tool_preflight.rs`; sibling test files reach the raw pool for SQL fixtures through the
+  `#[cfg(test)]` `ControlPlane::pool_for_test`, now defined in `lib_test.rs`.
 
 Out (owners): `artifact/`, `scan/`, `workflow/` beyond the plumbing above (#1047); dropping the
 `sqlx` dependency and the shell guard (#1019); collapsing repository `pool` fields (#1028);
