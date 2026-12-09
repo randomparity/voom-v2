@@ -49,7 +49,7 @@ fn basic_mp4_probe_snapshot() -> serde_json::Value {
 }
 
 const BASIC_FFPROBE_JSON: &str =
-    include_str!("../../voom-ffprobe-worker/fixtures/ffprobe/basic-mp4.json");
+    include_str!("../../../voom-ffprobe-worker/fixtures/ffprobe/basic-mp4.json");
 
 #[tokio::test]
 async fn scan_stage_verify_commit_flow_persists_committed_artifact() {

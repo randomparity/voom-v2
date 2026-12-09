@@ -451,7 +451,7 @@ re-run, either `voom policy list` to find the existing document id and
 The two-phase policy above is the minimal example. A set of committed samples in
 `crates/voom-control-plane/tests/fixtures/policies/` exercises the full V1(+V1.1)
 vocabulary; each has a planner-oracle test in
-`crates/voom-control-plane/tests/sample_policies_plan.rs` pinning what it plans:
+`crates/voom-control-plane/tests/policy/sample_policies_plan.rs` pinning what it plans:
 
 | Sample | What it does |
 |--------|--------------|

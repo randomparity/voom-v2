@@ -241,7 +241,9 @@ fn something() { /* ... */ }
 
 Integration tests stay in `crates/*/tests/`; `voom-cli` groups them into the
 `tests/envelope/` and `tests/e2e/` binaries (`main.rs` plus one module per former
-test file) so `tests/support` compiles once per group. The
+test file) so `tests/support` compiles once per group; `voom-control-plane`
+does the same with `tests/gates/` (feature-gated, `required-features = ["test"]`),
+`tests/policy/` and `tests/flows/`. The
 feature-gated helper `crates/voom-store/src/test_support.rs` stays
 as-is and is classified as test code by SonarCloud.
 

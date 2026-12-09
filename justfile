@@ -259,7 +259,7 @@ stress-constrained *LIMITS:
 
 # Run both ignored 100,000-location scan diagnostics
 scan-session-scale:
-    cargo test -p voom-control-plane --test scan_session_scale -- --ignored --nocapture
+    cargo test -p voom-control-plane --test flows scan_session_scale:: -- --ignored --nocapture
 
 # Run the scan diagnostics under explicit resource limits
 scan-session-scale-constrained *LIMITS:

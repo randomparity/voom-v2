@@ -57,7 +57,7 @@ fn basic_mp4_probe_snapshot() -> serde_json::Value {
 }
 
 const BASIC_FFPROBE_JSON: &str =
-    include_str!("../../voom-ffprobe-worker/fixtures/ffprobe/basic-mp4.json");
+    include_str!("../../../voom-ffprobe-worker/fixtures/ffprobe/basic-mp4.json");
 
 #[tokio::test]
 async fn blocking_use_lease_fails_commit_before_target_is_written() {
