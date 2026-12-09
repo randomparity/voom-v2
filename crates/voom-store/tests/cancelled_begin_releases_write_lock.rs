@@ -28,11 +28,11 @@
 //! * **fixed arm** — the same sweep through `begin_read_then_write`. The lock must
 //!   be takeable at every *N*, in every repeat.
 //! * **positive control** — a bare `pool.begin_with("BEGIN IMMEDIATE")` written
-//!   here rather than called through the opener. At least one *N* across the
-//!   repeats must leave the lock held. Without this arm the fixed arm is green
-//!   whether or not the sweep still straddles a vulnerable window, so a dependency
-//!   bump that moved the window outside 1..=8 would leave an assertion that passes
-//!   while proving nothing.
+//!   here rather than called through the opener. Sweeps repeat until one *N* leaves
+//!   the lock held, bounded by a deadline rather than a try count. Without this arm
+//!   the fixed arm is green whether or not the sweep still straddles a vulnerable
+//!   window, so a dependency bump that moved the window outside 1..=8 would leave an
+//!   assertion that passes while proving nothing.
 //!
 //! A red *control* means "check whether upstream closed the window", not "the fixed
 //! arm stopped covering" — the two arms count different clocks.
@@ -55,23 +55,25 @@ use voom_test_support::TempDatabase;
 /// warm fixture below; the control arm is what detects it if upstream ever moves it.
 const POLL_SWEEP: std::ops::RangeInclusive<usize> = 1..=8;
 
-/// Sweeps per arm. A single sweep is not a reliable observation — in the cold
+/// Sweeps for the fixed arm. A single sweep is not a reliable observation — in the cold
 /// fixture measured during design, 11 of 40 sweeps contained no leaking *N* at all,
 /// so asserting "fails at some *N*" on one sweep would go red about a quarter of the
 /// time for a reason unrelated to upstream. At the worst measured per-sweep miss
 /// rate, five repeats put that at 0.275^5 = 0.0016.
 const REPEATS: usize = 5;
 
-/// Sweeps for the *control* arm, deliberately fewer than the fixed arm's.
+/// Wall-clock budget for the *control* arm, replacing a fixed sweep count.
 ///
-/// The control dominates the serialized wall clock: at a leaking *N* its observer
-/// necessarily burns its whole ceiling, and the warm fixture leaks at *N* = 3 in 40
-/// of 40 sweeps. Measured on the design host, `--test-threads=1` — the shape the
-/// instrumented `coverage` job runs — five control repeats put the file at ~19.8s
-/// against the plan's 15s budget, in the job whose duration is this issue's subject.
-/// Three keeps the miss rate at 0.275^3 = 0.021, still far below a per-run flake
-/// budget, and the fixed arm keeps all five because its *N* values return promptly.
-const CONTROL_REPEATS: usize = 3;
+/// Whether a drop lands in the leaking window is a scheduling race, so any fixed
+/// number of sweeps fails some runner some day for a reason unrelated to the code
+/// (issue #1111). The control instead sweeps until the first stranded observation,
+/// which on the design host arrives in the first sweep, and fails only when this
+/// deadline passes with none. A sweep that finds no leak takes on the order of a
+/// second (eight settles of `SETTLE`), so 60s allows dozens of sweeps; the bound is
+/// deliberately generous rather than a computed probability, because misses on a
+/// loaded runner are correlated. If upstream closes the window the arm costs the
+/// full deadline plus at most one sweep before failing.
+const CONTROL_DEADLINE: Duration = Duration::from_mins(1);
 
 /// Gap between the cancellation and the observer's first attempt. It stops the
 /// observer taking and releasing the lock *before* the cancelled `BEGIN IMMEDIATE`
@@ -291,9 +293,11 @@ async fn bare_begin_immediate_still_leaks_the_write_lock_when_cancelled() {
         return;
     }
 
-    let mut blocked_observations = 0_usize;
+    let deadline = Instant::now() + CONTROL_DEADLINE;
+    let mut sweeps = 0_usize;
 
-    for _ in 1..=CONTROL_REPEATS {
+    while Instant::now() < deadline {
+        sweeps += 1;
         for polls in POLL_SWEEP {
             let (database, pool) = fresh_fixture().await;
 
@@ -301,20 +305,19 @@ async fn bare_begin_immediate_still_leaks_the_write_lock_when_cancelled() {
 
             tokio::time::sleep(SETTLE).await;
 
-            if !lock_becomes_takeable(database.path(), CONTROL_CEILING).await {
-                blocked_observations += 1;
-            }
-
+            let stranded = !lock_becomes_takeable(database.path(), CONTROL_CEILING).await;
             drop(pool);
+            if stranded {
+                return;
+            }
         }
     }
 
-    assert!(
-        blocked_observations > 0,
-        "no cancelled bare BEGIN IMMEDIATE stranded the write lock across {CONTROL_REPEATS} \
-         sweeps of N in 1..=8. The regression sweep is no longer straddling the \
-         window it exists to cover — check whether sqlx closed it upstream, and \
-         re-derive the poll range before trusting the fixed arm"
+    panic!(
+        "no cancelled bare BEGIN IMMEDIATE stranded the write lock across {sweeps} \
+         sweeps of N in 1..=8 within {CONTROL_DEADLINE:?}. The regression sweep is no \
+         longer straddling the window it exists to cover — check whether sqlx closed \
+         it upstream, and re-derive the poll range before trusting the fixed arm"
     );
 }
 

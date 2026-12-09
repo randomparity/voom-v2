@@ -74,6 +74,12 @@ const MIGRATION_0047_SQL: &str =
 /// empty-table guard (issue #996, ADR 0152); see the file header.
 const MIGRATION_0048_SQL: &str = include_str!("../../../migrations/0048_drop_commit_intents.sql");
 
+/// Migration 0050 (physical version 12): index foreign-key columns that
+/// `workers` and `node_incarnations` deletes probe, plus commit-intent
+/// lookups (issue #1035). Additive; see the file header.
+const MIGRATION_0050_SQL: &str =
+    include_str!("../../../migrations/0050_fk_delete_target_indexes.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -164,6 +170,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("drop_commit_intents"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0048_SQL),
+            false,
+        ),
+        Migration::new(
+            12,
+            Cow::Borrowed("fk_delete_target_indexes"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0050_SQL),
             false,
         ),
     ]),
