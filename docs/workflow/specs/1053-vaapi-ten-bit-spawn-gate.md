@@ -44,7 +44,7 @@ All changes are in `crates/voom-control-plane/src/workflow/execution/executor/sp
 
 Proven 10-bit device selected for p010 and for 8-bit; 8-bit-only device excluded
 for p010 but selected for 8-bit; legacy descriptor (field absent) excluded for
-p010; requirement derivation from a 10-bit and an 8-bit profile; historical
+p010; requirement derivation from a 10-bit and an 8-bit profile; the
 projection agrees with live selection.
 
 ## Non-goals

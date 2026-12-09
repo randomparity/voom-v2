@@ -228,6 +228,99 @@ fn vaapi_requirement_matches_only_a_verified_same_device_descriptor() {
     );
 }
 
+fn vaapi_candidate_proving(
+    pci_address: &str,
+    encode_pixel_formats: Option<&[&str]>,
+) -> WorkerOperationCandidate {
+    let mut candidate = vaapi_candidate(1, pci_address, 2, &["hevc_vaapi"], &["hevc"]);
+    if let Some(formats) = encode_pixel_formats {
+        candidate.capability_extra[0]["accelerator"]["encode_pixel_formats"] =
+            serde_json::json!(formats);
+    }
+    candidate
+}
+
+fn vaapi_ten_bit_requirement() -> VideoHardwareRequirement {
+    VideoHardwareRequirement::Vaapi(VaapiVideoHardwareRequirement {
+        encoder: "hevc_vaapi".to_owned(),
+        decoder: None,
+        encode_pixel_format: Some("p010".to_owned()),
+    })
+}
+
+/// ADR 0158: a 10-bit profile is assigned only to a device that proved `p010`; a device
+/// that proved `nv12` only, and a legacy descriptor with the field absent, stay eligible
+/// for 8-bit work and are excluded from 10-bit work at selection rather than mid-run.
+#[test]
+fn vaapi_ten_bit_requirement_needs_a_proven_p010_encode_format() {
+    let conflicts = HashSet::new();
+    let ten_bit = vaapi_ten_bit_requirement();
+    let eight_bit = VideoHardwareRequirement::vaapi("hevc_vaapi", None);
+    let proven = vaapi_candidate_proving("0000:f4:00.0", Some(&["nv12", "p010"]));
+    let eight_bit_only = vaapi_candidate_proving("0000:f4:00.0", Some(&["nv12"]));
+    let legacy = vaapi_candidate_proving("0000:f4:00.0", None);
+    let selected = CandidateCompatibility::Compatible(Some(VideoHardwareAssignment::vaapi(
+        "vaapi:pci-0000:f4:00.0",
+        "0000:f4:00.0",
+    )));
+
+    for candidate in [&proven, &eight_bit_only, &legacy] {
+        assert_eq!(
+            compatible_assignment(candidate, Some(&eight_bit), &conflicts),
+            selected
+        );
+    }
+    assert_eq!(
+        compatible_assignment(&proven, Some(&ten_bit), &conflicts),
+        selected
+    );
+    for candidate in [&eight_bit_only, &legacy] {
+        assert_eq!(
+            compatible_assignment(candidate, Some(&ten_bit), &conflicts),
+            CandidateCompatibility::Incompatible
+        );
+    }
+}
+
+fn vaapi_profile_payload(pixel_format: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "resolved_profile": {
+            "name": "vaapi",
+            "target_codec": "hevc",
+            "encoder": "hevc_vaapi",
+            "qp": 24,
+            "codec_profile": "main10",
+            "pixel_format": pixel_format,
+            "decode": {"backend": "software"}
+        }
+    })
+}
+
+#[test]
+fn vaapi_requirement_names_the_encode_format_only_for_ten_bit_profiles() {
+    let requirement = |pixel_format| {
+        video_hardware_requirement(
+            OperationKind::TranscodeVideo,
+            &vaapi_profile_payload(&pixel_format),
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    assert_eq!(
+        requirement(serde_json::json!("p010")),
+        vaapi_ten_bit_requirement()
+    );
+    assert_eq!(
+        requirement(serde_json::json!("nv12")),
+        VideoHardwareRequirement::vaapi("hevc_vaapi", None)
+    );
+    assert_eq!(
+        requirement(serde_json::Value::Null),
+        VideoHardwareRequirement::vaapi("hevc_vaapi", None)
+    );
+}
+
 /// The capability's `hardware` column is the live token. A descriptor still present
 /// in `extra` while the token has gone means the worker no longer holds that
 /// device, so honoring the descriptor would assign a device nothing verifies.
