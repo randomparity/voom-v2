@@ -665,45 +665,7 @@ impl WorkflowExecutor {
                 }
             };
             let hardware_token = descriptor.hardware_token();
-            let compatible = match (requirement, &descriptor) {
-                (
-                    VideoHardwareRequirement::Nvidia(required),
-                    VideoAcceleratorDescriptor::Nvidia(device),
-                ) => {
-                    device.encoders.contains(&required.encoder)
-                        && required
-                            .decoder
-                            .as_ref()
-                            .is_none_or(|decoder| device.decoders.contains(decoder))
-                }
-                (
-                    VideoHardwareRequirement::Vaapi(required),
-                    VideoAcceleratorDescriptor::Vaapi(device),
-                ) => {
-                    device.encoders.contains(&required.encoder)
-                        && vaapi_encode_format_proven(required, device)
-                        && required
-                            .decoder
-                            .as_ref()
-                            .is_none_or(|decoder| device.decoders.contains(decoder))
-                }
-                (
-                    VideoHardwareRequirement::VideoToolbox(required),
-                    VideoAcceleratorDescriptor::VideoToolbox(device),
-                ) => {
-                    device.encoders.contains(&required.encoder)
-                        && required.decoder.as_ref().is_none_or(|decoder| {
-                            videotoolbox_decoder_matches(&device.decoders, decoder)
-                        })
-                }
-                (
-                    VideoHardwareRequirement::Software(_)
-                    | VideoHardwareRequirement::Nvidia(_)
-                    | VideoHardwareRequirement::Vaapi(_)
-                    | VideoHardwareRequirement::VideoToolbox(_),
-                    _,
-                ) => false,
-            };
+            let compatible = historical_descriptor_matches(requirement, &descriptor);
             if compatible {
                 tokens.push(hardware_token);
             }
@@ -712,6 +674,51 @@ impl WorkflowExecutor {
         tokens.dedup();
         history.insert(cache_key, tokens.clone());
         Ok(tokens)
+    }
+}
+
+/// Whether a historical descriptor satisfies the requirement; the projection of
+/// recovery tokens must agree with live selection on every match rule.
+fn historical_descriptor_matches(
+    requirement: &VideoHardwareRequirement,
+    descriptor: &VideoAcceleratorDescriptor,
+) -> bool {
+    match (requirement, descriptor) {
+        (
+            VideoHardwareRequirement::Nvidia(required),
+            VideoAcceleratorDescriptor::Nvidia(device),
+        ) => {
+            device.encoders.contains(&required.encoder)
+                && required
+                    .decoder
+                    .as_ref()
+                    .is_none_or(|decoder| device.decoders.contains(decoder))
+        }
+        (VideoHardwareRequirement::Vaapi(required), VideoAcceleratorDescriptor::Vaapi(device)) => {
+            device.encoders.contains(&required.encoder)
+                && vaapi_encode_format_proven(required, device)
+                && required
+                    .decoder
+                    .as_ref()
+                    .is_none_or(|decoder| device.decoders.contains(decoder))
+        }
+        (
+            VideoHardwareRequirement::VideoToolbox(required),
+            VideoAcceleratorDescriptor::VideoToolbox(device),
+        ) => {
+            device.encoders.contains(&required.encoder)
+                && required
+                    .decoder
+                    .as_ref()
+                    .is_none_or(|decoder| videotoolbox_decoder_matches(&device.decoders, decoder))
+        }
+        (
+            VideoHardwareRequirement::Software(_)
+            | VideoHardwareRequirement::Nvidia(_)
+            | VideoHardwareRequirement::Vaapi(_)
+            | VideoHardwareRequirement::VideoToolbox(_),
+            _,
+        ) => false,
     }
 }
 
