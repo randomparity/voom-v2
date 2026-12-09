@@ -5,7 +5,10 @@ use crate::StoreTx;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
-use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
+use voom_core::ids::{
+    ArtifactCommitRecordId, ArtifactVerificationId, AudioExtractDispatchAttemptId,
+    AudioExtractOperationId,
+};
 use voom_core::{
     ArtifactHandleId, ArtifactLocationId, BundleId, FileLocationId, FileVersionId, LeaseId,
     MediaSnapshotId, ProviderRelativeLocator, StorageRootId, VoomError, WorkerId,
@@ -57,7 +60,7 @@ pub struct NewStagedAudioExtractOutput {
 
 #[derive(Debug)]
 pub struct StageAudioExtractOperation<'a> {
-    pub operation_id: u64,
+    pub operation_id: AudioExtractOperationId,
     pub claim: &'a NewAudioExtractClaim,
     pub worker_result: &'a serde_json::Value,
     pub outputs: &'a [NewStagedAudioExtractOutput],
@@ -161,7 +164,7 @@ pub struct NewLegacyAudioExtractAdoption {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioExtractOperation {
-    pub id: u64,
+    pub id: AudioExtractOperationId,
     pub operation_key: String,
     pub operation_id: Option<String>,
     pub source_file_version_id: FileVersionId,
@@ -175,7 +178,7 @@ pub struct AudioExtractOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioExtractOperationOutput {
     pub id: u64,
-    pub operation_id: u64,
+    pub operation_id: AudioExtractOperationId,
     pub ordinal: u32,
     pub output_id: Option<String>,
     pub source_snapshot_stream_id: String,
@@ -233,8 +236,8 @@ pub enum AudioExtractDispatchAttemptStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioExtractDispatchAttempt {
-    pub id: u64,
-    pub operation_id: u64,
+    pub id: AudioExtractDispatchAttemptId,
+    pub operation_id: AudioExtractOperationId,
     pub generation: u32,
     pub worker_id: WorkerId,
     pub worker_epoch: u32,
@@ -248,7 +251,7 @@ pub struct AudioExtractDispatchAttempt {
 pub struct AudioExtractQuiescenceAcknowledgement {
     pub operation_key: String,
     pub generation: u32,
-    pub attempt_id: u64,
+    pub attempt_id: AudioExtractDispatchAttemptId,
     pub worker_id: WorkerId,
     pub worker_epoch: u32,
     pub idempotency_key: String,
@@ -476,7 +479,7 @@ impl SqliteAudioExtractOperationRepo {
             .ok_or_else(|| {
                 VoomError::database("extraction commit has no operation claim".to_owned())
             })?;
-        if i64_from_u64(record.operation.id, "extraction operation id")? != id
+        if i64_from_u64(record.operation.id.0, "extraction operation id")? != id
             || !record
                 .outputs
                 .iter()
@@ -547,9 +550,9 @@ impl SqliteAudioExtractOperationRepo {
     /// Returns a database error for a corrupt persisted row.
     pub async fn get_by_id_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
     ) -> Result<Option<AudioExtractOperationRecord>, VoomError> {
-        let Ok(id) = i64::try_from(operation_id) else {
+        let Ok(id) = i64::try_from(operation_id.0) else {
             return Ok(None);
         };
         load_record_by_id(tx, id).await
@@ -649,7 +652,7 @@ impl SqliteAudioExtractOperationRepo {
         )
         .bind(worker_result)
         .bind(i64_from_u64(
-            input.operation_id,
+            input.operation_id.0,
             concat!(module_path!(), ": ", stringify!(input.operation_id)),
         )?)
         .bind(i64::from(input.claim.expected_generation))
@@ -667,7 +670,7 @@ impl SqliteAudioExtractOperationRepo {
 
     pub async fn prepare_operation_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         claim: &NewAudioExtractClaim,
         outputs: &[NewPreparedAudioExtractOutput],
         now: OffsetDateTime,
@@ -690,7 +693,7 @@ impl SqliteAudioExtractOperationRepo {
 
     pub async fn prepare_fenced_operation_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         claim: &NewAudioExtractClaim,
         outputs: &[NewFencedPreparedAudioExtractOutput],
         now: OffsetDateTime,
@@ -703,7 +706,7 @@ impl SqliteAudioExtractOperationRepo {
 
     async fn mark_prepared_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         claim: &NewAudioExtractClaim,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -714,7 +717,7 @@ impl SqliteAudioExtractOperationRepo {
              AND claim_expires_at > ?",
         )
         .bind(i64_from_u64(
-            operation_id,
+            operation_id.0,
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(claim.expected_generation))
@@ -754,7 +757,7 @@ impl SqliteAudioExtractOperationRepo {
 
     pub async fn complete_operation_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         claim: &NewAudioExtractClaim,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -768,7 +771,7 @@ impl SqliteAudioExtractOperationRepo {
         )
         .bind(&finished_at)
         .bind(i64_from_u64(
-            operation_id,
+            operation_id.0,
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(claim.expected_generation))
@@ -786,7 +789,7 @@ impl SqliteAudioExtractOperationRepo {
 
     pub async fn mark_recovery_required_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         claim: &NewAudioExtractClaim,
         failure: &AudioExtractRecoveryFailure,
         now: OffsetDateTime,
@@ -801,7 +804,7 @@ impl SqliteAudioExtractOperationRepo {
         .bind(&failure.error_code)
         .bind(&failure.message)
         .bind(i64_from_u64(
-            operation_id,
+            operation_id.0,
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(claim.expected_generation))
@@ -838,7 +841,7 @@ impl SqliteAudioExtractOperationRepo {
     /// generation, and a database error when the update fails.
     pub async fn abandon_operation_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         expected_generation: u32,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -851,7 +854,7 @@ impl SqliteAudioExtractOperationRepo {
         )
         .bind(iso8601(now)?)
         .bind(i64_from_u64(
-            operation_id,
+            operation_id.0,
             "abandoned extraction operation id",
         )?)
         .bind(i64::from(expected_generation))
@@ -866,7 +869,7 @@ impl SqliteAudioExtractOperationRepo {
                  WHERE operation_id = ?",
             )
             .bind(i64_from_u64(
-                operation_id,
+                operation_id.0,
                 "abandoned extraction operation id",
             )?)
             .execute(tx.raw_conn())
@@ -1143,7 +1146,7 @@ impl SqliteAudioExtractOperationRepo {
 
     pub async fn get_dispatch_attempt(
         &self,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         generation: u32,
     ) -> Result<Option<AudioExtractDispatchAttempt>, VoomError> {
         let mut tx = begin_read_only(
@@ -1160,7 +1163,7 @@ impl SqliteAudioExtractOperationRepo {
 
     pub async fn get_dispatch_attempt_in_tx(
         tx: &mut StoreTx<'_>,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         generation: u32,
     ) -> Result<Option<AudioExtractDispatchAttempt>, VoomError> {
         let attempt_id: Option<i64> = sqlx::query_scalar(
@@ -1168,7 +1171,7 @@ impl SqliteAudioExtractOperationRepo {
              WHERE operation_id = ? AND generation = ?",
         )
         .bind(i64_from_u64(
-            operation_id,
+            operation_id.0,
             concat!(module_path!(), ": ", stringify!(operation_id)),
         )?)
         .bind(i64::from(generation))
@@ -1187,7 +1190,7 @@ impl SqliteAudioExtractOperationRepo {
     pub async fn mark_dispatch_terminal(
         &self,
         claim: &NewAudioExtractClaim,
-        attempt_id: u64,
+        attempt_id: AudioExtractDispatchAttemptId,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         self.update_dispatch_status(
@@ -1202,7 +1205,7 @@ impl SqliteAudioExtractOperationRepo {
     pub async fn quarantine_dispatch(
         &self,
         claim: &NewAudioExtractClaim,
-        attempt_id: u64,
+        attempt_id: AudioExtractDispatchAttemptId,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         self.update_dispatch_status(
@@ -1217,7 +1220,7 @@ impl SqliteAudioExtractOperationRepo {
     async fn update_dispatch_status(
         &self,
         claim: &NewAudioExtractClaim,
-        attempt_id: u64,
+        attempt_id: AudioExtractDispatchAttemptId,
         status: AudioExtractDispatchAttemptStatus,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -1235,7 +1238,7 @@ impl SqliteAudioExtractOperationRepo {
     pub async fn mark_dispatch_terminal_in_tx(
         tx: &mut StoreTx<'_>,
         claim: &NewAudioExtractClaim,
-        attempt_id: u64,
+        attempt_id: AudioExtractDispatchAttemptId,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         Self::update_dispatch_status_in_tx(
@@ -1251,7 +1254,7 @@ impl SqliteAudioExtractOperationRepo {
     async fn update_dispatch_status_in_tx(
         tx: &mut StoreTx<'_>,
         claim: &NewAudioExtractClaim,
-        attempt_id: u64,
+        attempt_id: AudioExtractDispatchAttemptId,
         status: AudioExtractDispatchAttemptStatus,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -1278,7 +1281,7 @@ impl SqliteAudioExtractOperationRepo {
         .bind(evidence_kind)
         .bind(evidence_at)
         .bind(i64_from_u64(
-            attempt_id,
+            attempt_id.0,
             concat!(module_path!(), ": ", stringify!(attempt_id)),
         )?)
         .bind(&claim.operation_key)
@@ -1305,7 +1308,7 @@ impl SqliteAudioExtractOperationRepo {
     pub async fn advance_terminal_generation(
         &self,
         claim: &NewAudioExtractClaim,
-        attempt_id: u64,
+        attempt_id: AudioExtractDispatchAttemptId,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         let result = sqlx::query(
@@ -1331,7 +1334,7 @@ impl SqliteAudioExtractOperationRepo {
         .bind(&claim.claim_token)
         .bind(iso8601(now)?)
         .bind(i64_from_u64(
-            attempt_id,
+            attempt_id.0,
             concat!(module_path!(), ": ", stringify!(attempt_id)),
         )?)
         .execute(&self.pool)
@@ -1388,7 +1391,7 @@ impl SqliteAudioExtractOperationRepo {
         .bind(&now)
         .bind(&acknowledgement.acknowledged_by)
         .bind(i64_from_u64(
-            acknowledgement.attempt_id,
+            acknowledgement.attempt_id.0,
             concat!(module_path!(), ": ", stringify!(acknowledgement.attempt_id)),
         )?)
         .bind(i64::from(acknowledgement.generation))
@@ -1590,7 +1593,7 @@ async fn bind_finalized_output(
 
 fn require_one_operation_update(
     rows_affected: u64,
-    operation_id: u64,
+    operation_id: AudioExtractOperationId,
     expected: &str,
 ) -> Result<(), VoomError> {
     if rows_affected == 1 {
@@ -2142,22 +2145,22 @@ async fn load_dispatch_attempt(
     .map_err(|error| VoomError::database_context("audio dispatch attempt paths", error))?;
     let status: String = row.try_get("status").map_err(dispatch_row_err)?;
     Ok(AudioExtractDispatchAttempt {
-        id: u64_from_i64(
+        id: AudioExtractDispatchAttemptId(u64_from_i64(
             row.try_get("id").map_err(dispatch_row_err)?,
             concat!(
                 module_path!(),
                 ": ",
                 stringify!(row.try_get("id").map_err(dispatch_row_err)?)
             ),
-        )?,
-        operation_id: u64_from_i64(
+        )?),
+        operation_id: AudioExtractOperationId(u64_from_i64(
             row.try_get("operation_id").map_err(dispatch_row_err)?,
             concat!(
                 module_path!(),
                 ": ",
                 stringify!(row.try_get("operation_id").map_err(dispatch_row_err)?)
             ),
-        )?,
+        )?),
         generation: u32_from_i64(row.try_get("generation").map_err(dispatch_row_err)?)?,
         worker_id: WorkerId(u64_from_i64(
             row.try_get("worker_id").map_err(dispatch_row_err)?,
@@ -2356,7 +2359,7 @@ async fn load_record_for_operation_row(
          FROM audio_extract_operation_outputs WHERE operation_id = ? ORDER BY ordinal",
     )
     .bind(i64_from_u64(
-        operation.id,
+        operation.id.0,
         concat!(module_path!(), ": ", stringify!(operation.id)),
     )?)
     .fetch_all(tx.raw_conn())
@@ -2372,10 +2375,10 @@ async fn load_record_for_operation_row(
 fn decode_operation(row: &SqliteRow) -> Result<AudioExtractOperation, VoomError> {
     let state: String = row.try_get("state").map_err(operation_row_err)?;
     Ok(AudioExtractOperation {
-        id: u64_from_i64(
+        id: AudioExtractOperationId(u64_from_i64(
             row.try_get("id").map_err(operation_row_err)?,
             "audio_extract_operations.id",
-        )?,
+        )?),
         operation_key: row.try_get("operation_key").map_err(operation_row_err)?,
         operation_id: row.try_get("operation_id").map_err(operation_row_err)?,
         source_file_version_id: FileVersionId(u64_from_i64(
@@ -2416,10 +2419,10 @@ fn decode_output(row: &SqliteRow) -> Result<AudioExtractOperationOutput, VoomErr
         row.try_get("id").map_err(output_row_err)?,
         "audio_extract_operation_outputs.id",
     )?;
-    let operation_id = u64_from_i64(
+    let operation_id = AudioExtractOperationId(u64_from_i64(
         row.try_get("operation_id").map_err(output_row_err)?,
         "audio_extract_operation_outputs.operation_id",
-    )?;
+    )?);
     let ordinal = u32_from_i64(row.try_get("ordinal").map_err(output_row_err)?)?;
     let output_id = row.try_get("output_id").map_err(output_row_err)?;
     let source_snapshot_stream_id = row

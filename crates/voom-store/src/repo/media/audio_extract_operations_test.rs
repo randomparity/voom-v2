@@ -617,7 +617,7 @@ async fn dispatch_attempt_and_paths_are_durable_before_send() {
         "SELECT path FROM audio_extract_dispatch_attempt_paths \
          WHERE attempt_id = ? ORDER BY ordinal",
     )
-    .bind(i64::try_from(attempt.id).unwrap())
+    .bind(i64::try_from(attempt.id.0).unwrap())
     .fetch_all(&fixture.pool)
     .await
     .unwrap();
@@ -801,7 +801,7 @@ async fn quarantined_dispatch_requires_expiry_and_exact_operator_acknowledgement
         .unwrap();
     let stored = fixture
         .repo
-        .get_dispatch_attempt(1, 0)
+        .get_dispatch_attempt(AudioExtractOperationId(1), 0)
         .await
         .unwrap()
         .unwrap();
@@ -856,7 +856,7 @@ async fn force_claimed_state(fixture: &Fixture, state: &str, generation: u32, to
         .unwrap();
     sqlx::query("UPDATE audio_extract_operations SET dispatch_generation = ? WHERE id = ?")
         .bind(i64::from(generation))
-        .bind(i64::try_from(record.operation.id).unwrap())
+        .bind(i64::try_from(record.operation.id.0).unwrap())
         .execute(&fixture.pool)
         .await
         .unwrap();
@@ -879,11 +879,11 @@ async fn force_claimed_state(fixture: &Fixture, state: &str, generation: u32, to
     .bind(recovery)
     .bind(recovery)
     .bind(recovery)
-    .bind(i64::try_from(record.operation.id).unwrap())
+    .bind(i64::try_from(record.operation.id.0).unwrap())
     .execute(&fixture.pool)
     .await
     .unwrap();
-    record.operation.id
+    record.operation.id.0
 }
 
 async fn abandon(fixture: &Fixture, operation_id: u64, generation: u32) -> Result<(), VoomError> {
@@ -892,7 +892,7 @@ async fn abandon(fixture: &Fixture, operation_id: u64, generation: u32) -> Resul
         .unwrap();
     let result = SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
-        operation_id,
+        AudioExtractOperationId(operation_id),
         generation,
         OffsetDateTime::from_unix_timestamp(20).unwrap(),
     )
@@ -925,11 +925,11 @@ async fn abandon_planned(fixture: &Fixture, operation: NewAudioExtractOperation)
         .clone_from(&record.operation.operation_key);
     fixture.repo.acquire_claim(&claim, now).await.unwrap();
     sqlx::query("UPDATE audio_extract_operations SET state = 'prepared' WHERE id = ?")
-        .bind(i64::try_from(record.operation.id).unwrap())
+        .bind(i64::try_from(record.operation.id.0).unwrap())
         .execute(&fixture.pool)
         .await
         .unwrap();
-    abandon(fixture, record.operation.id, 0).await.unwrap();
+    abandon(fixture, record.operation.id.0, 0).await.unwrap();
     record.operation.operation_key
 }
 
@@ -1190,7 +1190,7 @@ async fn commit_association_reports_abandoned_operation_as_conflict() {
         .unwrap();
     SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
-        id,
+        AudioExtractOperationId(id),
         0,
         OffsetDateTime::UNIX_EPOCH,
     )
@@ -1289,13 +1289,18 @@ async fn get_by_id_reads_the_operation_and_misses_unknown_ids() {
     let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
         .await
         .unwrap();
-    let by_id = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, id)
-        .await
-        .unwrap();
+    let by_id =
+        SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, AudioExtractOperationId(id))
+            .await
+            .unwrap();
     assert_eq!(by_id, by_key);
     // Group abandonment resolves by id with or without a live claim.
     for missing in [id + 1, u64::MAX] {
-        let found = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, missing).await;
+        let found = SqliteAudioExtractOperationRepo::get_by_id_in_tx(
+            &mut tx,
+            AudioExtractOperationId(missing),
+        )
+        .await;
         assert_eq!(found.unwrap(), None, "{missing}");
     }
     tx.rollback().await.unwrap();

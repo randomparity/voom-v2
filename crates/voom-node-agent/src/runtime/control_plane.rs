@@ -127,7 +127,7 @@ pub(crate) trait ControlPlaneApi: std::fmt::Debug + Send + Sync {
 
     async fn complete_commit_group(
         &self,
-        _operation_id: u64,
+        _operation_id: voom_core::AudioExtractOperationId,
         _request: &RetryRequest<CommitGroupCompleteRequest>,
     ) -> Result<voom_worker_protocol::CommitGroupCompleteOutcome, VoomError> {
         Err(VoomError::Config(
@@ -140,7 +140,7 @@ pub(crate) trait ControlPlaneApi: std::fmt::Debug + Send + Sync {
 impl ControlPlaneApi for ControlPlaneClient {
     async fn complete_commit_group(
         &self,
-        operation_id: u64,
+        operation_id: voom_core::AudioExtractOperationId,
         request: &RetryRequest<CommitGroupCompleteRequest>,
     ) -> Result<voom_worker_protocol::CommitGroupCompleteOutcome, VoomError> {
         Self::complete_commit_group(self, operation_id, request).await

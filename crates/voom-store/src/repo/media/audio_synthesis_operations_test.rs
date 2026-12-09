@@ -358,7 +358,7 @@ async fn claim_and_generation_fence_dispatch_paths() {
     );
     let quarantined: String =
         sqlx::query_scalar("SELECT status FROM audio_synthesis_dispatch_attempts WHERE id = ?")
-            .bind(i64::try_from(attempt.id).unwrap())
+            .bind(i64::try_from(attempt.id.0).unwrap())
             .fetch_one(&fixture.pool)
             .await
             .unwrap();
@@ -529,7 +529,7 @@ async fn audio_synthesis_dispatch_attempt_status_round_trips_durable_vocabulary(
         .bind(evidence_kind)
         .bind(evidence_at)
         .bind(acknowledged_by)
-        .bind(i64::try_from(attempt.id).unwrap())
+        .bind(i64::try_from(attempt.id.0).unwrap())
         .execute(&fixture.pool)
         .await
         .unwrap();
@@ -578,7 +578,7 @@ async fn audio_synthesis_dispatch_attempt_status_rejects_unknown_durable_value()
         )
         .await
         .unwrap();
-    let attempt_id = i64::try_from(attempt.id).unwrap();
+    let attempt_id = i64::try_from(attempt.id.0).unwrap();
     with_check_constraints_disabled(&fixture.pool, move |connection| {
         Box::pin(async move {
             sqlx::query("UPDATE audio_synthesis_dispatch_attempts SET status = ? WHERE id = ?")

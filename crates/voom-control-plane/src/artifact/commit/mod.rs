@@ -12,8 +12,8 @@ use voom_core::ids::{
     ArtifactCommitIntentId, ArtifactCommitRecordId, ArtifactLocationId, ArtifactVerificationId,
 };
 use voom_core::{
-    ArtifactHandleId, ErrorCode, FileLocationId, FileVersionId, ProviderRelativeLocator,
-    StorageRootId, VoomError,
+    ArtifactHandleId, AudioExtractOperationId, ErrorCode, FileLocationId, FileVersionId,
+    ProviderRelativeLocator, StorageRootId, VoomError,
 };
 use voom_store::repo::media::artifacts::{
     ArtifactCommitRecord, ArtifactCommitState, CommitPlacementIntent,
@@ -91,7 +91,7 @@ pub struct CommitRecoveryReport {
 /// Result of abandoning one stranded extraction group (#959).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionGroupAbandonment {
-    pub operation_id: u64,
+    pub operation_id: AudioExtractOperationId,
     pub dispatch_generation: u32,
     /// One failed-record report per member, in output ordinal order.
     pub members: Vec<CommitArtifactReport>,
@@ -234,7 +234,7 @@ impl ControlPlane {
     /// a database error for contradictory durable state.
     pub async fn abandon_extraction_group(
         &self,
-        operation_id: u64,
+        operation_id: AudioExtractOperationId,
         expected_generation: u32,
     ) -> Result<ExtractionGroupAbandonment, VoomError> {
         recovery::abandon_extraction_group(self, operation_id, expected_generation).await
