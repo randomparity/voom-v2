@@ -147,14 +147,14 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 7);
+    assert_eq!(report.migrations_applied, 8);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 }
 
 /// Seed one commit record with its own handle, staging location, and
@@ -279,7 +279,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 5);
+    assert_eq!(report.migrations_applied, 6);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -346,7 +346,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 4);
+    assert_eq!(upgrade.migrations_applied, 5);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     let legacy: (String, String, i64) = sqlx::query_as(
@@ -651,7 +651,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 2);
+    assert_eq!(upgrade.migrations_applied, 3);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -747,7 +747,7 @@ async fn migration_0048_drops_empty_destructive_commit_tables() {
     apply_through_version(&pool, 10).await;
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 1);
+    assert_eq!(upgrade.migrations_applied, 2);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
          ('commit_intents', 'commit_intent_scope_members')",
@@ -790,4 +790,92 @@ async fn migration_0048_refuses_to_drop_a_populated_commit_intents_table() {
         .await
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+/// Foreign keys whose parent is `workers` or `node_incarnations`, as
+/// `(child table, child columns in key order)`, read from the live schema.
+async fn delete_target_foreign_keys(pool: &sqlx::SqlitePool) -> Vec<(String, Vec<String>)> {
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT m.name, f.id, f.\"from\" FROM sqlite_schema m, \
+         pragma_foreign_key_list(m.name) f \
+         WHERE m.type = 'table' AND f.\"table\" IN ('workers', 'node_incarnations') \
+         ORDER BY m.name, f.id, f.seq",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut keys: Vec<(String, i64, Vec<String>)> = Vec::new();
+    for (table, id, column) in rows {
+        match keys.last_mut() {
+            Some((t, i, cols)) if *t == table && *i == id => cols.push(column),
+            _ => keys.push((table, id, vec![column])),
+        }
+    }
+    keys.into_iter().map(|(t, _, c)| (t, c)).collect()
+}
+
+/// A delete on `workers` or `node_incarnations` probes each child by its key
+/// columns. Every such probe must be an index search; a SCAN means the delete
+/// walks the whole child table (issue #1035).
+#[tokio::test]
+async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 11).await;
+
+    let unindexed = |plans: Vec<(String, Vec<String>, String)>| -> Vec<String> {
+        plans
+            .into_iter()
+            .filter(|(_, _, detail)| !detail.starts_with("SEARCH"))
+            .map(|(table, cols, _)| format!("{table}({})", cols.join(", ")))
+            .collect()
+    };
+    // The phase tag keeps sqlx from reusing a statement prepared before the upgrade.
+    let probe_plans = |pool: sqlx::SqlitePool, phase: &'static str| async move {
+        let mut plans = Vec::new();
+        for (table, cols) in delete_target_foreign_keys(&pool).await {
+            let predicate = cols
+                .iter()
+                .map(|c| format!("{c} = 0"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN SELECT /* {phase} */ 1 FROM {table} WHERE {predicate}"
+            ))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("plan for {table}: {e}"));
+            let detail = rows.into_iter().next().unwrap().3;
+            plans.push((table, cols, detail));
+        }
+        plans
+    };
+
+    let before = unindexed(probe_plans(pool.clone(), "before").await);
+    assert!(
+        before.len() >= 9,
+        "pre-0050 schema should expose the unindexed set, got {before:?}"
+    );
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 1);
+    let after = unindexed(probe_plans(pool.clone(), "after").await);
+    assert!(after.is_empty(), "FK probes still scan: {after:?}");
+
+    for index in [
+        "artifact_commit_intents_by_artifact_handle",
+        "artifact_commit_intents_by_verification",
+    ] {
+        let tbl: String = sqlx::query_scalar(
+            "SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?",
+        )
+        .bind(index)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tbl, "artifact_commit_intents");
+    }
 }
