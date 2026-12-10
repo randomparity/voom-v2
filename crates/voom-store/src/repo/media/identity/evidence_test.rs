@@ -3,7 +3,7 @@ use super::super::*;
 use super::*;
 use crate::repo::policy::policies::{NewPolicyDocumentVersion, SqlitePolicyRepo};
 use crate::repo::policy::policy_inputs::SqlitePolicyInputRepo;
-use crate::test_support::T0;
+use crate::test_support::{IdentityRepoTestExt as _, T0};
 use serde_json::json;
 use time::Duration;
 use voom_core::PolicyVersionId;

@@ -13,6 +13,7 @@ use std::process::Command;
 
 use serde_json::Value;
 use voom_store::repo::media::identity::SqliteIdentityRepo;
+use voom_store::test_support::IdentityRepoTestExt as _;
 use voom_test_support::TempDatabase;
 
 struct Fixture {

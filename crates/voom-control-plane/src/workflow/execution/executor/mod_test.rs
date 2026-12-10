@@ -25,6 +25,7 @@ use voom_store::repo::execution::workers::{NewCapability, NewGrant};
 use voom_store::repo::media::identity::{
     DiscoveredFile, IngestOutcome, NewFileVersion, ProducedBy,
 };
+use voom_store::test_support::IdentityRepoTestExt as _;
 use voom_worker_protocol::{
     ClientHandle, DispatchStream, HandshakeResponse, NdjsonReader, OperationKind, OperationRequest,
     OperationResponse, PercentBps, ProgressFrame, ProtocolError, WorkerCredentials,

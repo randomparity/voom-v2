@@ -21,7 +21,7 @@ use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::identity::{
     AliasProof, DiscoveredFile, IdentityEvidenceTarget, IngestOutcome, LocationProof,
 };
-use voom_store::test_support::T0;
+use voom_store::test_support::{IdentityRepoTestExt as _, T0};
 
 async fn cp() -> (ControlPlane, voom_test_support::TempDatabase) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();

@@ -8,6 +8,7 @@ use crate::repo::media::artifacts::tests::{
 use crate::repo::media::identity::{
     NewFileLocation, NewFileVersion, ProducedBy, SqliteIdentityRepo,
 };
+use crate::test_support::ArtifactRepoTestExt as _;
 use serde_json::json;
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, FileLocationId, FileVersionId};

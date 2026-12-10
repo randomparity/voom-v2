@@ -1,7 +1,7 @@
 use super::super::identity_test_support::*;
 use super::super::*;
 use super::*;
-use crate::test_support::T0;
+use crate::test_support::{IdentityRepoTestExt as _, T0};
 
 #[tokio::test]
 async fn create_and_get_media_work() {

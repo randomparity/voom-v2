@@ -5,7 +5,7 @@ use voom_test_support::TempDatabase;
 
 use super::*;
 use crate::repo::media::identity::SqliteIdentityRepo;
-use crate::test_support::{T0, fresh_initialized_pool_at};
+use crate::test_support::{IdentityRepoTestExt as _, T0, fresh_initialized_pool_at};
 
 /// Spin up a fresh pool with migration 0004 applied, plus a single
 /// `file_assets` row so tests have a live scope to attach leases to.

@@ -1,7 +1,7 @@
 use super::super::identity_test_support::*;
 use super::super::*;
 use super::*;
-use crate::test_support::T0;
+use crate::test_support::{IdentityRepoTestExt as _, T0};
 use serde_json::json;
 use time::Duration;
 

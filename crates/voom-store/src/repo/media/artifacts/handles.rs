@@ -11,7 +11,7 @@ use sqlx::Row;
 use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u64_from_i64,
 };
-use crate::tx::{begin_read_only, begin_write_first};
+use crate::tx::begin_read_only;
 
 impl SqliteArtifactRepo {
     pub async fn create_handle_in_tx(
@@ -65,22 +65,6 @@ impl SqliteArtifactRepo {
         })
     }
 
-    pub async fn create_handle(
-        &self,
-        input: NewArtifactHandle,
-    ) -> Result<ArtifactHandle, VoomError> {
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "artifacts_handles: create_handle",
-        )
-        .await?;
-        let out = self.create_handle_in_tx(&mut tx, input).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
-    }
-
     pub async fn record_location_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
@@ -112,22 +96,6 @@ impl SqliteArtifactRepo {
             observed_at: input.observed_at,
             retired_at: None,
         })
-    }
-
-    pub async fn record_location(
-        &self,
-        input: NewArtifactLocation,
-    ) -> Result<ArtifactLocation, VoomError> {
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "artifacts_handles: record_location",
-        )
-        .await?;
-        let out = self.record_location_in_tx(&mut tx, input).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
     }
 
     pub async fn retire_location_in_tx(
@@ -172,25 +140,6 @@ impl SqliteArtifactRepo {
         )?))
     }
 
-    pub async fn retire_location(
-        &self,
-        location_id: ArtifactLocationId,
-        now: OffsetDateTime,
-    ) -> Result<ArtifactHandleId, VoomError> {
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "artifacts_handles: retire_location",
-        )
-        .await?;
-        let out = self
-            .retire_location_in_tx(&mut tx, location_id, now)
-            .await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
-    }
-
     pub async fn record_lineage_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
@@ -221,40 +170,6 @@ impl SqliteArtifactRepo {
                 concat!(module_path!(), ": ", stringify!(res.last_insert_rowid())),
             )?,
         })
-    }
-
-    pub async fn record_lineage(
-        &self,
-        input: NewArtifactLineage,
-    ) -> Result<ArtifactLineage, VoomError> {
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "artifacts_handles: record_lineage",
-        )
-        .await?;
-        let out = self.record_lineage_in_tx(&mut tx, input).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
-    }
-
-    pub async fn get_handle(
-        &self,
-        id: ArtifactHandleId,
-    ) -> Result<Option<ArtifactHandle>, VoomError> {
-        let row = sqlx::query(
-            "SELECT id, file_version_id, privacy_class, durability_class, allowed_access_modes, \
-                    mutability, created_at FROM artifact_handles WHERE id = ?",
-        )
-        .bind(i64_from_u64(
-            id.0,
-            concat!(module_path!(), ": ", stringify!(id.0)),
-        )?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("artifact_handles get", e))?;
-        row.as_ref().map(row_to_handle).transpose()
     }
 
     /// List handle ids newest first using an exclusive keyset cursor.
@@ -504,7 +419,7 @@ impl SqliteArtifactRepo {
     }
 }
 
-pub(super) fn row_to_handle(row: &sqlx::sqlite::SqliteRow) -> Result<ArtifactHandle, VoomError> {
+pub(crate) fn row_to_handle(row: &sqlx::sqlite::SqliteRow) -> Result<ArtifactHandle, VoomError> {
     let id: i64 = row.try_get("id").map_err(|e| map_row_err("artifacts", e))?;
     let file_version_id: Option<i64> = row
         .try_get("file_version_id")

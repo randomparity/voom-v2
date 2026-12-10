@@ -1,6 +1,5 @@
-//! Test-only helpers shared across the workspace. This module is available
-//! only when the `test` feature is enabled; production targets must not enable
-//! that feature.
+//! Test-only helpers shared by the store's unit tests and builds with the
+//! `test` feature enabled. Production targets leave the feature disabled.
 //!
 //! ### Why no centralized lint preamble
 //!
@@ -37,6 +36,19 @@ use crate::repo::execution::tickets::{NewTicket, SqliteTicketRepo, Ticket};
 use crate::repo::execution::workers::{
     NewCapability, NewGrant, NewWorker, SqliteWorkerRepo, Worker, WorkerKind,
 };
+
+mod artifacts;
+mod identity;
+
+pub use artifacts::ArtifactRepoTestExt;
+pub use identity::IdentityRepoTestExt;
+
+async fn commit_fixture_write<T>(tx: crate::StoreTx<'_>, result: T) -> Result<T, VoomError> {
+    tx.commit()
+        .await
+        .map_err(|error| VoomError::database_context("commit", error))?;
+    Ok(result)
+}
 
 /// Open a deferred transaction for tests that pass it to `*_in_tx` repository methods.
 ///

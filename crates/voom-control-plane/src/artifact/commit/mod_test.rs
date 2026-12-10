@@ -19,6 +19,7 @@ use voom_store::repo::media::artifacts::{
 use voom_store::repo::media::identity::{
     DiscoveredFile, IngestOutcome, LocationProof, NewFileLocation, NewFileVersion, ProducedBy,
 };
+use voom_store::test_support::{ArtifactRepoTestExt as _, IdentityRepoTestExt as _};
 
 use crate::ControlPlane;
 use crate::artifact::verify::{
