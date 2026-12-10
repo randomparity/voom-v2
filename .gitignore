@@ -1,5 +1,6 @@
 # Plans are transient and never committed; specs are retained under docs/workflow/specs
 docs/workflow/plans/
+docs/superpowers/plans/
 .worktrees/
 
 # Desloppify local state
