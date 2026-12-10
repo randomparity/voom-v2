@@ -1,9 +1,9 @@
 use super::super::common::{i64_from_u64, iso8601, u64_from_i64};
+use super::evidence::insert_identity_evidence;
 use super::{
     AliasProof, FileLocation, FileVersion, IdentityEvidenceTarget, LocationProof,
     NewIdentityEvidence, RenameProof, SqliteIdentityRepo, get_file_location_in_tx,
     get_file_version_in_tx, insert_file_location, insert_file_location_with_raw_proof,
-    insert_identity_evidence,
 };
 use crate::StoreTx;
 use time::OffsetDateTime;

@@ -17,12 +17,15 @@ mod vocab;
 mod works;
 
 pub use assets::*;
-pub use evidence::*;
+pub use evidence::{AcceptedPin, IdentityEvidence, NewIdentityEvidence};
 pub use ingest::*;
 pub use locations::*;
 pub use snapshots::*;
 pub use vocab::*;
 pub use works::*;
+
+#[cfg(any(test, feature = "test"))]
+pub(crate) use evidence::{SELECT_IDENTITY_EVIDENCE_COLS, row_to_identity_evidence};
 
 use super::Repository;
 use super::common::i64_from_u64;
