@@ -216,7 +216,8 @@ and `scripts/payload-contract-scope.txt`. Enforced by
 The `voom` binary is agent-facing. Except for `worker run-local` below, every
 invocation MUST emit exactly one JSON envelope on stdout (`schema_version`,
 `command`, `status`, `data`, `warnings`, `error`, optional `local` and `next_cursor`).
-Both `data` and `error` keys are serialized; the inactive one is `null`.
+Both `data` and `error` keys are serialized. Success sets `error` to `null`;
+error envelopes may include structured `data` or `null`.
 For list commands using ADR 0031 envelope pagination, pass `next_cursor` back as
 `--after-id` for the next page; its absence signals the end of the stream. See `Envelope` in
 `crates/voom-cli/src/envelope.rs`. Logs go to stderr. Even clap parse failures route
