@@ -5,7 +5,7 @@ use time::Duration;
 use crate::repo::media::identity::{
     MediaWorkKind, NewMediaVariant, NewMediaWork, SqliteIdentityRepo,
 };
-use crate::test_support::{T0, fresh_initialized_pool_at};
+use crate::test_support::{IdentityRepoTestExt as _, T0, fresh_initialized_pool_at};
 
 async fn fresh() -> (
     SqliteBundleRepo,

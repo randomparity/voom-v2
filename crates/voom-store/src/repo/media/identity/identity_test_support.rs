@@ -1,6 +1,6 @@
 use super::*;
 use crate::StorePool;
-use crate::test_support::{T0, fresh_initialized_pool_at};
+use crate::test_support::{IdentityRepoTestExt as _, T0, fresh_initialized_pool_at};
 use voom_core::FileAssetId;
 use voom_core::FileVersionId;
 

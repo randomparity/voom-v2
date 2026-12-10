@@ -7,6 +7,7 @@ use voom_store::repo::media::identity::{
     DiscoveredFile, IngestOutcome, MediaWorkKind, NewFileVersion, NewMediaVariant, NewMediaWork,
     ProducedBy,
 };
+use voom_store::test_support::IdentityRepoTestExt as _;
 
 use crate::cases::{commit_tx, count, cp};
 use voom_store::tx::begin_read_then_write;

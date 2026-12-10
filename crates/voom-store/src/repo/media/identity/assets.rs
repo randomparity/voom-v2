@@ -1,8 +1,6 @@
 use super::super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
 use super::{MediaSnapshot, ProducedBy, SqliteIdentityRepo, row_to_active_snapshot};
-use crate::StorePool;
 use crate::StoreTx;
-use crate::tx::{begin_read_then_write, begin_write_first};
 use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{FileAssetId, FileVersionId, VoomError};
@@ -57,19 +55,6 @@ impl SqliteIdentityRepo {
         get_file_asset_in_tx(tx, id).await?.ok_or_else(|| {
             VoomError::Internal(format!("file_assets post-insert get vanished: {id}"))
         })
-    }
-
-    pub async fn create_file_asset(
-        &self,
-        created_at: OffsetDateTime,
-    ) -> Result<FileAsset, VoomError> {
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "identity: create_file_asset").await?;
-        let out = self.create_file_asset_in_tx(&mut tx, created_at).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
     }
 
     pub async fn retire_file_asset_in_tx(
@@ -182,22 +167,6 @@ impl SqliteIdentityRepo {
         get_file_version_in_tx(tx, id).await?.ok_or_else(|| {
             VoomError::Internal(format!("file_versions post-insert get vanished: {id}"))
         })
-    }
-
-    pub async fn create_file_version(
-        &self,
-        input: NewFileVersion,
-    ) -> Result<FileVersion, VoomError> {
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "identity: create_file_version",
-        )
-        .await?;
-        let out = self.create_file_version_in_tx(&mut tx, input).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
     }
 
     pub async fn get_file_version(

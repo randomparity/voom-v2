@@ -1,8 +1,6 @@
 use super::super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
 use super::{MediaWorkKind, SqliteIdentityRepo};
-use crate::StorePool;
 use crate::StoreTx;
-use crate::tx::begin_write_first;
 use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{MediaVariantId, MediaWorkId, VoomError};
@@ -68,16 +66,6 @@ impl SqliteIdentityRepo {
         get_media_work_in_tx(tx, id).await?.ok_or_else(|| {
             VoomError::Internal(format!("media_works post-insert get vanished: {id}"))
         })
-    }
-
-    pub async fn create_media_work(&self, input: NewMediaWork) -> Result<MediaWork, VoomError> {
-        let mut tx =
-            begin_write_first(&StorePool::wrap(&self.pool), "identity: create_media_work").await?;
-        let out = self.create_media_work_in_tx(&mut tx, input).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
     }
 
     pub async fn get_media_work(&self, id: MediaWorkId) -> Result<Option<MediaWork>, VoomError> {
@@ -154,22 +142,6 @@ impl SqliteIdentityRepo {
         get_media_variant_in_tx(tx, id).await?.ok_or_else(|| {
             VoomError::Internal(format!("media_variants post-insert get vanished: {id}"))
         })
-    }
-
-    pub async fn create_media_variant(
-        &self,
-        input: NewMediaVariant,
-    ) -> Result<MediaVariant, VoomError> {
-        let mut tx = begin_write_first(
-            &StorePool::wrap(&self.pool),
-            "identity: create_media_variant",
-        )
-        .await?;
-        let out = self.create_media_variant_in_tx(&mut tx, input).await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
     }
 
     pub async fn get_media_variant(

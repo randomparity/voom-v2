@@ -69,21 +69,6 @@ impl SqliteIdentityRepo {
         })
     }
 
-    pub async fn get_identity_evidence(
-        &self,
-        id: EvidenceId,
-    ) -> Result<Option<IdentityEvidence>, VoomError> {
-        let row = sqlx::query(SELECT_IDENTITY_EVIDENCE_COLS)
-            .bind(i64_from_u64(
-                id.0,
-                concat!(module_path!(), ": ", stringify!(id.0)),
-            )?)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| VoomError::database_context("identity_evidence get", e))?;
-        row.as_ref().map(row_to_identity_evidence).transpose()
-    }
-
     /// In-tx getter — see `get_file_version_in_tx` for rationale.
     pub async fn get_identity_evidence_in_tx(
         &self,
@@ -118,53 +103,6 @@ impl SqliteIdentityRepo {
         .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("identity_evidence list_in_tx", e))?;
-        rows.iter().map(row_to_identity_evidence).collect()
-    }
-
-    pub async fn list_identity_evidence_by_target(
-        &self,
-        target_type: IdentityEvidenceTarget,
-        target_id: u64,
-    ) -> Result<Vec<IdentityEvidence>, VoomError> {
-        let rows = sqlx::query(
-            "SELECT id, target_type, target_id, assertion_type, candidate_id, candidate_value, \
-                    provider, provider_version, confidence, provenance, observed_at, \
-                    superseded_at, superseded_by_id, accepted_at, accepted_user_id, \
-                    accepted_policy_id, pinned_file_version_ids, pinned_hashes, pinned_locations \
-             FROM identity_evidence WHERE target_type = ? AND target_id = ? ORDER BY id ASC",
-        )
-        .bind(target_type.as_str())
-        .bind(i64_from_u64(
-            target_id,
-            concat!(module_path!(), ": ", stringify!(target_id)),
-        )?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("identity_evidence list", e))?;
-        rows.iter().map(row_to_identity_evidence).collect()
-    }
-
-    pub async fn list_live_identity_evidence_by_target(
-        &self,
-        target_type: IdentityEvidenceTarget,
-        target_id: u64,
-    ) -> Result<Vec<IdentityEvidence>, VoomError> {
-        let rows = sqlx::query(
-            "SELECT id, target_type, target_id, assertion_type, candidate_id, candidate_value, \
-                    provider, provider_version, confidence, provenance, observed_at, \
-                    superseded_at, superseded_by_id, accepted_at, accepted_user_id, \
-                    accepted_policy_id, pinned_file_version_ids, pinned_hashes, pinned_locations \
-             FROM identity_evidence WHERE target_type = ? AND target_id = ? \
-                                       AND superseded_at IS NULL ORDER BY id ASC",
-        )
-        .bind(target_type.as_str())
-        .bind(i64_from_u64(
-            target_id,
-            concat!(module_path!(), ": ", stringify!(target_id)),
-        )?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("identity_evidence list live", e))?;
         rows.iter().map(row_to_identity_evidence).collect()
     }
 
@@ -319,7 +257,7 @@ pub(super) async fn insert_identity_evidence(
     )?))
 }
 
-pub(super) const SELECT_IDENTITY_EVIDENCE_COLS: &str = "SELECT id, target_type, target_id, assertion_type, candidate_id, candidate_value, \
+pub(crate) const SELECT_IDENTITY_EVIDENCE_COLS: &str = "SELECT id, target_type, target_id, assertion_type, candidate_id, candidate_value, \
             provider, provider_version, confidence, provenance, observed_at, \
             superseded_at, superseded_by_id, accepted_at, accepted_user_id, \
             accepted_policy_id, pinned_file_version_ids, pinned_hashes, pinned_locations \
@@ -360,7 +298,7 @@ pub(super) async fn ensure_policy_version_exists(
     Ok(())
 }
 
-pub(super) fn row_to_identity_evidence(
+pub(crate) fn row_to_identity_evidence(
     row: &sqlx::sqlite::SqliteRow,
 ) -> Result<IdentityEvidence, VoomError> {
     let id: i64 = row

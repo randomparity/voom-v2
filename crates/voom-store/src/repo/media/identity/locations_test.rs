@@ -2,7 +2,7 @@ use super::super::identity_test_support::*;
 use super::super::*;
 use super::*;
 use crate::StorePool;
-use crate::test_support::{T0, with_check_constraints_disabled};
+use crate::test_support::{IdentityRepoTestExt as _, T0, with_check_constraints_disabled};
 use time::Duration;
 use voom_core::ScanSessionId;
 

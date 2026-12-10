@@ -23,7 +23,7 @@ use crate::repo::media::identity::{
 use crate::repo::media::use_leases::{
     BlockingMode, IssuerKind, NewUseLease, SqliteUseLeaseRepo, UseLeaseKind, UseLeaseReleaseReason,
 };
-use crate::test_support::{T0, fresh_initialized_pool_at};
+use crate::test_support::{IdentityRepoTestExt as _, T0, fresh_initialized_pool_at};
 
 /// A seeded asset → version → live-location chain.
 #[expect(

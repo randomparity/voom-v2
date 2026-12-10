@@ -4,6 +4,7 @@ use crate::repo::media::artifacts::{ArtifactLocationKind, NewArtifactLocation};
 use crate::repo::media::artifacts::tests::{
     failed_verification, pool, sample_new_handle, successful_verification, verification_worker,
 };
+use crate::test_support::ArtifactRepoTestExt as _;
 use serde_json::json;
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId, TicketId};

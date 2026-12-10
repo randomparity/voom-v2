@@ -5,9 +5,7 @@ use super::{
     get_file_version_in_tx, insert_file_location, insert_file_location_with_raw_proof,
     insert_identity_evidence,
 };
-use crate::StorePool;
 use crate::StoreTx;
-use crate::tx::begin_read_then_write;
 use time::OffsetDateTime;
 use voom_core::{
     EvidenceId, FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator, StorageRootId,
@@ -118,25 +116,6 @@ impl SqliteIdentityRepo {
         }
     }
 
-    pub async fn record_discovered_file(
-        &self,
-        discovered: DiscoveredFile,
-        alias_proof: Option<AliasProof>,
-    ) -> Result<IngestOutcome, VoomError> {
-        let mut tx = begin_read_then_write(
-            &StorePool::wrap(&self.pool),
-            "identity: record_discovered_file",
-        )
-        .await?;
-        let out = self
-            .record_discovered_file_in_tx(&mut tx, discovered, alias_proof)
-            .await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
-    }
-
     /// Attach a discovered hardlink path as an additional live local
     /// `file_location` on an existing `file_version`, minting no new asset or
     /// version. The caller has already proven same-physical-object identity via
@@ -169,24 +148,6 @@ impl SqliteIdentityRepo {
         observed_at: OffsetDateTime,
     ) -> Result<RenameReconciledOutcome, VoomError> {
         reconcile_rename_impl(tx, &proof, &observed, observed_at).await
-    }
-
-    pub async fn reconcile_rename(
-        &self,
-        proof: RenameProof,
-        observed: ObservedBytes,
-        observed_at: OffsetDateTime,
-    ) -> Result<RenameReconciledOutcome, VoomError> {
-        let mut tx =
-            begin_read_then_write(&StorePool::wrap(&self.pool), "identity: reconcile_rename")
-                .await?;
-        let out = self
-            .reconcile_rename_in_tx(&mut tx, proof, observed, observed_at)
-            .await?;
-        tx.commit()
-            .await
-            .map_err(|e| VoomError::database_context("commit", e))?;
-        Ok(out)
     }
 }
 

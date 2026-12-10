@@ -44,6 +44,11 @@ impl SqliteIdentityRepo {
         }
     }
 
+    #[cfg(any(test, feature = "test"))]
+    pub(crate) fn pool_for_test(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// Resolve the live location at one rooted address in the caller's transaction.
     ///
     /// # Errors

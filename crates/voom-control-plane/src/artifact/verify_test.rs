@@ -12,6 +12,7 @@ use voom_events::EventKind;
 use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::artifacts::{ArtifactVerificationStatus, NewArtifactLocation};
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
+use voom_store::test_support::ArtifactRepoTestExt as _;
 use voom_worker_protocol::{
     ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };

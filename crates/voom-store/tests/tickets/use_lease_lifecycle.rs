@@ -21,7 +21,7 @@ use voom_store::repo::media::use_leases::{
     BlockingMode, IssuerKind, LeaseScope, NewUseLease, USE_LEASE_BATCH_LIMIT, UseLeaseKind,
     UseLeaseReleaseReason,
 };
-use voom_store::test_support::{T0, sqlite_url_for};
+use voom_store::test_support::{IdentityRepoTestExt as _, T0, sqlite_url_for};
 use voom_test_support::TempDatabase;
 
 async fn open_disk_plane() -> (ControlPlane, TempDatabase) {

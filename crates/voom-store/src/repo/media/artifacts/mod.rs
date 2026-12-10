@@ -456,6 +456,11 @@ impl SqliteArtifactRepo {
             pool: pool.into_inner(),
         }
     }
+
+    #[cfg(any(test, feature = "test"))]
+    pub(crate) fn pool_for_test(&self) -> &SqlitePool {
+        &self.pool
+    }
 }
 
 impl Repository for SqliteArtifactRepo {}
@@ -464,6 +469,9 @@ mod commits;
 mod evidence;
 mod handles;
 mod verification;
+
+#[cfg(any(test, feature = "test"))]
+pub(crate) use handles::row_to_handle;
 
 pub(super) fn parse_failure_class(value: &str, field: &str) -> Result<FailureClass, VoomError> {
     FailureClass::from_wire_str(value)

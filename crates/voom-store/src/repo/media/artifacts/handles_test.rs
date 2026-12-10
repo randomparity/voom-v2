@@ -3,7 +3,7 @@ use super::*;
 use crate::repo::media::artifacts::tests::{
     create_staged_handle, pool, sample_new_handle, source_version_and_location,
 };
-use crate::test_support::with_check_constraints_disabled;
+use crate::test_support::{ArtifactRepoTestExt as _, with_check_constraints_disabled};
 use serde_json::json;
 use time::OffsetDateTime;
 
