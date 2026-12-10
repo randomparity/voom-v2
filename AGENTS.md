@@ -217,8 +217,8 @@ The `voom` binary is agent-facing. Except for `worker run-local` below, every
 invocation MUST emit exactly one JSON envelope on stdout (`schema_version`,
 `command`, `status`, `data`, `warnings`, `error`, optional `local` and `next_cursor`).
 Both `data` and `error` keys are serialized; the inactive one is `null`.
-For paged list commands, pass `next_cursor` back as `--after-id` for the next page;
-its absence signals the end of the stream (ADR 0031). See `Envelope` in
+For list commands using ADR 0031 envelope pagination, pass `next_cursor` back as
+`--after-id` for the next page; its absence signals the end of the stream. See `Envelope` in
 `crates/voom-cli/src/envelope.rs`. Logs go to stderr. Even clap parse failures route
 through `envelope::emit_err` so stdout is parseable — see `crates/voom-cli/src/main.rs`.
 Exit codes: `0` ok, `1` BAD_ARGS, `2` runtime error.
