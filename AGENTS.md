@@ -86,7 +86,7 @@ All routine actions go through `just` (see `justfile`):
 | Command | Purpose |
 |---|---|
 | `just setup` | One-shot bootstrap: toolchain, cargo tools, git hooks via `prek`. |
-| `just ci` | Run the exact CI suite locally: `source-checks`, `portable-checks` (`fmt-check`, `test-wiring`, `doc`, `deny`, `audit`; CI runs these on Linux only), and `platform-checks` (`lint`, script selftests, `test`; CI runs these on Linux and macOS). |
+| `just ci` | Run the CI suite locally; see `ci` and its prerequisite recipes in `justfile` for the check inventory, and `.github/workflows/ci.yml` for runner coverage. |
 | `just fmt` / `just fmt-check` | `cargo fmt --all` (write / check). |
 | `just lint` | `cargo clippy --workspace --all-targets --all-features -- -D warnings`. |
 | `just test` | Prebuild all targets, then `cargo nextest run --workspace --all-features` and the doctests via `cargo test --doc`. |
@@ -96,9 +96,18 @@ All routine actions go through `just` (see `justfile`):
 | `just smoke` | End-to-end check of `version` / `health` / `init` against an ephemeral SQLite. |
 
 Run a single test: `cargo test -p <crate> <test_name>` (e.g. `cargo test -p voom-cli version_envelope`).
-Tests inside the `voom-cli` integration suite use `insta` snapshots — review with `cargo insta review` after a deliberate change.
+Tests inside the `voom-cli` integration suite use `insta` snapshots — review with
+`cargo insta review` after a deliberate change. Install the snapshot review tool
+separately with `cargo install --locked cargo-insta`; `just setup` does not install it.
 
-Pre-commit hooks (installed by `just setup` via `prek install`) delegate to `just` recipes so they cannot drift from `just ci`: `fmt-check`, `check-test-layout`, `check-paused-time-db`(+selftest), `check-transaction-openers`(+selftest), `lint`, a light `test-hook` (workspace prebuild, then a quiet `cargo nextest run` with `VOOM_TEST_PREBUILT_WORKERS=1`, then the doctests), `deny`, and `audit`. The Rust hooks select staged `.rs` changes; `deny` selects staged paths ending in `Cargo.lock`, `Cargo.toml`, or `deny.toml` (including nested paths), while `audit` selects only the root `Cargo.lock`. Staged Rust files alone do not select either dependency check. Two checks are deliberately CI-only because they are too slow per commit: `just doc` and the full `--all-features` test build (`just test`) — run `just ci` before pushing. Don't bypass the hooks; fix the underlying issue.
+Pre-commit hooks (installed by `just setup` via `prek install`) delegate local
+checks to `just` recipes, sharing command text with CI. Hook membership and path
+selection are declared separately in `.pre-commit-config.yaml`; use that file for
+the hook inventory and filters, and `justfile` for CI membership. Delegation does
+not keep those inventories synchronized. The hooks use `test-hook` for a lighter,
+default-feature test run; `doc` and the full `--all-features` build/test recipe
+`test` are deliberately CI-only per commit. Run `just ci` before pushing. Don't
+bypass the hooks; fix the underlying issue.
 
 ## Architecture
 
@@ -130,8 +139,8 @@ Production crate responsibilities:
 
 ADR 0050 defines target byte ownership: storage-owner node agents perform or supervise
 every byte read and mutation. The control plane retains durable authority, commit
-authorization, and orchestration. Its current filesystem-promotion path is transitional
-pending issues #416 through #425; do not extend it as control-plane-owned behavior.
+authorization, and orchestration. Issue #425 tracks the remaining two-host acceptance
+proof of a byte-blind control plane. Do not extend transitional filesystem promotion as control-plane-owned behavior.
 
 Internal normal edges that define the production layering and its exceptions:
 
@@ -181,7 +190,12 @@ Several behaviors are deliberate and documented in `docs/adr/` + `docs/specs/voo
 - **`connect()` vs `init()` are separate.** `voom_store::connect` opens an existing DB and **never creates files or directories**. Only `voom init` (the CLI command) calls `voom_store::init`, which is the sole path that creates databases and applies migrations. `ControlPlane::open` wraps `connect` — read-side code paths must never migrate. (`docs/adr/0003`.)
 - **Tickets route work; events record facts.** Durable ticket/lease rows are the only mechanism that schedules execution. Events are append-only facts for audit/UI/metrics — they do not claim, lease, or trigger work directly. (`docs/adr/0001`.)
 - **All providers are out-of-process workers.** No in-process fast path. `voom-worker-protocol` marks and enforces the HTTP/NDJSON contract boundary. (`docs/adr/0002`.)
-- **Stack is tokio + sqlx + axum, async-first.** Blocking code is the exception. `crates/voom-store/src/migrator.rs` embeds SQL from `migrations/` and registers each logical migration at its physical version.
+- **Stack is tokio + sqlx + axum, async-first.** Blocking code is the exception.
+  `crates/voom-store/src/migrator.rs` embeds SQL from `migrations/` with `include_str!`
+  and constructs migrations with `Migration::new`, registering each logical migration
+  at its physical version. Avoid `sqlx::migrate!` and sqlx's `macros` feature: they
+  pull in `sqlx-mysql` → `rsa` (RUSTSEC-2023-0071). See the migrator's rationale;
+  `Migration::new` preserves the checksum semantics used by schema drift detection.
 
 ### Durable payload schema-evolution contract (audit M4, ADR 0013)
 
@@ -199,11 +213,23 @@ and `scripts/payload-contract-scope.txt`. Enforced by
 
 ### CLI output contract
 
-The `voom` binary is agent-facing. Every invocation MUST emit exactly one JSON envelope on stdout (`schema_version`, `command`, `status`, `data` | `error`, optional `local`, `warnings`). Logs go to stderr. Even clap parse failures route through `envelope::emit_err` so stdout is always parseable — see `crates/voom-cli/src/main.rs`. Exit codes: `0` ok, `1` BAD_ARGS, `2` runtime error.
+The `voom` binary is agent-facing. Except for `worker run-local` below, every
+invocation MUST emit exactly one JSON envelope on stdout (`schema_version`,
+`command`, `status`, `data`, `warnings`, `error`, optional `local` and `next_cursor`).
+Both `data` and `error` keys are serialized. Success sets `error` to `null`;
+error envelopes may include structured `data` or `null`.
+For list commands using ADR 0031 envelope pagination, pass `next_cursor` back as
+`--after-id` for the next page; its absence signals the end of the stream. See `Envelope` in
+`crates/voom-cli/src/envelope.rs`. Logs go to stderr. Even clap parse failures route
+through `envelope::emit_err` so stdout is parseable — see `crates/voom-cli/src/main.rs`.
+Exit codes: `0` ok, `1` BAD_ARGS, `2` runtime error.
 
 `voom worker run-local` is the one documented streaming exception: it is a long-running foreground supervisor whose stdout is a **two-line contract** — first a bare readiness line (`{"status":"ready","worker_id":…,"kind":…,"endpoint":…}`, no envelope wrapper) once the bundled worker has bound and registered, then, on shutdown, the standard single retirement envelope (`status:"ok"`, `data.status:"retired"`). Nothing else is written to stdout. See `docs/runbooks/operator-real-media-execution.md` and `docs/specs/run-local-stdout-contract.md`.
 
-Error `code` strings are public contract — defined in `voom_core::VoomError::code()` (`DB_UNREACHABLE`, `DB_PARTIAL_SCHEMA`, `DB_DIRTY_MIGRATION`, `DB_SCHEMA_TOO_NEW`, `CONFIG_INVALID`, `NOT_FOUND`, `INTERNAL`) plus CLI-layer codes (`BAD_ARGS`). Don't rename or repurpose them; add new variants instead.
+Error `code` strings are public contract. `voom_core::ErrorCode` and its `as_str()`
+mapping in `crates/voom-core/src/error.rs` are the source of truth, including
+`BAD_ARGS`; `VoomError::code()` delegates through `error_code().as_str()`. Don't
+rename or repurpose codes; add new variants instead.
 
 ### Workspace / versioning
 
