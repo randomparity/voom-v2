@@ -58,7 +58,7 @@ voom-ffmpeg-worker = { version = "0.1.0-dev", path = "crates/voom-ffmpeg-worker"
 axum = "0.8.9"
 axum-server = { version = "0.9.0", features = ["tls-rustls-no-provider"] }
 base64 = "0.23.1"
-clap = { version = "=4.6.7", features = ["derive", "env"] }
+clap = { version = "=4.6.10", features = ["derive", "env"] }
 hex = "0.4.3"
 insta = "1.48.0"
 rand = { version = "0.9.4", default-features = false, features = ["os_rng", "std", "std_rng"] }
