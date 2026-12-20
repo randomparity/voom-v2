@@ -33,6 +33,8 @@ pub mod tx;
 pub mod test_support;
 
 pub use init::{InitReport, init};
-pub use pool::{StorePool, connect};
+pub use pool::StorePool;
+#[cfg(any(test, feature = "test"))]
+pub use pool::connect;
 pub use schema::{SchemaState, expected_migrations, probe_schema};
 pub use tx::{StoreConn, StoreTx, StoreTxError};

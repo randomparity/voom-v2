@@ -1,6 +1,6 @@
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, VoomError};
-use voom_store::{SchemaState, StorePool, connect, probe_schema};
+use voom_store::{SchemaState, StorePool, probe_schema};
 
 use crate::ControlPlane;
 
@@ -41,8 +41,8 @@ impl HealthPlane {
     /// # Errors
     /// Propagates `connect` errors.
     pub async fn open(database_url: &str) -> Result<Self, VoomError> {
-        let pool = connect(database_url).await?;
-        Ok(Self::from_pool(pool.into()))
+        let pool = StorePool::connect(database_url).await?;
+        Ok(Self::from_pool(pool))
     }
 
     /// Diagnose through an already-connected pool, so a process that also
