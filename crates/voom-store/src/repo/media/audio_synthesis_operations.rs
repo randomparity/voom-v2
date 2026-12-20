@@ -110,7 +110,7 @@ pub type NewAudioSynthesisClaim = NewAudioOperationClaim;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAudioSynthesisDispatchAttempt {
     pub dispatch_lease_id: LeaseId,
-    pub worker_id: u64,
+    pub worker_id: WorkerId,
     pub worker_epoch: u32,
     pub idempotency_key: String,
     pub attempt_directory: String,
@@ -171,7 +171,7 @@ pub struct AudioSynthesisDispatchAttempt {
     pub operation_id: AudioSynthesisOperationId,
     pub generation: u32,
     pub dispatch_lease_id: LeaseId,
-    pub worker_id: u64,
+    pub worker_id: WorkerId,
     pub worker_epoch: u32,
     pub idempotency_key: String,
     pub attempt_directory: String,
@@ -976,7 +976,7 @@ impl SqliteAudioSynthesisOperationRepo {
             ),
         )?)
         .bind(i64_from_u64(
-            attempt.worker_id,
+            attempt.worker_id.0,
             concat!(module_path!(), ": ", stringify!(attempt.worker_id)),
         )?)
         .bind(i64::from(attempt.worker_epoch))
@@ -1709,12 +1709,12 @@ async fn load_dispatch_attempt(
             "audio_synthesis_dispatch_attempts.dispatch_lease_id",
             synthesis_row_err,
         )?),
-        worker_id: row_u64(
+        worker_id: WorkerId(row_u64(
             &row,
             "worker_id",
             "audio_synthesis_dispatch_attempts.worker_id",
             synthesis_row_err,
-        )?,
+        )?),
         worker_epoch: row_u32(&row, "worker_epoch", synthesis_row_err)?,
         idempotency_key: row.try_get("idempotency_key").map_err(synthesis_row_err)?,
         attempt_directory: row

@@ -299,7 +299,7 @@ async fn admit_synthesis_in_tx(
         &claim,
         &NewAudioSynthesisDispatchAttempt {
             dispatch_lease_id: lease.id,
-            worker_id: worker.id.0,
+            worker_id: worker.id,
             worker_epoch: epoch,
             idempotency_key: dispatch_key(admission)?,
             attempt_directory: std::path::Path::new(root.provider_locator.as_str())
@@ -417,7 +417,7 @@ pub(super) async fn guard_binding_in_tx(
             || record.operation.verification_id != Some(verification.id)
             || record.operation.artifact_handle_id != Some(verification.artifact_handle_id)
             || record.operation.artifact_location_id != Some(verification.artifact_location_id)
-            || attempt.staging_path != verification.path || attempt.worker_id != context.worker_id.0
+            || attempt.staging_path != verification.path || attempt.worker_id != context.worker_id
             || attempt.dispatch_lease_id != context.lease_id
             || attempt.status != voom_store::repo::media::audio_synthesis_operations::AudioSynthesisDispatchAttemptStatus::Terminal
             || record.operation.state != AudioSynthesisOperationState::Staged || claim.expires_at <= now {
@@ -750,7 +750,7 @@ pub(super) async fn resolve_in_tx(
             })?;
             super::validate_dispatch_key(&attempt.idempotency_key, context)?;
             if record.operation.source_file_version_id != context.source_file_version_id
-                || attempt.worker_id != context.worker_id.0
+                || attempt.worker_id != context.worker_id
                 || attempt.dispatch_lease_id != context.lease_id
                 || claim.expires_at <= cp.clock().now()
             {
