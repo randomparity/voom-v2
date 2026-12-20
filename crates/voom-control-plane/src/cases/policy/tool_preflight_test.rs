@@ -1296,6 +1296,53 @@ async fn vaapi_ten_bit_preflight_requires_owner_encode_format_proof() {
     }
 }
 
+/// Separate profiles may use different devices, but one profile's proof cannot be split.
+#[tokio::test]
+async fn vaapi_preflight_keeps_decode_and_encode_format_proof_paired() {
+    let (cp, _tmp) = cp().await;
+    let operation = TicketOperation::from(OperationKind::TranscodeVideo);
+    let eight_bit = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-vaapi-eight-bit",
+        &operation,
+        vec!["vaapi:pci-0000:f4:00.0".to_owned()],
+        vaapi_accelerator_extra(&["hevc_vaapi"], &["hevc"]),
+        2,
+    )
+    .await;
+    let mut extra = vaapi_accelerator_extra(&["hevc_vaapi"], &[]);
+    extra["accelerator"]["pci_address"] = json!("0000:f5:00.0");
+    extra["accelerator"]["encode_pixel_formats"] = json!(["nv12", "p010"]);
+    let ten_bit = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-vaapi-ten-bit",
+        &operation,
+        vec!["vaapi:pci-0000:f5:00.0".to_owned()],
+        extra,
+        2,
+    )
+    .await;
+    let workers = [&eight_bit, &ten_bit];
+    let mut mixed = vaapi_policy(" decode: vaapi");
+    mixed
+        .phases
+        .extend(vaapi_policy(" pixel_format: p010 codec_profile: main10").phases);
+    preflight_video_hardware_for_test(&cp, &mixed, &workers)
+        .await
+        .unwrap();
+    mixed.phases.reverse();
+    preflight_video_hardware_for_test(&cp, &mixed, &workers)
+        .await
+        .unwrap();
+
+    let combined = vaapi_policy(" pixel_format: p010 codec_profile: main10 decode: vaapi");
+    let error = preflight_video_hardware_for_test(&cp, &combined, &workers)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("p010"), "{error}");
+    assert!(error.to_string().contains("VAAPI decoder"), "{error}");
+}
+
 /// A `vaapi`-decode profile needs the device to have probed a decoder as well as the
 /// encoder. Exact source-codec compatibility stays per-file; preflight only refuses a
 /// device that proved no decoder at all.
