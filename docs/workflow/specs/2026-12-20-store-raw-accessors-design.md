@@ -17,13 +17,14 @@ The free raw `connect` function and its root export remain test-only, so existin
 SQLx fixtures do not force a broad test rewrite. `StorePool::wrap`,
 `From<SqlitePool>`, `StoreTx::into_raw`, `StoreTxError::as_raw`, and the transaction
 `Deref`/`DerefMut` implementations become test-only alongside existing raw hooks.
-Store internals use a crate-private constructor and `raw_pool`/`raw_conn`.
+Store internals retain a crate-private `wrap` in production and use `raw_pool`/`raw_conn`.
+The three internal From calls in leases/workflow_progress use that private wrap.
 The staging seed remains on its existing raw fixture API because its crate
-already enables the store test feature; its wrap therefore stays test-only.
+explicitly enables the store test feature in its manifest; its public wrap stays test-only.
 
 Production pool users in ControlPlane, HealthPlane and the API server call the
 associated typed constructor and pass the resulting handle directly.
-The migration runner retains its raw private pool parameter, constructs a typed
+The migration runner retains its raw private pool parameter, wraps a typed
 handle privately for the existing named opener, and uses `raw_conn` explicitly
 for migration operations. No SQL, lock mode, cancellation mechanism, transaction
 ownership, migration ordering, schema validation or diagnostic string changes.
@@ -45,6 +46,10 @@ workspace default and all-feature verification plus `just ci` pass.
 
 ## Failure model
 
+Deployments: local CLI and bounded API server; their Rust callers are trusted.
+Assets: production pool/transaction opacity, migration ordering and diagnostics.
+Covered elsewhere: existing pool/init/tx tests own no-create, lock and source-chain proof.
+
 - Prevent: a remaining raw production escape, caught by default-feature rustdoc
   compile-fail examples and isolated production builds.
 - Detect: accidental migration or diagnostics regression, through existing
@@ -52,6 +57,14 @@ workspace default and all-feature verification plus `just ci` pass.
 - Recover: revert the encapsulation change; there is no persisted-state change.
 - Accept: code explicitly enabling the documented test feature can use raw
   fixtures; adversarial source editing and future APIs are outside this boundary.
+
+## Threat model
+
+The typed Rust boundary narrows raw SQLx access for trusted application code.
+The test-support manifest explicitly opts fixture code into raw access; no production
+crate enables that feature. No network or persisted input boundary is added or widened.
+Existing URL parsing and diagnostics remain controlled by the unchanged pool opener.
+Source-editing adversaries and explicitly test-feature builds are outside opacity guarantees.
 
 ## Validation
 
@@ -64,3 +77,8 @@ Existing tests cover no-create opening, migration lock ownership and errors,
 transaction rollback/savepoints/cancellation and driver error source identity.
 Production build checks must run individual packages with `--lib`/`--bins`,
 not workspace test targets that unify the test feature.
+
+Use `cargo build -p voom-store --lib` then
+`cargo rustdoc -p voom-store --lib -- --test` to avoid dev-feature unification.
+Include a positive typed-opening example so unresolved crate/linkage cannot masquerade
+as successful negative checks. Ordinary cargo doctests retain fixture feature compatibility.
