@@ -6,13 +6,11 @@
 use std::collections::HashMap;
 
 use sqlx::Row;
-use voom_core::{
-    FileLocationId, FileVersionId, MediaSnapshotId, StorageRootId, VoomError, WorkerId,
-};
+use voom_core::{FileLocationId, FileVersionId, StorageRootId, VoomError};
 
-use super::common::{i64_from_u64, map_row_err, parse_iso8601, serialize_json, u64_from_i64};
+use super::common::{i64_from_u64, map_row_err, serialize_json, u64_from_i64};
 use super::policy_inputs::SqlitePolicyInputRepo;
-use crate::repo::media::identity::MediaSnapshot;
+use crate::repo::media::identity::{MediaSnapshot, SnapshotDecode, row_to_media_snapshot};
 
 /// One live rooted `file_location`, reduced to the ids planning needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +80,10 @@ impl SqlitePolicyInputRepo {
         .await
         .map_err(|e| VoomError::database_context("media_snapshots latest for versions", e))?;
         rows.iter()
-            .map(|row| row_to_snapshot(row).map(|s| (s.file_version_id, s)))
+            .map(|row| {
+                row_to_media_snapshot(row, SnapshotDecode::ScanCandidates)
+                    .map(|s| (s.file_version_id, s))
+            })
             .collect()
     }
 }
@@ -112,37 +113,6 @@ fn row_to_live_rooted_location(
         file_version_id: FileVersionId(u64_from_i64(version, field)?),
         file_location_id: FileLocationId(u64_from_i64(id, field)?),
         storage_root_id: StorageRootId(u64_from_i64(root, field)?),
-    })
-}
-
-/// Duplicates `identity.rs::row_to_media_snapshot` to stay clear of the #1021
-/// split of that file; fold the two together once it lands.
-fn row_to_snapshot(row: &sqlx::sqlite::SqliteRow) -> Result<MediaSnapshot, VoomError> {
-    let id: i64 = row
-        .try_get("id")
-        .map_err(|e| map_row_err("media_snapshots", e))?;
-    let version: i64 = row
-        .try_get("file_version_id")
-        .map_err(|e| map_row_err("media_snapshots", e))?;
-    let probed_by: Option<i64> = row
-        .try_get("probed_by")
-        .map_err(|e| map_row_err("media_snapshots", e))?;
-    let probed_at: String = row
-        .try_get("probed_at")
-        .map_err(|e| map_row_err("media_snapshots", e))?;
-    let payload: String = row
-        .try_get("payload")
-        .map_err(|e| map_row_err("media_snapshots", e))?;
-    let field = concat!(module_path!(), ": media_snapshots");
-    Ok(MediaSnapshot {
-        id: MediaSnapshotId(u64_from_i64(id, field)?),
-        file_version_id: FileVersionId(u64_from_i64(version, field)?),
-        probed_by: probed_by
-            .map(|v| u64_from_i64(v, field).map(WorkerId))
-            .transpose()?,
-        probed_at: parse_iso8601(&probed_at)?,
-        payload: serde_json::from_str(&payload)
-            .map_err(|e| VoomError::database_context("parse media_snapshots.payload", e))?,
     })
 }
 
