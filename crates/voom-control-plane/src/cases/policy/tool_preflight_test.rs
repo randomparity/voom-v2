@@ -1224,6 +1224,78 @@ async fn a_vaapi_transcode_requires_a_proven_hevc_vaapi_descriptor() {
         .unwrap();
 }
 
+/// A legacy declaration proves only 8-bit; 10-bit proof must belong to the live owner.
+#[tokio::test]
+async fn vaapi_ten_bit_preflight_requires_owner_encode_format_proof() {
+    let (cp, _tmp) = cp().await;
+    let owner = activate_owner_node(
+        &cp,
+        "vaapi-format-owner",
+        &[("ffmpeg", &[OperationKind::TranscodeVideo])],
+    )
+    .await;
+    let file_version_id = owned_root_with_file(&cp, owner.node_id).await;
+    let mut legacy = vaapi_accelerator_extra(&["hevc_vaapi"], &["hevc"]);
+    cp.record_capability(NewCapability {
+        worker_id: owner.workers[0].worker_id,
+        operation: TicketOperation::from(OperationKind::TranscodeVideo),
+        codecs: Vec::new(),
+        hardware: vec!["vaapi:pci-0000:f4:00.0".to_owned()],
+        artifact_access: vec![ArtifactAccessMode::SharedMount.as_str().to_owned()],
+        extra: legacy.clone(),
+    })
+    .await
+    .unwrap();
+    for settings in ["", " pixel_format: nv12 codec_profile: main"] {
+        cp.preflight_policy_tools(&mut vaapi_policy(settings), &one_target(file_version_id))
+            .await
+            .unwrap();
+    }
+    let ten_bit = " pixel_format: p010 codec_profile: main10";
+    let error = cp
+        .preflight_policy_tools(&mut vaapi_policy(ten_bit), &one_target(file_version_id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "POLICY_EXECUTION_ERROR");
+    assert!(error.to_string().contains("VAAPI-bound"), "{error}");
+    assert!(error.to_string().contains("p010"), "{error}");
+    let mut mixed = vaapi_policy(ten_bit);
+    mixed.phases.extend(vaapi_policy("").phases);
+    assert!(
+        cp.preflight_policy_tools(&mut mixed, &one_target(file_version_id))
+            .await
+            .is_err()
+    );
+
+    legacy["accelerator"]["encode_pixel_formats"] = json!(["nv12", "p010"]);
+    // A proven candidate outside the owner's live set must not clear the finding.
+    let _other = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-other-proven-vaapi",
+        &TicketOperation::from(OperationKind::TranscodeVideo),
+        vec!["vaapi:pci-0000:f4:00.0".to_owned()],
+        legacy.clone(),
+        2,
+    )
+    .await;
+    assert!(
+        cp.preflight_policy_tools(&mut vaapi_policy(ten_bit), &one_target(file_version_id))
+            .await
+            .is_err()
+    );
+    let proven_file = activate_accelerated_owner_with_file(
+        &cp,
+        "vaapi-proven-owner",
+        serde_json::from_value(legacy["accelerator"].clone()).unwrap(),
+    )
+    .await;
+    for mut policy in [vaapi_policy(ten_bit), mixed] {
+        cp.preflight_policy_tools(&mut policy, &one_target(proven_file))
+            .await
+            .unwrap();
+    }
+}
+
 /// A `vaapi`-decode profile needs the device to have probed a decoder as well as the
 /// encoder. Exact source-codec compatibility stays per-file; preflight only refuses a
 /// device that proved no decoder at all.

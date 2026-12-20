@@ -442,7 +442,11 @@ fn backend_availability(
                     .any(|encoder| encoder == "hevc_vaapi");
                 let has_decoder =
                     !requirements.vaapi.hardware_decode || !device.decoders.is_empty();
-                if has_encoder && has_decoder {
+                let has_encode_formats = requirements
+                    .vaapi_encode_pixel_formats
+                    .iter()
+                    .all(|format| device.encode_pixel_formats.contains(format));
+                if has_encoder && has_decoder && has_encode_formats {
                     availability.insert(VideoEncoderBackend::Vaapi);
                 }
             }
@@ -499,8 +503,21 @@ fn missing_backend_workers(
         } else {
             ""
         };
+        let formats = if requirements.vaapi_encode_pixel_formats.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " with proven encode pixel formats [{}]",
+                requirements
+                    .vaapi_encode_pixel_formats
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         missing.push(format!(
-            "hevc_vaapi profiles require a live VAAPI-bound ffmpeg worker{decoder} on owner \
+            "hevc_vaapi profiles require a live VAAPI-bound ffmpeg worker{decoder}{formats} on owner \
              node \"{owner_node}\"; configure the owner node's ffmpeg worker with its \
              probe-verified VAAPI accelerator descriptor"
         ));
@@ -549,6 +566,8 @@ struct VideoBackendRequirements {
     /// must check the device advertises the specific encoders the policy names
     /// rather than only that some `VideoToolbox` device is bound.
     videotoolbox_encoders: BTreeSet<String>,
+    /// Only ten-bit surfaces need proof beyond the legacy eight-bit baseline (ADR 0158).
+    vaapi_encode_pixel_formats: BTreeSet<String>,
 }
 
 impl VideoBackendRequirements {
@@ -600,7 +619,7 @@ fn record_transcode_video_requirement(
     operation: &CompiledTranscodeVideoOperation,
     requirements: &mut VideoBackendRequirements,
 ) -> Result<(), VoomError> {
-    let (encoder, decode) = transcode_video_encoder_and_decode(operation)?;
+    let (encoder, decode, pixel_format) = transcode_video_settings(operation)?;
     let descriptor = voom_core::encoder_descriptor(encoder).ok_or_else(|| {
         VoomError::PolicyExecution(format!(
             "video hardware preflight cannot classify unknown encoder `{encoder}`"
@@ -615,6 +634,13 @@ fn record_transcode_video_requirement(
         VideoEncoderBackend::Vaapi => {
             requirements.vaapi.required = true;
             requirements.vaapi.hardware_decode |= decode.is_vaapi();
+            if let Some(format) = pixel_format
+                && voom_core::video_pixel_format_depth(format) == Some(10)
+            {
+                requirements
+                    .vaapi_encode_pixel_formats
+                    .insert(format.to_owned());
+            }
         }
         VideoEncoderBackend::VideoToolbox => {
             requirements.videotoolbox.required = true;
@@ -627,14 +653,22 @@ fn record_transcode_video_requirement(
     Ok(())
 }
 
-fn transcode_video_encoder_and_decode(
+fn transcode_video_settings(
     operation: &CompiledTranscodeVideoOperation,
-) -> Result<(&str, &VideoDecodeMode), VoomError> {
+) -> Result<(&str, &VideoDecodeMode, Option<&str>), VoomError> {
     if let Some(profile) = &operation.resolved_profile {
-        return Ok((profile.encoder.as_str(), &profile.decode));
+        return Ok((
+            profile.encoder.as_str(),
+            &profile.decode,
+            profile.pixel_format.as_deref(),
+        ));
     }
     match &operation.profile {
-        VideoProfileRef::Inline(settings) => Ok((settings.encoder.as_str(), &settings.decode)),
+        VideoProfileRef::Inline(settings) => Ok((
+            settings.encoder.as_str(),
+            &settings.decode,
+            settings.pixel_format.as_deref(),
+        )),
         VideoProfileRef::Named(_) => Err(VoomError::PolicyExecution(
             "video hardware preflight requires resolved named profiles".to_owned(),
         )),
