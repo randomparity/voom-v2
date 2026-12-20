@@ -19,8 +19,8 @@ SQLx fixtures do not force a broad test rewrite. `StorePool::wrap`,
 `Deref`/`DerefMut` implementations become test-only alongside existing raw hooks.
 Store internals retain a crate-private `wrap` in production and use `raw_pool`/`raw_conn`.
 The three internal From calls in leases/workflow_progress use that private wrap.
-The staging seed remains on its existing raw fixture API because its crate
-explicitly enables the store test feature in its manifest; its public wrap stays test-only.
+This change explicitly enables the store test feature in the test-support manifest.
+The staging seed retains its raw fixture API; its public wrap stays test-only.
 
 Production pool users in ControlPlane, HealthPlane and the API server call the
 associated typed constructor and pass the resulting handle directly.
@@ -38,7 +38,7 @@ Deleting fixture accessors would force unrelated fixture rewrites.
 
 C1: default production store API has no public typed-to-raw or raw-to-typed
 accessor among the enumerated pool, transaction, connection and error hooks.
-C2: staging seed compiles using its already-enabled test compatibility surface.
+C2: staging seed compiles using its explicitly enabled test compatibility surface.
 C3: migration production code compiles with Deref and From disabled.
 C4: existing migration, pool, transaction, health and CLI smoke behavior passes.
 C5: production store/control-plane/API/CLI builds exclude test feature unification;
