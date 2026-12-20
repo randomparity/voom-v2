@@ -396,15 +396,22 @@ async fn shared_snapshot_decoder_preserves_corruption_precedence_and_context() {
                 "{profile:?}: {error}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn shared_snapshot_decoder_extracts_all_columns_before_conversion() {
+    let (repo, _tmp) = fresh().await;
+    for profile in [SnapshotDecode::Identity, SnapshotDecode::ScanCandidates] {
         let row = sqlx::query(
-            "SELECT 'wrong-type' AS id, 2 AS file_version_id, NULL AS probed_by, \
-             'bad-time' AS probed_at, '{' AS payload",
+            "SELECT -1 AS id, 2 AS file_version_id, NULL AS probed_by, \
+             'bad-time' AS probed_at, X'FF' AS payload",
         )
         .fetch_one(&repo.pool)
         .await
         .unwrap();
         let error = row_to_media_snapshot(&row, profile).unwrap_err();
-        assert!(error.to_string().contains("media_snapshots"));
+        assert!(error.to_string().contains("media_snapshots row decode"));
         assert!(!error.to_string().contains("parse media_snapshots.payload"));
         assert_eq!(error.code(), "DB_UNREACHABLE");
     }
