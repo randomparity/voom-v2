@@ -407,7 +407,7 @@ impl SqliteLeaseRepo {
         ttl_secs: i64,
         expires_at: OffsetDateTime,
     ) -> Result<LeaseAcquireOutcome, VoomError> {
-        let ticket = SqliteTicketRepo::new(self.pool.clone().into())
+        let ticket = SqliteTicketRepo::new(StorePool::wrap(&self.pool))
             .get_in_tx(tx, input.ticket_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("ticket {}", input.ticket_id)))?;
@@ -454,7 +454,7 @@ impl SqliteLeaseRepo {
                 ticket_id: input.ticket_id,
             });
         }
-        let workers = SqliteWorkerRepo::new(self.pool.clone().into());
+        let workers = SqliteWorkerRepo::new(StorePool::wrap(&self.pool));
         let eligibility = workers
             .operation_eligibility_in_tx(tx, input.worker_id, &operation)
             .await?;

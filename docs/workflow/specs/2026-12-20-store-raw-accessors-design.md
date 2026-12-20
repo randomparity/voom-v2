@@ -78,7 +78,9 @@ transaction rollback/savepoints/cancellation and driver error source identity.
 Production build checks must run individual packages with `--lib`/`--bins`,
 not workspace test targets that unify the test feature.
 
-Use `cargo build -p voom-store --lib` then
-`cargo rustdoc -p voom-store --lib -- --test` to avoid dev-feature unification.
-Include a positive typed-opening example so unresolved crate/linkage cannot masquerade
-as successful negative checks. Ordinary cargo doctests retain fixture feature compatibility.
+Build with `cargo build -p voom-store --lib`. Extract the default-only rustdoc
+examples into a temporary Markdown file and run `rustdoc --test` with explicit
+`--extern` paths for that build's StorePool, SQLx and core rlibs and dependency
+search path. Include a positive typed-opening example to prove linkage. Cargo's
+ordinary doc-test graph enables the fixture feature; `cargo rustdoc --test` uses
+check-only dependency metadata, so neither substitutes for this isolated proof.
