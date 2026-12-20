@@ -1252,14 +1252,18 @@ async fn vaapi_ten_bit_preflight_requires_owner_encode_format_proof() {
             .unwrap();
     }
     let ten_bit = " pixel_format: p010 codec_profile: main10";
+    let mut ten_bit_policy = vaapi_policy(ten_bit);
+    crate::cases::policy::plans::resolve_profiles_in_policy(&cp, &mut ten_bit_policy)
+        .await
+        .unwrap();
     let error = cp
-        .preflight_policy_tools(&mut vaapi_policy(ten_bit), &one_target(file_version_id))
+        .preflight_policy_tools(&mut ten_bit_policy, &one_target(file_version_id))
         .await
         .unwrap_err();
     assert_eq!(error.code(), "POLICY_EXECUTION_ERROR");
     assert!(error.to_string().contains("VAAPI-bound"), "{error}");
     assert!(error.to_string().contains("p010"), "{error}");
-    let mut mixed = vaapi_policy(ten_bit);
+    let mut mixed = ten_bit_policy.clone();
     mixed.phases.extend(vaapi_policy("").phases);
     assert!(
         cp.preflight_policy_tools(&mut mixed, &one_target(file_version_id))
@@ -1279,7 +1283,7 @@ async fn vaapi_ten_bit_preflight_requires_owner_encode_format_proof() {
     )
     .await;
     assert!(
-        cp.preflight_policy_tools(&mut vaapi_policy(ten_bit), &one_target(file_version_id))
+        cp.preflight_policy_tools(&mut ten_bit_policy, &one_target(file_version_id))
             .await
             .is_err()
     );
@@ -1289,7 +1293,7 @@ async fn vaapi_ten_bit_preflight_requires_owner_encode_format_proof() {
         serde_json::from_value(legacy["accelerator"].clone()).unwrap(),
     )
     .await;
-    for mut policy in [vaapi_policy(ten_bit), mixed] {
+    for mut policy in [ten_bit_policy, mixed] {
         cp.preflight_policy_tools(&mut policy, &one_target(proven_file))
             .await
             .unwrap();
