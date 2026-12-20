@@ -312,7 +312,7 @@ pub(super) async fn synthesis_in_tx(
     let committed = validate_in_tx(cp, tx, owner, &identity, &raw).await?;
     if committed
         .original_worker_id
-        .is_some_and(|worker| worker.0 != attempt.worker_id)
+        .is_some_and(|worker| worker != attempt.worker_id)
     {
         return Err(VoomError::database(
             "committed synthesis original worker differs from its attempt".to_owned(),
