@@ -312,3 +312,107 @@ async fn active_version_snapshot_pair_does_not_fall_back_to_older_version() {
 
     assert!(pair.is_none());
 }
+
+#[tokio::test]
+async fn shared_snapshot_decoder_preserves_values() {
+    let (repo, _tmp) = fresh().await;
+    for profile in [SnapshotDecode::Identity, SnapshotDecode::ScanCandidates] {
+        for worker in [None, Some(i64::MAX)] {
+            for payload in ["null", "[1,true]", r#"{"streams":[]}"#] {
+                let row = sqlx::query(
+                    "SELECT ? AS id, ? AS file_version_id, ? AS probed_by, \
+                     '1970-01-01T00:00:00Z' AS probed_at, ? AS payload",
+                )
+                .bind(i64::MAX)
+                .bind(0_i64)
+                .bind(worker)
+                .bind(payload)
+                .fetch_one(&repo.pool)
+                .await
+                .unwrap();
+                let snapshot = row_to_media_snapshot(&row, profile).unwrap();
+                assert_eq!(snapshot.id.0, u64::try_from(i64::MAX).unwrap());
+                assert_eq!(snapshot.file_version_id, FileVersionId(0));
+                assert_eq!(
+                    snapshot.probed_by,
+                    worker.map(|v| WorkerId(v.try_into().unwrap()))
+                );
+                assert_eq!(snapshot.probed_at, T0);
+                assert_eq!(
+                    snapshot.payload,
+                    serde_json::from_str::<JsonValue>(payload).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_snapshot_decoder_preserves_corruption_precedence_and_context() {
+    let (repo, _tmp) = fresh().await;
+    let timestamp = "1970-01-01T00:00:00Z";
+    for profile in [SnapshotDecode::Identity, SnapshotDecode::ScanCandidates] {
+        for (id, version, worker, at, payload, first) in [
+            (-1, 2, None, timestamp, "null", "id"),
+            (1, -2, None, timestamp, "null", "file_version_id"),
+            (1, 2, Some(-3), timestamp, "null", "v"),
+            (1, 2, None, "bad-time", "null", "time"),
+            (1, 2, None, timestamp, "{", "json"),
+            (-1, -2, Some(-3), "bad-time", "null", "id"),
+            (1, -2, Some(-3), "bad-time", "null", "file_version_id"),
+            (1, 2, Some(-3), "bad-time", "null", "v"),
+            (-1, -2, Some(-3), "bad-time", "{", "combined"),
+            (1, 2, None, "bad-time", "{", "time-json"),
+        ] {
+            let row = sqlx::query(
+                "SELECT ? AS id, ? AS file_version_id, ? AS probed_by, \
+                 ? AS probed_at, ? AS payload",
+            )
+            .bind(i64::from(id))
+            .bind(i64::from(version))
+            .bind(worker.map(i64::from))
+            .bind(at)
+            .bind(payload)
+            .fetch_one(&repo.pool)
+            .await
+            .unwrap();
+            let error = row_to_media_snapshot(&row, profile).unwrap_err();
+            assert_eq!(error.code(), "DB_UNREACHABLE");
+            let expected = match (profile, first) {
+                (SnapshotDecode::Identity, "combined" | "time-json") | (_, "json") => {
+                    "parse media_snapshots.payload".to_owned()
+                }
+                (_, "time" | "time-json") => "parse iso8601".to_owned(),
+                (SnapshotDecode::Identity, field) => {
+                    format!("voom_store::repo::media::identity::snapshots: {field}: u64 conv")
+                }
+                (SnapshotDecode::ScanCandidates, _) => {
+                    "voom_store::repo::policy::scan_candidates: media_snapshots: u64 conv"
+                        .to_owned()
+                }
+            };
+            assert!(
+                error.to_string().contains(&expected),
+                "{profile:?}: {error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_snapshot_decoder_extracts_all_columns_before_conversion() {
+    let (repo, _tmp) = fresh().await;
+    for profile in [SnapshotDecode::Identity, SnapshotDecode::ScanCandidates] {
+        let row = sqlx::query(
+            "SELECT -1 AS id, 2 AS file_version_id, NULL AS probed_by, \
+             'bad-time' AS probed_at, X'FF' AS payload",
+        )
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
+        let error = row_to_media_snapshot(&row, profile).unwrap_err();
+        assert!(error.to_string().contains("media_snapshots row decode"));
+        assert!(!error.to_string().contains("parse media_snapshots.payload"));
+        assert_eq!(error.code(), "DB_UNREACHABLE");
+    }
+}
