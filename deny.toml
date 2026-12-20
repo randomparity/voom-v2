@@ -57,9 +57,8 @@ skip = [
     { crate = "r-efi@5.3.0", reason = "tolerated 5.3.0; baseline 6.0.0" },
     # Tolerate wit-bindgen 0.51.0; the wit-bindgen 0.57.1 baseline remains unskipped.
     { crate = "wit-bindgen@0.51.0", reason = "tolerated 0.51.0; baseline 0.57.1" },
-    # ring 0.17.14 retains the older Windows bindings. Tolerate only that transitive
-    # version; the workspace's windows-sys 0.61.2 baseline remains unskipped.
-    { crate = "windows-sys@0.52.0", reason = "ring TLS provider; baseline 0.61.2" },
+    # Keep the windows-sys 0.61.2 baseline unskipped.
+    { crate = "windows-sys@0.52.0", reason = "errno, rustix, rustls-platform-verifier and tempfile" },
     # etcetera 0.8.0, a non-optional dependency of sqlx-postgres 0.8.6 (which the
     # workspace never compiles), pulls the 0.48 Windows binding family; a targeted
     # `cargo update -p` re-resolves those cfg(windows) edges into the graph. On the
@@ -93,7 +92,7 @@ skip = [
     # syn 3; tokio-macros, tracing-attributes, and the zerovec/yoke derive
     # crates haven't yet. Tolerate the early-adopter version; the syn 2.0.117
     # baseline used by the rest of the proc-macro graph remains unskipped.
-    { crate = "syn@3.0.3", reason = "async-trait/clap_derive/serde_derive/thiserror-impl early adopters; baseline 2.0.117" },
+    { crate = "syn@3.0.10", reason = "async-trait/clap_derive/serde_derive/thiserror-impl early adopters; baseline 2.0.117" },
 ]
 skip-tree = []
 
