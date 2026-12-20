@@ -129,6 +129,7 @@ pub fn preflight_with_vaapi(
     require_readiness_budget(started, config, "the 10-bit probe encode")?;
     let (encode_pixel_formats, encode_diagnostics) =
         probe_vaapi_ten_bit_encode(ffmpeg_path, config, &node);
+    require_readiness_budget(started, config, "the decoder probes")?;
     let (decoders, decoder_diagnostics) = probe_vaapi_decoders(ffmpeg_path, config, &node)?;
     require_readiness_budget(started, config, "the concurrent capacity probe")?;
     prove_vaapi_capacity(ffmpeg_path, config, &node)?;
@@ -347,7 +348,7 @@ fn run_vaapi_encode_probe(
     if bytes.unwrap_or(0) == 0 {
         return Err(FfmpegPreflightError::Failed(format!(
             "`{VAAPI_HEVC_ENCODER}` probe encode on `{}` (PCI address `{}`) exited cleanly but \
-             produced no output, so the codec is not proven",
+             produced no output for pixel format `{pixel_format}`, so the codec is not proven",
             node.display(),
             config.pci_address
         )));

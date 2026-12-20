@@ -416,6 +416,10 @@ fn vaapi_preflight_rejects_a_probe_encode_that_produced_no_output() {
         error.contains("produced no output"),
         "an empty output must fail the probe: {error}"
     );
+    assert!(
+        error.contains("nv12"),
+        "the attempted format must be named: {error}"
+    );
 }
 
 /// Diagnostic 8: VAAPI has no encoder-session enumeration (ADR 0052 §6), so the
@@ -632,6 +636,34 @@ fn vaapi_readiness_deadline_expiry_names_the_stage() {
         error.contains("hevc_vaapi"),
         "expiry must name the stage that did not prove: {error}"
     );
+}
+
+/// A slow optional encode must not let decoder probes start after startup's deadline.
+#[cfg(unix)]
+#[test]
+fn vaapi_readiness_deadline_before_decoders_prevents_their_invocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.clocks.readiness_deadline = Duration::from_secs(5);
+    config.clocks.probe_timeout = Duration::from_secs(10);
+    let ffmpeg = vaapi_ffmpeg_stub_with_p010(
+        temp.path(),
+        ENCODE_OK,
+        "sleep 6; printf 'hevcbits' > \"$last\"",
+        ": > \"${0%/*}/decoder-started\"; exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        !temp.path().join("decoder-started").exists(),
+        "expired readiness must prevent decoder subprocesses from starting"
+    );
+    assert!(error.contains("VAAPI readiness deadline"), "{error}");
+    assert!(error.contains("the decoder probes"), "{error}");
 }
 
 /// The declaration bound is ADR 0049 §3's, adopted unchanged: it stops startup
