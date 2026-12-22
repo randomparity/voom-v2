@@ -278,10 +278,10 @@ pub fn transcode_audio_shape(
 }
 
 /// Plan shape for `synthesize audio` (ADR 0026, #276). Synthesis *adds* a
-/// downmixed companion per selected source stream, so it is never a `NoOp`. It
-/// is blocked when the filter matches nothing, when a selected source has no
-/// known channel count, or when the target channel count is not a downmix
-/// (zero, or ≥ the source's channels).
+/// downmixed companion per selected source stream, so it is a `NoOp` only when
+/// the filter matches nothing. It is blocked when the match cannot be decided,
+/// when a selected source has no known channel count, or when the target channel
+/// count is not a downmix (zero, or ≥ the source's channels).
 #[must_use]
 pub fn synthesize_audio_shape(
     snapshot: &MediaSnapshotInput,
@@ -293,7 +293,7 @@ pub fn synthesize_audio_shape(
         Err(block) => return AudioPlanShape::Blocked(block),
     };
     if selected.is_empty() {
-        return AudioPlanShape::Blocked(AudioPlanningBlock::ZeroMatches);
+        return AudioPlanShape::NoOp;
     }
     for stream in &selected {
         let Some(channels) = stream.channels else {

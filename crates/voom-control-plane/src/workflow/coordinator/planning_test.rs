@@ -191,6 +191,51 @@ async fn classify_phase_keeps_later_planned_operation_after_earlier_no_op() {
     );
 }
 
+#[tokio::test]
+async fn synthesis_without_a_matching_source_skips_the_file_instead_of_blocking_it() {
+    let (cp, _tmp) = cp().await;
+    let payload = json!({
+        "format": "sprint16-v1",
+        "probe": { "provider": "ffprobe", "provider_version": "7.0" },
+        "container": { "format_name": "mkv" },
+        "streams": [
+            { "id": "stream-0", "index": 0, "kind": "video", "codec_name": "hevc" },
+            {
+                "id": "stream-1",
+                "index": 1,
+                "kind": "audio",
+                "codec_name": "eac3",
+                "channels": 2,
+                "language": "eng"
+            }
+        ]
+    });
+    let version = seed_version(&cp, "/srv/stereo.mkv", "stereo", payload).await;
+    let file = phase_file(&cp, version, "stereo").await;
+    let policy = voom_policy::compile_policy(
+        "policy \"stereo companion\" { phase audio { \
+         synthesize audio from channels >= 6 { codec aac channels 2 } \
+         } }",
+    )
+    .unwrap()
+    .policy;
+    let plan = voom_plan::plan_phase(
+        voom_plan::PlanningRequest {
+            policy,
+            input: file_draft("stereo", std::slice::from_ref(&file.snapshot)),
+            context: voom_plan::PlanningContext::default(),
+        },
+        "audio",
+    )
+    .unwrap();
+
+    let dispositions = classify_phase(std::slice::from_ref(&file), &plan).unwrap();
+
+    let [Disposition::Skipped] = dispositions.as_slice() else {
+        panic!("a file without a matching source must survive to later phases");
+    };
+}
+
 #[test]
 fn reject_unpublished_on_error_rejects_skip() {
     let err = reject_unpublished_on_error(&policy_with_on_error(Some(

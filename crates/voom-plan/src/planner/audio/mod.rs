@@ -276,7 +276,7 @@ pub(super) fn plan_synthesize(
     ) {
         AudioPlanShape::NoOp => (
             NodeStatus::NoOp,
-            "synthesize audio adds a companion track and produced no change".to_owned(),
+            "no audio stream matches the synthesize source selector".to_owned(),
             None,
             None,
         ),

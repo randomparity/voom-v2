@@ -901,7 +901,10 @@ synthesize audio from <track-filter> { codec aac|opus|eac3|ac3|flac|alac  channe
   block body sets the companion's target `codec` and `channels`. For the common
   "5.1 + stereo" layout, `synthesize audio from codec in ["eac3"]
   { codec aac  channels 2 }` adds a stereo AAC companion beside the existing
-  E-AC-3 5.1 track. One companion is added per selected source stream.
+  E-AC-3 5.1 track. One companion is added per selected source stream. When no
+  audio stream matches, there is nothing to add: the operation is a no-op for
+  that file, without an error, and later phases still run. Facts that are missing
+  or malformed, so that the match cannot be decided, still block the file.
 - Unlike `transcode audio` (which **replaces** matched streams), `synthesize`
   **adds** a stream: the source track is preserved and the downmixed companion
   is appended. `channels` is a positive integer (typically `2` for stereo, `1`

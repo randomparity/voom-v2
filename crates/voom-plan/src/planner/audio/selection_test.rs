@@ -44,7 +44,7 @@ fn synthesize_audio_shape_blocks_when_target_is_not_a_downmix() {
 }
 
 #[test]
-fn synthesize_audio_shape_blocks_when_filter_matches_nothing() {
+fn synthesize_audio_shape_is_a_no_op_when_filter_matches_nothing() {
     let snapshot = snapshot_with_audio_facts(vec![surround_fact()]);
     let filter = TrackFilter::Channels(voom_policy::compiled::ChannelsTrackFilter {
         op: ComparisonOp::Gte,
@@ -52,7 +52,24 @@ fn synthesize_audio_shape_blocks_when_filter_matches_nothing() {
     });
     assert_eq!(
         synthesize_audio_shape(&snapshot, 2, Some(&filter)),
-        AudioPlanShape::Blocked(AudioPlanningBlock::ZeroMatches)
+        AudioPlanShape::NoOp
+    );
+}
+
+#[test]
+fn synthesize_audio_shape_blocks_when_unknown_channels_leave_the_match_undecided() {
+    let stream = SnapshotAudioStreamFact {
+        channels: None,
+        ..surround_fact()
+    };
+    let snapshot = snapshot_with_audio_facts(vec![stream]);
+    let filter = TrackFilter::Channels(voom_policy::compiled::ChannelsTrackFilter {
+        op: ComparisonOp::Gte,
+        value: 6,
+    });
+    assert_eq!(
+        synthesize_audio_shape(&snapshot, 2, Some(&filter)),
+        AudioPlanShape::Blocked(AudioPlanningBlock::InsufficientSnapshotFacts)
     );
 }
 

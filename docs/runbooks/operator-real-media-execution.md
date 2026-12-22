@@ -524,6 +524,9 @@ track. It does not make a later unconditional EAC3 transcode of that original va
 selection and final-policy requirements explicit. ADR [0130](../adr/0130-eac3-preserved-audio-contract.md)
 records the preservation rule.
 
+A file with no audio stream matching the `from` filter is skipped by this step and continues
+to later phases.
+
 ### 5. Build an input set for the activated root
 
 ```

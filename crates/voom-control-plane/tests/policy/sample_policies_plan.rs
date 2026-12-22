@@ -240,8 +240,8 @@ async fn reference_user_sample_plans_the_full_pipeline() {
 
     // An already-normalized mkv/hevc file with a 5.1 eac3 track: container,
     // video, and audio transcode are all no-ops. The stereo downmix is still
-    // planned — synthesis always *adds* a companion track, so it is never a
-    // no-op (ADR 0026). Verification always runs.
+    // planned — synthesis *adds* a companion track for every matching source
+    // (ADR 0026). Verification always runs.
     let normalized = single_input(
         "reference-normalized",
         snapshot(
@@ -266,6 +266,19 @@ async fn reference_user_sample_plans_the_full_pipeline() {
     assert_eq!(
         phase_ops(&plan, "audio_companion"),
         vec![(PlanOperationKind::TranscodeAudio, NodeStatus::Planned)],
+    );
+    assert_eq!(
+        phase_ops(&plan, "verify"),
+        vec![(PlanOperationKind::VerifyArtifact, NodeStatus::Planned)],
+    );
+
+    // A stereo-only file has no 5.1 source to downmix: the companion phase is a
+    // no-op and the file is still verified (#1180).
+    let stereo = single_input("reference-stereo", snapshot("mkv", "h264", stereo_eng()));
+    let plan = report(&cp, policy, stereo).await;
+    assert_eq!(
+        phase_ops(&plan, "audio_companion"),
+        vec![(PlanOperationKind::TranscodeAudio, NodeStatus::NoOp)],
     );
     assert_eq!(
         phase_ops(&plan, "verify"),
