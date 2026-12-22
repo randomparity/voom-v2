@@ -109,6 +109,11 @@ can resume them. Capacity saturation uses the shorter one-minute capacity wait.
 If the 15-minute device-recovery window expires, the job fails with the hardware
 token in the error while unrelated in-flight work is drained.
 
+These windows apply to workers the control plane dispatches to itself. Work that runs
+through a storage owner's node agent waits for that agent with no time limit. If its GPU
+has been removed for good, cancel the job. A transcode that no worker declared by the
+owner node could ever run fails with `NO_ELIGIBLE_WORKER` instead of waiting.
+
 To repeat the repository's real-device acceptance on every installed NVIDIA
 accelerator:
 
@@ -123,6 +128,18 @@ supported graphs on each UUID: software decode plus `hwupload_cuda`, and H.264
 CUVID decode plus `scale_cuda`, each ending in HEVC NVENC. AV1 NVENC is not part
 of this slice; the worker may advertise AV1 CUVID decode only when that exact
 device passes its startup probe.
+
+That script runs the worker directly. To check NVENC through a storage owner's node
+agent, including that the job is assigned the right GPU, run:
+
+```
+scripts/accept-nvidia-owner-node.sh \
+  GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee \
+  GPU-ffffffff-1111-2222-3333-444444444444
+```
+
+It transcodes generated media on each GPU with software and NVIDIA decode, and keeps its
+evidence directory.
 
 An NVIDIA worker still binds when a CUVID decode probe fails; it prints one line on
 stderr before `BOUND` and does not advertise that decoder:

@@ -68,12 +68,12 @@ the lower one, rather than having the ticket rejected as ADR 0049 §6 describes.
 ### Replay
 
 ADR 0073 validation requires `ticket.payload == dispatch.dispatch_payload`. For an owner-node
-transcode it becomes two checks:
+transcode it becomes:
 
-1. With `hardware_assignment` removed from the dispatch, the payloads are equal.
-2. The assignment names the leasing worker's own device. It must be present when the ticket's
-   requirement derives as device-bound, and absent for software work or an unbound worker. It is
-   also absent when the requirement cannot be derived, as at acquire.
+1. If the ticket's requirement derives as device-bound, add the assignment for the leasing
+   worker's own device to the ticket payload.
+2. That payload must equal the dispatched one. An altered, missing or unexpected assignment is
+   therefore a mismatch.
 
 Replay does not run the matcher again. A later change to the matching rules must not turn a
 valid stored response into a database error.
