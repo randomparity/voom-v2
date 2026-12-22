@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::scheduler::{WorkerView, select_least_loaded_worker};
 use voom_core::OperationKind;
-use voom_core::{FailureClass, TicketId, TicketOperation, VoomError, WorkerId};
+use voom_core::{FailureClass, StorageRootId, TicketId, TicketOperation, VoomError, WorkerId};
 use voom_store::repo::execution::leases::{LeaseAcquireOutcome, NewLease};
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::repo::execution::workers::WorkerOperationCandidate;
@@ -19,8 +19,8 @@ use crate::cases::execution::tickets::PreLeaseFailureOutcome;
 use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 use crate::video_hardware::{
     CandidateCompatibility, candidate_accelerator_descriptor, compatible_assignment,
-    historical_accelerator_descriptor, requires_accelerator, vaapi_encode_format_proven,
-    video_hardware_requirement, videotoolbox_decoder_matches,
+    historical_accelerator_descriptor, owner_node_requirement, requires_accelerator,
+    vaapi_encode_format_proven, video_hardware_requirement, videotoolbox_decoder_matches,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::selector_failure_class;
@@ -143,7 +143,10 @@ impl WorkflowExecutor {
                     .await;
             }
         };
-        if let Some(outcome) = node_local_dispatch_outcome(state, ticket.id, &workflow_payload) {
+        if let Some(outcome) = self
+            .owner_node_outcome(state, &ticket, &workflow_payload)
+            .await?
+        {
             return Ok(outcome);
         }
         let projected = self
@@ -229,6 +232,86 @@ impl WorkflowExecutor {
         };
         self.start_dispatch(state, ticket, workflow_payload, runtime, identity);
         Ok(SpawnOutcome::Spawned(recovery_tokens))
+    }
+
+    /// Hold an owner-node ticket for its agent, or fail it when no worker that node has
+    /// declared could run it. `None` for a ticket the bundled executor dispatches itself.
+    async fn owner_node_outcome(
+        &self,
+        state: &mut RunLoopState,
+        ticket: &Ticket,
+        workflow_payload: &WorkflowTicketPayload,
+    ) -> Result<Option<SpawnOutcome>, VoomError> {
+        if !self.owner_node_could_run(ticket).await? {
+            let source = VoomError::NoEligibleWorker(format!(
+                "ticket {}: no worker declared by its owner node can run this transcode",
+                ticket.id
+            ));
+            match self
+                .record_selection_failure(state, ticket.id, source)
+                .await
+            {
+                // The ticket changed since it was read, so a worker may have it: hold it.
+                Err(VoomError::Conflict(_)) => {}
+                outcome => return outcome.map(Some),
+            }
+        }
+        Ok(node_local_dispatch_outcome(
+            state,
+            ticket.id,
+            workflow_payload,
+        ))
+    }
+
+    /// Whether an owner-node transcode's node has ever declared a worker able to run it.
+    ///
+    /// Retired workers count: a suitable worker that is only offline can come back, and
+    /// the ticket waits for it (ADR 0159). Any other ticket, and one whose requirement or
+    /// owner cannot be derived, is left to the path that already reports its failure.
+    async fn owner_node_could_run(&self, ticket: &Ticket) -> Result<bool, VoomError> {
+        let Some(requirement) = owner_node_requirement(&ticket.kind, &ticket.payload) else {
+            return Ok(true);
+        };
+        let Some(root_id) = ticket
+            .payload
+            .pointer("/rendered_payload/media_dispatch/output/storage_root_id")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            return Ok(true);
+        };
+        let Some(owner) = self
+            .control_plane
+            .libraries()
+            .get_library_root(StorageRootId(root_id))
+            .await?
+            .and_then(|root| root.owner_node_id)
+        else {
+            return Ok(true);
+        };
+        let workers = self.control_plane.workers();
+        let owned = workers
+            .list_by_node(owner)
+            .await?
+            .into_iter()
+            .map(|worker| worker.id)
+            .collect::<HashSet<_>>();
+        let history = workers
+            .operation_capability_history(&TicketOperation::from(OperationKind::TranscodeVideo))
+            .await?;
+        Ok(history
+            .into_iter()
+            .filter(|capability| owned.contains(&capability.worker_id))
+            .any(|capability| {
+                let candidate = WorkerOperationCandidate {
+                    worker_id: capability.worker_id,
+                    active_leases: 0,
+                    max_parallel: 0,
+                    hardware: capability.hardware,
+                    capability_extra: vec![capability.extra],
+                };
+                compatible_assignment(&candidate, Some(&requirement), &HashSet::new())
+                    != CandidateCompatibility::Incompatible
+            }))
     }
 
     /// Record a worker-selection failure on its still-unleased ticket and map

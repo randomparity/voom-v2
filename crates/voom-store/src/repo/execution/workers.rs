@@ -1322,6 +1322,21 @@ impl SqliteWorkerRepo {
         })
     }
 
+    /// Read the hardware tokens and capability details one worker declares for an
+    /// operation, whatever the worker's status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::Database`] if the rows cannot be queried or decoded.
+    pub async fn operation_capability_details_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        worker_id: WorkerId,
+        operation: &TicketOperation,
+    ) -> Result<(Vec<String>, Vec<JsonValue>), VoomError> {
+        operation_capability_details_in_tx(tx, worker_id, operation).await
+    }
+
     /// List workers whose effective capability and grants allow an operation.
     ///
     /// Each worker appears at most once. The result is observational; lease

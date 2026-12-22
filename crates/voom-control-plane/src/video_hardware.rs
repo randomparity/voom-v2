@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use voom_core::{OperationKind, VideoEncoderBackend, VoomError};
+use voom_core::{OperationKind, TicketOperation, VideoEncoderBackend, VoomError};
 use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerOperationCapability};
 use voom_worker_protocol::{
     NvidiaVideoAcceleratorDescriptor, NvidiaVideoHardwareRequirement, TranscodeVideoProfile,
@@ -59,6 +59,64 @@ fn parse_descriptor(
             "{context} has a malformed video accelerator descriptor: {error}"
         ))
     })
+}
+
+/// The requirement of an owner-node transcode: one whose payload carries the ADR 0075
+/// `media_dispatch` envelope.
+///
+/// `None` for any other ticket, and when the requirement cannot be derived: that ticket
+/// goes to a worker without an assignment, and the worker reports the failure (ADR 0159).
+pub(crate) fn owner_node_requirement(
+    kind: &TicketOperation,
+    payload: &serde_json::Value,
+) -> Option<VideoHardwareRequirement> {
+    let operation = OperationKind::TranscodeVideo;
+    let rendered = payload.get("rendered_payload")?;
+    rendered.get("media_dispatch")?;
+    if kind.normalize().matching_token() != TicketOperation::from(operation) {
+        return None;
+    }
+    video_hardware_requirement(operation, rendered)
+        .inspect_err(|error| {
+            tracing::warn!(%error, "owner-node transcode has no derivable hardware requirement");
+        })
+        .ok()
+        .flatten()
+}
+
+/// Write the assignment into an owner-node transcode's dispatch envelope.
+pub(crate) fn assign_owner_node_hardware(
+    payload: &mut serde_json::Value,
+    assignment: &VideoHardwareAssignment,
+) -> Result<(), VoomError> {
+    let envelope = payload
+        .pointer_mut("/rendered_payload/media_dispatch")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            VoomError::Internal("owner-node transcode lost its media_dispatch envelope".to_owned())
+        })?;
+    let assignment = serde_json::to_value(assignment)
+        .map_err(|error| VoomError::Internal(format!("serialize hardware assignment: {error}")))?;
+    envelope.insert("hardware_assignment".to_owned(), assignment);
+    Ok(())
+}
+
+/// The assignment naming the device a worker declares, whatever work it is for.
+pub(crate) fn device_assignment(
+    descriptor: &VideoAcceleratorDescriptor,
+) -> VideoHardwareAssignment {
+    let token = descriptor.hardware_token();
+    match descriptor {
+        VideoAcceleratorDescriptor::Nvidia(device) => {
+            VideoHardwareAssignment::nvidia(token, device.device_uuid.clone())
+        }
+        VideoAcceleratorDescriptor::Vaapi(device) => {
+            VideoHardwareAssignment::vaapi(token, device.pci_address.clone())
+        }
+        VideoAcceleratorDescriptor::VideoToolbox(device) => {
+            VideoHardwareAssignment::video_toolbox(token, device.resource_id.clone())
+        }
+    }
 }
 
 pub(crate) fn video_hardware_requirement(

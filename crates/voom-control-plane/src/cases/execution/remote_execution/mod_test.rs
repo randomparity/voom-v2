@@ -4214,3 +4214,403 @@ async fn standalone_audio_dispatch_does_not_enter_workflow_operation_admission()
         "standalone work has no workflow semantic-operation authority"
     );
 }
+
+const TRANSCODE_WF_OP: &str = "synthetic.workflow.operation.transcode_video";
+const GPU_A: &str = "GPU-aaaaaaaa-0000-0000-0000-000000000001";
+const GPU_B: &str = "GPU-bbbbbbbb-0000-0000-0000-000000000002";
+
+fn nvidia_accelerator(uuid: &str, decoders: &[&str]) -> serde_json::Value {
+    json!({
+        "backend": "nvidia",
+        "hardware_token": format!("nvidia:{uuid}"),
+        "device_uuid": uuid,
+        "device_name": "Test GPU",
+        "driver_version": "595.80",
+        "encoders": ["hevc_nvenc"],
+        "decoders": decoders,
+        "max_sessions": 1
+    })
+}
+
+fn nvidia_assignment(uuid: &str) -> serde_json::Value {
+    json!({
+        "backend": "nvidia",
+        "hardware_token": format!("nvidia:{uuid}"),
+        "device_uuid": uuid
+    })
+}
+
+/// Replace a worker's transcode capability with one bound to `accelerator`,
+/// or with an unbound one.
+async fn declare_transcode_device(
+    fixture: &RemoteFixture,
+    worker_id: voom_core::WorkerId,
+    accelerator: Option<serde_json::Value>,
+) {
+    let (hardware, extra) = accelerator.map_or_else(
+        || (json!([]), json!({})),
+        |device| {
+            (
+                json!([device["hardware_token"]]),
+                json!({"accelerator": device}),
+            )
+        },
+    );
+    let updated = sqlx::query(
+        "UPDATE worker_capabilities SET hardware = ?, extra = ? \
+         WHERE worker_id = ? AND operation = 'transcode_video'",
+    )
+    .bind(hardware.to_string())
+    .bind(extra.to_string())
+    .bind(i64::try_from(worker_id.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(
+        updated, 1,
+        "fixture worker must declare transcode_video once"
+    );
+}
+
+/// One transcode worker on a node that owns a rooted source file.
+async fn transcode_fixture(
+    accelerator: Option<serde_json::Value>,
+) -> (RemoteFixture, StorageRootId, u64) {
+    let fixture = remote_fixture(
+        &[("transcode_video", vec!["shared_mount"])],
+        &["transcode_video"],
+        &[],
+    )
+    .await;
+    declare_transcode_device(&fixture, fixture.worker_id, accelerator).await;
+    let root = create_remote_scan_root(&fixture, "transcode").await;
+    let location = seed_scan_location(&fixture.cp, root, "movie.mkv").await;
+    (fixture, root, location)
+}
+
+fn nvenc_profile(decode: &str) -> serde_json::Value {
+    let mut profile = json!({
+        "name": "hevc-nvenc", "target_codec": "hevc", "encoder": "hevc_nvenc", "preset": "p5", "cq": 24
+    });
+    if decode != "software" {
+        profile["decode"] = json!({"backend": decode});
+    }
+    profile
+}
+
+fn software_profile() -> serde_json::Value {
+    json!({"name": "hevc-software", "target_codec": "hevc", "encoder": "libx265",
+        "preset": "medium", "crf": 24})
+}
+
+async fn ready_transcode_ticket(
+    fixture: &RemoteFixture,
+    root: StorageRootId,
+    location: u64,
+    priority: i64,
+    profile: serde_json::Value,
+) -> TicketId {
+    let payload = WorkflowTicketPayload::new_for_test(
+        "wf-transcode",
+        "plan-transcode",
+        "node-transcode",
+        &format!("branch-transcode-{priority}"),
+        OperationKind::TranscodeVideo,
+        json!({
+            "operation": "transcode_video",
+            "source_storage_root_id": root.0,
+            "source_location_id": location,
+            "destination_storage_root_id": root.0,
+            "resolved_profile": profile,
+            "source_video_codec": "h264",
+            "media_dispatch": {
+                "operation": "transcode_video",
+                "source": {"storage_root_id": root.0,
+                           "provider_relative_locator": "movie.mkv"},
+                "output": {"storage_root_id": root.0,
+                           "provider_relative_locator": "out/movie.mkv", "overwrite": false}
+            },
+        }),
+    )
+    .to_ticket_payload()
+    .unwrap();
+    let ticket = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: None,
+            kind: ticket_op(TRANSCODE_WF_OP),
+            priority,
+            payload,
+            max_attempts: 2,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(ticket.id, T0)
+        .await
+        .unwrap();
+    ticket.id
+}
+
+/// A second ready transcode worker on the fixture's node.
+async fn add_transcode_worker(
+    fixture: &RemoteFixture,
+    accelerator: Option<serde_json::Value>,
+) -> voom_core::WorkerId {
+    let worker = fixture
+        .cp
+        .register_worker_for_node(RegisterWorkerForNodeInput {
+            node_id: fixture.node_id,
+            token: fixture.token.clone(),
+            name: "second-transcode-worker".to_owned(),
+            kind: WorkerKind::Remote,
+            capabilities: vec![NewWorkerCapabilityDraft {
+                operation: ticket_op("transcode_video"),
+                codecs: Vec::new(),
+                hardware: Vec::new(),
+                artifact_access: vec!["shared_mount".to_owned()],
+                extra: json!({}),
+            }],
+            grants: vec![NewWorkerGrantDraft {
+                can_execute: vec![ticket_op("transcode_video")],
+                can_access_read: Vec::new(),
+                can_access_write: Vec::new(),
+                denies: Vec::new(),
+                max_parallel: json!({"*": 1}),
+            }],
+        })
+        .await
+        .unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .workers()
+        .bind_incarnation_in_tx(&mut tx, worker.id, fixture.node_id, fixture.incarnation_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    fixture
+        .cp
+        .remote_worker_readiness(RemoteWorkerReadinessInput {
+            node_id: fixture.node_id,
+            token: fixture.token.clone(),
+            incarnation_id: fixture.incarnation_id,
+            worker_id: worker.id,
+            readiness: WorkerReadiness::Ready,
+        })
+        .await
+        .unwrap();
+    declare_transcode_device(fixture, worker.id, accelerator).await;
+    worker.id
+}
+
+fn dispatched_assignment(dispatch: &RemoteLeaseDispatch) -> Option<&serde_json::Value> {
+    dispatch
+        .dispatch_payload
+        .pointer("/rendered_payload/media_dispatch/hardware_assignment")
+}
+
+async fn assert_missing_capability(fixture: &RemoteFixture, key: &str) {
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input(key, key))
+        .await
+        .unwrap();
+    let RemoteAcquireOutcome::NoCandidate {
+        scheduler_decision_id,
+        ..
+    } = outcome
+    else {
+        panic!("{key}: expected no candidate, got {outcome:?}");
+    };
+    let decision = fixture
+        .cp
+        .scheduler_decision(scheduler_decision_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decision.reason_code,
+        SchedulerReasonCode::MissingCapability,
+        "{key}"
+    );
+    assert_eq!(evidence_counts(fixture).await.0, 0, "{key}: no lease");
+}
+
+#[tokio::test]
+async fn owner_node_nvenc_dispatch_names_the_leasing_workers_device() {
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    let ticket =
+        ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("software")).await;
+    let before = fixture.cp.tickets().get(ticket).await.unwrap().unwrap();
+
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("nvenc", "nvenc"))
+        .await
+        .unwrap();
+
+    let dispatch = leased_dispatch(&outcome);
+    assert_eq!(
+        dispatched_assignment(dispatch),
+        Some(&nvidia_assignment(GPU_A))
+    );
+    let after = fixture.cp.tickets().get(ticket).await.unwrap().unwrap();
+    assert_eq!(
+        after.payload, before.payload,
+        "a retry may use another device"
+    );
+}
+
+#[tokio::test]
+async fn owner_node_transcode_is_not_leased_to_a_worker_that_cannot_run_it() {
+    for (name, accelerator, profile) in [
+        ("nvenc-on-software-worker", None, nvenc_profile("software")),
+        (
+            "missing-decoder",
+            Some(nvidia_accelerator(GPU_A, &["hevc_cuvid"])),
+            nvenc_profile("nvidia"),
+        ),
+        (
+            "software-on-bound-worker",
+            Some(nvidia_accelerator(GPU_A, &[])),
+            software_profile(),
+        ),
+    ] {
+        let (fixture, root, location) = transcode_fixture(accelerator).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        assert_missing_capability(&fixture, name).await;
+    }
+}
+
+#[tokio::test]
+async fn owner_node_software_transcode_carries_no_assignment() {
+    let (fixture, root, location) = transcode_fixture(None).await;
+    ready_transcode_ticket(&fixture, root, location, 0, software_profile()).await;
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("software", "software"))
+        .await
+        .unwrap();
+    assert_eq!(dispatched_assignment(leased_dispatch(&outcome)), None);
+}
+
+#[tokio::test]
+async fn owner_node_transcode_with_an_underivable_requirement_reaches_the_worker() {
+    // NVIDIA decode of a codec no decoder exists for: skipping it would leave the
+    // ticket ready forever, so the worker takes it and reports the failure.
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    let ticket = ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("nvidia")).await;
+    sqlx::query(
+        "UPDATE tickets SET payload = \
+         json_set(payload, '$.rendered_payload.source_video_codec', 'prores') WHERE id = ?",
+    )
+    .bind(i64::try_from(ticket.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    let input = fixture.acquire_input("underivable", "underivable");
+    let outcome = fixture.cp.remote_acquire(input.clone()).await.unwrap();
+    assert_eq!(dispatched_assignment(leased_dispatch(&outcome)), None);
+    assert_eq!(fixture.cp.remote_acquire(input).await.unwrap(), outcome);
+}
+
+#[tokio::test]
+async fn an_incompatible_transcode_does_not_block_an_eligible_one() {
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    ready_transcode_ticket(&fixture, root, location, 10, software_profile()).await;
+    let nvenc =
+        ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("software")).await;
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("skip", "skip"))
+        .await
+        .unwrap();
+    assert_eq!(leased_dispatch(&outcome).ticket_id, nvenc);
+}
+
+#[tokio::test]
+async fn owner_node_devices_each_take_their_own_work_within_their_session_limit() {
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    let second = add_transcode_worker(&fixture, Some(nvidia_accelerator(GPU_B, &[]))).await;
+    // The node default admits one lease; this test is about device limits.
+    fixture
+        .cp
+        .scheduler_node_limits()
+        .set_node_limit(fixture.node_id, 8, T0)
+        .await
+        .unwrap();
+    for priority in 0..3 {
+        ready_transcode_ticket(
+            &fixture,
+            root,
+            location,
+            priority,
+            nvenc_profile("software"),
+        )
+        .await;
+    }
+    for (key, worker_id, uuid) in [
+        ("device-a", fixture.worker_id, GPU_A),
+        ("device-b", second, GPU_B),
+    ] {
+        let mut input = fixture.acquire_input(key, key);
+        input.worker_id = worker_id;
+        let outcome = fixture.cp.remote_acquire(input).await.unwrap();
+        assert_eq!(
+            dispatched_assignment(leased_dispatch(&outcome)),
+            Some(&nvidia_assignment(uuid)),
+            "{key}"
+        );
+    }
+    let full = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("device-a-full", "device-a-full"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(full, RemoteAcquireOutcome::NoCandidate { .. }),
+        "one session per device: {full:?}"
+    );
+}
+
+#[tokio::test]
+async fn owner_node_nvenc_replay_returns_only_the_original_assignment() {
+    type Tamper = fn(&mut serde_json::Value);
+    let cases: [(&str, Option<Tamper>); 4] = [
+        ("intact", None),
+        (
+            "other-token",
+            Some(|a| a["hardware_token"] = json!(format!("nvidia:{GPU_B}"))),
+        ),
+        ("other-uuid", Some(|a| a["device_uuid"] = json!(GPU_B))),
+        ("removed", Some(|a| *a = serde_json::Value::Null)),
+    ];
+    for (name, tamper) in cases {
+        let (fixture, root, location) =
+            transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+        ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("software")).await;
+        let input = fixture.acquire_input(name, name);
+        let first = fixture.cp.remote_acquire(input.clone()).await.unwrap();
+        let Some(tamper) = tamper else {
+            assert_eq!(fixture.cp.remote_acquire(input).await.unwrap(), first);
+            continue;
+        };
+        let mut data = stored_acquire_data(&fixture, name).await;
+        let envelope = data
+            .pointer_mut("/dispatch_payload/rendered_payload/media_dispatch")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        tamper(envelope.get_mut("hardware_assignment").unwrap());
+        envelope.retain(|_, value| !value.is_null());
+        overwrite_acquire_data(&fixture, name, data).await;
+        let error = fixture.cp.remote_acquire(input).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{name}");
+    }
+}
