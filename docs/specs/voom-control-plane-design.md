@@ -804,8 +804,9 @@ end and exit 0, so voom checks for itself:
   of an AVI RIFF chunk. Tracks of different lengths therefore never matter.
 - **A file that declares no usable length passes.** This covers MPEG-TS and other
   formats that record no total length, a Matroska file of unknown size, and
-  a file whose structure cannot be parsed. Bytes after the declared end are also
-  accepted.
+  a file whose structure cannot be parsed. An AVI over 1 GiB or a fragmented MP4
+  that is cut exactly between two chunks also passes, because each remaining chunk
+  is complete. Bytes after the declared end are accepted.
 - **Scan does not check.** A file that fails its probe is left out of planning
   without its reason, so the check belongs to the steps that record one. A policy
   with no media step and no `verify artifact` for a file does not check it.

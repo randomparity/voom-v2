@@ -25,8 +25,10 @@ const MP4_LEADING_BOXES: [&[u8; 4]; 8] = [
 const MP4_MEDIA_BOXES: [&[u8; 4]; 3] = [b"moov", b"moof", b"mdat"];
 /// Some AVI writers count the 8-byte chunk header in the declared size.
 const AVI_SIZE_SLACK: u64 = 8;
-/// Bounds the header reads on a file made of very many tiny elements.
-const MAX_ELEMENTS: usize = 100_000;
+/// Bounds the header reads on a file made of very many tiny elements. An MP4
+/// that fragments every packet holds two boxes per packet, so this covers about
+/// two hours of video with audio in that rare layout.
+const MAX_ELEMENTS: usize = 1_000_000;
 
 /// A file that is shorter than its container says it is.
 #[derive(Debug, Clone, PartialEq, Eq)]

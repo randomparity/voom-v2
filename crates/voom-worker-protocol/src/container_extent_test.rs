@@ -100,6 +100,9 @@ fn avi_riff_chunk_past_the_end_of_the_file_is_incomplete() {
     assert_eq!(shortfall(&riff(*b"AVI ", 204, 100)), Some((212, 112)));
     let second = [riff(*b"AVI ", 104, 100), riff(*b"AVIX", 204, 100)].concat();
     assert_eq!(shortfall(&second), Some((324, 224)));
+    // An odd-sized chunk is followed by one pad byte.
+    let padded = [riff(*b"AVI ", 105, 102), riff(*b"AVIX", 204, 100)].concat();
+    assert_eq!(shortfall(&padded), Some((326, 226)));
 }
 
 #[test]

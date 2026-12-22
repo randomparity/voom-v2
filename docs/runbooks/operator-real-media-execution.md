@@ -514,7 +514,7 @@ media ends early: the Matroska container declares 4996863467 bytes but the file 
 
 Nothing is delivered for that file, and retrying it cannot help. Replace the source with a
 complete copy and scan again. MPEG-TS files record no total length, so a cut one is not
-detected.
+detected. Neither is an AVI over 1 GiB or a fragmented MP4 cut exactly between two chunks.
 
 Ordinary `transcode audio to eac3` preserves source channels and metadata. Planning blocks
 selected unsupported layouts, including 7.1/8 and 6.0/6, because FFmpeg would otherwise reduce
