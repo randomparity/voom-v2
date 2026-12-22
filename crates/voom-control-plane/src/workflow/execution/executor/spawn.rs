@@ -3,7 +3,7 @@
 //! local reservation/capacity bookkeeping. Named `spawn` to avoid clashing with
 //! the sibling `workflow::execution::dispatch` module.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::scheduler::{WorkerView, select_least_loaded_worker};
 use voom_core::OperationKind;
@@ -414,7 +414,8 @@ impl WorkflowExecutor {
         // children must still run. Candidates are therefore the union of the
         // outstanding map and every terminal media ticket durably recorded
         // for this workflow; `node_local_settled` folds each in exactly once.
-        let mut candidate_ids: HashSet<TicketId> =
+        // Ordered, so the failure a run reports first does not vary between runs.
+        let mut candidate_ids: BTreeSet<TicketId> =
             state.node_local_outstanding.keys().copied().collect();
         for (ticket_id, _, _) in self
             .control_plane
