@@ -2,7 +2,7 @@
 
 use crate::StorePool;
 use crate::StoreTx;
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{NodeId, VoomError};
 
@@ -17,17 +17,14 @@ pub struct SchedulerNodeLimit {
     pub updated_at: OffsetDateTime,
 }
 
+/// Every method runs in the caller's transaction, so no pool is kept.
 #[derive(Debug, Clone)]
-pub struct SqliteSchedulerNodeLimitRepo {
-    pool: SqlitePool,
-}
+pub struct SqliteSchedulerNodeLimitRepo;
 
 impl SqliteSchedulerNodeLimitRepo {
     #[must_use]
-    pub fn new(pool: StorePool) -> Self {
-        Self {
-            pool: pool.into_inner(),
-        }
+    pub fn new(_pool: StorePool) -> Self {
+        Self
     }
 }
 
@@ -58,8 +55,9 @@ impl SqliteSchedulerNodeLimitRepo {
         u32_from_i64(max_parallel_leases)
     }
 
-    pub async fn set_node_limit(
+    pub async fn set_node_limit_in_tx(
         &self,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         max_parallel_leases: u32,
         now: OffsetDateTime,
@@ -87,7 +85,7 @@ impl SqliteSchedulerNodeLimitRepo {
         .bind(i64::from(max_parallel_leases))
         .bind(&now)
         .bind(&now)
-        .fetch_one(&self.pool)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("scheduler_node_limits upsert", e))?;
         row_to_node_limit(&row)

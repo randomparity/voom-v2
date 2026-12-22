@@ -129,6 +129,7 @@ async fn a_declared_remote_worker_is_not_ready_until_child_startup_is_persisted(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: registered.token.clone(),
             idempotency_key: "activate-starting-media-node".to_owned(),
@@ -1670,6 +1671,7 @@ async fn activate_owner_node(
     let outcome = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: token.clone(),
             idempotency_key: format!("activate-{slug}-{call}"),
@@ -1717,6 +1719,7 @@ async fn activate_accelerated_owner_with_file(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: token.clone(),
             idempotency_key: format!("activate-{slug}-{call}"),

@@ -37,6 +37,7 @@ poll_interval_ms = 250
 lease_ttl_seconds = 30
 progress_idle_timeout_seconds = 120
 shutdown_grace_seconds = 10
+max_parallel_jobs = 2
 node_token = { source = "file", path = "/etc/voom/node-token" }
 
 [[workers]]
@@ -50,6 +51,28 @@ max_parallel = 2
 [workers.dependencies]
 ffprobe_bin = "/usr/bin/ffprobe"
 ```
+
+`max_parallel_jobs` is how many jobs the node runs at once, across all its workers. It accepts
+`1..=256` and defaults to 1, so without it a node runs one job at a time whatever its workers'
+`max_parallel` values are. Raise it so that short jobs such as a remux do not wait behind an
+encode, or so that a node with two GPUs uses both. Each worker's `max_parallel` and each
+accelerator's `max_sessions` still apply below it. The number counts every kind of job alike:
+with `max_parallel_jobs = 4` and a software video worker at `max_parallel = 2`, two encodes can
+share the CPU, so keep that worker's own limit at what the host can carry.
+
+The limit does not hold back a policy's `verify artifact` step: the control plane starts that
+step and runs it with its own bundled worker. The step's lease can still be recorded against a
+node's `verify_artifact` worker. It then counts toward that node's limit while it runs, so the
+agent may wait for it before taking more work.
+
+The agent sends the value when it starts, and each start replaces the previous one. Restart the
+agent to apply a change; removing the setting returns the node to one job. Upgrade the control
+plane before raising the value: a control plane that predates the setting refuses the agent's
+activation.
+
+Before downgrading either side, set the value to 1 and restart the agent, then remove the
+line. An older agent refuses to start with the unknown setting, and an older control plane
+keeps using the last value it stored.
 
 An accelerator-bound `transcode_video` worker adds explicit media-tool dependency paths and
 one tagged descriptor beneath that worker. The descriptor pins the exact startup-probe result

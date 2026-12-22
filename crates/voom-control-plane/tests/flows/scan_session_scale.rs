@@ -251,6 +251,7 @@ async fn scale_fixture(repetition: usize) -> ScaleFixture {
     let incarnation_id = INCARNATION.parse().unwrap();
     cp.remote_activate(RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id: registered.node.id,
         token: registered.token.clone(),
         idempotency_key: format!("scale-activate-{repetition}"),

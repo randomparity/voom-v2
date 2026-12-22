@@ -92,6 +92,7 @@ pub async fn seed_scanned_files(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id,
             token: registered.token.clone(),
             idempotency_key: format!("activate-flow-seeder-{root}-{call}"),

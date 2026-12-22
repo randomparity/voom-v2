@@ -13,7 +13,6 @@ use voom_core::{Clock, OperationKind, TicketId, TicketOperation};
 use voom_store::repo::audit::events::{EventFilter, Page, SqliteEventRepo};
 use voom_store::repo::execution::leases::{Lease, LeaseFilter, LeaseState, SqliteLeaseRepo};
 use voom_store::repo::execution::nodes::NodeKind;
-use voom_store::repo::execution::scheduler_node_limits::SqliteSchedulerNodeLimitRepo;
 use voom_store::repo::execution::tickets::{
     NewTicket, SqliteTicketRepo, Ticket, TicketFilter, TicketState,
 };
@@ -728,6 +727,7 @@ async fn worker_wait_reports_dead_session_error() {
                 artifact_access: vec!["shared_mount".to_owned()],
                 max_parallel: 1,
             }],
+            max_parallel_jobs: 1,
             max_polls: 1,
             idle_timeout: StdDuration::from_secs(1),
             poll_interval: StdDuration::from_millis(10),
@@ -864,10 +864,6 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
             })
             .await
             .map_err(|error| error.to_string())?;
-        SqliteSchedulerNodeLimitRepo::new(pool.clone().into())
-            .set_node_limit(registered.node.id, 1, STRESS_START)
-            .await
-            .map_err(|error| error.to_string())?;
         process_runners.push(RemoteSyntheticRunner::new(RemoteRunnerConfig {
             base_url: format!("http://{address}"),
             node_id: registered.node.id,
@@ -954,10 +950,6 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
             .ok()
             .and_then(|workers| workers.checked_mul(config.max_parallel))
             .ok_or_else(|| "stress node parallelism exceeds u32".to_owned())?;
-        SqliteSchedulerNodeLimitRepo::new(pool.clone().into())
-            .set_node_limit(registered.node.id, node_parallelism, STRESS_START)
-            .await
-            .map_err(|error| error.to_string())?;
         sessions.push(RemoteNodeSession::new(
             RemoteNodeSessionConfig {
                 base_url: format!("http://{address}"),
@@ -971,6 +963,7 @@ async fn run_stress(config: StressConfig) -> Result<(), String> {
                         max_parallel: config.max_parallel,
                     })
                     .collect(),
+                max_parallel_jobs: node_parallelism,
                 max_polls: 1,
                 idle_timeout: StdDuration::from_secs(1),
                 poll_interval: StdDuration::from_millis(10),

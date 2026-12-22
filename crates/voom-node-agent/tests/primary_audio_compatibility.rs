@@ -100,6 +100,7 @@ fn owner_config(
                 provider_locator: root.to_path_buf(),
             }],
             probe_hash_reuse: false,
+            max_parallel_jobs: 1,
             workers,
         },
         node_token: SecretString::from(token.to_owned()),

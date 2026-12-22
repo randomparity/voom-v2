@@ -40,6 +40,8 @@ pub(crate) use recover::{validate_remote_node_freshness, validate_remote_node_li
 #[derive(Debug, Clone)]
 pub struct RemoteActivateInput {
     pub storage_roots: Vec<RemoteStorageRootProof>,
+    /// How many leases the node may hold at once, across all its workers.
+    pub max_parallel_jobs: u32,
     pub node_id: NodeId,
     pub token: SecretString,
     pub idempotency_key: String,

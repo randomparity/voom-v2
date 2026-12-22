@@ -179,6 +179,7 @@ async fn every_remote_write_entry_point_refuses_bogus_tokens_before_the_write_lo
 
     refused_promptly(fixture.cp.remote_activate(RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id,
         token: bogus(),
         idempotency_key: idempotency_key.clone(),

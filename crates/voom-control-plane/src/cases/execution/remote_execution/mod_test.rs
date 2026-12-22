@@ -396,6 +396,7 @@ async fn node_incarnations_may_reuse_external_idempotency_keys() {
         .cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: fixture.node_id,
             token: fixture.token.clone(),
             idempotency_key: "activate-next-incarnation".to_owned(),
@@ -4357,6 +4358,19 @@ async fn ready_transcode_ticket(
     ticket.id
 }
 
+async fn raise_node_limit(fixture: &RemoteFixture, max_parallel_jobs: u32) {
+    let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .scheduler_node_limits()
+        .set_node_limit_in_tx(&mut tx, fixture.node_id, max_parallel_jobs, T0)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 /// A second ready transcode worker on the fixture's node.
 async fn add_transcode_worker(
     fixture: &RemoteFixture,
@@ -4541,12 +4555,7 @@ async fn owner_node_devices_each_take_their_own_work_within_their_session_limit(
     let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
     let second = add_transcode_worker(&fixture, Some(nvidia_accelerator(GPU_B, &[]))).await;
     // The node default admits one lease; this test is about device limits.
-    fixture
-        .cp
-        .scheduler_node_limits()
-        .set_node_limit(fixture.node_id, 8, T0)
-        .await
-        .unwrap();
+    raise_node_limit(&fixture, 8).await;
     for priority in 0..3 {
         ready_transcode_ticket(
             &fixture,
@@ -4690,12 +4699,7 @@ async fn owner_node_vaapi_work_goes_only_to_a_device_that_supports_it() {
         transcode_fixture(Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &[]))).await;
     let full = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &["h264"]);
     let second = add_transcode_worker(&fixture, Some(full)).await;
-    fixture
-        .cp
-        .scheduler_node_limits()
-        .set_node_limit(fixture.node_id, 8, T0)
-        .await
-        .unwrap();
+    raise_node_limit(&fixture, 8).await;
     let mut tickets = Vec::new();
     for (priority, profile) in [
         (2, vaapi_profile("p010", "software")),

@@ -291,6 +291,7 @@ async fn activate_owner_media_workers(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots,
+            max_parallel_jobs: 1,
             node_id: node.node_id,
             token: node.token.clone(),
             idempotency_key: "activate-owner-media-workers".to_owned(),

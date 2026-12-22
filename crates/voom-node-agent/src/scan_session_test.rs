@@ -113,6 +113,7 @@ async fn seed_owner_node(cp: &ControlPlane) -> (NodeId, NodeIncarnationId, Secre
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: registered.token.clone(),
             idempotency_key: "activate-pump-owner".to_owned(),
@@ -253,6 +254,7 @@ async fn pump_fixture() -> PumpFixture {
                 name: "VOOM_TEST_TOKEN".to_owned(),
             },
             probe_hash_reuse: false,
+            max_parallel_jobs: 1,
             workers: Vec::new(),
             storage_roots: Vec::new(),
         },

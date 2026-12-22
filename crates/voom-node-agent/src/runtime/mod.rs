@@ -404,6 +404,7 @@ impl AgentRuntime {
             new_key("activate"),
             &ActivateRequest {
                 storage_roots: validated_storage_roots(&self.config.config.storage_roots).await?,
+                max_parallel_jobs: self.config.config.max_parallel_jobs,
                 incarnation_id,
                 workers,
             },

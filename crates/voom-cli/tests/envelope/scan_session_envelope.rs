@@ -359,6 +359,7 @@ async fn register_and_activate(cp: &ControlPlane) -> (NodeId, SecretString) {
         .unwrap();
     cp.remote_activate(RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id: registered.node.id,
         token: registered.token.clone(),
         idempotency_key: "activate-scan-session-envelope".to_owned(),

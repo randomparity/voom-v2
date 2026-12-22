@@ -50,6 +50,7 @@ async fn committed_response_loss_replays_original_result() -> TestResult {
     control_plane
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: registered.token.clone(),
             idempotency_key: "cutoff-activation".to_owned(),

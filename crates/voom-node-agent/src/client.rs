@@ -741,10 +741,23 @@ pub struct StorageRootProof {
     pub activation_identity: String,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde calls skip_serializing_if with a reference"
+)]
+const fn is_one_job(max_parallel_jobs: &u32) -> bool {
+    *max_parallel_jobs == 1
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivateRequest {
     pub storage_roots: Vec<StorageRootProof>,
+    /// Omitted at one job, which is what the control plane assumes: an agent
+    /// that never raised the limit can then still activate against a control
+    /// plane that predates this field and rejects unknown ones.
+    #[serde(skip_serializing_if = "is_one_job")]
+    pub max_parallel_jobs: u32,
     pub incarnation_id: NodeIncarnationId,
     pub workers: Vec<WorkerDeclaration>,
 }

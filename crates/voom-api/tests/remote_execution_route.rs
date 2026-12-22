@@ -1466,6 +1466,34 @@ fn root_activation_body(roots: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn activation_route_reads_the_job_limit_and_defaults_it_to_one() {
+    let fixture = api_fixture().await;
+    let pool = voom_store::connect(&fixture.url).await.unwrap();
+    let path = format!("/v1/execution/node/{}/activate", fixture.node_id);
+    for (key, incarnation, sent, stored) in [
+        ("raised", "1", Some(3), 3_i64),
+        // An agent that predates the field, or leaves it at one, omits it.
+        ("omitted", "2", None, 1),
+    ] {
+        let mut body = root_activation_body(&json!([]));
+        body["incarnation_id"] = json!(incarnation.repeat(32));
+        if let Some(limit) = sent {
+            body["max_parallel_jobs"] = json!(limit);
+        }
+        let response = fixture.post_json(&path, key, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let limit: i64 = sqlx::query_scalar(
+            "SELECT max_parallel_leases FROM scheduler_node_limits WHERE node_id = ?",
+        )
+        .bind(i64::try_from(fixture.node_id.0).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(limit, stored, "{key}");
+    }
+}
+
+#[tokio::test]
 async fn root_activation_route_authenticates_validates_and_replays_owner_proofs() {
     let fixture = api_fixture().await;
     let root = root_activation_fixture(&fixture, fixture.node_id, "owner").await;

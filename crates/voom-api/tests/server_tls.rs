@@ -274,6 +274,7 @@ async fn valid_bearer_commits_heartbeat_through_real_tls() -> TestResult {
     control_plane
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: registered.token.clone(),
             idempotency_key: "tls-activation".to_owned(),

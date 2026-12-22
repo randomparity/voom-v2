@@ -1434,9 +1434,93 @@ async fn stale_scan_event_failure_rolls_back_incarnation_and_worker_retirement()
     );
 }
 
+async fn node_job_limit(cp: &crate::ControlPlane, node_id: voom_core::NodeId) -> u32 {
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.scheduler_node_limits()
+        .node_limit_in_tx(&mut tx, node_id)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn each_activation_sets_the_node_job_limit() {
+    let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+    let registered = cp
+        .register_node(RegisterNodeInput {
+            name: "job-limit".to_owned(),
+            kind: NodeKind::Remote,
+            heartbeat_ttl_seconds: 60,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    // Raised, lowered, then back to the default: the last start always decides.
+    for (ordinal, limit) in [(1, 4), (2, 2), (3, 1)] {
+        let mut input = activation_input_for(registered.node.id, registered.token.clone(), ordinal);
+        input.max_parallel_jobs = limit;
+        cp.remote_activate(input).await.unwrap();
+        assert_eq!(node_job_limit(&cp, registered.node.id).await, limit);
+    }
+}
+
+#[tokio::test]
+async fn a_node_holds_as_many_leases_as_its_activation_allows() {
+    for limit in [1, 2] {
+        let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+        let registered = cp
+            .register_node(RegisterNodeInput {
+                name: "job-limit-leases".to_owned(),
+                kind: NodeKind::Remote,
+                heartbeat_ttl_seconds: 60,
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let mut input = activation_input(registered.node.id, registered.token.clone());
+        input.max_parallel_jobs = limit;
+        // Above the node limit, so only the node limit can stop the last one.
+        input.workers[1].max_parallel = 8;
+        let activated = cp.remote_activate(input).await.unwrap();
+
+        for ordinal in 0..=limit {
+            let key = format!("job-{ordinal}");
+            let outcome = acquire_hash_work(&cp, &registered, &activated, &key).await;
+            assert_eq!(
+                matches!(outcome, RemoteAcquireOutcome::Leased(_)),
+                ordinal < limit,
+                "limit {limit}, job {ordinal}: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn activation_refuses_a_job_limit_out_of_range() {
+    let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+    let registered = cp
+        .register_node(RegisterNodeInput {
+            name: "job-limit-range".to_owned(),
+            kind: NodeKind::Remote,
+            heartbeat_ttl_seconds: 60,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    for limit in [0, 257] {
+        let mut input = activation_input(registered.node.id, registered.token.clone());
+        input.max_parallel_jobs = limit;
+        let error = cp.remote_activate(input).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+        assert!(error.to_string().contains("max_parallel_jobs"), "{error}");
+    }
+}
+
 fn activation_input(node_id: voom_core::NodeId, token: SecretString) -> RemoteActivateInput {
     RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id,
         token,
         idempotency_key: "activate-1".to_owned(),
@@ -1616,6 +1700,20 @@ async fn hold_hash_lease(
     registered: &crate::workers::RegisteredNode,
     activated: &super::super::RemoteActivateOutcome,
 ) -> voom_core::LeaseId {
+    let outcome = acquire_hash_work(cp, registered, activated, "hold-before-supersede").await;
+    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
+        panic!("expected activation worker to acquire the ready hash ticket");
+    };
+    dispatch.lease_id
+}
+
+/// Queue one hash ticket and ask for work as the activation's hash worker.
+async fn acquire_hash_work(
+    cp: &crate::ControlPlane,
+    registered: &crate::workers::RegisteredNode,
+    activated: &super::super::RemoteActivateOutcome,
+    key: &str,
+) -> RemoteAcquireOutcome {
     cp.remote_worker_readiness(RemoteWorkerReadinessInput {
         node_id: registered.node.id,
         token: registered.token.clone(),
@@ -1643,22 +1741,17 @@ async fn hold_hash_lease(
         .await
         .unwrap();
     cp.mark_ready_if_unblocked(ticket.id, T0).await.unwrap();
-    let outcome = cp
-        .remote_acquire(RemoteAcquireInput {
-            node_id: registered.node.id,
-            token: registered.token.clone(),
-            incarnation_id: activated.incarnation_id,
-            worker_id: activated.workers[1].worker_id,
-            idempotency_key: "hold-before-supersede".to_owned(),
-            request_hash: "hold-before-supersede-body".to_owned(),
-            lease_ttl_seconds: 60,
-        })
-        .await
-        .unwrap();
-    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
-        panic!("expected activation worker to acquire the ready hash ticket");
-    };
-    dispatch.lease_id
+    cp.remote_acquire(RemoteAcquireInput {
+        node_id: registered.node.id,
+        token: registered.token.clone(),
+        incarnation_id: activated.incarnation_id,
+        worker_id: activated.workers[1].worker_id,
+        idempotency_key: key.to_owned(),
+        request_hash: format!("{key}-body"),
+        lease_ttl_seconds: 60,
+    })
+    .await
+    .unwrap()
 }
 
 async fn cp_at(now: OffsetDateTime) -> (crate::ControlPlane, voom_test_support::TempDatabase) {
