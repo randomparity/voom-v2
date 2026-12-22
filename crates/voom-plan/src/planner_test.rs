@@ -2902,6 +2902,36 @@ fn synthesize_audio_plans_stable_companions_in_source_stream_order() {
 }
 
 #[test]
+fn synthesize_audio_without_a_matching_source_is_a_no_op_without_an_error() {
+    let mut stereo = audio_stream(1, "eac3", "eng", Some(false));
+    stereo["channels"] = serde_json::json!(2);
+    let mut request =
+        request_with_synthesize_audio(snapshot_with_audio_streams(Some("mkv"), &[stereo]));
+    request.policy = policy(CompiledOperation::SynthesizeAudio(
+        voom_policy::compiled::CompiledSynthesizeAudioOperation {
+            target_codec: "aac".to_owned(),
+            container: "mkv".to_owned(),
+            target_channels: 2,
+            filter: Some(TrackFilter::Channels(
+                voom_policy::compiled::ChannelsTrackFilter {
+                    op: voom_policy::ComparisonOp::Gte,
+                    value: 6,
+                },
+            )),
+        },
+    ));
+
+    let plan = generate_plan(request).unwrap();
+
+    assert_eq!(plan.nodes[0].status, NodeStatus::NoOp);
+    assert_eq!(
+        plan.nodes[0].status_reason,
+        "no audio stream matches the synthesize source selector"
+    );
+    assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+}
+
+#[test]
 fn extract_audio_where_commentary_plans_for_exactly_one_known_commentary_stream() {
     let plan = generate_plan(request_with_extract_audio(snapshot_with_audio_streams(
         Some("mkv"),
