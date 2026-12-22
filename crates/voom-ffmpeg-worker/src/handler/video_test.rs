@@ -6,7 +6,9 @@ use voom_worker_protocol::{TranscodeVideoProfile, VideoHardwareAssignment, vaapi
 
 use super::*;
 use crate::handler::TranscodeVideoError;
-use crate::handler::handler_test_support::{config, request, stub_bin, vaapi_binding};
+use crate::handler::handler_test_support::{
+    CUT_MATROSKA, config, request, stub_bin, vaapi_binding,
+};
 
 fn vaapi_copy_profile() -> TranscodeVideoProfile {
     let mut profile = TranscodeVideoProfile::default_hevc();
@@ -234,6 +236,27 @@ async fn mp4_output_contract_now_accepted() {
     );
     let result = result.unwrap();
     assert_eq!(result.output_container, "mp4");
+}
+
+#[tokio::test]
+async fn incomplete_input_is_malformed_media_before_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mkv");
+    tokio::fs::write(&input, CUT_MATROSKA).await.unwrap();
+    let req = request(dir.path(), &input).await;
+
+    let err = handle_transcode_video(&req, &config(dir.path()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.failure_class(), FailureClass::MalformedMedia);
+    assert_eq!(
+        err.to_string(),
+        "malformed media: media ends early: the Matroska container declares 212 bytes but the \
+         file has 17"
+    );
+    assert_eq!(err.payload()["declared_bytes"], 212);
+    assert!(!Path::new(&req.output.path).exists());
 }
 
 #[tokio::test]

@@ -504,6 +504,18 @@ library (ADR 0021):
   filters`) — surfaced as a `terminal_failure` issue for that file while the rest
   of the library proceeds. voom never emits an audio-less artifact.
 
+**A file that ends early fails per file.** If a source is shorter than its own container
+says, for example after an interrupted copy, the first media step or `verify artifact`
+fails that file with `MALFORMED_MEDIA` and this reason:
+
+```text
+media ends early: the Matroska container declares 4996863467 bytes but the file has 2106824423
+```
+
+Nothing is delivered for that file, and retrying it cannot help. Replace the source with a
+complete copy and scan again. MPEG-TS files record no total length, so a cut one is not
+detected.
+
 Ordinary `transcode audio to eac3` preserves source channels and metadata. Planning blocks
 selected unsupported layouts, including 7.1/8 and 6.0/6, because FFmpeg would otherwise reduce
 their channel counts. Missing channel/layout facts also block an encode; refresh the media

@@ -33,7 +33,7 @@ pub async fn observe_file_facts(path: &Path) -> Result<ObservedFileFacts, Observ
         .map_err(observe_error)
 }
 
-fn observe_error(err: FileObservationError) -> ObserveError {
+pub(crate) fn observe_error(err: FileObservationError) -> ObserveError {
     match err {
         FileObservationError::Unavailable(message) => ObserveError::ArtifactUnavailable(message),
         FileObservationError::ChangedWhileReading => ObserveError::ArtifactChecksumMismatch(

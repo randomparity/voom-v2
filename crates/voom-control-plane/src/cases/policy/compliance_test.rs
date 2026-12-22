@@ -1253,6 +1253,64 @@ async fn failed_policy_verification_persists_evidence_and_gates_downstream_phase
     );
 }
 
+/// #1194: a file that needs no change but ends before its container says it does
+/// fails alone, with a reason. The file beside it is verified.
+#[tokio::test]
+async fn incomplete_file_fails_verification_alone() {
+    ensure_policy_verify_worker();
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    // A Matroska Segment that declares 200 bytes and holds 2.
+    let cut = b"\x1a\x45\xdf\xa3\x81\x00\x18\x53\x80\x67\x40\xc8\x00\x00";
+    for (name, bytes) in [("cut.mkv", &cut[..]), ("whole.mkv", b"whole")] {
+        let path = media_dir.path().join(name);
+        tokio::fs::write(&path, bytes).await.unwrap();
+        scanned_snapshot_for_existing_file(&cp, &path).await;
+    }
+    let policy = cp
+        .create_policy_document(
+            "verify-incomplete",
+            "policy \"verify incomplete\" { \
+               phase verify { verify artifact on_error: continue } \
+             }",
+        )
+        .await
+        .unwrap();
+    let input = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "verify-incomplete".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let error = cp
+        .execute_compliance_policy_with_runtime_registry_and_options_for_test(
+            policy.version.id,
+            input.input_set_id,
+            WorkerRuntimeRegistry::new(),
+            super::ComplianceExecutionOptions::default(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.source.code(), "MALFORMED_MEDIA");
+    let reason = error.source.to_string();
+    assert!(
+        reason.ends_with(
+            "media ends early: the Matroska container declares 212 bytes but the file has 14"
+        ),
+        "{reason}"
+    );
+    let partial = error.partial.unwrap();
+    let mut statuses: Vec<&str> = partial
+        .artifact_verifications
+        .iter()
+        .map(|verification| verification.status)
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, ["failed", "succeeded"]);
+}
+
 /// Scan one file whose only audio is Japanese and one whose only audio is
 /// English, returning their versions in that order.
 async fn scan_japanese_and_english_files(
