@@ -668,6 +668,26 @@ impl DurableWorkflowFixture {
                 .record_media_snapshot(*version_id, None, fixture_media_snapshot(), T0)
                 .await?;
         }
+        // The executor fails a transcode that no worker declared by its owner node could
+        // run (ADR 0159), so the emulated node declares one.
+        let worker = self
+            .register_worker_without_runtime(
+                "owner-node-transcoder",
+                &[OperationKind::TranscodeVideo],
+                1,
+                "owner-node",
+            )
+            .await?;
+        sqlx::query(
+            "UPDATE workers SET node_id = \
+             (SELECT owner_node_id FROM library_roots WHERE id = ?) WHERE id = ?",
+        )
+        .bind(i64::try_from(
+            voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
+        )?)
+        .bind(i64::try_from(worker.0)?)
+        .execute(&self.pool)
+        .await?;
         self.owner_node_emulator = Some(tokio::spawn(run_owner_node_emulator(self.pool.clone())));
         Ok(())
     }
