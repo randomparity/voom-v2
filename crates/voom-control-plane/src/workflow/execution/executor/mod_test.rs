@@ -2866,39 +2866,52 @@ async fn dependent_ticket_without_kept_audio_fails_alone() {
     assert_no_kept_audio_ticket_failed_alone(&fixture, &error).await;
 }
 
-/// #1182 with #937: a cancellation that lands before the ticket is created wins.
-/// The ticket keeps its history and the run ends as a cancellation.
+/// #1182 with #937: a cancellation that lands before the ticket is created wins,
+/// even when a worker could take the ticket. The ticket keeps its history and the
+/// run ends as a cancellation.
 #[tokio::test]
 async fn cancelled_job_leaves_a_ticket_without_kept_audio_unfailed() {
-    let (mut fixture, _) = no_kept_audio_fixture(&[]).await;
-    fixture.plan.nodes.remove(0);
-    let job_id = fixture.open_workflow_job().await;
-    fixture
-        .cp
-        .cancel_job(job_id, "operator cancelled workflow".to_owned(), T0)
+    for worker_registered in [false, true] {
+        let (mut fixture, _) = no_kept_audio_fixture(&[]).await;
+        fixture.plan.nodes.remove(0);
+        if worker_registered {
+            fixture
+                .register_worker_without_runtime("node-remux", OperationKind::Remux, 1)
+                .await;
+        }
+        let job_id = fixture.open_workflow_job().await;
+        fixture
+            .cp
+            .cancel_job(job_id, "operator cancelled workflow".to_owned(), T0)
+            .await
+            .unwrap();
+
+        let error = run_invocation(
+            &fixture,
+            WorkflowExecutorOptions::for_tests(),
+            job_id,
+            "audio",
+            fixture.plan.clone(),
+            super::RunFailureMode::ContinueIndependent,
+        )
         .await
-        .unwrap();
+        .unwrap_err();
 
-    let error = run_invocation(
-        &fixture,
-        WorkflowExecutorOptions::for_tests(),
-        job_id,
-        "audio",
-        fixture.plan.clone(),
-        super::RunFailureMode::ContinueIndependent,
-    )
-    .await
-    .unwrap_err();
-
-    assert_eq!(error.source.error_code(), ErrorCode::UserCancellation);
-    assert_eq!(fixture.job_state(job_id).await, "cancelled");
-    let ticket = ticket_of_kind(&fixture, OperationKind::Remux).await;
-    assert_eq!(ticket.state.as_str(), "ready");
-    assert_eq!(ticket.attempt, 0);
-    assert_eq!(
-        ticket_event_kinds(&fixture, ticket.id).await,
-        ["ticket.created", "ticket.ready"]
-    );
+        assert_eq!(
+            error.source.error_code(),
+            ErrorCode::UserCancellation,
+            "worker registered: {worker_registered}: {}",
+            error.source
+        );
+        assert_eq!(fixture.job_state(job_id).await, "cancelled");
+        let ticket = ticket_of_kind(&fixture, OperationKind::Remux).await;
+        assert_eq!(ticket.state.as_str(), "ready");
+        assert_eq!(ticket.attempt, 0);
+        assert_eq!(
+            ticket_event_kinds(&fixture, ticket.id).await,
+            ["ticket.created", "ticket.ready"]
+        );
+    }
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::scheduler::{WorkerView, select_least_loaded_worker};
 use voom_core::OperationKind;
 use voom_core::{FailureClass, StorageRootId, TicketId, TicketOperation, VoomError, WorkerId};
+use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::leases::{LeaseAcquireOutcome, NewLease};
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::repo::execution::workers::WorkerOperationCandidate;
@@ -259,11 +260,24 @@ impl WorkflowExecutor {
                 outcome => return outcome.map(Some),
             }
         }
-        Ok(node_local_dispatch_outcome(
-            state,
-            ticket.id,
-            workflow_payload,
-        ))
+        let held = node_local_dispatch_outcome(state, ticket.id, workflow_payload);
+        if held.is_none()
+            && workflow_payload.operation.is_node_local_media_dispatch()
+            && self.ticket_job_cancelled(ticket).await?
+        {
+            // A cancelled job keeps a media ticket that has no envelope `ready`
+            // instead of failing it, so no worker may be offered it.
+            return Ok(Some(SpawnOutcome::JobCancelled));
+        }
+        Ok(held)
+    }
+
+    async fn ticket_job_cancelled(&self, ticket: &Ticket) -> Result<bool, VoomError> {
+        let Some(job_id) = ticket.job_id else {
+            return Ok(false);
+        };
+        let job = self.control_plane.jobs().get(job_id).await?;
+        Ok(job.is_some_and(|job| job.state == JobState::Cancelled))
     }
 
     /// Whether an owner-node transcode's node has ever declared a worker able to run it.
