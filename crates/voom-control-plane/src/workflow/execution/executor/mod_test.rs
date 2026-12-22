@@ -5320,14 +5320,18 @@ async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
 
 #[tokio::test]
 async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit() {
-    for (formats, held) in [(json!(["nv12"]), false), (json!(["nv12", "p010"]), true)] {
+    for held in [false, true] {
         let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_vaapi").await;
         let worker = declare_owner_worker(&mut fixture, "vaapi", 9_000_001, None).await;
-        let accelerator = json!({
+        let mut accelerator = json!({
             "backend": "vaapi", "pci_address": "0000:03:00.0", "device_name": "Test GPU",
             "driver_version": "Mesa Gallium 26.1.5 radeonsi", "encoders": ["hevc_vaapi"],
-            "decoders": [], "max_sessions": 1, "encode_pixel_formats": formats
+            "decoders": [], "max_sessions": 1
         });
+        // A real 8-bit-only row omits the key (ADR 0158).
+        if held {
+            accelerator["encode_pixel_formats"] = json!(["nv12", "p010"]);
+        }
         let pool = fixture.cp.pool_for_test();
         sqlx::query("UPDATE worker_capabilities SET hardware = ?, extra = ? WHERE worker_id = ?")
             .bind(json!(["vaapi:pci-0000:03:00.0"]).to_string())

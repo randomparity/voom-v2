@@ -4583,12 +4583,19 @@ async fn owner_node_devices_each_take_their_own_work_within_their_session_limit(
 
 #[tokio::test]
 async fn owner_node_replay_returns_only_the_original_assignment() {
-    let nvidia = || (nvidia_accelerator(GPU_A, &[]), nvenc_profile("software"));
-    let vaapi = || {
-        let device = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &[]);
-        (device, vaapi_profile("p010", "software"))
+    let nvidia = || {
+        let device = nvidia_accelerator(GPU_A, &[]);
+        (device, nvenc_profile("software"), nvidia_assignment(GPU_A))
     };
-    // (name, device and profile, assignment that replaces the stored one)
+    let vaapi = || {
+        let device = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &["h264"]);
+        (
+            device,
+            vaapi_profile("nv12", "vaapi"),
+            vaapi_assignment(PCI_10BIT),
+        )
+    };
+    // (name, device with its profile and assignment, assignment that replaces the stored one)
     let cases = [
         ("nvidia-intact", nvidia(), None),
         (
@@ -4612,11 +4619,13 @@ async fn owner_node_replay_returns_only_the_original_assignment() {
         ),
         ("vaapi-removed", vaapi(), Some(serde_json::Value::Null)),
     ];
-    for (name, (device, profile), replacement) in cases {
+    for (name, (device, profile, expected), replacement) in cases {
         let (fixture, root, location) = transcode_fixture(Some(device)).await;
         ready_transcode_ticket(&fixture, root, location, 0, profile).await;
         let input = fixture.acquire_input(name, name);
         let first = fixture.cp.remote_acquire(input.clone()).await.unwrap();
+        let assigned = dispatched_assignment(leased_dispatch(&first));
+        assert_eq!(assigned, Some(&expected), "{name}");
         let Some(replacement) = replacement else {
             assert_eq!(fixture.cp.remote_acquire(input).await.unwrap(), first);
             continue;
@@ -4639,16 +4648,20 @@ const PCI_8BIT: &str = "0000:03:00.0";
 const PCI_10BIT: &str = "0000:f4:00.0";
 
 fn vaapi_accelerator(address: &str, formats: &[&str], decoders: &[&str]) -> serde_json::Value {
-    json!({
+    let mut device = json!({
         "backend": "vaapi",
         "pci_address": address,
         "device_name": "Test GPU",
         "driver_version": "Mesa Gallium 26.1.5 radeonsi",
         "encoders": ["hevc_vaapi"],
         "decoders": decoders,
-        "max_sessions": 1,
-        "encode_pixel_formats": formats
-    })
+        "max_sessions": 1
+    });
+    // A real 8-bit-only row omits the key (ADR 0158).
+    if formats != ["nv12"] {
+        device["encode_pixel_formats"] = json!(formats);
+    }
+    device
 }
 
 fn vaapi_assignment(address: &str) -> serde_json::Value {
