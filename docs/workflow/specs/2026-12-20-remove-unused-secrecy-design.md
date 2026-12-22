@@ -31,5 +31,5 @@ It builds with all targets and features, and `just ci` passes (#1140).
 Expected red: the existing declaration and lock edge fail the assertion.
 Green: run the same assertion after removal and Cargo lockfile regeneration.
 Run `cargo build -p voom-scan-worker --all-targets --all-features`,
-`cargo metadata --locked --no-deps --format-version 1`, `just fmt-check`,
+`cargo metadata --locked --format-version 1`, `just fmt-check`,
 `just lint`, configured commit hooks, and `just ci`.
