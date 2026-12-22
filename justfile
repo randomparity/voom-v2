@@ -38,7 +38,7 @@ source-checks: check-host-paths check-host-paths-selftest check-workflows check-
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
     check-transaction-openers check-transaction-openers-selftest \
     check-adr-index check-adr-index-selftest acceptance-bootstrap-selftest \
-    container-unit-check
+    container-unit-check audit-index-selftest
 
 # Tracked root/docs Markdown must contain portable paths, without host identifiers.
 check-host-paths:
@@ -111,7 +111,10 @@ doc:
         --workspace --all-features --no-deps --document-private-items
 
 audit:
-    cargo audit --deny warnings
+    env -u GIT_INDEX_FILE cargo audit --deny warnings
+
+audit-index-selftest:
+    ./scripts/audit-index-selftest.sh
 
 deny:
     cargo deny check
