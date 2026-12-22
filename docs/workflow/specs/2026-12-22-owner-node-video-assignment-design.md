@@ -2,7 +2,7 @@
 
 Issue: #1167, split from #1165. Governing decisions: ADR 0049 (accelerators are worker
 resources), ADR 0072 (atomic owner-local acquire), ADR 0073 (acquire replay), ADR 0075
-(owner-node media dispatch).
+(owner-node media dispatch). ADR 0159 records the changes to 0049 and 0073.
 
 ## Problem
 
@@ -22,8 +22,8 @@ The bundled executor has this matching (`spawn.rs`), but owner-node tickets retu
 2. A software ticket is leased only to an unbound worker.
 3. Per-device session limits hold.
 4. Replaying an acquire returns the original dispatch, assignment included.
-5. A ticket that no device on the owner node has ever been able to run fails, instead of
-   waiting forever.
+5. A ticket that no worker the owner node has ever declared could run fails, instead of
+   waiting for a worker that does not exist.
 
 The matching is backend-neutral, so VAAPI and VideoToolbox tickets also get assignments. Tests
 and hardware proof here cover NVENC and software. VAAPI coverage belongs to #1165.
@@ -36,7 +36,8 @@ schema changes. `MediaTranscodeVideoDispatch.hardware_assignment` already exists
 ### Shared matching
 
 `video_hardware_requirement`, `compatible_assignment` and their helpers move unchanged from
-`workflow/execution/executor/spawn.rs` to `video_hardware.rs`, which both paths use.
+`workflow/execution/executor/spawn.rs` to `video_hardware.rs`, which both paths use. The owner
+path passes an empty conflict set (see session limits below).
 
 ### Acquire
 
@@ -59,35 +60,44 @@ not changed, because a retry may be leased by a worker with a different device.
 
 Session limits need no new code. `operation_capacity_in_tx` already counts held leases per
 hardware token across workers and uses the lowest declared limit, and it is re-read before the
-lease is created. That is also why acquire does not repeat the bundled path's check for
-conflicting declarations.
+lease is created. Two workers declaring different limits for one device are therefore held to
+the lower one, rather than having the ticket rejected as ADR 0049 §6 describes.
 
 ### Replay
 
-ADR 0073 validation requires `ticket.payload == dispatch.dispatch_payload`. It becomes: the
-ticket payload with the leasing worker's assignment applied equals the dispatched payload. The
-assignment is derived again from the ticket and the worker's capability rows, which do not change
-within an incarnation, and replay is already fenced to the incarnation. A stored dispatch naming
-a different device, or missing its device, is a database error like any other disagreement.
+ADR 0073 validation requires `ticket.payload == dispatch.dispatch_payload`. For an owner-node
+transcode it becomes two checks:
 
-### Tickets no device can run
+1. With `hardware_assignment` removed from the dispatch, the payloads are equal.
+2. The assignment names the leasing worker's own device. It must be present when the ticket's
+   requirement derives as device-bound, and absent for software work or an unbound worker. It is
+   also absent when the requirement cannot be derived, as at acquire.
 
-Before holding an owner-node transcode ticket as dispatched, the executor checks device-bound
-requirements against the workers of the ticket's owner node:
+Replay does not run the matcher again. A later change to the matching rules must not turn a
+valid stored response into a database error.
 
-| Owner node's workers | Outcome |
-|---|---|
-| A live worker is compatible | Held for the agent, as today |
-| None live, but one was compatible before | `AcceleratorUnavailable`: the existing 15-minute recovery clock |
-| None ever compatible | `NO_ELIGIBLE_WORKER` on the ticket, consuming an attempt (ADR 0049 §10) |
+### Tickets no worker can run
 
-`SpawnOutcome::NodeLocalDispatched` carries the compatible hardware tokens so that a returned
-device clears its recovery clock. Without that, a job could time out after its device recovered.
+Before holding an owner-node transcode as dispatched, the executor resolves the owner node from
+the envelope's output storage root (`library_roots.owner_node_id`). It then compares the
+requirement with every `transcode_video` capability row that node's workers have ever declared,
+including retired workers.
 
-Software tickets skip this check. An unbound worker leaves no hardware history, so an agent
-restart would look the same as "never compatible" and would use up attempts.
+- At least one row matches: the ticket is held for the agent, as today.
+- No row matches: `NO_ELIGIBLE_WORKER` on the ticket (ADR 0049 §10). This consumes an attempt,
+  and the default limit is one, so it normally fails the ticket.
+- The requirement or the owner cannot be derived: the ticket is held. The agent path already
+  reports those failures for that ticket alone, and an executor error would end the whole job.
 
-A device lost after the ticket is held leaves the ticket waiting for its agent, as today.
+This covers software tickets too, because activation records a row with no hardware for an
+unbound worker. Rows are read on each check and not cached across nodes.
+
+If a worker leases the ticket between the read and the failure write, the write returns
+`Conflict`. The executor then holds the ticket instead of failing the job.
+
+There is no recovery timeout. When a suitable worker exists but is offline, the ticket waits for
+its agent, as every owner-node ticket does today. ADR 0049 §10's 15-minute clock would cover
+only a device missing at the moment the ticket becomes ready, not one lost just after.
 
 ## Failure model
 
@@ -96,6 +106,8 @@ A device lost after the ticket is held leaves the ticket waiting for its agent, 
 - **Unreadable device descriptor:** excludes that worker from device-bound and software tickets.
   It does not fail the acquire (ADR 0049 §6).
 - **Corrupt capability JSON in the database:** a database error, not a mismatch.
+- **Device replaced by a less capable one:** the old worker's rows still match, so the ticket
+  waits until the job is cancelled or a suitable worker returns.
 - **Upgrade:** an NVENC lease stored before this change has no assignment, so its replay is
   rejected. The worker would already have rejected that work.
 
@@ -106,6 +118,9 @@ A device lost after the ticket is held leaves the ticket waiting for its agent, 
   a skipped ticket does not block an eligible one; the ticket row is unchanged.
 - Two devices: each worker's lease names its own device; a full device takes no more work.
 - Replay: returns the same assignment; an altered or removed assignment is a database error.
-- Executor: each row of the table above, scoped to the owner node, plus clock reset.
+- Executor: held when a live or retired worker matches; fails when none on that node does, even
+  if another node's worker would; the same for software; held when the requirement or owner is
+  underivable, or when the failure write conflicts.
 - Hardware: an acceptance script runs an NVENC policy on generated media through a real owner
-  agent on each NVIDIA GPU, and checks the output codec and the device recorded for the lease.
+  agent on each NVIDIA GPU. It checks the output codec, and that the assignment in the stored
+  acquire response names that GPU and matches the worker's result.
