@@ -3401,7 +3401,6 @@ dependencies = [
 name = "voom-scan-worker"
 version = "0.1.0-dev"
 dependencies = [
- "secrecy",
  "serde",
  "serde_json",
  "tempfile",

@@ -18,7 +18,6 @@ time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "macros", "net", "sync"] }
 
 [dev-dependencies]
-secrecy.workspace = true
 tempfile.workspace = true
 
 [lints]
