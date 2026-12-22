@@ -3,7 +3,7 @@
 //! local reservation/capacity bookkeeping. Named `spawn` to avoid clashing with
 //! the sibling `workflow::execution::dispatch` module.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::scheduler::{WorkerView, select_least_loaded_worker};
 use voom_core::OperationKind;
@@ -13,6 +13,7 @@ use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::repo::execution::workers::WorkerOperationCandidate;
 use voom_worker_protocol::{
     VideoAcceleratorDescriptor, VideoHardwareAssignment, VideoHardwareRequirement,
+    bounded_error_diagnostic,
 };
 
 use crate::cases::execution::tickets::PreLeaseFailureOutcome;
@@ -22,8 +23,10 @@ use crate::video_hardware::{
     historical_accelerator_descriptor, owner_node_requirement, requires_accelerator,
     vaapi_encode_format_proven, video_hardware_requirement, videotoolbox_decoder_matches,
 };
-use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
-use crate::workflow::execution::executor::errors::selector_failure_class;
+use crate::workflow::execution::dispatch::{
+    DispatchOutcome, DispatchTerminal, dispatch_ticket, voom_error_for_failure_class,
+};
+use crate::workflow::execution::executor::errors::{RecordedTicketFailure, selector_failure_class};
 use crate::workflow::execution::executor::tickets::parse_payload;
 use crate::workflow::execution::executor::{
     DispatchIdentity, RunFailureMode, RunInvocation, RunLoopState, WorkflowDispatchOptions,
@@ -411,7 +414,8 @@ impl WorkflowExecutor {
         // children must still run. Candidates are therefore the union of the
         // outstanding map and every terminal media ticket durably recorded
         // for this workflow; `node_local_settled` folds each in exactly once.
-        let mut candidate_ids: HashSet<TicketId> =
+        // Ordered, so the failure a run reports first does not vary between runs.
+        let mut candidate_ids: BTreeSet<TicketId> =
             state.node_local_outstanding.keys().copied().collect();
         for (ticket_id, _, _) in self
             .control_plane
@@ -455,15 +459,12 @@ impl WorkflowExecutor {
                     }
                 }
                 TicketState::Failed => {
-                    let class = self
-                        .ticket_failure_class(ticket_id)
-                        .await?
-                        .unwrap_or(FailureClass::VerificationFailure);
+                    let (class, source) = node_local_failure(
+                        operation,
+                        ticket_id,
+                        self.recorded_ticket_failure(ticket_id).await?,
+                    );
                     state.summary.record_failure(operation, class);
-                    let source = VoomError::Internal(format!(
-                        "node-locally dispatched {operation:?} ticket {ticket_id} failed \
-                         with class {class:?}"
-                    ));
                     record_terminal_dispatch_failure(state, source, invocation.failure_mode, false);
                 }
                 TicketState::Pending | TicketState::Ready | TicketState::Leased => {}
@@ -918,6 +919,27 @@ fn node_local_dispatch_outcome(
         .node_local_outstanding
         .insert(ticket_id, workflow_payload.operation);
     Some(SpawnOutcome::NodeLocalDispatched)
+}
+
+/// The class and error for a failed node-local ticket. The reason comes from a
+/// worker or node, so it is bounded like other worker diagnostics (ADR 0128).
+fn node_local_failure(
+    operation: OperationKind,
+    ticket_id: TicketId,
+    recorded: Option<RecordedTicketFailure>,
+) -> (FailureClass, VoomError) {
+    let subject = format!("node-locally dispatched {operation:?} ticket {ticket_id} failed");
+    match recorded {
+        Some(RecordedTicketFailure { class, reason }) => {
+            let reason = bounded_error_diagnostic(&reason);
+            let source = voom_error_for_failure_class(class, format!("{subject}: {reason}"));
+            (class, source)
+        }
+        None => (
+            FailureClass::VerificationFailure,
+            VoomError::Internal(format!("{subject} with no recorded failure")),
+        ),
+    }
 }
 
 fn record_terminal_dispatch_failure(
