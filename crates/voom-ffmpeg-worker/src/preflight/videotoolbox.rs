@@ -606,6 +606,11 @@ fn require_overlapping_first_frames(
     deadline: std::time::Instant,
 ) -> Result<(), FfmpegPreflightError> {
     while std::time::Instant::now() < deadline {
+        // Evidence first, liveness second: a session still alive after every
+        // first frame was read was running at the same time as all the others.
+        let all_started = progress_paths.iter().all(|path| {
+            std::fs::read_to_string(path).is_ok_and(|progress| progress_reports_frame(&progress))
+        });
         for index in 0..children.len() {
             let status = match children[index].try_wait() {
                 Ok(status) => status,
@@ -623,9 +628,6 @@ fn require_overlapping_first_frames(
                 )));
             }
         }
-        let all_started = progress_paths.iter().all(|path| {
-            std::fs::read_to_string(path).is_ok_and(|progress| progress_reports_frame(&progress))
-        });
         if all_started {
             return Ok(());
         }
