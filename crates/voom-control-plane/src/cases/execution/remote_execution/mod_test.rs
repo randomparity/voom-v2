@@ -4358,7 +4358,6 @@ async fn ready_transcode_ticket(
     ticket.id
 }
 
-/// A second ready transcode worker on the fixture's node.
 async fn raise_node_limit(fixture: &RemoteFixture, max_parallel_jobs: u32) {
     let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
         .await
@@ -4372,6 +4371,7 @@ async fn raise_node_limit(fixture: &RemoteFixture, max_parallel_jobs: u32) {
     tx.commit().await.unwrap();
 }
 
+/// A second ready transcode worker on the fixture's node.
 async fn add_transcode_worker(
     fixture: &RemoteFixture,
     accelerator: Option<serde_json::Value>,

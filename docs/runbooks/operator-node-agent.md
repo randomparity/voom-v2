@@ -65,6 +65,10 @@ agent to apply a change; removing the setting returns the node to one job. Upgra
 plane before raising the value: a control plane that predates the setting refuses the agent's
 activation.
 
+Before downgrading either side, set the value to 1 and restart the agent, then remove the
+line. An older agent refuses to start with the unknown setting, and an older control plane
+keeps using the last value it stored.
+
 An accelerator-bound `transcode_video` worker adds explicit media-tool dependency paths and
 one tagged descriptor beneath that worker. The descriptor pins the exact startup-probe result
 that activation stores only on the `transcode_video` capability row in
