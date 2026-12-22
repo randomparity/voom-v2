@@ -2726,6 +2726,146 @@ async fn malformed_policy_remux_payload_is_rejected_before_default_fallback() {
     assert_eq!(fixture.ticket_count().await, 0);
 }
 
+/// A hash root beside a remux whose filter keeps none of the source's audio.
+async fn no_kept_audio_fixture(remux_depends_on: &[&str]) -> (ExecutorFixture, FileVersionId) {
+    let fixture = hash_fixture().await;
+    fixture.seed_default_staging_root().await;
+    let (file_version_id, _location_id) = fixture.seed_local_source().await;
+    let snapshot_id = fixture.record_source_snapshot(file_version_id).await;
+    let remux = policy_remux_plan_with_payload(
+        TargetRef::FileVersion {
+            id: file_version_id,
+        },
+        json!({
+            "type": "remux",
+            "container": "mkv",
+            "source_media_snapshot_id": snapshot_id.0,
+            "track_actions": [{
+                "type": "keep_tracks",
+                "target": "audio",
+                "filter": {"type": "language_in", "values": ["fra"]}
+            }],
+            "track_order": ["video", "audio"],
+            "defaults": [],
+        }),
+    );
+    let mut node = remux.nodes[0].clone();
+    node.depends_on = remux_depends_on.iter().map(|&id| id.to_owned()).collect();
+    let mut fixture = fixture;
+    fixture.plan = policy_chain_plan(vec![policy_hash_node("policy-node_a", &[]), node]);
+    (fixture, file_version_id)
+}
+
+async fn assert_no_kept_audio_ticket_failed_alone(
+    fixture: &ExecutorFixture,
+    error: &crate::workflow::execution::executor::WorkflowRunError,
+) {
+    assert_eq!(error.source.error_code(), ErrorCode::PolicyValidationError);
+    assert!(
+        error
+            .source
+            .to_string()
+            .contains("no audio track survived the track filters"),
+        "{}",
+        error.source
+    );
+    assert_eq!(
+        policy_node_ticket_state(fixture, "policy-node_remux")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        fixture.first_ticket_failed_class().await,
+        "policy_validation_error"
+    );
+    assert_eq!(
+        crate::cases::terminal_failure_issues(&fixture.cp)
+            .await
+            .len(),
+        1
+    );
+}
+
+/// #1182: a file whose filters keep no audio fails its own ticket, whichever way
+/// the root tickets are created, and only `AbortJob` turns that into a failed job.
+#[tokio::test]
+async fn root_ticket_without_kept_audio_fails_alone() {
+    for guarded in [false, true] {
+        for mode in [
+            super::RunFailureMode::AbortJob,
+            super::RunFailureMode::ContinueIndependent,
+        ] {
+            let (fixture, file_version_id) = no_kept_audio_fixture(&[]).await;
+            let job_id = fixture.open_workflow_job().await;
+            let plan = fixture.plan.clone();
+            let error = if guarded {
+                let version = fixture
+                    .cp
+                    .identity()
+                    .get_file_version(file_version_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let guard = super::PlannedLineageGuard::new(
+                    1,
+                    vec![(version.file_asset_id, file_version_id)],
+                )
+                .unwrap();
+                fixture
+                    .executor_with_options(WorkflowExecutorOptions::for_tests())
+                    .submit_and_run_guarded_invocation_in_job(job_id, "audio", plan, mode, guard)
+                    .await
+                    .unwrap_err()
+            } else {
+                let options = WorkflowExecutorOptions::for_tests();
+                run_invocation(&fixture, options, job_id, "audio", plan, mode)
+                    .await
+                    .unwrap_err()
+            };
+
+            assert_no_kept_audio_ticket_failed_alone(&fixture, &error).await;
+            match mode {
+                super::RunFailureMode::AbortJob => assert!(error.job_failed),
+                super::RunFailureMode::ContinueIndependent => {
+                    assert!(!error.job_failed);
+                    assert_eq!(
+                        error.disposition,
+                        WorkflowFailureDisposition::IsolatedTicket
+                    );
+                    assert_eq!(
+                        policy_node_ticket_state(&fixture, "policy-node_a")
+                            .await
+                            .as_deref(),
+                        Some("succeeded")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// #1182: the same holds for a ticket created when its parent succeeds.
+#[tokio::test]
+async fn dependent_ticket_without_kept_audio_fails_alone() {
+    let (fixture, _) = no_kept_audio_fixture(&["policy-node_a"]).await;
+    let job_id = fixture.open_workflow_job().await;
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "audio",
+        fixture.plan.clone(),
+        super::RunFailureMode::ContinueIndependent,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(!error.job_failed);
+    assert_no_kept_audio_ticket_failed_alone(&fixture, &error).await;
+}
+
 #[tokio::test]
 async fn policy_remux_without_snapshot_pin_is_rejected_before_ticket_creation() {
     let mut fixture = ExecutorFixture::without_workers(0).await;

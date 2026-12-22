@@ -101,7 +101,8 @@ async fn root_backup_ticket_declares_write_on_the_backup_root() {
         .unwrap();
 
     let payload =
-        WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload).unwrap();
+        WorkflowTicketPayload::parse_ticket(ticket.input.kind.as_str(), ticket.input.payload)
+            .unwrap();
     assert_eq!(
         payload.declared_artifact_access.unwrap().entries(),
         [

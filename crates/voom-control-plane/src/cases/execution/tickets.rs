@@ -199,6 +199,31 @@ impl ControlPlane {
         Ok(PreLeaseFailureOutcome::Recorded { ticket, terminal })
     }
 
+    /// Terminally fail a ticket the caller's transaction just made ready, because
+    /// its operation can never run. No worker can have seen the ticket, so it has
+    /// no lease. When its parent job is already cancelled, writes nothing.
+    ///
+    /// # Errors
+    /// Propagates database and event-append errors.
+    pub(crate) async fn fail_new_ready_ticket_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: &Ticket,
+        class: FailureClass,
+        reason: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        if self.ticket_job_cancelled_in_tx(tx, ticket).await? {
+            return Ok(());
+        }
+        let failed = self
+            .transition_pre_lease_failure_ticket(tx, ticket, ticket.attempt + 1, true, now)
+            .await?;
+        self.emit_pre_lease_failure_event(tx, &failed, true, reason, class, now)
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn transition_pre_lease_failure_ticket(
         &self,
         tx: &mut StoreTx<'_>,

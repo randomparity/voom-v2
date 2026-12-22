@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 use time::OffsetDateTime;
 use voom_core::OperationKind;
-use voom_core::{JobId, TicketOperation, VoomError, WORKFLOW_OPERATION_NAMESPACE};
+use voom_core::{FailureClass, JobId, TicketOperation, VoomError, WORKFLOW_OPERATION_NAMESPACE};
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 
 use crate::cases::commit_tx;
@@ -21,10 +21,17 @@ use crate::workflow::plan::binding::{
     render_policy_remux_payload, render_policy_transcode_audio_payload,
     render_policy_transcode_payload, render_policy_verify_artifact_payload,
 };
-use crate::workflow::plan::envelope;
+use crate::workflow::plan::envelope::{self, EnvelopeError};
 use crate::workflow::plan::model::{OperationNode, WorkflowPlan};
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
+use voom_store::StoreTx;
 use voom_store::tx::{begin_serialized_read, begin_write_first};
+
+/// A ticket ready to insert, and why its operation can never run, if it cannot.
+struct RenderedTicket {
+    input: NewTicket,
+    underivable: Option<String>,
+}
 
 impl WorkflowExecutor {
     pub(super) async fn create_root_tickets(
@@ -74,10 +81,10 @@ impl WorkflowExecutor {
             .await?;
         commit_tx(guard_tx).await?;
 
-        let mut inputs = Vec::new();
+        let mut tickets = Vec::new();
         for node in &plan.nodes {
             if node.depends_on().is_empty() && node.depends_on_selected().is_empty() {
-                inputs.push(
+                tickets.push(
                     self.render_node_ticket(plan, node, workflow_id, job_id, now)
                         .await?,
                 );
@@ -89,21 +96,9 @@ impl WorkflowExecutor {
             "tickets: create_guarded_root_tickets",
         )
         .await?;
-        for input in inputs {
-            let ticket = self
-                .control_plane
-                .create_ticket_in_tx(&mut tx, input)
+        for rendered in tickets {
+            self.create_ready_ticket_in_tx(&mut tx, rendered, now)
                 .await?;
-            let promoted = self
-                .control_plane
-                .mark_ready_if_unblocked_in_tx(&mut tx, ticket.id, now)
-                .await?;
-            if promoted.len() != 1 {
-                return Err(VoomError::Internal(format!(
-                    "workflow root ticket {} was not promoted to ready",
-                    ticket.id
-                )));
-            }
         }
         commit_tx(tx).await
     }
@@ -116,13 +111,50 @@ impl WorkflowExecutor {
         job_id: JobId,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let input = self
+        let rendered = self
             .render_node_ticket(plan, node, workflow_id, job_id, now)
             .await?;
-        let ticket = self.control_plane.create_ticket(input).await?;
-        self.control_plane
-            .mark_ready_if_unblocked(ticket.id, now)
+        let mut tx =
+            begin_write_first(&self.control_plane.pool, "tickets: create_node_ticket").await?;
+        self.create_ready_ticket_in_tx(&mut tx, rendered, now)
             .await?;
+        commit_tx(tx).await
+    }
+
+    /// Insert one ticket and make it ready. A ticket whose operation can never
+    /// run is failed in the same transaction, so no worker can take it; the run
+    /// loop then settles it like any other failed media ticket.
+    async fn create_ready_ticket_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        rendered: RenderedTicket,
+        now: OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        let ticket = self
+            .control_plane
+            .create_ticket_in_tx(tx, rendered.input)
+            .await?;
+        let promoted = self
+            .control_plane
+            .mark_ready_if_unblocked_in_tx(tx, ticket.id, now)
+            .await?;
+        let [ready] = promoted.as_slice() else {
+            return Err(VoomError::Internal(format!(
+                "workflow ticket {} was not promoted to ready",
+                ticket.id
+            )));
+        };
+        if let Some(reason) = rendered.underivable {
+            self.control_plane
+                .fail_new_ready_ticket_in_tx(
+                    tx,
+                    ready,
+                    FailureClass::PolicyValidationError,
+                    &reason,
+                    now,
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -133,7 +165,7 @@ impl WorkflowExecutor {
         workflow_id: &str,
         job_id: JobId,
         now: OffsetDateTime,
-    ) -> Result<NewTicket, VoomError> {
+    ) -> Result<RenderedTicket, VoomError> {
         let operation = node.operation();
         // Resolved once, here, and handed to every renderer. Two independent
         // resolutions of the same target within one render could disagree if a
@@ -183,9 +215,11 @@ impl WorkflowExecutor {
         // ADR 0075 flip: byte-touching media tickets whose planning inputs are
         // fully derivable carry a handle-shaped dispatch envelope and route to
         // their storage owner's agent instead of the bundled adapters.
+        let mut underivable = None;
         if operation.is_node_local_media_dispatch()
             && let Some(source) = policy_source.as_ref()
-            && let Some(media_dispatch) = envelope::policy_envelope(
+        {
+            let envelope = envelope::policy_envelope(
                 &self.control_plane,
                 &branch.branch_id,
                 operation,
@@ -193,10 +227,17 @@ impl WorkflowExecutor {
                 node.operation_payload(),
                 destination,
             )
-            .await?
-            && let Some(object) = rendered_payload.as_object_mut()
-        {
-            object.insert("media_dispatch".to_owned(), media_dispatch);
+            .await;
+            match envelope {
+                Ok(Some(media_dispatch)) => {
+                    if let Some(object) = rendered_payload.as_object_mut() {
+                        object.insert("media_dispatch".to_owned(), media_dispatch);
+                    }
+                }
+                Ok(None) => {}
+                Err(EnvelopeError::Underivable(reason)) => underivable = Some(reason),
+                Err(EnvelopeError::Fatal(error)) => return Err(error),
+            }
         }
         let declared_artifact_access = declare(
             operation,
@@ -217,13 +258,16 @@ impl WorkflowExecutor {
         }
         .to_ticket_payload()
         .map_err(|e| VoomError::Config(format!("workflow ticket payload encode: {e}")))?;
-        Ok(NewTicket {
-            job_id: Some(job_id),
-            kind: ticket_kind(operation)?,
-            priority: 0,
-            payload,
-            max_attempts: self.options.queue.max_attempts,
-            created_at: now,
+        Ok(RenderedTicket {
+            input: NewTicket {
+                job_id: Some(job_id),
+                kind: ticket_kind(operation)?,
+                priority: 0,
+                payload,
+                max_attempts: self.options.queue.max_attempts,
+                created_at: now,
+            },
+            underivable,
         })
     }
 
