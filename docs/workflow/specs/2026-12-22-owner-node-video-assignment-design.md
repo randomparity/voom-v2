@@ -50,7 +50,9 @@ matches it to the acquiring worker's capability rows, read in the same transacti
 - Compatible: the assignment is kept by ticket ID.
 - Requirement cannot be derived (malformed profile, or a source codec the backend cannot decode):
   the ticket stays eligible without an assignment. The worker's binding check then fails it
-  with a terminal error. Skipping it would leave it ready forever.
+  with a terminal error. Skipping it would leave it ready forever. This is the one case where a
+  worker may lease device-bound work it cannot run. The planner blocks unsupported NVIDIA and
+  VAAPI source codecs, so it needs a malformed or older ticket to occur.
 
 Other tickets are unaffected.
 
@@ -81,7 +83,8 @@ valid stored response into a database error.
 Before holding an owner-node transcode as dispatched, the executor resolves the owner node from
 the envelope's output storage root (`library_roots.owner_node_id`). It then compares the
 requirement with every `transcode_video` capability row that node's workers have ever declared,
-including retired workers.
+including retired workers. A worker with no `transcode_video` row is skipped: its empty hardware
+list would otherwise look like an unbound software worker.
 
 - At least one row matches: the ticket is held for the agent, as today.
 - No row matches: `NO_ELIGIBLE_WORKER` on the ticket (ADR 0049 §10). This consumes an attempt,
@@ -106,6 +109,9 @@ only a device missing at the moment the ticket becomes ready, not one lost just 
 - **Unreadable device descriptor:** excludes that worker from device-bound and software tickets.
   It does not fail the acquire (ADR 0049 §6).
 - **Corrupt capability JSON in the database:** a database error, not a mismatch.
+- **First suitable worker activates during the check:** if it activates between the capability
+  read and the failure write without leasing the ticket, the ticket still fails. This needs a node
+  that had never declared such a worker, and running the job again succeeds.
 - **Device replaced by a less capable one:** the old worker's rows still match, so the ticket
   waits until the job is cancelled or a suitable worker returns.
 - **Upgrade:** an NVENC lease stored before this change has no assignment, so its replay is

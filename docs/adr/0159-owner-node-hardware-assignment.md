@@ -25,22 +25,18 @@ This supersedes one rule of ADR 0073. For owner-node transcodes, the dispatched 
 its `hardware_assignment` must equal the ticket payload, and the assignment must name the
 leasing worker's device. Every other payload keeps strict equality.
 
-For owner-node transcodes it also narrows two rules of ADR 0049:
-
-- **§6:** workers declaring different session limits for one device are held to the lowest
-  limit. The ticket is not rejected.
-- **§10:** a ticket whose owner node has never declared a suitable worker still fails with
-  `NO_ELIGIBLE_WORKER`. If a suitable worker exists but is unavailable, the ticket waits for the
-  agent with no recovery timeout, like other owner-node work.
-
-The remaining decisions in both records still apply.
+A ticket whose owner node has never declared a worker that could run it fails with
+`NO_ELIGIBLE_WORKER`, as ADR 0049 §10 already requires for bundled dispatch.
 
 ## Consequences
 
 - Device-bound tickets are leased only to a compatible device, and software tickets only to an
-  unbound worker.
+  unbound worker. The exception is a ticket whose requirement cannot be derived: any worker may
+  lease it, without an assignment, and fail it.
 - VAAPI and VideoToolbox work follows the same path. #1165 owns VAAPI coverage.
-- A ticket can wait indefinitely for a device that has been removed. Cancelling the job ends it.
+- Two owner-node behaviours that predate this record are unchanged. Session capacity uses the
+  lowest limit declared for a device, and a ticket whose worker is offline waits for its agent
+  with no timeout. It can therefore wait for a removed device until the job is cancelled.
 - No schema, migration or wire change.
 
 ## Considered & rejected
