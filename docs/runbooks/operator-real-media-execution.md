@@ -686,6 +686,20 @@ no scheduler-lease force-release or worker-abort CLI. A held operation may
 finish after the parent job is cancelled. Stop the owning node agent separately when the worker process itself must stop; do not treat
 the cancellation envelope as proof that it stopped.
 
+### Work left behind by a failed run
+
+When a run stops on a fatal error, its job becomes `failed` and the same rules
+apply as after a cancellation:
+
+- **Pending and ready tickets keep their state.** They record what was planned
+  and can never start, because only tickets of an open job can acquire a lease.
+  No cleanup is needed.
+- **Work that is already running may finish.** An encode can keep a machine busy
+  for a while after its run has failed. To stop it, stop the owning node agent.
+
+A resume opens a new job with its own tickets. The failed job's leftover tickets
+stay under that job.
+
 ## Output layout
 
 Outputs mirror the source tree. Each terminal artifact lands under

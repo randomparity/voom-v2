@@ -519,16 +519,21 @@ async fn next_ready_for_operations_uses_ticket_id_as_final_tiebreaker() {
 }
 
 #[tokio::test]
-async fn ready_for_operations_excludes_cancelled_job_tickets() {
+async fn ready_for_operations_excludes_failed_and_cancelled_job_tickets() {
     let (pool, _tmp) = pool().await;
     let jobs = SqliteJobRepo::new(pool.clone().into());
     let tickets = SqliteTicketRepo::new(pool.clone().into());
     let open_job = jobs.create(sample_job()).await.unwrap();
+    let failed_job = jobs.create(sample_job()).await.unwrap();
+    jobs.fail(failed_job.id, OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
     let cancelled_job = jobs.create(sample_job()).await.unwrap();
     jobs.cancel(cancelled_job.id, OffsetDateTime::UNIX_EPOCH)
         .await
         .unwrap();
     let open = ready_ticket_for_job(&tickets, Some(open_job.id)).await;
+    let failed = ready_ticket_for_job(&tickets, Some(failed_job.id)).await;
     let cancelled = ready_ticket_for_job(&tickets, Some(cancelled_job.id)).await;
     let jobless = ready_ticket_for_job(&tickets, None).await;
 
@@ -549,6 +554,7 @@ async fn ready_for_operations_excludes_cancelled_job_tickets() {
         .collect::<Vec<_>>();
     assert!(ids.contains(&open.id));
     assert!(ids.contains(&jobless.id));
+    assert!(!ids.contains(&failed.id));
     assert!(!ids.contains(&cancelled.id));
 }
 
