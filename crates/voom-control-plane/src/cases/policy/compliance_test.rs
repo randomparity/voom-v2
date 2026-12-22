@@ -1253,6 +1253,125 @@ async fn failed_policy_verification_persists_evidence_and_gates_downstream_phase
     );
 }
 
+/// Scan one file whose only audio is Japanese and one whose only audio is
+/// English, returning their versions in that order.
+async fn scan_japanese_and_english_files(
+    cp: &crate::ControlPlane,
+    media_dir: &Path,
+) -> Vec<voom_core::FileVersionId> {
+    let mut versions = Vec::new();
+    for (name, language) in [("foreign.mkv", "jpn"), ("english.mkv", "eng")] {
+        let path = media_dir.join(name);
+        tokio::fs::write(&path, name).await.unwrap();
+        let (version, _) = scanned_snapshot_for_existing_file(cp, &path).await;
+        cp.record_media_snapshot(
+            version,
+            None,
+            serde_json::json!({
+                "container": { "format_name": "mkv" },
+                "streams": [
+                    {"id": "stream-0", "index": 0, "kind": "video", "codec_name": "h264"},
+                    {
+                        "id": "stream-1", "index": 1, "kind": "audio", "codec_name": "aac",
+                        "channels": 2, "language": language,
+                        "disposition": {"default": true, "forced": false, "commentary": false},
+                    },
+                ],
+            }),
+            T0,
+        )
+        .await
+        .unwrap();
+        versions.push(version);
+    }
+    versions
+}
+
+/// #1182: a file whose filters keep none of its audio is blocked alone. The
+/// file beside it finishes, and a resume carries both outcomes forward.
+#[tokio::test]
+async fn file_without_kept_audio_is_blocked_alone_across_resume() {
+    ensure_policy_verify_worker();
+    let (cp, _tmp) = cp().await;
+    sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let media_dir = tempfile::tempdir().unwrap();
+    let versions = scan_japanese_and_english_files(&cp, media_dir.path()).await;
+    let policy = cp
+        .create_policy_document(
+            "keep-english-audio",
+            "policy \"keep english audio\" { \
+               phase normalize { keep audio where language in [\"eng\"] on_error: continue } \
+               phase verify { depends_on: [normalize] verify artifact } \
+             }",
+        )
+        .await
+        .unwrap();
+    let input = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "keep-english-audio".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(input.included_count, 2);
+
+    let mut prior_job_id = None;
+    for attempt in ["execute", "resume"] {
+        let result = cp
+            .execute_compliance_policy_with_runtime_registry_and_options_for_test(
+                policy.version.id,
+                input.input_set_id,
+                WorkerRuntimeRegistry::new(),
+                super::ComplianceExecutionOptions {
+                    prior_job_id,
+                    ..super::ComplianceExecutionOptions::default()
+                },
+            )
+            .await;
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                let source = error.source.to_string();
+                error
+                    .partial
+                    .unwrap_or_else(|| panic!("{attempt} must report its files: {source}"))
+            }
+        };
+        let mut outcomes: Vec<(u32, &str)> = data
+            .file_phases
+            .iter()
+            .map(|phase| (phase.phase_ordinal, phase.outcome))
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [(0, "blocked"), (0, "skipped"), (1, "verified")],
+            "{attempt}"
+        );
+        let verified = data
+            .file_phases
+            .iter()
+            .find(|phase| phase.outcome == "verified")
+            .unwrap();
+        assert_eq!(verified.produced_file_version_id, Some(versions[1].0));
+        prior_job_id = Some(voom_core::JobId(data.summary.job_id));
+    }
+    assert_eq!(
+        count(&cp, EventKind::ArtifactVerificationSucceeded).await,
+        1,
+        "resume must not repeat finished work"
+    );
+    let failed_tickets: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE state = 'failed'")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+    assert_eq!(failed_tickets, 1, "resume must not retry the blocked file");
+}
+
 #[tokio::test]
 async fn resume_carries_verified_phase_without_duplicate_verification() {
     ensure_policy_verify_worker();

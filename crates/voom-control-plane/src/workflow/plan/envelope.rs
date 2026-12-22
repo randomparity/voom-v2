@@ -10,6 +10,9 @@
 //! media adapters are gone (T8), a byte-touching ticket without an
 //! envelope has no execution contract left, so a missing input aborts
 //! ticket creation with a render error instead of silently falling back.
+//! A policy operation whose stream selection does not derive from its file's
+//! own facts is the exception: [`EnvelopeError::Underivable`] fails that file
+//! alone (ADR 0021).
 
 use serde_json::Value;
 use voom_core::{FileLocationId, FileVersionId, OperationKind, StorageRootId, VoomError};
@@ -25,6 +28,33 @@ use voom_worker_protocol::{
 use crate::ControlPlane;
 use crate::workflow::plan::access_declaration::destination_role;
 use crate::workflow::plan::binding::{BindingError, PolicyFileSource, media_dispatch};
+
+/// Why a policy envelope did not render.
+#[derive(Debug)]
+pub(crate) enum EnvelopeError {
+    /// The file's recorded streams give the operation no valid selection. This
+    /// is a fact about one file, so it fails that file and not the run.
+    Underivable(String),
+    /// Anything else, including configuration and storage errors.
+    Fatal(VoomError),
+}
+
+impl From<VoomError> for EnvelopeError {
+    fn from(error: VoomError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+/// Classify a failed stream selection. Unreadable stored facts are a storage
+/// error; every other failure is a fact about the file.
+fn selection_error(operation: &str, error: VoomError) -> EnvelopeError {
+    if matches!(error, VoomError::Database { .. }) {
+        return EnvelopeError::Fatal(error);
+    }
+    EnvelopeError::Underivable(format!(
+        "media dispatch envelope: {operation} selection does not derive: {error}"
+    ))
+}
 
 /// Size and hash pinned into an envelope's `expected` block.
 ///
@@ -260,10 +290,14 @@ async fn snapshot_for(
     Ok(snapshot)
 }
 
-fn binding_result(result: Result<Value, BindingError>) -> Result<Option<Value>, VoomError> {
-    result
-        .map(Some)
-        .map_err(|error| VoomError::Config(format!("media dispatch envelope binding: {error}")))
+fn binding_result<E: From<VoomError>>(
+    result: Result<Value, BindingError>,
+) -> Result<Option<Value>, E> {
+    result.map(Some).map_err(|error| {
+        E::from(VoomError::Config(format!(
+            "media dispatch envelope binding: {error}"
+        )))
+    })
 }
 
 /// Render the `media_dispatch` envelope for a **policy-root** media ticket.
@@ -280,7 +314,7 @@ pub(crate) async fn policy_envelope(
     source: &PolicyFileSource,
     operation_payload: &Value,
     destination: Option<StorageRootId>,
-) -> Result<Option<Value>, VoomError> {
+) -> Result<Option<Value>, EnvelopeError> {
     let (source_ref, _) = location_source(cp, source.storage_root_id, source.location_id).await?;
     let version = cp
         .identity()
@@ -334,11 +368,7 @@ pub(crate) async fn policy_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                VoomError::Config(format!(
-                    "media dispatch envelope: remux selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("remux", error))?;
             binding_result(media_dispatch::render_media_dispatch_remux(
                 branch_id,
                 &source_ref,
@@ -419,7 +449,7 @@ async fn audio_envelope(
     operation_payload: &Value,
     facts: SourceFacts,
     destination: StorageRootId,
-) -> Result<Option<Value>, VoomError> {
+) -> Result<Option<Value>, EnvelopeError> {
     let payload = voom_plan::planner::audio::AudioOperationPayload::try_from_execution_value(
         operation_payload,
     )
@@ -435,11 +465,7 @@ async fn audio_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                VoomError::Config(format!(
-                    "media dispatch envelope: extract-audio selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("extract-audio", error))?;
             let mut extractions = Vec::with_capacity(plan.outputs.len());
             for output in &plan.outputs {
                 let output_id = output.output_id.clone().ok_or_else(|| {
@@ -470,11 +496,7 @@ async fn audio_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                VoomError::Config(format!(
-                    "media dispatch envelope: transcode-audio selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("transcode-audio", error))?;
             let settings = voom_worker_protocol::TranscodeAudioSettings {
                 lossless: None,
                 compatibility: plan.compatibility.clone(),
