@@ -305,7 +305,7 @@ fn map_dispatch_setup_protocol_error(err: &ProtocolError) -> VoomError {
     }
 }
 
-fn voom_error_for_failure_class(class: FailureClass, message: String) -> VoomError {
+pub(super) fn voom_error_for_failure_class(class: FailureClass, message: String) -> VoomError {
     use FailureClass as C;
     match class {
         C::WorkerTimeout | C::ProgressTimeout => VoomError::WorkerTimeout(message),

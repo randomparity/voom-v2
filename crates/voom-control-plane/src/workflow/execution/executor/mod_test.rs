@@ -5318,6 +5318,150 @@ async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
     assert_eq!(transcode.failure_count, 1);
 }
 
+/// Lease one owner-node ticket and fail it with `reason` and `class`.
+async fn fail_owner_ticket(
+    fixture: &mut ExecutorFixture,
+    ticket_id: TicketId,
+    reason: &str,
+    class: FailureClass,
+) {
+    let name = format!("software-{ticket_id}");
+    let worker = declare_owner_worker(fixture, &name, 9_000_001, None).await;
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id,
+            worker_id: worker,
+            ttl: time::Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .fail_lease(lease.id, reason.to_owned(), class, T0)
+        .await
+        .unwrap();
+}
+
+/// The operator sees the worker's own reason and class, not a generic internal error.
+#[tokio::test]
+async fn failed_owner_node_transcode_reports_the_recorded_reason() {
+    let long = format!("artifact unavailable: {}the end", "x".repeat(5000));
+    let cases = [
+        (
+            FailureClass::MalformedWorkerResult,
+            "config invalid: hevc_vaapi requires scheduler assignment",
+            ErrorCode::MalformedWorkerResult,
+        ),
+        (
+            FailureClass::MalformedMedia,
+            "malformed media: no video stream",
+            ErrorCode::MalformedMedia,
+        ),
+        (
+            FailureClass::ArtifactUnavailable,
+            long.as_str(),
+            ErrorCode::ArtifactUnavailable,
+        ),
+    ];
+    for (class, reason, code) in cases {
+        for failure_mode in [
+            super::RunFailureMode::AbortJob,
+            super::RunFailureMode::ContinueIndependent,
+        ] {
+            let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+            fail_owner_ticket(&mut fixture, ticket_id, reason, class).await;
+            let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+            let mut state = RunLoopState::new(job_id, Duration::ZERO);
+            let workflow_id = format!("workflow-{}", job_id.0);
+            let invocation = RunInvocation {
+                job_id,
+                workflow_id: &workflow_id,
+                plan: &fixture.plan,
+                failure_mode,
+            };
+
+            // The first call settles the ticket; the loop then concludes the run.
+            let started = Instant::now();
+            let settled = executor
+                .conclude_run(&mut state, &invocation, started)
+                .await;
+            assert!(matches!(settled, Ok(None)));
+            let error = match state.take_fatal_error() {
+                Some(error) => error,
+                None => {
+                    executor
+                        .conclude_run(&mut state, &invocation, started)
+                        .await
+                        .unwrap_err()
+                        .source
+                }
+            };
+
+            assert_eq!(error.error_code(), code);
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("TranscodeVideo ticket {ticket_id} failed: ")),
+                "{message}"
+            );
+            if reason.len() > 4096 {
+                assert!(message.contains("[truncated ") && message.ends_with("the end"));
+                assert!(message.len() < 4300, "{}", message.len());
+            } else {
+                assert!(message.ends_with(reason), "{message}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_first_of_several_failed_owner_node_tickets_is_reported() {
+    let (mut fixture, job_id, first) = owner_transcode_fixture("libx265").await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    fail_owner_ticket(
+        &mut fixture,
+        first,
+        "first cause",
+        FailureClass::MalformedMedia,
+    )
+    .await;
+    for _ in 0..7 {
+        let later = fixture
+            .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+            .await;
+        fail_owner_ticket(
+            &mut fixture,
+            later,
+            "later cause",
+            FailureClass::ArtifactUnavailable,
+        )
+        .await;
+    }
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+
+    executor
+        .settle_node_local_completions(
+            &mut state,
+            &invocation,
+            super::spawn::SettlementMode::Expand,
+        )
+        .await
+        .unwrap();
+
+    let error = state.take_isolated_error().unwrap();
+    assert_eq!(error.error_code(), ErrorCode::MalformedMedia);
+    let transcode = &state.summary.per_operation[&OperationKind::TranscodeVideo];
+    assert_eq!(transcode.failure_count, 8);
+}
+
 #[tokio::test]
 async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit() {
     for held in [false, true] {
