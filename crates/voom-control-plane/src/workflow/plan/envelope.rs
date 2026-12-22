@@ -45,6 +45,17 @@ impl From<VoomError> for EnvelopeError {
     }
 }
 
+/// Classify a failed stream selection. Unreadable stored facts are a storage
+/// error; every other failure is a fact about the file.
+fn selection_error(operation: &str, error: VoomError) -> EnvelopeError {
+    if matches!(error, VoomError::Database { .. }) {
+        return EnvelopeError::Fatal(error);
+    }
+    EnvelopeError::Underivable(format!(
+        "media dispatch envelope: {operation} selection does not derive: {error}"
+    ))
+}
+
 /// Size and hash pinned into an envelope's `expected` block.
 ///
 /// `modified_at` / `local_file_key` stay `None` here: identity rows do not
@@ -357,11 +368,7 @@ pub(crate) async fn policy_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                EnvelopeError::Underivable(format!(
-                    "media dispatch envelope: remux selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("remux", error))?;
             binding_result(media_dispatch::render_media_dispatch_remux(
                 branch_id,
                 &source_ref,
@@ -458,11 +465,7 @@ async fn audio_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                EnvelopeError::Underivable(format!(
-                    "media dispatch envelope: extract-audio selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("extract-audio", error))?;
             let mut extractions = Vec::with_capacity(plan.outputs.len());
             for output in &plan.outputs {
                 let output_id = output.output_id.clone().ok_or_else(|| {
@@ -493,11 +496,7 @@ async fn audio_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                EnvelopeError::Underivable(format!(
-                    "media dispatch envelope: transcode-audio selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("transcode-audio", error))?;
             let settings = voom_worker_protocol::TranscodeAudioSettings {
                 lossless: None,
                 compatibility: plan.compatibility.clone(),
