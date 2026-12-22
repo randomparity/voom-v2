@@ -8,7 +8,9 @@ use voom_worker_protocol::{
 };
 
 use super::*;
-use crate::handler::handler_test_support::{config, stub_bin, transcode_audio_request};
+use crate::handler::handler_test_support::{
+    CUT_MATROSKA, config, stub_bin, transcode_audio_request,
+};
 
 fn audio_config(
     root: &Path,
@@ -198,6 +200,29 @@ async fn transcode_audio_existing_output_path_is_config_invalid() {
         .unwrap_err();
 
     assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+}
+
+#[tokio::test]
+async fn incomplete_input_is_malformed_media_before_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mkv");
+    tokio::fs::write(&input, CUT_MATROSKA).await.unwrap();
+    let expected = audio_expected(&input).await;
+    let transcode = transcode_audio_request(dir.path(), &input, expected.clone(), "opus");
+    let extract = extract_audio_request(dir.path(), &input, expected);
+    let config = config(dir.path());
+
+    let transcode_err = handle_transcode_audio(&transcode, &config)
+        .await
+        .unwrap_err();
+    let extract_err = handle_extract_audio(&extract, &config).await.unwrap_err();
+
+    for err in [transcode_err, extract_err] {
+        assert_eq!(err.failure_class(), FailureClass::MalformedMedia);
+        assert!(err.to_string().contains("media ends early"), "{err}");
+    }
+    assert!(!Path::new(&transcode.output.path).exists());
+    assert!(!Path::new(&extract.output.path).exists());
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@
 
 mod audio_facts;
 mod bootstrap;
+pub mod container_extent;
 pub mod encoder_caps;
 pub mod file_observation;
 pub mod http;

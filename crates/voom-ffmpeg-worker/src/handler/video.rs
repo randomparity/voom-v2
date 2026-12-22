@@ -14,7 +14,7 @@ use super::contract::{
     validate_staging_path,
 };
 use super::copy_checks::{codec_tokens_match, validate_copy_video_preconditions};
-use super::verify::{verify_expected_facts, verify_observed_match};
+use super::verify::{reject_incomplete_input, verify_expected_facts, verify_observed_match};
 use super::{PROVIDER, TranscodeVideoError, config_invalid, malformed_worker_result};
 
 pub async fn handle_transcode_video(
@@ -124,7 +124,8 @@ pub async fn handle_transcode_video(
 
 /// Shared pre-ffmpeg flow for video transcode: validate the output path
 /// against the staging root, require the output to not yet exist, observe the
-/// input file, and verify it matches the request's expected facts.
+/// input file, verify it matches the request's expected facts, and refuse it if
+/// it is incomplete.
 async fn prepare_video_operation(
     input_path: &Path,
     output_path: &Path,
@@ -139,6 +140,7 @@ async fn prepare_video_operation(
         .await
         .map_err(TranscodeVideoError::from)?;
     verify_expected_facts("input_pre", &input_pre, expected)?;
+    reject_incomplete_input(input_path).await?;
     Ok(input_pre)
 }
 

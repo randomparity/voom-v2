@@ -115,7 +115,7 @@ async fn open_no_follow(path: &Path) -> Result<tokio::fs::File, FileObservationE
         .map_err(|err| unavailable(path, err))
 }
 
-fn unavailable(path: &Path, err: impl Display) -> FileObservationError {
+pub(crate) fn unavailable(path: &Path, err: impl Display) -> FileObservationError {
     FileObservationError::Unavailable(format!("artifact path {}: {err}", path.display()))
 }
 

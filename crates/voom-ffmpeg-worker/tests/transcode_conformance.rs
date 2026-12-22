@@ -2470,6 +2470,13 @@ async fn copied_audio_probe_errors_reject_truncated_source() {
     .await;
     let mut bytes = tokio::fs::read(&input).await.unwrap();
     bytes.truncate(bytes.len() - 20);
+    // Mark the Segment size unknown, as in a live recording. A declared size
+    // would be refused as incomplete before any packet is read.
+    let segment_id = [0x18, 0x53, 0x80, 0x67];
+    let id_at = bytes.windows(4).position(|id| id == segment_id).unwrap();
+    let size = &mut bytes[id_at + 4..id_at + 12];
+    assert_eq!(size[0], 0x01, "FFmpeg writes an 8-byte Segment size");
+    size[1..].fill(0xff);
     tokio::fs::write(&input, bytes).await.unwrap();
     let probe = Command::new(&preflight.ffprobe_path)
         .args(["-v", "error", "-show_packets", "-of", "json"])

@@ -13,7 +13,8 @@ use super::contract::{
     validate_staging_path, validate_transcode_audio_contract,
 };
 use super::verify::{
-    observe_audio_file_facts, verify_audio_expected_facts, verify_audio_observed_match,
+    observe_audio_file_facts, reject_incomplete_input, verify_audio_expected_facts,
+    verify_audio_observed_match,
 };
 use super::{
     ExtractAudioError, PROVIDER, TranscodeAudioError, TranscodeVideoError, config_invalid,
@@ -129,6 +130,7 @@ async fn prepare_extract_audio_operation(
     }
     let input_pre = observe_audio_file_facts(input_path).await?;
     verify_audio_expected_facts("input_pre", &input_pre, &request.input.expected)?;
+    reject_incomplete_input(input_path).await?;
     Ok(input_pre)
 }
 
@@ -167,7 +169,8 @@ async fn execute_extract_audio_target(
 
 /// Shared pre-ffmpeg flow for audio operations: validate the output path
 /// against the staging root, require the output to not yet exist, observe the
-/// input file, and verify it matches the request's expected facts.
+/// input file, verify it matches the request's expected facts, and refuse it if
+/// it is incomplete.
 async fn prepare_audio_operation(
     input_path: &Path,
     output_path: &Path,
@@ -180,6 +183,7 @@ async fn prepare_audio_operation(
     validate_output_missing(output_path).await?;
     let input_pre = observe_audio_file_facts(input_path).await?;
     verify_audio_expected_facts("input_pre", &input_pre, expected)?;
+    reject_incomplete_input(input_path).await?;
     Ok(input_pre)
 }
 

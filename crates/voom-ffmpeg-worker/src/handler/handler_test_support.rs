@@ -8,6 +8,13 @@ use voom_worker_protocol::{
     TranscodeVideoRequest,
 };
 
+/// A Matroska file whose Segment declares 200 bytes and holds 5.
+pub(super) const CUT_MATROSKA: [u8; 17] = [
+    0x1a, 0x45, 0xdf, 0xa3, 0x81, 0, // EBML header
+    0x18, 0x53, 0x80, 0x67, 0x40, 200, // Segment
+    0, 0, 0, 0, 0,
+];
+
 pub(super) fn vaapi_binding(root: &Path, decoders: Vec<String>) -> VaapiDeviceBinding {
     VaapiDeviceBinding {
         render_node: root.join("renderD129"),

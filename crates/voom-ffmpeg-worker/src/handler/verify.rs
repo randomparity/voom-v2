@@ -1,5 +1,6 @@
-use crate::observe::observe_file_facts;
+use crate::observe::{observe_error, observe_file_facts};
 use std::path::Path;
+use voom_worker_protocol::container_extent::find_incomplete_container;
 use voom_worker_protocol::{AudioExpectedFacts, ObservedFileFacts, TranscodeVideoExpectedFacts};
 
 use super::TranscodeVideoError;
@@ -17,6 +18,25 @@ pub(super) fn verify_expected_facts(
             message: "input facts differ from expected size/hash".to_owned(),
             payload: serde_json::json!({"stage": stage, "expected": expected, "observed": observed}),
         })
+    }
+}
+
+/// Refuse an input that is shorter than its container declares: `FFmpeg` would
+/// read it to its early end and exit 0.
+pub(super) async fn reject_incomplete_input(path: &Path) -> Result<(), TranscodeVideoError> {
+    match find_incomplete_container(path)
+        .await
+        .map_err(observe_error)?
+    {
+        None => Ok(()),
+        Some(incomplete) => Err(TranscodeVideoError::MalformedMedia {
+            message: incomplete.to_string(),
+            payload: serde_json::json!({
+                "stage": "input_extent",
+                "declared_bytes": incomplete.declared_bytes,
+                "actual_bytes": incomplete.actual_bytes,
+            }),
+        }),
     }
 }
 
