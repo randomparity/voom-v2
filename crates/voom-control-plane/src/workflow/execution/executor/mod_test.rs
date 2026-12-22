@@ -5317,3 +5317,52 @@ async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
     let transcode = &state.summary.per_operation[&OperationKind::TranscodeVideo];
     assert_eq!(transcode.failure_count, 1);
 }
+
+#[tokio::test]
+async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit() {
+    for held in [false, true] {
+        let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_vaapi").await;
+        let worker = declare_owner_worker(&mut fixture, "vaapi", 9_000_001, None).await;
+        let mut accelerator = json!({
+            "backend": "vaapi", "pci_address": "0000:03:00.0", "device_name": "Test GPU",
+            "driver_version": "Mesa Gallium 26.1.5 radeonsi", "encoders": ["hevc_vaapi"],
+            "decoders": [], "max_sessions": 1
+        });
+        // A real 8-bit-only row omits the key (ADR 0158).
+        if held {
+            accelerator["encode_pixel_formats"] = json!(["nv12", "p010"]);
+        }
+        let pool = fixture.cp.pool_for_test();
+        sqlx::query("UPDATE worker_capabilities SET hardware = ?, extra = ? WHERE worker_id = ?")
+            .bind(json!(["vaapi:pci-0000:03:00.0"]).to_string())
+            .bind(json!({"accelerator": accelerator}).to_string())
+            .bind(i64::try_from(worker.0).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        let profile = json!({"name": "ten-bit", "target_codec": "hevc", "encoder": "hevc_vaapi",
+            "qp": 24, "codec_profile": "main10", "pixel_format": "p010"});
+        sqlx::query(
+            "UPDATE tickets SET payload = \
+             json_set(payload, '$.rendered_payload.resolved_profile', json(?)) WHERE id = ?",
+        )
+        .bind(profile.to_string())
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+        let state = fixture.ticket_state(ticket_id).await;
+        if held {
+            assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
+            assert_eq!(state, "ready");
+        } else {
+            assert!(matches!(
+                outcome,
+                SpawnOutcome::PreLeaseTerminal(VoomError::NoEligibleWorker(_))
+            ));
+            assert_eq!(state, "failed");
+        }
+    }
+}

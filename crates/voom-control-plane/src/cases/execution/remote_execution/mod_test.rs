@@ -4250,10 +4250,12 @@ async fn declare_transcode_device(
     let (hardware, extra) = accelerator.map_or_else(
         || (json!([]), json!({})),
         |device| {
-            (
-                json!([device["hardware_token"]]),
-                json!({"accelerator": device}),
-            )
+            // A VAAPI descriptor carries no token; it is derived from the address.
+            let token = device["pci_address"].as_str().map_or_else(
+                || device["hardware_token"].clone(),
+                |address| json!(format!("vaapi:pci-{address}")),
+            );
+            (json!([token]), json!({"accelerator": device}))
         },
     );
     let updated = sqlx::query(
@@ -4580,24 +4582,51 @@ async fn owner_node_devices_each_take_their_own_work_within_their_session_limit(
 }
 
 #[tokio::test]
-async fn owner_node_nvenc_replay_returns_only_the_original_assignment() {
-    type Tamper = fn(&mut serde_json::Value);
-    let cases: [(&str, Option<Tamper>); 4] = [
-        ("intact", None),
+async fn owner_node_replay_returns_only_the_original_assignment() {
+    let nvidia = || {
+        let device = nvidia_accelerator(GPU_A, &[]);
+        (device, nvenc_profile("software"), nvidia_assignment(GPU_A))
+    };
+    let vaapi = || {
+        let device = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &["h264"]);
         (
-            "other-token",
-            Some(|a| a["hardware_token"] = json!(format!("nvidia:{GPU_B}"))),
+            device,
+            vaapi_profile("nv12", "vaapi"),
+            vaapi_assignment(PCI_10BIT),
+        )
+    };
+    // (name, device with its profile and assignment, assignment that replaces the stored one)
+    let cases = [
+        ("nvidia-intact", nvidia(), None),
+        (
+            "nvidia-other-token",
+            nvidia(),
+            Some(json!({"backend": "nvidia", "device_uuid": GPU_A,
+                "hardware_token": format!("nvidia:{GPU_B}")})),
         ),
-        ("other-uuid", Some(|a| a["device_uuid"] = json!(GPU_B))),
-        ("removed", Some(|a| *a = serde_json::Value::Null)),
+        (
+            "nvidia-other-uuid",
+            nvidia(),
+            Some(json!({"backend": "nvidia", "device_uuid": GPU_B,
+                "hardware_token": format!("nvidia:{GPU_A}")})),
+        ),
+        ("nvidia-removed", nvidia(), Some(serde_json::Value::Null)),
+        ("vaapi-intact", vaapi(), None),
+        (
+            "vaapi-other-device",
+            vaapi(),
+            Some(vaapi_assignment(PCI_8BIT)),
+        ),
+        ("vaapi-removed", vaapi(), Some(serde_json::Value::Null)),
     ];
-    for (name, tamper) in cases {
-        let (fixture, root, location) =
-            transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
-        ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("software")).await;
+    for (name, (device, profile, expected), replacement) in cases {
+        let (fixture, root, location) = transcode_fixture(Some(device)).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
         let input = fixture.acquire_input(name, name);
         let first = fixture.cp.remote_acquire(input.clone()).await.unwrap();
-        let Some(tamper) = tamper else {
+        let assigned = dispatched_assignment(leased_dispatch(&first));
+        assert_eq!(assigned, Some(&expected), "{name}");
+        let Some(replacement) = replacement else {
             assert_eq!(fixture.cp.remote_acquire(input).await.unwrap(), first);
             continue;
         };
@@ -4607,10 +4636,120 @@ async fn owner_node_nvenc_replay_returns_only_the_original_assignment() {
             .unwrap()
             .as_object_mut()
             .unwrap();
-        tamper(envelope.get_mut("hardware_assignment").unwrap());
+        envelope.insert("hardware_assignment".to_owned(), replacement);
         envelope.retain(|_, value| !value.is_null());
         overwrite_acquire_data(&fixture, name, data).await;
         let error = fixture.cp.remote_acquire(input).await.unwrap_err();
         assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{name}");
+    }
+}
+
+const PCI_8BIT: &str = "0000:03:00.0";
+const PCI_10BIT: &str = "0000:f4:00.0";
+
+fn vaapi_accelerator(address: &str, formats: &[&str], decoders: &[&str]) -> serde_json::Value {
+    let mut device = json!({
+        "backend": "vaapi",
+        "pci_address": address,
+        "device_name": "Test GPU",
+        "driver_version": "Mesa Gallium 26.1.5 radeonsi",
+        "encoders": ["hevc_vaapi"],
+        "decoders": decoders,
+        "max_sessions": 1
+    });
+    // A real 8-bit-only row omits the key (ADR 0158).
+    if formats != ["nv12"] {
+        device["encode_pixel_formats"] = json!(formats);
+    }
+    device
+}
+
+fn vaapi_assignment(address: &str) -> serde_json::Value {
+    json!({
+        "backend": "vaapi",
+        "hardware_token": format!("vaapi:pci-{address}"),
+        "pci_address": address
+    })
+}
+
+fn vaapi_profile(pixel_format: &str, decode: &str) -> serde_json::Value {
+    let codec_profile = if pixel_format == "p010" {
+        "main10"
+    } else {
+        "main"
+    };
+    json!({"name": "hevc-vaapi", "target_codec": "hevc", "encoder": "hevc_vaapi", "qp": 24,
+        "codec_profile": codec_profile, "pixel_format": pixel_format,
+        "decode": {"backend": decode}})
+}
+
+#[tokio::test]
+async fn owner_node_vaapi_work_goes_only_to_a_device_that_supports_it() {
+    // The basic device takes only the last ticket; the other two need the full one.
+    let (fixture, root, location) =
+        transcode_fixture(Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &[]))).await;
+    let full = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &["h264"]);
+    let second = add_transcode_worker(&fixture, Some(full)).await;
+    fixture
+        .cp
+        .scheduler_node_limits()
+        .set_node_limit(fixture.node_id, 8, T0)
+        .await
+        .unwrap();
+    let mut tickets = Vec::new();
+    for (priority, profile) in [
+        (2, vaapi_profile("p010", "software")),
+        (1, vaapi_profile("nv12", "vaapi")),
+        (0, vaapi_profile("nv12", "software")),
+    ] {
+        tickets.push(ready_transcode_ticket(&fixture, root, location, priority, profile).await);
+    }
+    for (key, worker_id, ticket, address) in [
+        ("basic", fixture.worker_id, tickets[2], PCI_8BIT),
+        ("full", second, tickets[0], PCI_10BIT),
+    ] {
+        let mut input = fixture.acquire_input(key, key);
+        input.worker_id = worker_id;
+        let outcome = fixture.cp.remote_acquire(input).await.unwrap();
+        let dispatch = leased_dispatch(&outcome);
+        assert_eq!(dispatch.ticket_id, ticket, "{key}");
+        assert_eq!(
+            dispatched_assignment(dispatch),
+            Some(&vaapi_assignment(address)),
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_node_vaapi_transcode_is_not_leased_to_a_worker_that_cannot_run_it() {
+    let basic = || Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &["hevc"]));
+    for (name, accelerator, profile) in [
+        (
+            "ten-bit-on-8-bit-device",
+            basic(),
+            vaapi_profile("p010", "software"),
+        ),
+        (
+            "missing-decode-codec",
+            basic(),
+            vaapi_profile("nv12", "vaapi"),
+        ),
+        (
+            "vaapi-on-software-worker",
+            None,
+            vaapi_profile("nv12", "software"),
+        ),
+        (
+            "vaapi-on-nvidia-device",
+            Some(nvidia_accelerator(GPU_A, &[])),
+            vaapi_profile("nv12", "software"),
+        ),
+        ("nvenc-on-vaapi-device", basic(), nvenc_profile("software")),
+        ("software-on-vaapi-device", basic(), software_profile()),
+    ] {
+        let (fixture, root, location) = transcode_fixture(accelerator).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        assert_missing_capability(&fixture, name).await;
     }
 }
