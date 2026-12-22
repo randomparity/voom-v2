@@ -24,13 +24,14 @@
 //!
 //! The openers return [`StoreTx`] and take [`StorePool`], the opaque
 //! boundary types of [ADR 0157]; the raw `sqlx` types remain reachable only through the
-//! items documented `# Transitional`.
+//! test-only fixture accessors.
 //!
 //! [ADR 0157]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0157-store-pool-and-tx-boundary-types.md
 //! [ADR 0083]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0083-read-then-write-transactions-begin-immediate.md
 //! [ADR 0086]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0086-transaction-openers-are-named-helpers.md
 //! [ADR 0087]: https://github.com/randomparity/voom-v2/blob/main/docs/adr/0087-cancellation-safe-begin-immediate.md
 
+#[cfg(any(test, feature = "test"))]
 use std::ops::{Deref, DerefMut};
 
 use sqlx::{Acquire, Sqlite, SqliteConnection, SqlitePool, Transaction};
@@ -43,6 +44,27 @@ use crate::StorePool;
 /// Opaque transaction handle returned by the named openers (ADR 0157).
 ///
 /// Dropping it without [`StoreTx::commit`] rolls the transaction back.
+#[cfg_attr(
+    not(feature = "test"),
+    doc = r#"
+```compile_fail
+fn raw(tx: voom_store::StoreTx<'_>) { let _ = tx.into_raw(); }
+```
+
+```compile_fail
+fn deref<'a>(tx: &voom_store::StoreTx<'a>) {
+    let _: &sqlx::Transaction<'a, sqlx::Sqlite> = tx;
+}
+```
+
+```compile_fail
+fn deref_mut<'a>(tx: &mut voom_store::StoreTx<'a>) {
+    let _: &mut sqlx::Transaction<'a, sqlx::Sqlite> = tx;
+}
+```
+
+"#
+)]
 #[derive(Debug)]
 pub struct StoreTx<'a>(Transaction<'a, Sqlite>);
 
@@ -52,14 +74,23 @@ pub struct StoreTx<'a>(Transaction<'a, Sqlite>);
 /// [`VoomError::database_context`] as that same driver error, so the rendered message and the
 /// downcastable source are those of an unwrapped commit. It deliberately does not implement
 /// [`std::error::Error`]: that would conflict with the `From` impl below.
+#[cfg_attr(
+    not(feature = "test"),
+    doc = r#"
+```compile_fail
+fn raw(error: &voom_store::StoreTxError) { let _ = error.as_raw(); }
+```
+
+"#
+)]
 #[derive(Debug)]
 pub struct StoreTxError(sqlx::Error);
 
 impl StoreTxError {
     /// Borrow the driver error.
     ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Available only to test fixtures.
+    #[cfg(any(test, feature = "test"))]
     #[must_use]
     pub fn as_raw(&self) -> &sqlx::Error {
         &self.0
@@ -80,6 +111,19 @@ impl From<StoreTxError> for Box<dyn std::error::Error + Send + Sync + 'static> {
 
 /// Opaque borrowed connection handle for helpers that run several statements on one
 /// connection (ADR 0157).
+#[cfg_attr(
+    not(feature = "test"),
+    doc = r#"
+```compile_fail
+fn borrow(conn: &mut voom_store::StoreConn<'_>) { let _ = conn.as_raw_mut(); }
+```
+
+```compile_fail
+fn wrap(conn: &mut sqlx::SqliteConnection) { let _ = voom_store::StoreConn::from_raw(conn); }
+```
+
+"#
+)]
 #[derive(Debug)]
 pub struct StoreConn<'c>(&'c mut SqliteConnection);
 
@@ -145,17 +189,16 @@ impl<'a> StoreTx<'a> {
 
     /// Unwrap into the raw transaction.
     ///
-    /// # Transitional
-    /// Names a `sqlx` type; removed by #1019.
+    /// Available only to test fixtures.
+    #[cfg(any(test, feature = "test"))]
     #[must_use]
     pub fn into_raw(self) -> Transaction<'a, Sqlite> {
         self.0
     }
 }
 
-/// # Transitional
-/// Lets not-yet-migrated `*_in_tx` call sites pass `&mut StoreTx` where they take
-/// `&mut Transaction`. Removed by #1019 after #1045-#1047 migrate those signatures.
+/// Raw transaction borrowing for test fixtures.
+#[cfg(any(test, feature = "test"))]
 impl<'a> Deref for StoreTx<'a> {
     type Target = Transaction<'a, Sqlite>;
 
@@ -164,8 +207,8 @@ impl<'a> Deref for StoreTx<'a> {
     }
 }
 
-/// # Transitional
-/// See the [`Deref`] impl.
+/// Mutable raw transaction borrowing for test fixtures.
+#[cfg(any(test, feature = "test"))]
 impl DerefMut for StoreTx<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0

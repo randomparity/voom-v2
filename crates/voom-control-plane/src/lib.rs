@@ -52,7 +52,7 @@ use voom_store::repo::{
     },
     scan::sessions::SqliteScanSessionRepo,
 };
-use voom_store::{SchemaState, StorePool, connect, probe_schema};
+use voom_store::{SchemaState, StorePool, probe_schema};
 
 pub mod artifact;
 pub mod audio;
@@ -186,8 +186,8 @@ impl ControlPlane {
     /// probe state: `SchemaTooNew` for `TooNew`, `DirtyMigration` for
     /// `Dirty`, otherwise `Migration` (uninitialized / partial).
     pub async fn open(database_url: &str) -> Result<Self, VoomError> {
-        let pool = connect(database_url).await?;
-        Self::open_with_pool_and_rng(pool.into(), Arc::new(SystemClock), production_rng()).await
+        let pool = StorePool::connect(database_url).await?;
+        Self::open_with_pool_and_rng(pool, Arc::new(SystemClock), production_rng()).await
     }
 
     /// Wrap an already-connected pool with the supplied clock. The DB MUST

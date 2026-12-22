@@ -107,7 +107,9 @@ impl SqliteIdentityRepo {
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| VoomError::database_context("media_snapshots get", e))?;
-        row.as_ref().map(row_to_media_snapshot).transpose()
+        row.as_ref()
+            .map(|row| row_to_media_snapshot(row, SnapshotDecode::Identity))
+            .transpose()
     }
 
     pub async fn get_media_snapshot_in_tx(
@@ -170,7 +172,9 @@ impl SqliteIdentityRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| VoomError::database_context("media_snapshots list", e))?;
-        rows.iter().map(row_to_media_snapshot).collect()
+        rows.iter()
+            .map(|row| row_to_media_snapshot(row, SnapshotDecode::Identity))
+            .collect()
     }
 }
 
@@ -192,11 +196,20 @@ pub(super) async fn get_media_snapshot_in_tx(
         .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("media_snapshots get_in_tx", e))?;
-    row.as_ref().map(row_to_media_snapshot).transpose()
+    row.as_ref()
+        .map(|row| row_to_media_snapshot(row, SnapshotDecode::Identity))
+        .transpose()
 }
 
-pub(super) fn row_to_media_snapshot(
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SnapshotDecode {
+    Identity,
+    ScanCandidates,
+}
+
+pub(crate) fn row_to_media_snapshot(
     row: &sqlx::sqlite::SqliteRow,
+    profile: SnapshotDecode,
 ) -> Result<MediaSnapshot, VoomError> {
     let id: i64 = row
         .try_get("id")
@@ -213,22 +226,37 @@ pub(super) fn row_to_media_snapshot(
     let payload: String = row
         .try_get("payload")
         .map_err(|e| map_row_err("media_snapshots", e))?;
-    let payload_v: JsonValue = serde_json::from_str(&payload)
-        .map_err(|e| VoomError::database_context("parse media_snapshots.payload", e))?;
+    let parse_payload = || {
+        serde_json::from_str(&payload)
+            .map_err(|e| VoomError::database_context("parse media_snapshots.payload", e))
+    };
+    // These callers historically report different first errors for combined corruption.
+    let payload_first = match profile {
+        SnapshotDecode::Identity => Some(parse_payload()?),
+        SnapshotDecode::ScanCandidates => None,
+    };
+    let (id_field, version_field, worker_field) = match profile {
+        SnapshotDecode::Identity => (
+            concat!(module_path!(), ": id"),
+            concat!(module_path!(), ": file_version_id"),
+            concat!(module_path!(), ": v"),
+        ),
+        SnapshotDecode::ScanCandidates => {
+            let field = "voom_store::repo::policy::scan_candidates: media_snapshots";
+            (field, field, field)
+        }
+    };
     Ok(MediaSnapshot {
-        id: MediaSnapshotId(u64_from_i64(
-            id,
-            concat!(module_path!(), ": ", stringify!(id)),
-        )?),
-        file_version_id: FileVersionId(u64_from_i64(
-            file_version_id,
-            concat!(module_path!(), ": ", stringify!(file_version_id)),
-        )?),
+        id: MediaSnapshotId(u64_from_i64(id, id_field)?),
+        file_version_id: FileVersionId(u64_from_i64(file_version_id, version_field)?),
         probed_by: probed_by
-            .map(|v| u64_from_i64(v, concat!(module_path!(), ": ", stringify!(v))).map(WorkerId))
+            .map(|v| u64_from_i64(v, worker_field).map(WorkerId))
             .transpose()?,
         probed_at: parse_iso8601(&probed_at)?,
-        payload: payload_v,
+        payload: match payload_first {
+            Some(value) => value,
+            None => parse_payload()?,
+        },
     })
 }
 

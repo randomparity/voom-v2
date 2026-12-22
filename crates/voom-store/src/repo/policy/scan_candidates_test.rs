@@ -85,3 +85,34 @@ async fn latest_media_snapshot_is_the_highest_id_per_version() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn latest_media_snapshot_retains_scan_corruption_context() {
+    let tmp = TempDatabase::new().unwrap();
+    let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
+    test_support::seed_test_storage_root(&pool).await.unwrap();
+    test_support::seed_test_rooted_location(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+         VALUES (-1, ?, 'bad-time', 'null')",
+    )
+    .bind(i64::try_from(TEST_FILE_VERSION_ID.0).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repo = SqlitePolicyInputRepo::new(pool.into());
+
+    let error = repo
+        .latest_media_snapshots_for_versions(&[TEST_FILE_VERSION_ID])
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "DB_UNREACHABLE");
+    assert!(
+        error.to_string().contains(
+            "voom_store::repo::policy::scan_candidates: media_snapshots: u64 conv from -1"
+        )
+    );
+}

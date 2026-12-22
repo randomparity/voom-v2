@@ -70,7 +70,15 @@ repos:
         entry: just check-control-plane-sqlx-dev-only
         language: system
         pass_filenames: false
-        files: '^(crates/voom-control-plane/Cargo\.toml|Cargo\.(toml|lock)|justfile)$'
+        files: "^(crates/voom-control-plane/Cargo\\.toml|Cargo\\.(toml|lock)|\
+          scripts/check-control-plane-sqlx-dev-only.*\\.sh|justfile)$"
+
+      - id: check-control-plane-sqlx-dev-only-selftest
+        name: just check-control-plane-sqlx-dev-only-selftest
+        entry: just check-control-plane-sqlx-dev-only-selftest
+        language: system
+        pass_filenames: false
+        files: '^(scripts/check-control-plane-sqlx-dev-only.*\.sh|justfile)$'
 
       - id: check-check-constraint-bypass
         name: just check-check-constraint-bypass

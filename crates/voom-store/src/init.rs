@@ -50,16 +50,18 @@ async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
     let mut tx =
         crate::tx::begin_read_then_write(&StorePool::wrap(pool), "acquire migration write lock")
             .await?;
-    tx.ensure_migrations_table()
+    tx.raw_conn()
+        .ensure_migrations_table()
         .await
         .map_err(|e| VoomError::database_context("ensure migrations table under lock", e))?;
     let locked_applied = tx
+        .raw_conn()
         .list_applied_migrations()
         .await
         .map_err(|e| VoomError::database_context("read applied migrations under lock", e))?;
     let locked_before_count = u32::try_from(locked_applied.len()).unwrap_or(u32::MAX);
 
-    if let Err(e) = MIGRATOR.run_direct(&mut **tx).await {
+    if let Err(e) = MIGRATOR.run_direct(tx.raw_conn()).await {
         drop(tx); // rolls back, releasing the write lock and returning the connection
         let after = probe_schema_raw(pool).await?;
         return Err(classify_migration_failure(&after, &e));

@@ -21,6 +21,7 @@ pub use evidence::{AcceptedPin, IdentityEvidence, NewIdentityEvidence};
 pub use ingest::*;
 pub use locations::*;
 pub use snapshots::*;
+pub(crate) use snapshots::{SnapshotDecode, row_to_media_snapshot};
 pub use vocab::*;
 pub use works::*;
 

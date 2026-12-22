@@ -105,6 +105,24 @@ fn metadata_changed_detects_length_drift() {
     assert!(!metadata_changed(&before, &before));
 }
 
+#[test]
+fn metadata_changed_detects_mtime_only_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.bin");
+    std::fs::write(&path, b"unchanged bytes").unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let before = file.metadata().unwrap();
+
+    file.set_modified(before.modified().unwrap() + std::time::Duration::from_mins(1))
+        .unwrap();
+    let after = file.metadata().unwrap();
+
+    assert_eq!(before.len(), after.len());
+    assert_eq!(std::fs::read(&path).unwrap(), b"unchanged bytes");
+    assert_ne!(before.modified().unwrap(), after.modified().unwrap());
+    assert!(metadata_changed(&before, &after));
+}
+
 const MIB: usize = 1024 * 1024;
 /// BLAKE3 of `patterned(2 * MIB + 1)`. Content hashes are a persisted contract, so the
 /// read buffer size must never change them.

@@ -33,12 +33,12 @@ ci: source-checks portable-checks platform-checks
 # Source guards retain both GNU and BSD coverage in CI
 source-checks: check-host-paths check-host-paths-selftest check-workflows check-workflows-selftest check-test-layout \
     check-test-layout-selftest check-paused-time-db check-paused-time-db-selftest \
-    check-control-plane-sqlx-dev-only \
+    check-control-plane-sqlx-dev-only check-control-plane-sqlx-dev-only-selftest \
     check-check-constraint-bypass check-check-constraint-bypass-selftest \
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
     check-transaction-openers check-transaction-openers-selftest \
     check-adr-index check-adr-index-selftest acceptance-bootstrap-selftest \
-    container-unit-check
+    container-unit-check audit-index-selftest
 
 # Tracked root/docs Markdown must contain portable paths, without host identifiers.
 check-host-paths:
@@ -111,7 +111,10 @@ doc:
         --workspace --all-features --no-deps --document-private-items
 
 audit:
-    cargo audit --deny warnings
+    env -u GIT_INDEX_FILE cargo audit --deny warnings
+
+audit-index-selftest:
+    ./scripts/audit-index-selftest.sh
 
 deny:
     cargo deny check
@@ -156,19 +159,10 @@ check-paused-time-db-selftest:
 check-control-plane-sqlx-dev-only:
     #!/usr/bin/env bash
     set -euo pipefail
-    meta=$(cargo metadata --format-version 1 --no-deps --locked)
-    echo "$meta" | jq -e '[.packages[] | select(.name == "voom-control-plane")] | length == 1' >/dev/null || {
-        echo "check-control-plane-sqlx-dev-only: voom-control-plane not found in cargo metadata" >&2
-        exit 1
-    }
-    bad=$(echo "$meta" | jq -r \
-        '.packages[] | select(.name == "voom-control-plane") | .dependencies[]
-         | select((.name | startswith("sqlx")) and .kind != "dev") | "\(.name) \(.kind // "normal")"')
-    if [ -n "$bad" ]; then
-        echo "voom-control-plane has a non-dev sqlx dependency ($bad); keep sqlx under [dev-dependencies]" >&2
-        echo "and route SQL through voom-store (ADR 0157)." >&2
-        exit 1
-    fi
+    cargo metadata --format-version 1 --no-deps --locked | ./scripts/check-control-plane-sqlx-dev-only.sh
+
+check-control-plane-sqlx-dev-only-selftest:
+    ./scripts/check-control-plane-sqlx-dev-only-selftest.sh
 
 # Guard: check-constraint bypasses use the shared pinned-connection helper
 check-check-constraint-bypass:

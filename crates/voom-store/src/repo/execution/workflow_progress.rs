@@ -362,7 +362,7 @@ impl SqliteWorkflowProgressRepo {
             "workflow_progress: upsert_file_phase_summary_and_advance",
         )
         .await?;
-        let summary_repo = SqliteWorkflowSummaryRepo::new(self.pool.clone().into());
+        let summary_repo = SqliteWorkflowSummaryRepo::new(StorePool::wrap(&self.pool));
         let row = summary_repo
             .upsert_file_phase_summary_in_tx(&mut tx, input, now)
             .await?;
