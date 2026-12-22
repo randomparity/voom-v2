@@ -308,6 +308,11 @@ class Bootstrap:
                       for tool in dependencies if tool in ("ffmpeg", "ffprobe")],
                 ]
             if name == "ffmpeg" and accelerator:
+                if accelerator.get("backend") == "nvidia":
+                    nvidia_smi = shutil.which("nvidia-smi")
+                    if not nvidia_smi:
+                        raise RuntimeError("an NVIDIA accelerator requires nvidia-smi on PATH")
+                    lines.append(f"nvidia_smi_bin = {quote(Path(nvidia_smi).resolve())}")
                 lines.append("[workers.accelerator]")
                 decoder_tables = accelerator.get("decoders", [])
                 if not decoder_tables or not isinstance(decoder_tables[0], dict):

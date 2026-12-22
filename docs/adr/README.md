@@ -138,3 +138,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0156](0156-working-spec-retention.md) | Retain working specs for about 60 days under docs/workflow/specs | Accepted |
 | [0157](0157-store-pool-and-tx-boundary-types.md) | Opaque StorePool and StoreTx boundary types in voom-store | Accepted |
 | [0158](0158-vaapi-ten-bit-encode-proof.md) | VAAPI 10-bit encode is probe-proven and recorded additively | Accepted |
+| [0159](0159-owner-node-hardware-assignment.md) | Assign accelerators when an owner node acquires a transcode | Accepted |

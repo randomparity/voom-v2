@@ -1,6 +1,6 @@
 //! Remote lease acquire: scoring, capacity recheck, decision and plan building.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use voom_store::StoreTx;
 
 use crate::ControlPlane;
@@ -10,17 +10,24 @@ use crate::cases::execution::remote_execution::{
     RemoteLeaseDispatch, is_remote_replayable_error,
 };
 use crate::scheduler::{SchedulerCandidate, SchedulerScorer, ScoreDecision, ScoreOutcome};
+use crate::video_hardware::{
+    CandidateCompatibility, assign_owner_node_hardware, compatible_assignment,
+    owner_node_requirement,
+};
 use crate::workflow::plan::artifact_access_resolution::AccessResolution;
 use time::Duration;
-use voom_core::{ArtifactAccessDeclaration, TicketId, TicketOperation, VoomError};
+use voom_core::{
+    ArtifactAccessDeclaration, OperationKind, TicketId, TicketOperation, VoomError, WorkerId,
+};
 use voom_store::repo::execution::leases::{
     LeaseAcquireOutcome, LeaseIneligibilityReason, NewLease,
 };
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 use voom_store::repo::execution::scheduler_decisions::SchedulerReasonCode as StoreSchedulerReasonCode;
 use voom_store::repo::execution::tickets::Ticket;
-use voom_store::repo::execution::workers::WorkerOperationEligibility;
+use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerOperationEligibility};
 use voom_store::repo::media::artifact_access_plans::ArtifactAccessPlan;
+use voom_worker_protocol::VideoHardwareAssignment;
 
 mod evidence;
 mod locality;
@@ -153,6 +160,7 @@ impl ControlPlane {
                     ticket,
                     eligibility,
                     locality,
+                    assignment,
                     score,
                 } => {
                     let ticket_id = ticket.id;
@@ -163,6 +171,7 @@ impl ControlPlane {
                             ticket,
                             eligibility,
                             locality,
+                            assignment.as_ref(),
                             &score,
                             now,
                         )
@@ -353,6 +362,10 @@ impl ControlPlane {
             ticket,
             eligibility,
             locality: locality.cloned(),
+            assignment: candidate_set
+                .assignment_by_ticket
+                .get(&selected.ticket_id)
+                .cloned(),
             score: score.clone(),
         })
     }
@@ -375,8 +388,10 @@ impl ControlPlane {
             .active_count_for_node_in_tx(tx, input.node_id)
             .await?;
         let mut candidates = Vec::with_capacity(tickets.len());
+        let mut assignment_by_ticket = HashMap::new();
+        let device = self.transcode_device_in_tx(tx, input.worker_id).await?;
         for ticket in &tickets {
-            let eligibility =
+            let mut eligibility =
                 if let Some(eligibility) = eligibility_by_operation.get(&ticket.kind).cloned() {
                     eligibility
                 } else {
@@ -398,6 +413,17 @@ impl ControlPlane {
                 capacity_by_operation.insert(ticket.kind.clone(), capacity);
                 capacity
             };
+            if let Some(requirement) = owner_node_requirement(&ticket.kind, &ticket.payload) {
+                // Acquire counts sessions per device across workers, so two workers
+                // declaring different limits share the lower one (ADR 0159).
+                match compatible_assignment(&device, Some(&requirement), &HashSet::new()) {
+                    CandidateCompatibility::Incompatible => eligibility.has_capability = false,
+                    CandidateCompatibility::Compatible(Some(assignment)) => {
+                        assignment_by_ticket.insert(ticket.id, assignment);
+                    }
+                    CandidateCompatibility::Compatible(None) => {}
+                }
+            }
             candidates.push(candidate_from_ticket(
                 input,
                 ticket,
@@ -414,6 +440,30 @@ impl ControlPlane {
             candidates,
             eligibility_by_operation,
             locality_by_ticket,
+            assignment_by_ticket,
+        })
+    }
+
+    /// The transcode device one worker declares, in the shape the matcher reads.
+    async fn transcode_device_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        worker_id: WorkerId,
+    ) -> Result<WorkerOperationCandidate, VoomError> {
+        let (hardware, capability_extra) = self
+            .workers()
+            .operation_capability_details_in_tx(
+                tx,
+                worker_id,
+                &TicketOperation::from(OperationKind::TranscodeVideo),
+            )
+            .await?;
+        Ok(WorkerOperationCandidate {
+            worker_id,
+            active_leases: 0,
+            max_parallel: 0,
+            hardware,
+            capability_extra,
         })
     }
 
@@ -520,6 +570,7 @@ impl ControlPlane {
         ticket: Ticket,
         eligibility: WorkerOperationEligibility,
         locality: Option<(ArtifactAccessDeclaration, AccessResolution)>,
+        assignment: Option<&VideoHardwareAssignment>,
         score: &ScoreDecision,
         now: time::OffsetDateTime,
     ) -> Result<Option<RemoteAcquireOutcome>, VoomError> {
@@ -587,7 +638,7 @@ impl ControlPlane {
             }
         };
 
-        let dispatch_payload =
+        let mut dispatch_payload =
             match crate::artifact::publication::admit_audio_in_tx(self, tx, &ticket, &lease, now)
                 .await?
             {
@@ -597,6 +648,9 @@ impl ControlPlane {
                     return Ok(None);
                 }
             };
+        if let Some(assignment) = assignment {
+            assign_owner_node_hardware(&mut dispatch_payload, assignment)?;
+        }
         let plan = self
             .artifact_access_plans()
             .create_selected_in_tx(
@@ -663,6 +717,7 @@ enum RemoteAcquirePrepared {
         ticket: Ticket,
         eligibility: WorkerOperationEligibility,
         locality: Option<(ArtifactAccessDeclaration, AccessResolution)>,
+        assignment: Option<VideoHardwareAssignment>,
         score: ScoreDecision,
     },
 }
@@ -675,6 +730,8 @@ struct RemoteAcquireCandidateSet {
     /// The owner-local proof the gate captured for each byte-work ticket,
     /// reused at selection time so no second resolution runs.
     locality_by_ticket: HashMap<TicketId, (ArtifactAccessDeclaration, AccessResolution)>,
+    /// The acquiring worker's device, for each owner-node transcode bound to it.
+    assignment_by_ticket: HashMap<TicketId, VideoHardwareAssignment>,
 }
 
 #[derive(Debug, Clone, Copy)]

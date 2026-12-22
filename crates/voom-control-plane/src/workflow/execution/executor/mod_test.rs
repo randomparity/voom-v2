@@ -5087,3 +5087,233 @@ async fn malformed_media_error_frame_preserves_code_and_message() {
     let class = executor.ticket_failure_class(ticket_id).await.unwrap();
     assert_eq!(class, Some(FailureClass::MalformedMedia));
 }
+
+const OTHER_NODE: i64 = 9_000_002;
+
+/// Declare a transcode worker on `node_id`, bound to an NVIDIA device or unbound.
+async fn declare_owner_worker(
+    fixture: &mut ExecutorFixture,
+    name: &str,
+    node_id: i64,
+    gpu: Option<&str>,
+) -> WorkerId {
+    let worker = fixture
+        .register_worker_without_runtime(name, OperationKind::TranscodeVideo, 1)
+        .await;
+    let (hardware, extra) = gpu.map_or_else(
+        || (json!([]), json!({})),
+        |uuid| {
+            let token = format!("nvidia:{uuid}");
+            let accelerator = json!({
+                "backend": "nvidia", "hardware_token": token, "device_uuid": uuid,
+                "device_name": "Test GPU", "driver_version": "595.80",
+                "encoders": ["hevc_nvenc"], "decoders": [], "max_sessions": 1
+            });
+            (json!([token]), json!({"accelerator": accelerator}))
+        },
+    );
+    let pool = fixture.cp.pool_for_test();
+    let id = i64::try_from(worker.0).unwrap();
+    sqlx::query("UPDATE workers SET node_id = ? WHERE id = ?")
+        .bind(node_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE worker_capabilities SET hardware = ?, extra = ? WHERE worker_id = ?")
+        .bind(hardware.to_string())
+        .bind(extra.to_string())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    worker
+}
+
+/// Give a seeded node-local ticket a profile and an output root.
+async fn set_owner_transcode(fixture: &ExecutorFixture, ticket_id: TicketId, encoder: &str) {
+    let mut profile = json!({
+        "name": "hevc", "target_codec": "hevc", "encoder": encoder, "preset": "medium"
+    });
+    profile[if encoder == "libx265" { "crf" } else { "cq" }] = json!(24);
+    sqlx::query(
+        "UPDATE tickets SET payload = json_set(payload, \
+         '$.rendered_payload.resolved_profile', json(?), \
+         '$.rendered_payload.media_dispatch.output', json(?)) WHERE id = ?",
+    )
+    .bind(profile.to_string())
+    .bind(json!({"storage_root_id": voom_store::test_support::TEST_STORAGE_ROOT_ID.0}).to_string())
+    .bind(i64::try_from(ticket_id.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+}
+
+/// One ready owner-node transcode whose output root belongs to the shared test node,
+/// plus a second node.
+async fn owner_transcode_fixture(encoder: &str) -> (ExecutorFixture, JobId, TicketId) {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let pool = fixture.cp.pool_for_test();
+    sqlx::query(
+        "INSERT INTO nodes (id, name, kind, status, registered_at, last_seen_at, retired_at, \
+         heartbeat_ttl_seconds, auth_token_hash, auth_token_hint, metadata, epoch) \
+         SELECT ?, 'other-owner', kind, status, registered_at, last_seen_at, retired_at, \
+         heartbeat_ttl_seconds, 'other-hash', auth_token_hint, metadata, epoch \
+         FROM nodes WHERE id = 9000001",
+    )
+    .bind(OTHER_NODE)
+    .execute(pool)
+    .await
+    .unwrap();
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let ticket_id = fixture
+        .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+        .await;
+    set_owner_transcode(&fixture, ticket_id, encoder).await;
+    (fixture, job_id, ticket_id)
+}
+
+async fn spawn_owner_transcode(
+    fixture: &ExecutorFixture,
+    job_id: JobId,
+    ticket: Ticket,
+) -> SpawnOutcome {
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+    executor
+        .try_spawn_dispatch(&mut state, &invocation, ticket, &mut None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn owner_node_transcode_fails_only_when_no_declared_worker_could_ever_run_it() {
+    const OWNER: i64 = 9_000_001;
+    // (name, encoder, workers as (node, gpu), whether the ticket is held)
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static [(i64, Option<&'static str>)],
+        bool,
+    );
+    let cases: [Case; 6] = [
+        (
+            "matching-gpu",
+            "hevc_nvenc",
+            &[(OWNER, Some("GPU-a"))],
+            true,
+        ),
+        ("nvenc-without-gpu", "hevc_nvenc", &[(OWNER, None)], false),
+        (
+            "gpu-on-another-node",
+            "hevc_nvenc",
+            &[(OWNER, None), (OTHER_NODE, Some("GPU-b"))],
+            false,
+        ),
+        ("software-worker", "libx265", &[(OWNER, None)], true),
+        (
+            "software-on-gpu-only",
+            "libx265",
+            &[(OWNER, Some("GPU-a"))],
+            false,
+        ),
+        ("no-transcode-worker", "libx265", &[], false),
+    ];
+    for (name, encoder, workers, held) in cases {
+        let (mut fixture, job_id, ticket_id) = owner_transcode_fixture(encoder).await;
+        for (index, (node, gpu)) in workers.iter().enumerate() {
+            declare_owner_worker(&mut fixture, &format!("worker-{index}"), *node, *gpu).await;
+        }
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+        if held {
+            assert!(
+                matches!(outcome, SpawnOutcome::NodeLocalDispatched),
+                "{name}"
+            );
+            assert_eq!(fixture.ticket_state(ticket_id).await, "ready", "{name}");
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    SpawnOutcome::PreLeaseTerminal(VoomError::NoEligibleWorker(_))
+                ),
+                "{name}"
+            );
+            assert_eq!(fixture.ticket_state(ticket_id).await, "failed", "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_node_transcode_waits_for_a_retired_but_suitable_worker() {
+    let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let worker = declare_owner_worker(&mut fixture, "gpu", 9_000_001, Some("GPU-a")).await;
+    sqlx::query("UPDATE workers SET status = 'retired', retired_at = ? WHERE id = ?")
+        .bind("1970-01-01T00:00:00Z")
+        .bind(i64::try_from(worker.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+    assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
+}
+
+#[tokio::test]
+async fn owner_node_transcode_that_changed_during_the_check_is_held() {
+    let (fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    // A worker took and finished the ticket after the executor read it.
+    sqlx::query("UPDATE tickets SET state = 'succeeded' WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+    assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
+    assert_eq!(fixture.ticket_state(ticket_id).await, "succeeded");
+}
+
+/// Settlement re-reads every failed media ticket, so it must not fold this one in twice
+/// and replace the cause the operator needs with a generic error.
+#[tokio::test]
+async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
+    let (fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    executor
+        .settle_node_local_completions(
+            &mut state,
+            &invocation,
+            super::spawn::SettlementMode::Expand,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.ticket_state(ticket_id).await, "failed");
+    let error = state.take_fatal_error().unwrap();
+    assert_eq!(error.error_code(), ErrorCode::NoEligibleWorker);
+    assert_eq!(state.summary.failure_count, 1);
+    let transcode = &state.summary.per_operation[&OperationKind::TranscodeVideo];
+    assert_eq!(transcode.failure_count, 1);
+}

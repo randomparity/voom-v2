@@ -1,4 +1,5 @@
 use super::*;
+use voom_worker_protocol::{VaapiVideoHardwareRequirement, VideoToolboxDecodeRequirement};
 
 fn software_candidate(worker_id: u64) -> WorkerOperationCandidate {
     WorkerOperationCandidate {
