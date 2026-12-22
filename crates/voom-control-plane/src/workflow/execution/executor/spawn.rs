@@ -176,7 +176,7 @@ impl WorkflowExecutor {
                     return Ok(SpawnOutcome::CapacityDeferred);
                 }
                 return self
-                    .record_selection_failure(state, ticket.id, source)
+                    .record_selection_failure(state, ticket.id, workflow_payload.operation, source)
                     .await;
             }
         };
@@ -248,7 +248,7 @@ impl WorkflowExecutor {
                 ticket.id
             ));
             match self
-                .record_selection_failure(state, ticket.id, source)
+                .record_selection_failure(state, ticket.id, workflow_payload.operation, source)
                 .await
             {
                 // The ticket changed since it was read, so a worker may have it: hold it.
@@ -321,6 +321,7 @@ impl WorkflowExecutor {
         &self,
         state: &mut RunLoopState,
         ticket_id: TicketId,
+        operation: OperationKind,
         source: VoomError,
     ) -> Result<SpawnOutcome, VoomError> {
         let class = selector_failure_class(&source)?;
@@ -338,6 +339,10 @@ impl WorkflowExecutor {
         };
         state.summary.failure_count += u64::from(terminal);
         if terminal {
+            // Node-local settlement re-reads every failed media row and would replace
+            // this cause with a generic one; the row is already folded into the run.
+            state.summary.record_failure(operation, class);
+            state.node_local_settled.insert(ticket_id);
             return Ok(SpawnOutcome::PreLeaseTerminal(source));
         }
         Ok(SpawnOutcome::PreLeaseRetriable)

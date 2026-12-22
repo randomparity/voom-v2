@@ -5282,3 +5282,38 @@ async fn owner_node_transcode_that_changed_during_the_check_is_held() {
     assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
     assert_eq!(fixture.ticket_state(ticket_id).await, "succeeded");
 }
+
+/// Settlement re-reads every failed media ticket, so it must not fold this one in twice
+/// and replace the cause the operator needs with a generic error.
+#[tokio::test]
+async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
+    let (fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    executor
+        .settle_node_local_completions(
+            &mut state,
+            &invocation,
+            super::spawn::SettlementMode::Expand,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.ticket_state(ticket_id).await, "failed");
+    let error = state.take_fatal_error().unwrap();
+    assert_eq!(error.error_code(), ErrorCode::NoEligibleWorker);
+    assert_eq!(state.summary.failure_count, 1);
+    let transcode = &state.summary.per_operation[&OperationKind::TranscodeVideo];
+    assert_eq!(transcode.failure_count, 1);
+}

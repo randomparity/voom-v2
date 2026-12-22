@@ -305,9 +305,9 @@ pub(crate) fn compatible_assignment(
             return CandidateCompatibility::Incompatible;
         }
     };
-    match (requirement, &descriptor) {
+    let matches = match (requirement, &descriptor) {
         (VideoHardwareRequirement::Software(_), None) if candidate.hardware.is_empty() => {
-            CandidateCompatibility::Compatible(None)
+            return CandidateCompatibility::Compatible(None);
         }
         (VideoHardwareRequirement::Software(_), None | Some(_))
         | (
@@ -331,42 +331,41 @@ pub(crate) fn compatible_assignment(
         | (
             VideoHardwareRequirement::VideoToolbox(_),
             Some(VideoAcceleratorDescriptor::Nvidia(_) | VideoAcceleratorDescriptor::Vaapi(_)),
-        ) => CandidateCompatibility::Incompatible,
+        ) => false,
         (
             VideoHardwareRequirement::Nvidia(required),
             Some(VideoAcceleratorDescriptor::Nvidia(device)),
-        ) => nvidia_compatibility(candidate, conflicts, required, device),
+        ) => nvidia_matches(candidate, conflicts, required, device),
         (
             VideoHardwareRequirement::Vaapi(required),
             Some(VideoAcceleratorDescriptor::Vaapi(device)),
-        ) => vaapi_compatibility(candidate, conflicts, required, device),
+        ) => vaapi_matches(candidate, conflicts, required, device),
         (
             VideoHardwareRequirement::VideoToolbox(required),
             Some(VideoAcceleratorDescriptor::VideoToolbox(device)),
-        ) => videotoolbox_compatibility(candidate, conflicts, required, device),
+        ) => videotoolbox_matches(candidate, conflicts, required, device),
+    };
+    match descriptor {
+        Some(device) if matches => {
+            CandidateCompatibility::Compatible(Some(device_assignment(&device)))
+        }
+        _ => CandidateCompatibility::Incompatible,
     }
 }
 
-fn nvidia_compatibility(
+fn nvidia_matches(
     candidate: &WorkerOperationCandidate,
     conflicts: &HashSet<String>,
     required: &NvidiaVideoHardwareRequirement,
     device: &NvidiaVideoAcceleratorDescriptor,
-) -> CandidateCompatibility {
-    if conflicts.contains(&device.hardware_token)
-        || !candidate.hardware.contains(&device.hardware_token)
-        || !device.encoders.contains(&required.encoder)
-        || required
+) -> bool {
+    !conflicts.contains(&device.hardware_token)
+        && candidate.hardware.contains(&device.hardware_token)
+        && device.encoders.contains(&required.encoder)
+        && required
             .decoder
             .as_ref()
-            .is_some_and(|decoder| !device.decoders.contains(decoder))
-    {
-        return CandidateCompatibility::Incompatible;
-    }
-    CandidateCompatibility::Compatible(Some(VideoHardwareAssignment::nvidia(
-        device.hardware_token.clone(),
-        device.device_uuid.clone(),
-    )))
+            .is_none_or(|decoder| device.decoders.contains(decoder))
 }
 
 /// A requirement naming an encode surface format matches only a device whose startup
@@ -387,53 +386,39 @@ pub(crate) fn vaapi_encode_format_proven(
 /// the worker actually bound (ADR 0052 §1). A VAAPI-decode requirement additionally
 /// needs the source codec to have decoded on that device at startup — the
 /// descriptor lists codecs, not decoder names, because `-hwaccel vaapi` has none.
-fn vaapi_compatibility(
+fn vaapi_matches(
     candidate: &WorkerOperationCandidate,
     conflicts: &HashSet<String>,
     required: &VaapiVideoHardwareRequirement,
     device: &VaapiVideoAcceleratorDescriptor,
-) -> CandidateCompatibility {
+) -> bool {
     let token = vaapi_hardware_token(&device.pci_address);
-    if conflicts.contains(&token)
-        || !candidate.hardware.contains(&token)
-        || !device.encoders.contains(&required.encoder)
-        || !vaapi_encode_format_proven(required, device)
-        || required
+    !conflicts.contains(&token)
+        && candidate.hardware.contains(&token)
+        && device.encoders.contains(&required.encoder)
+        && vaapi_encode_format_proven(required, device)
+        && required
             .decoder
             .as_ref()
-            .is_some_and(|codec| !device.decoders.contains(codec))
-    {
-        return CandidateCompatibility::Incompatible;
-    }
-    CandidateCompatibility::Compatible(Some(VideoHardwareAssignment::vaapi(
-        token,
-        device.pci_address.clone(),
-    )))
+            .is_none_or(|codec| device.decoders.contains(codec))
 }
 
 /// A `VideoToolbox` requirement matches only a host-bound `VideoToolbox` descriptor
 /// whose advertised decode capability covers the exact (codec, pixel format) pair the
 /// source needs — the platform advertises decode per pair, not per codec.
-fn videotoolbox_compatibility(
+fn videotoolbox_matches(
     candidate: &WorkerOperationCandidate,
     conflicts: &HashSet<String>,
     required: &VideoToolboxVideoHardwareRequirement,
     device: &VideoToolboxVideoAcceleratorDescriptor,
-) -> CandidateCompatibility {
-    if conflicts.contains(&device.hardware_token)
-        || !candidate.hardware.contains(&device.hardware_token)
-        || !device.encoders.contains(&required.encoder)
-        || required
+) -> bool {
+    !conflicts.contains(&device.hardware_token)
+        && candidate.hardware.contains(&device.hardware_token)
+        && device.encoders.contains(&required.encoder)
+        && required
             .decoder
             .as_ref()
-            .is_some_and(|decoder| !videotoolbox_decoder_matches(&device.decoders, decoder))
-    {
-        return CandidateCompatibility::Incompatible;
-    }
-    CandidateCompatibility::Compatible(Some(VideoHardwareAssignment::video_toolbox(
-        device.hardware_token.clone(),
-        device.resource_id.clone(),
-    )))
+            .is_none_or(|decoder| videotoolbox_decoder_matches(&device.decoders, decoder))
 }
 
 pub(crate) fn videotoolbox_decoder_matches(
