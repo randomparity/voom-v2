@@ -590,7 +590,8 @@ the activation request, and activation stores it in the transaction that
 registers the workers, so the latest start decides. It defaults to 1; an
 activation request that omits it means 1. A policy's artifact verification is
 leased by the control plane instead of requested by the agent: the limit does
-not hold it back, but its lease counts toward the node's active leases.
+not hold it back, and its lease counts toward a node's active leases only when
+one of that node's workers holds it.
 
 Original-file write access is never implicit. Default execution produces staged
 artifacts. The host verifies and commits.
