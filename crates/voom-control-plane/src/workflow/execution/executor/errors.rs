@@ -27,6 +27,13 @@ pub struct WorkflowRunError {
     pub(crate) dispatch_started: bool,
 }
 
+/// The class and reason recorded by a ticket's latest failure event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecordedTicketFailure {
+    pub(super) class: FailureClass,
+    pub(super) reason: String,
+}
+
 impl WorkflowExecutor {
     pub(super) async fn first_failed_ticket_error(
         &self,
@@ -71,6 +78,16 @@ impl WorkflowExecutor {
         &self,
         ticket_id: TicketId,
     ) -> Result<Option<FailureClass>, VoomError> {
+        Ok(self
+            .recorded_ticket_failure(ticket_id)
+            .await?
+            .map(|failure| failure.class))
+    }
+
+    pub(super) async fn recorded_ticket_failure(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Option<RecordedTicketFailure>, VoomError> {
         let Some(event) = self
             .control_plane
             .events()
@@ -80,8 +97,14 @@ impl WorkflowExecutor {
             return Ok(None);
         };
         match event.payload {
-            Event::TicketFailedTerminal(payload) => Ok(Some(payload.class)),
-            Event::TicketFailedRetriable(payload) => Ok(Some(payload.class)),
+            Event::TicketFailedTerminal(payload) => Ok(Some(RecordedTicketFailure {
+                class: payload.class,
+                reason: payload.reason,
+            })),
+            Event::TicketFailedRetriable(payload) => Ok(Some(RecordedTicketFailure {
+                class: payload.class,
+                reason: payload.reason,
+            })),
             other => Err(VoomError::Internal(format!(
                 "latest failure event for {ticket_id} had unexpected kind {:?}",
                 other.kind()

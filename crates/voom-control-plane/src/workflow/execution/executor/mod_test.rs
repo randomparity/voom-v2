@@ -5318,6 +5318,80 @@ async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
     assert_eq!(transcode.failure_count, 1);
 }
 
+/// The operator sees the worker's own reason and class, not a generic internal error.
+#[tokio::test]
+async fn failed_owner_node_transcode_reports_the_recorded_reason() {
+    let long = format!("{}config invalid: tail", "x".repeat(5000));
+    let cases = [
+        (
+            FailureClass::MalformedWorkerResult,
+            "config invalid: hevc_vaapi requires scheduler assignment",
+            ErrorCode::MalformedWorkerResult,
+        ),
+        (
+            FailureClass::MalformedMedia,
+            "malformed media: no video stream",
+            ErrorCode::MalformedMedia,
+        ),
+        (
+            FailureClass::ArtifactUnavailable,
+            long.as_str(),
+            ErrorCode::ArtifactUnavailable,
+        ),
+    ];
+    for (class, reason, code) in cases {
+        let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+        let worker = declare_owner_worker(&mut fixture, "software", 9_000_001, None).await;
+        let lease = fixture
+            .cp
+            .acquire_lease(NewLease {
+                ticket_id,
+                worker_id: worker,
+                ttl: time::Duration::seconds(60),
+                now: T0,
+            })
+            .await
+            .unwrap();
+        fixture
+            .cp
+            .fail_lease(lease.id, reason.to_owned(), class, T0)
+            .await
+            .unwrap();
+        let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+        let mut state = RunLoopState::new(job_id, Duration::ZERO);
+        let workflow_id = format!("workflow-{}", job_id.0);
+        let invocation = RunInvocation {
+            job_id,
+            workflow_id: &workflow_id,
+            plan: &fixture.plan,
+            failure_mode: super::RunFailureMode::AbortJob,
+        };
+
+        executor
+            .settle_node_local_completions(
+                &mut state,
+                &invocation,
+                super::spawn::SettlementMode::Expand,
+            )
+            .await
+            .unwrap();
+
+        let error = state.take_fatal_error().unwrap();
+        assert_eq!(error.error_code(), code);
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("TranscodeVideo ticket {ticket_id} failed: ")),
+            "{message}"
+        );
+        if reason.len() > 4096 {
+            assert!(message.contains("[truncated ") && message.ends_with("config invalid: tail"));
+            assert!(message.len() < 4300, "{}", message.len());
+        } else {
+            assert!(message.ends_with(reason), "{message}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit() {
     for held in [false, true] {
