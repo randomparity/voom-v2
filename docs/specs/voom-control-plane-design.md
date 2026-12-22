@@ -583,6 +583,13 @@ SELECT 1
 An empty result aborts the acquire with `no eligible worker` (capacity
 exhausted) and the scheduler tries the next candidate.
 
+A remote node also has one limit on its active leases across all its workers,
+checked in the same acquire transaction. The operator sets it as
+`max_parallel_jobs` in the node agent's configuration. The agent sends it in
+the activation request, and activation stores it in the transaction that
+registers the workers, so the latest start decides. It defaults to 1; an
+activation request that omits it means 1.
+
 Original-file write access is never implicit. Default execution produces staged
 artifacts. The host verifies and commits.
 

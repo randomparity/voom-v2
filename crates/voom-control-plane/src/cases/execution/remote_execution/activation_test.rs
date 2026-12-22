@@ -1434,9 +1434,62 @@ async fn stale_scan_event_failure_rolls_back_incarnation_and_worker_retirement()
     );
 }
 
+async fn node_job_limit(cp: &crate::ControlPlane, node_id: voom_core::NodeId) -> u32 {
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.scheduler_node_limits()
+        .node_limit_in_tx(&mut tx, node_id)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn each_activation_sets_the_node_job_limit() {
+    let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+    let registered = cp
+        .register_node(RegisterNodeInput {
+            name: "job-limit".to_owned(),
+            kind: NodeKind::Remote,
+            heartbeat_ttl_seconds: 60,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    // Raised, lowered, then back to the default: the last start always decides.
+    for (ordinal, limit) in [(1, 4), (2, 2), (3, 1)] {
+        let mut input = activation_input_for(registered.node.id, registered.token.clone(), ordinal);
+        input.max_parallel_jobs = limit;
+        cp.remote_activate(input).await.unwrap();
+        assert_eq!(node_job_limit(&cp, registered.node.id).await, limit);
+    }
+}
+
+#[tokio::test]
+async fn activation_refuses_a_job_limit_out_of_range() {
+    let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+    let registered = cp
+        .register_node(RegisterNodeInput {
+            name: "job-limit-range".to_owned(),
+            kind: NodeKind::Remote,
+            heartbeat_ttl_seconds: 60,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    for limit in [0, 257] {
+        let mut input = activation_input(registered.node.id, registered.token.clone());
+        input.max_parallel_jobs = limit;
+        let error = cp.remote_activate(input).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+        assert!(error.to_string().contains("max_parallel_jobs"), "{error}");
+    }
+}
+
 fn activation_input(node_id: voom_core::NodeId, token: SecretString) -> RemoteActivateInput {
     RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id,
         token,
         idempotency_key: "activate-1".to_owned(),

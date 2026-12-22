@@ -37,7 +37,15 @@ pub struct AgentConfig {
     /// unless set; turning it off is the rollback.
     #[serde(default)]
     pub probe_hash_reuse: bool,
+    /// How many jobs this node runs at once, across all its workers. Sent at
+    /// activation, so a change takes effect when the agent restarts.
+    #[serde(default = "default_max_parallel_jobs")]
+    pub max_parallel_jobs: u32,
     pub workers: Vec<WorkerConfig>,
+}
+
+const fn default_max_parallel_jobs() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,6 +189,12 @@ impl AgentConfig {
             u64::from(self.progress_idle_timeout_seconds),
             5,
             3_600,
+        )?;
+        validate_bound(
+            "max_parallel_jobs",
+            u64::from(self.max_parallel_jobs),
+            1,
+            256,
         )?;
         if !(1..=MAX_SHUTDOWN_GRACE_SECONDS).contains(&self.shutdown_grace_seconds) {
             return Err(config_error(format!(

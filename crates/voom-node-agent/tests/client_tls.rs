@@ -170,6 +170,7 @@ fn loaded_config(url: &str, ca_cert: Option<PathBuf>) -> LoadedAgentConfig {
                 name: "VOOM_NODE_TOKEN".to_owned(),
             },
             probe_hash_reuse: false,
+            max_parallel_jobs: 1,
             workers: vec![WorkerConfig {
                 name: "echo".to_owned(),
                 program: PathBuf::from("/bin/echo"),

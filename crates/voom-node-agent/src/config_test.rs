@@ -111,6 +111,35 @@ fn probe_hash_reuse_defaults_off_and_is_a_strict_boolean() {
 }
 
 #[test]
+fn max_parallel_jobs_defaults_to_one_and_is_bounded() {
+    let fixture = ConfigFixture::new("token");
+    let loaded = AgentConfig::load(&fixture.config_path).unwrap();
+    assert_eq!(loaded.config.max_parallel_jobs, 1);
+
+    let with = |limit: u32| {
+        fixture.document.replace(
+            "shutdown_grace_seconds = 10\n",
+            &format!("shutdown_grace_seconds = 10\nmax_parallel_jobs = {limit}\n"),
+        )
+    };
+    for limit in [1, 4, 256] {
+        fixture.rewrite(&with(limit));
+        let loaded = AgentConfig::load(&fixture.config_path).unwrap();
+        assert_eq!(loaded.config.max_parallel_jobs, limit);
+    }
+    for limit in [0, 257] {
+        fixture.rewrite(&with(limit));
+        let error = AgentConfig::load(&fixture.config_path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("max_parallel_jobs must be between 1 and 256"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn worker_accelerator_config_is_structured_and_rejects_unknown_fields() {
     let fixture = ConfigFixture::new("token");
     let descriptor = r#"

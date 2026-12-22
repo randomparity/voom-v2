@@ -47,6 +47,7 @@ impl ControlPlane {
     ) -> Result<RemoteActivateOutcome, VoomError> {
         validate_manifest(&input.workers)?;
         validate_root_proofs(&input.storage_roots)?;
+        validate_max_parallel_jobs(input.max_parallel_jobs)?;
         let route_key = super::route_node_activate(input.node_id);
         let mut tx = self
             .begin_authenticated_remote_tx(
@@ -127,6 +128,9 @@ impl ControlPlane {
             .activate_manifest_in_tx(&mut tx, &input, auth.active_incarnation_id, now)
             .await?;
         self.activate_declared_roots_in_tx(&mut tx, &input, now)
+            .await?;
+        self.scheduler_node_limits()
+            .set_node_limit_in_tx(&mut tx, input.node_id, input.max_parallel_jobs, now)
             .await?;
         self.complete_remote_ok_in_tx(
             &mut tx,
@@ -661,6 +665,15 @@ fn validate_root_proofs(proofs: &[super::RemoteStorageRootProof]) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn validate_max_parallel_jobs(max_parallel_jobs: u32) -> Result<(), VoomError> {
+    if (1..=MAX_PARALLEL).contains(&max_parallel_jobs) {
+        return Ok(());
+    }
+    Err(VoomError::Config(format!(
+        "activation max_parallel_jobs must be 1..={MAX_PARALLEL}; got {max_parallel_jobs}"
+    )))
 }
 
 fn validate_manifest(workers: &[RemoteWorkerDeclaration]) -> Result<(), VoomError> {

@@ -72,6 +72,28 @@ async fn activation_forwards_the_configured_accelerator_descriptor() {
     );
 }
 
+// At one job the field stays off the wire, so an agent that never raised the
+// limit still activates against a control plane that would reject it.
+#[tokio::test]
+async fn activation_sends_the_job_limit_only_when_it_is_raised() {
+    for (limit, sent) in [(1, None), (3, Some(3))] {
+        let control = Arc::new(FakeControlPlane::default());
+        let mut config = loaded_config();
+        config.config.max_parallel_jobs = limit;
+        let runtime = AgentRuntime::with_client(config, control.clone());
+
+        runtime.activate(incarnation()).await.unwrap();
+
+        let bodies = control.activation_bodies.lock().await;
+        assert_eq!(
+            bodies[0]
+                .get("max_parallel_jobs")
+                .and_then(serde_json::Value::as_u64),
+            sent
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn node_heartbeat_continues_during_delayed_child_startup() {
     let control = Arc::new(FakeControlPlane::default());

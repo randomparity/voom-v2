@@ -95,6 +95,7 @@ async fn scan_wait_reports_terminal_outcome() {
     let incarnation: NodeIncarnationId = DRIVER_INCARNATION.parse().unwrap();
     cp.remote_activate(RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id: registered.node.id,
         token: registered.token.clone(),
         idempotency_key: "scan-envelope-driver-activate".to_owned(),

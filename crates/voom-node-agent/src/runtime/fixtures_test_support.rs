@@ -309,6 +309,7 @@ pub(super) fn loaded_config_with_worker(worker: WorkerConfig) -> LoadedAgentConf
                 name: "VOOM_NODE_TOKEN".to_owned(),
             },
             probe_hash_reuse: false,
+            max_parallel_jobs: 1,
             workers: vec![worker],
         },
         node_token: SecretString::from("node-secret"),
