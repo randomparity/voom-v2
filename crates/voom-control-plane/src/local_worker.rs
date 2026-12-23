@@ -1283,10 +1283,16 @@ fn linux_process_start_ticks(pid: u32) -> Result<u64, VoomError> {
     })
 }
 
+/// Reading `/proc/<pid>` fails with `ESRCH`, not a missing file, when the process
+/// exits after the file was opened.
+fn process_exited(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 fn linux_process_start_ticks_if_present(pid: u32) -> Result<Option<u64>, VoomError> {
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if process_exited(&error) => return Ok(None),
         Err(error) => {
             return Err(VoomError::WorkerCrash(format!(
                 "reading process identity for PID {pid}: {error}"
@@ -1385,7 +1391,7 @@ fn process_group_has_members(process_group_id: u32) -> Result<bool, VoomError> {
 fn process_group_for_pid(pid: u32) -> Result<Option<u32>, VoomError> {
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if process_exited(&error) => return Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
         Err(error) => {
             return Err(VoomError::WorkerCrash(format!(
