@@ -314,7 +314,7 @@ impl RunLoopState {
     fn first_fatal_error(&mut self, source: VoomError) -> VoomError {
         match self.take_fatal_error() {
             Some(first) => {
-                log_unreported_failure(&first, &source);
+                log_dropped_failure(&first, &source);
                 first
             }
             None => source,
@@ -324,11 +324,23 @@ impl RunLoopState {
     fn record_ticket_failure(&mut self, mode: RunFailureMode, source: VoomError) {
         match mode {
             RunFailureMode::AbortJob => self.record_fatal_error(source),
-            RunFailureMode::ContinueIndependent => {
-                if self.isolated_error.is_none() {
-                    self.isolated_error = Some(source);
-                }
-            }
+            RunFailureMode::ContinueIndependent => self.record_isolated_error(source),
+        }
+    }
+
+    /// Keep the first isolated ticket failure, as for fatal errors.
+    fn record_isolated_error(&mut self, source: VoomError) {
+        match &self.isolated_error {
+            Some(first) => log_dropped_failure(first, &source),
+            None => self.isolated_error = Some(source),
+        }
+    }
+
+    /// Log failures still recorded when the run reports `reported` instead.
+    fn log_leftover_failures(&mut self, reported: &VoomError) {
+        let leftovers = [self.take_fatal_error(), self.take_isolated_error()];
+        for dropped in leftovers.iter().flatten() {
+            log_dropped_failure(reported, dropped);
         }
     }
 
@@ -471,7 +483,7 @@ impl RunLoopState {
         // A failure of the drain itself outranks the ticket failure that started it.
         let source = match self.take_fatal_error() {
             Some(drain_error) => {
-                log_unreported_failure(&drain_error, &source);
+                log_dropped_failure(&drain_error, &source);
                 drain_error
             }
             None => source,
@@ -564,8 +576,8 @@ impl RunLoopState {
 }
 
 /// A run reports one error; the others stay visible in the log.
-fn log_unreported_failure(reported: &VoomError, unreported: &VoomError) {
-    tracing::warn!(%reported, %unreported, "workflow failure not reported by the run");
+fn log_dropped_failure(kept: &VoomError, dropped: &VoomError) {
+    tracing::warn!(%kept, %dropped, "workflow run dropped a failure in favour of another");
 }
 
 fn joined_task_id(joined: &Result<(Id, DispatchOutcome), tokio::task::JoinError>) -> Id {
@@ -1298,20 +1310,20 @@ impl WorkflowExecutor {
         invocation: &RunInvocation<'_>,
         mut error: WorkflowRunError,
     ) -> WorkflowRunError {
-        if !state.dispatch_started {
-            return error;
-        }
-        match self
-            .settle_node_local_completions(state, invocation, SettlementMode::CountOnly)
-            .await
-        {
-            Ok(_) => error.summary = state.summary.clone(),
-            Err(settle_error) => {
-                error.source =
-                    settlement_failure_source(invocation.job_id, error.source, &settle_error);
-                error.disposition = WorkflowFailureDisposition::Fatal;
+        if state.dispatch_started {
+            match self
+                .settle_node_local_completions(state, invocation, SettlementMode::CountOnly)
+                .await
+            {
+                Ok(_) => error.summary = state.summary.clone(),
+                Err(settle_error) => {
+                    error.source =
+                        settlement_failure_source(invocation.job_id, error.source, &settle_error);
+                    error.disposition = WorkflowFailureDisposition::Fatal;
+                }
             }
         }
+        state.log_leftover_failures(&error.source);
         error
     }
 

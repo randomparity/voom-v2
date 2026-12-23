@@ -956,7 +956,7 @@ fn node_local_failure(
     }
 }
 
-fn record_terminal_dispatch_failure(
+pub(super) fn record_terminal_dispatch_failure(
     state: &mut RunLoopState,
     source: VoomError,
     failure_mode: RunFailureMode,
@@ -964,8 +964,8 @@ fn record_terminal_dispatch_failure(
 ) {
     if lifecycle_fatal || failure_mode == RunFailureMode::AbortJob {
         state.record_fatal_error(source);
-    } else if state.isolated_error.is_none() {
-        state.isolated_error = Some(source);
+    } else {
+        state.record_isolated_error(source);
     }
 }
 

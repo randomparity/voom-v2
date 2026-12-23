@@ -953,62 +953,6 @@ async fn placement_failure_rolls_back_the_address_repoint() {
     );
 }
 
-#[derive(Clone, Default)]
-struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-struct LogWriter(LogBuffer);
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        (self.0.0)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogBuffer {
-    type Writer = LogWriter;
-
-    fn make_writer(&'writer self) -> Self::Writer {
-        LogWriter(self.clone())
-    }
-}
-
-impl LogBuffer {
-    /// Installs this buffer as the current thread's subscriber.
-    ///
-    /// tracing-core caches each callsite's interest process-wide. While exactly one dispatcher
-    /// is registered, it computes that interest from the default subscriber of whichever thread
-    /// first reaches the callsite, so a parallel test without a subscriber can cache the warning
-    /// as never-enabled and starve this capture (#609). The returned peer dispatcher keeps a
-    /// second dispatcher live so registration consults every dispatcher, this capture included.
-    fn capture(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
-        let interest_peer = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(self.clone())
-            .finish();
-        (tracing::subscriber::set_default(subscriber), interest_peer)
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        )
-        .unwrap()
-    }
-}
-
 /// Run `promote_terminal_artifacts` over `artifact` with one working dir
 /// (`<tmp>/working`) paired to `<tmp>/output`, returning the warnings logged.
 async fn promote_scoped(
@@ -1023,7 +967,7 @@ async fn promote_scoped(
             output_dir: tmp.join("output"),
         }],
     };
-    let logs = LogBuffer::default();
+    let logs = crate::log_capture::LogBuffer::default();
     let _capture = logs.capture();
     let result = cp
         .promote_terminal_artifacts(&plan, &[artifact.location_id], tmp, None)
