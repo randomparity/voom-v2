@@ -200,18 +200,21 @@ probe_hash_reuse = true
 ```
 
 With it on, each scan probe sends the owner hash's ctime and file key as a guard
-(ADR 0120). On btrfs and tmpfs roots the probe worker then compares size, mtime,
-ctime and file key before and after ffprobe instead of re-reading the file twice,
-and the scan evidence records `"hash_source": "reused"`. Any other filesystem,
-and every non-Linux host, re-reads as before. A guard difference records the file
-without identity, and the next scan re-observes it. A same-size edit in the same
-ctime tick, or a forged ctime, can leave probe facts that describe other bytes;
-the transform input's full hash still refuses to act on such a file. Turning the
+(ADR 0120). On native Linux btrfs, tmpfs, XFS and extent-mapped ext4 files, the probe
+worker compares size, mtime, ctime and file key before and after ffprobe. Matching
+facts avoid two full reads and scan evidence records `"hash_source": "reused"`.
+Ext2, ext3, ext4 files without a confirmed extent flag, unlisted filesystems and
+non-Linux hosts use both full reads. The ext4 and XFS admission evidence covers two
+kernels and one default format per filesystem. [ADR 0145](../adr/0145-ext4-xfs-probe-hash-reuse.md)
+
+A guard difference records the file without identity. The next scan re-observes it.
+A same-size edit in the same ctime tick, or a forged ctime, can leave probe facts describing
+other bytes. The transform input's full hash still refuses to act on such a file. Turning the
 setting off and restarting the agent is the rollback.
 
 **Rollout status.** The #794 rollout gates G1–G9 pass on their stated criteria (G5's ext4
 arm used a FUSE stand-in), so enabling the setting is now the operator's decision. With reuse
-on, a full local pass took 224 s instead of 673 s, at 1.00× physical reads. See the
+on, the earlier btrfs local pass took 224 s instead of 673 s, at 1.00× physical reads. See the
 [rollout report](../media-evidence-rollout-report.md) for the per-gate evidence and the
 transcode defects found on the canary
 ([#832](https://github.com/randomparity/voom-v2/issues/832),
@@ -222,11 +225,11 @@ Then roll it out in this order:
 1. Upgrade the control plane, every node agent and every bundled worker to the same
    release with the setting off (protocol 6 is a flag day; see
    [release process](../release-process.md)).
-2. Turn it on for one owner node whose roots are btrfs or tmpfs. Restart that agent, then
-   scan one root. `scan_observations.evidence_json` should show `"hash_source": "reused"`
-   on its rows, and scans of other filesystems should show no hash source.
-3. Widen to the remaining btrfs and tmpfs owners. Rows on other filesystems keep
-   recomputing; the setting has no effect there.
+2. Turn it on for one owner node with eligible files. Restart that agent and scan a root.
+   On ext4, `lsattr <file>` shows `e` for a file that uses extents.
+   For an eligible, unchanged file, check `scan_observations.evidence_json` for
+   `"hash_source": "reused"`. Recomputed rows omit the hash source.
+3. Widen to the remaining owners whose files you want to probe with guarded reuse.
 4. To roll back, turn it off and restart the agent. The next scan writes recomputed
    rows. Rows that already say `reused` stay valid evidence. Once they exist, a binary
    downgrade below protocol 6 is unsupported (ADR 0120 contract 9).
