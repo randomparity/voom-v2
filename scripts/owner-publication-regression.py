@@ -161,7 +161,11 @@ def main():
         assert_no_worker_outputs()
         outputs = [path for path in (run / "output").rglob("*") if path.is_file()]
         assert len(outputs) == 1, "only the good file is delivered"
-        command(stack, "resume", arguments + ["--resume-job-id", failed["data"]["summary"]["job_id"]])
+        # A resume does not retry the failed file, so it must report the failure again.
+        resumed = command(stack, "resume", arguments + ["--resume-job-id", failed["data"]["summary"]["job_id"]], expect_error=True)
+        assert resumed["error"]["code"] == failed["error"]["code"], resumed["error"]
+        assert "libx265" in resumed["error"]["message"], "the resume must keep the FFmpeg message"
+        assert resumed["data"]["summary"]["job_id"] != failed["data"]["summary"]["job_id"], "a resume opens a new job"
         assert_no_worker_outputs()
         assert all(row["state"] == "committed" for row in state()["artifact_commit_records"])
 

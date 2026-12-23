@@ -516,6 +516,11 @@ impl ControlPlane {
                 seed_file_phases,
                 ..
             } = inputs;
+            if let Some(source) = self.blocked_file_error(&seed_file_phases).await? {
+                return self
+                    .finish_sliding_failure(job_id, None, Vec::new(), seed_file_phases, source)
+                    .await;
+            }
             return Ok(self
                 .finalize_zero_phase_run(job_id, seed_file_phases)
                 .await?);

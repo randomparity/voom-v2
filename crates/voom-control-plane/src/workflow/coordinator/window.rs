@@ -34,6 +34,14 @@ struct FileWindowRefill<'a> {
     admission_gate: &'a FileAdmissionGate,
 }
 
+fn first_failure(errors: [Option<VoomError>; 3]) -> Option<VoomError> {
+    let mut failure = None;
+    for source in errors.into_iter().flatten() {
+        keep_first_failure(&mut failure, source);
+    }
+    failure
+}
+
 fn prepare_file_window_queues(
     inputs: &mut PhaseLoopInputs,
 ) -> (
@@ -138,12 +146,9 @@ impl ControlPlane {
             .await?;
         let last_run = Some(job_run);
         let (phases, file_phases) = self.persist_sliding_phase_summaries(&inputs).await?;
-        let mut failure = None;
-        for source in [pipeline_error, supervisor_error, continued_error]
-            .into_iter()
-            .flatten()
-        {
-            keep_first_failure(&mut failure, source);
+        let mut failure = first_failure([pipeline_error, supervisor_error, continued_error]);
+        if failure.is_none() {
+            failure = self.blocked_file_error(&file_phases).await?;
         }
         if let Some(source) = failure {
             return self
@@ -388,7 +393,7 @@ impl ControlPlane {
         Ok(observations)
     }
 
-    async fn finish_sliding_failure(
+    pub(super) async fn finish_sliding_failure(
         &self,
         job_id: JobId,
         last_run: Option<&crate::workflow::WorkflowRunSummary>,
