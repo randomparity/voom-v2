@@ -639,8 +639,12 @@ wrote are removed separately; see "Worker output in staging" below.
   reason, with the FFmpeg message, stays in the database. Empty folders stay. If a file
   cannot be removed, the run continues and the node agent logs `worker_output_kept`. Not
   removed:
-  - the output of a commit that did not finish, because recovery may need it;
+  - the output of a step whose completion was rejected or interrupted, or whose lease was
+    lost, because an unfinished commit may need it;
   - what a node agent was working on when it was killed or crashed.
+
+  A retry of a video or remux step replaces its file; otherwise it stays. The file window does not
+  limit these files, nor the results of failed files described above.
 - **Add-only.** Promotion never overwrites. Source files are never modified. If a
   destination in `--output-dir` already exists, the run fails rather than
   overwrite.
@@ -764,9 +768,8 @@ apply as after a cancellation:
 A resume opens a new job with its own tickets. The failed job's leftover tickets
 stay under that job.
 
-A node agent that was killed or crashed can also leave worker output in staging, outside
-`.committed/`, in `workflow-<job_id>-…` and `operation-…` folders. You can delete these
-folders by hand once no job is open, no node agent is working, and
+Worker output that VOOM kept (see "Worker output in staging") is outside `.committed/`, in
+`workflow-<job_id>-…` and `operation-…` folders. You can delete these folders by hand once no job is open, no node agent is working, and
 `voom artifact list --state <STATE>` shows nothing for `staged`, `verified` and
 `recovery_required`: an unfinished commit still needs its file. Do not delete `.committed/`: it holds results that a resume uses.
 

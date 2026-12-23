@@ -219,9 +219,10 @@ pub(crate) async fn media_outcome(
 
 /// Remove what a worker wrote to staging for one media mutation (ADR 0163).
 ///
-/// The caller must know that no unfinished commit names these files. Only the
-/// four staged-output operations are covered: the destination of `back_up_file`
-/// is the backup itself. A file that cannot be removed is logged and kept.
+/// The caller must know that no unfinished commit names these files. Only
+/// workflow steps carry these four operations in a media envelope, and only
+/// they are committed. The destination of `back_up_file` is the backup itself.
+/// A file that cannot be removed is logged and kept.
 pub(crate) async fn remove_worker_outputs(
     dispatch: &LeaseDispatch,
     storage_roots: &HashMap<u64, PathBuf>,

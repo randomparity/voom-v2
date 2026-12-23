@@ -974,3 +974,17 @@ async fn a_shutdown_finishes_the_journaled_drive_and_starts_no_more() {
     );
     assert_eq!(tokio::fs::read(f.target_path()).await.unwrap(), bytes);
 }
+
+#[test]
+fn every_new_directory_level_is_found_and_no_existing_one() {
+    let root = TempDir::new().unwrap();
+    let family = root.path().join(".committed/remux");
+    assert_eq!(
+        missing_directories(&family),
+        [family.clone(), root.path().join(".committed")]
+    );
+    std::fs::create_dir(root.path().join(".committed")).unwrap();
+    assert_eq!(missing_directories(&family), std::slice::from_ref(&family));
+    std::fs::create_dir(&family).unwrap();
+    assert!(missing_directories(&family).is_empty());
+}

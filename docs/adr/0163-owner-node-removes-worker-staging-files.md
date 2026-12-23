@@ -8,7 +8,7 @@ Accepted (2026-12-23).
 
 A worker writes its output into the staging root. The owner node commits it by copying it to a
 second name, so the worker's original stays behind. Nothing removed it, nor the partial output of
-a failed step (#1227). In a 48-file trial staging held 82 such files, about 76 GB.
+a failed step (#1227). In a 48-file trial staging held 71 GB, with 82 such files.
 
 ADR 0050 gives media bytes to the node that owns the storage, so the control plane cannot remove
 them. The node agent resolves the paths and holds the lease of each step. The control plane
@@ -27,11 +27,17 @@ answers a workflow step's completion only after the commit of every output is re
 
 ## Consequences
 
-- Staging holds two copies of an output only while its commit runs.
+- Staging holds two copies of a step's output only while its commit runs, unless the original is
+  kept by item 3. A kept file stays until a retry of the same job plans the same path, or until the
+  operator removes it.
+- A later step must read the committed copy, never the staged original. A backup expanded from a
+  transform reads the original; no policy produces that expansion.
+- The original may now be the only other copy, so a commit also flushes the folders it creates, and
+  a matching target that was already there.
 - The partial output of a failed step is no longer there to inspect. The failure reason, with the
   FFmpeg message, stays in the database.
 - A crash of the node agent between the recorded commit and the removal leaves the original behind.
-  Nothing removes it later.
+  The same rule applies to it.
 - After a power loss the database can lose its last commits. If one of them is a commit whose
   original was just removed, that step needs recovery although its committed copy is correct.
 
