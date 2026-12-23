@@ -727,9 +727,9 @@ If the job is still open and nothing is running it, cancel it with
 
 ### Before you share output
 
-Failure reasons, logs, reports and database copies can contain file paths from your
-machines. A path often shows a media title, a user name or a share name. VOOM shortens
-long reasons but does not remove paths from them
+Failure reasons, command output, logs, reports and database copies can contain file paths
+from your machines. A path often shows a media title, a user name or a share name. VOOM
+may shorten a long reason but never removes paths from it
 ([ADR 0161](../adr/0161-local-paths-in-failure-reasons.md)).
 
 Before you post any of this outside your installation, for example in a bug report:

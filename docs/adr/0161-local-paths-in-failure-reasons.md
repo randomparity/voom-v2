@@ -7,10 +7,10 @@ Accepted (2026-12-22).
 ## Context
 
 A worker's failure reason can name a path on the node that ran it, and with it a media title, a
-user name or a mount name. ADR 0128 limits the length of the text but does not remove anything
-from it. The reason is stored with the failed ticket and copied into CLI errors, logs, durable
-events and the failure issue VOOM opens in its own database. Nothing said whether that was
-intended (#1190).
+user name or a mount name. ADR 0128 limits the length of some worker diagnostics; nothing removes
+paths. The reason is stored in the ticket's failure event and, for a terminal failure, in the
+failure issue VOOM opens in its own database. It is copied into CLI errors and logs. Nothing said
+whether that was intended (#1190).
 
 ## Decision
 
