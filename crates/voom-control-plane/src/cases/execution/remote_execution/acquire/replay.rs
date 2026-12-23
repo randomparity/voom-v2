@@ -8,10 +8,7 @@ use crate::cases::execution::remote_execution::{
     RemoteAcquireInput, RemoteAcquireOutcome, RemoteLeaseDispatch, ReplayRoute,
     decode_acquire_replay,
 };
-use crate::video_hardware::{
-    assign_owner_node_hardware, candidate_accelerator_descriptor, device_assignment,
-    owner_node_requirement, requires_accelerator,
-};
+use crate::video_hardware::assign_owner_node_hardware;
 use voom_core::{VoomError, WorkerId, owner_access_evidence::OwnerAccessEvidence};
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::execution::scheduler_decisions::{
@@ -268,16 +265,11 @@ impl ControlPlane {
         // comparison. This does not re-run matching: a later change to the matching
         // rules must not invalidate a stored response (ADR 0159).
         let mut expected_payload = ticket.payload;
-        let requirement = owner_node_requirement(&ticket.kind, &expected_payload);
-        if requires_accelerator(requirement.as_ref()) {
-            let device = plane.transcode_device_in_tx(tx, dispatch.worker_id).await?;
-            let descriptor = candidate_accelerator_descriptor(&device)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    Self::replay_mismatch("the leasing worker declares no readable device")
-                })?;
-            assign_owner_node_hardware(&mut expected_payload, &device_assignment(&descriptor))?;
+        if let Some(assignment) = plane
+            .dispatched_assignment_in_tx(tx, dispatch.worker_id, &ticket.kind, &expected_payload)
+            .await?
+        {
+            assign_owner_node_hardware(&mut expected_payload, &assignment)?;
         }
         if expected_payload != dispatch.dispatch_payload {
             return Err(Self::replay_mismatch(
