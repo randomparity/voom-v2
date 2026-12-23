@@ -549,6 +549,7 @@ impl WorkflowExecutor {
         match outcome.terminal {
             DispatchTerminal::Success => {
                 state.summary.record_success(identity.operation);
+                state.node_local_settled.insert(identity.ticket_id);
                 if let Err(source) = self
                     .expand_successful_ticket(
                         invocation.plan,
@@ -641,6 +642,7 @@ impl WorkflowExecutor {
             return;
         };
         if ticket.state == TicketState::Failed {
+            state.node_local_settled.insert(identity.ticket_id);
             record_terminal_dispatch_failure(
                 state,
                 source,

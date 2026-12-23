@@ -5744,3 +5744,77 @@ async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit()
         }
     }
 }
+
+/// Settlement re-reads every finished media ticket, including the ones this run
+/// dispatched itself, so it must skip those already counted (#1174).
+#[tokio::test]
+async fn media_ticket_dispatched_by_the_control_plane_is_counted_once() {
+    for (behavior, failure_mode) in [
+        (FakeBehavior::Success, super::RunFailureMode::AbortJob),
+        (FakeBehavior::Crash, super::RunFailureMode::AbortJob),
+        (
+            FakeBehavior::Crash,
+            super::RunFailureMode::ContinueIndependent,
+        ),
+    ] {
+        let mut fixture = ExecutorFixture::without_workers(0).await;
+        fixture
+            .register_worker("probe-worker", OperationKind::ProbeFile, 1, behavior)
+            .await;
+        let job_id = fixture.open_workflow_job().await;
+        // Without a `media_dispatch` envelope the ticket is not held for an owner node.
+        let payload = WorkflowTicketPayload::new_for_test(
+            &format!("workflow-{}-probe-once", job_id.0),
+            "probe-plan",
+            "probe-0",
+            "root",
+            OperationKind::ProbeFile,
+            json!({"operation": "probe_file", "path": "/library/root.mkv"}),
+        );
+        let ticket = fixture
+            .cp
+            .create_ticket(NewTicket {
+                job_id: Some(job_id),
+                kind: workflow_ticket_op(OperationKind::ProbeFile),
+                priority: 0,
+                payload: payload.to_ticket_payload().unwrap(),
+                max_attempts: 1,
+                created_at: T0,
+            })
+            .await
+            .unwrap();
+        fixture
+            .cp
+            .mark_ready_if_unblocked(ticket.id, T0)
+            .await
+            .unwrap();
+
+        let result = run_invocation(
+            &fixture,
+            WorkflowExecutorOptions::for_tests(),
+            job_id,
+            "probe-once",
+            independent_hash_plan(0),
+            failure_mode,
+        )
+        .await;
+
+        let (summary, succeeded) = match result {
+            Ok(summary) => (summary, 1),
+            Err(error) => {
+                assert_eq!(error.source.error_code(), ErrorCode::WorkerCrash);
+                assert!(
+                    !error.source.to_string().contains("node-locally dispatched"),
+                    "{}",
+                    error.source
+                );
+                (error.summary, 0)
+            }
+        };
+        assert_eq!(succeeded == 1, matches!(behavior, FakeBehavior::Success));
+        let probe = &summary.per_operation[&OperationKind::ProbeFile];
+        assert_eq!(probe.dispatch_count, 1);
+        assert_eq!(probe.success_count, succeeded);
+        assert_eq!(probe.failure_count, 1 - succeeded);
+    }
+}

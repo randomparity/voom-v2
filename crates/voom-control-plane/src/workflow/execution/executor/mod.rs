@@ -227,7 +227,8 @@ struct RunLoopState {
     /// remote completion. The executor owns no lease for these; it polls their
     /// durable states and runs expansion/failure handling as they settle.
     node_local_outstanding: HashMap<TicketId, OperationKind>,
-    /// Media tickets whose settlement has already been folded into the run.
+    /// Tickets already folded into the run, whether settled here or dispatched by
+    /// this executor, so a later pass does not count them again.
     /// Settlement is driven off durable state, not just the outstanding map:
     /// an agent can complete a ticket between observation windows — before it
     /// was ever seen `ready` — and its expansion children must still run.
