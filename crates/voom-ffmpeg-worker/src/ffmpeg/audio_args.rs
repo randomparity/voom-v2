@@ -56,7 +56,7 @@ fn resolve_lossless_audio(
     request: &TranscodeAudioRequest,
 ) -> Result<voom_worker_protocol::ResolvedLosslessAudioSettings, FfmpegError> {
     if request.audio.profile != voom_worker_protocol::AUDIO_PROFILE_DEFAULT {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "lossless audio requires the default profile".to_owned(),
         ));
     }
@@ -73,7 +73,7 @@ fn resolve_lossless_audio(
             .bits_per_sample
             .is_some_and(|requested| requested != bits)
         {
-            return Err(FfmpegError::OutputFactsMismatch(
+            return Err(FfmpegError::RequestRejected(
                 "PCM precision settings must match the canonical target codec".to_owned(),
             ));
         }
@@ -81,9 +81,9 @@ fn resolve_lossless_audio(
     }
     let mut resolved = settings
         .resolve(&facts)
-        .map_err(|error| FfmpegError::OutputFactsMismatch(error.to_string()))?;
+        .map_err(|error| FfmpegError::RequestRejected(error.to_string()))?;
     if request.audio.target_codec == "flac" && resolved.sample_rate > 655_350 {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "FLAC supports sample rates up to 655350 Hz".to_owned(),
         ));
     }
@@ -93,7 +93,7 @@ fn resolve_lossless_audio(
             Some(2) => (2, "stereo"),
             Some(6) => (6, "5.1"),
             _ => {
-                return Err(FfmpegError::OutputFactsMismatch(
+                return Err(FfmpegError::RequestRejected(
                     "lossless synthesis supports only mono/1, stereo/2 or 5.1/6 target channels"
                         .to_owned(),
                 ));
@@ -105,7 +105,7 @@ fn resolve_lossless_audio(
     if request.audio.target_codec == "alac"
         && !matches!(resolved.channel_layout.as_str(), "mono" | "stereo" | "5.1")
     {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "ALAC requires mono/1, stereo/2 or 5.1/6 output layout; use explicit synthesis to downmix other supported source layouts".to_owned(),
         ));
     }
@@ -153,7 +153,7 @@ pub(super) fn append_audio_encoding(
             &request.audio.profile,
         )
         .ok_or_else(|| {
-            FfmpegError::OutputFactsMismatch(format!(
+            FfmpegError::RequestRejected(format!(
                 "no audio bitrate defined for codec `{}` profile `{}`",
                 request.audio.target_codec, request.audio.profile,
             ))
@@ -213,7 +213,7 @@ pub(super) fn validate_eac3_source_facts(
             )
         })
     {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             concat!(
                 "E-AC-3 transcode cannot preserve this source channel layout; ",
                 "choose a preserving codec or explicit synthesize audio ",
@@ -237,7 +237,7 @@ pub(super) fn validate_ac3_source_facts(
                     && source.channel_layout.as_deref() == Some("7.1")))
         })
     {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "AC-3 requires known mono/1, stereo/2 or 5.1/6 source facts; 7.1/8 requires explicit synthesis for downmix".to_owned(),
         ));
     }
@@ -269,7 +269,7 @@ pub(crate) fn audio_encoder(codec: &str) -> Result<&'static str, FfmpegError> {
         "alac" => Ok("alac"),
         "pcm_s16le" => Ok("pcm_s16le"),
         "pcm_s24le" => Ok("pcm_s24le"),
-        other => Err(FfmpegError::OutputFactsMismatch(format!(
+        other => Err(FfmpegError::RequestRejected(format!(
             "unsupported audio codec: {other}"
         ))),
     }
@@ -279,7 +279,7 @@ pub(super) fn audio_container_format(container: &str) -> Result<&'static str, Ff
     match container {
         "mkv" => Ok("matroska"),
         "ogg" => Ok("ogg"),
-        other => Err(FfmpegError::OutputFactsMismatch(format!(
+        other => Err(FfmpegError::RequestRejected(format!(
             "unsupported audio container: {other}"
         ))),
     }

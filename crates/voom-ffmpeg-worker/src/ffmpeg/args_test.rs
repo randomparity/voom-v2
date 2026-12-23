@@ -77,7 +77,7 @@ fn video_codec_args_unknown_encoder_is_error() {
     let mut profile = TranscodeVideoProfile::default_hevc();
     profile.encoder = "libx264".to_owned();
     let err = video_codec_args(&profile, false).unwrap_err();
-    assert!(matches!(err, FfmpegError::OutputFactsMismatch(_)));
+    assert!(matches!(err, FfmpegError::RequestRejected(_)));
 }
 
 #[test]
@@ -108,13 +108,13 @@ fn container_args_mp4_av1_tags_av01() {
 #[test]
 fn container_args_mp4_unsupported_codec_is_error() {
     let err = container_args("mp4", "vp9").unwrap_err();
-    assert!(matches!(err, FfmpegError::OutputFactsMismatch(_)));
+    assert!(matches!(err, FfmpegError::RequestRejected(_)));
 }
 
 #[test]
 fn container_args_unsupported_container_is_error() {
     let err = container_args("webm", "hevc").unwrap_err();
-    assert!(matches!(err, FfmpegError::OutputFactsMismatch(_)));
+    assert!(matches!(err, FfmpegError::RequestRejected(_)));
 }
 
 #[test]

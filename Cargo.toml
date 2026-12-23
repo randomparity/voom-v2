@@ -63,7 +63,7 @@ hex = "0.4.3"
 insta = "1.48.0"
 rand = { version = "0.9.4", default-features = false, features = ["os_rng", "std", "std_rng"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["pem", "ring"] }
-# Safe fstatfs for the ffprobe worker's ADR 0120 reuse list (unsafe code is forbidden).
+# Safe fstatfs and inode flags for the ffprobe worker's reuse rule, ADRs 0120 and 0145 (unsafe code is forbidden).
 rustix = { version = "1.1.4", default-features = false, features = ["fs", "std"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 same-file = "=1.0.6"

@@ -437,7 +437,7 @@ fn selected_tracks<'a>(
             mapping
                 .track_for_provider_index(stream.provider_stream_index)
                 .ok_or_else(|| {
-                    MkvtoolnixError::ConfigInvalid(format!(
+                    MkvtoolnixError::OutputFactsMismatch(format!(
                         "missing mkvmerge track id for provider stream index {}",
                         stream.provider_stream_index
                     ))
@@ -493,7 +493,7 @@ fn extend_default_flags(
         let id = mapping
             .mkvmerge_track_id_for_provider_index(stream.provider_stream_index)
             .ok_or_else(|| {
-                MkvtoolnixError::ConfigInvalid(format!(
+                MkvtoolnixError::OutputFactsMismatch(format!(
                     "missing mkvmerge track id for provider stream index {}",
                     stream.provider_stream_index
                 ))
@@ -506,7 +506,7 @@ fn extend_default_flags(
         let id = mapping
             .mkvmerge_track_id_for_provider_index(stream.provider_stream_index)
             .ok_or_else(|| {
-                MkvtoolnixError::ConfigInvalid(format!(
+                MkvtoolnixError::OutputFactsMismatch(format!(
                     "missing mkvmerge track id for provider stream index {}",
                     stream.provider_stream_index
                 ))
@@ -529,7 +529,7 @@ fn extend_forced_flags(
         let id = mapping
             .mkvmerge_track_id_for_provider_index(stream.provider_stream_index)
             .ok_or_else(|| {
-                MkvtoolnixError::ConfigInvalid(format!(
+                MkvtoolnixError::OutputFactsMismatch(format!(
                     "missing mkvmerge track id for provider stream index {}",
                     stream.provider_stream_index
                 ))
@@ -542,7 +542,7 @@ fn extend_forced_flags(
         let id = mapping
             .mkvmerge_track_id_for_provider_index(stream.provider_stream_index)
             .ok_or_else(|| {
-                MkvtoolnixError::ConfigInvalid(format!(
+                MkvtoolnixError::OutputFactsMismatch(format!(
                     "missing mkvmerge track id for provider stream index {}",
                     stream.provider_stream_index
                 ))
@@ -566,7 +566,7 @@ pub(crate) fn ordered_keep_streams<'a>(
             .track_for_provider_index(stream.provider_stream_index)
             .is_none()
         {
-            return Err(MkvtoolnixError::ConfigInvalid(format!(
+            return Err(MkvtoolnixError::OutputFactsMismatch(format!(
                 "missing mkvmerge track id for provider stream index {}",
                 stream.provider_stream_index
             )));
@@ -670,7 +670,7 @@ fn track_order(
         let track = mapping
             .track_for_provider_index(stream.provider_stream_index)
             .ok_or_else(|| {
-                MkvtoolnixError::ConfigInvalid(format!(
+                MkvtoolnixError::OutputFactsMismatch(format!(
                     "missing mkvmerge track id for provider stream index {}",
                     stream.provider_stream_index
                 ))

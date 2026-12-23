@@ -227,11 +227,16 @@ struct RunLoopState {
     /// remote completion. The executor owns no lease for these; it polls their
     /// durable states and runs expansion/failure handling as they settle.
     node_local_outstanding: HashMap<TicketId, OperationKind>,
-    /// Media tickets whose settlement has already been folded into the run.
+    /// Tickets already folded into the run, whether settled here or dispatched by
+    /// this executor, so a later pass does not count them again.
     /// Settlement is driven off durable state, not just the outstanding map:
     /// an agent can complete a ticket between observation windows — before it
     /// was ever seen `ready` — and its expansion children must still run.
     node_local_settled: HashSet<TicketId>,
+    /// Tickets whose latest dispatch by this executor has been joined and counted.
+    /// Such a ticket may still end later, when a lease the dispatch left open
+    /// expires; settlement then records that end without counting it again.
+    attempt_counted: HashSet<TicketId>,
 }
 
 struct RunInvocation<'a> {
@@ -293,6 +298,7 @@ impl RunLoopState {
             accelerator_history: HashMap::new(),
             node_local_outstanding: HashMap::new(),
             node_local_settled: HashSet::new(),
+            attempt_counted: HashSet::new(),
         }
     }
 
@@ -564,6 +570,7 @@ impl RunLoopState {
             return;
         };
         spawn::decrement_reservation(&mut self.reservations, identity.worker_id);
+        self.attempt_counted.insert(identity.ticket_id);
         executor
             .process_joined_dispatch(
                 joined.map(|(_, outcome)| outcome),

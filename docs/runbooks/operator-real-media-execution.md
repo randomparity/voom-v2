@@ -747,6 +747,20 @@ ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`
 If the job is still open and nothing is running it, cancel it with
 `voom job cancel --job-id <JOB_ID> --reason <REASON>`.
 
+### Before you share output
+
+Failure reasons, command output, logs, reports and database copies can contain file paths
+from your machines. A path often shows a media title, a user name or a share name. VOOM
+may shorten a long reason but never removes paths from it
+([ADR 0161](../adr/0161-local-paths-in-failure-reasons.md)).
+
+Before you post any of this outside your installation, for example in a bug report:
+
+- Replace paths, file names, media titles, user names, host names and addresses. Use the
+  same stand-in for the same value, such as `<file-1>`, so the text can still be followed.
+- Keep error codes, failure classes, version numbers and the error message itself.
+- Do not attach a database copy. It holds the paths and titles of the whole library.
+
 ## Output layout
 
 Outputs mirror the source tree. Each terminal artifact lands under

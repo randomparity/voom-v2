@@ -65,7 +65,7 @@ async fn output_path_escape_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -84,7 +84,7 @@ async fn dash_leading_input_path_is_config_invalid_not_unavailable() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[cfg(unix)]
@@ -101,7 +101,7 @@ async fn existing_video_output_symlink_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("already exists"));
 }
 
@@ -118,7 +118,7 @@ async fn unsupported_output_contract_is_rejected_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(!tokio::fs::try_exists(&request.output.path).await.unwrap());
 }
 
@@ -135,7 +135,7 @@ async fn unsupported_profile_contract_is_rejected_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     let message = err.to_string();
     assert!(
         message.contains("default-hevc") && message.contains("unknown encoder `libx264`"),
@@ -174,7 +174,7 @@ async fn unavailable_encoder_is_config_invalid_before_ffmpeg() {
 
     let err = handle_transcode_video(&request, &config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string().contains("libaom-av1") && err.to_string().contains("not available"),
         "unexpected error: {err}"
@@ -417,4 +417,29 @@ async fn multi_video_stream_source_is_rejected() {
         err.to_string().contains('2'),
         "error should name the video stream count: {err}"
     );
+}
+
+#[tokio::test]
+async fn a_size_cap_the_encoder_cannot_apply_is_config_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mkv");
+    tokio::fs::write(&input, b"input").await.unwrap();
+    let mut req = request(dir.path(), &input).await;
+    let mut profile = vaapi_copy_profile();
+    profile.copy_compatible = false;
+    profile.max_width = Some(640);
+    profile.max_height = Some(360);
+    req.profile = profile;
+    req.hardware_assignment = Some(VideoHardwareAssignment::vaapi(
+        vaapi_hardware_token("0000:f4:00.0"),
+        "0000:f4:00.0",
+    ));
+    let config =
+        config(dir.path()).with_vaapi_device(vaapi_binding(dir.path(), vec!["hevc".to_owned()]));
+
+    let err = handle_transcode_video(&req, &config).await.unwrap_err();
+
+    assert!(err.to_string().contains("caps output at 640x360"), "{err}");
+    assert_eq!(err.failure_class(), FailureClass::WorkerConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
