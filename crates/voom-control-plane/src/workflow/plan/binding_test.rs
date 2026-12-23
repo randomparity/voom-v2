@@ -574,7 +574,7 @@ use crate::workflow::plan::binding::media_dispatch::{
     render_media_dispatch_back_up_file, render_media_dispatch_extract_audio,
     render_media_dispatch_probe, render_media_dispatch_remux,
     render_media_dispatch_transcode_audio, render_media_dispatch_transcode_video,
-    render_media_dispatch_verify_artifact, resolve_destination_root,
+    render_media_dispatch_verify_artifact, resolve_destination_root, ticket_output_dir,
     transcode_audio_output_file_name, transcode_video_output_file_name,
 };
 use voom_core::{PROTOCOL_VERSION, ProviderRelativeLocator};
@@ -972,7 +972,16 @@ fn planned_output_locators_mirror_current_path_based_names_and_are_deterministic
         "v42/Movie.mkv"
     );
 
-    // Branch identity cannot smuggle absolute or traversing paths in.
+    // The ticket directory keeps workflow, node, and branch as separate levels.
+    let dir = ticket_output_dir("workflow-7-file-2-phase-0", "remux", "root");
+    assert_eq!(
+        planned_output_locator(&dir, "Movie.remux.mkv")
+            .unwrap()
+            .as_str(),
+        "workflow-7-file-2-phase-0/remux/root/Movie.remux.mkv"
+    );
+
+    // The directory cannot smuggle absolute or traversing paths in.
     assert!(planned_output_locator("", "x.mkv").is_err());
     assert!(planned_output_locator("..", "x.mkv").is_err());
 }

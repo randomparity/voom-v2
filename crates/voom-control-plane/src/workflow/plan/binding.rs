@@ -557,24 +557,34 @@ pub(crate) mod media_dispatch {
         })
     }
 
+    /// The directory one ticket writes its planned outputs into, relative to
+    /// its destination root: `<workflow-id>/<node-id>/<branch-id>`.
+    ///
+    /// The owner agent clears a planned path before writing it, so tickets that
+    /// can run at once must not share one. The workflow id names the job (and,
+    /// for policy runs, the file and phase), the node id the step, and the
+    /// branch id the expansion child. The locator is stored in the ticket
+    /// payload, so every attempt of one ticket reuses it.
+    pub(crate) fn ticket_output_dir(workflow_id: &str, node_id: &str, branch_id: &str) -> String {
+        format!("{workflow_id}/{node_id}/{branch_id}")
+    }
+
     /// Derive the deterministic provider-relative locator for one planned output.
     ///
-    /// Format: `<branch-id>/<file-name>`. The branch-scoped first component
-    /// mirrors today's path-based staging layout, which nests outputs under the
-    /// branch id (`render_default_transcode_video_payload`); `<file-name>` comes
-    /// from one of the `*_output_file_name` mirrors below so handle-shaped names
-    /// stay comparable with the paths workers write today across the flip.
+    /// Format: `<output-dir>/<file-name>`, with the directory from
+    /// [`ticket_output_dir`] and the name from one of the `*_output_file_name`
+    /// helpers below.
     ///
     /// # Errors
     ///
     /// Fails when the composed locator violates provider-relative-locator rules.
     pub(crate) fn planned_output_locator(
-        branch_id: &str,
+        output_dir: &str,
         file_name: &str,
     ) -> Result<ProviderRelativeLocator, BindingError> {
-        ProviderRelativeLocator::new(format!("{branch_id}/{file_name}")).map_err(|error| {
+        ProviderRelativeLocator::new(format!("{output_dir}/{file_name}")).map_err(|error| {
             BindingError::new(format!(
-                "planned output locator `{branch_id}/{file_name}` is not addressable: {error}"
+                "planned output locator `{output_dir}/{file_name}` is not addressable: {error}"
             ))
         })
     }
@@ -735,7 +745,7 @@ pub(crate) mod media_dispatch {
     /// Fails on an unusable source/destination pair or envelope serialization
     /// failure.
     pub(crate) fn render_media_dispatch_transcode_audio(
-        branch_id: &str,
+        output_dir: &str,
         source: &MediaDispatchSource,
         expected: AudioExpectedFacts,
         selection: TranscodeAudioSelection,
@@ -755,7 +765,7 @@ pub(crate) mod media_dispatch {
             output_container: TRANSCODE_AUDIO_CONTAINER.to_owned(),
             output: planned_output(
                 destination_root_id,
-                planned_output_locator(branch_id, &file_name)?,
+                planned_output_locator(output_dir, &file_name)?,
             ),
             selection,
             settings,
@@ -777,7 +787,7 @@ pub(crate) mod media_dispatch {
     ///
     /// Fails on an unusable source or any unaddressable derived locator.
     pub(crate) fn render_media_dispatch_extract_audio(
-        branch_id: &str,
+        output_dir: &str,
         source: &MediaDispatchSource,
         expected: AudioExpectedFacts,
         extractions: &[MediaExtractionRequest],
@@ -797,7 +807,7 @@ pub(crate) mod media_dispatch {
                 audio_codec: extraction.audio_codec.clone(),
                 output: planned_output(
                     destination_root_id,
-                    planned_output_locator(branch_id, &file_name)?,
+                    planned_output_locator(output_dir, &file_name)?,
                 ),
             });
         }
@@ -820,7 +830,7 @@ pub(crate) mod media_dispatch {
     ///
     /// Fails on an unusable source or any unaddressable derived locator.
     pub(crate) fn render_media_dispatch_transcode_video(
-        branch_id: &str,
+        output_dir: &str,
         source: &MediaDispatchSource,
         expected: TranscodeVideoExpectedFacts,
         destination_root_id: StorageRootId,
@@ -843,7 +853,7 @@ pub(crate) mod media_dispatch {
             output_video_codec: profile.target_codec.clone(),
             output: planned_output(
                 destination_root_id,
-                planned_output_locator(branch_id, &file_name)?,
+                planned_output_locator(output_dir, &file_name)?,
             ),
             profile,
             hardware_assignment,
@@ -857,7 +867,7 @@ pub(crate) mod media_dispatch {
     ///
     /// Fails on an unusable source or any unaddressable derived locator.
     pub(crate) fn render_media_dispatch_remux(
-        branch_id: &str,
+        output_dir: &str,
         source: &MediaDispatchSource,
         expected: RemuxExpectedFacts,
         selection: RemuxSelection,
@@ -872,7 +882,7 @@ pub(crate) mod media_dispatch {
             output_container: REMUX_CONTAINER_MKV.to_owned(),
             output: planned_output(
                 destination_root_id,
-                planned_output_locator(branch_id, &file_name)?,
+                planned_output_locator(output_dir, &file_name)?,
             ),
             selection,
         }))
@@ -903,16 +913,16 @@ pub(crate) mod media_dispatch {
 
     /// Render the nested `media_dispatch` object for a backup-file ticket
     /// whose source is a producing operation's recorded staged output (the
-    /// transform->backup chain). The destination mirrors the source locator's
-    /// own branch namespacing — `<branch-id>/<file-name>` under the resolved
-    /// backup root — because a staged output has no file-version identity yet,
-    /// so the `v<file-version-id>/` library layout cannot name it.
+    /// transform->backup chain). The destination is
+    /// `<output-dir>/<file-name>` under the resolved backup root, because a
+    /// staged output has no file-version identity yet, so the
+    /// `v<file-version-id>/` library layout cannot name it.
     ///
     /// # Errors
     ///
     /// Fails on an unusable source or any unaddressable derived locator.
     pub(crate) fn render_media_dispatch_back_up_staged_output(
-        branch_id: &str,
+        output_dir: &str,
         source: &MediaDispatchSource,
         destination_root_id: StorageRootId,
     ) -> Result<Value, BindingError> {
@@ -922,7 +932,7 @@ pub(crate) mod media_dispatch {
             source: source.address_ref(),
             destination: planned_output(
                 destination_root_id,
-                planned_output_locator(branch_id, &file_name)?,
+                planned_output_locator(output_dir, &file_name)?,
             ),
         }))
     }
