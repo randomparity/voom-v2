@@ -10,8 +10,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -19,7 +21,7 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True)
-    parser.add_argument("--mode", choices=("chain", "extract", "abort"), default="chain")
+    parser.add_argument("--mode", choices=("chain", "extract", "abort", "failure"), default="chain")
     parser.add_argument("--apply-delay-seconds", type=float, default=0)
     args = parser.parse_args()
     assert 0 <= args.apply_delay_seconds <= 15, "fixture delay must be bounded"
@@ -39,6 +41,12 @@ def main():
     if args.mode == "extract":
         encoder += ["-map", "0:v", "-map", "1:a", "-map", "1:a", "-metadata:s:a:1", "language=jpn"]
     subprocess.run(encoder + [str(source)], check=True)
+    if args.mode == "failure":
+        # A second source, large enough that its encoder can be stopped part way.
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=60",
+            "-c:v", "mpeg4", "-q:v", "3", str(run / "input" / "stopped.mp4"),
+        ], check=True)
     original = (source.stat().st_mtime_ns, hashlib.sha256(source.read_bytes()).hexdigest())
     policy = (repo / "crates/voom-control-plane/tests/fixtures/policies/reference-user.voom").read_text()
     # This fixture has no subtitle; retain every media mutation in the policy.
@@ -99,6 +107,19 @@ def main():
         assert completed.returncode == 0, (name, response)
         return response["data"]
 
+    def worker_outputs():
+        """Files in staging that are not committed copies."""
+        staging = run / "staging"
+        return sorted(str(path.relative_to(staging)) for path in staging.rglob("*")
+                      if path.is_file() and path.relative_to(staging).parts[0] != ".committed")
+
+    def assert_no_worker_outputs():
+        # The owner removes a file just after it reports the step, so allow a moment.
+        deadline = time.monotonic() + 5
+        while worker_outputs() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not worker_outputs(), f"worker output left in staging: {worker_outputs()}"
+
     def state():
         with sqlite3.connect(f"file:{run}/stack/voom.db?mode=ro", uri=True) as database:
             database.row_factory = sqlite3.Row
@@ -107,6 +128,42 @@ def main():
                     for table in ("tickets", "file_versions", "file_locations", "artifact_commit_records", "artifact_commit_intents", "workflow_file_phase_summaries",
                                   "media_snapshots", "artifact_verifications", "artifact_access_plans", "audio_extract_operations", "audio_extract_operation_outputs", "audio_extract_output_lineage",
                                   "audio_synthesis_operations", "audio_synthesis_companions", "audio_synthesis_stream_lineage")}
+
+    def stop_encoders(partial, finished):
+        """Kill each encoder of the second source once it has written output."""
+        while not finished.wait(0.05):
+            for name in worker_outputs():
+                path = run / "staging" / name
+                if "stopped" in path.name and path.suffix == ".mkv" and ".hevc" in path.name:
+                    try:
+                        size = path.stat().st_size
+                    except FileNotFoundError:
+                        continue
+                    if size and subprocess.run(["pkill", "-KILL", "-f", re.escape(str(path))]).returncode == 0:
+                        partial.append(size)
+
+    def check_failure(stack, arguments):
+        """One file succeeds and one fails part way; then the job is resumed."""
+        partial, finished = [], threading.Event()
+        stopper = threading.Thread(target=stop_encoders, args=(partial, finished))
+        stopper.start()
+        try:
+            failed = command(stack, "execute", arguments, expect_error=True)
+        finally:
+            finished.set()
+            stopper.join()
+        assert partial, "no encoder was stopped part way"
+        before = state()
+        bootstrap.private_json(run / "state-before-resume.json", before)
+        encodes = [ticket["state"] for ticket in before["tickets"] if ticket["kind"].endswith("transcode_video")]
+        assert sorted(encodes) == ["failed", "succeeded"], encodes
+        assert "libx265" in failed["error"]["message"], "the FFmpeg message must be kept"
+        assert_no_worker_outputs()
+        outputs = [path for path in (run / "output").rglob("*") if path.is_file()]
+        assert len(outputs) == 1, "only the good file is delivered"
+        command(stack, "resume", arguments + ["--resume-job-id", failed["data"]["summary"]["job_id"]])
+        assert_no_worker_outputs()
+        assert all(row["state"] == "committed" for row in state()["artifact_commit_records"])
 
     with CheckedBootstrap(configuration) as stack:
         root = next(root["root_id"] for root in stack.roots if root["role"] == "input")
@@ -128,7 +185,12 @@ def main():
             assert not any(row["state"] == "leased" for row in failed["tickets"])
             failed_tickets = {row["id"] for row in failed["tickets"] if row["state"] == "failed"}
             assert all(row["status"] == "rejected" for row in failed["artifact_access_plans"] if row["ticket_id"] in failed_tickets)
+            assert worker_outputs(), "a stopped publication must keep the worker output"
             bootstrap.private_json(run / "terminal-publication-failure.json", {"response": response, "state": failed})
+            assert original == (source.stat().st_mtime_ns, hashlib.sha256(source.read_bytes()).hexdigest())
+            return
+        if args.mode == "failure":
+            check_failure(stack, arguments)
             assert original == (source.stat().st_mtime_ns, hashlib.sha256(source.read_bytes()).hexdigest())
             return
         executed = command(stack, "execute", arguments)
@@ -183,6 +245,7 @@ def main():
         command(stack, "resume", arguments + ["--resume-job-id", executed["summary"]["job_id"]])
         after = state()
         bootstrap.private_json(run / "state-after-resume.json", after)
+        assert_no_worker_outputs()
         for table in before.keys() - {"workflow_file_phase_summaries"}:
             assert before[table] == after[table], f"resume repeated or changed {table}"
         # Public resume creates a new job and copies phase summaries. Those

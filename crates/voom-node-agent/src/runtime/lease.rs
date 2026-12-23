@@ -144,6 +144,11 @@ pub(super) async fn run_lease(
         changed = shutdown.changed() => shutdown_outcome(&changed, *shutdown.borrow()),
         Some(()) = lease_fence_rx.recv() => LeaseOutcome::Fenced,
     };
+    if matches!(&outcome, LeaseOutcome::Failure(..)) {
+        // No completion was sent, so no commit names the output. Remove it while
+        // the lease is still held: after the report a retry may use the same path.
+        crate::media::remove_worker_outputs(&lease.dispatch, &context.storage_roots).await;
+    }
     let settled = if matches!(&outcome, LeaseOutcome::Complete(_)) {
         tokio::select! {
             result = settle_lease(&context, &lease.dispatch, outcome) => result,
@@ -160,11 +165,17 @@ pub(super) async fn run_lease(
     } else {
         settle_lease(&context, &lease.dispatch, outcome).await
     };
-    if let Err(error) = settled {
-        let _ = context.fatal_tx.send(error);
-    }
     let _ = heartbeat_stop_tx.send(true);
     heartbeat.abort();
+    match settled {
+        Ok(Settlement::Completed) => {
+            crate::media::remove_worker_outputs(&lease.dispatch, &context.storage_roots).await;
+        }
+        Ok(Settlement::Ended) => {}
+        Err(error) => {
+            let _ = context.fatal_tx.send(error);
+        }
+    }
 }
 
 /// Routes one leased operation: `scan_library` drives the durable scan-session
@@ -355,11 +366,21 @@ pub(crate) enum LeaseOutcome {
     Fenced,
 }
 
+/// How the control plane answered a lease's terminal report.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Settlement {
+    /// It accepted the completion. For a workflow media mutation this answer is
+    /// sent only after the commit of every output is recorded.
+    Completed,
+    /// The lease ended any other way, or its result is unknown.
+    Ended,
+}
+
 pub(super) async fn settle_lease(
     context: &CoordinatorContext,
     dispatch: &LeaseDispatch,
     outcome: LeaseOutcome,
-) -> Result<(), RuntimeFatal> {
+) -> Result<Settlement, RuntimeFatal> {
     match outcome {
         LeaseOutcome::Complete(result) => {
             let request = RetryRequest::new(
@@ -373,7 +394,8 @@ pub(super) async fn settle_lease(
             )
             .map_err(RuntimeFatal::ControlPlane)?;
             match context.client.complete(dispatch.lease_id, &request).await {
-                Ok(_) | Err(VoomError::NotFound(_)) => Ok(()),
+                Ok(_) => Ok(Settlement::Completed),
+                Err(VoomError::NotFound(_)) => Ok(Settlement::Ended),
                 Err(VoomError::Conflict(message)) => {
                     settle_failure(
                         context,
@@ -398,7 +420,7 @@ pub(super) async fn settle_lease(
                 recovery_pending = true,
                 "lease fenced locally; remote recovery pending"
             );
-            Ok(())
+            Ok(Settlement::Ended)
         }
     }
 }
@@ -409,7 +431,7 @@ pub(super) async fn settle_failure(
     class: FailureClass,
     reason: String,
     evidence: JsonValue,
-) -> Result<(), RuntimeFatal> {
+) -> Result<Settlement, RuntimeFatal> {
     let request = RetryRequest::new(
         new_key("fail"),
         &FailRequest {
@@ -428,7 +450,7 @@ pub(super) async fn settle_failure(
         .await
         .map(|_| ());
     match result {
-        Ok(()) | Err(VoomError::Conflict(_) | VoomError::NotFound(_)) => Ok(()),
+        Ok(()) | Err(VoomError::Conflict(_) | VoomError::NotFound(_)) => Ok(Settlement::Ended),
         Err(error) => Err(classify_control_plane_error(error)),
     }
 }

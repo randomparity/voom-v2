@@ -552,7 +552,8 @@ async fn promote_staged_bytes(
     if let Some(existing) = try_observe_regular_file(target_path).await? {
         return Ok(if existing == *expected {
             // A prior attempt already promoted matching bytes: converge
-            // without rewriting.
+            // without rewriting. It may have stopped before its last flush.
+            fsync_installed(target_path).await?;
             Promotion::Applied(existing)
         } else {
             Promotion::Mismatched {
@@ -566,12 +567,16 @@ async fn promote_staged_bytes(
     if let Some(parent) = temp_path.parent() {
         // A fresh library root may not contain the target's directory yet;
         // creating it is idempotent and touches no file bytes.
+        let created = missing_directories(parent);
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
             VoomError::ArtifactUnavailable(format!(
                 "cannot prepare artifact directory {}: {error}",
                 parent.display()
             ))
         })?;
+        for directory in &created {
+            fsync_parent_dir(directory).await?;
+        }
     }
 
     match copy_to_temp_no_replace(staging_path, &temp_path, expected).await? {
@@ -589,6 +594,7 @@ async fn promote_staged_bytes(
             let _ = remove_file_if_exists(&temp_path).await;
             let existing = observe_regular_file(target_path).await?;
             return Ok(if existing == *expected {
+                fsync_installed(target_path).await?;
                 Promotion::Applied(existing)
             } else {
                 Promotion::Mismatched {
@@ -1068,6 +1074,28 @@ pub(crate) async fn remove_file_if_exists(path: &Path) -> Result<(), VoomError> 
             path.display()
         ))),
     }
+}
+
+/// `directory` and each ancestor that does not exist yet. A new directory
+/// survives a power loss only once its own parent is flushed too.
+fn missing_directories(directory: &Path) -> Vec<PathBuf> {
+    directory
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Flush a target that this call did not write itself.
+async fn fsync_installed(path: &Path) -> Result<(), VoomError> {
+    let flushed = async { tokio::fs::File::open(path).await?.sync_all().await }.await;
+    flushed.map_err(|error| {
+        VoomError::CommitFailure(format!(
+            "cannot flush committed artifact {}: {error}",
+            path.display()
+        ))
+    })?;
+    fsync_parent_dir(path).await
 }
 
 #[cfg(unix)]
