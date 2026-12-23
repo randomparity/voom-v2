@@ -223,8 +223,6 @@ fn append_nvidia_input_args(
         .arg("cuda")
         .arg("-hwaccel_device:V:0")
         .arg("0")
-        .arg("-hwaccel_output_format:V:0")
-        .arg("cuda")
         .arg("-c:V:0")
         .arg(decoder);
     Ok(())
@@ -316,6 +314,9 @@ fn vaapi_surface_format(profile: &TranscodeVideoProfile) -> Result<&str, FfmpegE
     }
 }
 
+/// NVENC takes system-memory frames and uploads them itself. Frames already in CUDA
+/// memory cannot pass through the software scaler `FFmpeg` inserts when a source's colour
+/// tags or size change mid-stream (ADR 0162).
 fn nvenc_filter_args(
     profile: &TranscodeVideoProfile,
     src_width: u32,
@@ -330,19 +331,17 @@ fn nvenc_filter_args(
             )));
         }
     };
-    let scaling = scale_filter(profile, src_width, src_height);
-    let filter = if profile.decode.is_nvidia() {
-        scaling.map_or_else(
-            || format!("scale_cuda=format={pixel_format}"),
-            |scale| format!("{scale}:format={pixel_format}"),
-        )
-    } else {
-        let upload = format!("format={pixel_format},hwupload_cuda=device=0");
-        scaling.map_or(upload.clone(), |scale| {
-            format!("{upload},{scale}:format={pixel_format}")
-        })
-    };
-    Ok(vec![OsString::from("-vf"), OsString::from(filter)])
+    let filter = software_scale_filter(profile, src_width, src_height).map_or_else(
+        || format!("format={pixel_format}"),
+        |scale| format!("{scale},format={pixel_format}"),
+    );
+    Ok(vec![
+        OsString::from("-vf"),
+        OsString::from(filter),
+        // `CUDA_VISIBLE_DEVICES` leaves only the assigned device, at index 0.
+        OsString::from("-gpu"),
+        OsString::from("0"),
+    ])
 }
 
 /// True when the source exceeds either dimension cap the profile sets. A missing
@@ -416,22 +415,6 @@ fn downscale_dimensions(
 
 fn even_dimension(value: u32) -> u32 {
     (value & !1).max(2)
-}
-
-fn scale_filter(
-    profile: &TranscodeVideoProfile,
-    src_width: u32,
-    src_height: u32,
-) -> Option<String> {
-    let cap_width = profile.max_width.unwrap_or(u32::MAX);
-    let cap_height = profile.max_height.unwrap_or(u32::MAX);
-    if !exceeds_dimension_caps(profile, src_width, src_height) {
-        return None;
-    }
-    Some(format!(
-        "scale_cuda=w='min({cap_width},iw)':h='min({cap_height},ih)':\
-         force_original_aspect_ratio=decrease"
-    ))
 }
 
 #[cfg(test)]

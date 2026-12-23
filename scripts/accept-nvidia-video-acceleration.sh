@@ -30,14 +30,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ffmpeg \
-	-hide_banner \
-	-loglevel error \
-	-f lavfi \
-	-i testsrc2=size=256x256:rate=30 \
-	-t 1 \
-	-c:v libx264 \
-	-pix_fmt yuv420p \
+# Two joined halves whose colour tags differ, so FFmpeg rebuilds the filter graph mid-stream.
+make_source_half() {
+	local output=$1
+	shift
+	ffmpeg \
+		-hide_banner \
+		-loglevel error \
+		-f lavfi \
+		-i testsrc2=size=256x256:rate=30 \
+		-t 1 \
+		-c:v libx264 \
+		-bf 0 \
+		-pix_fmt yuv420p \
+		"$@" \
+		"$output"
+}
+make_source_half "$task_tmp/untagged.h264"
+make_source_half "$task_tmp/bt709.h264" \
+	-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709
+cat "$task_tmp/untagged.h264" "$task_tmp/bt709.h264" >"$task_tmp/source.h264"
+ffmpeg -hide_banner -loglevel error -r 30 -i "$task_tmp/source.h264" -c copy \
 	"$task_tmp/source-h264.mkv"
 
 accept_device() {
@@ -66,8 +79,9 @@ accept_device() {
 		-n \
 		-i "$task_tmp/source-h264.mkv" \
 		-map 0:v:0 \
-		-vf format=nv12,hwupload_cuda=device=0 \
+		-vf format=nv12 \
 		-c:v hevc_nvenc \
+		-gpu 0 \
 		-rc vbr \
 		-cq 22 \
 		-b:v 0 \
@@ -82,12 +96,12 @@ accept_device() {
 		-n \
 		-hwaccel cuda \
 		-hwaccel_device 0 \
-		-hwaccel_output_format cuda \
 		-c:v h264_cuvid \
 		-i "$task_tmp/source-h264.mkv" \
 		-map 0:v:0 \
-		-vf scale_cuda=format=nv12 \
+		-vf format=nv12 \
 		-c:v hevc_nvenc \
+		-gpu 0 \
 		-rc vbr \
 		-cq 22 \
 		-b:v 0 \
@@ -100,11 +114,13 @@ accept_device() {
 		"$task_tmp/cuda-$device_uuid.mkv"; do
 		facts=$(ffprobe \
 			-v error \
+			-count_packets \
 			-select_streams v:0 \
-			-show_entries stream=codec_name,width,height,pix_fmt \
+			-show_entries stream=codec_name,width,height,pix_fmt,nb_read_packets \
 			-of json \
 			"$output")
-		if ! rg -q '"codec_name": "hevc"' <<<"$facts"; then
+		if ! rg -q '"codec_name": "hevc"' <<<"$facts" ||
+			! rg -q '"nb_read_packets": "60"' <<<"$facts"; then
 			echo "unexpected acceptance output facts for $output: $facts" >&2
 			exit 1
 		fi

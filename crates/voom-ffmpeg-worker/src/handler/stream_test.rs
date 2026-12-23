@@ -39,7 +39,8 @@ async fn bounded_command_error_preserves_classification_and_terminal_frame() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let diagnostic = dir.path().join("diagnostic");
-        std::fs::write(&diagnostic, format!("{prefix}: {}", "\u{1}".repeat(70_000))).unwrap();
+        let filler = format!("{}\n", "\u{1}".repeat(99)).repeat(700);
+        std::fs::write(&diagnostic, format!("{prefix}: {filler}")).unwrap();
         let binary = stub_bin(
             dir.path(),
             "ffprobe",

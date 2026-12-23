@@ -291,7 +291,7 @@ async fn libx265_command_uses_named_preset_and_optional_flags() {
 }
 
 #[tokio::test]
-async fn nvenc_software_decode_command_uploads_to_bound_cuda_device() {
+async fn nvenc_software_decode_hands_system_frames_to_the_bound_device() {
     let dir = tempfile::tempdir().unwrap();
     let (ffmpeg, args_path) = arg_capture_ffmpeg(dir.path());
     let ffprobe = hevc_mkv_ffprobe(dir.path());
@@ -307,17 +307,13 @@ async fn nvenc_software_decode_command_uploads_to_bound_cuda_device() {
         .unwrap();
 
     let args = std::fs::read_to_string(args_path).unwrap();
-    assert!(
-        args.contains("-vf\nformat=nv12,hwupload_cuda=device=0\n"),
-        "{args}"
-    );
+    assert!(args.contains("-vf\nformat=nv12\n-gpu\n0\n"), "{args}");
     assert!(args.contains("-c:v\nhevc_nvenc\n"), "{args}");
     assert!(args.contains("-rc\nvbr\n-cq\n22\n-b:v\n0\n"), "{args}");
-    assert!(!args.lines().any(|arg| arg == "-gpu"), "{args}");
 }
 
 #[tokio::test]
-async fn nvenc_cuda_decode_command_pins_decoder_and_zero_copy_filter() {
+async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
     let dir = tempfile::tempdir().unwrap();
     let (ffmpeg, args_path) = arg_capture_ffmpeg(dir.path());
     let ffprobe = hevc_mkv_ffprobe(dir.path());
@@ -342,15 +338,38 @@ async fn nvenc_cuda_decode_command_pins_decoder_and_zero_copy_filter() {
 
     let args = std::fs::read_to_string(args_path).unwrap();
     assert!(
-        args.contains(
-            "-hwaccel:V:0\ncuda\n-hwaccel_device:V:0\n0\n-hwaccel_output_format:V:0\ncuda\n\
-             -c:V:0\nh264_cuvid\n-i\n"
-        ),
+        args.contains("-hwaccel:V:0\ncuda\n-hwaccel_device:V:0\n0\n-c:V:0\nh264_cuvid\n-i\n"),
         "{args}"
     );
-    assert!(args.contains("-vf\nscale_cuda=format=nv12\n"), "{args}");
+    assert!(args.contains("-vf\nformat=nv12\n-gpu\n0\n"), "{args}");
     assert!(args.contains("-c:v\nhevc_nvenc\n"), "{args}");
-    assert!(!args.lines().any(|arg| arg == "-gpu"), "{args}");
+}
+
+#[test]
+fn nvenc_scales_in_system_memory_for_either_decoder() {
+    let dir = tempfile::tempdir().unwrap();
+    for decode in [
+        voom_core::VideoDecodeMode::default(),
+        voom_core::VideoDecodeMode::nvidia(),
+    ] {
+        let mut profile = nvidia_request(dir.path(), decode).profile;
+        profile.max_width = Some(1280);
+        profile.max_height = Some(720);
+        profile.pixel_format = Some("yuv420p10le".to_owned());
+
+        let args = video_filter_args(&profile, 1920, 1080, false).unwrap();
+
+        assert_eq!(
+            args,
+            [
+                "-vf",
+                "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,\
+                 scale=trunc(iw/2)*2:trunc(ih/2)*2,format=p010le",
+                "-gpu",
+                "0",
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -1205,8 +1224,9 @@ fn cover_art_hardware_input_options_select_primary() {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args.iter().any(|arg| arg == "-hwaccel:V:0"), "{args:?}");
-        assert!(
+        assert_eq!(
             args.iter().any(|arg| arg == "-hwaccel_output_format:V:0"),
+            !profile.decode.is_nvidia(),
             "{args:?}"
         );
         assert!(
