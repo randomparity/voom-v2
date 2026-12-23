@@ -5879,10 +5879,10 @@ async fn ticket_that_ended_before_its_join_is_left_to_the_join() {
     );
 }
 
-/// A dispatch can fail and leave its lease open, so the ticket ends only when the
-/// lease expires. That end must still abort the job, and count once (#1174).
+/// #1235: an error that ends a dispatch early must end its lease too. The clock stands
+/// still here, so a lease left open would never expire and the run would not finish.
 #[tokio::test]
-async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
+async fn dispatch_error_ends_its_lease_and_is_the_error_of_the_run() {
     let mut fixture = ExecutorFixture::without_workers(0).await;
     fixture
         .register_worker(
@@ -5920,33 +5920,35 @@ async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
         .await
         .unwrap();
     let mut options = WorkflowExecutorOptions::for_tests();
-    options.timing.lease_ttl = Duration::from_secs(1);
     options.queue.capacity_retry_interval = Duration::from_millis(5);
-    let clock = fixture.clock.clone();
-    let ticker = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            clock.advance(time::Duration::seconds(1));
-        }
-    });
-
-    let error = run_invocation(
+    let run = run_invocation(
         &fixture,
         options,
         job_id,
         "verify-once",
         independent_hash_plan(0),
         super::RunFailureMode::AbortJob,
-    )
-    .await
-    .unwrap_err();
-    ticker.abort();
-
-    assert!(
-        error.source.to_string().contains("lease expired"),
-        "{}",
-        error.source
     );
+    // A timeout here means that the run waited for the lease to expire.
+    let error = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    let recorded: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'ticket.failed_terminal'",
+    )
+    .fetch_one(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    for message in [error.source.to_string(), recorded] {
+        assert!(message.contains("not found"), "{message}");
+    }
+    let lease_state: String = sqlx::query_scalar("SELECT state FROM leases")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(lease_state, "released");
     let verify = &error.summary.per_operation[&OperationKind::VerifyArtifact];
     assert_eq!(verify.dispatch_count, 1);
     assert_eq!(verify.failure_count, 1);
