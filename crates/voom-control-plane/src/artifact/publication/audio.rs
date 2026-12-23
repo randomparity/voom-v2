@@ -23,6 +23,7 @@ use crate::ControlPlane;
 use crate::audio::selection::{
     extract_selection_from_payload_and_snapshot, transcode_selection_from_payload_and_snapshot,
 };
+use crate::workflow::plan::binding::media_dispatch::job_independent_output_name;
 
 #[cfg(test)]
 #[path = "audio_test.rs"]
@@ -960,13 +961,12 @@ async fn plan_extraction_in_tx(
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(|| VoomError::database("extraction staging root missing".to_owned()))?;
-    // The key and the target must not name the job: a later job has to find the
-    // operation an earlier one started or committed.
-    let names = dispatch
-        .outputs
-        .iter()
-        .map(|output| output_file_name(&output.output.provider_relative_locator))
-        .collect::<Vec<_>>();
+    // The key hashes these paths, so they must not name the job: a later job has to find
+    // the operation an earlier one started or committed. Operations from before #1236
+    // also published there.
+    let keyed = extraction_descriptors(dispatch, &selection, &root, |locator| {
+        format!(".committed/audio/{}", job_independent_output_name(locator))
+    })?;
     let mut hash = Sha256::new();
     for field in [
         source_id.0.to_string(),
@@ -977,20 +977,27 @@ async fn plan_extraction_in_tx(
             .unwrap_or_else(|| "legacy".to_owned()),
     ]
     .iter()
-    .map(String::as_str)
-    .chain(names.iter().copied())
+    .chain(keyed.iter().map(|output| &output.target_path))
     {
         hash.update(field.len().to_string());
         hash.update(b":");
         hash.update(field.as_bytes());
     }
     let operation_key = format!("{:x}", hash.finalize());
-    let descriptors = extraction_descriptors(dispatch, &selection, &root, &operation_key)?;
+    // Files in different source folders can share a name, so each scanned source has its
+    // own folder. A second operation on it that repeats a name gets a folder of its own.
+    let source_key = format!("{}:{}", source_id.0, snapshot_id.0);
+    let by_source = extraction_descriptors(dispatch, &selection, &root, |locator| {
+        committed_audio_path("source", &source_key, locator)
+    })?;
+    let by_operation = extraction_descriptors(dispatch, &selection, &root, |locator| {
+        committed_audio_path("operation", &operation_key, locator)
+    })?;
     let source_path = std::path::Path::new(dispatch.source.provider_relative_locator.as_str());
     let bundle = cp
         .resolve_or_create_primary_bundle_in_tx(tx, source_id, source_path, now)
         .await?;
-    let operation = SqliteAudioExtractOperationRepo::create_planned_in_tx(
+    let operation = SqliteAudioExtractOperationRepo::create_planned_with_layouts_in_tx(
         tx,
         &NewAudioExtractOperation {
             operation_key: operation_key.clone(),
@@ -999,36 +1006,26 @@ async fn plan_extraction_in_tx(
             source_bundle_id: bundle.bundle_id,
             source_media_snapshot_id: snapshot_id,
         },
-        &descriptors,
+        &[&by_source, &by_operation, &keyed],
         now,
     )
     .await?;
     Ok((operation, root))
 }
 
-fn output_file_name(locator: &ProviderRelativeLocator) -> &str {
+/// `.committed/audio/<kind>-<token of key>/<file name>`.
+fn committed_audio_path(kind: &str, key: &str, locator: &ProviderRelativeLocator) -> String {
+    let token = blake3::hash(key.as_bytes()).to_hex();
     let locator = locator.as_str();
-    locator.rsplit('/').next().unwrap_or(locator)
-}
-
-/// Where an operation publishes an output. Each operation has its own folder, because
-/// files in different source folders can share a name.
-fn committed_audio_target(
-    operation_key: &str,
-    file_name: &str,
-) -> Result<ProviderRelativeLocator, VoomError> {
-    let token = blake3::hash(operation_key.as_bytes()).to_hex();
-    ProviderRelativeLocator::new(format!(
-        ".committed/audio/operation-{}/{file_name}",
-        &token[..16]
-    ))
+    let name = locator.rsplit('/').next().unwrap_or(locator);
+    format!(".committed/audio/{kind}-{}/{name}", &token[..16])
 }
 
 fn extraction_descriptors(
     dispatch: &voom_worker_protocol::MediaExtractAudioDispatch,
     selection: &crate::audio::selection::ExtractAudioSelectionPlan,
     root: &voom_store::repo::library::library_roots::LibraryRoot,
-    operation_key: &str,
+    target: impl Fn(&ProviderRelativeLocator) -> String,
 ) -> Result<Vec<NewAudioExtractOutput>, VoomError> {
     let root_id = root.id;
     let mut descriptors = Vec::with_capacity(selection.outputs.len());
@@ -1044,10 +1041,8 @@ fn extraction_descriptors(
                 "extraction descriptor/dispatch correlation failed".to_owned(),
             ));
         }
-        let target = committed_audio_target(
-            operation_key,
-            output_file_name(&output.output.provider_relative_locator),
-        )?;
+        let target =
+            ProviderRelativeLocator::new(target(&output.output.provider_relative_locator))?;
         descriptors.push(NewAudioExtractOutput {
             output_id: selected.output_id.clone(),
             source_snapshot_stream_id: selected.stream.snapshot_stream_id.clone(),
@@ -1092,10 +1087,11 @@ async fn plan_synthesis_in_tx(
         .get_library_root_in_tx(tx, dispatch.output.storage_root_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis staging root missing".to_owned()))?;
-    let target = committed_audio_target(
+    let target = ProviderRelativeLocator::new(committed_audio_path(
+        "operation",
         &key,
-        output_file_name(&dispatch.output.provider_relative_locator),
-    )?;
+        &dispatch.output.provider_relative_locator,
+    ))?;
     let descriptors: Vec<voom_plan::planner::audio::SynthesizeAudioCompanionDescriptor> =
         serde_json::from_value(
             audio

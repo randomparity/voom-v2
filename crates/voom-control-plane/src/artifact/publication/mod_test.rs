@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 use std::sync::{
     Arc,
@@ -952,14 +953,18 @@ impl WaitFixture {
 /// Re-point ticket 1 at an extract-audio workflow operation over the waiter
 /// fixture's source, whose pinned snapshot carries one non-commentary audio stream.
 async fn extraction_ticket(fixture: &WaitFixture) {
-    let pool = &fixture.publisher;
     let snapshot = json!({"container": "mkv", "streams": [
         {"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"},
         {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "eac3", "channels": 6,
             "language": "eng", "disposition": {"default": true, "forced": false, "commentary": false}}
     ]});
     sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
-        .bind(snapshot.to_string()).execute(pool).await.unwrap();
+        .bind(snapshot.to_string()).execute(&fixture.publisher).await.unwrap();
+    plan_extraction_ticket(fixture, "node-extraction").await;
+}
+
+/// Give ticket 1 the extraction of the snapshot's only audio stream, planned as `operation_id`.
+async fn plan_extraction_ticket(fixture: &WaitFixture, operation_id: &str) {
     let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
         &fixture.cp.identity(),
         voom_core::MediaSnapshotId(9_100_001),
@@ -970,7 +975,7 @@ async fn extraction_ticket(fixture: &WaitFixture) {
     let outputs = voom_plan::planner::audio::extract_audio_outputs(
         &crate::media_snapshot::planning_input(1, &pinned),
         None,
-        "node-extraction",
+        operation_id,
         "opus",
     )
     .unwrap();
@@ -978,7 +983,7 @@ async fn extraction_ticket(fixture: &WaitFixture) {
         panic!("one selected stream plans one output: {outputs:?}");
     };
     let audio_payload = json!({"type": "extract_audio", "target_codec": "opus", "container": "ogg",
-        "source_media_snapshot_id": 9_100_001, "operation_id": "node-extraction",
+        "source_media_snapshot_id": 9_100_001, "operation_id": operation_id,
         "outputs": outputs});
     let dispatch = json!({
         "operation": "extract_audio", "schema": voom_core::PROTOCOL_VERSION,
@@ -1000,7 +1005,7 @@ async fn extraction_ticket(fixture: &WaitFixture) {
     .to_ticket_payload()
     .unwrap();
     sqlx::query("UPDATE tickets SET kind = 'synthetic.workflow.operation.extract_audio', payload = ? WHERE id = 1")
-        .bind(payload.to_string()).execute(pool).await.unwrap();
+        .bind(payload.to_string()).execute(&fixture.publisher).await.unwrap();
 }
 
 /// Admit ticket 1's extraction under `lease`, as remote acquisition does, and
@@ -1149,16 +1154,106 @@ async fn same_named_sources_extract_to_different_targets() {
     fixture.sql_release_lease_and_hold(2).await;
     admit_extraction(cp, LeaseId(2)).await.unwrap();
 
-    let targets: Vec<String> =
-        sqlx::query_scalar("SELECT target_path FROM audio_extract_operation_outputs")
-            .fetch_all(pool)
-            .await
-            .unwrap();
+    let targets = extraction_targets(pool).await;
     assert_eq!(targets.len(), 2, "{targets:?}");
     assert_ne!(targets[0], targets[1]);
     for target in &targets {
         assert!(target.ends_with("/out.eng.opus"), "{target}");
     }
+}
+
+async fn extraction_targets(pool: &sqlx::SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT target_path FROM audio_extract_operation_outputs ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// #1236: a database can hold an operation that was planned at the shared target used
+/// before. Its key and target must still be recognized, or a second encoder starts.
+#[tokio::test]
+async fn extraction_recorded_at_the_old_shared_target_is_found_again() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
+    let pool = &fixture.publisher;
+    admit_extraction(cp, LeaseId(1)).await.unwrap();
+    let root: String =
+        sqlx::query_scalar("SELECT provider_locator FROM library_roots WHERE id = 9000001")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let old_target = std::path::Path::new(&root)
+        .join(".committed/audio/extract-stage/out.eng.opus")
+        .to_string_lossy()
+        .into_owned();
+    let mut hash = Sha256::new();
+    for field in ["9000001", "9100001", "node-extraction", &old_target] {
+        hash.update(format!("{}:{field}", field.len()));
+    }
+    let before = extraction_operations(pool).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].0, format!("{:x}", hash.finalize()));
+    sqlx::query("UPDATE audio_extract_operation_outputs SET target_path = ?")
+        .bind(&old_target)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    fixture.sql_release_lease_and_hold(2).await;
+    let refused = admit_extraction(cp, LeaseId(2)).await.unwrap_err();
+
+    assert!(
+        matches!(&refused, VoomError::Conflict(message) if message.contains("already dispatched")),
+        "{refused}"
+    );
+    assert_eq!(extraction_operations(pool).await, before);
+    assert_eq!(extraction_targets(pool).await, [old_target]);
+}
+
+/// A changed policy can plan the same output of the same scan again as a new operation.
+#[tokio::test]
+async fn another_extraction_of_the_same_output_gets_its_own_target() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let pool = &fixture.publisher;
+    admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+    plan_extraction_ticket(&fixture, "node-other").await;
+    fixture.sql_release_lease_and_hold(2).await;
+    admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap();
+
+    let targets = extraction_targets(pool).await;
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(
+        targets[0].contains("/.committed/audio/source-"),
+        "{targets:?}"
+    );
+    assert!(
+        targets[1].contains("/.committed/audio/operation-"),
+        "{targets:?}"
+    );
+}
+
+/// A moved staging root means a new place to publish, not a drift of the old operation.
+#[tokio::test]
+async fn extraction_after_the_staging_root_moved_is_a_new_operation() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let pool = &fixture.publisher;
+    admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+    sqlx::query("UPDATE library_roots SET provider_locator = '/moved' WHERE id = 9000001")
+        .execute(pool)
+        .await
+        .unwrap();
+    fixture.sql_release_lease_and_hold(2).await;
+    admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap();
+
+    let targets = extraction_targets(pool).await;
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(
+        targets[1].starts_with("/moved/.committed/audio/"),
+        "{targets:?}"
+    );
 }
 
 /// ADR 0150: after an extraction group is abandoned, the same source and settings
