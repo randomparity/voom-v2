@@ -575,6 +575,8 @@ fn child_command(
         .env("VOOM_WORKER_EPOCH", credentials.worker_epoch.to_string())
         .env("VOOM_WORKER_SECRET", credentials.secret.expose_secret())
         .env("VOOM_WORKER_BIND", "127.0.0.1:0")
+        // Set only in coverage runs, where the child must know where to write its profile.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
