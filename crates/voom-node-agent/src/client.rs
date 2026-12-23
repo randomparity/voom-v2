@@ -15,7 +15,7 @@ use voom_core::{
     NodeId, NodeIncarnationEndReason, NodeIncarnationId, NodeIncarnationStatus, StorageRootId,
     TicketId, VoomError, WorkerId, WorkerReadiness,
 };
-use voom_worker_protocol::VideoAcceleratorDescriptor;
+use voom_worker_protocol::{ToolRunBatch, ToolRunBatchOutcome, VideoAcceleratorDescriptor};
 
 use crate::config::LoadedAgentConfig;
 
@@ -417,6 +417,13 @@ impl ControlPlaneClient {
     ) -> Result<FailOutcome, VoomError> {
         self.send(&format!("/v1/execution/lease/{}/fail", lease_id.0), request)
             .await
+    }
+
+    pub async fn record_tool_runs(
+        &self,
+        request: &RetryRequest<ToolRunBatch>,
+    ) -> Result<ToolRunBatchOutcome, VoomError> {
+        self.send("/v1/execution/tool-runs", request).await
     }
 
     pub async fn commit_open(

@@ -12,6 +12,8 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use voom_core::{LeaseId, OperationKind, WorkerId};
 
+use crate::ToolRunReport;
+
 /// 0..=10000 basis points so `Eq` is derivable and on-wire JSON is
 /// integer (no NaN, no float-equality foot-guns). 0 → 0%, 10000 → 100%.
 ///
@@ -96,6 +98,14 @@ pub enum ProgressFrame {
         message: Option<String>,
         payload: Option<serde_json::Value>,
     },
+    /// A tool process started or ended (ADR 0167).
+    ToolRun {
+        lease_id: LeaseId,
+        seq: u64,
+        #[serde(with = "time::serde::rfc3339")]
+        emitted_at: OffsetDateTime,
+        report: ToolRunReport,
+    },
     Result {
         lease_id: LeaseId,
         seq: u64,
@@ -122,6 +132,7 @@ impl ProgressFrame {
     pub fn lease_id(&self) -> LeaseId {
         match self {
             Self::Progress { lease_id, .. }
+            | Self::ToolRun { lease_id, .. }
             | Self::Result { lease_id, .. }
             | Self::Error { lease_id, .. } => *lease_id,
         }
@@ -130,7 +141,10 @@ impl ProgressFrame {
     #[must_use]
     pub fn seq(&self) -> u64 {
         match self {
-            Self::Progress { seq, .. } | Self::Result { seq, .. } | Self::Error { seq, .. } => *seq,
+            Self::Progress { seq, .. }
+            | Self::ToolRun { seq, .. }
+            | Self::Result { seq, .. }
+            | Self::Error { seq, .. } => *seq,
         }
     }
 

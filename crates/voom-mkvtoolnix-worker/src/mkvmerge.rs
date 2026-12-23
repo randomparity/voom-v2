@@ -7,7 +7,8 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use voom_core::is_font_attachment_mime_type;
 use voom_worker_protocol::{
-    RemuxRequest, RemuxSelection, RemuxStreamRef, RemuxTrackGroup, bounded_error_diagnostic,
+    MediaTool, RemuxRequest, RemuxSelection, RemuxStreamRef, RemuxTrackGroup, ToolRunPurpose,
+    bounded_error_diagnostic,
 };
 
 use crate::preflight::{MKVMERGE_LOCALE, MKVMERGE_LOCALE_ENV, MkvmergeConfig, MkvtoolnixError};
@@ -383,10 +384,9 @@ pub async fn run_mkvmerge_remux(
         .env(MKVMERGE_LOCALE_ENV, MKVMERGE_LOCALE)
         .args(args)
         .kill_on_drop(true);
-    let output = timeout(config.timeout, command_output(&mut command))
+    let output = recorded_output(config, &mut command, ToolRunPurpose::Remux)
         .await
-        .map_err(|_| MkvtoolnixError::MkvmergeFailed("mkvmerge timed out".to_owned()))?
-        .map_err(|err| MkvtoolnixError::MkvmergeFailed(err.to_string()))?;
+        .map_err(MkvtoolnixError::MkvmergeFailed)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -701,10 +701,9 @@ async fn identify_json(config: &MkvmergeConfig, path: &Path) -> Result<Value, Mk
         .arg("json")
         .arg(path)
         .kill_on_drop(true);
-    let output = timeout(config.timeout, command_output(&mut command))
+    let output = recorded_output(config, &mut command, ToolRunPurpose::IdentifyTracks)
         .await
-        .map_err(|_| MkvtoolnixError::IdentifyFailed("mkvmerge identify timed out".to_owned()))?
-        .map_err(|err| MkvtoolnixError::IdentifyFailed(err.to_string()))?;
+        .map_err(MkvtoolnixError::IdentifyFailed)?;
     if !output.status.success() {
         return Err(MkvtoolnixError::IdentifyFailed(command_error(&output)));
     }
@@ -732,6 +731,46 @@ fn command_error(output: &std::process::Output) -> String {
             String::from_utf8_lossy(&output.stderr)
         ))
     )
+}
+
+/// Runs `mkvmerge` under the process timeout and reports it (ADR 0167).
+async fn recorded_output(
+    config: &MkvmergeConfig,
+    command: &mut Command,
+    purpose: ToolRunPurpose,
+) -> Result<std::process::Output, String> {
+    let run = config
+        .tool_runs
+        .start(
+            command.as_std(),
+            purpose,
+            MediaTool::Mkvmerge,
+            Some(&config.provider_version),
+        )
+        .map_err(|err| err.to_string())?;
+    let Ok(output) = timeout(config.timeout, command_output(command)).await else {
+        let message = "mkvmerge timed out".to_owned();
+        run.failed(&message);
+        return Err(message);
+    };
+    match output {
+        Ok(output) => {
+            run.exited(output.status, &run_log(&output, purpose));
+            Ok(output)
+        }
+        Err(err) => {
+            run.failed(&err.to_string());
+            Err(err.to_string())
+        }
+    }
+}
+
+/// `mkvmerge` writes its messages to stdout, which a track listing fills with its answer.
+fn run_log(output: &std::process::Output, purpose: ToolRunPurpose) -> Vec<u8> {
+    if purpose == ToolRunPurpose::IdentifyTracks && output.status.success() {
+        return output.stderr.clone();
+    }
+    [output.stdout.as_slice(), output.stderr.as_slice()].concat()
 }
 
 async fn command_output(command: &mut Command) -> io::Result<std::process::Output> {

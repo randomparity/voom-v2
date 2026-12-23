@@ -555,7 +555,7 @@ impl ControlPlane {
                     self,
                     &mut mutation,
                     prepared.unpublished(),
-                    session.storage_root_id,
+                    (session.id, session.storage_root_id),
                     now,
                 )
                 .await?;
@@ -649,13 +649,20 @@ impl ControlPlane {
         storage_root_id: StorageRootId,
         now: OffsetDateTime,
     ) -> Result<RemoteScanBatchOutcome, VoomError> {
+        let session = batch.scan_session_id;
         let accepted = self
             .scan_session_repo()
             .accepted_batch_in_tx(tx, batch)
             .await?;
         let observations = SqliteScanSessionRepo::batch_observations_in_tx(tx, &accepted).await?;
-        super::publish::publish_evidence_in_tx(self, tx, &observations, storage_root_id, now)
-            .await?;
+        super::publish::publish_evidence_in_tx(
+            self,
+            tx,
+            &observations,
+            (session, storage_root_id),
+            now,
+        )
+        .await?;
         let outcome = RemoteScanBatchOutcome::from(accepted);
         append_batch_event(self, tx, &outcome, now).await?;
         Ok(outcome)

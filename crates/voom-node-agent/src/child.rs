@@ -13,11 +13,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinSet;
 use voom_worker_protocol::{
-    ClientHandle, HttpClient, LocalWorkerBound, VAAPI_PREFLIGHT_BUDGET,
-    VIDEOTOOLBOX_PREFLIGHT_BUDGET, VideoAcceleratorDescriptor, WorkerCredentials,
+    ClientHandle, HttpClient, LocalWorkerBound, MAX_FRAME_BYTES, STARTUP_REPORTS_ENV,
+    VAAPI_PREFLIGHT_BUDGET, VIDEOTOOLBOX_PREFLIGHT_BUDGET, VideoAcceleratorDescriptor,
+    WorkerCredentials, parse_startup_report,
 };
 
 use crate::config::{WorkerConfig, WorkerDependencyPaths};
+use crate::tool_runs::{ToolRunQueue, ToolRunScope};
 use voom_worker_protocol::startup::{
     FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, ffmpeg_startup_timeout, ffprobe_startup_timeout,
 };
@@ -306,6 +308,7 @@ pub struct ChildSupervisor {
     shutdown_grace: Duration,
     reap_after_kill: Duration,
     restart_failures: HashMap<String, u8>,
+    tool_runs: Option<ToolRunQueue>,
 }
 
 impl ChildSupervisor {
@@ -316,7 +319,15 @@ impl ChildSupervisor {
             shutdown_grace,
             reap_after_kill,
             restart_failures: HashMap::new(),
+            tool_runs: None,
         }
+    }
+
+    /// Ask each child to report its startup checks, and pass them on.
+    #[must_use]
+    pub(crate) fn with_tool_runs(mut self, tool_runs: ToolRunQueue) -> Self {
+        self.tool_runs = Some(tool_runs);
+        self
     }
 
     // Gated exactly like the module that uses it: `child_test.rs` is Linux-only, so a plain
@@ -332,6 +343,7 @@ impl ChildSupervisor {
             shutdown_grace,
             reap_after_kill,
             restart_failures: HashMap::new(),
+            tool_runs: None,
         }
     }
 
@@ -345,7 +357,8 @@ impl ChildSupervisor {
         let mut launches = JoinSet::new();
         for (index, spec) in specs.into_iter().enumerate() {
             let timeout = self.startup_deadline.timeout_for(&spec);
-            launches.spawn(async move { (index, launch(spec, timeout).await) });
+            let tool_runs = self.tool_runs.clone();
+            launches.spawn(async move { (index, launch(spec, timeout, tool_runs).await) });
         }
 
         let mut children = (0..child_count).map(|_| None).collect::<Vec<_>>();
@@ -379,7 +392,7 @@ impl ChildSupervisor {
     /// Returns [`ChildErrorKind::RestartExhausted`] on the third consecutive failed startup.
     pub async fn restart(&mut self, spec: &ChildSpec) -> Result<RunningChild, ChildError> {
         let startup_timeout = self.startup_deadline.timeout_for(spec);
-        match launch(spec.clone(), startup_timeout).await {
+        match launch(spec.clone(), startup_timeout, self.tool_runs.clone()).await {
             Ok(child) => {
                 self.restart_failures.insert(spec.logical_name.clone(), 0);
                 Ok(child)
@@ -432,7 +445,11 @@ impl ChildSupervisor {
     }
 }
 
-async fn launch(spec: ChildSpec, startup_timeout: Duration) -> Result<RunningChild, ChildError> {
+async fn launch(
+    spec: ChildSpec,
+    startup_timeout: Duration,
+    tool_runs: Option<ToolRunQueue>,
+) -> Result<RunningChild, ChildError> {
     if !spec.program.is_absolute() {
         return Err(ChildError::startup(
             &spec.logical_name,
@@ -459,6 +476,10 @@ async fn launch(spec: ChildSpec, startup_timeout: Duration) -> Result<RunningChi
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    if tool_runs.is_some() {
+        command.env(STARTUP_REPORTS_ENV, "1");
+    }
+    let tool_runs = tool_runs.map(|queue| queue.scope(spec.credentials.worker_id, None));
     apply_dependency_environment(&mut command, &spec.dependencies);
     apply_accelerator_environment(&mut command, spec.accelerator.as_ref());
     let mut child = command.spawn().map_err(|error| {
@@ -481,7 +502,14 @@ async fn launch(spec: ChildSpec, startup_timeout: Duration) -> Result<RunningChi
             "spawned child has no stdout readiness pipe",
         ));
     };
-    let endpoint = read_verified_endpoint(&mut child, stdout, startup_timeout, &spec).await?;
+    let endpoint = read_verified_endpoint(
+        &mut child,
+        stdout,
+        startup_timeout,
+        &spec,
+        tool_runs.as_ref(),
+    )
+    .await?;
     let client = Arc::new(HttpClient::new(SocketAddr::V4(endpoint)));
     if let Err(error) = client.handshake(voom_core::PROTOCOL_VERSION).await {
         kill_and_wait(&mut child).await;
@@ -528,8 +556,9 @@ async fn read_verified_endpoint(
     stdout: ChildStdout,
     startup_timeout: Duration,
     spec: &ChildSpec,
+    tool_runs: Option<&ToolRunScope>,
 ) -> Result<SocketAddrV4, ChildError> {
-    let readiness = match read_bound(stdout, startup_timeout).await {
+    let readiness = match read_bound(stdout, startup_timeout, tool_runs).await {
         Ok(readiness) => readiness,
         Err(message) => {
             kill_and_wait(child).await;
@@ -604,15 +633,22 @@ fn apply_accelerator_environment(
 async fn read_bound(
     stdout: ChildStdout,
     startup_timeout: Duration,
+    tool_runs: Option<&ToolRunScope>,
 ) -> Result<LocalWorkerBound, String> {
     tokio::time::timeout(startup_timeout, async move {
-        let limited = stdout.take((READINESS_LIMIT_BYTES + 1) as u64);
-        let mut reader = BufReader::new(limited);
+        let mut reader = BufReader::new(stdout);
         let mut bytes = Vec::new();
-        let count = reader
-            .read_until(b'\n', &mut bytes)
-            .await
-            .map_err(|error| format!("read readiness line: {error}"))?;
+        let count = loop {
+            bytes.clear();
+            let count = (&mut reader)
+                .take(MAX_FRAME_BYTES as u64)
+                .read_until(b'\n', &mut bytes)
+                .await
+                .map_err(|error| format!("read readiness line: {error}"))?;
+            if !pass_on_startup_report(&bytes, tool_runs) {
+                break count;
+            }
+        };
         if count == 0 {
             return Err("child exited before readiness line".to_owned());
         }
@@ -631,6 +667,19 @@ async fn read_bound(
     })
     .await
     .map_err(|_| format!("timed out after {startup_timeout:?} waiting for readiness"))?
+}
+
+/// Whether `line` reports a startup check. A damaged report does not stop the worker.
+fn pass_on_startup_report(line: &[u8], tool_runs: Option<&ToolRunScope>) -> bool {
+    let Some(tool_runs) = tool_runs else {
+        return false;
+    };
+    match parse_startup_report(&String::from_utf8_lossy(line)) {
+        Ok(None) => return false,
+        Ok(Some(report)) => tool_runs.report(report),
+        Err(error) => tracing::error!(%error, "unreadable startup tool-run report"),
+    }
+    true
 }
 
 /// Parse and validate the one-line worker readiness contract.

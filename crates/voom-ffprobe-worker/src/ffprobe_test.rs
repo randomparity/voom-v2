@@ -452,6 +452,7 @@ async fn option_like_probe_path_is_rejected_before_spawn() {
         ffprobe_bin: dir.path().join("missing-ffprobe").into_os_string(),
         provider_version: "test".to_owned(),
         probe_timeout: FFPROBE_TIMEOUT,
+        tool_runs: ToolRunRecorder::default(),
     };
     for path in ["-clip.mkv", "-"] {
         let err = run_ffprobe_json(Path::new(path), &config)
@@ -470,6 +471,7 @@ async fn non_option_like_probe_paths_reach_the_spawn_boundary() {
         ffprobe_bin: dir.path().join("missing-ffprobe").into_os_string(),
         provider_version: "test".to_owned(),
         probe_timeout: FFPROBE_TIMEOUT,
+        tool_runs: ToolRunRecorder::default(),
     };
     for path in ["clip.mkv", "./-clip.mkv", "/media/-clip.mkv"] {
         let err = run_ffprobe_json(Path::new(path), &config)

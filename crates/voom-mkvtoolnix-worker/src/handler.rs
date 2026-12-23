@@ -11,7 +11,8 @@ use voom_worker_protocol::container_extent::find_incomplete_container;
 use voom_worker_protocol::{
     ObservedFileFacts, OperationDispatch, OperationFuture, OperationHandler, OperationKind,
     OperationRequest, OperationResponse, ProgressFrame, ProtocolError, RemuxExpectedFacts,
-    RemuxRequest, RemuxResult, RemuxStatus, RemuxStreamRef, RemuxTrackGroup,
+    RemuxRequest, RemuxResult, RemuxStatus, RemuxStreamRef, RemuxTrackGroup, ToolRunRecorder,
+    ToolRunReports, tool_run_frame,
 };
 
 use crate::mkvmerge::{
@@ -144,7 +145,7 @@ fn handle_operation_with_config(
                 );
             }
         };
-        let Some(config) = config else {
+        let Some(mut config) = config else {
             return error_dispatch(
                 lease_id,
                 accepted_at,
@@ -153,10 +154,13 @@ fn handle_operation_with_config(
             );
         };
 
+        let (recorder, tool_runs) = ToolRunRecorder::channel();
+        config.tool_runs = recorder;
         stream_operation(
             lease_id,
             accepted_at,
             progress_idle_deadline_ms,
+            tool_runs,
             async move { handle_remux(&payload, &config).await },
         )
     })
@@ -752,6 +756,7 @@ fn stream_operation<F>(
     lease_id: LeaseId,
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
+    mut tool_runs: ToolRunReports,
     operation: F,
 ) -> Result<OperationDispatch, ProtocolError>
 where
@@ -771,7 +776,19 @@ where
         loop {
             tokio::select! {
                 biased;
+                report = tool_runs.next() => {
+                    if writer.write_frame(&tool_run_frame(lease_id, seq, report)).is_err() {
+                        return;
+                    }
+                    seq += 1;
+                }
                 result = &mut operation => {
+                    while let Some(report) = tool_runs.try_next() {
+                        if writer.write_frame(&tool_run_frame(lease_id, seq, report)).is_err() {
+                            return;
+                        }
+                        seq += 1;
+                    }
                     let frame = match result {
                         Ok(result) => match result_frame(lease_id, seq, result) {
                             Ok(frame) => frame,

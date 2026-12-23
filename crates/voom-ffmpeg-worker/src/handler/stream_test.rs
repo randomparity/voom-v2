@@ -96,6 +96,7 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
     let handler = Arc::new(move |request: OperationRequest| {
         let operation_release = Arc::clone(&handler_release);
         Box::pin(async move {
+            let (recorder, tool_runs) = voom_worker_protocol::ToolRunRecorder::channel();
             stream_operation(
                 StreamingOperation {
                     lease_id: request.lease_id,
@@ -104,8 +105,18 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
                     started_message: "started",
                     active_message: "active",
                 },
+                tool_runs,
                 async move {
+                    let run = recorder
+                        .start(
+                            &std::process::Command::new("ffmpeg"),
+                            voom_worker_protocol::ToolRunPurpose::Encode,
+                            voom_worker_protocol::MediaTool::Ffmpeg,
+                            None,
+                        )
+                        .unwrap();
                     operation_release.notified().await;
+                    run.failed("stopped by the test");
                     Ok(serde_json::json!({"status": "done"}))
                 },
             )
@@ -134,6 +145,7 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
         .unwrap();
 
     let mut progress_count = 0;
+    let mut runs = Vec::new();
     loop {
         let outcome = tokio::time::timeout(Duration::from_secs(1), dispatch.frames.next_frame())
             .await
@@ -146,6 +158,9 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
                     operation_release.notify_one();
                 }
             }
+            NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }) => {
+                runs.push((progress_count, report));
+            }
             NdjsonOutcome::Terminated(ProgressFrame::Result { .. }) => break,
             other => {
                 assert!(matches!(
@@ -157,6 +172,11 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
         }
     }
     assert!(progress_count >= 2);
+    let [(before, started), (_, ended)] = &runs[..] else {
+        unreachable!("the start and the end both arrive before the result: {runs:?}")
+    };
+    assert!(*before < 2, "the start is not held back until the end");
+    assert_eq!(started.run_id(), ended.run_id());
     let _ = running.shutdown.send(());
     let _ = running.joined.await;
 }

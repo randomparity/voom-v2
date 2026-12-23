@@ -104,6 +104,17 @@ struct FakeCommitControlPlane {
 }
 
 #[async_trait]
+impl crate::tool_runs::ToolRunReceiver for FakeCommitControlPlane {
+    async fn record_tool_runs(
+        &self,
+        request: &RetryRequest<voom_worker_protocol::ToolRunBatch>,
+    ) -> Result<voom_worker_protocol::ToolRunBatchOutcome, VoomError> {
+        let _ = request;
+        unreachable!("the commit coordinator runs no tools")
+    }
+}
+
+#[async_trait]
 impl ControlPlaneApi for FakeCommitControlPlane {
     async fn activate(
         &self,

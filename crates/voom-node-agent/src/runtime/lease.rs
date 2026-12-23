@@ -8,8 +8,10 @@ use super::schedule::{duration_millis_u32, duration_seconds_i64, new_key};
 use super::shutdown::{LeaseCancellation, RuntimeFatal, ShutdownKind};
 use crate::client::{
     AcquireOutcome, AcquireRequest, CompleteRequest, FailRequest, LeaseDispatch, RetryRequest,
+    production_request_budget,
 };
 use crate::config::WorkerConfig;
+use crate::tool_runs::ToolRunScope;
 use rand::rngs::StdRng;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -232,6 +234,7 @@ pub(super) async fn scan_library_outcome(
             progress_timeout: context.progress_timeout,
             storage_roots: context.storage_roots.clone(),
             probe_hash_reuse: context.probe_hash_reuse,
+            tool_runs: context.tool_runs.clone(),
         },
     )
     .await
@@ -267,7 +270,11 @@ pub(super) async fn dispatch_to_child(
         Ok(stream) => stream,
         Err(outcome) => return outcome,
     };
-    consume_progress_stream(stream, context.progress_timeout).await
+    let tool_runs = context
+        .tool_runs
+        .clone()
+        .scope(credentials.worker_id, Some(dispatch.lease_id));
+    consume_progress_stream(stream, context.progress_timeout, &tool_runs).await
 }
 
 pub(crate) async fn open_worker_stream(
@@ -303,6 +310,7 @@ pub(crate) async fn open_worker_stream(
 pub(crate) async fn consume_progress_stream(
     mut stream: voom_worker_protocol::NdjsonStream,
     progress_timeout: Duration,
+    tool_runs: &ToolRunScope,
 ) -> LeaseOutcome {
     loop {
         let frame = tokio::time::timeout(progress_timeout, stream.next_frame()).await;
@@ -323,6 +331,9 @@ pub(crate) async fn consume_progress_stream(
                 );
             }
             Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::Progress { .. }))) => {}
+            Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }))) => {
+                tool_runs.report(report);
+            }
             Ok(Ok(NdjsonOutcome::Frame(_))) => {
                 return LeaseOutcome::Failure(
                     FailureClass::MalformedWorkerResult,
@@ -348,7 +359,9 @@ pub(crate) async fn consume_progress_stream(
             }))) => {
                 return LeaseOutcome::Failure(class, message, payload.unwrap_or_else(|| json!({})));
             }
-            Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Progress { .. }))) => {
+            Ok(Ok(NdjsonOutcome::Terminated(
+                ProgressFrame::Progress { .. } | ProgressFrame::ToolRun { .. },
+            ))) => {
                 return LeaseOutcome::Failure(
                     FailureClass::MalformedWorkerResult,
                     "worker terminated with a progress frame".to_owned(),
@@ -381,6 +394,10 @@ pub(super) async fn settle_lease(
     dispatch: &LeaseDispatch,
     outcome: LeaseOutcome,
 ) -> Result<Settlement, RuntimeFatal> {
+    if !matches!(outcome, LeaseOutcome::Fenced) {
+        // A completion is refused while the control plane has no record of the encode.
+        context.tool_runs.flush(production_request_budget()).await;
+    }
     match outcome {
         LeaseOutcome::Complete(result) => {
             let request = RetryRequest::new(

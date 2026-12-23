@@ -1,6 +1,7 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::ffi::OsStr;
 
+use super::super::process::FfmpegChild;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::super::process::resolve_binary;
 use super::*;
@@ -258,17 +259,12 @@ fn capacity_ffmpeg_stub(dir: &Path, log: &Path) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn capacity_failure_reaps_remaining_processes() {
-    let sleeper = Command::new("/bin/sh")
-        // `exec` so the reaped pid is `sleep` itself: dash forks a non-exec'd
-        // command, and killing only the shell would orphan a 60s grandchild.
-        .args(["-c", "exec sleep 60"])
-        .spawn()
-        .unwrap();
+    // `exec` so the reaped pid is `sleep` itself: dash forks a non-exec'd
+    // command, and killing only the shell would orphan a 60s grandchild.
+    let sleeper =
+        FfmpegChild::spawn(Command::new("/bin/sh").args(["-c", "exec sleep 60"])).unwrap();
     let sleeper_pid = sleeper.id();
-    let failing = Command::new("/bin/sh")
-        .args(["-c", "exit 2"])
-        .spawn()
-        .unwrap();
+    let failing = FfmpegChild::spawn(Command::new("/bin/sh").args(["-c", "exit 2"])).unwrap();
     let mut children = vec![sleeper, failing];
 
     let result = wait_videotoolbox_capacity_children(
@@ -297,10 +293,8 @@ fn session_that_exits_while_its_progress_is_read_does_not_prove_overlap() {
     let progress = temp.path().join("session.progress");
     let made = Command::new("mkfifo").arg(&progress).status().unwrap();
     assert!(made.success());
-    let session = Command::new("/bin/sh")
-        .args(["-c", "exec sleep 60"])
-        .spawn()
-        .unwrap();
+    let session =
+        FfmpegChild::spawn(Command::new("/bin/sh").args(["-c", "exec sleep 60"])).unwrap();
     let pid = session.id().to_string();
     let writer_path = progress.clone();
     let writer = thread::spawn(move || {

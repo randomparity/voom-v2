@@ -17,6 +17,7 @@ use crate::client::{
     AcquireIdle, AcquireOutcome, ArtifactAccessPlan, LeaseDispatch, LeaseHeartbeatOutcome,
 };
 use crate::config::{AgentConfig, LoadedAgentConfig, TokenSource, WorkerConfig};
+use crate::tool_runs::ToolRunQueue;
 use rand::TryRngCore;
 use secrecy::SecretString;
 use serde_json::{Value as JsonValue, json};
@@ -318,6 +319,7 @@ pub(super) fn loaded_config_with_worker(worker: WorkerConfig) -> LoadedAgentConf
 
 pub(super) fn context(control: Arc<FakeControlPlane>) -> CoordinatorContext {
     CoordinatorContext {
+        tool_runs: ToolRunQueue::start(control.clone(), NodeId(7)),
         client: control,
         scan_client: None,
         endpoints: ChildEndpointRegistry::new(&[]),

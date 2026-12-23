@@ -795,7 +795,9 @@ If the job is still open and nothing is running it, cancel it with
 Failure reasons, command output, logs, reports and database copies can contain file paths
 from your machines. A path often shows a media title, a user name or a share name. VOOM
 may shorten a long reason but never removes paths from it
-([ADR 0161](../adr/0161-local-paths-in-failure-reasons.md)).
+([ADR 0161](../adr/0161-local-paths-in-failure-reasons.md)). The database also holds the full
+command of every FFmpeg, FFprobe and mkvmerge run
+([ADR 0167](../adr/0167-record-every-tool-run.md)).
 
 Before you post any of this outside your installation, for example in a bug report:
 

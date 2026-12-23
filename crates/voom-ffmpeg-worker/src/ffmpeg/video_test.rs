@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use voom_worker_protocol::{
-    NvidiaVideoAcceleratorDescriptor, TranscodeVideoExpectedFacts, TranscodeVideoInput,
-    TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest,
+    NvidiaVideoAcceleratorDescriptor, ToolRunPurpose, TranscodeVideoExpectedFacts,
+    TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest,
     VaapiVideoAcceleratorDescriptor, VideoHardwareAssignment, VideoToolboxDecodeCapability,
     VideoToolboxVideoAcceleratorDescriptor,
 };
@@ -1254,6 +1254,7 @@ fn cover_art_hardware_input_options_select_primary() {
 
 #[tokio::test]
 async fn cover_art_forced_decoder_preserves_discovery() {
+    let encode = ToolRunPurpose::Encode;
     let dir = tempfile::tempdir().unwrap();
     let config = FfmpegConfig::new(
         PathBuf::from("ffmpeg"),
@@ -1277,7 +1278,7 @@ async fn cover_art_forced_decoder_preserves_discovery() {
             "1",
         ])
         .arg(&image);
-    run_ffmpeg_command(&config, command).await.unwrap();
+    run_ffmpeg_command(&config, command, encode).await.unwrap();
     let mut command = Command::new(&config.ffmpeg_path);
     command
         .args([
@@ -1303,7 +1304,7 @@ async fn cover_art_forced_decoder_preserves_discovery() {
             "mimetype=image/jpeg",
         ])
         .arg(&source);
-    run_ffmpeg_command(&config, command).await.unwrap();
+    run_ffmpeg_command(&config, command, encode).await.unwrap();
     let mut planned = Command::new(&config.ffmpeg_path);
     append_hardware_input_args(
         &mut planned,
@@ -1345,7 +1346,7 @@ async fn cover_art_forced_decoder_preserves_discovery() {
             "attached_pic",
         ])
         .arg(&output);
-    run_ffmpeg_command(&config, command).await.unwrap();
+    run_ffmpeg_command(&config, command, encode).await.unwrap();
     let probe = probe_json(&config, &output).await.unwrap();
     let streams = probe["streams"].as_array().unwrap();
     assert_eq!(streams[0]["codec_name"], "h264");

@@ -8,7 +8,7 @@ use voom_core::format_iso8601;
 use voom_worker_protocol::{
     OperationDispatch, OperationFuture, OperationHandler, OperationKind, OperationRequest,
     OperationResponse, ProbeFileRequest, ProbeFileResult, ProbeFileStatus, ProgressFrame,
-    ProtocolError,
+    ProtocolError, ToolRunRecorder, ToolRunReports, tool_run_frame,
 };
 
 use crate::ffprobe::{FfprobeConfig, FfprobeError, malformed_worker_result};
@@ -20,7 +20,7 @@ pub fn operation_handler(config: FfprobeConfig) -> OperationHandler {
     Arc::new(move |req| handle_operation(req, config.clone()))
 }
 
-fn handle_operation(req: OperationRequest, config: FfprobeConfig) -> OperationFuture {
+fn handle_operation(req: OperationRequest, mut config: FfprobeConfig) -> OperationFuture {
     Box::pin(async move {
         if req.operation != OperationKind::ProbeFile {
             return Err(ProtocolError::UnknownOperation {
@@ -43,10 +43,13 @@ fn handle_operation(req: OperationRequest, config: FfprobeConfig) -> OperationFu
             }
         };
 
+        let (recorder, tool_runs) = ToolRunRecorder::channel();
+        config.tool_runs = recorder;
         stream_operation(
             lease_id,
             accepted_at,
             req.progress_idle_deadline_ms,
+            tool_runs,
             async move { Box::pin(probe_file(&payload, &config)).await },
         )
     })
@@ -133,6 +136,7 @@ fn stream_operation<F>(
     lease_id: voom_core::LeaseId,
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
+    mut tool_runs: ToolRunReports,
     operation: F,
 ) -> Result<OperationDispatch, ProtocolError>
 where
@@ -152,7 +156,19 @@ where
         loop {
             tokio::select! {
                 biased;
+                report = tool_runs.next() => {
+                    if writer.write_frame(&tool_run_frame(lease_id, seq, report)).is_err() {
+                        return;
+                    }
+                    seq += 1;
+                }
                 result = &mut operation => {
+                    while let Some(report) = tool_runs.try_next() {
+                        if writer.write_frame(&tool_run_frame(lease_id, seq, report)).is_err() {
+                            return;
+                        }
+                        seq += 1;
+                    }
                     let frame = terminal_frame(lease_id, seq, result);
                     let _ = writer.write_frame(&frame);
                     return;

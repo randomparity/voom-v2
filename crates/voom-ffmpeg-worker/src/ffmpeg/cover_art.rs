@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tokio::process::Command;
+use voom_worker_protocol::ToolRunPurpose;
 
 use super::audio_probe::{disposition_bool, stream_tag};
 use super::probe::probe_json;
@@ -229,7 +230,7 @@ async fn extract(
         ])
         .arg(output)
         .kill_on_drop(true);
-    run_ffmpeg_command(config, command).await
+    run_ffmpeg_command(config, command, ToolRunPurpose::ExtractCover).await
 }
 
 #[cfg(test)]

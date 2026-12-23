@@ -13,7 +13,7 @@ use self::schedule::{derive_schedule_rng, random_hex, schedule_rng_from};
 use self::shutdown::{
     RuntimeExit, ShutdownProgress, ShutdownSignalPhase, coordinator_exit, forced_shutdown_error,
     forward_os_shutdowns, forward_shutdowns, run_shutdown_tail_within, shutdown_deadline_error,
-    shutdown_kind_for_exit, signal_phase_for_exit, wait_for_coordinators,
+    shutdown_kind_for_exit, signal_phase_for_exit, until_second_signal, wait_for_coordinators,
 };
 use crate::child::{ChildSpec, ChildSupervisor, RunningChild};
 use crate::client::{
@@ -22,6 +22,7 @@ use crate::client::{
 };
 use crate::commit::{CommitCoordinatorContext, run_commit_coordinator};
 use crate::config::{LoadedAgentConfig, WorkerConfig};
+use crate::tool_runs::ToolRunQueue;
 use rand::TryRngCore;
 use rand::rngs::{OsRng, StdRng};
 use secrecy::SecretString;
@@ -51,6 +52,10 @@ pub(crate) use self::lease::{LeaseOutcome, consume_progress_stream, open_worker_
 pub(crate) use self::schedule::{centered_jitter, duration_millis_u32, new_key};
 pub use self::shutdown::ShutdownBudgets;
 pub(crate) use self::shutdown::{LeaseSettlement, RuntimeFatal, ShutdownForce, ShutdownKind};
+
+/// How long an exiting agent waits for its last tool-run reports. Less than one shutdown call
+/// budget, so sending them beside the last call adds nothing to the shutdown tail.
+const TOOL_RUN_EXIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// One live child's dispatch surface, published by its coordinator so the
 /// scan-session pump can reach workers it does not own (ADR 0077 plan-review
@@ -224,8 +229,19 @@ impl AgentRuntime {
 
     async fn run_with_seeded_shutdowns(
         self,
+        signals: mpsc::UnboundedReceiver<()>,
+        schedule_rng: StdRng,
+    ) -> Result<(), VoomError> {
+        let tool_runs = ToolRunQueue::start(self.client.clone(), self.config.config.node_id);
+        self.run_incarnation(signals, schedule_rng, &tool_runs)
+            .await
+    }
+
+    async fn run_incarnation(
+        self,
         mut signals: mpsc::UnboundedReceiver<()>,
         mut schedule_rng: StdRng,
+        tool_runs: &ToolRunQueue,
     ) -> Result<(), VoomError> {
         let incarnation_id = NodeIncarnationId::generate()?;
         let activation = tokio::select! {
@@ -245,12 +261,13 @@ impl AgentRuntime {
 
         let specs = self.child_specs(&activation)?;
         let startup_supervisor =
-            ChildSupervisor::new(self.shutdown_grace(), self.budgets.reap_after_kill);
+            ChildSupervisor::new(self.shutdown_grace(), self.budgets.reap_after_kill)
+                .with_tool_runs(tool_runs.clone());
         let children = match startup_supervisor.start_all(specs).await {
             Ok(children) => children,
             Err(error) => {
                 node_heartbeat.stop();
-                self.deactivate_after_startup_failure(incarnation_id, &mut signals)
+                self.deactivate_after_startup_failure(incarnation_id, &mut signals, tool_runs)
                     .await?;
                 return Err(VoomError::ExternalSystemUnavailable(format!(
                     "start node-agent children: {error}"
@@ -263,7 +280,7 @@ impl AgentRuntime {
         {
             node_heartbeat.stop();
             let shutdown = startup_supervisor.shutdown_all(children).await;
-            self.deactivate_after_startup_failure(incarnation_id, &mut signals)
+            self.deactivate_after_startup_failure(incarnation_id, &mut signals, tool_runs)
                 .await?;
             if let Err(shutdown_error) = shutdown {
                 return Err(VoomError::ExternalSystemUnavailable(format!(
@@ -281,6 +298,7 @@ impl AgentRuntime {
             incarnation_id,
             &shutdown_rx,
             &fatal_tx,
+            tool_runs,
             &mut schedule_rng,
         )?;
         let exit = tokio::select! {
@@ -311,6 +329,7 @@ impl AgentRuntime {
                 settled,
                 node_heartbeat,
                 &mut signals,
+                tool_runs,
             )
             .await
         };
@@ -325,6 +344,7 @@ impl AgentRuntime {
         &self,
         incarnation_id: NodeIncarnationId,
         signals: &mut mpsc::UnboundedReceiver<()>,
+        tool_runs: &ToolRunQueue,
     ) -> Result<(), VoomError> {
         let mut signal_phase = ShutdownSignalPhase::AwaitingFirst;
         self.deactivate_or_second_signal(
@@ -333,6 +353,7 @@ impl AgentRuntime {
             signals,
             &mut signal_phase,
             Instant::now() + self.budgets.call,
+            tool_runs,
         )
         .await
     }
@@ -344,14 +365,28 @@ impl AgentRuntime {
         settled: Result<ShutdownProgress, VoomError>,
         node_heartbeat: NodeHeartbeatHandle,
         signals: &mut mpsc::UnboundedReceiver<()>,
+        tool_runs: &ToolRunQueue,
     ) -> Result<(), VoomError> {
         // Stop the heartbeat before propagating a coordinator join failure, or the task
         // keeps heartbeating an incarnation this runtime has already abandoned.
         node_heartbeat.stop();
         let progress = settled?;
+        let mut signal_phase = progress.signal_phase;
         let reason = match &exit {
             RuntimeExit::Graceful => NodeIncarnationEndReason::GracefulShutdown,
-            RuntimeExit::Fatal(_) => return Err(exit.into_error()),
+            RuntimeExit::Fatal(_) => {
+                if progress.forced != Some(ShutdownForce::Signal) {
+                    let reports = async {
+                        tool_runs.flush(TOOL_RUN_EXIT_LIMIT).await;
+                        Ok(())
+                    };
+                    let deadline = Instant::now() + self.budgets.call;
+                    // The fatal error is the one to return, however this wait ends.
+                    let _ =
+                        until_second_signal(reports, signals, &mut signal_phase, deadline).await;
+                }
+                return Err(exit.into_error());
+            }
             RuntimeExit::RestartExhausted => NodeIncarnationEndReason::ChildRestartExhausted,
         };
         // A signal force is the operator saying stop, and skips the write as it always
@@ -360,13 +395,13 @@ impl AgentRuntime {
         if progress.forced == Some(ShutdownForce::Signal) {
             return Err(forced_shutdown_error());
         }
-        let mut signal_phase = progress.signal_phase;
         self.deactivate_or_second_signal(
             incarnation_id,
             reason,
             signals,
             &mut signal_phase,
             Instant::now() + self.budgets.call,
+            tool_runs,
         )
         .await?;
         if progress.forced == Some(ShutdownForce::Deadline) {
@@ -514,6 +549,7 @@ impl AgentRuntime {
         incarnation_id: NodeIncarnationId,
         shutdown: &watch::Receiver<ShutdownKind>,
         fatal_tx: &mpsc::UnboundedSender<RuntimeFatal>,
+        tool_runs: &ToolRunQueue,
         schedule_rng: &mut StdRng,
     ) -> Result<JoinSet<CoordinatorExit>, VoomError> {
         let workers = self
@@ -547,6 +583,7 @@ impl AgentRuntime {
                 worker: (*worker).clone(),
                 storage_roots: storage_roots.clone(),
                 probe_hash_reuse: self.config.config.probe_hash_reuse,
+                tool_runs: tool_runs.clone(),
                 fatal_tx: fatal_tx.clone(),
             };
             let coordinator_rng = derive_schedule_rng(schedule_rng);
@@ -592,8 +629,8 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Deactivate, letting a further termination signal abandon a deactivation that the
-    /// control plane is not answering. Every deactivation path uses this: the runbook
+    /// Deactivate and send the last tool-run reports, letting a further termination signal
+    /// abandon a wait that the control plane is not answering. Every deactivation path uses this: the runbook
     /// promises a second signal cancels blocked deactivation, without qualifying which
     /// reason ended the incarnation.
     ///
@@ -607,25 +644,16 @@ impl AgentRuntime {
         signals: &mut mpsc::UnboundedReceiver<()>,
         signal_phase: &mut ShutdownSignalPhase,
         deadline: Instant,
+        tool_runs: &ToolRunQueue,
     ) -> Result<(), VoomError> {
-        let deactivation = self.deactivate(incarnation_id, reason);
-        tokio::pin!(deactivation);
-        loop {
-            tokio::select! {
-                result = &mut deactivation => return result,
-                () = tokio::time::sleep_until(deadline) => {
-                    return Err(shutdown_deadline_error());
-                }
-                signal = signals.recv() => {
-                    let Some(()) = signal else {
-                        return Err(forced_shutdown_error());
-                    };
-                    if signal_phase.signal_forces() {
-                        return Err(forced_shutdown_error());
-                    }
-                }
-            }
-        }
+        let deactivation = async {
+            let (deactivated, ()) = tokio::join!(
+                self.deactivate(incarnation_id, reason),
+                tool_runs.flush(TOOL_RUN_EXIT_LIMIT)
+            );
+            deactivated
+        };
+        until_second_signal(deactivation, signals, signal_phase, deadline).await
     }
 
     fn shutdown_grace(&self) -> Duration {

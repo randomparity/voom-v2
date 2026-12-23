@@ -533,7 +533,8 @@ struct OwnerCommit {
 
 const OWNER_OUTPUT: &str = "remux-stage/t1-out.mkv";
 
-async fn owner_commit() -> OwnerCommit {
+/// Lease 1 holds a remux to [`OWNER_OUTPUT`] whose tool run is not recorded yet.
+async fn owner_remux() -> WaitFixture {
     let fixture = waiter_fixture().await;
     let pool = &fixture.publisher;
     voom_store::test_support::set_test_storage_root_self_defaults(pool)
@@ -575,6 +576,58 @@ async fn owner_commit() -> OwnerCommit {
     .execute(pool)
     .await
     .unwrap();
+    fixture
+}
+
+/// Report a run of `purpose` that wrote `output` and exited with `exit_code`, or did not end.
+async fn report_tool_run(
+    fixture: &WaitFixture,
+    purpose: ToolRunPurpose,
+    output: &str,
+    exit_code: Option<i32>,
+) {
+    use voom_worker_protocol::{
+        MediaTool, NodeToolRun, ToolRunBatch, ToolRunEnd, ToolRunReport, ToolRunStart,
+    };
+    let run_id = format!("{}-{output}-{exit_code:?}", purpose.as_str());
+    let start = ToolRunReport::Started(ToolRunStart {
+        run_id: run_id.clone(),
+        purpose,
+        tool: MediaTool::Mkvmerge,
+        tool_version: Some("v99".to_owned()),
+        program: "mkvmerge".to_owned(),
+        args: vec!["--output".to_owned(), format!("/library/{output}")],
+        cuda_visible_devices: None,
+        started_at: OffsetDateTime::UNIX_EPOCH,
+    });
+    let end = exit_code.map(|code| {
+        ToolRunReport::Ended(ToolRunEnd {
+            run_id,
+            duration_ms: 1,
+            exit_code: Some(code),
+            signal: None,
+            failure: None,
+            log_tail: String::new(),
+        })
+    });
+    let runs = std::iter::once(start)
+        .chain(end)
+        .map(|report| NodeToolRun {
+            worker_id: WorkerId(1),
+            lease_id: Some(LeaseId(1)),
+            scan_path: None,
+            report,
+        })
+        .collect();
+    let node_id = fixture.owner.node_id;
+    fixture
+        .cp
+        .record_tool_runs(&fixture.owner.token, ToolRunBatch { node_id, runs })
+        .await
+        .unwrap();
+}
+
+async fn stage_owner_remux(fixture: &WaitFixture) -> Result<PendingMedia, VoomError> {
     let input = owner_completion_input(&fixture.owner);
     let ticket = fixture
         .cp
@@ -583,10 +636,12 @@ async fn owner_commit() -> OwnerCommit {
         .await
         .unwrap()
         .unwrap();
-    let mut tx =
-        voom_store::tx::begin_read_then_write(&StorePool::wrap(pool), "test: owner publication")
-            .await
-            .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(&fixture.publisher),
+        "test: owner publication",
+    )
+    .await
+    .unwrap();
     let pending = stage_in_tx(
         &fixture.cp,
         &mut tx,
@@ -594,10 +649,39 @@ async fn owner_commit() -> OwnerCommit {
         &ticket,
         OffsetDateTime::UNIX_EPOCH,
     )
-    .await
-    .unwrap()
+    .await?
     .unwrap();
     tx.commit().await.unwrap();
+    Ok(pending)
+}
+
+#[tokio::test]
+async fn a_media_job_cannot_complete_without_the_run_that_wrote_its_output() {
+    use ToolRunPurpose::{IdentifyTracks, Remux};
+    let fixture = owner_remux().await;
+    for (purpose, output, exit_code) in [
+        (IdentifyTracks, OWNER_OUTPUT, Some(0)),
+        (Remux, "remux-stage/t1-other.mkv", Some(0)),
+        (Remux, OWNER_OUTPUT, None),
+        (Remux, OWNER_OUTPUT, Some(1)),
+    ] {
+        report_tool_run(&fixture, purpose, output, exit_code).await;
+        let refused = stage_owner_remux(&fixture).await.err();
+        assert!(
+            matches!(&refused, Some(VoomError::Conflict(message))
+                if message.contains("no record of the finished tool run")),
+            "{purpose:?} {output} {exit_code:?}: {refused:?}"
+        );
+    }
+    report_tool_run(&fixture, Remux, OWNER_OUTPUT, Some(0)).await;
+    stage_owner_remux(&fixture).await.unwrap();
+}
+
+async fn owner_commit() -> OwnerCommit {
+    let fixture = owner_remux().await;
+    report_tool_run(&fixture, ToolRunPurpose::Remux, OWNER_OUTPUT, Some(0)).await;
+    let pending = stage_owner_remux(&fixture).await.unwrap();
+    let pool = &fixture.publisher;
     let commit = pending.commits[0];
     let mut tx = voom_store::tx::begin_read_only(&StorePool::wrap(pool), "test: owner intent")
         .await

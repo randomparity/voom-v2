@@ -14,3 +14,4 @@ pub mod media;
 pub mod runtime;
 pub mod scan_client;
 pub mod scan_session;
+mod tool_runs;

@@ -104,6 +104,13 @@ agent after the control plane is replaced.
 Rolling the control plane back after such a failure was recorded needs the pre-upgrade database
 snapshot.
 
+**Tool-run records / protocol 7 (ADR 0167).** Persisted `media_dispatch.schema` advances from 6 to 7
+with the worker protocol, so let running jobs finish, then drain or operator-disposition
+unfinished schema-6 media work exactly as for protocol 5 above. Upgrade the control plane, every
+node agent and every bundled worker together. Migration 0051 only adds the `tool_runs` table. An
+older binary refuses the migrated database with `DB_SCHEMA_TOO_NEW`, so rolling back needs the
+pre-upgrade database snapshot. Files made before the upgrade have no recorded command.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

@@ -274,6 +274,7 @@ fn ffmpeg_config_from_preflight(
         preflight.ffmpeg_version,
         DEFAULT_PROCESS_TIMEOUT,
     )
+    .with_ffprobe_version(preflight.ffprobe_version)
     .with_available_video_encoders(available_video_encoders)
     .with_available_audio_encoders(available_audio_encoders)
     .with_pcm_wavex(preflight.pcm_wavex)

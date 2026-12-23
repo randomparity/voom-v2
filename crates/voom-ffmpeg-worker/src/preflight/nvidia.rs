@@ -13,8 +13,8 @@ use voom_worker_protocol::video_acceleration::{
 use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
     process::{
-        PROBE_TIMEOUT, ProbeDir, command_output, command_text, kill_and_reap, kill_and_reap_all,
-        parse_token, require_executable_file, wait_child_output,
+        FfmpegChild, PROBE_TIMEOUT, ProbeDir, command_output, command_text, ffmpeg_output,
+        parse_token, require_executable_file, stop_all, wait_child_output,
     },
 };
 
@@ -133,7 +133,7 @@ fn require_nvidia_build_features(ffmpeg_path: &Path) -> Result<(), FfmpegPreflig
     ] {
         let text = command_text(
             &format!("ffmpeg {flag}"),
-            command_output(Command::new(ffmpeg_path).arg("-hide_banner").arg(flag)),
+            ffmpeg_output(Command::new(ffmpeg_path).arg("-hide_banner").arg(flag)),
         )?;
         for token in required {
             if parse_token(&text, token).is_none() {
@@ -192,7 +192,7 @@ fn run_identity_attempt(
         "-",
     ]);
     command.stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = FfmpegChild::spawn(&mut command).map_err(|error| {
         FfmpegPreflightError::Failed(format!("NVENC identity encode failed to start: {error}"))
     })?;
     let pid = child.id();
@@ -201,9 +201,7 @@ fn run_identity_attempt(
         if let Some(status) = child.try_wait().map_err(|error| {
             FfmpegPreflightError::Failed(format!("polling NVENC identity encode: {error}"))
         })? {
-            let output = child.wait_with_output().map_err(|error| {
-                FfmpegPreflightError::Failed(format!("reaping NVENC identity encode: {error}"))
-            })?;
+            let output = wait_child_output(child, PROBE_TIMEOUT, "NVENC identity encode")?;
             if status.success() {
                 return Ok(false);
             }
@@ -215,7 +213,7 @@ fn run_identity_attempt(
         let uuid = match query_compute_uuid(config, pid) {
             Ok(uuid) => uuid,
             Err(error) => {
-                kill_and_reap(&mut child);
+                child.stop(&[]);
                 return Err(error);
             }
         };
@@ -225,7 +223,7 @@ fn run_identity_attempt(
                 command_text("NVENC identity encode", Ok(output))?;
                 return Ok(true);
             }
-            kill_and_reap(&mut child);
+            child.stop(&[]);
             return Err(FfmpegPreflightError::Failed(format!(
                 "NVENC PID {pid} ran on `{uuid}`, expected `{}`",
                 config.device_uuid
@@ -233,7 +231,7 @@ fn run_identity_attempt(
         }
         thread::sleep(IDENTITY_POLL_INTERVAL);
     }
-    kill_and_reap(&mut child);
+    child.stop(&[]);
     Ok(false)
 }
 
@@ -301,7 +299,7 @@ fn run_hevc_nvenc_smoke(
         "p4",
     ]);
     command.args(format_args).args(["-f", "null", "-"]);
-    command_text("HEVC NVENC smoke encode", command_output(&mut command)).map(|_| ())
+    command_text("HEVC NVENC smoke encode", ffmpeg_output(&mut command)).map(|_| ())
 }
 
 fn probe_nvidia_decoders(
@@ -356,7 +354,7 @@ fn create_decoder_fixture(
     command.arg(output);
     command_text(
         &format!("create {encoder} decoder fixture"),
-        command_output(&mut command),
+        ffmpeg_output(&mut command),
     )
     .map(|_| ())
 }
@@ -392,7 +390,7 @@ fn run_decoder_smoke(
     ]);
     command_text(
         &format!("{decoder} exact-device smoke decode"),
-        command_output(&mut command),
+        ffmpeg_output(&mut command),
     )
     .map(|_| ())
 }
@@ -430,10 +428,10 @@ fn prove_nvidia_capacity(
             "-",
         ]);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match command.spawn() {
+        match FfmpegChild::spawn(&mut command) {
             Ok(child) => children.push(child),
             Err(error) => {
-                kill_and_reap_all(&mut children);
+                stop_all(&mut children);
                 return Err(FfmpegPreflightError::Failed(format!(
                     "NVENC concurrency probe failed to start: {error}"
                 )));
@@ -444,7 +442,7 @@ fn prove_nvidia_capacity(
         let result = wait_child_output(child, PROBE_TIMEOUT, "NVENC concurrency probe")
             .and_then(|output| command_text("NVENC concurrency probe", Ok(output)));
         if let Err(error) = result {
-            kill_and_reap_all(&mut children);
+            stop_all(&mut children);
             return Err(error);
         }
     }

@@ -8,7 +8,10 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use voom_core::{ErrorCode, FailureClass};
 use voom_worker_protocol::startup::{FFPROBE_PROFILE_ENV, MediaToolProfile};
-use voom_worker_protocol::{FFPROBE_VERSION_TIMEOUT, WorkerStartupError, bounded_error_diagnostic};
+use voom_worker_protocol::{
+    FFPROBE_VERSION_TIMEOUT, MediaTool, ToolRunPurpose, ToolRunRecorder, WorkerStartupError,
+    bounded_error_diagnostic, startup_recorder,
+};
 
 pub const FFPROBE_BIN_ENV: &str = "VOOM_FFPROBE_BIN";
 const DEFAULT_FFPROBE_BIN: &str = "ffprobe";
@@ -19,6 +22,7 @@ pub struct FfprobeConfig {
     ffprobe_bin: OsString,
     provider_version: String,
     probe_timeout: Duration,
+    pub(crate) tool_runs: ToolRunRecorder,
 }
 
 impl FfprobeConfig {
@@ -67,6 +71,7 @@ impl FfprobeConfig {
             provider_version: detect_ffprobe_version(&ffprobe_bin, version_timeout)?,
             ffprobe_bin,
             probe_timeout,
+            tool_runs: ToolRunRecorder::default(),
         })
     }
 
@@ -208,18 +213,23 @@ pub async fn run_ffprobe_json(path: &Path, config: &FfprobeConfig) -> Result<Val
         .arg(path)
         .kill_on_drop(true);
 
-    let output = timeout(config.probe_timeout, command_output(&mut command))
-        .await
-        .map_err(|_| {
-            external_system_unavailable(
-                "timeout",
-                format!(
-                    "ffprobe exceeded {} seconds",
-                    config.probe_timeout.as_secs()
-                ),
-            )
-        })?
-        .map_err(|err| external_system_unavailable("spawn", err.to_string()))?;
+    let output = recorded_output(
+        config,
+        &mut command,
+        ToolRunPurpose::Probe,
+        config.probe_timeout,
+    )
+    .await
+    .map_err(|_| {
+        external_system_unavailable(
+            "timeout",
+            format!(
+                "ffprobe exceeded {} seconds",
+                config.probe_timeout.as_secs()
+            ),
+        )
+    })?
+    .map_err(|err| external_system_unavailable("spawn", err.to_string()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -273,11 +283,26 @@ fn detect_ffprobe_version(
         .arg("-version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = spawn_with_retry(&mut command).map_err(|source| FfprobeConfigError::Io {
+    let start_error = |source| FfprobeConfigError::Io {
         binary: binary.clone(),
         operation: "start version check",
         source,
-    })?;
+    };
+    let run = startup_recorder()
+        .start(
+            &command,
+            ToolRunPurpose::StartupCheck,
+            MediaTool::Ffprobe,
+            None,
+        )
+        .map_err(start_error)?;
+    let mut child = match spawn_with_retry(&mut command) {
+        Ok(child) => child,
+        Err(source) => {
+            run.failed(&source.to_string());
+            return Err(start_error(source));
+        }
+    };
     let stdout = drain_version_pipe(child.stdout.take(), false);
     let stderr = drain_version_pipe(child.stderr.take(), true);
     loop {
@@ -287,8 +312,15 @@ fn detect_ffprobe_version(
             source,
         })?;
         if let Some(status) = status {
-            let stdout = collect_version_pipe(&stdout, &binary, started, version_timeout)?;
-            let stderr = collect_version_pipe(&stderr, &binary, started, version_timeout)?;
+            let stdout = collect_version_pipe(&stdout, &binary, started, version_timeout);
+            let stderr = collect_version_pipe(&stderr, &binary, started, version_timeout);
+            run.exited(
+                status,
+                stderr
+                    .as_ref()
+                    .map_or(&[], |output| output.bytes.as_slice()),
+            );
+            let (stdout, stderr) = (stdout?, stderr?);
             if !status.success() {
                 return Err(FfprobeConfigError::Exit {
                     binary,
@@ -311,6 +343,7 @@ fn detect_ffprobe_version(
             return Ok(version);
         }
         if started.elapsed() >= version_timeout {
+            run.failed("no answer before the time limit");
             match child.kill() {
                 Ok(()) => {
                     child.wait().map_err(|source| FfprobeConfigError::Io {
@@ -440,7 +473,31 @@ fn try_reap_version_child_after_termination_failure(
     })
 }
 
-pub(crate) async fn command_output(command: &mut Command) -> io::Result<std::process::Output> {
+/// Runs `command` for at most `limit` and reports it (ADR 0167).
+pub(crate) async fn recorded_output(
+    config: &FfprobeConfig,
+    command: &mut Command,
+    purpose: ToolRunPurpose,
+    limit: Duration,
+) -> Result<io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let run = match config.tool_runs.start(
+        command.as_std(),
+        purpose,
+        MediaTool::Ffprobe,
+        Some(config.provider_version()),
+    ) {
+        Ok(run) => run,
+        Err(error) => return Ok(Err(error)),
+    };
+    let result = timeout(limit, command_output(command)).await;
+    match &result {
+        Ok(output) => run.output(output),
+        Err(_) => run.failed(&format!("no result within {} seconds", limit.as_secs())),
+    }
+    result
+}
+
+async fn command_output(command: &mut Command) -> io::Result<std::process::Output> {
     command.env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string());
     let mut attempts_remaining = 3;
     loop {

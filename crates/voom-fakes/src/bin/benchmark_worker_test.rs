@@ -198,6 +198,7 @@ fn benchmark_dispatch_emits_cadence_and_final_totals() {
                 result_elapsed = Some(payload["elapsed_worker_ns"].as_u64().unwrap());
                 result_throughput = Some(payload["worker_ops_per_second_milli"].as_u64().unwrap());
             }
+            ProgressFrame::ToolRun { .. } => unreachable!("the benchmark runs no tool"),
             ProgressFrame::Error { message, .. } => panic!("unexpected error frame: {message}"),
         }
     }

@@ -907,6 +907,7 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
                 request.lease_id,
                 OffsetDateTime::now_utc(),
                 PROGRESS_IDLE_DEADLINE_MS,
+                voom_worker_protocol::ToolRunRecorder::channel().1,
                 async move {
                     operation_release.notified().await;
                     Err(config_invalid("test", "finished".to_owned()))
@@ -1055,6 +1056,7 @@ async fn remux_fixture_with_mkvmerge(body: &str) -> RemuxFixture {
             command,
             provider_version: "mkvmerge v80.0 ('Roundabout') 64-bit".to_owned(),
             timeout: std::time::Duration::from_secs(5),
+            tool_runs: voom_worker_protocol::ToolRunRecorder::default(),
         },
     }
 }
@@ -1645,4 +1647,52 @@ async fn option_like_remux_paths_are_rejected_before_file_access_or_identify() {
         assert!(err.to_string().contains(field), "{err}");
         assert!(err.to_string().contains("must not begin with '-'"), "{err}");
     }
+}
+
+#[tokio::test]
+async fn a_remux_streams_each_tool_run_before_its_result() {
+    let fixture = remux_fixture().await;
+    let output = fixture.request.output.path.clone();
+    let request = OperationRequest {
+        operation: OperationKind::Remux,
+        lease_id: LeaseId(42),
+        payload: serde_json::json!(fixture.request),
+        heartbeat_deadline_ms: 1_000,
+        progress_idle_deadline_ms: 1_000,
+    };
+    let credentials = WorkerCredentials {
+        worker_id: WorkerId(7),
+        worker_epoch: 1,
+        secret: "secret".to_owned().into(),
+    };
+    let running = HttpServer::new(credentials.clone(), operation_handler(fixture.config))
+        .serve("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut dispatch = HttpClient::with_timeouts(running.bound, timeout, timeout)
+        .dispatch(&credentials, "remux", request)
+        .await
+        .unwrap();
+
+    let mut runs = Vec::new();
+    loop {
+        match dispatch.frames.next_frame().await.unwrap() {
+            NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }) => runs.push(report),
+            NdjsonOutcome::Frame(_) => {}
+            NdjsonOutcome::Terminated(ProgressFrame::Result { .. }) => break,
+            other => unreachable!("the remux succeeds: {other:?}"),
+        }
+    }
+    let starts: Vec<_> = runs
+        .iter()
+        .filter_map(|run| match run {
+            voom_worker_protocol::ToolRunReport::Started(start) => Some(start),
+            voom_worker_protocol::ToolRunReport::Ended(_) => None,
+        })
+        .collect();
+    let purposes: Vec<_> = starts.iter().map(|start| start.purpose.as_str()).collect();
+    assert_eq!(purposes, ["identify_tracks", "remux", "identify_tracks"]);
+    assert_eq!(runs.len(), 6, "each run also reports its end");
+    assert!(starts[1].args.contains(&output));
 }

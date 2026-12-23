@@ -32,7 +32,8 @@ use voom_store::repo::{
         nodes::SqliteNodeRepo, remote_idempotency::SqliteRemoteIdempotencyRepo,
         scheduler_decisions::SqliteSchedulerDecisionRepo,
         scheduler_node_limits::SqliteSchedulerNodeLimitRepo, tickets::SqliteTicketRepo,
-        workers::SqliteWorkerRepo, workflow_progress::SqliteWorkflowProgressRepo,
+        tool_runs::SqliteToolRunRepo, workers::SqliteWorkerRepo,
+        workflow_progress::SqliteWorkflowProgressRepo,
         workflow_summaries::SqliteWorkflowSummaryRepo,
     },
     external::SqliteExternalSystemRepo,
@@ -357,6 +358,7 @@ repo_views! {
         workflow_progress: SqliteWorkflowProgressRepo,
         use_leases: SqliteUseLeaseRepo,
         policy_inputs: SqlitePolicyInputRepo,
+        tool_runs: SqliteToolRunRepo,
     }
 }
 

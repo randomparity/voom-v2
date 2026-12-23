@@ -33,6 +33,7 @@ use crate::client::{ArtifactAccessPlan, ControlPlaneClient, LeaseDispatch};
 use crate::config::{AgentConfig, LoadedAgentConfig, TokenSource};
 use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, LeaseOutcome};
 use crate::scan_session::ScanPumpContext;
+use crate::tool_runs::ToolRunQueue;
 
 const SESSION: u64 = 1;
 /// `1970-01-01T00:00:00Z` — the shared fixture timestamp.
@@ -65,6 +66,7 @@ impl PumpFixture {
         context
             .storage_roots
             .insert(self.root_id.0, self.root_directory.path().to_owned());
+        context.tool_runs = ToolRunQueue::start(Arc::new(self.client.clone()), self.node_id);
         context
     }
 
@@ -312,6 +314,7 @@ fn pump_context(node_id: NodeId, incarnation_id: NodeIncarnationId) -> ScanPumpC
         progress_timeout: Duration::from_secs(5),
         storage_roots: std::collections::HashMap::new(),
         probe_hash_reuse: false,
+        tool_runs: ToolRunQueue::closed(),
     }
 }
 
@@ -617,8 +620,8 @@ impl ClientHandle for ScriptedSingleFileWorker {
             .await
             .push((idempotency_key.to_owned(), request.clone()));
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-        let operation = self.operation;
-        let behavior = self.behavior;
+        let (operation, behavior) = (self.operation, self.behavior);
+        let key = idempotency_key.to_owned();
         let dense = request.payload["path"]
             .as_str()
             .is_some_and(|path| path.ends_with("dense.mkv"));
@@ -627,6 +630,8 @@ impl ClientHandle for ScriptedSingleFileWorker {
                 drop(writer);
                 return;
             }
+            let run = voom_worker_protocol::tool_run_frame(request.lease_id, 0, started_run(&key));
+            write_frame(&mut writer, &run).await;
             let frame = match (operation, behavior) {
                 (OperationKind::HashFile, SingleFileBehavior::Agree) => {
                     single_file_result(request.lease_id, json!(agreeing_hash_result()))
@@ -710,10 +715,24 @@ impl ClientHandle for ScriptedSingleFileWorker {
     }
 }
 
+fn started_run(key: &str) -> voom_worker_protocol::ToolRunReport {
+    voom_worker_protocol::ToolRunReport::Started(voom_worker_protocol::ToolRunStart {
+        run_id: blake3::hash(key.as_bytes()).to_hex().to_string(),
+        purpose: voom_worker_protocol::ToolRunPurpose::Probe,
+        tool: voom_worker_protocol::MediaTool::Ffprobe,
+        tool_version: None,
+        program: "ffprobe".to_owned(),
+        args: Vec::new(),
+        cuda_visible_devices: None,
+        started_at: time::OffsetDateTime::UNIX_EPOCH,
+    })
+}
+
+/// Every single-file answer follows one tool run, so its sequence is 1.
 fn single_file_result(lease_id: LeaseId, payload: JsonValue) -> ProgressFrame {
     ProgressFrame::Result {
         lease_id,
-        seq: 0,
+        seq: 1,
         emitted_at: time::OffsetDateTime::UNIX_EPOCH,
         payload,
     }
@@ -728,7 +747,7 @@ fn single_file_error(
 ) -> ProgressFrame {
     ProgressFrame::Error {
         lease_id,
-        seq: 0,
+        seq: 1,
         emitted_at: time::OffsetDateTime::UNIX_EPOCH,
         class,
         code,
@@ -1760,4 +1779,35 @@ async fn guarded_probe_crash_publishes_nothing() {
 #[tokio::test]
 async fn hash_crash_publishes_nothing() {
     assert_crash_publishes_nothing(SingleFileBehavior::StreamEnd, SingleFileBehavior::Agree).await;
+}
+
+#[tokio::test]
+async fn scan_runs_are_stored_with_the_file_version_their_batch_published() {
+    let fixture = pump_fixture().await;
+    sqlx::query(
+        "INSERT INTO leases (id, ticket_id, worker_id, state, acquired_at, expires_at, \
+         last_heartbeat_at, ttl_seconds) SELECT 77, id, 1, 'held', '1970-01-01T00:00:00Z', \
+         '1970-01-01T00:01:00Z', '1970-01-01T00:00:00Z', 60 FROM tickets",
+    )
+    .execute(&fixture.db)
+    .await
+    .unwrap();
+
+    let agree = SingleFileBehavior::Agree;
+    let (outcome, _) = pump_one_candidate(&fixture, agree, agree, false).await;
+
+    assert!(matches!(outcome, LeaseOutcome::Complete(_)));
+    let runs: Vec<(Option<i64>, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT scan_session_id, relative_path, file_version_id FROM tool_runs ORDER BY id",
+    )
+    .fetch_all(&fixture.db)
+    .await
+    .unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT id FROM file_versions")
+        .fetch_one(&fixture.db)
+        .await
+        .unwrap();
+    let session = i64::try_from(SESSION).unwrap();
+    let expected = (Some(session), Some("film.mkv".to_owned()), Some(version));
+    assert_eq!(runs, [expected.clone(), expected]);
 }

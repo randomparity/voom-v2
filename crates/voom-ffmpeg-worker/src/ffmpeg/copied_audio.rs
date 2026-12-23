@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
-use voom_worker_protocol::AudioStreamRef;
+use voom_worker_protocol::{AudioStreamRef, MediaTool, ToolRunPurpose};
 
 use super::audio_probe::audio_stream_values;
 use super::probe::probe_json;
@@ -243,11 +243,10 @@ async fn packets(
         .collect())
 }
 
-async fn stderr(reader: impl AsyncRead + Unpin) -> Result<(), FfmpegError> {
-    let mut bytes = Vec::new();
+async fn stderr(reader: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> Result<(), FfmpegError> {
     reader
         .take(STDERR_LIMIT + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .await
         .map_err(|_| invalid("probe diagnostic read failed"))?;
     if bytes.len() as u64 > STDERR_LIMIT {
@@ -274,7 +273,8 @@ async fn collect(
     if known.len() != metadata.len() {
         return Err(invalid("duplicate audio stream index"));
     }
-    let mut child = Command::new(&config.ffprobe_path)
+    let mut command = Command::new(&config.ffprobe_path);
+    command
         .args([
             "-v",
             "error",
@@ -293,9 +293,23 @@ async fn collect(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| invalid("packet probe could not start"))?;
+        .kill_on_drop(true);
+    let run = config
+        .tool_runs
+        .start(
+            command.as_std(),
+            ToolRunPurpose::CompareAudio,
+            MediaTool::Ffprobe,
+            config.ffprobe_version.as_deref(),
+        )
+        .map_err(|error| FfmpegError::RequestRejected(error.to_string()))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            run.failed(&error.to_string());
+            return Err(invalid("packet probe could not start"));
+        }
+    };
     let stdout = child
         .stdout
         .take()
@@ -304,15 +318,29 @@ async fn collect(
         .stderr
         .take()
         .ok_or_else(|| invalid("missing diagnostic pipe"))?;
+    let mut log = Vec::new();
     let outcome = timeout(config.process_timeout, async {
-        tokio::try_join!(packets(stdout, streams, known), stderr(errors), async {
-            child
-                .wait()
-                .await
-                .map_err(|_| invalid("packet probe wait failed"))
-        })
+        tokio::try_join!(
+            packets(stdout, streams, known),
+            stderr(errors, &mut log),
+            async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| invalid("packet probe wait failed"))
+            }
+        )
     })
     .await;
+    // Errors on stderr end the check even when the process itself exits normally.
+    match &outcome {
+        Ok(Ok((_, (), status))) => run.exited(*status, &log),
+        Ok(Err(error)) => match child.try_wait() {
+            Ok(Some(status)) => run.exited(status, &log),
+            _ => run.stopped(&error.to_string(), &log),
+        },
+        Err(_) => run.stopped("packet probe timed out", &log),
+    }
     match outcome {
         Ok(Ok((packets, (), status))) if status.success() => Ok(packets),
         other => {

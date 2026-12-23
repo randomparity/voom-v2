@@ -3,7 +3,10 @@ use std::future::Future;
 use std::time::Duration;
 use time::OffsetDateTime;
 use voom_core::LeaseId;
-use voom_worker_protocol::{OperationDispatch, OperationResponse, ProgressFrame, ProtocolError};
+use voom_worker_protocol::{
+    OperationDispatch, OperationResponse, ProgressFrame, ProtocolError, ToolRunReports,
+    tool_run_frame,
+};
 
 use super::{
     MAX_PROGRESS_INTERVAL, PROVIDER, StreamingOperation, TranscodeVideoError,
@@ -12,6 +15,7 @@ use super::{
 
 pub(super) fn stream_operation<T, F>(
     context: StreamingOperation,
+    mut tool_runs: ToolRunReports,
     operation: F,
 ) -> Result<OperationDispatch, ProtocolError>
 where
@@ -38,7 +42,22 @@ where
         loop {
             tokio::select! {
                 biased;
+                report = tool_runs.next() => {
+                    if writer.write_frame(&tool_run_frame(context.lease_id, seq, report)).is_err() {
+                        return;
+                    }
+                    seq += 1;
+                }
                 result = &mut operation => {
+                    while let Some(report) = tool_runs.try_next() {
+                        if writer
+                            .write_frame(&tool_run_frame(context.lease_id, seq, report))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        seq += 1;
+                    }
                     let frame = match result {
                         Ok(result) => match result_frame(context.lease_id, seq, result) {
                             Ok(frame) => frame,

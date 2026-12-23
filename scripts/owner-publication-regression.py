@@ -276,6 +276,11 @@ def main():
                 assert before[table] == reused[table], f"semantic reuse rewrote {table}"
             assert len(reused["tickets"]) == len(before["tickets"]) + 1
             assert reused["tickets"][-1]["state"] == "succeeded"
+            made_by = json.loads(reused["tickets"][-1]["result"])["reused_tool_run_ids"]
+            with sqlite3.connect(f"file:{run}/stack/voom.db?mode=ro", uri=True) as database:
+                encodes = [row[0] for row in database.execute(
+                    "SELECT run_id FROM tool_runs WHERE purpose = 'encode' AND exit_code = 0")]
+            assert encodes and set(encodes) <= set(made_by), "reuse must name the runs that made the audio"
             assert output_before == [(output.stat().st_mtime_ns, hashlib.sha256(output.read_bytes()).hexdigest()) for output in outputs]
             owner = next(process for name, process in stack.children if name == "voom-node-agent")
             stack.proxy.check_captured_operator_recovery(owner)

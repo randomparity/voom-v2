@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use tokio::process::Command;
 use voom_core::{VideoEncoderBackend, nvidia_decoder_for_video_codec};
-use voom_worker_protocol::{TranscodeVideoProfile, TranscodeVideoRequest};
+use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
 use super::args::{container_args, scale_args, software_scale_filter, video_codec_args};
 use super::cover_art;
@@ -105,7 +105,7 @@ pub async fn run_ffmpeg_transcode(
     }
     command.arg(output).kill_on_drop(true);
 
-    run_ffmpeg_command(config, command).await?;
+    run_ffmpeg_command(config, command, ToolRunPurpose::Encode).await?;
     if let Some(subtitles) = subtitles {
         subtitles.close()?;
     }

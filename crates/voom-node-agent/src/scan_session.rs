@@ -27,11 +27,12 @@ use voom_worker_protocol::{
     ScanCandidateFile, ScanLibraryResult, WorkerCredentials,
 };
 
-use crate::client::{ControlPlaneClient, LeaseDispatch, RetryRequest};
+use crate::client::{ControlPlaneClient, LeaseDispatch, RetryRequest, production_request_budget};
 use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, LeaseOutcome};
 use crate::scan_client::{
     ScanBatchRequest, ScanCompleteRequest, ScanFailRequest, ScanObservationWire, ScanStartRequest,
 };
+use crate::tool_runs::{ToolRunQueue, ToolRunScope};
 
 /// Candidate pipelines in flight at once.
 const MAX_IN_FLIGHT: usize = 4;
@@ -55,6 +56,7 @@ pub(crate) struct ScanPumpContext {
     pub storage_roots: HashMap<u64, PathBuf>,
     /// Send the ADR 0120 reuse guard with each primary probe.
     pub probe_hash_reuse: bool,
+    pub tool_runs: ToolRunQueue,
 }
 
 /// What one candidate contributed to the run counters.
@@ -520,7 +522,9 @@ async fn dispatch_scan_library(
                     "scan worker emitted a terminal frame as non-terminal progress",
                 ));
             }
-            Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Progress { .. }))) => {
+            Ok(Ok(NdjsonOutcome::Terminated(
+                ProgressFrame::Progress { .. } | ProgressFrame::ToolRun { .. },
+            ))) => {
                 return Err(PumpFailure::new(
                     FailureClass::MalformedWorkerResult,
                     "scan worker terminated with a progress frame",
@@ -559,6 +563,7 @@ async fn dispatch_until_terminal(
     request: OperationRequest,
     idempotency_key: &str,
     progress_timeout: Duration,
+    tool_runs: &ToolRunScope,
 ) -> Result<WorkerTerminal, String> {
     let mut stream = open_dispatch_stream(
         child,
@@ -578,10 +583,15 @@ async fn dispatch_until_terminal(
             }
             // Single-file operations carry no interesting progress frames.
             Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::Progress { .. }))) => {}
+            Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }))) => {
+                tool_runs.report(report);
+            }
             Ok(Ok(NdjsonOutcome::Frame(_))) => {
                 return Err("worker emitted a terminal frame as non-terminal progress".to_owned());
             }
-            Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Progress { .. }))) => {
+            Ok(Ok(NdjsonOutcome::Terminated(
+                ProgressFrame::Progress { .. } | ProgressFrame::ToolRun { .. },
+            ))) => {
                 return Err("worker terminated with a progress frame".to_owned());
             }
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Result { payload, .. }))) => {
@@ -681,6 +691,11 @@ async fn hash_one(
         request,
         &key,
         context.progress_timeout,
+        &context
+            .tool_runs
+            .clone()
+            .scope(endpoint.credentials.worker_id, Some(context.lease_id))
+            .for_scan_path(relative_locator),
     )
     .await
     {
@@ -761,6 +776,11 @@ async fn probe_primary(
         request,
         &key,
         context.progress_timeout,
+        &context
+            .tool_runs
+            .clone()
+            .scope(endpoint.credentials.worker_id, Some(context.lease_id))
+            .for_scan_path(primary.provider_relative_locator.as_str()),
     )
     .await
     {
@@ -1013,6 +1033,11 @@ impl<'a> BatchSubmitter<'a> {
     }
 
     async fn flush(&mut self) -> Result<(), PumpFailure> {
+        // Publishing the batch gives the runs it holds their file version, so they go first.
+        self.context
+            .tool_runs
+            .flush(production_request_budget())
+            .await;
         let sequence = self.next_sequence;
         let observations = std::mem::take(&mut self.buffer);
         self.estimated_bytes = 0;

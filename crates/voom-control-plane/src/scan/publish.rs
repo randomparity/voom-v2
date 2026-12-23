@@ -14,7 +14,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use voom_core::{
     BundleId, FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator,
-    ScanObservationEvidence, ScanSidecarEvidence, StorageRootId, VoomError,
+    ScanObservationEvidence, ScanSessionId, ScanSidecarEvidence, StorageRootId, VoomError,
 };
 use voom_events::payload::{
     AssetBundleMemberAddedPayload, FileAssetCreatedPayload, FileLocationRootedAliasedPayload,
@@ -46,7 +46,7 @@ pub(super) async fn publish_evidence_in_tx(
     control_plane: &ControlPlane,
     tx: &mut StoreTx<'_>,
     observations: &[ScanObservation],
-    storage_root_id: StorageRootId,
+    session: (ScanSessionId, StorageRootId),
     now: OffsetDateTime,
 ) -> Result<PublicationSummary, VoomError> {
     let mut summary = PublicationSummary {
@@ -57,15 +57,7 @@ pub(super) async fn publish_evidence_in_tx(
         let Some(evidence) = observation.evidence.as_ref() else {
             continue;
         };
-        let hardlink = publish_one(
-            control_plane,
-            tx,
-            observation,
-            evidence,
-            storage_root_id,
-            now,
-        )
-        .await?;
+        let hardlink = publish_one(control_plane, tx, observation, evidence, session, now).await?;
         summary.published += 1;
         if hardlink {
             summary.hardlinked += 1;
@@ -101,7 +93,7 @@ async fn publish_one(
     tx: &mut StoreTx<'_>,
     observation: &ScanObservation,
     evidence: &ScanObservationEvidence,
-    storage_root_id: StorageRootId,
+    (session, storage_root_id): (ScanSessionId, StorageRootId),
     now: OffsetDateTime,
 ) -> Result<bool, VoomError> {
     let candidate = PublishedFacts::from_evidence(evidence);
@@ -143,6 +135,16 @@ async fn publish_one(
                 }
             }
         };
+
+    control_plane
+        .tool_runs()
+        .bind_scanned_file_in_tx(
+            tx,
+            session,
+            observation.provider_relative_locator.as_str(),
+            resolved.file_version_id,
+        )
+        .await?;
 
     // Per-file probe provenance remains with the owner session's batches.
     crate::media_snapshot::record_with_event_in_tx(

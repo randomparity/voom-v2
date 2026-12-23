@@ -4,7 +4,8 @@
 use serde_json::{Value, json};
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
-    ArtifactHandleId, FileLocationId, FileVersionId, MediaSnapshotId, NodeId, VoomError, WorkerId,
+    ArtifactHandleId, FileLocationId, FileVersionId, LeaseId, MediaSnapshotId, NodeId, VoomError,
+    WorkerId,
 };
 use voom_store::StoreTx;
 use voom_store::repo::execution::leases::Lease;
@@ -40,7 +41,13 @@ struct ValidatedCommit {
     version: FileVersion,
     snapshot: MediaSnapshot,
     path: std::path::PathBuf,
-    original_worker_id: Option<WorkerId>,
+    original: Option<OriginalRun>,
+}
+
+/// Who made the committed audio, when an owner node did.
+struct OriginalRun {
+    worker_id: WorkerId,
+    lease_id: LeaseId,
 }
 
 fn missing() -> VoomError {
@@ -131,7 +138,7 @@ async fn validate_in_tx(
             "committed audio catalog, verification, snapshot or lineage disagree".to_owned(),
         ));
     }
-    let original_worker_id = validate_original_provenance_in_tx(
+    let original = validate_original_provenance_in_tx(
         cp,
         tx,
         &verification,
@@ -161,17 +168,30 @@ async fn validate_in_tx(
         version,
         snapshot,
         path,
-        original_worker_id,
+        original,
     })
 }
 
-fn current_result(
+async fn current_result_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
     ticket: &Ticket,
     lease: &Lease,
     source_id: FileVersionId,
     committed: &ValidatedCommit,
     raw: Value,
 ) -> Result<Value, VoomError> {
+    // Empty when the audio was made before tool runs were recorded.
+    let tool_run_ids: Vec<String> = match &committed.original {
+        None => Vec::new(),
+        Some(original) => cp
+            .tool_runs()
+            .list_for_lease_in_tx(tx, original.lease_id)
+            .await?
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect(),
+    };
     let mut result = raw;
     let object = result.as_object_mut().ok_or_else(missing)?;
     object.extend(serde_json::from_value::<serde_json::Map<String, Value>>(json!({
@@ -182,6 +202,7 @@ fn current_result(
         "verification_id": committed.verification.id, "commit_record_id": committed.record.id,
         "result_file_version_id": committed.version.id, "result_file_location_id": committed.record.result_file_location_id,
         "result_media_snapshot_id": committed.snapshot.id,
+        "reused_tool_run_ids": tool_run_ids,
     })).map_err(|error| VoomError::Internal(format!("encode committed audio reuse: {error}")))?);
     Ok(result)
 }
@@ -220,8 +241,9 @@ pub(super) async fn extraction_in_tx(
         };
         let committed = validate_in_tx(cp, tx, owner, &identity, &raw).await?;
         if committed
-            .original_worker_id
-            .is_some_and(|worker| worker != attempt.worker_id)
+            .original
+            .as_ref()
+            .is_some_and(|original| original.worker_id != attempt.worker_id)
         {
             return Err(VoomError::database(
                 "committed extraction original worker differs from its attempt".to_owned(),
@@ -268,13 +290,16 @@ pub(super) async fn extraction_in_tx(
             first = Some(committed);
         }
     }
-    let mut result = current_result(
+    let mut result = current_result_in_tx(
+        cp,
+        tx,
         ticket,
         lease,
         operation.operation.source_file_version_id,
         &first.ok_or_else(missing)?,
         raw,
-    )?;
+    )
+    .await?;
     result.as_object_mut().ok_or_else(missing)?.insert(
         "outputs".to_owned(),
         serde_json::to_value(outputs).map_err(|error| {
@@ -311,8 +336,9 @@ pub(super) async fn synthesis_in_tx(
     };
     let committed = validate_in_tx(cp, tx, owner, &identity, &raw).await?;
     if committed
-        .original_worker_id
-        .is_some_and(|worker| worker != attempt.worker_id)
+        .original
+        .as_ref()
+        .is_some_and(|original| original.worker_id != attempt.worker_id)
     {
         return Err(VoomError::database(
             "committed synthesis original worker differs from its attempt".to_owned(),
@@ -321,13 +347,16 @@ pub(super) async fn synthesis_in_tx(
     if stored.result_file_asset_id != Some(committed.version.file_asset_id) {
         return Err(missing());
     }
-    let mut result = current_result(
+    let mut result = current_result_in_tx(
+        cp,
+        tx,
         ticket,
         lease,
         stored.source_file_version_id,
         &committed,
         raw,
-    )?;
+    )
+    .await?;
     let companions = super::audio::synthesis_reports(
         operation,
         &committed.record,
@@ -361,8 +390,8 @@ async fn validate_original_provenance_in_tx(
     version: &FileVersion,
     identity: &AudioCommitIdentity,
     worker_result: &Value,
-) -> Result<Option<WorkerId>, VoomError> {
-    let mut original_worker_id = None;
+) -> Result<Option<OriginalRun>, VoomError> {
+    let mut original_run = None;
     if verification.report.get("remote_completion").is_some() {
         let original: super::RemoteMediaCompletionContext =
             super::decode_report(&verification.report, "remote_completion")?;
@@ -403,7 +432,10 @@ async fn validate_original_provenance_in_tx(
                 "committed audio original owner provenance differs".to_owned(),
             ));
         }
-        original_worker_id = Some(original.worker_id);
+        original_run = Some(OriginalRun {
+            worker_id: original.worker_id,
+            lease_id: original.lease_id,
+        });
     } else if verification.report.get("owner_probe").is_some() {
         return Err(VoomError::database(
             "committed owner audio lost original completion provenance".to_owned(),
@@ -417,5 +449,5 @@ async fn validate_original_provenance_in_tx(
             "committed audio probe snapshot lacks canonical identities".to_owned(),
         ));
     }
-    Ok(original_worker_id)
+    Ok(original_run)
 }

@@ -13,6 +13,7 @@ use crate::client::{
     RetryRequest, WorkerReadinessOutcome, WorkerReadinessRequest,
 };
 use crate::config::AgentConfig;
+use crate::tool_runs::ToolRunReceiver;
 use async_trait::async_trait;
 use voom_core::ids::ArtifactCommitIntentId;
 use voom_core::{LeaseId, NodeIncarnationId, VoomError, WorkerId, WorkerReadiness};
@@ -47,7 +48,7 @@ pub(super) async fn set_worker_readiness(
 }
 
 #[async_trait]
-pub(crate) trait ControlPlaneApi: std::fmt::Debug + Send + Sync {
+pub(crate) trait ControlPlaneApi: ToolRunReceiver + std::fmt::Debug + Send + Sync {
     async fn activate(
         &self,
         node_id: voom_core::NodeId,

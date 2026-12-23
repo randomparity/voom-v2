@@ -2,22 +2,22 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use voom_core::VAAPI_VIDEO_DECODERS;
 use voom_worker_protocol::{
-    VAAPI_READINESS_DEADLINE,
+    MediaTool, VAAPI_READINESS_DEADLINE,
     video_acceleration::{VAAPI_PIXEL_FORMAT_8BIT, VAAPI_PIXEL_FORMAT_10BIT},
 };
 
 use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
     process::{
-        PROBE_TIMEOUT, ProbeDir, command_output, command_output_within, command_text,
-        kill_and_reap_all, parse_token, progress_reports_frame,
+        FfmpegChild, PROBE_TIMEOUT, ProbeDir, command_text, ffmpeg_output, parse_token,
+        progress_reports_frame, tool_output_within,
     },
 };
 
@@ -177,7 +177,7 @@ fn require_vaapi_build_features(
     ] {
         let text = command_text(
             &format!("ffmpeg {flag}"),
-            command_output(Command::new(ffmpeg_path).arg("-hide_banner").arg(flag)),
+            ffmpeg_output(Command::new(ffmpeg_path).arg("-hide_banner").arg(flag)),
         )?;
         for token in required {
             if parse_token(&text, token).is_none() {
@@ -225,7 +225,7 @@ fn probe_vaapi_identity(
     ]);
     let text = command_text(
         &format!("VAAPI device identity probe on `{}`", node.display()),
-        command_output_within(&mut command, config.clocks.probe_timeout),
+        tool_output_within(MediaTool::Ffmpeg, &mut command, config.clocks.probe_timeout),
     )?;
     let driver = text
         .lines()
@@ -339,7 +339,7 @@ fn run_vaapi_encode_probe(
     let mut command = vaapi_encode_probe_command(ffmpeg_path, node, &output, pixel_format);
     let result = command_text(
         "probe encode",
-        command_output_within(&mut command, config.clocks.probe_timeout),
+        tool_output_within(MediaTool::Ffmpeg, &mut command, config.clocks.probe_timeout),
     );
     if let Err(FfmpegPreflightError::Failed(detail)) = result {
         return Err(encode_probe_error(config, node, pixel_format, &detail));
@@ -470,7 +470,7 @@ fn run_vaapi_decode_probe(
     command.args(["-frames:v", "1", "-an", "-f", "null", "-"]);
     command_text(
         "exact-device smoke decode",
-        command_output_within(&mut command, config.clocks.probe_timeout),
+        tool_output_within(MediaTool::Ffmpeg, &mut command, config.clocks.probe_timeout),
     )
     .map(|_| ())
 }
@@ -509,7 +509,7 @@ fn prove_vaapi_capacity(
 }
 
 struct CapacitySession {
-    child: Child,
+    child: FfmpegChild,
     progress: PathBuf,
     log: PathBuf,
 }
@@ -526,11 +526,12 @@ fn spawn_capacity_session(
     let log_file = std::fs::File::create(&log)
         .map_err(|error| format!("creating `{}`: {error}", log.display()))?;
     let hold_seconds = config.clocks.capacity_clock.as_secs() + 1;
-    let child = vaapi_capacity_command(ffmpeg_path, node, &progress, hold_seconds)
+    let mut command = vaapi_capacity_command(ffmpeg_path, node, &progress, hold_seconds);
+    command
         .env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log_file))
-        .spawn()
+        .stderr(Stdio::from(log_file));
+    let child = FfmpegChild::spawn(&mut command)
         .map_err(|error| format!("session {} failed to start: {error}", index + 1))?;
     Ok(CapacitySession {
         child,
@@ -540,8 +541,11 @@ fn spawn_capacity_session(
 }
 
 fn release_sessions(sessions: &mut Vec<CapacitySession>) {
-    let mut children: Vec<Child> = sessions.drain(..).map(|session| session.child).collect();
-    kill_and_reap_all(&mut children);
+    for session in sessions.drain(..) {
+        session
+            .child
+            .stop(&std::fs::read(&session.log).unwrap_or_default());
+    }
 }
 
 /// Polls until every session has reported a first frame while every child is still running.

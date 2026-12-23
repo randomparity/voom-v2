@@ -199,10 +199,15 @@ pub(crate) async fn media_outcome(
             Ok(stream) => stream,
             Err(outcome) => return outcome,
         };
-    let result_payload = match consume_progress_stream(stream, context.progress_timeout).await {
-        LeaseOutcome::Complete(payload) => payload,
-        other => return other,
-    };
+    let tool_runs = context
+        .tool_runs
+        .clone()
+        .scope(credentials.worker_id, Some(dispatch.lease_id));
+    let result_payload =
+        match consume_progress_stream(stream, context.progress_timeout, &tool_runs).await {
+            LeaseOutcome::Complete(payload) => payload,
+            other => return other,
+        };
 
     // Step 6: parse, independently observe, verify, and attach evidence.
     settle_media_result(
@@ -903,6 +908,10 @@ async fn probe_output(
     .ok()?
     .ok()?;
     let mut frames = stream.frames;
+    let tool_runs = context
+        .tool_runs
+        .clone()
+        .scope(endpoint.credentials.worker_id, Some(dispatch.lease_id));
     loop {
         match tokio::time::timeout(context.progress_timeout, frames.next_frame()).await {
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Result { payload, .. }))) => {
@@ -922,6 +931,9 @@ async fn probe_output(
                 });
             }
             Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::Progress { .. }))) => {}
+            Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }))) => {
+                tool_runs.report(report);
+            }
             Ok(Ok(_) | Err(_)) | Err(_) => return None,
         }
     }

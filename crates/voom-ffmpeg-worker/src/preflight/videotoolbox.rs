@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
@@ -11,8 +11,8 @@ use voom_worker_protocol::VideoToolboxDecodeCapability;
 use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
     process::{
-        PROBE_TIMEOUT, ProbeDir, command_output, command_text, first_output_line,
-        kill_and_reap_all, parse_token, progress_reports_frame, wait_child_output,
+        FfmpegChild, PROBE_TIMEOUT, ProbeDir, command_output, command_text, ffmpeg_output,
+        first_output_line, parse_token, progress_reports_frame, stop_all, wait_child_output,
     },
     validate_resource_id,
 };
@@ -193,7 +193,7 @@ fn require_videotoolbox_build_features(ffmpeg_path: &Path) -> Result<(), FfmpegP
     ] {
         let text = command_text(
             &format!("ffmpeg {flag}"),
-            command_output(Command::new(ffmpeg_path).arg("-hide_banner").arg(flag)),
+            ffmpeg_output(Command::new(ffmpeg_path).arg("-hide_banner").arg(flag)),
         )?;
         for token in required {
             if parse_token(&text, token).is_none() {
@@ -291,7 +291,7 @@ fn create_videotoolbox_fixture(
     command.args(["-f", "matroska", "-y"]).arg(output);
     command_text(
         &format!("create VideoToolbox {} fixture", spec.name),
-        command_output(&mut command),
+        ffmpeg_output(&mut command),
     )
     .map(|_| ())
 }
@@ -365,7 +365,7 @@ fn run_videotoolbox_decoder_smoke(
     let mut command = videotoolbox_decoder_smoke_command(ffmpeg_path, fixture);
     command_text(
         &format!("VideoToolbox {} decoder smoke", fixture.spec.name),
-        command_output(&mut command),
+        ffmpeg_output(&mut command),
     )
     .map(|_| ())
 }
@@ -511,13 +511,13 @@ fn prove_videotoolbox_capacity_group(
             &progress_path,
         );
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        match command.spawn() {
+        match FfmpegChild::spawn(&mut command) {
             Ok(child) => {
                 children.push(child);
                 progress_paths.push(progress_path);
             }
             Err(error) => {
-                kill_and_reap_all(&mut children);
+                stop_all(&mut children);
                 return Err(FfmpegPreflightError::Failed(format!(
                     "VideoToolbox {name} capacity process failed to start: {error}"
                 )));
@@ -530,13 +530,13 @@ fn prove_videotoolbox_capacity_group(
 
 fn wait_videotoolbox_capacity_children(
     name: &str,
-    children: &mut Vec<Child>,
+    children: &mut Vec<FfmpegChild>,
     deadline: std::time::Instant,
 ) -> Result<(), FfmpegPreflightError> {
     while !children.is_empty() {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            kill_and_reap_all(children);
+            stop_all(children);
             return Err(FfmpegPreflightError::Failed(format!(
                 "VideoToolbox {name} capacity group exceeded {} seconds",
                 PROBE_TIMEOUT.as_secs()
@@ -548,7 +548,7 @@ fn wait_videotoolbox_capacity_children(
         let result = wait_child_output(child, remaining, name)
             .and_then(|output| command_text(name, Ok(output)));
         if let Err(error) = result {
-            kill_and_reap_all(children);
+            stop_all(children);
             return Err(error);
         }
     }
@@ -601,7 +601,7 @@ fn videotoolbox_capacity_command(
 
 fn require_overlapping_first_frames(
     name: &str,
-    children: &mut Vec<Child>,
+    children: &mut Vec<FfmpegChild>,
     progress_paths: &[PathBuf],
     deadline: std::time::Instant,
 ) -> Result<(), FfmpegPreflightError> {
@@ -615,14 +615,14 @@ fn require_overlapping_first_frames(
             let status = match children[index].try_wait() {
                 Ok(status) => status,
                 Err(error) => {
-                    kill_and_reap_all(children);
+                    stop_all(children);
                     return Err(FfmpegPreflightError::Failed(format!(
                         "polling VideoToolbox {name} capacity process: {error}"
                     )));
                 }
             };
             if let Some(status) = status {
-                kill_and_reap_all(children);
+                stop_all(children);
                 return Err(FfmpegPreflightError::Failed(format!(
                     "VideoToolbox {name} capacity process exited {status} before overlap proof"
                 )));
@@ -633,7 +633,7 @@ fn require_overlapping_first_frames(
         }
         thread::sleep(Duration::from_millis(50));
     }
-    kill_and_reap_all(children);
+    stop_all(children);
     Err(FfmpegPreflightError::Failed(format!(
         "VideoToolbox {name} capacity group did not report a first frame before deadline"
     )))

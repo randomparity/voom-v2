@@ -1,4 +1,5 @@
 use tokio::process::Command;
+use voom_worker_protocol::{ToolRunRecorder, ToolRunReport};
 
 use super::*;
 
@@ -94,4 +95,39 @@ fn command_error_shortens_multibyte_lines_on_a_character_boundary() {
     let message = command_error(&failed_output(&format!("x{}", "é".repeat(1000))));
 
     assert!(message.contains("[1602 bytes omitted]"), "{message}");
+}
+
+#[tokio::test]
+async fn failed_and_timed_out_commands_are_recorded() {
+    for (script, timeout, exit_code, failure, log) in [
+        ("echo broken >&2; exit 3", 5_000, Some(3), None, "broken\n"),
+        ("exec sleep 30", 50, None, Some("ffmpeg timed out"), ""),
+    ] {
+        let (recorder, mut reports) = ToolRunRecorder::channel();
+        let mut config = FfmpegConfig::new(
+            "ffmpeg".into(),
+            "ffprobe".into(),
+            "8.1".to_owned(),
+            Duration::from_millis(timeout),
+        );
+        config.tool_runs = recorder;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+
+        let result = run_ffmpeg_command(&config, command, ToolRunPurpose::Encode).await;
+
+        assert!(result.is_err(), "{script}");
+        let (Some(ToolRunReport::Started(start)), Some(ToolRunReport::Ended(end))) =
+            (reports.try_next(), reports.try_next())
+        else {
+            unreachable!("a run reports its start and its end: {script}")
+        };
+        assert_eq!(start.args, ["-c", script]);
+        assert_eq!(start.tool_version.as_deref(), Some("8.1"));
+        assert_eq!(
+            (end.exit_code, end.failure.as_deref()),
+            (exit_code, failure)
+        );
+        assert_eq!(end.log_tail, log);
+    }
 }

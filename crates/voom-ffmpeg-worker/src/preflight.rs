@@ -19,14 +19,15 @@ pub use videotoolbox::{
     VideoToolboxPreflight, VideoToolboxPreflightConfig, preflight_with_videotoolbox,
 };
 
+use voom_worker_protocol::MediaTool;
 use voom_worker_protocol::startup::{FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, MediaToolProfile};
 
 use nvidia::validate_nvidia_uuid;
 use vaapi::{VAAPI_HEVC_ENCODER, vaapi_config_from_env_values};
 
 use process::{
-    PROBE_TIMEOUT, command_output_within, command_text, first_output_line, parse_token,
-    require_executable_file, resolve_binary,
+    PROBE_TIMEOUT, command_text, first_output_line, note_ffmpeg_version, parse_token,
+    require_executable_file, resolve_binary, tool_output_within,
 };
 
 const NVIDIA_DEVICE_ENV: &str = "VOOM_NVIDIA_DEVICE";
@@ -300,27 +301,22 @@ fn preflight_with_timeouts(
     require_executable_file("ffmpeg", ffmpeg_path)?;
     require_executable_file("ffprobe", ffprobe_path)?;
 
-    let ffmpeg_version = first_output_line(
-        "ffmpeg -hide_banner -version",
-        command_output_within(
-            Command::new(ffmpeg_path).args(["-hide_banner", "-version"]),
-            ffmpeg_timeout,
-        ),
-    )?;
+    let ffmpeg = |args: &[&str]| {
+        let mut command = Command::new(ffmpeg_path);
+        command.arg("-hide_banner").args(args);
+        tool_output_within(MediaTool::Ffmpeg, &mut command, ffmpeg_timeout)
+    };
+    let ffmpeg_version = first_output_line("ffmpeg -hide_banner -version", ffmpeg(&["-version"]))?;
+    note_ffmpeg_version(&ffmpeg_version);
     let ffprobe_version = first_output_line(
         "ffprobe -hide_banner -version",
-        command_output_within(
+        tool_output_within(
+            MediaTool::Ffprobe,
             Command::new(ffprobe_path).args(["-hide_banner", "-version"]),
             ffprobe_timeout,
         ),
     )?;
-    let encoders = command_text(
-        "ffmpeg -hide_banner -encoders",
-        command_output_within(
-            Command::new(ffmpeg_path).args(["-hide_banner", "-encoders"]),
-            ffmpeg_timeout,
-        ),
-    )?;
+    let encoders = command_text("ffmpeg -hide_banner -encoders", ffmpeg(&["-encoders"]))?;
     let hevc_encoder = parse_token(&encoders, "libx265").ok_or_else(|| {
         FfmpegPreflightError::Failed(
             "ffmpeg does not advertise required libx265 encoder".to_owned(),
@@ -340,26 +336,14 @@ fn preflight_with_timeouts(
     let alac_encoder = parse_token(&encoders, "alac").unwrap_or_default();
     let pcm_s16le_encoder = parse_token(&encoders, "pcm_s16le").unwrap_or_default();
     let pcm_s24le_encoder = parse_token(&encoders, "pcm_s24le").unwrap_or_default();
-    let matroska_help = optional_matroska_help(
-        command_output_within(
-            Command::new(ffmpeg_path).args(["-hide_banner", "-h", "muxer=matroska"]),
-            ffmpeg_timeout,
-        ),
-        ffmpeg_profile,
-    )?;
+    let matroska_help = optional_matroska_help(ffmpeg(&["-h", "muxer=matroska"]), ffmpeg_profile)?;
     let pcm_wavex = matroska_help
         .as_ref()
         .is_some_and(|help| has_pcm_wavex_option(help));
     let audio_duration = matroska_help
         .as_ref()
         .is_some_and(|help| has_audio_duration_option(help));
-    let muxers = command_text(
-        "ffmpeg -hide_banner -muxers",
-        command_output_within(
-            Command::new(ffmpeg_path).args(["-hide_banner", "-muxers"]),
-            ffmpeg_timeout,
-        ),
-    )?;
+    let muxers = command_text("ffmpeg -hide_banner -muxers", ffmpeg(&["-muxers"]))?;
     let matroska_muxer = parse_token(&muxers, "matroska").ok_or_else(|| {
         FfmpegPreflightError::Failed("ffmpeg does not advertise required matroska muxer".to_owned())
     })?;
