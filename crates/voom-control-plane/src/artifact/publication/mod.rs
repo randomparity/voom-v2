@@ -357,6 +357,7 @@ async fn validate_extract_result_in_tx(
     let source = std::path::Path::new(root.provider_locator.as_str())
         .join(dispatch.source.provider_relative_locator.as_str());
     let request = ExtractAudioRequest {
+        tag: None,
         input: ExtractAudioInput {
             path: source.to_string_lossy().into_owned(),
             expected: dispatch.expected.clone(),

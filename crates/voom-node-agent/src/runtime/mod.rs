@@ -630,9 +630,9 @@ impl AgentRuntime {
     }
 
     /// Deactivate and send the last tool-run reports, letting a further termination signal
-    /// abandon a wait that the control plane is not answering. Every deactivation path uses this: the runbook
-    /// promises a second signal cancels blocked deactivation, without qualifying which
-    /// reason ended the incarnation.
+    /// abandon a wait that the control plane is not answering. Every deactivation path uses
+    /// this: the runbook promises a second signal cancels blocked deactivation, without
+    /// qualifying which reason ended the incarnation.
     ///
     /// `deadline` is a parameter rather than a constant read here, because three
     /// existing tests gate `deactivate` with a `Notify` that is never notified: a real

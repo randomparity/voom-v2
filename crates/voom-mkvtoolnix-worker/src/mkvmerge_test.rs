@@ -280,6 +280,7 @@ fn reads_real_mkvmerge_container_type_string() {
 #[test]
 fn build_args_rejects_missing_track_mapping() {
     let request = RemuxRequest {
+        tag: None,
         input: RemuxInput {
             path: "/tmp/input.mp4".to_owned(),
             expected: RemuxExpectedFacts {
@@ -311,7 +312,7 @@ fn build_args_rejects_missing_track_mapping() {
     };
     let mapping = MkvmergeTrackMapping::from_pairs([(1, 7)]);
 
-    let err = build_mkvmerge_args(&request, &mapping).unwrap_err();
+    let err = build_mkvmerge_args(&request, &mapping, None).unwrap_err();
 
     assert!(err.to_string().contains("missing mkvmerge track id"));
 }
@@ -319,6 +320,7 @@ fn build_args_rejects_missing_track_mapping() {
 #[test]
 fn build_args_disable_unselected_audio_subtitles_and_attachments() {
     let request = RemuxRequest {
+        tag: None,
         input: RemuxInput {
             path: "/tmp/input.mp4".to_owned(),
             expected: RemuxExpectedFacts {
@@ -350,7 +352,7 @@ fn build_args_disable_unselected_audio_subtitles_and_attachments() {
     };
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert!(args.contains(&"--no-audio".to_owned()));
     assert!(args.contains(&"--no-subtitles".to_owned()));
@@ -384,7 +386,7 @@ fn build_args_selects_attachments_without_putting_them_in_track_order() {
     selection.track_order = vec![RemuxTrackGroup::Video, RemuxTrackGroup::Audio];
     let request = remux_request(selection);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert_eq!(first_arg_value(&args, "--attachments"), Some("3"));
     assert!(!args.contains(&"--no-attachments".to_owned()));
@@ -410,7 +412,7 @@ fn build_args_rejects_attachment_in_track_only_selection_fields() {
     selection.default_streams = vec![stream(2)];
     let request = remux_request(selection);
 
-    let err = build_mkvmerge_args(&request, &mapping).unwrap_err();
+    let err = build_mkvmerge_args(&request, &mapping, None).unwrap_err();
 
     assert!(
         err.to_string()
@@ -426,7 +428,7 @@ fn build_args_omits_attachment_from_provider_track_order() {
     request.selection.track_order = vec![RemuxTrackGroup::Video, RemuxTrackGroup::Attachment];
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert_eq!(first_arg_value(&args, "--track-order"), Some("0:7"));
 }
@@ -442,7 +444,7 @@ fn build_args_pins_source_order_when_no_reorder_was_requested() {
     let mapping = track_mapping_from_identify(&identify).unwrap();
     let request = remux_request(base_selection(vec![stream(0), stream(1)]));
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert_eq!(first_arg_value(&args, "--track-order"), Some("0:12,0:7"));
 }
@@ -456,6 +458,7 @@ fn stream(provider_stream_index: u32) -> RemuxStreamRef {
 
 fn remux_request(selection: RemuxSelection) -> RemuxRequest {
     RemuxRequest {
+        tag: None,
         input: RemuxInput {
             path: "/tmp/input.mkv".to_owned(),
             expected: RemuxExpectedFacts {
@@ -506,7 +509,7 @@ fn build_args_emits_forced_track_flags_for_set_and_clear() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7), (1, 12), (2, 14)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert!(
         flag_pair(&args, "--forced-display-flag", "12:1"),
@@ -526,7 +529,7 @@ fn build_args_emits_only_explicit_default_set_and_clear_flags() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7), (1, 12), (2, 14)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert!(flag_pair(&args, "--default-track-flag", "7:0"));
     assert!(flag_pair(&args, "--default-track-flag", "12:1"));
@@ -545,7 +548,7 @@ fn build_args_forced_set_wins_over_clear_on_collision() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7), (1, 12)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert!(flag_pair(&args, "--forced-display-flag", "12:1"));
     assert!(
@@ -561,7 +564,7 @@ fn build_args_missing_forced_stream_mapping_errors() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7)]);
 
-    let err = build_mkvmerge_args(&request, &mapping).unwrap_err();
+    let err = build_mkvmerge_args(&request, &mapping, None).unwrap_err();
 
     assert!(err.to_string().contains("missing mkvmerge track id"));
 }
@@ -573,7 +576,7 @@ fn build_args_pins_head_stream_first_in_track_order() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7), (1, 12), (2, 14)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     let order = first_arg_value(&args, "--track-order").unwrap();
     assert!(
@@ -590,7 +593,7 @@ fn build_args_head_stream_precedes_group_order() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7), (1, 12), (2, 14)]);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     let order = first_arg_value(&args, "--track-order").unwrap();
     assert_eq!(order, "0:14,0:7,0:12");
@@ -603,7 +606,7 @@ fn build_args_rejects_head_stream_not_kept() {
     let request = remux_request(selection);
     let mapping = MkvmergeTrackMapping::from_pairs([(0, 7), (1, 12)]);
 
-    let err = build_mkvmerge_args(&request, &mapping).unwrap_err();
+    let err = build_mkvmerge_args(&request, &mapping, None).unwrap_err();
 
     assert!(err.to_string().contains("head_streams must be a subset"));
 }
@@ -622,7 +625,7 @@ fn build_args_uses_provider_index_order_for_group_remainder() {
     selection.track_order = vec![RemuxTrackGroup::Video];
     let request = remux_request(selection);
 
-    let args = build_mkvmerge_args(&request, &mapping).unwrap();
+    let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
 
     assert_eq!(
         first_arg_value(&args, "--track-order"),
@@ -692,11 +695,27 @@ fn identify_and_remux_non_ascii_fixture(root: &Path, mkvmerge: &Path) {
         let mut request = remux_request(base_selection(vec![stream(0)]));
         request.input.path = input.to_string_lossy().into_owned();
         request.output.path = output.to_string_lossy().into_owned();
+        request.output.staging_root = non_ascii_dir.to_string_lossy().into_owned();
+        request.tag = Some(ConversionTag {
+            policy: Some("movies v3".to_owned()),
+            record: 7,
+            source_encoder: Some("a <b> & c".to_owned()),
+        });
         run_mkvmerge_remux(&config, &request, &mapping)
             .await
             .unwrap();
         let remuxed = identify_json(&config, &output).await.unwrap();
         assert_eq!(subtitle_track_name(&remuxed), NON_ASCII_TRACK_NAME);
+        assert_eq!(
+            remuxed["global_tags"],
+            serde_json::json!([{"num_entries": 4}])
+        );
+        let left = std::fs::read_dir(&non_ascii_dir).unwrap();
+        assert!(
+            left.filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains("voom-tag")),
+            "the tag file must be gone"
+        );
     });
 }
 
@@ -856,7 +875,7 @@ fn non_option_like_remux_paths_preserve_arguments() {
         let mut request = remux_request(base_selection(vec![stream(0)]));
         request.input.path = input.to_owned();
         request.output.path = output.to_owned();
-        let args = build_mkvmerge_args(&request, &mapping).unwrap();
+        let args = build_mkvmerge_args(&request, &mapping, None).unwrap();
         assert_eq!(args.last().map(String::as_str), Some(input));
         assert_eq!(args[1], output);
     }

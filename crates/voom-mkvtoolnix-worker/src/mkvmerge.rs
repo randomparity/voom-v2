@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use serde_json::Value;
+use tempfile::NamedTempFile;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use voom_core::is_font_attachment_mime_type;
 use voom_worker_protocol::{
-    MediaTool, RemuxRequest, RemuxSelection, RemuxStreamRef, RemuxTrackGroup, ToolRunPurpose,
-    bounded_error_diagnostic,
+    ConversionTag, MediaTool, RemuxRequest, RemuxSelection, RemuxStreamRef, RemuxTrackGroup,
+    ToolRunPurpose, bounded_error_diagnostic,
 };
 
 use crate::preflight::{MKVMERGE_LOCALE, MKVMERGE_LOCALE_ENV, MkvmergeConfig, MkvtoolnixError};
@@ -291,16 +292,17 @@ fn collect_fingerprint_fields(track: &Value, fields: &mut Vec<String>) {
 pub fn build_mkvmerge_args(
     request: &RemuxRequest,
     mapping: &MkvmergeTrackMapping,
+    tag_file: Option<&Path>,
 ) -> Result<Vec<String>, MkvtoolnixError> {
     reject_option_like_path("input_path", Path::new(&request.input.path))?;
     reject_option_like_path("output_path", Path::new(&request.output.path))?;
     validate_attachment_selection_boundaries(&request.selection, mapping)?;
     let keep = selected_tracks(&request.selection.keep_streams, mapping)?;
-    let mut args = vec![
-        "--output".to_owned(),
-        request.output.path.clone(),
-        "--no-global-tags".to_owned(),
-    ];
+    let mut args = vec!["--output".to_owned(), request.output.path.clone()];
+    if let Some(tag_file) = tag_file {
+        args.extend(["--global-tags".to_owned(), tag_file.display().to_string()]);
+    }
+    args.push("--no-global-tags".to_owned());
     extend_group_selection(&mut args, "--video-tracks", &keep, MkvmergeTrackKind::Video);
     extend_optional_group_selection(
         &mut args,
@@ -373,12 +375,58 @@ pub async fn identify_tracks(
     track_mapping_from_identify(&identify)
 }
 
+/// Writes the conversion tag as Matroska tag XML, the only form `mkvmerge` takes. The file goes
+/// away when the remux ends (ADR 0168).
+fn write_tag_file(
+    tag: &ConversionTag,
+    staging_root: &Path,
+) -> Result<NamedTempFile, MkvtoolnixError> {
+    let failed = |error: io::Error| {
+        MkvtoolnixError::MkvmergeFailed(format!("write conversion tag file: {error}"))
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix(".voom-tag-")
+        .suffix(".xml")
+        .tempfile_in(staging_root)
+        .map_err(failed)?;
+    file.write_all(tag_xml(tag).as_bytes()).map_err(failed)?;
+    Ok(file)
+}
+
+fn tag_xml(tag: &ConversionTag) -> String {
+    let mut xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tags><Tag>".to_owned();
+    for (name, value) in tag.entries(env!("CARGO_PKG_VERSION"), tag.source_encoder.as_deref()) {
+        let value = value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        for part in [
+            "<Simple><Name>",
+            name,
+            "</Name><String>",
+            &value,
+            "</String></Simple>",
+        ] {
+            xml.push_str(part);
+        }
+    }
+    xml.push_str("</Tag></Tags>\n");
+    xml
+}
+
 pub async fn run_mkvmerge_remux(
     config: &MkvmergeConfig,
     request: &RemuxRequest,
     mapping: &MkvmergeTrackMapping,
 ) -> Result<(), MkvtoolnixError> {
-    let args = build_mkvmerge_args(request, mapping)?;
+    let tag_file = match &request.tag {
+        Some(tag) => Some(write_tag_file(
+            tag,
+            Path::new(&request.output.staging_root),
+        )?),
+        None => None,
+    };
+    let args = build_mkvmerge_args(request, mapping, tag_file.as_ref().map(NamedTempFile::path))?;
     let mut command = Command::new(&config.command);
     command
         .env(MKVMERGE_LOCALE_ENV, MKVMERGE_LOCALE)

@@ -107,6 +107,7 @@ fn extract_audio_request(
     let stage = root.join("extract-stage");
     std::fs::create_dir_all(&stage).unwrap();
     ExtractAudioRequest {
+        tag: None,
         input: ExtractAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected,

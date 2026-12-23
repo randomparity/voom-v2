@@ -12,6 +12,12 @@ pub(super) struct Ratio {
     denominator: u128,
 }
 
+impl std::fmt::Display for Ratio {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.numerator, self.denominator)
+    }
+}
+
 impl Ratio {
     pub(super) fn whole(value: u64) -> Self {
         Self {

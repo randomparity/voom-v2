@@ -510,6 +510,10 @@ impl ControlPlane {
         &self,
         inputs: PhaseLoopInputs,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        if let Some(policy_version_id) = inputs.context.policy_version_id {
+            self.record_job_policy(inputs.job_id, policy_version_id)
+                .await?;
+        }
         if inputs.files.is_empty() || inputs.policy.phase_order.is_empty() {
             let PhaseLoopInputs {
                 job_id,

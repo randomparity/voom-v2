@@ -196,6 +196,55 @@ impl SqliteToolRunRepo {
             .map(decode)
             .collect()
     }
+
+    /// The runs of scans that found one of the file versions, in the order they started.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn list_scans_of_files_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        versions: &[FileVersionId],
+    ) -> Result<Vec<ToolRun>, VoomError> {
+        let mut runs = Vec::new();
+        for version in versions {
+            let rows = sqlx::query(
+                "SELECT * FROM tool_runs \
+                 WHERE file_version_id = ? AND scan_session_id IS NOT NULL ORDER BY id",
+            )
+            .bind(id(version.0)?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|error| VoomError::database_context("tool_runs list for file", error))?;
+            for row in &rows {
+                runs.push(decode(row)?);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The runs with the given run IDs, in that order. An unknown ID is left out.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn list_by_run_ids_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        run_ids: &[String],
+    ) -> Result<Vec<ToolRun>, VoomError> {
+        let mut runs = Vec::new();
+        for run_id in run_ids {
+            let row = sqlx::query("SELECT * FROM tool_runs WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_optional(tx.raw_conn())
+                .await
+                .map_err(|error| VoomError::database_context("tool_runs by run ID", error))?;
+            if let Some(row) = &row {
+                runs.push(decode(row)?);
+            }
+        }
+        Ok(runs)
+    }
 }
 
 fn id(value: u64) -> Result<i64, VoomError> {

@@ -1,6 +1,7 @@
 //! The per-file phase pipeline: planning, dispatch, and durable phase rows.
 
 use super::admission::{FileAdmissionGate, close_admission_during_recovery, phase_gate_admission};
+use super::decisions::phase_decisions;
 use super::dispositions::{Disposition, phase_error_strategy};
 use super::finalize::phase_ordinal;
 use super::planning::{classify_phase, phase_draft, resolved_phase_policy};
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 use voom_core::{JobId, VoomError};
 use voom_plan::{PlanningContext, PlanningRequest};
 use voom_policy::PolicyInputSetDraft;
+use voom_store::repo::execution::policy_decisions::DecisionSubject;
 use voom_store::repo::execution::workflow_progress::NewFilePhaseEntry;
 use voom_store::repo::execution::workflow_summaries::{FilePhaseOutcome, FilePhaseSummary};
 
@@ -147,6 +149,14 @@ impl<'a> PhaseLoop<'a> {
             let mut planned = self
                 .plan_phase_for_files(phase_name, &entry.entering)
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
+            self.record_phase_decisions(
+                phase_ordinal,
+                phase_name,
+                &entry.entering,
+                &planned.decisions,
+            )
+            .await
+            .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             self.record_phase_entry(phase_ordinal, phase_name, &entry.entering)
                 .await
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
@@ -252,6 +262,30 @@ impl<'a> PhaseLoop<'a> {
         }
         if self.continued_error.is_none() {
             self.continued_error = Some(failure.source);
+        }
+        Ok(())
+    }
+
+    async fn record_phase_decisions(
+        &self,
+        phase_ordinal: u32,
+        phase_name: &str,
+        entering: &[PhaseFile],
+        decisions: &[voom_plan::PolicyDecision],
+    ) -> Result<(), VoomError> {
+        for file in entering {
+            let subject = DecisionSubject {
+                job_id: self.job_id,
+                branch_id: file.branch_id.clone(),
+                phase_ordinal,
+                phase_name: phase_name.to_owned(),
+                policy_version_id: self.context.policy_version_id,
+                file_version_id: file.version_id,
+                media_snapshot_id: file.snapshot.id,
+            };
+            self.control_plane
+                .record_phase_decisions(&subject, decisions)
+                .await?;
         }
         Ok(())
     }
@@ -378,7 +412,7 @@ impl<'a> PhaseLoop<'a> {
         };
         let draft = phase_draft(&self.base_draft, planning_files);
         let policy = resolved_phase_policy(&self.policy, phase_name, suppress_operations)?;
-        let plan = voom_plan::plan_phase(
+        let (plan, planned_decisions) = voom_plan::plan_phase_with_decisions(
             PlanningRequest {
                 policy,
                 input: draft,
@@ -391,11 +425,19 @@ impl<'a> PhaseLoop<'a> {
             .map_err(voom_plan::ComplianceReportError::into_voom_error)?;
         let dispositions = classify_phase(entering, &plan)?;
         let error_strategy = phase_error_strategy(&self.policy, phase_name)?;
+        let decisions = phase_decisions(
+            &self.policy,
+            phase_name,
+            entering,
+            &gate_admission,
+            planned_decisions,
+        )?;
         Ok(PlannedPhase {
             plan,
             report,
             dispositions,
             error_strategy,
+            decisions,
         })
     }
 

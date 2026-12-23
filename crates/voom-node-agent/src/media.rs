@@ -27,16 +27,17 @@ use crate::runtime::{
     consume_progress_stream, duration_millis_u32, open_worker_stream,
 };
 use voom_core::{FailureClass, OperationKind, ProviderRelativeLocator, VoomError};
+use voom_worker_protocol::conversion_tag::CONVERSION_TAG_KEY;
 use voom_worker_protocol::{
-    BackUpFileRequest, BackUpFileResult, ClientHandle, ExpectedFileFacts, ExtractAudioInput,
-    ExtractAudioOutput, ExtractAudioOutputDescriptor, ExtractAudioRequest, ExtractAudioResult,
-    MediaDispatch, MediaExtractAudioDispatch, MediaPlannedOutput, MediaSourceRef,
-    MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, NdjsonOutcome, ObservedFileFacts,
-    OperationRequest, ProbeFileRequest, ProbeFileResult, ProgressFrame, RemuxInput, RemuxOutput,
-    RemuxRequest, RemuxResult, TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest,
-    TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoRequest,
-    TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult, WorkerCredentials,
-    decode_media_dispatch,
+    BackUpFileRequest, BackUpFileResult, ClientHandle, ConversionTag, ExpectedFileFacts,
+    ExtractAudioInput, ExtractAudioOutput, ExtractAudioOutputDescriptor, ExtractAudioRequest,
+    ExtractAudioResult, MediaDispatch, MediaExtractAudioDispatch, MediaPlannedOutput,
+    MediaSourceRef, MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, NdjsonOutcome,
+    ObservedFileFacts, OperationRequest, ProbeFileRequest, ProbeFileResult, ProgressFrame,
+    RemuxInput, RemuxOutput, RemuxRequest, RemuxResult, TranscodeAudioInput, TranscodeAudioOutput,
+    TranscodeAudioRequest, TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput,
+    TranscodeVideoRequest, TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult,
+    WorkerCredentials, decode_media_dispatch,
 };
 use voom_worker_protocol::{
     OwnerObservedEvidence as AgentObservedEvidence, OwnerObservedOutput as AgentObservedOutput,
@@ -178,7 +179,9 @@ pub(crate) async fn media_outcome(
     }
 
     // Step 5: dispatch the path-based child request over the lease's stream.
-    let (operation, payload) = match child_request(&envelope, &plan) {
+    let (operation, payload) = match conversion_tag(&dispatch.dispatch_payload)
+        .and_then(|tag| child_request(&envelope, &plan, tag))
+    {
         Ok(request) => request,
         Err(error) => {
             return malformed(
@@ -422,12 +425,24 @@ fn expected_source_facts(envelope: &MediaDispatch) -> Option<(u64, &str)> {
     }
 }
 
+/// The tag the control plane put beside the ticket payload at hand-out.
+fn conversion_tag(dispatch_payload: &JsonValue) -> Result<Option<ConversionTag>, VoomError> {
+    dispatch_payload
+        .get(CONVERSION_TAG_KEY)
+        .map(|tag| {
+            serde_json::from_value(tag.clone())
+                .map_err(|error| VoomError::Config(format!("invalid conversion tag: {error}")))
+        })
+        .transpose()
+}
+
 /// Build the existing path-based child request for the operation. Output
 /// paths stay inside the resolved plan; `overwrite` is always `false` because
 /// residue was cleared above and real workers reject replacement writes.
 fn child_request(
     envelope: &MediaDispatch,
     plan: &ResolvedPlan,
+    tag: Option<ConversionTag>,
 ) -> Result<(OperationKind, JsonValue), VoomError> {
     let source = text(&plan.source);
     Ok(match envelope {
@@ -441,21 +456,22 @@ fn child_request(
         ),
         MediaDispatch::TranscodeAudio(dispatch) => (
             OperationKind::TranscodeAudio,
-            transcode_audio_payload(dispatch, plan, source)?,
+            transcode_audio_payload(dispatch, plan, source, tag)?,
         ),
         MediaDispatch::ExtractAudio(dispatch) => (
             OperationKind::ExtractAudio,
-            extract_audio_payload(dispatch, plan, source)?,
+            extract_audio_payload(dispatch, plan, source, tag)?,
         ),
         MediaDispatch::TranscodeVideo(dispatch) => (
             OperationKind::TranscodeVideo,
-            transcode_video_payload(dispatch, plan, source)?,
+            transcode_video_payload(dispatch, plan, source, tag)?,
         ),
         MediaDispatch::Remux(dispatch) => {
             let output = sole_planned(plan)?;
             (
                 OperationKind::Remux,
                 json!(RemuxRequest {
+                    tag,
                     input: RemuxInput {
                         path: source,
                         expected: dispatch.expected.clone(),
@@ -499,9 +515,11 @@ fn transcode_audio_payload(
     dispatch: &MediaTranscodeAudioDispatch,
     plan: &ResolvedPlan,
     source: String,
+    tag: Option<ConversionTag>,
 ) -> Result<JsonValue, VoomError> {
     let output = sole_planned(plan)?;
     Ok(json!(TranscodeAudioRequest {
+        tag,
         input: TranscodeAudioInput {
             path: source,
             expected: dispatch.expected.clone(),
@@ -521,6 +539,7 @@ fn extract_audio_payload(
     dispatch: &MediaExtractAudioDispatch,
     plan: &ResolvedPlan,
     source: String,
+    tag: Option<ConversionTag>,
 ) -> Result<JsonValue, VoomError> {
     let descriptors: Vec<_> = dispatch
         .outputs
@@ -542,6 +561,7 @@ fn extract_audio_payload(
         VoomError::Config("audio extraction dispatch must contain at least one output".to_owned())
     })?;
     Ok(json!(ExtractAudioRequest {
+        tag,
         input: ExtractAudioInput {
             path: source,
             expected: dispatch.expected.clone(),
@@ -556,9 +576,11 @@ fn transcode_video_payload(
     dispatch: &MediaTranscodeVideoDispatch,
     plan: &ResolvedPlan,
     source: String,
+    tag: Option<ConversionTag>,
 ) -> Result<JsonValue, VoomError> {
     let output = sole_planned(plan)?;
     Ok(json!(TranscodeVideoRequest {
+        tag,
         input: TranscodeVideoInput {
             path: source,
             expected: dispatch.expected.clone(),
@@ -586,7 +608,7 @@ fn validate_extraction_result(
     let MediaDispatch::ExtractAudio(extraction) = envelope else {
         return Ok(());
     };
-    let request = extract_audio_payload(extraction, plan, text(&plan.source))?;
+    let request = extract_audio_payload(extraction, plan, text(&plan.source), None)?;
     let request = serde_json::from_value::<ExtractAudioRequest>(request)
         .map_err(|error| VoomError::MalformedWorkerResult(error.to_string()))?;
     let result = serde_json::from_value::<ExtractAudioResult>(result_payload.clone())

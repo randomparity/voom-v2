@@ -42,4 +42,8 @@ pub use model::{
     PlanningContext, PlanningRequest, PolicyIdentity, ResourceEstimates, SafetyHints,
     SchedulingHints, TargetRef,
 };
-pub use planner::{PlanGenerationError, generate_plan, plan_phase};
+pub use planner::{
+    ConditionEval, ConditionSource, ConditionTrace, DecisionCondition, DecisionOutcome,
+    PlanGenerationError, PolicyDecision, gated_out_decisions, generate_plan, plan_phase,
+    plan_phase_with_decisions,
+};

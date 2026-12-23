@@ -104,6 +104,9 @@ pub enum Command {
     /// Request, inspect, reconcile, or cancel durable scan sessions.
     #[command(subcommand)]
     ScanSession(ScanSessionCommand),
+    /// Show how a file came to be.
+    #[command(subcommand)]
+    File(FileCommand),
     /// List and inspect asset bundles and their members.
     #[command(subcommand)]
     Bundle(BundleCommand),

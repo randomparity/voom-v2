@@ -193,6 +193,24 @@ pub struct LibraryRootUpdateArgs {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum FileCommand {
+    /// Show the changes made to a file, the policy decisions behind them, and every command that
+    /// was run, back to the original file.
+    #[command(group(clap::ArgGroup::new("subject").required(true).args(["path", "record"])))]
+    Explain {
+        /// A library file or delivered output, by the path its owner node uses. The file may have
+        /// been replaced since.
+        path: Option<String>,
+        /// The `VOOM_RECORD` number in a converted file.
+        #[arg(long)]
+        record: Option<u64>,
+        /// The storage root to look in, when several nodes have a file at the path.
+        #[arg(long, conflicts_with = "record")]
+        root: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum BackupCommand {
     /// List backup records, optionally filtered by status.
     List {

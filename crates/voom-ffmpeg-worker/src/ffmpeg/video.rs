@@ -8,6 +8,7 @@ use super::args::{container_args, scale_args, software_scale_filter, video_codec
 use super::cover_art;
 use super::probe::probe_output;
 use super::process::run_ffmpeg_command;
+use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::webvtt::PreparedSubtitles;
 use super::{FfmpegConfig, FfmpegError, OutputProbe, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
 
@@ -56,27 +57,26 @@ pub async fn run_ffmpeg_transcode(
     if let Some(subtitles) = &subtitles {
         subtitles.append_inputs(&mut command);
     }
-    command.args(["-map", "0:V:0", "-map", "0:a?"]);
-    match &subtitles {
-        Some(subtitles) => subtitles.append_maps(&mut command),
-        None => {
-            command.args(["-map", "0:s?"]);
-        }
-    }
-    command.args(["-map", "0:t?"]);
+    append_maps(&mut command, subtitles.as_ref());
 
-    append_primary_options(
-        &mut command,
-        video_codec_args(profile, request.copy_video)?,
-        scope_primary,
-    );
+    let codec_args = video_codec_args(profile, request.copy_video)?;
+    append_primary_options(&mut command, codec_args.clone(), scope_primary);
     append_primary_options(
         &mut command,
         video_filter_args(profile, source, request.copy_video)?,
         scope_primary,
     );
-    command.args(["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]);
-    command.args(["-map_metadata", "0"]);
+    command.args([
+        "-c:a",
+        "copy",
+        "-c:s",
+        "copy",
+        "-c:t",
+        "copy",
+        "-map_metadata",
+        "0",
+    ]);
+    command.args(conversion_tag_args(request, source.tags, &codec_args));
     if !request.copy_video {
         for tag in source.statistics_tags {
             command.arg("-metadata:s:v:0").arg(format!("{tag}="));
@@ -118,6 +118,35 @@ pub async fn run_ffmpeg_transcode(
         prepared.close()?;
     }
     Ok(result)
+}
+
+fn conversion_tag_args(
+    request: &TranscodeVideoRequest,
+    source: &SourceTags,
+    codec_args: &[OsString],
+) -> Vec<String> {
+    let video = if request.copy_video {
+        VideoOrigin::Copied
+    } else {
+        VideoOrigin::Encoded(codec_args)
+    };
+    tag_args(
+        request.tag.as_ref(),
+        source,
+        &video,
+        &request.output.container,
+    )
+}
+
+fn append_maps(command: &mut Command, subtitles: Option<&PreparedSubtitles>) {
+    command.args(["-map", "0:V:0", "-map", "0:a?"]);
+    match subtitles {
+        Some(subtitles) => subtitles.append_maps(command),
+        None => {
+            command.args(["-map", "0:s?"]);
+        }
+    }
+    command.args(["-map", "0:t?"]);
 }
 
 fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bool) {

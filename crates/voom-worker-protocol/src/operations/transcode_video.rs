@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::probe_file::ObservedFileFacts;
+use crate::conversion_tag::ConversionTag;
 
 use crate::VideoHardwareAssignment;
 
@@ -69,6 +70,8 @@ pub struct TranscodeVideoRequest {
     pub hardware_assignment: Option<VideoHardwareAssignment>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<ConversionTag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

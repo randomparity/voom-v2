@@ -50,6 +50,7 @@ pub(super) async fn request(root: &Path, input: &Path) -> TranscodeVideoRequest 
         }
     };
     TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected,
@@ -99,6 +100,7 @@ pub(super) fn transcode_audio_request(
     let stage = root.join("audio-stage");
     std::fs::create_dir_all(&stage).unwrap();
     TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected,
@@ -145,6 +147,7 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         attachment_count: 0,
         statistics_tags: Vec::new(),
         unstated_colour: Vec::new(),
+        tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,
     }

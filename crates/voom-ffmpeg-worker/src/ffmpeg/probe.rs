@@ -7,7 +7,7 @@ use super::audio_probe::{disposition_bool, statistics_tags};
 use super::cover_art;
 use super::process::{classify_process_failure, recorded_output};
 use super::webvtt::has_unnamed_subtitles;
-use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe};
+use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, SourceTags};
 
 fn is_primary_video(stream: &Value) -> bool {
     stream.get("codec_type").and_then(Value::as_str) == Some("video")
@@ -109,6 +109,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         cover_art: cover_art::from_probe(&json)?,
         statistics_tags: statistics_tags(video_stream),
         unstated_colour: unstated_colour(video_stream),
+        tags: SourceTags::from_probe(&json),
         attachment_count: json["streams"].as_array().map_or(0, |streams| {
             streams
                 .iter()

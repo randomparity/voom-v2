@@ -9,8 +9,8 @@ use clap::Parser;
 use serde::Serialize;
 use voom_cli::cli::{Cli, Command, ComplianceCommand, PlanCommand};
 use voom_cli::commands::{
-    artifact, backup, bundle, compliance, event, external_system, health, init, issue, job, lease,
-    library, node, plan, policy, profile, safety_policy, scan, scan_session, scheduler,
+    artifact, backup, bundle, compliance, event, external_system, file, health, init, issue, job,
+    lease, library, node, plan, policy, profile, safety_policy, scan, scan_session, scheduler,
     scheduling_policy, scoring_profile, ticket, version, worker,
 };
 use voom_cli::envelope::{Local, emit_err, emit_ok};
@@ -224,6 +224,7 @@ async fn dispatch(cli: Cli) -> Result<Exit> {
         Command::Ticket(c) => run_module!(cli, "ticket", ticket, c),
         Command::Artifact(c) => run_module!(cli, "artifact", artifact, c),
         Command::ScanSession(c) => run_module!(cli, "scan-session", scan_session, c),
+        Command::File(c) => run_module!(cli, "file", file, c),
         Command::Bundle(c) => run_module!(cli, "bundle", bundle, c),
         Command::Backup(c) => run_module!(cli, "backup", backup, c),
         Command::Library(c) => run_module!(cli, "library", library, c),

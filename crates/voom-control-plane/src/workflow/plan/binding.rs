@@ -141,6 +141,7 @@ fn render_default_transcode_video_payload(branch: &BranchContext) -> Result<Valu
         container: "mkv",
     };
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: source_file_string(branch, "path")?.to_owned(),
             expected: TranscodeVideoExpectedFacts {

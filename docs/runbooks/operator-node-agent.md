@@ -326,7 +326,9 @@ already-ready close waits retain the existing 45 seconds.
 `shutdown_grace_seconds` from 1 through 18. Its bounded shutdown tail is
 `shutdown_grace_seconds + 26` seconds: 2 × 10 s for the lease-settlement and deactivation
 control-plane waits, 1 s to collect a killed child's exit status, and a 5 s backstop margin.
-The last reports of tool runs are sent within the deactivation wait and add nothing to it.
+The last reports of tool runs are sent within the deactivation wait and add nothing to it. After a
+fatal error the agent makes no deactivation call but can still wait up to 5 s for these reports,
+which is also within the tail.
 The maximum accepted grace therefore produces a 44 s tail, ordered one second before the
 supported supervisor deadline. The example configuration above (`shutdown_grace_seconds = 10`)
 has a 36 s tail but uses the same fixed supervisor setting.

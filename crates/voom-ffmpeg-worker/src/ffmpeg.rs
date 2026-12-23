@@ -7,6 +7,7 @@ mod copied_audio;
 pub(crate) mod cover_art;
 mod probe;
 mod process;
+mod tag;
 mod video;
 mod webvtt;
 
@@ -18,6 +19,7 @@ pub use audio::{run_ffmpeg_extract_audio, run_ffmpeg_transcode_audio};
 pub(crate) use audio_args::{audio_encoder, pcm_precision};
 pub use cover_art::CoverArt;
 pub use probe::probe_input;
+pub use tag::SourceTags;
 pub use video::run_ffmpeg_transcode;
 
 use std::collections::BTreeSet;
@@ -302,6 +304,7 @@ pub struct InputProbe {
     pub statistics_tags: Vec<String>,
     /// Colour properties the video stream does not state, by their `setparams` option name.
     pub unstated_colour: Vec<&'static str>,
+    pub tags: SourceTags,
 }
 
 /// Input facts needed to build a device-correct transcode command.
@@ -316,6 +319,7 @@ pub struct VideoTranscodeInput<'a> {
     pub attachment_count: usize,
     pub statistics_tags: &'a [String],
     pub unstated_colour: &'a [&'static str],
+    pub tags: &'a SourceTags,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

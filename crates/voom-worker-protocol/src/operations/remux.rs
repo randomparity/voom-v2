@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::probe_file::ObservedFileFacts;
+use crate::conversion_tag::ConversionTag;
 
 pub use voom_core::{REMUX_CONTAINER_MKV, RemuxTrackGroup, is_supported_remux_container};
 
@@ -68,6 +69,8 @@ pub struct RemuxRequest {
     pub input: RemuxInput,
     pub output: RemuxOutput,
     pub selection: RemuxSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<ConversionTag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

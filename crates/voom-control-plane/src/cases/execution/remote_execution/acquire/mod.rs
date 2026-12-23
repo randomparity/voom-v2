@@ -33,6 +33,7 @@ mod evidence;
 mod locality;
 mod replay;
 mod scoring;
+mod tag;
 
 use evidence::{
     artifact_plan_input, decision_owner_evidence, gate_rejection_decision, set_operation_set,
@@ -679,6 +680,8 @@ impl ControlPlane {
         if let Some(assignment) = assignment {
             assign_owner_node_hardware(&mut dispatch_payload, assignment)?;
         }
+        self.add_conversion_tag_in_tx(tx, &ticket, &mut dispatch_payload)
+            .await?;
         let plan = self
             .artifact_access_plans()
             .create_selected_in_tx(

@@ -65,6 +65,7 @@ fn synthesize_audio_settings_round_trip_add_track_and_channels() {
 #[test]
 fn transcode_audio_request_serializes_selected_streams_wire_shape() {
     let request = TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: "/library/input.mkv".to_owned(),
             expected: AudioExpectedFacts {
@@ -387,6 +388,7 @@ fn audio_observed_facts_reject_unknown_fields() {
 #[test]
 fn extract_audio_request_serializes_one_selected_stream_wire_shape() {
     let request = ExtractAudioRequest {
+        tag: None,
         input: ExtractAudioInput {
             path: "/library/input.mkv".to_owned(),
             expected: AudioExpectedFacts {
@@ -727,6 +729,7 @@ fn plural_extract_request() -> ExtractAudioRequest {
         provider_stream_index: 3,
     };
     ExtractAudioRequest {
+        tag: None,
         input: ExtractAudioInput {
             path: "/library/input.mkv".to_owned(),
             expected: AudioExpectedFacts {

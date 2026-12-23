@@ -29,6 +29,7 @@ fn audio_head_is_additive_and_strict() {
 #[test]
 fn remux_request_serializes_wire_shape() {
     let request = RemuxRequest {
+        tag: None,
         input: RemuxInput {
             path: "/library/input.mp4".to_owned(),
             expected: RemuxExpectedFacts {

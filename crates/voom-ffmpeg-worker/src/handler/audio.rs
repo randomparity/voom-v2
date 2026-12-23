@@ -142,6 +142,7 @@ async fn execute_extract_audio_target(
 ) -> Result<ExtractAudioOutputResult, TranscodeVideoError> {
     let output_path = Path::new(&target.output.path);
     let singleton = ExtractAudioRequest {
+        tag: None,
         input: request.input.clone(),
         output: target.output.clone(),
         selection: target.selection.clone(),

@@ -2,17 +2,17 @@ use super::*;
 use crate::ProtocolError;
 
 #[test]
-fn protocol_version_is_seven_for_tool_run_reports() {
-    assert_eq!(voom_core::PROTOCOL_VERSION, 7);
+fn protocol_version_is_eight_for_conversion_tags() {
+    assert_eq!(voom_core::PROTOCOL_VERSION, 8);
 }
 
 #[test]
-fn previous_worker_cannot_negotiate_without_tool_run_reports() {
+fn previous_worker_cannot_negotiate_without_conversion_tags() {
     assert!(matches!(
-        negotiate(6),
+        negotiate(7),
         Err(ProtocolError::UnsupportedProtocolVersion {
-            offered: 6,
-            expected: 7
+            offered: 7,
+            expected: 8
         })
     ));
 }

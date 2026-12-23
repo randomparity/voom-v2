@@ -161,6 +161,7 @@ fn basic_request(
     // Input facts will be computed after the file exists; provide placeholder
     // that matches the actual file via `observed_facts`.
     TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -560,6 +561,7 @@ async fn missing_input_fails_with_artifact_unavailable() {
     let output = dir.path().join("out.mkv");
 
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -609,6 +611,7 @@ async fn wrong_expected_input_facts_is_checksum_mismatch() {
 
     // Provide wrong expected size/hash — pre-observation rejects it.
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -999,6 +1002,7 @@ async fn eac3_transcode_preserves_5_1_channels() {
         let source_identity = audio_expected(&input).await;
 
         let request = TranscodeAudioRequest {
+            tag: None,
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
                 expected: audio_expected(&input).await,
@@ -1135,6 +1139,7 @@ async fn add_track_synthesis_places_stereo_companion_after_surround() {
         assert!(generated.success());
         let companion_id = "synth_companion_stable".to_owned();
         let request = TranscodeAudioRequest {
+            tag: None,
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
                 expected: audio_expected(&input).await,
@@ -1209,6 +1214,7 @@ async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
     ] {
         let output = dir.path().join(format!("{name}.mkv"));
         let request = TranscodeAudioRequest {
+            tag: None,
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
                 expected: audio_expected(&input).await,
@@ -1471,6 +1477,7 @@ async fn verify_dolby_case(
     );
     let expected = audio_expected(&input).await;
     let request = TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected: expected.clone(),
@@ -1710,6 +1717,7 @@ async fn lossless_request(
     synthesis: Option<u64>,
 ) -> TranscodeAudioRequest {
     TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected: audio_expected(input).await,

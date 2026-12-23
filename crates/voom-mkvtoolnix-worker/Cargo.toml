@@ -13,13 +13,13 @@ voom-worker-protocol.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt-multi-thread", "macros", "net", "sync"] }
 
 [dev-dependencies]
 voom-test-support.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

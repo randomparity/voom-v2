@@ -182,6 +182,7 @@ fn observed_facts(content_hash: &str) -> ObservedFileFacts {
 
 fn sample_request() -> TranscodeVideoRequest {
     TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: "/library/input.mkv".to_owned(),
             expected: TranscodeVideoExpectedFacts {

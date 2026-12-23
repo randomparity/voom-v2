@@ -5,6 +5,7 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 use super::probe_file::ObservedFileFacts;
+use crate::conversion_tag::ConversionTag;
 
 pub const TRANSCODE_AUDIO_CONTAINER: &str = "mkv";
 pub const TRANSCODE_AUDIO_CODEC_AAC: &str = "aac";
@@ -183,6 +184,8 @@ pub struct TranscodeAudioRequest {
     pub output: TranscodeAudioOutput,
     pub selection: TranscodeAudioSelection,
     pub audio: TranscodeAudioSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<ConversionTag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +247,8 @@ pub struct ExtractAudioRequest {
         deserialize_with = "deserialize_present_vec"
     )]
     pub outputs: Option<Vec<ExtractAudioOutputDescriptor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<ConversionTag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
