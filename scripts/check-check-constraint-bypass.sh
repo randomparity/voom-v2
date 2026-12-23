@@ -8,9 +8,11 @@ find_matches() {
     # Not rg: it skips files matched by ignore rules, so the check could miss them.
     grep -RIil --include='*.rs' 'ignore_check_constraints' "$root/crates" || [[ $? -eq 1 ]]
 }
+# Assigned first, so that a search error stops the check instead of passing it.
+found=$(find_matches)
 while IFS= read -r path; do
-    matches+=("$path")
-done < <(find_matches)
+    [[ -z "$path" ]] || matches+=("$path")
+done <<< "$found"
 
 errors=0
 if (( ${#matches[@]} > 0 )); then
