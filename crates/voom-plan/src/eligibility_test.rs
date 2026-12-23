@@ -88,7 +88,7 @@ fn eligibility_collects_unpublished_leaves_in_structural_order() {
                     voom_policy::compiled::CompiledConditionalOperation {
                         condition: CompiledCondition::Exists(
                             voom_policy::compiled::CompiledExistsCondition {
-                                target: TrackTarget::Audio,
+                                target: TrackTarget::Video,
                                 filter: Some(TrackFilter::Commentary(
                                     voom_policy::compiled::CommentaryTrackFilter {},
                                 )),

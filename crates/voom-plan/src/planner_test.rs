@@ -4816,3 +4816,94 @@ fn full_range_eight_bit_video_meets_an_eight_bit_pixel_format() {
     let plan = plan_transcode_with_container(profile, source, "mkv");
     assert_eq!(node_status(&plan), NodeStatus::NoOp);
 }
+
+/// The audio tracks a file keeps under the documented language rule, and whether its video is
+/// still converted.
+fn language_rule(tracks: &[serde_json::Value]) -> (Option<Vec<String>>, bool) {
+    let mut policy = voom_policy::compile_policy(
+        "policy \"p\" { \
+         phase tracks { when exists audio where language in [\"eng\"] and not commentary { \
+           keep audio where language in [\"eng\"] } } \
+         phase video { transcode video to hevc { encoder: libx265 preset: medium crf: 23 } } }",
+    )
+    .unwrap()
+    .policy;
+    let CompiledOperation::TranscodeVideo(transcode) = &mut policy.phases[1].operations[0] else {
+        unreachable!("expected a video transcode");
+    };
+    transcode.resolved_profile = Some(voom_core::TranscodeVideoProfile::default_hevc());
+    let mut snapshot = snapshot_with_audio_streams(Some("mkv"), tracks);
+    snapshot.video_codec = Some("h264".to_owned());
+    let facts = crate::planner::remux::stream_facts(&snapshot).unwrap();
+    let plan = generate_plan(request(policy, snapshot)).unwrap();
+    let node = |phase: &str| plan.nodes.iter().find(|node| node.phase_name == phase);
+    (
+        node("tracks").map(|node| {
+            assert_eq!(node.status, NodeStatus::Planned);
+            let payload = crate::planner::remux::RemuxOperationPayload::try_from_value(
+                &node.operation_payload,
+            )
+            .unwrap();
+            let kept =
+                crate::planner::remux::resolve_track_keep_ids(&facts, &payload.track_actions)
+                    .unwrap();
+            kept.into_iter().collect::<Vec<_>>()
+        }),
+        node("video").is_some_and(|node| node.status == NodeStatus::Planned),
+    )
+}
+
+#[test]
+fn language_rule_removes_other_audio_only_when_the_language_exists() {
+    let english = audio_stream(1, "ac3", "eng", Some(false));
+    let french = audio_stream(2, "ac3", "fra", Some(false));
+    let mut english_commentary = audio_stream(3, "ac3", "eng", Some(false));
+    english_commentary["title"] = serde_json::json!("Director's Commentary");
+    let mut untagged = audio_stream(4, "ac3", "eng", Some(false));
+    untagged.as_object_mut().unwrap().remove("language");
+
+    let (kept, converted) =
+        language_rule(&[english.clone(), french.clone(), english_commentary.clone()]);
+    let kept = kept.unwrap();
+    assert!(kept.contains(&"stream-1".to_owned()) && kept.contains(&"stream-3".to_owned()));
+    assert!(!kept.contains(&"stream-2".to_owned()), "{kept:?}");
+    assert!(converted);
+
+    for tracks in [
+        vec![french.clone()],
+        // The only English track is a commentary, so the original audio stays.
+        vec![french.clone(), english_commentary],
+        vec![french, untagged],
+    ] {
+        assert_eq!(language_rule(&tracks), (None, true));
+    }
+}
+
+#[test]
+fn a_filtered_exists_is_unknown_only_when_no_track_is_known_to_match() {
+    let known =
+        |matches: bool| audio_stream(1, "ac3", if matches { "eng" } else { "fra" }, Some(false));
+    let mut unclear = audio_stream(2, "ac3", "eng", Some(false));
+    unclear["disposition"] = serde_json::json!({});
+    let condition = "exists audio where language in [\"eng\"] and not commentary";
+    let status = |tracks: &[serde_json::Value], condition: &str| {
+        plan_when(condition, snapshot_with_audio_streams(Some("mp4"), tracks))
+            .nodes
+            .first()
+            .map(|node| node.status)
+    };
+
+    assert_eq!(
+        status(&[unclear.clone(), known(true)], condition),
+        Some(NodeStatus::Planned)
+    );
+    assert_eq!(
+        status(&[known(false), unclear], condition),
+        Some(NodeStatus::Blocked)
+    );
+    assert_eq!(status(&[known(false)], condition), None);
+    assert_eq!(status(&[], condition), None);
+    let negated = format!("not {condition}");
+    assert_eq!(status(&[known(false)], &negated), Some(NodeStatus::Planned));
+    assert_eq!(status(&[known(true)], &negated), None);
+}

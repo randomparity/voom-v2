@@ -607,3 +607,18 @@ fn snapshot_with_streams(streams: &serde_json::Value) -> MediaSnapshotInput {
         existing_media_snapshot_id: None,
     }
 }
+
+#[test]
+fn a_titled_commentary_track_is_commentary_but_keeps_its_recorded_flag() {
+    let facts = stream_facts(&snapshot_with_streams(&serde_json::json!([{
+        "id": "stream-1", "index": 1, "kind": "audio", "title": "Cast commentary",
+        "disposition": {"commentary": false}
+    }])))
+    .unwrap();
+
+    assert_eq!(
+        extraction_role(&facts[0]),
+        Ok(AudioBundleRole::CommentaryAudio)
+    );
+    assert_eq!(facts[0].disposition.commentary, Some(false));
+}

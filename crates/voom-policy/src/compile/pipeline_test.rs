@@ -948,3 +948,24 @@ fn compile_policy_accepts_every_video_fact() {
         assert!(compile_policy(&source).is_ok(), "{condition}");
     }
 }
+
+#[test]
+fn a_filtered_exists_lowers_to_the_filter_keep_uses() {
+    let filter = "language in [\"eng\"] and not commentary";
+    let CompiledOperation::KeepTracks(keep) = single_op(&format!("keep audio where {filter}"))
+    else {
+        unreachable!("expected keep");
+    };
+    let CompiledOperation::Conditional(conditional) = single_op(&format!(
+        "when exists audio where {filter} {{ container mkv }}"
+    )) else {
+        unreachable!("expected conditional");
+    };
+    assert_eq!(
+        conditional.condition,
+        crate::CompiledCondition::Exists(crate::compiled::CompiledExistsCondition {
+            target: crate::TrackTarget::Audio,
+            filter: keep.filter,
+        })
+    );
+}
