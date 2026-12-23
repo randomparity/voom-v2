@@ -5,7 +5,7 @@ use voom_policy::ComparisonOp;
 use super::{
     AudioBundleRole, AudioDispositionFact, AudioPlanShape, AudioPlanningBlock,
     SnapshotAudioStreamFact, evaluate_audio_filter, extract_output_name_suffixes, extraction_role,
-    stream_facts, synthesize_audio_shape, transcode_audio_shape,
+    selected_audio_streams, stream_facts, synthesize_audio_shape, transcode_audio_shape,
 };
 use crate::planner::audio::{AUDIO_TRANSCODE_CONTAINER, ExtractAudioOutputDescriptor};
 
@@ -116,10 +116,10 @@ fn stream_facts_parse_audio_streams_with_disposition_commentary() {
             title: Some("Commentary".to_owned()),
             channels: Some(2),
             channel_layout: None,
-            default: true,
+            default: Some(true),
             disposition: AudioDispositionFact {
-                default: true,
-                forced: false,
+                default: Some(true),
+                forced: Some(false),
                 commentary: Some(true),
             },
             commentary: Some(true),
@@ -188,6 +188,45 @@ fn commentary_filter_requires_known_commentary_fact() {
 }
 
 #[test]
+fn default_and_forced_filters_block_when_the_flag_is_missing_or_malformed() {
+    let default = TrackFilter::Default(voom_policy::compiled::DefaultTrackFilter {});
+    let forced = TrackFilter::Forced(voom_policy::compiled::ForcedTrackFilter {});
+    let codec = TrackFilter::CodecIn(voom_policy::compiled::CodecInTrackFilter {
+        values: vec!["aac".to_owned()],
+    });
+    for disposition in [
+        serde_json::json!(null),
+        serde_json::json!({}),
+        serde_json::json!({"default": 1, "forced": "yes"}),
+    ] {
+        let mut snapshot = snapshot_with_audio_facts(vec![audio_fact(Some(false))]);
+        snapshot.stream_summary["streams"][1]["disposition"] = disposition;
+        for filter in [&default, &forced] {
+            let negated = TrackFilter::Not(voom_policy::compiled::NotTrackFilter {
+                inner: Box::new(filter.clone()),
+            });
+            for filter in [filter, &negated] {
+                assert_eq!(
+                    selected_audio_streams(&snapshot, Some(filter)),
+                    Err(AudioPlanningBlock::InsufficientSnapshotFacts)
+                );
+            }
+        }
+        for unrelated in [None, Some(&codec)] {
+            assert_eq!(
+                selected_audio_streams(&snapshot, unrelated).unwrap().len(),
+                1
+            );
+        }
+    }
+
+    let mut stream = audio_fact(Some(false));
+    stream.default = Some(true);
+    assert_eq!(evaluate_audio_filter(&default, &stream), Ok(true));
+    assert_eq!(evaluate_audio_filter(&forced, &stream), Ok(false));
+}
+
+#[test]
 fn extraction_role_maps_known_commentary_and_blocks_unknown_commentary() {
     let commentary_stream = audio_fact(Some(true));
     let unknown_stream = audio_fact(None);
@@ -212,8 +251,8 @@ fn transcode_audio_shape_plans_streams_missing_descriptive_facts() {
         language: None,
         channels: None,
         disposition: AudioDispositionFact {
-            default: false,
-            forced: false,
+            default: Some(false),
+            forced: Some(false),
             commentary: None,
         },
         commentary: None,
@@ -491,10 +530,10 @@ fn audio_fact(commentary: Option<bool>) -> SnapshotAudioStreamFact {
         title: Some("Main".to_owned()),
         channels: Some(2),
         channel_layout: Some("stereo".to_owned()),
-        default: false,
+        default: Some(false),
         disposition: AudioDispositionFact {
-            default: false,
-            forced: false,
+            default: Some(false),
+            forced: Some(false),
             commentary,
         },
         commentary,

@@ -22,7 +22,7 @@ use voom_store::repo::execution::workflow_summaries::{
 use crate::ControlPlane;
 
 use crate::workflow::execution::executor::{
-    RunFailureMode, WorkflowExecutor, WorkflowFailureDisposition,
+    RunFailureMode, WorkflowExecutor, WorkflowFailureDisposition, keep_first_failure,
 };
 use crate::workflow::plan::policy_bridge::{WorkflowExecutionShape, workflow_plan_from_compliance};
 
@@ -103,22 +103,18 @@ impl ControlPlane {
             match joined {
                 Ok(Ok(outcome)) => {
                     merge_run_summary(&mut last_run, outcome.last_run);
-                    if continued_error.is_none() {
-                        continued_error = outcome.continued_error;
+                    if let Some(source) = outcome.continued_error {
+                        keep_first_failure(&mut continued_error, source);
                     }
                 }
                 Ok(Err(failure)) => {
                     merge_run_summary(&mut last_run, failure.last_run);
-                    if pipeline_error.is_none() {
-                        pipeline_error = Some(failure.source);
-                    }
+                    keep_first_failure(&mut pipeline_error, failure.source);
                 }
                 Err(error) => {
-                    if pipeline_error.is_none() {
-                        pipeline_error = Some(VoomError::Internal(format!(
-                            "file pipeline task failed to join: {error}"
-                        )));
-                    }
+                    let source =
+                        VoomError::Internal(format!("file pipeline task failed to join: {error}"));
+                    keep_first_failure(&mut pipeline_error, source);
                 }
             }
         }
@@ -142,7 +138,13 @@ impl ControlPlane {
             .await?;
         let last_run = Some(job_run);
         let (phases, file_phases) = self.persist_sliding_phase_summaries(&inputs).await?;
-        let failure = pipeline_error.or(supervisor_error).or(continued_error);
+        let mut failure = None;
+        for source in [pipeline_error, supervisor_error, continued_error]
+            .into_iter()
+            .flatten()
+        {
+            keep_first_failure(&mut failure, source);
+        }
         if let Some(source) = failure {
             return self
                 .finish_sliding_failure(

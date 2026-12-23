@@ -119,6 +119,11 @@ const REGISTRY: &[FailureTaxonomyEntry] = &[
         PlannedCoverageSource::SyntheticFrame,
     ),
     entry(
+        "failure_taxonomy_worker_config_invalid",
+        FailureClass::WorkerConfigInvalid,
+        PlannedCoverageSource::SyntheticFrame,
+    ),
+    entry(
         "failure_taxonomy_stale_identity_evidence",
         FailureClass::StaleIdentityEvidence,
         PlannedCoverageSource::SyntheticFrame,

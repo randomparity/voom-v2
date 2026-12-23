@@ -140,7 +140,7 @@ fn append_hardware_input_args(
     // needs a wildcard the compiler cannot check, and a new hardware encoder falling
     // into it would silently get no device arguments at all.
     let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
-        FfmpegError::OutputFactsMismatch(format!("unknown video encoder `{}`", profile.encoder))
+        FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
         VideoEncoderBackend::Software => Ok(()),
@@ -172,7 +172,7 @@ fn append_vaapi_input_args(
     source_codec: &str,
 ) -> Result<(), FfmpegError> {
     let Some(binding) = config.vaapi() else {
-        return Err(FfmpegError::OutputFactsMismatch(format!(
+        return Err(FfmpegError::RequestRejected(format!(
             "`{VAAPI_HEVC_ENCODER}` request reached an ffmpeg worker with no bound VAAPI device"
         )));
     };
@@ -205,7 +205,7 @@ fn append_nvidia_input_args(
     source_codec: &str,
 ) -> Result<(), FfmpegError> {
     let Some(accelerator) = config.nvidia() else {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "hevc_nvenc request reached an unbound ffmpeg worker".to_owned(),
         ));
     };
@@ -236,7 +236,7 @@ fn append_videotoolbox_input_args(
     profile: &TranscodeVideoProfile,
 ) -> Result<(), FfmpegError> {
     if config.videotoolbox().is_none() {
-        return Err(FfmpegError::OutputFactsMismatch(format!(
+        return Err(FfmpegError::RequestRejected(format!(
             "{} request reached an unbound ffmpeg worker",
             profile.encoder
         )));
@@ -261,7 +261,7 @@ fn video_filter_args(
         return Ok(Vec::new());
     }
     let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
-        FfmpegError::OutputFactsMismatch(format!("unknown video encoder `{}`", profile.encoder))
+        FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
         VideoEncoderBackend::Software => Ok(scale_args(profile, src_width, src_height)),
@@ -286,7 +286,7 @@ fn vaapi_filter_args(
 ) -> Result<Vec<OsString>, FfmpegError> {
     let surface_format = vaapi_surface_format(profile)?;
     if exceeds_dimension_caps(profile, src_width, src_height) {
-        return Err(FfmpegError::OutputFactsMismatch(format!(
+        return Err(FfmpegError::RequestRejected(format!(
             "profile `{}` caps output at {}x{} but the source is {src_width}x{src_height}, and \
              `{VAAPI_HEVC_ENCODER}` has no verified scale filter in this slice",
             profile.name,
@@ -310,7 +310,7 @@ fn vaapi_surface_format(profile: &TranscodeVideoProfile) -> Result<&str, FfmpegE
     match profile.pixel_format.as_deref() {
         None | Some("nv12") => Ok("nv12"),
         Some("p010") => Ok("p010"),
-        Some(other) => Err(FfmpegError::OutputFactsMismatch(format!(
+        Some(other) => Err(FfmpegError::RequestRejected(format!(
             "unsupported VAAPI surface format `{other}` (nv12 or p010)"
         ))),
     }
@@ -325,7 +325,7 @@ fn nvenc_filter_args(
         None | Some("yuv420p") => "nv12",
         Some("yuv420p10le") => "p010le",
         Some(other) => {
-            return Err(FfmpegError::OutputFactsMismatch(format!(
+            return Err(FfmpegError::RequestRejected(format!(
                 "unsupported NVENC pixel format `{other}`"
             )));
         }
@@ -375,12 +375,12 @@ fn videotoolbox_filter_args(
         Some("yuv420p") => "nv12",
         Some("yuv420p10le") => "p010le",
         Some(other) => {
-            return Err(FfmpegError::OutputFactsMismatch(format!(
+            return Err(FfmpegError::RequestRejected(format!(
                 "unsupported VideoToolbox pixel format `{other}`"
             )));
         }
         None => {
-            return Err(FfmpegError::OutputFactsMismatch(
+            return Err(FfmpegError::RequestRejected(
                 "VideoToolbox profile omitted pixel format".to_owned(),
             ));
         }

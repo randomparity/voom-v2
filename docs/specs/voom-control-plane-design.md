@@ -941,7 +941,8 @@ synthesize audio from <track-filter> { codec aac|opus|eac3|ac3|flac|alac  channe
   or malformed, so that the match cannot be decided, still block the file.
 - Unlike `transcode audio` (which **replaces** matched streams), `synthesize`
   **adds** a stream: the source track is preserved and the downmixed companion
-  is appended. `channels` is a positive integer (typically `2` for stereo, `1`
+  is placed directly after the last source audio track. Other streams keep their
+  order, with attachments last. `channels` is a positive integer (typically `2` for stereo, `1`
   for mono); it must be **fewer** than the source stream's channel count (a
   downmix), else the file is blocked at plan time.
 - The compiler validates only the *shape* (codec ∈ {aac, opus, eac3, ac3, flac, alac}, positive
@@ -951,7 +952,7 @@ synthesize audio from <track-filter> { codec aac|opus|eac3|ac3|flac|alac  channe
 - This rides the existing `transcode_audio` operation kind end-to-end via an
   add-track mode on the plan payload and worker request; no new
   `OperationKind` and no worker-capability vocabulary change. The ffmpeg worker
-  emits `-ac <number>` for the appended stream and its verifier allows the
+  emits `-ac <number>` for the added stream and its verifier allows the
   target channel count for synthesized streams while still enforcing channel
   preservation for `transcode audio`. The synthesized stream is registered as a
   new snapshot audio stream whose lineage parent is the source stream. See
@@ -1799,6 +1800,7 @@ operator action that, once taken, makes a fresh attempt viable.
 | `policy_validation_error`      | `non_retriable`     |
 | `missing_capability`           | `non_retriable`     |
 | `malformed_worker_result`      | `non_retriable`     |
+| `worker_config_invalid`        | `non_retriable`     |
 | `user_cancellation`            | `non_retriable`     |
 | `stale_identity_evidence`      | `operator_required` |
 | `closure_resolution_incomplete`| `operator_required` |

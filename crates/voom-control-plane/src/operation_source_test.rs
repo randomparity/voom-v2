@@ -285,6 +285,7 @@ async fn pre_promotion_target_is_contained_by_the_staging_root() {
     let source = active_root(&cp, library_id, &dirs[0], "source").await;
     let staging = active_root(&cp, library_id, &dirs[1], "staging").await;
     let output = active_root(&cp, library_id, &dirs[2], "output").await;
+    set_defaults(&cp, staging, None, Some(output)).await;
     set_defaults(&cp, source, Some(staging), Some(output)).await;
 
     let (root, locator, path) =
@@ -349,6 +350,7 @@ async fn chained_phase_staging_root_resolves_to_itself() {
     let library_id = library(&cp, "chained-staging").await;
     let source = active_root(&cp, library_id, &dirs[0], "source").await;
     let staging = active_root(&cp, library_id, &dirs[1], "staging").await;
+    set_defaults(&cp, staging, None, Some(source)).await;
     set_defaults(&cp, source, Some(staging), None).await;
 
     let (root, _, _) =

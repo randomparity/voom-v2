@@ -14,7 +14,6 @@ use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::repo::execution::workers::WorkerOperationCandidate;
 use voom_worker_protocol::{
     VideoAcceleratorDescriptor, VideoHardwareAssignment, VideoHardwareRequirement,
-    bounded_error_diagnostic,
 };
 
 use crate::cases::execution::tickets::PreLeaseFailureOutcome;
@@ -24,10 +23,10 @@ use crate::video_hardware::{
     historical_accelerator_descriptor, owner_node_requirement, requires_accelerator,
     vaapi_encode_format_proven, video_hardware_requirement, videotoolbox_decoder_matches,
 };
-use crate::workflow::execution::dispatch::{
-    DispatchOutcome, DispatchTerminal, dispatch_ticket, voom_error_for_failure_class,
+use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
+use crate::workflow::execution::executor::errors::{
+    recorded_failure_error, selector_failure_class,
 };
-use crate::workflow::execution::executor::errors::{RecordedTicketFailure, selector_failure_class};
 use crate::workflow::execution::executor::tickets::parse_payload;
 use crate::workflow::execution::executor::{
     DispatchIdentity, RunFailureMode, RunInvocation, RunLoopState, WorkflowDispatchOptions,
@@ -473,9 +472,8 @@ impl WorkflowExecutor {
                     }
                 }
                 TicketState::Failed => {
-                    let (class, source) = node_local_failure(
-                        operation,
-                        ticket_id,
+                    let (class, source) = recorded_failure_error(
+                        &format!("node-locally dispatched {operation:?} ticket {ticket_id} failed"),
                         self.recorded_ticket_failure(ticket_id).await?,
                     );
                     state.summary.record_failure(operation, class);
@@ -621,6 +619,7 @@ impl WorkflowExecutor {
                 state
                     .summary
                     .record_failure(identity.operation, fallback_class);
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
@@ -629,15 +628,18 @@ impl WorkflowExecutor {
         let ticket = match self.control_plane.tickets().get(identity.ticket_id).await {
             Ok(ticket) => ticket,
             Err(error) => {
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
         };
         let Some(ticket) = ticket else {
-            state.record_fatal_error(VoomError::NotFound(format!(
+            let error = VoomError::NotFound(format!(
                 "ticket {} vanished after dispatch failure",
                 identity.ticket_id
-            )));
+            ));
+            super::log_dropped_failure(&error, &source);
+            state.record_fatal_error(error);
             return;
         };
         if ticket.state == TicketState::Failed {
@@ -935,28 +937,7 @@ fn node_local_dispatch_outcome(
     Some(SpawnOutcome::NodeLocalDispatched)
 }
 
-/// The class and error for a failed node-local ticket. The reason comes from a
-/// worker or node, so it is bounded like other worker diagnostics (ADR 0128).
-fn node_local_failure(
-    operation: OperationKind,
-    ticket_id: TicketId,
-    recorded: Option<RecordedTicketFailure>,
-) -> (FailureClass, VoomError) {
-    let subject = format!("node-locally dispatched {operation:?} ticket {ticket_id} failed");
-    match recorded {
-        Some(RecordedTicketFailure { class, reason }) => {
-            let reason = bounded_error_diagnostic(&reason);
-            let source = voom_error_for_failure_class(class, format!("{subject}: {reason}"));
-            (class, source)
-        }
-        None => (
-            FailureClass::VerificationFailure,
-            VoomError::Internal(format!("{subject} with no recorded failure")),
-        ),
-    }
-}
-
-fn record_terminal_dispatch_failure(
+pub(super) fn record_terminal_dispatch_failure(
     state: &mut RunLoopState,
     source: VoomError,
     failure_mode: RunFailureMode,
@@ -964,8 +945,8 @@ fn record_terminal_dispatch_failure(
 ) {
     if lifecycle_fatal || failure_mode == RunFailureMode::AbortJob {
         state.record_fatal_error(source);
-    } else if state.isolated_error.is_none() {
-        state.isolated_error = Some(source);
+    } else {
+        state.record_isolated_error(source);
     }
 }
 

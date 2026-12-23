@@ -2379,6 +2379,17 @@ async fn remote_fail_marks_timeouts_and_crashes_as_failed_even_with_artifact_rea
     assert_eq!(plan.status, ArtifactAccessPlanStatus::Failed);
 }
 
+#[test]
+fn a_worker_configuration_failure_rejects_the_artifact_plan() {
+    assert_eq!(
+        super::complete::artifact_failure_status(
+            FailureClass::WorkerConfigInvalid,
+            "no bound device",
+        ),
+        ArtifactAccessPlanStatus::Rejected
+    );
+}
+
 #[tokio::test]
 async fn remote_recover_marks_stale_nodes_and_expires_due_leases() {
     let fixture = leased_fixture().await;
