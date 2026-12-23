@@ -32,3 +32,12 @@ fn validate_copy_codec_level_compares_the_probed_number_by_meaning() {
     probe.codec_level = Some("120".to_owned());
     validate_copy_codec_level(&profile, &probe).unwrap_err();
 }
+
+#[test]
+fn validate_copy_pixel_format_accepts_full_range_eight_bit() {
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    profile.pixel_format = Some("yuv420p".to_owned());
+    let mut probe = input_probe_with_codec("hevc");
+    probe.pixel_format = "yuvj420p".to_owned();
+    validate_copy_pixel_format(&profile, &probe).unwrap();
+}

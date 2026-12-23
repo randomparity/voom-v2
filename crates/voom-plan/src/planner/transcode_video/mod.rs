@@ -408,7 +408,7 @@ fn pixel_format_needs_change(
             "snapshot video pixel_format is unknown".to_owned(),
         ));
     };
-    Ok(!observed.eq_ignore_ascii_case(target))
+    Ok(!voom_core::pixel_format_conforms(target, observed))
 }
 
 fn codec_profile_needs_change(

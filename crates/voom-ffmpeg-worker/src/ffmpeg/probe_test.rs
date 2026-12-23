@@ -126,3 +126,20 @@ async fn output_with_another_codec_level_or_bit_depth_is_refused() {
         }
     }
 }
+
+#[tokio::test]
+async fn full_range_output_meets_an_eight_bit_pixel_format() {
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    profile.pixel_format = Some("yuv420p".to_owned());
+    let dir = tempfile::tempdir().unwrap();
+    let config = video_probe_config(dir.path(), "\"pix_fmt\":\"yuvj420p\"");
+    probe_output(
+        &config,
+        &dir.path().join("out.mkv"),
+        "mkv",
+        "hevc",
+        &profile,
+    )
+    .await
+    .unwrap();
+}

@@ -29,7 +29,8 @@ levels were compared as text, so ffprobe's `153` never matched a policy's `5.1`.
 6. Codec levels are compared by meaning, using each codec's own numbering, both at planning and on
    the output. libx265 and SVT-AV1 get the level in the parameters they obey. libaom-av1 ignores a
    requested level, so for it `codec_level` is an upper limit that the output must respect.
-7. A hardware job without a `pixel_format` is refused by the worker.
+7. Full-range 8-bit video, which ffprobe calls `yuvj420p`, counts as `yuv420p`.
+8. A hardware job without a `pixel_format` is refused by the worker.
 
 ## Consequences
 
@@ -39,6 +40,8 @@ levels were compared as text, so ffprobe's `153` never matched a policy's `5.1`.
 - With `decode: vaapi`, a profile without `pixel_format` now accepts both bit depths.
 - Preflight sees the policy, not the files. If a file turns out to be 10-bit and no worker proved
   10-bit, the job fails with `NO_ELIGIBLE_WORKER`.
+- libx265 now refuses a picture too large for its `codec_level`, as NVENC did before. That file
+  fails on each run until the policy raises the level or limits the size.
 - Upgrade the control plane before its workers: an older one rejects a descriptor with the new
   field. Hardware jobs planned before the upgrade without a `pixel_format` must be planned again.
 

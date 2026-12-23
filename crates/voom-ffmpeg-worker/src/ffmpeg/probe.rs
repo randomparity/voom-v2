@@ -211,7 +211,7 @@ pub(super) async fn probe_output(
                 "expected pixel_format {expected_pf}, but output pixel_format is unknown"
             )));
         }
-        if pixel_format != expected_pf {
+        if !voom_core::pixel_format_conforms(expected_pf, &pixel_format) {
             return Err(FfmpegError::OutputFactsMismatch(format!(
                 "expected pixel_format {expected_pf}, got {pixel_format}"
             )));

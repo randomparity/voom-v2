@@ -4806,3 +4806,13 @@ fn codec_level_is_compared_by_meaning() {
         assert_eq!(node_status(&plan), status, "level {level}");
     }
 }
+
+#[test]
+fn full_range_eight_bit_video_meets_an_eight_bit_pixel_format() {
+    let mut profile = profile_nvenc();
+    profile.pixel_format = Some("yuv420p".to_owned());
+    let mut source = source_hevc_8bit();
+    source.stream_summary["streams"][0]["pixel_format"] = serde_json::json!("yuvj420p");
+    let plan = plan_transcode_with_container(profile, source, "mkv");
+    assert_eq!(node_status(&plan), NodeStatus::NoOp);
+}

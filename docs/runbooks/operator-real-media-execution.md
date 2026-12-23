@@ -275,7 +275,7 @@ A hardware-decoded source stays in GPU frames all the way to the encoder — tha
 is the point of the mode, and it is why the command carries no filter at all. So
 nothing can convert the frame in flight, and the surface must already match the
 source's depth. A profile that sets neither `pixel_format` nor `codec_profile`
-always matches. Otherwise:
+matches `yuv420p` and `yuv420p10le` sources; others are blocked. Otherwise:
 
 | Source | Profile |
 |---|---|

@@ -557,3 +557,21 @@ fn codec_level_is_exact_except_for_an_encoder_that_ignores_it() {
         "unknown"
     ));
 }
+
+#[test]
+fn full_range_video_carries_the_same_pixel_format() {
+    for (expected, observed, conforms) in [
+        ("yuv420p", "yuv420p", true),
+        ("yuv420p", "yuvj420p", true),
+        ("yuv444p", "yuvj444p", true),
+        ("yuv420p", "yuvj422p", false),
+        ("yuv420p10le", "yuvj420p", false),
+        ("yuv420p", "yuv420p10le", false),
+    ] {
+        assert_eq!(
+            pixel_format_conforms(expected, observed),
+            conforms,
+            "{expected} {observed}"
+        );
+    }
+}

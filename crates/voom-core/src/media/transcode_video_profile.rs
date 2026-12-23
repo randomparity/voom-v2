@@ -164,6 +164,17 @@ pub fn expected_output_pixel_format(
         })
 }
 
+/// Whether a file in the `observed` pixel format carries the `expected` one.
+///
+/// `ffprobe` spells full-range 8-bit video `yuvj420p` instead of `yuv420p`. The samples have the
+/// same layout and depth, and encoders keep the range of the source, so the two are equal here.
+#[must_use]
+pub fn pixel_format_conforms(expected: &str, observed: &str) -> bool {
+    observed
+        .replacen("yuvj", "yuv", 1)
+        .eq_ignore_ascii_case(expected)
+}
+
 /// `profile` with the `pixel_format` an encode of a source in `source_pixel_format` uses.
 ///
 /// An explicit setting is obeyed. Otherwise the output keeps the source's bit depth, except that
