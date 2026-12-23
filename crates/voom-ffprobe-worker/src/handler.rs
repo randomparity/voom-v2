@@ -11,8 +11,9 @@ use voom_worker_protocol::{
     ProtocolError,
 };
 
-use crate::ffprobe::{FfprobeConfig, FfprobeError, malformed_worker_result, run_ffprobe_json};
-use crate::{WorkerError, normalize_ffprobe_json, observe_file_facts};
+use crate::ffprobe::{FfprobeConfig, FfprobeError, malformed_worker_result};
+use crate::video_facts::probe_snapshot;
+use crate::{WorkerError, observe_file_facts};
 
 #[must_use]
 pub fn operation_handler(config: FfprobeConfig) -> OperationHandler {
@@ -68,10 +69,8 @@ async fn probe_file(
         .map_err(FfprobeError::from)?;
     verify_expected_facts("pre_probe", &pre_probe, &request.expected)?;
 
-    let raw = run_ffprobe_json(&path, config).await?;
     let probed_at = format_iso8601(OffsetDateTime::now_utc());
-    let snapshot = normalize_ffprobe_json(raw, config.provider_version(), &probed_at)
-        .map_err(FfprobeError::from)?;
+    let snapshot = probe_snapshot(&path, config, &probed_at).await?;
 
     let post_probe = Box::pin(observe_file_facts(&path))
         .await

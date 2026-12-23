@@ -9,6 +9,7 @@ mod guard;
 pub mod handler;
 pub mod normalize;
 pub mod observe;
+mod video_facts;
 
 pub use ffprobe::{
     FFPROBE_BIN_ENV, FfprobeConfig, FfprobeConfigError, FfprobeError, run_ffprobe_json,

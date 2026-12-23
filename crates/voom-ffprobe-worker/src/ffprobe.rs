@@ -70,7 +70,7 @@ impl FfprobeConfig {
         })
     }
 
-    fn ffprobe_bin(&self) -> &OsStr {
+    pub(crate) fn ffprobe_bin(&self) -> &OsStr {
         &self.ffprobe_bin
     }
 
@@ -440,7 +440,7 @@ fn try_reap_version_child_after_termination_failure(
     })
 }
 
-async fn command_output(command: &mut Command) -> io::Result<std::process::Output> {
+pub(crate) async fn command_output(command: &mut Command) -> io::Result<std::process::Output> {
     command.env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string());
     let mut attempts_remaining = 3;
     loop {
