@@ -217,6 +217,7 @@ fn vaapi_hevc_profile() -> TranscodeVideoProfile {
         max_width: None,
         max_height: None,
         decode: VideoDecodeMode::vaapi(),
+        deinterlace: DeinterlaceMode::Off,
         copy_compatible: false,
     }
 }
@@ -574,4 +575,42 @@ fn full_range_video_carries_the_same_pixel_format() {
             "{expected} {observed}"
         );
     }
+}
+
+#[test]
+fn deinterlace_is_absent_from_the_payload_unless_it_is_on() {
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    let value = serde_json::to_value(&profile).unwrap();
+    assert!(value.get("deinterlace").is_none());
+    let read: TranscodeVideoProfile = serde_json::from_value(value).unwrap();
+    assert_eq!(read, profile);
+
+    profile.deinterlace = DeinterlaceMode::Auto;
+    let value = serde_json::to_value(&profile).unwrap();
+    assert_eq!(value["deinterlace"], "auto");
+    let read: TranscodeVideoProfile = serde_json::from_value(value).unwrap();
+    assert_eq!(read, profile);
+
+    for mode in [DeinterlaceMode::Off, DeinterlaceMode::Auto] {
+        assert_eq!(DeinterlaceMode::parse(mode.as_str()), Ok(mode));
+    }
+    DeinterlaceMode::parse("on").unwrap_err();
+}
+
+#[test]
+fn deinterlace_needs_frames_in_system_memory() {
+    for decode in [VideoDecodeMode::default(), VideoDecodeMode::nvidia()] {
+        validate_deinterlace(DeinterlaceMode::Auto, decode).unwrap();
+    }
+    for decode in [VideoDecodeMode::vaapi(), VideoDecodeMode::video_toolbox()] {
+        validate_deinterlace(DeinterlaceMode::Off, decode).unwrap();
+        let error = validate_deinterlace(DeinterlaceMode::Auto, decode).unwrap_err();
+        assert!(error.contains("use `decode: software`"), "{error}");
+    }
+
+    let mut vaapi = vaapi_hevc_profile();
+    validate_profile_against_descriptor(&vaapi).unwrap();
+    vaapi.deinterlace = DeinterlaceMode::Auto;
+    let error = validate_profile_against_descriptor(&vaapi).unwrap_err();
+    assert!(error.contains("deinterlace"), "{error}");
 }

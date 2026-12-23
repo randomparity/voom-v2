@@ -147,6 +147,7 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         attachment_count: 0,
         statistics_tags: Vec::new(),
         unstated_colour: Vec::new(),
+        unmarked_field_order: None,
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,

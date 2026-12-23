@@ -4,7 +4,7 @@ use tokio::process::Command;
 use voom_core::{VideoEncoderBackend, nvidia_decoder_for_video_codec};
 use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
-use super::args::{container_args, scale_args, software_scale_filter, video_codec_args};
+use super::args::{container_args, cpu_filter_args, cpu_filters, video_codec_args};
 use super::cover_art;
 use super::probe::probe_output;
 use super::process::run_ffmpeg_command;
@@ -298,17 +298,19 @@ fn video_filter_args(
     if copy_video {
         return Ok(Vec::new());
     }
-    let (src_width, src_height) = (source.width, source.height);
     let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
         FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
-        VideoEncoderBackend::Software => Ok(scale_args(profile, src_width, src_height)),
+        VideoEncoderBackend::Software => Ok(cpu_filter_args(
+            profile,
+            source.width,
+            source.height,
+            source.unmarked_field_order,
+        )),
         VideoEncoderBackend::Nvidia => nvenc_filter_args(profile, source),
-        VideoEncoderBackend::Vaapi => vaapi_filter_args(profile, src_width, src_height),
-        VideoEncoderBackend::VideoToolbox => {
-            videotoolbox_filter_args(profile, src_width, src_height)
-        }
+        VideoEncoderBackend::Vaapi => vaapi_filter_args(profile, source),
+        VideoEncoderBackend::VideoToolbox => videotoolbox_filter_args(profile, source),
     }
 }
 
@@ -320,9 +322,9 @@ fn video_filter_args(
 /// surface format the decoder chose is not this layer's call.
 fn vaapi_filter_args(
     profile: &TranscodeVideoProfile,
-    src_width: u32,
-    src_height: u32,
+    source: VideoTranscodeInput<'_>,
 ) -> Result<Vec<OsString>, FfmpegError> {
+    let (src_width, src_height) = (source.width, source.height);
     let surface_format = vaapi_surface_format(profile)?;
     if exceeds_dimension_caps(profile, src_width, src_height) {
         return Err(FfmpegError::RequestRejected(format!(
@@ -336,9 +338,14 @@ fn vaapi_filter_args(
     if profile.decode.is_vaapi() {
         return Ok(Vec::new());
     }
+    let mut filters: Vec<String> =
+        cpu_filters(profile, src_width, src_height, source.unmarked_field_order)
+            .into_iter()
+            .collect();
+    filters.push(format!("format={surface_format},hwupload"));
     Ok(vec![
         OsString::from("-vf"),
-        OsString::from(format!("format={surface_format},hwupload")),
+        OsString::from(filters.join(",")),
     ])
 }
 
@@ -391,7 +398,12 @@ fn nvenc_filter_args(
             .collect();
         filters.push(format!("setparams={}", unknown.join(":")));
     }
-    filters.extend(software_scale_filter(profile, source.width, source.height));
+    filters.extend(cpu_filters(
+        profile,
+        source.width,
+        source.height,
+        source.unmarked_field_order,
+    ));
     filters.push(format!("format={pixel_format}"));
     Ok(vec![
         OsString::from("-vf"),
@@ -404,7 +416,7 @@ fn nvenc_filter_args(
 
 /// True when the source exceeds either dimension cap the profile sets. A missing
 /// cap is unbounded, so a single-dimension cap is honored independently — matching
-/// `scale_args` and the planner.
+/// `cpu_filter_args` and the planner.
 fn exceeds_dimension_caps(
     profile: &TranscodeVideoProfile,
     src_width: u32,
@@ -416,9 +428,9 @@ fn exceeds_dimension_caps(
 
 fn videotoolbox_filter_args(
     profile: &TranscodeVideoProfile,
-    src_width: u32,
-    src_height: u32,
+    source: VideoTranscodeInput<'_>,
 ) -> Result<Vec<OsString>, FfmpegError> {
+    let (src_width, src_height) = (source.width, source.height);
     if profile.decode.is_video_toolbox() {
         let Some((width, height)) = downscale_dimensions(profile, src_width, src_height) else {
             return Ok(Vec::new());
@@ -438,10 +450,11 @@ fn videotoolbox_filter_args(
         }
         None => return Err(missing_pixel_format(profile)),
     };
-    let filter = software_scale_filter(profile, src_width, src_height).map_or_else(
-        || format!("format={format}"),
-        |scale| format!("{scale},format={format}"),
-    );
+    let filter = cpu_filters(profile, src_width, src_height, source.unmarked_field_order)
+        .map_or_else(
+            || format!("format={format}"),
+            |scale| format!("{scale},format={format}"),
+        );
     Ok(vec![OsString::from("-vf"), OsString::from(filter)])
 }
 

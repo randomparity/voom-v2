@@ -1,6 +1,6 @@
 use voom_store::repo::policy::video_profiles::{NewVideoProfile, VideoProfile};
 
-use crate::cli::{VideoDecodeBackendArg, VideoProfileFields};
+use crate::cli::{DeinterlaceArg, VideoDecodeBackendArg, VideoProfileFields};
 
 use super::ProfileData;
 
@@ -25,6 +25,7 @@ fn profile_data_maps_every_field_from_video_profile() {
         output_container: "mkv".to_owned(),
         copy_compatible: true,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
         retired_at: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()),
     };
 
@@ -76,6 +77,7 @@ fn vaapi_fields_convert_to_a_qp_profile_with_no_preset() {
         output_container: "mkv".to_owned(),
         copy_compatible: false,
         decode: VideoDecodeBackendArg::Vaapi,
+        deinterlace: DeinterlaceArg::Off,
     };
 
     let new = NewVideoProfile::from(fields);
@@ -111,6 +113,7 @@ fn a_supplied_preset_survives_the_conversion() {
         output_container: "mkv".to_owned(),
         copy_compatible: false,
         decode: VideoDecodeBackendArg::Software,
+        deinterlace: DeinterlaceArg::Auto,
     };
 
     let new = NewVideoProfile::from(fields);
@@ -119,6 +122,7 @@ fn a_supplied_preset_survives_the_conversion() {
     assert_eq!(new.crf, Some(20));
     assert!(new.qp.is_none());
     assert!(new.decode.is_software());
+    assert_eq!(new.deinterlace, voom_core::DeinterlaceMode::Auto);
 }
 
 /// `hardware_backend` evidence starts here: a stored VAAPI profile reports its `qp`
@@ -145,6 +149,7 @@ fn profile_data_reports_a_vaapi_profiles_qp_and_omits_its_preset() {
         output_container: "mkv".to_owned(),
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::vaapi(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
         retired_at: None,
     };
 
@@ -162,4 +167,8 @@ fn profile_data_reports_a_vaapi_profiles_qp_and_omits_its_preset() {
     );
     assert_eq!(json["qp"], 23);
     assert_eq!(json["decode"]["backend"], "vaapi");
+    assert!(
+        json.get("deinterlace").is_none(),
+        "off is not shown: {json}"
+    );
 }

@@ -73,6 +73,7 @@ pub fn validate_profile_against_descriptor(profile: &TranscodeVideoProfile) -> R
     }
     validate_quality_domain(descriptor, profile)?;
     validate_decode_pairing(descriptor, profile)?;
+    validate_deinterlace(profile.deinterlace, profile.decode)?;
     validate_preset(descriptor, profile)?;
     if let Some(tune) = &profile.tune
         && !descriptor.accepts_tune(tune)
@@ -411,6 +412,63 @@ pub struct VaapiVideoDecode {}
 #[serde(deny_unknown_fields)]
 pub struct VideoToolboxVideoDecode {}
 
+/// Whether interlaced video is made progressive (ADR 0169).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeinterlaceMode {
+    #[default]
+    Off,
+    /// Deinterlace a file that is marked interlaced; leave any other file alone.
+    Auto,
+}
+
+impl DeinterlaceMode {
+    #[must_use]
+    pub const fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Parses the vocabulary that policies and stored profiles share.
+    ///
+    /// # Errors
+    /// Returns a descriptive error for a value outside the closed vocabulary.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            _ => Err(format!(
+                "deinterlace must be `auto` or `off`, not `{value}`"
+            )),
+        }
+    }
+}
+
+/// The deinterlacing filter runs on the CPU. Frames that VAAPI or `VideoToolbox` decoded stay on
+/// the GPU, so it cannot see them; NVIDIA decoding returns frames to system memory (ADR 0162).
+///
+/// # Errors
+/// Returns `Err` when `deinterlace` cannot work with `decode`.
+pub fn validate_deinterlace(
+    deinterlace: DeinterlaceMode,
+    decode: VideoDecodeMode,
+) -> Result<(), String> {
+    if deinterlace.is_off() || decode.is_software() || decode.is_nvidia() {
+        return Ok(());
+    }
+    Err(format!(
+        "deinterlace `auto` does not work with decode `{}`; use `decode: software`",
+        decode.as_str()
+    ))
+}
+
 /// Where video frames are decoded before entering the encoder graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
@@ -534,6 +592,8 @@ pub struct TranscodeVideoProfile {
     pub max_height: Option<u32>,
     #[serde(default, skip_serializing_if = "VideoDecodeMode::is_software")]
     pub decode: VideoDecodeMode,
+    #[serde(default, skip_serializing_if = "DeinterlaceMode::is_off")]
+    pub deinterlace: DeinterlaceMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_compatible: bool,
 }
@@ -565,6 +625,7 @@ impl TranscodeVideoProfile {
             max_width: None,
             max_height: None,
             decode: VideoDecodeMode::default(),
+            deinterlace: DeinterlaceMode::Off,
             copy_compatible: false,
         }
     }

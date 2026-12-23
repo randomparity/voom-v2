@@ -2363,6 +2363,7 @@ fn profile_videotoolbox_main10() -> voom_core::TranscodeVideoProfile {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::video_toolbox(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -4793,6 +4794,92 @@ fn a_ten_bit_file_scanned_before_the_hdr_fact_asks_for_a_rescan() {
         NodeStatus::Planned,
         "8-bit needs no rescan"
     );
+}
+
+/// A profile that `source_hevc_8bit` meets in everything but interlacing.
+fn profile_deinterlace() -> voom_core::TranscodeVideoProfile {
+    let mut profile = voom_core::TranscodeVideoProfile::default_hevc();
+    profile.deinterlace = voom_core::DeinterlaceMode::Auto;
+    profile
+}
+
+fn with_interlaced(mut source: MediaSnapshotInput, interlaced: Option<bool>) -> MediaSnapshotInput {
+    if let Some(interlaced) = interlaced {
+        source.stream_summary["streams"][0]["interlaced"] = serde_json::json!(interlaced);
+    }
+    source
+}
+
+#[test]
+fn deinterlacing_decides_whether_a_finished_file_is_done() {
+    for (interlaced, status) in [(true, NodeStatus::Planned), (false, NodeStatus::NoOp)] {
+        let source = with_interlaced(source_hevc_8bit(), Some(interlaced));
+        let plan = plan_transcode_with_container(profile_deinterlace(), source.clone(), "mkv");
+        assert_eq!(node_status(&plan), status, "interlaced: {interlaced}");
+
+        let off = voom_core::TranscodeVideoProfile::default_hevc();
+        let plan = plan_transcode_with_container(off, source, "mkv");
+        assert_eq!(node_status(&plan), NodeStatus::NoOp, "off: {interlaced}");
+    }
+}
+
+#[test]
+fn only_an_interlaced_file_is_given_the_deinterlacing_filter() {
+    for (interlaced, expected) in [
+        (true, serde_json::json!("auto")),
+        (false, serde_json::Value::Null),
+    ] {
+        let source = with_interlaced(h264_source("yuv420p", None), Some(interlaced));
+        let plan = plan_transcode_with_container(profile_deinterlace(), source, "mkv");
+        assert_eq!(node_status(&plan), NodeStatus::Planned);
+        assert_eq!(
+            plan.nodes[0].operation_payload["resolved_profile"]["deinterlace"],
+            expected
+        );
+        let noted = plan.nodes[0]
+            .resource_estimates
+            .notes
+            .contains(&"deinterlace=bwdif".to_owned());
+        assert_eq!(noted, interlaced);
+    }
+}
+
+#[test]
+fn a_file_scanned_before_the_interlace_fact_asks_for_a_rescan() {
+    for source in [source_hevc_8bit(), h264_source("yuv420p", None)] {
+        let plan = plan_transcode_with_container(profile_deinterlace(), source.clone(), "mkv");
+        assert_eq!(node_status(&plan), NodeStatus::Blocked);
+        assert!(
+            blocked_reason(&plan).contains("rescan this file"),
+            "{}",
+            blocked_reason(&plan)
+        );
+
+        let off = voom_core::TranscodeVideoProfile::default_hevc();
+        let plan = plan_transcode_with_container(off, source, "mkv");
+        assert_ne!(node_status(&plan), NodeStatus::Blocked);
+    }
+}
+
+#[test]
+fn interlaced_video_must_be_4_2_0_to_be_deinterlaced() {
+    for (pixel_format, interlaced, status) in [
+        ("yuv422p", true, NodeStatus::Blocked),
+        ("yuv422p10le", true, NodeStatus::Blocked),
+        ("yuv422p", false, NodeStatus::Planned),
+        ("yuv420p", true, NodeStatus::Planned),
+        ("yuvj420p", true, NodeStatus::Planned),
+        ("yuv420p10le", true, NodeStatus::Planned),
+    ] {
+        let source = with_interlaced(h264_source(pixel_format, Some("none")), Some(interlaced));
+        let plan = plan_transcode_with_container(profile_deinterlace(), source, "mkv");
+        assert_eq!(node_status(&plan), status, "{pixel_format} {interlaced}");
+        if status == NodeStatus::Blocked {
+            let reason = blocked_reason(&plan);
+            assert!(reason.contains(pixel_format), "{reason}");
+            assert!(reason.contains("only 4:2:0"), "{reason}");
+        }
+    }
 }
 
 #[test]

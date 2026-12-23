@@ -58,6 +58,7 @@ fn sample_new(name: &str) -> NewVideoProfile {
         output_container: "mkv".to_owned(),
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -312,4 +313,29 @@ async fn strict_check_rejects_bad_copy_compatible() {
     .execute(&pool)
     .await;
     assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn deinterlacing_is_stored_updated_and_off_for_seeded_profiles() {
+    let (repo, _pool, _tmp) = repo().await;
+    for profile in repo.list().await.unwrap() {
+        assert!(profile.deinterlace.is_off(), "{}", profile.name);
+    }
+
+    let mut profile = sample_new("dvd-hevc");
+    profile.deinterlace = voom_core::DeinterlaceMode::Auto;
+    let created = repo.create(profile.clone()).await.unwrap();
+    assert_eq!(created.deinterlace, voom_core::DeinterlaceMode::Auto);
+    assert_eq!(
+        repo.get_by_name("dvd-hevc").await.unwrap(),
+        Some(created.clone())
+    );
+    assert_eq!(
+        created.to_worker_profile().deinterlace,
+        voom_core::DeinterlaceMode::Auto
+    );
+
+    profile.deinterlace = voom_core::DeinterlaceMode::Off;
+    let updated = repo.update(profile).await.unwrap().unwrap();
+    assert!(updated.deinterlace.is_off());
 }

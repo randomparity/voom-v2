@@ -25,6 +25,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         output_container: Some("mp4".to_owned()),
         copy_compatible: None,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 

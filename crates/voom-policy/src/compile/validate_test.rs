@@ -1046,3 +1046,30 @@ fn a_filtered_exists_checks_its_language_codes() {
             .contains(&"invalid_language_code".to_owned())
     );
 }
+
+#[test]
+fn inline_deinterlace_is_checked_against_the_decoder() {
+    let inline = |settings: &str| {
+        format!("policy \"p\" {{ phase a {{ transcode video to hevc {{ {settings} }} }} }}")
+    };
+    for settings in [
+        "encoder: libx265 crf: 23 preset: medium deinterlace: auto",
+        "encoder: libx265 crf: 23 preset: medium deinterlace: off",
+        "encoder: hevc_nvenc cq: 23 preset: p4 decode: nvidia deinterlace: auto",
+        "encoder: hevc_vaapi qp: 23 deinterlace: auto",
+        "encoder: hevc_vaapi qp: 23 decode: vaapi deinterlace: off",
+    ] {
+        assert!(codes(&inline(settings)).is_empty(), "{settings}");
+    }
+    for settings in [
+        "encoder: libx265 crf: 23 preset: medium deinterlace: on",
+        "encoder: libx265 crf: 23 preset: medium deinterlace: true",
+        "encoder: hevc_vaapi qp: 23 decode: vaapi deinterlace: auto",
+    ] {
+        assert_eq!(
+            codes(&inline(settings)),
+            ["invalid_video_profile_setting"],
+            "{settings}"
+        );
+    }
+}

@@ -346,6 +346,9 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
         decode: str_at("decode")
             .and_then(|value| voom_core::VideoDecodeMode::parse(&value).ok())
             .unwrap_or_default(),
+        deinterlace: str_at("deinterlace")
+            .and_then(|value| voom_core::DeinterlaceMode::parse(&value).ok())
+            .unwrap_or_default(),
     }
 }
 

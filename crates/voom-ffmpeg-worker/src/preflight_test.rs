@@ -422,3 +422,21 @@ fn mixed_tool_profiles_keep_pcm_help_policy_with_ffmpeg() {
         }
     }
 }
+
+#[test]
+fn preflight_reports_whether_ffmpeg_can_deinterlace() {
+    for (listed, found) in [
+        (" T. bwdif_cuda V->V Deinterlace CUDA frames", false),
+        (" TS bwdif V->V Deinterlace the input image.", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ffmpeg = fake_ffmpeg_all_encoders(temp.path());
+        let script = std::fs::read_to_string(&ffmpeg).unwrap().replace(
+            "  *) exit 2 ;;",
+            &format!("  *-filters*) echo '{listed}' ;;\n  *) exit 2 ;;"),
+        );
+        voom_test_support::executable::write_executable(&ffmpeg, &script).unwrap();
+        let report = preflight_with_paths(&ffmpeg, &fake_ffprobe(temp.path())).unwrap();
+        assert_eq!(report.deinterlace_filter, found, "{listed}");
+    }
+}

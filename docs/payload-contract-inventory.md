@@ -120,6 +120,7 @@ Migration identifiers identify the durable schema transitions that make the curr
 
 | Migration | Durable change | Current read contract |
 |---|---|---|
+| `0053` | Adds `video_profiles.deinterlace`. | `deinterlace: DeinterlaceMode` is additive; absent means off, is omitted when serialized, and affects inline-profile identity only when it is `auto`. |
 | `0033` | Adds a missing `scheduler_decision_id` to historical remote acquire replay outcomes. | `RemoteAcquireOutcome` always receives the field; `0` identifies a replay written before scheduler-decision persistence. |
 | `0032` | Adds nullable `video_profiles.qp` and makes `video_profiles.preset` nullable. | `qp: Option<u8>` is additive. The `preset` retype requires binary-before-database upgrade ordering. Absent optional fields remain omitted from canonical inline-profile identity input. |
 | `0031` | Adds `backend: "nvidia"` to stored accelerator descriptors that predate backend-neutral acceleration. | `VideoAcceleratorDescriptor` can deserialize every stored accelerator without shape sniffing. |

@@ -57,6 +57,7 @@ pub struct FfmpegPreflight {
     pub pcm_s24le_encoder: String,
     pub pcm_wavex: bool,
     pub audio_duration: bool,
+    pub deinterlace_filter: bool,
     pub matroska_muxer: String,
     pub mp4_muxer: String,
     pub ogg_muxer: String,
@@ -336,13 +337,23 @@ fn preflight_with_timeouts(
     let alac_encoder = parse_token(&encoders, "alac").unwrap_or_default();
     let pcm_s16le_encoder = parse_token(&encoders, "pcm_s16le").unwrap_or_default();
     let pcm_s24le_encoder = parse_token(&encoders, "pcm_s24le").unwrap_or_default();
-    let matroska_help = optional_matroska_help(ffmpeg(&["-h", "muxer=matroska"]), ffmpeg_profile)?;
+    let matroska_help = optional_text(
+        "ffmpeg -hide_banner -h muxer=matroska",
+        ffmpeg(&["-h", "muxer=matroska"]),
+        ffmpeg_profile,
+    )?;
     let pcm_wavex = matroska_help
         .as_ref()
         .is_some_and(|help| has_pcm_wavex_option(help));
     let audio_duration = matroska_help
         .as_ref()
         .is_some_and(|help| has_audio_duration_option(help));
+    let filters = optional_text(
+        "ffmpeg -hide_banner -filters",
+        ffmpeg(&["-filters"]),
+        ffmpeg_profile,
+    )?;
+    let deinterlace_filter = has_deinterlace_filter(filters.as_deref());
     let muxers = command_text("ffmpeg -hide_banner -muxers", ffmpeg(&["-muxers"]))?;
     let matroska_muxer = parse_token(&muxers, "matroska").ok_or_else(|| {
         FfmpegPreflightError::Failed("ffmpeg does not advertise required matroska muxer".to_owned())
@@ -372,6 +383,7 @@ fn preflight_with_timeouts(
         pcm_s24le_encoder,
         pcm_wavex,
         audio_duration,
+        deinterlace_filter,
         matroska_muxer,
         mp4_muxer,
         ogg_muxer,
@@ -385,7 +397,8 @@ fn preflight_with_timeouts(
     clippy::print_stderr,
     reason = "native optional failures retain their observable fallback"
 )]
-fn optional_matroska_help(
+fn optional_text(
+    command: &str,
     output: std::io::Result<std::process::Output>,
     profile: MediaToolProfile,
 ) -> Result<Option<String>, FfmpegPreflightError> {
@@ -393,14 +406,28 @@ fn optional_matroska_help(
         || output
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
-    match command_text("ffmpeg -hide_banner -h muxer=matroska", output) {
-        Ok(help) => Ok(Some(help)),
+    match command_text(command, output) {
+        Ok(text) => Ok(Some(text)),
         Err(error) if required => Err(error),
         Err(error) => {
-            eprintln!("optional PCM capability probe failed: {error}");
+            eprintln!("optional capability probe failed: {error}");
             Ok(None)
         }
     }
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "a worker reports at startup what its FFmpeg cannot do"
+)]
+fn has_deinterlace_filter(filters: Option<&str>) -> bool {
+    let found = filters.is_some_and(|text| parse_token(text, "bwdif").is_some());
+    if !found {
+        eprintln!(
+            "ffmpeg does not list the bwdif filter; this worker refuses jobs that deinterlace"
+        );
+    }
+    found
 }
 
 fn vaapi_config_from_process_env() -> Result<Option<VaapiPreflightConfig>, FfmpegPreflightError> {

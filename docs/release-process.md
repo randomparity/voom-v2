@@ -119,6 +119,13 @@ a column on `jobs` and an index. An older binary refuses the migrated database w
 `DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot. Files made before the
 upgrade have no recorded decisions and no tag.
 
+**Deinterlacing / protocol 9 (ADR 0169).** Persisted `media_dispatch.schema` advances from 8 to 9 with
+the worker protocol, so let running jobs finish, then drain or operator-disposition unfinished
+schema-8 media work exactly as for protocol 5 above. Upgrade the control plane, every node agent and
+every bundled worker together. Migration 0053 only adds a column to `video_profiles`; existing
+profiles do not deinterlace. An older binary refuses the migrated database with
+`DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

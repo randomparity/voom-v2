@@ -104,14 +104,14 @@ pub mod ticket_operation {
 
 pub mod transcode_video_profile {
     pub use crate::media::transcode_video_profile::{
-        NvidiaVideoDecode, SoftwareVideoDecode, TRANSCODE_VIDEO_CODEC,
+        DeinterlaceMode, NvidiaVideoDecode, SoftwareVideoDecode, TRANSCODE_VIDEO_CODEC,
         TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CODEC_H264,
         TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
         TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
         canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
         is_supported_transcode_video_codec, is_supported_transcode_video_container,
         normalize_codec_token, pixel_format_conforms, resolve_output_pixel_format,
-        validate_profile_against_descriptor,
+        validate_deinterlace, validate_profile_against_descriptor,
     };
 }
 
@@ -168,14 +168,14 @@ pub use ticket_operation::{
     NormalizedTicketOperation, TicketOperation, WORKFLOW_OPERATION_NAMESPACE,
 };
 pub use transcode_video_profile::{
-    NvidiaVideoDecode, SoftwareVideoDecode, TRANSCODE_VIDEO_CODEC,
+    DeinterlaceMode, NvidiaVideoDecode, SoftwareVideoDecode, TRANSCODE_VIDEO_CODEC,
     TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CODEC_H264,
     TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
     TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
     canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
     is_supported_transcode_video_codec, is_supported_transcode_video_container,
     normalize_codec_token, pixel_format_conforms, resolve_output_pixel_format,
-    validate_profile_against_descriptor,
+    validate_deinterlace, validate_profile_against_descriptor,
 };
 pub use version::VersionInfo;
 
@@ -196,4 +196,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
