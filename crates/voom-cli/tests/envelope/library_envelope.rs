@@ -221,6 +221,38 @@ mod library_envelope {
         insta::assert_json_snapshot!("root_show_outputs_record", json);
     }
 
+    /// Root 1 may not stage to `target` until `target` has its own output default; the
+    /// refusal names the command that sets one, and running it succeeds.
+    fn staging_default_requires_target_output(url: &str, target: &str) {
+        let (code, refused) = run(
+            url,
+            &[
+                "library",
+                "root",
+                "update",
+                "--root-id",
+                "1",
+                "--staging-root",
+                target,
+            ],
+        );
+        assert_eq!(code, 2, "{refused}");
+        assert_eq!(refused["error"]["code"], "CONFLICT");
+        let set_output = [
+            "library",
+            "root",
+            "update",
+            "--root-id",
+            target,
+            "--output-root",
+            target,
+        ];
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&set_output[..6].join(" ")), "{refused}");
+        let (code, updated) = run(url, &set_output);
+        assert_eq!(code, 0, "{updated}");
+    }
+
     #[tokio::test]
     async fn root_defaults_clear_independently_then_allow_retirement() {
         let fx = fixture().await;
@@ -245,6 +277,7 @@ mod library_envelope {
         assert_eq!(code, 0, "{target}");
         let target_id = target["data"]["root_id"].as_u64().unwrap();
         let target_arg = target_id.to_string();
+        staging_default_requires_target_output(&fx.url, &target_arg);
         let (code, set) = run(
             &fx.url,
             &[

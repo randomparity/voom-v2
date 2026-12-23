@@ -19,7 +19,6 @@ use voom_store::repo::execution::workflow_progress::NewFilePhaseEntry;
 use voom_store::repo::execution::workflow_summaries::{FilePhaseOutcome, FilePhaseSummary};
 
 use crate::ControlPlane;
-use crate::cases::policy::compliance::PromotionPlan;
 
 use crate::workflow::execution::executor::{
     WorkflowExecutor, WorkflowExecutorOptions, WorkflowFailureDisposition,
@@ -51,7 +50,7 @@ pub(super) struct PhaseLoop<'a> {
     base_draft: PolicyInputSetDraft,
     executor: WorkflowExecutor,
     files: Vec<PhaseFile>,
-    promotion: PromotionPlan,
+    output_dir: Option<PathBuf>,
     file_phases: Vec<FilePhaseSummary>,
     last_run: Option<crate::workflow::WorkflowRunSummary>,
     continued_error: Option<VoomError>,
@@ -70,9 +69,8 @@ impl<'a> PhaseLoop<'a> {
         promotion_source_dir: Option<PathBuf>,
         admission_gate: FileAdmissionGate,
     ) -> Self {
-        // Derive promotion pairs from the operator output dirs before the options
-        // are converted (the conversion repoints commit targets to working dirs).
-        let promotion = inputs.options.promotion_plan();
+        // The conversion below drops the output dir: only promotion uses it.
+        let output_dir = inputs.options.output_dir.clone();
         let mut base_draft = inputs.base_draft;
         base_draft.media_snapshots.clear();
         let executor = WorkflowExecutor::with_options(
@@ -100,7 +98,7 @@ impl<'a> PhaseLoop<'a> {
             base_draft,
             executor,
             files: inputs.files,
-            promotion,
+            output_dir,
             file_phases: inputs.seed_file_phases,
             last_run: None,
             continued_error: None,
@@ -319,7 +317,7 @@ impl<'a> PhaseLoop<'a> {
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             self.control_plane
                 .promote_terminal_artifacts(
-                    &self.promotion,
+                    self.output_dir.as_deref(),
                     &location_ids,
                     &self.promotion_source_root,
                     self.promotion_source_dir.as_deref(),
@@ -327,7 +325,7 @@ impl<'a> PhaseLoop<'a> {
                 .await
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             self.control_plane
-                .reclaim_superseded_intermediates(&self.promotion, &self.file_phases)
+                .reclaim_superseded_intermediates(self.output_dir.as_deref(), &self.file_phases)
                 .await
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
         }

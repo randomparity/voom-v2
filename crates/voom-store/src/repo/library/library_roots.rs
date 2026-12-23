@@ -200,9 +200,12 @@ impl SqliteLibraryRepo {
         let allowlist = serialize_json(&input.extension_allowlist, "extension_allowlist")?;
         let res = insert_root(tx, &input, &timestamp, &include, &exclude, &allowlist).await?;
         let id = StorageRootId(u64_from_i64(res, "library_roots.id")?);
-        get_root_in_tx(tx, id).await?.ok_or_else(|| {
+        let root = get_root_in_tx(tx, id).await?.ok_or_else(|| {
             VoomError::Internal(format!("library_roots post-insert row vanished: {id}"))
-        })
+        })?;
+        // A refusal rolls the insert back, so its message must not show this id.
+        require_usable_defaults(tx, "the new storage root", &root).await?;
+        Ok(root)
     }
 
     pub async fn get_library_root(
@@ -315,15 +318,6 @@ impl SqliteLibraryRepo {
         update: LibraryRootUpdate,
         now: OffsetDateTime,
     ) -> Result<LibraryRoot, VoomError> {
-        let current = self
-            .get_library_root(id)
-            .await?
-            .ok_or_else(|| VoomError::NotFound(format!("library root {id} not found")))?;
-        let updated_defaults = [
-            update.default_output_root_id.flatten(),
-            update.default_staging_root_id.flatten(),
-            update.default_backup_root_id.flatten(),
-        ];
         let timestamp = iso8601(now)?;
         let mut tx = begin_read_then_write(
             &StorePool::wrap(&self.pool),
@@ -331,8 +325,21 @@ impl SqliteLibraryRepo {
         )
         .await?;
         let update_result = async {
-            require_default_ids_in_library(&mut tx, current.library_id, &updated_defaults).await?;
-            update_root_settings(&mut tx, id, &update, &timestamp).await
+            let previous = required_root_in_tx(&mut tx, id).await?;
+            let defaults = [
+                (update.default_output_root_id).unwrap_or(previous.default_output_root_id),
+                (update.default_staging_root_id).unwrap_or(previous.default_staging_root_id),
+                (update.default_backup_root_id).unwrap_or(previous.default_backup_root_id),
+            ];
+            require_default_ids_in_library(&mut tx, previous.library_id, &defaults).await?;
+            update_root_settings(&mut tx, id, &update, &timestamp).await?;
+            let updated = required_root_in_tx(&mut tx, id).await?;
+            require_usable_defaults(&mut tx, &root_name(id), &updated).await?;
+            if previous.default_output_root_id.is_some() && updated.default_output_root_id.is_none()
+            {
+                require_no_staging_users(&mut tx, id).await?;
+            }
+            Ok(())
         }
         .await;
         if let Err(error) = update_result {
@@ -412,7 +419,12 @@ impl SqliteLibraryRepo {
         .await
         .map_err(|error| map_root_write_error(id, "assign owner", error))?;
         require_one_row(result.rows_affected(), id, "assign owner")?;
-        required_root_in_tx(tx, id).await
+        let assigned = required_root_in_tx(tx, id).await?;
+        require_default_owners_agree(tx, &root_name(id), &assigned).await?;
+        for user in live_roots_naming(tx, id).await? {
+            require_same_owner(&root_name(user.id), &user, &assigned)?;
+        }
+        Ok(assigned)
     }
 
     pub async fn activate_library_root_in_tx(
@@ -757,6 +769,108 @@ async fn require_default_ids_in_library(
         }
     }
     Ok(())
+}
+
+/// Refuse defaults that would fail only after a transcode has run (ADR 0097): each must
+/// share the root's owner node, and a staging default must have a live output default of
+/// its own, because promotion resolves the final address from it. Paths are never compared.
+async fn require_usable_defaults(
+    tx: &mut StoreTx<'_>,
+    name: &str,
+    root: &LibraryRoot,
+) -> Result<(), VoomError> {
+    require_default_owners_agree(tx, name, root).await?;
+    if let Some(staging_id) = root.default_staging_root_id {
+        let staging = required_root_in_tx(tx, staging_id).await?;
+        if staging.default_output_root_id.is_none() {
+            return Err(VoomError::Conflict(format!(
+                "{name} cannot use root {staging_id} for staging: root {staging_id} has no \
+                 default output root; set one with `voom library root update --root-id \
+                 {staging_id} --output-root <id>`"
+            )));
+        }
+        let staging_output = [staging.default_output_root_id, None, None];
+        require_default_ids_in_library(tx, root.library_id, &staging_output).await?;
+        require_default_owners_agree(tx, &root_name(staging_id), &staging).await?;
+    }
+    Ok(())
+}
+
+fn root_name(id: StorageRootId) -> String {
+    format!("storage root {id}")
+}
+
+async fn require_default_owners_agree(
+    tx: &mut StoreTx<'_>,
+    name: &str,
+    root: &LibraryRoot,
+) -> Result<(), VoomError> {
+    for default_id in [
+        root.default_output_root_id,
+        root.default_staging_root_id,
+        root.default_backup_root_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let default = required_root_in_tx(tx, default_id).await?;
+        require_same_owner(name, root, &default)?;
+    }
+    Ok(())
+}
+
+/// Agreement is undecidable while either owner is absent; assigning one decides it.
+fn require_same_owner(
+    name: &str,
+    root: &LibraryRoot,
+    default: &LibraryRoot,
+) -> Result<(), VoomError> {
+    match (root.owner_node_id, default.owner_node_id) {
+        (Some(owner), Some(other)) if owner != other => Err(VoomError::Conflict(format!(
+            "{name} (node {owner}) and its default root {} (node {other}) must share one owner \
+             node; use a default root on node {owner}, or clear this default with `voom library \
+             root update` (--clear-output-root, --clear-staging-root or --clear-backup-root)",
+            default.id
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse removing a root's output default while others stage on it.
+async fn require_no_staging_users(
+    tx: &mut StoreTx<'_>,
+    id: StorageRootId,
+) -> Result<(), VoomError> {
+    let users = live_roots_naming(tx, id).await?;
+    match users
+        .iter()
+        .find(|user| user.default_staging_root_id == Some(id))
+    {
+        Some(user) => Err(VoomError::Conflict(format!(
+            "storage root {id} needs a default output root while root {} uses it for staging; set \
+             --output-root, or change that root's staging default first",
+            user.id
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Every other non-retired root that names `id` as one of its defaults.
+async fn live_roots_naming(
+    tx: &mut StoreTx<'_>,
+    id: StorageRootId,
+) -> Result<Vec<LibraryRoot>, VoomError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {ROOT_COLS} FROM library_roots r WHERE r.id != ?1 AND r.state != 'retired' \
+           AND ?1 IN (r.default_output_root_id, r.default_staging_root_id, \
+                      r.default_backup_root_id) \
+         ORDER BY r.id"
+    ))
+    .bind(root_i64(id)?)
+    .fetch_all(tx.raw_conn())
+    .await
+    .map_err(|error| VoomError::database_context("library_roots default users", error))?;
+    rows.iter().map(row_to_root).collect()
 }
 
 async fn update_root_settings(
