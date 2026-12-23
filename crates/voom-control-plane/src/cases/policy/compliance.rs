@@ -1485,19 +1485,10 @@ impl ControlPlane {
             .workflow_progress()
             .file_progress_for_job(job_id)
             .await?;
-        // A resumed run keeps the outcomes of earlier attempts as history.
-        let inherited = self
-            .workflow_summaries()
-            .file_run_history_for_job(job_id)
-            .await?;
-        let outcomes = inherited
+        // A resumed run's own rows include the outcomes of earlier attempts.
+        let outcomes = recorded
             .iter()
-            .map(|row| (row.branch_id.as_str(), row.phase_ordinal, row.outcome))
-            .chain(
-                recorded
-                    .iter()
-                    .map(|row| (row.branch_id.as_str(), row.phase_ordinal, row.outcome)),
-            );
+            .map(|row| (row.branch_id.as_str(), row.phase_ordinal, row.outcome));
         Ok(progress_counts(&files, outcomes))
     }
 

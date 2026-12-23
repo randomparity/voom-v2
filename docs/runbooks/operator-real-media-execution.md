@@ -652,6 +652,8 @@ read-only while the run is in flight — reads never block the running writer.
   `completed` or, when its last phase had nothing to do, `skipped`. A file whose
   latest phase was blocked counts as `failed`. `remaining` is every other file: not
   started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  When a failure stops the whole run (the default), the file that failed also
+  counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.
 
   This is a **recorded-run breakdown, not a live ticker**: the workflow summary

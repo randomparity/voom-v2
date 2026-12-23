@@ -1437,7 +1437,14 @@ async fn file_without_kept_audio_is_blocked_alone_across_resume() {
             .find(|phase| phase.outcome == "verified")
             .unwrap();
         assert_eq!(verified.produced_file_version_id, Some(versions[1].0));
-        prior_job_id = Some(voom_core::JobId(data.summary.job_id));
+        let job_id = voom_core::JobId(data.summary.job_id);
+        let stored = cp.read_compliance_run_report(job_id).await.unwrap();
+        for progress in [&data.summary.progress, &stored.summary.progress] {
+            let counts = (progress.total, progress.completed, progress.failed);
+            assert_eq!(counts, (2, 1, 1), "{attempt}");
+            assert_eq!((progress.skipped, progress.remaining), (0, 0), "{attempt}");
+        }
+        prior_job_id = Some(job_id);
     }
     assert_eq!(
         count(&cp, EventKind::ArtifactVerificationSucceeded).await,
