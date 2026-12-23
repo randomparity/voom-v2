@@ -67,6 +67,27 @@ fn generated_compatibility_source(dir: &Path) -> PathBuf {
     input
 }
 
+fn with_subtitle(source: &Path) -> PathBuf {
+    let captions = source.with_file_name("captions.srt");
+    std::fs::write(&captions, "1\n00:00:00,000 --> 00:00:00,100\nHi\n").unwrap();
+    let input = source.with_file_name("subtitled.mkv");
+    let muxed = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(source)
+        .arg("-i")
+        .arg(&captions)
+        .args(["-map", "0", "-map", "1", "-c", "copy"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        muxed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&muxed.stderr)
+    );
+    input
+}
+
 fn extract_audio_request(root: &Path, selected: u32) -> ExtractAudioRequest {
     ExtractAudioRequest {
         input: voom_worker_protocol::ExtractAudioInput {
@@ -273,7 +294,7 @@ async fn compatibility_validates_actual_source_before_encoding() {
 #[tokio::test]
 async fn compatibility_encoding_preserves_originals_and_identity() {
     let dir = tempfile::tempdir().unwrap();
-    let input = generated_compatibility_source(dir.path());
+    let input = with_subtitle(&generated_compatibility_source(dir.path()));
     let config = FfmpegConfig::new(
         PathBuf::from("ffmpeg"),
         PathBuf::from("ffprobe"),
@@ -281,7 +302,14 @@ async fn compatibility_encoding_preserves_originals_and_identity() {
         DEFAULT_PROCESS_TIMEOUT,
     );
     let mut request = synthesize_audio_request(dir.path());
-    request.audio.compatibility = Some(compatibility_settings());
+    let mut settings = compatibility_settings();
+    settings
+        .retained_streams
+        .push(voom_worker_protocol::CompatibilityStreamIdentity {
+            snapshot_stream_id: "stream-2".to_owned(),
+            provider_stream_index: 2,
+        });
+    request.audio.compatibility = Some(settings);
     let output = dir.path().join("out.mkv");
     let result = run_ffmpeg_transcode_audio(&config, &input, &output, &request)
         .await
@@ -291,8 +319,8 @@ async fn compatibility_encoding_preserves_originals_and_identity() {
     let streams = actual["streams"].as_array().unwrap();
     assert_eq!(
         streams.len(),
-        3,
-        "one companion, copied original video and audio"
+        4,
+        "one companion, copied original video, audio and subtitle"
     );
     assert_eq!(streams[1]["codec_name"], "flac");
     assert_eq!(
@@ -310,6 +338,11 @@ async fn compatibility_encoding_preserves_originals_and_identity() {
     assert_eq!(streams[2]["codec_name"], "aac");
     assert_eq!(streams[2]["channel_layout"], "stereo");
     assert_eq!(streams[2]["disposition"]["default"], 0);
+    assert_eq!(streams[3]["codec_type"], "subtitle");
+    assert_eq!(
+        stream_tag(&streams[3], "voom_compatibility_stream_id").as_deref(),
+        Some("stream-2")
+    );
 }
 
 #[tokio::test]
@@ -547,7 +580,7 @@ async fn audio_extraction_writes_source_language_and_title_metadata_when_present
 }
 
 #[tokio::test]
-async fn synthesize_audio_appends_downmixed_companion_stream() {
+async fn synthesize_audio_places_companion_after_the_source_audio() {
     let dir = tempfile::tempdir().unwrap();
     let args_path = dir.path().join("args.txt");
     let ffmpeg = stub_bin(
@@ -578,17 +611,17 @@ async fn synthesize_audio_appends_downmixed_companion_stream() {
     .unwrap();
 
     let args = std::fs::read_to_string(args_path).unwrap();
-    // Every source stream is copied, and the source is re-mapped once more to
-    // encode the appended companion at audio ordinal 2 (after the two sources).
-    assert!(args.contains("-map\n0\n"));
-    assert!(args.contains("-map\n-0:t?\n"));
+    // Both source audio streams are copied, then the first is mapped again and
+    // encoded as audio ordinal 2, before the subtitle and the attachments.
+    let lines = args.lines().collect::<Vec<_>>();
+    let maps = lines
+        .windows(2)
+        .filter(|pair| pair[0] == "-map")
+        .map(|pair| pair[1])
+        .collect::<Vec<_>>();
+    assert_eq!(maps, ["0:1", "0:4", "0:1", "0:5", "0:t?"]);
     assert!(args.contains("-c\ncopy\n"));
-    assert!(args.contains("-map\n0:1\n"));
     assert!(args.contains("-c:a:2\naac\n"));
-    assert!(
-        args.find("-map\n0:1\n").unwrap() < args.rfind("-map\n0:t?\n").unwrap(),
-        "attachments must be mapped after appended companion tracks"
-    );
     // Downmix to stereo; aac default profile is 64 kbps/channel → 128k.
     assert!(args.contains("-ac:a:2\n2\n"));
     assert!(args.contains("-b:a:2\n128k\n"));
