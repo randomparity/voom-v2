@@ -23,11 +23,12 @@ use voom_ffmpeg_worker::{
     DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, handle_transcode_video, preflight_from_process_env,
 };
 use voom_worker_protocol::{
-    AUDIO_PROFILE_DEFAULT, AudioExpectedFacts, AudioStreamRef, ClientHandle, HttpClient,
-    NdjsonOutcome, OperationKind, OperationRequest, ProgressFrame, TranscodeAudioInput,
-    TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult, TranscodeAudioSelection,
-    TranscodeAudioSettings, TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput,
-    TranscodeVideoProfile, TranscodeVideoRequest, WorkerCredentials,
+    AUDIO_PROFILE_DEFAULT, AudioCompatibilitySettings, AudioExpectedFacts, AudioStreamRef,
+    ClientHandle, CompatibilityStreamIdentity, HttpClient, NdjsonOutcome, OperationKind,
+    OperationRequest, ProgressFrame, TranscodeAudioInput, TranscodeAudioOutput,
+    TranscodeAudioRequest, TranscodeAudioResult, TranscodeAudioSelection, TranscodeAudioSettings,
+    TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile,
+    TranscodeVideoRequest, WorkerCredentials,
 };
 
 // ---------------------------------------------------------------------------
@@ -1191,8 +1192,22 @@ async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
         .status()
         .unwrap();
     assert!(generated.success());
-    for add_track in [true, false] {
-        let output = dir.path().join(format!("output-{add_track}.mkv"));
+    let compatibility = AudioCompatibilitySettings {
+        retained_streams: vec![CompatibilityStreamIdentity {
+            snapshot_stream_id: "source".to_owned(),
+            provider_stream_index: 0,
+        }],
+        source_snapshot_stream_id: "source".to_owned(),
+        source_channels: 6,
+        source_channel_layout: "5.1(side)".to_owned(),
+        target_channel_layout: "5.1(side)".to_owned(),
+    };
+    for (name, target_codec, target_channels, compatibility) in [
+        ("convert", "aac", None, None),
+        ("companion", "aac", Some(2), None),
+        ("compatibility", "eac3", Some(6), Some(compatibility)),
+    ] {
+        let output = dir.path().join(format!("{name}.mkv"));
         let request = TranscodeAudioRequest {
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
@@ -1212,17 +1227,18 @@ async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
             },
             audio: TranscodeAudioSettings {
                 lossless: None,
-                compatibility: None,
-                target_codec: "aac".to_owned(),
+                compatibility,
+                target_codec: target_codec.to_owned(),
                 profile: AUDIO_PROFILE_DEFAULT.to_owned(),
-                add_track,
-                target_channels: add_track.then_some(2),
+                add_track: target_channels.is_some(),
+                target_channels,
             },
         };
         let result = synthesize_through_worker(&request).await;
         assert_eq!(
             result.selected_output_streams[0].channels,
-            Some(if add_track { 2 } else { 6 })
+            Some(target_channels.map_or(6, u64::from)),
+            "{name}"
         );
     }
 }

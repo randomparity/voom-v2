@@ -246,10 +246,12 @@ fn und_and_a_missing_language_are_the_same_in_every_audio_check() {
             &extract_audio_request(dir.path(), 1),
             &probe("opus", "ogg"),
         );
-        for (check, result) in [
-            ("transcode", transcode),
-            ("synthesis", synthesis),
-            ("extract", extract),
+        // Extraction accepts a language that `FFmpeg` takes from the file's own tags.
+        let extract_same = same || source.is_none();
+        for (check, result, same) in [
+            ("transcode", transcode, same),
+            ("synthesis", synthesis, same),
+            ("extract", extract, extract_same),
         ] {
             assert_eq!(
                 result.is_ok(),
