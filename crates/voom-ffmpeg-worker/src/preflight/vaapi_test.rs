@@ -549,7 +549,8 @@ fn vaapi_capacity_probe_names_a_session_that_never_becomes_live() {
 
 /// Diagnostic 9a: a hung probe encode expires the per-probe clock and names the
 /// codec, so a wedged driver fails startup instead of leaving the worker pending
-/// (ADR 0052 §7).
+/// (ADR 0052 §7). The probe runs on its own because the device identity probe shares
+/// its clock and can be the one that expires on a slow host.
 #[cfg(unix)]
 #[test]
 fn vaapi_probe_encode_expiry_names_the_codec_that_did_not_prove() {
@@ -557,12 +558,16 @@ fn vaapi_probe_encode_expiry_names_the_codec_that_did_not_prove() {
     let (_fake, mut config) = proven_device(temp.path());
     config.clocks.probe_timeout = Duration::from_millis(150);
     let ffmpeg = vaapi_ffmpeg_stub(temp.path(), "sleep 30", "exit 0");
-    let ffprobe = fake_ffprobe(temp.path());
 
     let started = std::time::Instant::now();
-    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
-        .unwrap_err()
-        .to_string();
+    let error = run_vaapi_encode_probe(
+        &ffmpeg,
+        &config,
+        Path::new(FAKE_RENDER_NODE),
+        VAAPI_PIXEL_FORMAT_8BIT,
+    )
+    .unwrap_err()
+    .to_string();
 
     assert!(
         error.contains("hevc_vaapi") && error.contains("exceeded"),
