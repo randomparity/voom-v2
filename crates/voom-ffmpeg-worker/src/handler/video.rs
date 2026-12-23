@@ -96,6 +96,7 @@ pub async fn handle_transcode_video(
             height: input_probe.height,
             codec: &input_probe.codec,
             forced_subtitle_ordinals: &input_probe.forced_subtitle_ordinals,
+            has_unnamed_subtitles: input_probe.has_unnamed_subtitles,
             cover_art: &input_probe.cover_art,
             attachment_count: input_probe.attachment_count,
         },

@@ -50,6 +50,7 @@ async fn one_shot_nvenc_request_requires_configured_run_local_worker() {
         cover_art: Vec::new(),
         attachment_count: 0,
         forced_subtitle_ordinals: Vec::new(),
+        has_unnamed_subtitles: false,
     };
     let err = validate_video_hardware_binding(&request, &config(dir.path()), &source).unwrap_err();
 

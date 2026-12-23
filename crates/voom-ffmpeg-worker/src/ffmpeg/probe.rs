@@ -7,6 +7,7 @@ use voom_worker_protocol::TranscodeVideoProfile;
 use super::audio_probe::disposition_bool;
 use super::cover_art;
 use super::process::{classify_process_failure, output_retrying_etxtbsy};
+use super::webvtt::has_unnamed_subtitles;
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe};
 
 fn is_primary_video(stream: &Value) -> bool {
@@ -100,6 +101,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
                 .count()
         }),
         forced_subtitle_ordinals,
+        has_unnamed_subtitles: has_unnamed_subtitles(&json),
     })
 }
 
@@ -219,6 +221,15 @@ fn canonical_output_codec(codec: &str) -> &str {
 }
 
 pub(super) async fn probe_json(config: &FfmpegConfig, path: &Path) -> Result<Value, FfmpegError> {
+    probe_json_with(config, path, &["-show_streams"]).await
+}
+
+/// Runs `ffprobe` with `sections` in addition to the container facts.
+pub(super) async fn probe_json_with(
+    config: &FfmpegConfig,
+    path: &Path,
+    sections: &[&str],
+) -> Result<Value, FfmpegError> {
     let mut command = Command::new(&config.ffprobe_path);
     command
         .arg("-v")
@@ -226,7 +237,7 @@ pub(super) async fn probe_json(config: &FfmpegConfig, path: &Path) -> Result<Val
         .arg("-print_format")
         .arg("json")
         .arg("-show_format")
-        .arg("-show_streams")
+        .args(sections)
         .arg(path)
         .kill_on_drop(true);
     let output = timeout(

@@ -144,5 +144,6 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         cover_art: Vec::new(),
         attachment_count: 0,
         forced_subtitle_ordinals: Vec::new(),
+        has_unnamed_subtitles: false,
     }
 }
