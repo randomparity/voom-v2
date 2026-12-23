@@ -16,7 +16,7 @@ mkvmerge 99.
    the video stream alone are not available.
 3. **Few encoder settings.** A policy cannot set lookahead, adaptive quantisation, B-frames or a
    bitrate ceiling, and cannot deinterlace.
-4. **Two defects found while preparing this design:**
+4. **Three defects found while preparing this design:**
    - With NVENC, and with VAAPI after software decoding, a policy that sets no `pixel_format`
      turns a 10-bit source into 8-bit without a warning. An HDR source keeps its HDR label, so
      the result is 8-bit video marked as HDR. Reproduced with VOOM's NVENC filter arguments; the
@@ -24,6 +24,8 @@ mkvmerge 99.
    - A profile with `codec_level` never counts a file as done. FFprobe reports level 5.1 as
      `153`, and VOOM compares that text with `5.1`. In addition, libx265 and SVT-AV1 ignore the
      level in the form VOOM passes it (tested).
+   - With NVIDIA decoding, an MPEG-2 file that states no colour information gives an output marked
+     `gbr`, which is wrong. Reproduced on a real file; software decoding is correct.
 
 ## Scope
 
@@ -31,7 +33,7 @@ Eight pieces, each its own issue and pull request:
 
 | # | Piece | Needs |
 |---|---|---|
-| 1 | Bit depth, HDR and codec level fixes | 4 |
+| 1 | Bit depth, HDR, colour label and codec level fixes | 4 |
 | 2 | Record of every tool run | – |
 | 3 | Record of every decision, and `voom file explain` | 2 |
 | 4 | More facts about each file | – |
@@ -46,7 +48,7 @@ the new settings, so every new setting can be checked in it.
 Not in this step: quality targets, sample encodes, goal profiles, replacing originals, denoise,
 film grain, HDR scoring, a web view of the history.
 
-## 1. Bit depth, HDR and codec level
+## 1. Bit depth, HDR, colour label and codec level
 
 - With no `pixel_format`, the output keeps the bit depth of the source, on every encoder. A
   10-bit source gives 10-bit output. An explicit `pixel_format` is still obeyed.
@@ -60,6 +62,8 @@ film grain, HDR scoring, a web view of the history.
   be SDR. 8-bit files need no rescan for this.
 - **HDR files keep their original video.** The step is skipped with the reason "HDR video is not
   converted yet"; later phases still run. This holds until step 4 can score HDR quality.
+- When the source states no colour information, NVIDIA-decoded frames are marked "unknown" before
+  any filter, so the output states none either (tested).
 - Codec levels are compared by meaning, in the planner and in the worker: `153` and `5.1` are
   equal for HEVC, with the matching rule for H.264 and AV1. The level is passed in the form each
   encoder obeys, and checked on the output.
@@ -169,6 +173,8 @@ host names.
   earlier, a tag is ignored if the streams' bitrates add up to more than the whole file's.
 - `when video.hdr { ... }` tests for presence and stays false for SDR files, as today.
 - HDR10+ is reported as `hdr10`; telling them apart needs decoding.
+- "Interlaced" and the frame rate are what the file states. For film on DVD they can be wrong, as
+  the two film files in section 6 show.
 - A fact the file does not state stays unknown. It is never guessed.
 
 **One rescan is needed.** Files scanned earlier do not have the new facts (ADR 0131). A rule that
@@ -206,13 +212,19 @@ New video setting `deinterlace: auto | off`. If it is absent, nothing changes fr
 - `auto` applies FFmpeg's `bwdif` filter when the file is marked interlaced, before scaling. It
   processes only frames that are themselves marked interlaced and keeps the frame rate.
 - An interlaced file does not count as done, even if its codec already matches.
-- After the encode, the output must be marked progressive, or the step fails.
+- After the encode, the output must be marked progressive, or the step fails. This catches a
+  missing filter, not a poor result, so acceptance tests also measure the picture itself.
+- Only 4:2:0 sources are accepted. A 4:2:2 test clip still measured as interlaced after the
+  filter; such files are blocked with a reason until that is understood.
 - The filter runs on the CPU. With VAAPI or VideoToolbox hardware decoding, `auto` is rejected
   when the policy is uploaded, with the advice to use `decode: software`. NVIDIA decoding works
-  with the filter (tested).
+  with the filter once the colour label in section 1 is fixed (tested).
 - A worker reports at startup whether its FFmpeg has the filter.
 
-In a sample of 327 non-HEVC library files, 35 were marked interlaced.
+In a sample of 327 non-HEVC library files, 35 were marked interlaced. I tested 40 seconds each
+of five such files with software decoding. Three had only frames marked interlaced and came out
+progressive. The other two were film with progressive frames, which the filter left alone. All
+kept their number of frames.
 
 **Limits.** The mark can be wrong: an interlaced file marked progressive is not treated. Film
 transferred to 29.97 frames per second needs a different method (inverse telecine); `auto` gives
