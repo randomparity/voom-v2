@@ -1582,7 +1582,7 @@ async fn null_publication_mark_is_a_database_error() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let error = super::validate_publication_mark(&row).unwrap_err();
+    let error = super::published_at_acceptance(&row).unwrap_err();
     assert!(matches!(error, VoomError::Database { .. }));
     assert!(error.to_string().contains("published_at_acceptance"));
 }
@@ -1991,7 +1991,7 @@ async fn completion_global_backstop_rejects_deeper_batch_link_corruption() {
 
     let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
-        .complete_in_tx(
+        .prepare_completion_in_tx(
             &mut tx,
             CompleteScanSessionInput {
                 scan_session_id: session.id,
@@ -2508,8 +2508,8 @@ async fn completion_compare_and_set_rejects_non_running_session_without_reconcil
         .await
         .unwrap();
 
-    let error = repo
-        .complete_in_tx(
+    let prepared = repo
+        .prepare_completion_in_tx(
             &mut tx,
             CompleteScanSessionInput {
                 scan_session_id: requested.id,
@@ -2523,7 +2523,8 @@ async fn completion_compare_and_set_rejects_non_running_session_without_reconcil
             },
         )
         .await
-        .unwrap_err();
+        .unwrap();
+    let error = repo.complete_in_tx(&mut tx, prepared).await.unwrap_err();
 
     assert!(matches!(error, VoomError::Database { .. }));
     tx.rollback().await.unwrap();
@@ -2655,7 +2656,7 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
     let (last_sequence, observation_count) = corrupted_completion_watermark(case);
     let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
-        .complete_in_tx(
+        .prepare_completion_in_tx(
             &mut tx,
             CompleteScanSessionInput {
                 scan_session_id: session.id,
@@ -2961,4 +2962,62 @@ async fn session_get_and_list_reject_a_mismatched_attributed_retirement_count() 
                 .contains("does not match 1 attributed locations")
         );
     }
+}
+
+#[tokio::test]
+async fn batch_observations_read_only_the_checked_batch() {
+    let (pool, _tmp) = fresh_pool().await;
+    let root = seed_test_storage_root(&pool).await.unwrap();
+    let incarnation = "88888888888888888888888888888888";
+    seed_incarnation(&pool, incarnation).await;
+    let repo = SqliteScanSessionRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+    let session = repo
+        .insert_requested_in_tx(&mut tx, new_session(root))
+        .await
+        .unwrap();
+    repo.start_in_tx(
+        &mut tx,
+        session.id,
+        incarnation.parse().unwrap(),
+        T0 + time::Duration::minutes(5),
+        T0,
+    )
+    .await
+    .unwrap();
+    repo.accepted_batch_in_tx(
+        &mut tx,
+        batch(session.id, 0, 'a', vec![observation("a.mkv")]),
+    )
+    .await
+    .unwrap();
+    let wanted = vec![observation("z.mkv"), observation("b.mkv")];
+    let outcome = repo
+        .accepted_batch_in_tx(&mut tx, batch(session.id, 1, 'b', wanted.clone()))
+        .await
+        .unwrap();
+
+    let read = SqliteScanSessionRepo::batch_observations_in_tx(&mut tx, &outcome)
+        .await
+        .unwrap();
+    assert_eq!(read, wanted);
+
+    sqlx::query(
+        "UPDATE scan_observations SET ordinal = 7 WHERE batch_sequence = 1 AND ordinal = 1",
+    )
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    let error = SqliteScanSessionRepo::batch_observations_in_tx(&mut tx, &outcome)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VoomError::Database { .. }));
+    sqlx::query("DELETE FROM scan_observations WHERE batch_sequence = 1 AND ordinal = 7")
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+    let error = SqliteScanSessionRepo::batch_observations_in_tx(&mut tx, &outcome)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("accepted count"));
 }

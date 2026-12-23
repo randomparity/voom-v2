@@ -1,11 +1,11 @@
-//! Completion publication from agreed evidence (ADR 0077).
+//! Publication from agreed evidence (ADR 0077), when a batch is accepted or,
+//! for batches accepted by an older build, at completion (ADR 0144).
 //!
 //! Relocated DB-only logic from the transitional control-plane persist path:
 //! same-address replay, hardlink attach by `(dev, ino)` facts, fresh ingest
 //! with events and media snapshots, sidecar bundle membership, and inode scan
 //! facts. Inputs are decoded `ScanObservationEvidence` payloads — never bytes,
-//! never filesystem paths. Runs inside the completion transaction before
-//! location retirement.
+//! never filesystem paths. Runs inside the caller's transaction.
 
 use std::path::Path;
 use voom_store::StoreTx;
@@ -14,7 +14,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use voom_core::{
     BundleId, FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator,
-    ScanObservationEvidence, ScanSessionId, ScanSidecarEvidence, StorageRootId, VoomError,
+    ScanObservationEvidence, ScanSidecarEvidence, StorageRootId, VoomError,
 };
 use voom_events::payload::{
     AssetBundleMemberAddedPayload, FileAssetCreatedPayload, FileLocationRootedAliasedPayload,
@@ -26,44 +26,42 @@ use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome, NewMediaS
 use voom_store::repo::media::scan_facts::{
     find_live_hardlink_location_in_tx, find_live_scanned_address_in_tx, record_scan_fact_in_tx,
 };
-use voom_store::repo::scan::sessions::{ScanObservation, SqliteScanSessionRepo};
+use voom_store::repo::scan::sessions::ScanObservation;
 
 use crate::ControlPlane;
 use crate::cases::append_event;
 
-/// What one completion published.
+/// What one call published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PublicationSummary {
     pub published: u64,
     pub hardlinked: u64,
 }
 
-/// Publish identity for every evidence-bearing observation of a session.
+/// Publish identity for every evidence-bearing observation of a checked slice.
 ///
 /// Evidence-less observations record existence only: they protect their locator
 /// from retirement but publish nothing here.
-pub(super) async fn publish_session_evidence_in_tx(
+pub(super) async fn publish_evidence_in_tx(
     control_plane: &ControlPlane,
     tx: &mut StoreTx<'_>,
-    scan_session_id: ScanSessionId,
+    observations: &[ScanObservation],
     storage_root_id: StorageRootId,
     now: OffsetDateTime,
 ) -> Result<PublicationSummary, VoomError> {
-    let observations =
-        SqliteScanSessionRepo::session_observations_in_tx(tx, scan_session_id).await?;
     let mut summary = PublicationSummary {
         published: 0,
         hardlinked: 0,
     };
     for observation in observations {
-        let Some(evidence) = observation.evidence.clone() else {
+        let Some(evidence) = observation.evidence.as_ref() else {
             continue;
         };
         let hardlink = publish_one(
             control_plane,
             tx,
-            &observation,
-            &evidence,
+            observation,
+            evidence,
             storage_root_id,
             now,
         )

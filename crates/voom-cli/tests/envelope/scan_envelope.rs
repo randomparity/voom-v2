@@ -17,7 +17,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 use voom_control_plane::ControlPlane;
 use voom_control_plane::execution::{RemoteActivateInput, RemoteWorkerDeclaration};
-use voom_control_plane::scan::{RemoteScanCompleteInput, RemoteScanStartInput};
+use voom_control_plane::scan::{
+    RemoteScanCompleteInput, RemoteScanFailInput, RemoteScanStartInput,
+};
 use voom_control_plane::workers::RegisterNodeInput;
 use voom_core::{ArtifactAccessMode, NodeIncarnationId, NodeKind, OperationKind};
 use voom_policy::load_policy_fixture;
@@ -79,6 +81,27 @@ async fn scan_blocked_root_emits_blocked_envelope() {
 
 #[tokio::test]
 async fn scan_wait_reports_terminal_outcome() {
+    let (json, code) = waited_scan(None).await;
+    assert_eq!(code, Some(0));
+    assert_eq!(json["data"]["status"], "succeeded");
+    assert_eq!(json["warnings"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn scan_wait_explains_what_an_unsuccessful_scan_keeps() {
+    let (json, code) = waited_scan(Some("worker stopped")).await;
+    assert_eq!(code, Some(2));
+    assert_eq!(json["data"]["status"], "failed");
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!(["Previously published observations remain in the catalog. \
+             Only successful scan completion reconciles absent locations."])
+    );
+}
+
+/// Run `voom scan` and end its session as the owner agent: fail it with
+/// `failure`, or complete it. Returns the envelope and the exit code.
+async fn waited_scan(failure: Option<&str>) -> (serde_json::Value, Option<i32>) {
     let seeded = seed().await;
     let cp = ControlPlane::open(&seeded.url).await.unwrap();
     // Claim the root to a driver node this test holds credentials for, so the
@@ -138,12 +161,24 @@ async fn scan_wait_reports_terminal_outcome() {
     })
     .await
     .unwrap();
-    let outcome = cp
-        .complete_scan_session(RemoteScanCompleteInput {
+    if let Some(reason) = failure {
+        cp.fail_scan_session(RemoteScanFailInput {
             node_id: registered.node.id,
             scan_session_id,
             incarnation_id: incarnation,
-            token: token.clone(),
+            token,
+            idempotency_key: "scan-envelope-driver-fail".to_owned(),
+            request_hash: DRIVER_REQUEST_HASH.to_owned(),
+            reason: voom_core::ScanTerminalReason::new(reason).unwrap(),
+        })
+        .await
+        .unwrap();
+    } else {
+        cp.complete_scan_session(RemoteScanCompleteInput {
+            node_id: registered.node.id,
+            scan_session_id,
+            incarnation_id: incarnation,
+            token,
             idempotency_key: "scan-envelope-driver-complete".to_owned(),
             request_hash: DRIVER_REQUEST_HASH.to_owned(),
             last_sequence: None,
@@ -151,21 +186,17 @@ async fn scan_wait_reports_terminal_outcome() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        outcome.status,
-        voom_core::ScanSessionStatus::Succeeded,
-        "the driven session must complete successfully"
-    );
+    }
 
     let output = child.wait_with_output().unwrap();
-    assert_status(&output, Some(0));
+    let code = output.status.code();
     let json = envelope(output.stdout);
     assert_eq!(json["command"], "scan");
     assert_eq!(json["status"], "ok");
     assert_eq!(json["data"]["scan_session_id"], scan_session_id.0);
-    assert_eq!(json["data"]["status"], "succeeded");
     assert_eq!(json["data"]["observation_count"], 0);
     assert_eq!(json["data"]["retired_location_count"], 0);
+    (json, code)
 }
 
 #[tokio::test]

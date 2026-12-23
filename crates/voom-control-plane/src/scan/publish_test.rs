@@ -1,4 +1,4 @@
-use super::{PublicationSummary, publish_session_evidence_in_tx};
+use super::{PublicationSummary, publish_evidence_in_tx};
 
 use std::sync::{Arc, Mutex};
 
@@ -7,137 +7,25 @@ use time::OffsetDateTime;
 use voom_core::clock_test_support::ManualClock;
 use voom_core::rng_test_support::FrozenRng;
 use voom_core::{FileKeyFacts, ScanObservationEvidence};
-use voom_core::{ProviderRelativeLocator, ScanSessionId, StorageRootId, VoomError};
+use voom_core::{ProviderRelativeLocator, StorageRootId, VoomError};
 use voom_store::repo::scan::sessions::ScanObservation;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 const ROOT: StorageRootId = StorageRootId(9_000_001);
-const SESSION: ScanSessionId = ScanSessionId(4242);
 
 async fn publish(
     cp: &crate::ControlPlane,
     observations: Vec<ScanObservation>,
-    session: ScanSessionId,
 ) -> Result<PublicationSummary, VoomError> {
-    stage_session(cp, session, u64::try_from(observations.len()).unwrap_or(1)).await;
-    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
-        .await
-        .unwrap();
-    // The publication input loader reads persisted rows, so stage them first.
-    for observation in &observations {
-        insert_observation(cp, session, observation).await;
-    }
-    let summary = publish_session_evidence_in_tx(cp, &mut tx, session, ROOT, T0).await?;
-    tx.commit().await.unwrap();
-    Ok(summary)
-}
-
-/// A minimal durable session plus its first accepted batch: publication reads
-/// only `scan_observations`, but those rows carry foreign keys into both.
-async fn stage_session(cp: &crate::ControlPlane, session: ScanSessionId, count: u64) {
-    // `scan_sessions` carries foreign keys into the storage-root chain and
-    // the owner's incarnation, so seed the same rows the shared store fixture
-    // provides before staging the session itself.
     voom_store::test_support::seed_test_storage_root(cp.pool_for_test())
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT OR IGNORE INTO node_incarnations \
-         (incarnation_id, node_id, status, started_at, last_seen_at) \
-         VALUES ('incarnation-publish', 9000001, 'active', \
-                 '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z')",
-    )
-    .execute(cp.pool_for_test())
-    .await
-    .unwrap();
-    let count = i64::try_from(count).unwrap();
-    // Republish tests call this twice for one session, so skip staging when
-    // the durable session and its first batch already exist.
-    let staged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_sessions WHERE id = ?")
-        .bind(i64::try_from(session.0).unwrap())
-        .fetch_one(cp.pool_for_test())
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
         .await
         .unwrap();
-    // Only one live session may exist per root; retire any earlier one so a
-    // second staged session (republish/conflict tests) does not trip the
-    // `scan_sessions_one_active_per_root` index.
-    sqlx::query(
-        "UPDATE scan_sessions SET status = 'succeeded', terminal_at = '1970-01-01T01:00:00Z' \
-         WHERE storage_root_id = ? AND status = 'running'",
-    )
-    .bind(i64::try_from(ROOT.0).unwrap())
-    .execute(cp.pool_for_test())
-    .await
-    .unwrap();
-    if staged == 0 {
-        // The batch-insert trigger requires the session frontier to already
-        // sit one past this batch, so stage the session at its post-acceptance
-        // state.
-        sqlx::query(
-            "INSERT INTO scan_sessions (id, storage_root_id, root_epoch, owner_node_id, status, \
-             idle_timeout_seconds, progress_deadline_at, requested_at, \
-             owner_incarnation_id, started_at, next_sequence, batch_count, \
-             observation_count) \
-             VALUES (?, ?, 1, 9_000_001, 'running', 600, '1970-01-01T01:00:00Z', \
-                     '1970-01-01T00:00:00Z', 'incarnation-publish', \
-                     '1970-01-01T00:00:00Z', 1, 1, ?)",
-        )
-        .bind(i64::try_from(session.0).unwrap())
-        .bind(i64::try_from(ROOT.0).unwrap())
-        .bind(count.max(1))
-        .execute(cp.pool_for_test())
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO scan_observation_batches (scan_session_id, sequence, previous_sequence, \
-             request_hash, observation_count, accepted_at, cumulative_observation_count) \
-             VALUES (?, 0, NULL, '0000000000000000000000000000000000000000000000000000000000000000', \
-             ?, '1970-01-01T00:00:00Z', ?)",
-        )
-        .bind(i64::try_from(session.0).unwrap())
-        .bind(count.max(1))
-        .bind(count.max(1))
-        .execute(cp.pool_for_test())
-        .await
-        .unwrap();
-    }
-}
-async fn insert_observation(
-    cp: &crate::ControlPlane,
-    session: ScanSessionId,
-    observation: &ScanObservation,
-) {
-    let evidence_json = observation
-        .evidence
-        .as_ref()
-        .map(|evidence| evidence.to_database_json().unwrap());
-    sqlx::query(
-        "INSERT INTO scan_observations (scan_session_id, batch_sequence, ordinal, \
-         provider_relative_locator, provider_object_identity, size_bytes, modified_at, \
-         stability_started_at, stability_confirmed_at, evidence_json) \
-         VALUES (?, 0, ?, ?, 'dev=1;ino=2', ?, ?, ?, ?, ?)",
-    )
-    .bind(i64::try_from(session.0).unwrap())
-    .bind(i64::try_from(next_ordinal(cp).await).unwrap())
-    .bind(observation.provider_relative_locator.as_str())
-    .bind(i64::try_from(observation.size_bytes).unwrap())
-    .bind("1970-01-01T00:00:00Z")
-    .bind("1970-01-01T00:00:00Z")
-    .bind("1970-01-01T00:00:00Z")
-    .bind(evidence_json)
-    .execute(cp.pool_for_test())
-    .await
-    .unwrap();
-}
-
-async fn next_ordinal(cp: &crate::ControlPlane) -> u64 {
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM scan_observations WHERE scan_session_id = ?")
-            .bind(i64::try_from(SESSION.0).unwrap())
-            .fetch_one(cp.pool_for_test())
-            .await
-            .unwrap();
-    u64::try_from(count).unwrap()
+    let summary = publish_evidence_in_tx(cp, &mut tx, &observations, ROOT, T0).await?;
+    tx.commit().await.unwrap();
+    Ok(summary)
 }
 
 fn observation(locator: &str, evidence: Option<ScanObservationEvidence>) -> ScanObservation {
@@ -188,7 +76,6 @@ async fn publishes_identity_and_media_snapshot_from_agreed_evidence() {
             "library/movie.mkv",
             Some(evidence(&blake3(&"a".repeat(64)))),
         )],
-        SESSION,
     )
     .await
     .unwrap();
@@ -218,7 +105,7 @@ async fn publishes_identity_and_media_snapshot_from_agreed_evidence() {
 async fn evidence_less_observation_publishes_nothing() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
 
-    let summary = publish(&cp, vec![observation("library/mutated.mkv", None)], SESSION)
+    let summary = publish(&cp, vec![observation("library/mutated.mkv", None)])
         .await
         .unwrap();
 
@@ -240,7 +127,6 @@ async fn republishing_same_content_refreshes_snapshot_without_new_identity() {
     let first = publish(
         &cp,
         vec![observation("library/replay.mp4", Some(legacy.clone()))],
-        SESSION,
     )
     .await
     .unwrap();
@@ -255,14 +141,9 @@ async fn republishing_same_content_refreshes_snapshot_without_new_identity() {
     // Provider facts evolve independently of bytes. Equal timestamps also
     // prove the existing greatest-ID reader can distinguish these observations.
     legacy.probe_snapshot["streams"][1]["disposition"] = json!({"attached_pic": true});
-    let second_session = ScanSessionId(4243);
-    let second = publish(
-        &cp,
-        vec![observation("library/replay.mp4", Some(legacy))],
-        second_session,
-    )
-    .await
-    .unwrap();
+    let second = publish(&cp, vec![observation("library/replay.mp4", Some(legacy))])
+        .await
+        .unwrap();
 
     assert_eq!(second.published, 1);
     assert_eq!(second.hardlinked, 0);
@@ -291,13 +172,9 @@ async fn republishing_same_content_refreshes_snapshot_without_new_identity() {
 async fn refresh_event_abort_preserves_previous_snapshot() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
     let agreed = evidence(&blake3(&"b".repeat(64)));
-    publish(
-        &cp,
-        vec![observation("a.mp4", Some(agreed.clone()))],
-        SESSION,
-    )
-    .await
-    .unwrap();
+    publish(&cp, vec![observation("a.mp4", Some(agreed.clone()))])
+        .await
+        .unwrap();
     let events_before = table_count(&cp, "events").await;
     sqlx::query(
         "CREATE TRIGGER reject_refresh_event BEFORE INSERT ON events \
@@ -308,13 +185,9 @@ async fn refresh_event_abort_preserves_previous_snapshot() {
     .await
     .unwrap();
 
-    let error = publish(
-        &cp,
-        vec![observation("a.mp4", Some(agreed))],
-        ScanSessionId(4243),
-    )
-    .await
-    .unwrap_err();
+    let error = publish(&cp, vec![observation("a.mp4", Some(agreed))])
+        .await
+        .unwrap_err();
 
     assert_eq!(error.code(), "DB_UNREACHABLE");
     assert!(error.to_string().contains("forced refresh event rollback"));
@@ -327,23 +200,15 @@ async fn refresh_event_abort_preserves_previous_snapshot() {
 async fn malformed_refresh_preserves_previous_snapshot() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
     let mut agreed = evidence(&blake3(&"b".repeat(64)));
-    publish(
-        &cp,
-        vec![observation("a.mp4", Some(agreed.clone()))],
-        SESSION,
-    )
-    .await
-    .unwrap();
+    publish(&cp, vec![observation("a.mp4", Some(agreed.clone()))])
+        .await
+        .unwrap();
     let events_before = table_count(&cp, "events").await;
     agreed.probe_snapshot = json!({"streams": [{"kind": "video"}]});
 
-    let error = publish(
-        &cp,
-        vec![observation("a.mp4", Some(agreed))],
-        ScanSessionId(4243),
-    )
-    .await
-    .unwrap_err();
+    let error = publish(&cp, vec![observation("a.mp4", Some(agreed))])
+        .await
+        .unwrap_err();
 
     assert_eq!(error.code(), "CONFIG_INVALID");
     assert!(error.to_string().contains("numeric index"));
@@ -360,7 +225,6 @@ async fn changed_bytes_at_same_rooted_address_conflict() {
             "library/edit.mkv",
             Some(evidence(&blake3(&"c".repeat(64)))),
         )],
-        SESSION,
     )
     .await
     .unwrap();
@@ -371,7 +235,6 @@ async fn changed_bytes_at_same_rooted_address_conflict() {
             "library/edit.mkv",
             Some(evidence(&blake3(&"d".repeat(64)))),
         )],
-        ScanSessionId(4244),
     )
     .await
     .unwrap_err();
@@ -408,7 +271,6 @@ async fn hardlink_pair_attaches_two_locations_to_one_asset() {
                 Some(evidence_with_inode(&blake3(&"e".repeat(64)), Some(key))),
             ),
         ],
-        SESSION,
     )
     .await
     .unwrap();
@@ -433,13 +295,9 @@ async fn sidecar_evidence_attaches_bundle_membership() {
         size_bytes: 42,
     });
 
-    let summary = publish(
-        &cp,
-        vec![observation("library/movie.mkv", Some(primary))],
-        SESSION,
-    )
-    .await
-    .unwrap();
+    let summary = publish(&cp, vec![observation("library/movie.mkv", Some(primary))])
+        .await
+        .unwrap();
 
     assert_eq!(summary.published, 1);
     assert_eq!(table_count(&cp, "asset_bundles").await, 1);

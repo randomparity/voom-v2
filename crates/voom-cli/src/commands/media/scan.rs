@@ -10,6 +10,7 @@ use voom_control_plane::scan::{RootScanBlocked, ScanRunOutcome};
 use voom_core::{ErrorCode, StorageRootId};
 
 use crate::commands::common::open_control_plane;
+use crate::commands::scan_session::RETAINED_SCAN_WARNING;
 use crate::envelope::{Local, emit_err_with_data_and_warnings, emit_ok};
 
 /// Idle timeout granted to the requested session; the agent-side pump must
@@ -138,6 +139,11 @@ async fn wait_for_terminal(
                 if is_terminal(session.status) {
                     let status = session.status.as_str().to_owned();
                     let succeeded = status == "succeeded";
+                    let warnings = if succeeded {
+                        Vec::new()
+                    } else {
+                        vec![RETAINED_SCAN_WARNING.to_owned()]
+                    };
                     return emit_ok(
                         "scan",
                         ScanOutcomeData {
@@ -147,7 +153,7 @@ async fn wait_for_terminal(
                             retired_location_count: session.retired_location_count,
                         },
                         Some(local),
-                        Vec::new(),
+                        warnings,
                     )
                     .map(|()| if succeeded { 0 } else { 2 });
                 }

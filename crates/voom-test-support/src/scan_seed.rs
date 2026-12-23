@@ -4,8 +4,8 @@
 //! belong to owner-node workers. Flow tests that previously seeded identity
 //! rows through `scan_library_root` now drive the real durable path —
 //! request → start → one evidence batch → complete — with canned probe
-//! snapshots, and publication happens inside the completion transaction
-//! exactly as it does in production.
+//! snapshots, and publication happens when the batch is accepted, exactly
+//! as it does in production.
 
 use serde_json::Value as JsonValue;
 use std::path::Path;

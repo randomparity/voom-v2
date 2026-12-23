@@ -1675,6 +1675,8 @@ async fn completion_refresh_obeys_replay_fences_and_rollback() {
     );
 
     let stale = refresh_completion(&fixture, 2).await;
+    let history = refresh_history(&fixture.cp).await;
+    assert_eq!(history.len(), 3, "the accepted batch publishes its facts");
     fixture.clock.advance(Duration::seconds(10));
     let error = fixture.cp.complete_scan_session(stale).await.unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::Conflict);
@@ -1682,17 +1684,18 @@ async fn completion_refresh_obeys_replay_fences_and_rollback() {
     assert_eq!(refresh_history(&fixture.cp).await, history);
     assert_eq!(
         event_count(&fixture.cp, EventKind::MediaSnapshotRecorded).await,
-        2
+        3
     );
 }
 
 #[tokio::test]
-async fn rejected_completion_watermark_rolls_back_refresh_but_records_error_replay() {
+async fn rejected_completion_watermark_keeps_batch_refresh_and_records_error_replay() {
     let fixture = fixture().await;
     let first = refresh_completion(&fixture, 0).await;
     fixture.cp.complete_scan_session(first).await.unwrap();
-    let original = refresh_history(&fixture.cp).await;
     let mut rejected = refresh_completion(&fixture, 1).await;
+    let published = refresh_history(&fixture.cp).await;
+    assert_eq!(published.len(), 2);
     rejected.observation_count = 0;
 
     for _ in 0..2 {
@@ -1702,10 +1705,10 @@ async fn rejected_completion_watermark_rolls_back_refresh_but_records_error_repl
             .await
             .unwrap_err();
         assert_eq!(error.error_code(), ErrorCode::Conflict);
-        assert_eq!(refresh_history(&fixture.cp).await, original);
+        assert_eq!(refresh_history(&fixture.cp).await, published);
         assert_eq!(
             event_count(&fixture.cp, EventKind::MediaSnapshotRecorded).await,
-            1
+            2
         );
         assert_eq!(
             replay_rows_for_key(&fixture.cp, &rejected.idempotency_key).await,
@@ -1725,16 +1728,20 @@ async fn rejected_completion_watermark_rolls_back_refresh_but_records_error_repl
 
 #[tokio::test]
 async fn completion_failure_after_refresh_preserves_previous_history() {
-    for trigger in [
+    for (trigger, legacy) in [
         CompleteRollbackTrigger::SessionUpdate,
         CompleteRollbackTrigger::EventInsert,
         CompleteRollbackTrigger::ReplayCompletion,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|trigger| [(trigger, false), (trigger, true)])
+    {
         let fixture = fixture().await;
         let first = refresh_completion(&fixture, 0).await;
         fixture.cp.complete_scan_session(first).await.unwrap();
+        let rejected = refresh_completion_with(&fixture, 1, legacy).await;
         let original = refresh_history(&fixture.cp).await;
-        let rejected = refresh_completion(&fixture, 1).await;
+        assert_eq!(original.len(), if legacy { 1 } else { 2 }, "{trigger:?}");
         install_completion_rollback_trigger(&fixture.cp, trigger).await;
 
         let error = fixture
@@ -1747,7 +1754,7 @@ async fn completion_failure_after_refresh_preserves_previous_history() {
         assert_eq!(refresh_history(&fixture.cp).await, original, "{trigger:?}");
         assert_eq!(
             event_count(&fixture.cp, EventKind::MediaSnapshotRecorded).await,
-            1
+            i64::try_from(original.len()).unwrap()
         );
         assert_eq!(
             replay_rows_for_key(&fixture.cp, &rejected.idempotency_key).await,
@@ -1767,6 +1774,15 @@ async fn completion_failure_after_refresh_preserves_previous_history() {
 }
 
 async fn refresh_completion(fixture: &Fixture, attempt: u32) -> RemoteScanCompleteInput {
+    refresh_completion_with(fixture, attempt, false).await
+}
+
+/// `legacy` accepts the batch as a completion-only build would.
+async fn refresh_completion_with(
+    fixture: &Fixture,
+    attempt: u32,
+    legacy: bool,
+) -> RemoteScanCompleteInput {
     let session = fixture
         .cp
         .request_scan_session(fixture.root_id, 10)
@@ -1805,11 +1821,15 @@ async fn refresh_completion(fixture: &Fixture, attempt: u32) -> RemoteScanComple
         }),
         hash_source: None,
     });
-    fixture
-        .cp
-        .accept_scan_observation_batch(batch)
-        .await
-        .unwrap();
+    if legacy {
+        batch_publication::accept_legacy_batch(fixture, batch).await;
+    } else {
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch)
+            .await
+            .unwrap();
+    }
     complete_input(
         fixture,
         session.id,
@@ -2957,4 +2977,780 @@ where
     let mut json = serde_json::to_value(value).unwrap();
     json["unexpected"] = json!(true);
     assert!(serde_json::from_value::<T>(json).is_err());
+}
+
+/// Batch-time publication and mixed-ledger completion (ADR 0144).
+mod batch_publication {
+    use voom_core::{FileVersionId, MediaSnapshotId, ScanObservationEvidence};
+    use voom_store::repo::scan::sessions::{NewScanObservationBatch, SqliteScanSessionRepo};
+
+    use super::*;
+    use crate::policy::PolicyInputFromScanInput;
+
+    /// One observation; `payload` marks its probe snapshot, `None` is presence only.
+    fn seen(locator: &str, content: char, payload: Option<&str>) -> ScanObservation {
+        ScanObservation {
+            provider_relative_locator: ProviderRelativeLocator::new(locator.to_owned()).unwrap(),
+            provider_object_identity: format!("object-{locator}"),
+            size_bytes: 1,
+            modified_at: T0,
+            stability_started_at: T0,
+            stability_confirmed_at: T0,
+            evidence: payload.map(|payload| ScanObservationEvidence {
+                content_hash: format!("blake3:{}", content.to_string().repeat(64)),
+                size_bytes: 1,
+                modified_at: "1970-01-01T00:00:00Z".to_owned(),
+                file_key: None,
+                sidecars: Vec::new(),
+                probe_snapshot: json!({
+                    "payload": payload,
+                    "streams": [{"index": 0, "kind": "video", "codec_name": "h264"}]
+                }),
+                hash_source: None,
+            }),
+        }
+    }
+
+    fn batch_of(
+        fixture: &Fixture,
+        session: ScanSessionId,
+        sequence: u64,
+        key: &str,
+        observations: Vec<ScanObservation>,
+    ) -> RemoteScanBatchInput {
+        let hash = char::from_digit(u32::try_from(sequence).unwrap() + 1, 10).unwrap();
+        RemoteScanBatchInput {
+            observations,
+            ..batch_input(fixture, session, sequence, key, hash)
+        }
+    }
+
+    /// Accept a batch the way a completion-only build does: mark 0, nothing published.
+    pub(super) async fn accept_legacy_batch(fixture: &Fixture, input: RemoteScanBatchInput) {
+        let pool = fixture.cp.pool_for_test();
+        let mut tx = voom_store::test_support::begin_test_tx(pool).await.unwrap();
+        let guard: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE name = 'scan_observation_batches_no_update'",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        SqliteScanSessionRepo::new(pool.clone().into())
+            .accepted_batch_in_tx(
+                &mut tx,
+                NewScanObservationBatch {
+                    scan_session_id: input.scan_session_id,
+                    sequence: input.sequence,
+                    request_hash: input.request_hash,
+                    observations: input.observations,
+                    accepted_at: T0,
+                    next_progress_deadline_at: T0 + Duration::seconds(30),
+                },
+            )
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER scan_observation_batches_no_update")
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE scan_observation_batches SET published_at_acceptance = 0 \
+         WHERE scan_session_id = ? AND sequence = ?",
+        )
+        .bind(i64::try_from(input.scan_session_id.0).unwrap())
+        .bind(i64::try_from(input.sequence).unwrap())
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+        sqlx::query(&guard).execute(&mut **tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn marks(cp: &crate::ControlPlane, session: ScanSessionId) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT published_at_acceptance FROM scan_observation_batches \
+         WHERE scan_session_id = ? ORDER BY sequence",
+        )
+        .bind(i64::try_from(session.0).unwrap())
+        .fetch_all(cp.pool_for_test())
+        .await
+        .unwrap()
+    }
+
+    /// The `payload` marker of every snapshot, in creation order.
+    async fn published(cp: &crate::ControlPlane) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.payload') FROM media_snapshots ORDER BY id",
+        )
+        .fetch_all(cp.pool_for_test())
+        .await
+        .unwrap()
+    }
+
+    async fn live_locators(cp: &crate::ControlPlane) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT provider_relative_locator FROM file_locations \
+         WHERE retired_at IS NULL ORDER BY provider_relative_locator",
+        )
+        .fetch_all(cp.pool_for_test())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_publication_replays_without_new_facts() {
+        let fixture = fixture().await;
+        let session = running_session(&fixture, 30).await.id;
+        let first = batch_of(
+            &fixture,
+            session,
+            0,
+            "first",
+            vec![seen("a.mkv", 'a', Some("a0"))],
+        );
+        let outcome = fixture
+            .cp
+            .accept_scan_observation_batch(first.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(published(&fixture.cp).await, ["a0"]);
+        assert_eq!(live_locators(&fixture.cp).await, ["a.mkv"]);
+        assert_eq!(marks(&fixture.cp, session).await, [1]);
+        assert_eq!(
+            fixture.cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Running
+        );
+
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                1,
+                "second",
+                vec![seen("b.mkv", 'b', Some("b1"))],
+            ))
+            .await
+            .unwrap();
+        let events = total_event_count(&fixture.cp).await;
+        let progress = scan_progress(&fixture.cp, session).await;
+
+        let exact = fixture
+            .cp
+            .accept_scan_observation_batch(first.clone())
+            .await
+            .unwrap();
+        let ledger = fixture
+            .cp
+            .accept_scan_observation_batch(RemoteScanBatchInput {
+                idempotency_key: "first-again".to_owned(),
+                ..first
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(exact, outcome);
+        assert_eq!(ledger, outcome);
+        assert_eq!(published(&fixture.cp).await, ["a0", "b1"]);
+        assert_eq!(total_event_count(&fixture.cp).await, events);
+        assert_eq!(scan_progress(&fixture.cp, session).await, progress);
+    }
+
+    #[tokio::test]
+    async fn one_published_file_is_planned_while_its_scan_runs() {
+        let fixture = fixture().await;
+        let session = running_session(&fixture, 30).await.id;
+        let work = || async {
+            let mut counts = Vec::new();
+            for table in ["jobs", "tickets", "leases", "issues"] {
+                let query = format!("SELECT COUNT(*) FROM {table}");
+                let count: i64 = sqlx::query_scalar(&query)
+                    .fetch_one(fixture.cp.pool_for_test())
+                    .await
+                    .unwrap();
+                counts.push(count);
+            }
+            counts
+        };
+        let before = work().await;
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                0,
+                "first",
+                vec![seen("a.mp4", 'a', Some("a0"))],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(work().await, before);
+
+        let (snapshot, version): (i64, i64) =
+            sqlx::query_as("SELECT id, file_version_id FROM media_snapshots")
+                .fetch_one(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+        let input = fixture
+            .cp
+            .create_policy_input_set_from_scan(PolicyInputFromScanInput {
+                slug: "early".to_owned(),
+                file_version_id: FileVersionId(u64::try_from(version).unwrap()),
+                media_snapshot_id: MediaSnapshotId(u64::try_from(snapshot).unwrap()),
+                container: "mp4".to_owned(),
+                video_codec: "h264".to_owned(),
+            })
+            .await
+            .unwrap();
+        let policy = fixture
+            .cp
+            .create_policy_document(
+                "early",
+                "policy \"early\" {\n  phase one {\n    container mkv\n  }\n}\n",
+            )
+            .await
+            .unwrap();
+        let report = fixture
+            .cp
+            .generate_compliance_report(policy.version.id, input.input_set_id)
+            .await
+            .unwrap();
+
+        assert_eq!(report.plan.nodes.len(), 1);
+        assert_eq!(work().await, before);
+        assert_eq!(
+            fixture.cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn simultaneous_submissions_of_one_batch_publish_once() {
+        let fixture = fixture().await;
+        let session = running_session(&fixture, 30).await.id;
+        let submit = |key: &str| {
+            fixture.cp.accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                0,
+                key,
+                vec![seen("a.mkv", 'a', Some("a0"))],
+            ))
+        };
+
+        let (left, right) = tokio::join!(submit("left"), submit("right"));
+
+        assert_eq!(left.unwrap(), right.unwrap());
+        assert_eq!(published(&fixture.cp).await, ["a0"]);
+        assert_eq!(marks(&fixture.cp, session).await, [1]);
+        assert_eq!(
+            event_count(&fixture.cp, EventKind::ScanObservationBatchAccepted).await,
+            1
+        );
+        for key in ["left", "right"] {
+            assert_eq!(replay_rows_for_key(&fixture.cp, key).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_publication_error_rolls_back_before_replay() {
+        let fixture = fixture().await;
+        let session = running_session(&fixture, 30).await.id;
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                0,
+                "good",
+                vec![seen("a.mkv", 'a', Some("a0"))],
+            ))
+            .await
+            .unwrap();
+        fixture
+            .cp
+            .complete_scan_session(complete_input(&fixture, session, "done", Some(0), 1))
+            .await
+            .unwrap();
+        let requested = fixture
+            .cp
+            .request_scan_session(fixture.root_id, 30)
+            .await
+            .unwrap()
+            .id;
+        fixture
+            .cp
+            .start_scan_session(start_input(&fixture, requested, "start-again"))
+            .await
+            .unwrap();
+        let events = total_event_count(&fixture.cp).await;
+        // The first row is publishable; the second contradicts recorded bytes.
+        let rejected = batch_of(
+            &fixture,
+            requested,
+            0,
+            "conflict",
+            vec![
+                seen("new.mkv", 'c', Some("new")),
+                seen("a.mkv", 'b', Some("changed")),
+            ],
+        );
+
+        for _ in 0..2 {
+            let error = fixture
+                .cp
+                .accept_scan_observation_batch(rejected.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::Conflict);
+            assert!(
+                error.to_string().contains("different bytes"),
+                "unexpected: {error}"
+            );
+            assert_eq!(scan_progress(&fixture.cp, requested).await, (0, 0, 0));
+            assert!(marks(&fixture.cp, requested).await.is_empty());
+            assert_eq!(observation_count(&fixture.cp, requested).await, 0);
+            assert_eq!(live_locators(&fixture.cp).await, ["a.mkv"]);
+            assert_eq!(published(&fixture.cp).await, ["a0"]);
+            assert_eq!(total_event_count(&fixture.cp).await, events);
+            assert_eq!(replay_rows_for_key(&fixture.cp, "conflict").await, 1);
+        }
+
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                requested,
+                0,
+                "corrected",
+                vec![seen("new.mkv", 'c', Some("new"))],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(published(&fixture.cp).await, ["a0", "new"]);
+    }
+
+    #[tokio::test]
+    async fn batch_publication_aborts_leave_nothing_and_free_the_key() {
+        for (name, sql) in [
+            (
+                "snapshot event",
+                "CREATE TRIGGER forced_abort BEFORE INSERT ON events \
+             WHEN NEW.kind = 'media_snapshot.recorded' \
+             BEGIN SELECT RAISE(ABORT, 'forced'); END",
+            ),
+            (
+                "batch event",
+                "CREATE TRIGGER forced_abort BEFORE INSERT ON events \
+             WHEN NEW.kind = 'scan_session.observation_batch_accepted' \
+             BEGIN SELECT RAISE(ABORT, 'forced'); END",
+            ),
+            (
+                "replay completion",
+                "CREATE TRIGGER forced_abort BEFORE UPDATE OF status ON remote_idempotency_keys \
+             WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'forced'); END",
+            ),
+        ] {
+            let fixture = fixture().await;
+            let session = running_session(&fixture, 30).await.id;
+            let events = total_event_count(&fixture.cp).await;
+            let input = batch_of(
+                &fixture,
+                session,
+                0,
+                "retry",
+                vec![seen("a.mkv", 'a', Some("a0"))],
+            );
+            sqlx::query(sql)
+                .execute(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+
+            let error = fixture
+                .cp
+                .accept_scan_observation_batch(input.clone())
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{name}");
+            assert!(marks(&fixture.cp, session).await.is_empty(), "{name}");
+            assert_eq!(scan_progress(&fixture.cp, session).await, (0, 0, 0));
+            assert!(published(&fixture.cp).await.is_empty(), "{name}");
+            assert!(live_locators(&fixture.cp).await.is_empty(), "{name}");
+            assert_eq!(total_event_count(&fixture.cp).await, events, "{name}");
+            assert_eq!(replay_rows_for_key(&fixture.cp, "retry").await, 0, "{name}");
+
+            drop_trigger(&fixture.cp, "forced_abort").await;
+            fixture
+                .cp
+                .accept_scan_observation_batch(input)
+                .await
+                .unwrap();
+            assert_eq!(marks(&fixture.cp, session).await, [1], "{name}");
+            assert_eq!(published(&fixture.cp).await, ["a0"], "{name}");
+            assert_eq!(
+                event_count(&fixture.cp, EventKind::MediaSnapshotRecorded).await,
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_publication_presence_without_identity() {
+        let fixture = fixture().await;
+        let known = seed_rooted_location(&fixture.cp, fixture.root_id, "known.mkv").await;
+        let session = running_session(&fixture, 30).await.id;
+
+        let outcome = fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                0,
+                "presence",
+                vec![seen("known.mkv", 'a', None), seen("never.mkv", 'b', None)],
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.accepted_observation_count, 2);
+        assert_eq!(marks(&fixture.cp, session).await, [1]);
+        let completed = fixture
+            .cp
+            .complete_scan_session(complete_input(&fixture, session, "done", Some(0), 2))
+            .await
+            .unwrap();
+        assert_eq!(completed.retired_location_count, 0);
+        assert!(published(&fixture.cp).await.is_empty());
+        assert!(location_retirement(&fixture.cp, known).await.0.is_none());
+        assert_eq!(live_locators(&fixture.cp).await, ["known.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_publication_completes_only_unmarked() {
+        let fixture = fixture().await;
+        let present = seed_rooted_location(&fixture.cp, fixture.root_id, "present.mkv").await;
+        let absent = seed_rooted_location(&fixture.cp, fixture.root_id, "absent.mkv").await;
+        let session = running_session(&fixture, 30).await.id;
+        accept_legacy_batch(
+            &fixture,
+            batch_of(
+                &fixture,
+                session,
+                0,
+                "old-0",
+                vec![
+                    seen("a.mkv", 'a', Some("a0")),
+                    seen("present.mkv", 'p', None),
+                    seen("b.mkv", 'b', Some("b0")),
+                ],
+            ),
+        )
+        .await;
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                1,
+                "new-1",
+                vec![seen("c.mkv", 'c', Some("c1"))],
+            ))
+            .await
+            .unwrap();
+        accept_legacy_batch(
+            &fixture,
+            batch_of(
+                &fixture,
+                session,
+                2,
+                "old-2",
+                vec![seen("d.mkv", 'd', Some("d2"))],
+            ),
+        )
+        .await;
+        assert_eq!(marks(&fixture.cp, session).await, [0, 1, 0]);
+        assert_eq!(published(&fixture.cp).await, ["c1"]);
+        let early = refresh_history(&fixture.cp).await;
+
+        let input = complete_input(&fixture, session, "done", Some(2), 5);
+        let outcome = fixture
+            .cp
+            .complete_scan_session(input.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.cp.complete_scan_session(input).await.unwrap(),
+            outcome
+        );
+
+        assert_eq!(published(&fixture.cp).await, ["c1", "a0", "b0", "d2"]);
+        assert_eq!(refresh_history(&fixture.cp).await[0], early[0]);
+        assert_eq!(
+            event_count(&fixture.cp, EventKind::MediaSnapshotRecorded).await,
+            4
+        );
+        assert_eq!(outcome.retired_location_count, 1);
+        assert_eq!(
+            location_retirement(&fixture.cp, absent).await.2,
+            Some(session)
+        );
+        assert!(location_retirement(&fixture.cp, present).await.0.is_none());
+        assert_eq!(marks(&fixture.cp, session).await, [0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn batch_publication_validates_marked_rows_before_watermark() {
+        for corrupt in [
+            // Well-formed JSON whose digest is structurally invalid.
+            "json_set(evidence_json, '$.content_hash', 'blake3:short')",
+            "'{}'",
+        ] {
+            let fixture = fixture().await;
+            let absent = seed_rooted_location(&fixture.cp, fixture.root_id, "absent.mkv").await;
+            let session = running_session(&fixture, 30).await.id;
+            accept_legacy_batch(
+                &fixture,
+                batch_of(
+                    &fixture,
+                    session,
+                    0,
+                    "old",
+                    vec![seen("a.mkv", 'a', Some("a0"))],
+                ),
+            )
+            .await;
+            fixture
+                .cp
+                .accept_scan_observation_batch(batch_of(
+                    &fixture,
+                    session,
+                    1,
+                    "new",
+                    vec![seen("b.mkv", 'b', Some("b1"))],
+                ))
+                .await
+                .unwrap();
+            let pool = fixture.cp.pool_for_test();
+            let good: String = sqlx::query_scalar(
+                "SELECT evidence_json FROM scan_observations WHERE batch_sequence = 1",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "UPDATE scan_observations SET evidence_json = {corrupt} WHERE batch_sequence = 1"
+            ))
+            .execute(pool)
+            .await
+            .unwrap();
+            let wrong = complete_input(&fixture, session, "wrong-count", Some(1), 9);
+
+            let error = fixture
+                .cp
+                .complete_scan_session(wrong.clone())
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{corrupt}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("scan_observations.evidence_json"),
+                "unexpected: {error}"
+            );
+            assert_eq!(replay_rows_for_key(&fixture.cp, "wrong-count").await, 0);
+            assert_eq!(published(&fixture.cp).await, ["b1"]);
+            assert!(location_retirement(&fixture.cp, absent).await.0.is_none());
+            assert_eq!(
+                reconciliation_pointer(&fixture.cp, fixture.root_id).await,
+                None
+            );
+
+            sqlx::query("UPDATE scan_observations SET evidence_json = ? WHERE batch_sequence = 1")
+                .bind(good)
+                .execute(pool)
+                .await
+                .unwrap();
+            let error = fixture.cp.complete_scan_session(wrong).await.unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::Conflict);
+            assert_eq!(published(&fixture.cp).await, ["b1"]);
+            fixture
+                .cp
+                .complete_scan_session(complete_input(&fixture, session, "right", Some(1), 2))
+                .await
+                .unwrap();
+            assert_eq!(published(&fixture.cp).await, ["b1", "a0"]);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Ending {
+        Failed,
+        Cancelled,
+        Expired,
+        Fenced,
+    }
+
+    #[tokio::test]
+    async fn batch_publication_survives_terminal_transition() {
+        for ending in [
+            Ending::Failed,
+            Ending::Cancelled,
+            Ending::Expired,
+            Ending::Fenced,
+        ] {
+            let fixture = fixture().await;
+            let earlier = refresh_completion(&fixture, 0).await;
+            let pointer = i64::try_from(earlier.scan_session_id.0).unwrap();
+            fixture.cp.complete_scan_session(earlier).await.unwrap();
+            let requested = fixture
+                .cp
+                .request_scan_session(fixture.root_id, 10)
+                .await
+                .unwrap()
+                .id;
+            fixture
+                .cp
+                .start_scan_session(start_input(&fixture, requested, "start-partial"))
+                .await
+                .unwrap();
+            let accepted = batch_of(
+                &fixture,
+                requested,
+                0,
+                "partial",
+                vec![seen("a.mkv", 'a', Some("a0"))],
+            );
+            let outcome = fixture
+                .cp
+                .accept_scan_observation_batch(accepted.clone())
+                .await
+                .unwrap();
+            let history = refresh_history(&fixture.cp).await;
+            assert_eq!(history.len(), 2, "{ending:?}");
+
+            end_scan(&fixture, requested, ending).await;
+            let late = fixture
+                .cp
+                .accept_scan_observation_batch(batch_of(
+                    &fixture,
+                    requested,
+                    1,
+                    "late",
+                    vec![seen("late.mkv", 'c', Some("late"))],
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(late.error_code(), ErrorCode::Conflict, "{ending:?}");
+            assert_eq!(
+                fixture
+                    .cp
+                    .accept_scan_observation_batch(accepted)
+                    .await
+                    .unwrap(),
+                outcome,
+                "{ending:?}"
+            );
+
+            // A restarted control plane reads the same facts from the file.
+            let url = format!("sqlite://{}", fixture.database.path().display());
+            let reopened = voom_store::connect(&url).await.unwrap();
+            let after: Vec<(i64, i64, String)> = sqlx::query_as(
+                "SELECT id, file_version_id, payload FROM media_snapshots ORDER BY id ASC",
+            )
+            .fetch_all(&reopened)
+            .await
+            .unwrap();
+            assert_eq!(after, history, "{ending:?}");
+            assert_eq!(
+                live_locators(&fixture.cp).await,
+                ["a.mkv", "legacy.mp4"],
+                "{ending:?}"
+            );
+            assert_eq!(
+                reconciliation_pointer(&fixture.cp, fixture.root_id).await,
+                Some(pointer),
+                "{ending:?}"
+            );
+        }
+    }
+
+    async fn end_scan(fixture: &Fixture, session: ScanSessionId, ending: Ending) {
+        match ending {
+            Ending::Failed => {
+                fixture
+                    .cp
+                    .fail_scan_session(fail_input(fixture, session, "partial-failed"))
+                    .await
+                    .unwrap();
+            }
+            Ending::Cancelled => {
+                fixture
+                    .cp
+                    .cancel_scan_session(session, ScanTerminalReason::new("stopped").unwrap())
+                    .await
+                    .unwrap();
+            }
+            Ending::Expired => fixture.clock.advance(Duration::seconds(10)),
+            Ending::Fenced => {
+                sqlx::query("UPDATE library_roots SET root_epoch = root_epoch + 1 WHERE id = ?")
+                    .bind(i64::try_from(fixture.root_id.0).unwrap())
+                    .execute(fixture.cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_lock_keeps_accepted_facts_and_retries_legacy_ones() {
+        let fixture = fixture().await;
+        let locked = seed_rooted_location(&fixture.cp, fixture.root_id, "locked.mkv").await;
+        let session = running_session(&fixture, 30).await.id;
+        accept_legacy_batch(
+            &fixture,
+            batch_of(
+                &fixture,
+                session,
+                0,
+                "old",
+                vec![seen("a.mkv", 'a', Some("a0"))],
+            ),
+        )
+        .await;
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                1,
+                "new",
+                vec![seen("b.mkv", 'b', Some("b1"))],
+            ))
+            .await
+            .unwrap();
+        let intent = seed_completion_artifact_intent(&fixture, locked, "pending").await;
+        let input = complete_input(&fixture, session, "locked", Some(1), 2);
+
+        let error = fixture
+            .cp
+            .complete_scan_session(input.clone())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code(), ErrorCode::Conflict);
+        assert_eq!(published(&fixture.cp).await, ["b1"]);
+        assert_eq!(replay_rows_for_key(&fixture.cp, "locked").await, 0);
+
+        sqlx::query("DELETE FROM artifact_commit_intents WHERE id = ?")
+            .bind(intent)
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+        let outcome = fixture.cp.complete_scan_session(input).await.unwrap();
+        assert_eq!(outcome.retired_location_count, 1);
+        assert_eq!(published(&fixture.cp).await, ["b1", "a0"]);
+    }
 }
