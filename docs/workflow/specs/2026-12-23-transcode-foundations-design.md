@@ -22,7 +22,8 @@ mkvmerge 99.
      the result is 8-bit video marked as HDR. Reproduced with VOOM's NVENC filter arguments; the
      VAAPI case was found by reading the code.
    - A profile with `codec_level` never counts a file as done. FFprobe reports level 5.1 as
-     `153`, and VOOM compares that text with `5.1`.
+     `153`, and VOOM compares that text with `5.1`. In addition, libx265 and SVT-AV1 ignore the
+     level in the form VOOM passes it (tested).
 
 ## Scope
 
@@ -36,7 +37,7 @@ Eight pieces, each its own issue and pull request:
 | 4 | More facts about each file | – |
 | 5 | Language rule: remove other audio only if a preferred track exists | – |
 | 6 | Deinterlacing | 4 |
-| 7 | More named encoder settings | – |
+| 7 | More named encoder settings | 4 |
 | 8 | `encoder_options` | 2, 7 |
 
 Build order: 4, 1, 5, 2, 3, 6, 7, 8. Fixes for wrong output come first. History comes before
@@ -49,13 +50,19 @@ film grain, HDR scoring, a web view of the history.
 
 - With no `pixel_format`, the output keeps the bit depth of the source, on every encoder. A
   10-bit source gives 10-bit output. An explicit `pixel_format` is still obeyed.
+- **The planner decides the format once per file** and puts it in the job. Worker selection, the
+  encode and the output check all use that value. So a 10-bit file goes only to a device that has
+  proven 10-bit encoding, and an output with the wrong depth fails its check.
+- Hardware encoders block sources they cannot keep, such as 12-bit or 4:4:4, with a reason.
+  Software encoders keep handling them as today.
 - Bit depth comes from the pixel format, which existing scans already hold. A 10-bit file scanned
   before this change has no HDR fact; it is blocked with "rescan this file" and never guessed to
   be SDR. 8-bit files need no rescan for this.
 - **HDR files keep their original video.** The step is skipped with the reason "HDR video is not
   converted yet"; later phases still run. This holds until step 4 can score HDR quality.
-- Codec levels are compared by meaning: `153` and `5.1` are equal for HEVC, with the matching
-  rule for H.264 and AV1.
+- Codec levels are compared by meaning, in the planner and in the worker: `153` and `5.1` are
+  equal for HEVC, with the matching rule for H.264 and AV1. The level is passed in the form each
+  encoder obeys, and checked on the output.
 
 ## 2. Record of every tool run
 
@@ -63,27 +70,33 @@ A new table, `tool_runs`, holds one row for each FFmpeg, FFprobe or mkvmerge pro
 
 | Field | Content |
 |---|---|
-| Links | ticket, lease, node, worker, position within the job; or the scan session |
+| Links | ticket, lease, node, worker and position within the job, or the scan session |
+| File | library root, path within it, and file version once known |
 | Purpose | for example `encode`, `probe_output`, `extract_cover`, `settings_check` |
 | Tool | name and version |
 | Command | the exact argument list, plus `CUDA_VISIBLE_DEVICES` when set |
 | Result | start, duration, exit code or signal, last 4 KiB of the log |
 
 - **Two reports per run.** The worker reports the command when it starts the tool and the result
-  when the tool ends. If a machine loses power during an encode, the command is still there and
-  shows "no result received".
-- **The node agent forwards both** to the control plane as they happen. It keeps what it could
-  not send and sends it before it reports the job as complete.
-- **No record, no change.** A step that produced a file is not committed unless the record of the
-  run that made it is stored. This adds no new dependency: completing a job already needs the
-  same connection.
+  when the tool ends. The node agent forwards both to the control plane as they happen. If a
+  machine loses power during an encode, the command is already stored and shows "no result
+  received".
+- **If the connection is down,** the agent keeps the reports in memory and sends them before it
+  reports the job as complete. If the agent also stops before then, those reports are lost. The
+  job has then not completed either, so no changed file lacks its command.
+- **No record, no change.** The control plane refuses the completion of a job that made a file
+  until it holds the record of the run that made it. This is checked before the file is staged
+  for commit. It adds no new dependency: completing a job needs the same connection.
+- **Reused results.** A job may reuse audio that an earlier job made (ADR 0109). It then points
+  to the earlier run's record. A result from before the upgrade has none; it is accepted and
+  shown as "not recorded".
 - A report for a lease that has expired is stored and marked late. It never changes a job.
 - Other environment variables are never recorded, because workers receive a secret that way.
 - Recording a command must not change it: the worker builds one argument list, runs it, and
   reports that same list.
 
-FFprobe runs during a scan are included. Checks a worker makes at startup, before it connects,
-stay in the worker's log as today.
+FFprobe runs during a scan are included. So are the test encodes a worker makes at startup: it
+keeps them until it is connected, then reports them. They belong to the worker, not to a file.
 
 **Paths.** Commands contain full local paths. ADR 0161 allows those in records only the operator
 can read; a new ADR extends that to successful runs. No network route returns them.
@@ -131,7 +144,9 @@ skipped runs are included. It follows a converted file back to its original.
 host names.
 
 - The tag is written during the conversion, because the file is hashed right after it.
-- MP4 needs an extra FFmpeg flag; without it FFmpeg drops the entries (tested).
+- MP4 has no free-form entries. FFmpeg's flag for them deletes cover art without an error
+  (tested), so all four values go into the standard `grouping` field. Cover art and an existing
+  comment stay (tested). An existing `grouping` value is kept in front of them.
 - mkvmerge currently drops them as well, so the remux step must write them again.
 - A later step replaces `VOOM_RECORD`. `VOOM_ENCODER` stays until the video is encoded again.
 
@@ -143,12 +158,16 @@ host names.
 | HDR type: `none`, `hdr10`, `hlg`, `dolby_vision` | colour transfer and stream data | `video.hdr == "hdr10"` |
 | Interlaced | field order | `video.interlaced == true` |
 | Frame rate | average frame rate | `video.frame_rate > 30` |
-| Bitrate of the video stream | stream value, or Matroska statistics tag | `video.stream_bitrate > 8000000` |
+| Bitrate of the video stream | stream value, or Matroska statistics tag if plausible | `video.stream_bitrate > 8000000` |
 | Bits per pixel | calculated from the above | `video.bits_per_pixel < 0.05` |
 
 - `video.bitrate` keeps its present meaning, the bitrate of the whole file. ADR 0044 forbids
   giving an existing policy a new meaning.
 - Policies gain decimal numbers, which bits per pixel needs. They are compared exactly.
+- **Old statistics tags.** Today a converted file keeps the source's bitrate tag, which is then
+  wrong (tested). VOOM will remove these tags from each stream it encodes. For files converted
+  earlier, a tag is ignored if the streams' bitrates add up to more than the whole file's.
+- `when video.hdr { ... }` tests for presence and stays false for SDR files, as today.
 - HDR10+ is reported as `hdr10`; telling them apart needs decoding.
 - A fact the file does not state stays unknown. It is never guessed.
 
@@ -158,16 +177,24 @@ rescan. A policy can also test for presence: `when video.stream_bitrate { ... }`
 
 ## 5. Language rule
 
-`exists` and `count` accept the same filter that `keep` and `remove` already use:
+`exists` accepts the same filter that `keep` and `remove` already use:
 
 ```text
-when exists audio where language in ["eng"] {
+when exists audio where language in ["eng"] and not commentary {
   keep audio where language in ["eng"]
 }
 ```
 
-A file with an English track keeps only its English audio. A file without one keeps all its
-audio, and the rest of the policy still applies. No new operation is needed.
+A file with an English track keeps only its English audio, commentary included. A file without
+one keeps all its audio, and the rest of the policy still applies. No new operation is needed.
+
+`not commentary` matters: without it, a foreign film whose only English track is a commentary
+would lose its original audio. A commentary track is recognised by its flag or title, so one with
+neither still counts as normal audio. The documentation will show only the safe form.
+
+The filter runs to the end of the condition. Combining it with other conditions is rejected at
+upload; nested `when` blocks do that. ADR 0036 forbids filters here today, so a new ADR
+replaces that part.
 
 A track with no language is `und` and does not match `eng`. If a file has English and unlabelled
 tracks, the unlabelled ones are removed; add `"und"` to the `keep` list to retain them.
@@ -181,7 +208,8 @@ New video setting `deinterlace: auto | off`. If it is absent, nothing changes fr
 - An interlaced file does not count as done, even if its codec already matches.
 - After the encode, the output must be marked progressive, or the step fails.
 - The filter runs on the CPU. With VAAPI or VideoToolbox hardware decoding, `auto` is rejected
-  when the policy is uploaded, with the advice to use `decode: software`.
+  when the policy is uploaded, with the advice to use `decode: software`. NVIDIA decoding works
+  with the filter (tested).
 - A worker reports at startup whether its FFmpeg has the filter.
 
 In a sample of 327 non-HEVC library files, 35 were marked interlaced.
@@ -206,6 +234,7 @@ These have the same meaning on every encoder that supports them:
 
 - A setting the chosen encoder does not support is rejected when the policy is uploaded.
 - They work in a policy and in stored profiles. The six existing profiles do not change.
+- `keyframe_seconds` is converted to frames with the file's frame rate.
 - Every cell marked "yes" is tested with a real encode before it is offered. The table is the
   target; a cell that fails its test becomes "no".
 
@@ -229,6 +258,8 @@ transcode video to hevc {
   recorded as `settings_check`. The exit code is not enough: libx265 and SVT-AV1 ignore an
   unknown option, and libx265 also ignores an unreadable value, print a warning, and exit
   normally (tested). So those warnings also count as failure.
+- The same warnings are checked in the real encode, because an option can behave differently at
+  another size. If one appears, that output is discarded.
 - If the test fails, each file that needs those options fails with the encoder's own message. No
   file is encoded with an ignored option.
 
@@ -258,8 +289,9 @@ As today, changing encoder settings does not convert files again that already me
 5. A real interlaced file comes out progressive, with the same duration and number of frames.
 6. A file with no preferred-language track keeps all its audio and is still converted.
 7. A misspelled or invalid encoder option never leads to a converted file.
-8. An existing policy gives the same plan as before, except for the defects listed above and
+8. An existing policy makes the same decisions as before, except for the defects listed above and
    the HDR rule.
+9. An MP4 with cover art and a comment keeps both after conversion.
 
 Each piece is tested with real FFmpeg and with a real control plane, agent and workers. After
 piece 8, the trial files are run once more as a whole.
