@@ -949,6 +949,35 @@ fn unset_default_destination_roots_fail_render_descriptively() {
 }
 
 #[test]
+fn transcode_video_output_name_keeps_the_whole_source_title() {
+    for title in ["Movie", "St. Example - S01E01", "A.B.C. Example (2001)"] {
+        let source = MediaDispatchSource::Location {
+            file_location_id: FileLocationId(9),
+            storage_root_id: StorageRootId(3),
+            provider_relative_locator: ProviderRelativeLocator::new(format!("folder/{title}.mkv"))
+                .unwrap(),
+        };
+        let video = render_media_dispatch_transcode_video(
+            "file-001",
+            &source,
+            transcode_video_facts(),
+            StorageRootId(5),
+            TranscodeVideoProfile::default_hevc(),
+            None,
+            false,
+        )
+        .unwrap();
+        let MediaDispatch::TranscodeVideo(decoded) = decode_media_dispatch(&video).unwrap() else {
+            panic!("expected a transcode_video envelope");
+        };
+        assert_eq!(
+            decoded.output.provider_relative_locator.as_str(),
+            format!("file-001/{title}.default-hevc.hevc.mkv")
+        );
+    }
+}
+
+#[test]
 fn planned_output_locators_mirror_current_path_based_names_and_are_deterministic() {
     let video = transcode_video_output_file_name("Movie", "default-hevc", "hevc", "mkv");
     assert_eq!(video, "Movie.default-hevc.hevc.mkv");

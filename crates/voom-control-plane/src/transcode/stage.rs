@@ -6,12 +6,11 @@
 //! transcode tickets execute through their storage owner's agent, which owns
 //! its own destination layout.
 
-use std::path::Path;
-
 /// Borrowed inputs that determine the output file name for a transcode.
 #[derive(Debug)]
 pub struct OutputName<'a> {
-    pub source_path: &'a str,
+    /// The source file's name without its extension.
+    pub source_stem: &'a str,
     pub profile_id: &'a str,
     pub codec: &'a str,
     pub container: &'a str,
@@ -24,11 +23,6 @@ pub struct OutputName<'a> {
 ///
 /// Format: `<stem>.<profile_id>.<codec>.<container>`
 pub fn output_file_name(output: &OutputName<'_>) -> String {
-    let stem = Path::new(output.source_path)
-        .file_stem()
-        .and_then(std::ffi::OsStr::to_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("output");
     let sanitized_id: String = output
         .profile_id
         .chars()
@@ -41,7 +35,7 @@ pub fn output_file_name(output: &OutputName<'_>) -> String {
         })
         .collect();
     format!(
-        "{stem}.{sanitized_id}.{}.{}",
-        output.codec, output.container
+        "{}.{sanitized_id}.{}.{}",
+        output.source_stem, output.codec, output.container
     )
 }
