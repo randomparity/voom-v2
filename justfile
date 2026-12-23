@@ -138,6 +138,13 @@ _coverage +REPORT:
     cargo build --workspace --all-features --all-targets
     VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
     cargo llvm-cov report {{REPORT}}
+    # A child started without LLVM_PROFILE_FILE writes its profile where it runs,
+    # so its coverage is missing from the report.
+    stray=$(git ls-files --others --exclude-standard -- '*.profraw')
+    if [ -n "$stray" ]; then
+        printf 'coverage profiles written outside the report:\n%s\n' "$stray" >&2
+        exit 1
+    fi
 
 # Enforce the sibling-test layout: no inline tests in src/, every *_test.rs is linked
 check-test-layout:
