@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde_json::Map;
 use serde_json::{Value, json};
 use voom_core::OperationKind;
@@ -118,11 +120,22 @@ pub fn render_default_payload_with_fan_out(
     Ok(payload)
 }
 
+/// The file name without its extension. Output-name builders take this result as is;
+/// removing an extension again would cut a title at its last dot.
+fn file_stem_or_default(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("output")
+        .to_owned()
+}
+
 fn render_default_transcode_video_payload(branch: &BranchContext) -> Result<Value, BindingError> {
     let profile = TranscodeVideoProfile::default_hevc();
     let staging_root = "/tmp/voom/default-workflow/transcode/staging";
     let output_name = OutputName {
-        source_path: &branch.path,
+        source_stem: &file_stem_or_default(&branch.path),
         profile_id: &profile.name,
         codec: &profile.target_codec,
         container: "mkv",
@@ -374,7 +387,6 @@ fn insert_storage_source(object: &mut Map<String, Value>, source: &TicketStorage
 // wire shapes.
 pub(crate) mod media_dispatch {
     use serde_json::Value;
-    use std::path::Path;
     use voom_core::{
         FileLocationId, FileVersionId, PROTOCOL_VERSION, ProviderRelativeLocator, StorageRootId,
     };
@@ -389,7 +401,7 @@ pub(crate) mod media_dispatch {
         VideoHardwareAssignment,
     };
 
-    use super::BindingError;
+    use super::{BindingError, file_stem_or_default};
     use crate::transcode::stage::{OutputName, output_file_name};
     use crate::workflow::plan::access_declaration::TicketStorageSource;
 
@@ -638,20 +650,14 @@ pub(crate) mod media_dispatch {
     }
 
     /// The output-name stem the path-based workers use today — the source file's
-    /// stem (`transcode::stage::output_file_name`) taken from the tail of the
-    /// source's relative locator.
+    /// stem taken from the tail of the source's relative locator.
     ///
     /// # Errors
     ///
     /// Fails when the source locator has no usable final component.
     fn media_source_stem(source: &MediaDispatchSource) -> Result<String, BindingError> {
         let file_name = media_source_file_name(source)?;
-        let stem = Path::new(&file_name)
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .filter(|stem| !stem.is_empty())
-            .unwrap_or("output");
-        Ok(stem.to_owned())
+        Ok(file_stem_or_default(&file_name))
     }
 
     /// The source file's name as recorded in its relative locator (the bundled
@@ -694,7 +700,7 @@ pub(crate) mod media_dispatch {
         container: &str,
     ) -> String {
         output_file_name(&OutputName {
-            source_path: source_stem,
+            source_stem,
             profile_id,
             codec,
             container,
