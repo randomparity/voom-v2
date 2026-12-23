@@ -644,13 +644,18 @@ impl ControlPlane {
     ) -> Result<(FilePhaseSummary, MediaSnapshot, Option<PhaseFile>), VoomError> {
         match disposition {
             Disposition::Blocked => {
+                // A file the planner blocked has no tickets. The tickets of a file that
+                // failed let a resumed run report the failure again.
+                let ticket_ids = self
+                    .ticket_ids_for_phase_file(job_id, phase_ordinal, file.version_id)
+                    .await?;
                 let row = self
                     .write_file_row_and_advance(
                         job_id,
                         phase_ordinal,
                         &file,
                         FilePhaseOutcome::Blocked,
-                        &[],
+                        &ticket_ids,
                         None,
                     )
                     .await?;
@@ -1184,6 +1189,33 @@ impl ControlPlane {
                 file_version_id,
             )
             .await
+    }
+
+    /// The first ticket failure behind the `Blocked` rows, whichever attempt recorded it.
+    /// `None` when only the planner blocked files, which is not a failure (ADR 0039).
+    pub(super) async fn blocked_file_error(
+        &self,
+        rows: &[FilePhaseSummary],
+    ) -> Result<Option<VoomError>, VoomError> {
+        let mut first = None;
+        for ticket_id in rows
+            .iter()
+            .filter(|row| row.outcome == FilePhaseOutcome::Blocked)
+            .flat_map(|row| &row.ticket_ids)
+        {
+            let ticket =
+                self.tickets().get(*ticket_id).await?.ok_or_else(|| {
+                    VoomError::NotFound(format!("blocked file ticket {ticket_id}"))
+                })?;
+            let failed = (ticket.state_changed_at, ticket.id);
+            if ticket.state == TicketState::Failed && first.is_none_or(|first| failed < first) {
+                first = Some(failed);
+            }
+        }
+        match first {
+            Some((_, ticket_id)) => self.earlier_ticket_error(ticket_id).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Succeed the job and write a zero-count job-grain summary for a run with no

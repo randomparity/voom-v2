@@ -1244,6 +1244,117 @@ async fn incomplete_file_fails_verification_alone() {
     assert_eq!(statuses, ["failed", "succeeded"]);
 }
 
+/// Scan `files` and verify each in one `continue` or `abort` phase.
+async fn verify_policy_run(
+    cp: &crate::ControlPlane,
+    files: &[(std::path::PathBuf, &[u8])],
+    on_error: &str,
+) -> (voom_core::PolicyVersionId, voom_core::PolicyInputSetId) {
+    ensure_policy_verify_worker();
+    for (path, bytes) in files {
+        tokio::fs::write(path, bytes).await.unwrap();
+        scanned_snapshot_for_existing_file(cp, path).await;
+    }
+    let policy = cp
+        .create_policy_document(
+            "verify-resume",
+            &format!(
+                "policy \"verify resume\" {{ phase verify {{ verify artifact on_error: {on_error} }} }}"
+            ),
+        )
+        .await
+        .unwrap();
+    let input = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "verify-resume".to_owned(),
+        })
+        .await
+        .unwrap();
+    (policy.version.id, input.input_set_id)
+}
+
+async fn run_or_resume(
+    cp: &crate::ControlPlane,
+    (policy, input): (voom_core::PolicyVersionId, voom_core::PolicyInputSetId),
+    prior_job_id: Option<voom_core::JobId>,
+) -> Result<super::ComplianceExecuteData, super::ComplianceExecuteError> {
+    cp.execute_compliance_policy_with_runtime_registry_and_options_for_test(
+        policy,
+        input,
+        WorkerRuntimeRegistry::new(),
+        super::ComplianceExecutionOptions {
+            prior_job_id,
+            ..super::ComplianceExecutionOptions::default()
+        },
+    )
+    .await
+}
+
+/// #1228: a resume finishes the interrupted file, but the other file is still failed.
+#[tokio::test]
+async fn resume_that_clears_some_files_reports_the_earlier_failure() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let cut = b"\x1a\x45\xdf\xa3\x81\x00\x18\x53\x80\x67\x40\xc8\x00\x00";
+    let files = [
+        (media_dir.path().join("cut.mkv"), &cut[..]),
+        (media_dir.path().join("whole.mkv"), &b"whole"[..]),
+    ];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    let first = run_or_resume(&cp, run, None).await.unwrap_err();
+    let prior = voom_core::JobId(first.partial.unwrap().summary.job_id);
+    let interrupted = sqlx::query(
+        "UPDATE workflow_file_progress SET state = 'terminalizing', terminal_at = NULL \
+         WHERE job_id = ? AND branch_id LIKE '%whole%'",
+    )
+    .bind(i64::try_from(prior.0).unwrap())
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(interrupted.rows_affected(), 1);
+
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap_err();
+
+    assert_eq!(resumed.source.code(), "MALFORMED_MEDIA");
+    let reason = resumed.source.to_string();
+    assert!(reason.contains("media ends early"), "{reason}");
+    let summary = resumed.partial.unwrap().summary;
+    assert_eq!(
+        (summary.progress.completed, summary.progress.failed),
+        (1, 1)
+    );
+    let job = cp
+        .jobs()
+        .get(voom_core::JobId(summary.job_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        job.state,
+        voom_store::repo::execution::jobs::JobState::Failed
+    );
+}
+
+/// #1228: once a retry leaves no failed file, the resume succeeds.
+#[tokio::test]
+async fn resume_that_clears_every_failure_succeeds() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let path = media_dir.path().join("changed.mkv");
+    let run = verify_policy_run(&cp, &[(path.clone(), &b"whole"[..])], "abort").await;
+    tokio::fs::write(&path, b"other").await.unwrap();
+    let first = run_or_resume(&cp, run, None).await.unwrap_err();
+    let reason = first.source.to_string();
+    let partial = first.partial.unwrap_or_else(|| panic!("{reason}"));
+    let prior = voom_core::JobId(partial.summary.job_id);
+    tokio::fs::write(&path, b"whole").await.unwrap();
+
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap();
+
+    let progress = resumed.summary.progress;
+    assert_eq!((progress.completed, progress.failed), (1, 0));
+}
+
 /// Scan one file whose only audio is Japanese and one whose only audio is
 /// English, returning their versions in that order.
 async fn scan_japanese_and_english_files(
@@ -1279,7 +1390,8 @@ async fn scan_japanese_and_english_files(
 }
 
 /// #1182: a file whose filters keep none of its audio is blocked alone. The
-/// file beside it finishes, and a resume carries both outcomes forward.
+/// file beside it finishes, and each resume carries both outcomes forward. #1228: every
+/// resume also reports the failure again.
 #[tokio::test]
 async fn file_without_kept_audio_is_blocked_alone_across_resume() {
     ensure_policy_verify_worker();
@@ -1310,8 +1422,9 @@ async fn file_without_kept_audio_is_blocked_alone_across_resume() {
     assert_eq!(input.included_count, 2);
 
     let mut prior_job_id = None;
-    for attempt in ["execute", "resume"] {
-        let result = cp
+    let mut first_code = None;
+    for attempt in ["execute", "resume", "second resume"] {
+        let error = cp
             .execute_compliance_policy_with_runtime_registry_and_options_for_test(
                 policy.version.id,
                 input.input_set_id,
@@ -1321,16 +1434,21 @@ async fn file_without_kept_audio_is_blocked_alone_across_resume() {
                     ..super::ComplianceExecutionOptions::default()
                 },
             )
-            .await;
-        let data = match result {
-            Ok(data) => data,
-            Err(error) => {
-                let source = error.source.to_string();
-                error
-                    .partial
-                    .unwrap_or_else(|| panic!("{attempt} must report its files: {source}"))
-            }
-        };
+            .await
+            .unwrap_err();
+        let source = error.source.to_string();
+        assert!(
+            source.contains("no audio track survived"),
+            "{attempt}: {source}"
+        );
+        assert_eq!(
+            *first_code.get_or_insert(error.source.code()),
+            error.source.code(),
+            "{attempt}"
+        );
+        let data = error
+            .partial
+            .unwrap_or_else(|| panic!("{attempt} must report its files: {source}"));
         let mut outcomes: Vec<(u32, &str)> = data
             .file_phases
             .iter()

@@ -656,6 +656,9 @@ wrote are removed separately; see "Worker output in staging" below.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
+  A file recorded as `blocked` is not tried again. If a failed step blocked it, the
+  resume finishes the other files, then ends with that step's error and exit code 2.
+  Files that the policy blocked do not make a run fail.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
 - **`verify artifact` is a durable read-only phase.** A successful phase reports

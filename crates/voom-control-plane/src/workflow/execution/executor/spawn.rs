@@ -488,7 +488,9 @@ impl WorkflowExecutor {
                 TicketState::Failed => {
                     let (class, source) = recorded_failure_error(
                         &format!("node-locally dispatched {operation:?} ticket {ticket_id} failed"),
-                        self.recorded_ticket_failure(ticket_id).await?,
+                        self.control_plane
+                            .recorded_ticket_failure(ticket_id)
+                            .await?,
                     );
                     if !counted {
                         state.summary.record_failure(operation, class);
