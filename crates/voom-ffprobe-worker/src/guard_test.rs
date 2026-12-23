@@ -34,6 +34,24 @@ fn reuse_files() -> Vec<(tempfile::TempDir, PathBuf)> {
     files
 }
 
+/// The kernel's answer, not this module's: hosted Linux runs on ext4, which
+/// maps new files with extents, and btrfs answers without the extent flag.
+#[test]
+fn extent_flag_comes_from_the_kernel() {
+    use std::os::fd::AsFd;
+    let root = tempfile::tempdir().unwrap();
+    let file = std::fs::File::open(write_media(root.path())).unwrap();
+    let flags = inode_flags(file.as_fd());
+    match rustix::fs::fstatfs(&file).unwrap().f_type {
+        libc::EXT4_SUPER_MAGIC => {
+            assert_ne!(flags.unwrap() & FS_EXTENT_FL, 0);
+            assert!(on_reuse_listed_filesystem(&file));
+        }
+        libc::BTRFS_SUPER_MAGIC => assert_eq!(flags.unwrap() & FS_EXTENT_FL, 0),
+        _ => assert_eq!(flags.unwrap_or(0) & FS_EXTENT_FL, 0),
+    }
+}
+
 /// A fake ffprobe that runs `before_output` against the probed path (its last
 /// argument), then prints the fixture JSON.
 fn fake_ffprobe(dir: &Path, before_output: &str) -> FfprobeConfig {

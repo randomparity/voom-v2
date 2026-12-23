@@ -226,6 +226,7 @@ Then roll it out in this order:
    release with the setting off (protocol 6 is a flag day; see
    [release process](../release-process.md)).
 2. Turn it on for one owner node with eligible files. Restart that agent and scan a root.
+   On ext4, `lsattr <file>` shows `e` for a file that uses extents.
    For an eligible, unchanged file, check `scan_observations.evidence_json` for
    `"hash_source": "reused"`. Recomputed rows omit the hash source.
 3. Widen to the remaining owners whose files you want to probe with guarded reuse.

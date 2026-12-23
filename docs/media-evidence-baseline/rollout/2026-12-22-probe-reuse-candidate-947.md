@@ -10,7 +10,8 @@ by its filesystem magic alone.
 
 **Setup.** A KVM guest ran the host's own kernel, 7.2.9 (Fedora 44). The filesystems were new image
 files attached as virtual disks and mounted by the kernel's own drivers. No existing device was
-formatted.
+formatted. Each 4 GiB image was made with `mkfs.ext4 -q`, `mkfs.xfs -q` or `mkfs.ext3 -q`.
+`dumpe2fs` on images made the same way listed `extent` for ext4 and not for ext3.
 
 | Cell | Format | Mounted as |
 |---|---|---|
@@ -19,7 +20,8 @@ formatted.
 | ext3 format | default ext3, no `extent` | `ext4` |
 
 The cases are the `construct` cases of the rollout instrument at `13a5d0d5` in git history, on a
-generated 1,036,800,078-byte silent WAV file.
+generated 1,036,800,078-byte silent WAV file. Unlike the #890 runs, these did not drop the page
+cache between steps. The raw records are not in the repository.
 
 | Case | ext4 | XFS | ext3 format mounted as ext4 |
 |---|---|---|---|

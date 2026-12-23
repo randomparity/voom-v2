@@ -32,13 +32,13 @@ fn reuse_listed(filesystem_type: i64, inode_flags: impl FnOnce() -> Option<u32>)
 /// Classify the opened file. Failed or ambiguous native queries select full hashing.
 pub(crate) fn on_reuse_listed_filesystem(file: impl std::os::fd::AsFd) -> bool {
     let fd = file.as_fd();
-    rustix::fs::fstatfs(fd).is_ok_and(|stat| {
-        reuse_listed(stat.f_type, || {
-            rustix::fs::ioctl_getflags(fd)
-                .ok()
-                .map(|flags| flags.bits())
-        })
-    })
+    rustix::fs::fstatfs(fd).is_ok_and(|stat| reuse_listed(stat.f_type, || inode_flags(fd)))
+}
+
+fn inode_flags(fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+    rustix::fs::ioctl_getflags(fd)
+        .ok()
+        .map(|flags| flags.bits())
 }
 
 /// The stat facts the guard compares.
@@ -82,8 +82,8 @@ impl GuardFacts {
     }
 }
 
-/// Probe under the reuse guard, or return `None` when the file is not on a
-/// reuse-listed filesystem.
+/// Probe under the reuse guard, or return `None` when the file is not
+/// eligible for reuse.
 ///
 /// # Errors
 ///
