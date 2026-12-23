@@ -114,11 +114,10 @@ def main():
                     "WHERE policy_input_set_id = ?", (inputs["input_set_id"],),
                 ).fetchone()
                 assert member[0] == refreshed_id and json.loads(member[1])["video_stream_count"] == 1
-            stage = next(root for root in stack.roots if root["role"] == "staging")
             output = next(root for root in stack.roots if root["role"] == "output")
             execution = stack.voom(
                 "compliance", "execute", "--policy-version-id", version_id,
-                "--input-set-id", inputs["input_set_id"], "--staging-root", stage["provider_locator"],
+                "--input-set-id", inputs["input_set_id"],
                 "--output-dir", output["provider_locator"],
             )["data"]
             assert execution["summary"]["per_operation"]["remux"]["success_count"] == 1, execution

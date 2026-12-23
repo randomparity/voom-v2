@@ -558,8 +558,7 @@ async fn terminalizing_blocked_resume_does_not_promote_committed_intermediate() 
     let snapshot = file.snapshot.clone();
     let preparation = cp.prepare_resume(prior, vec![file], 2).await.unwrap();
     let options = ComplianceExecutionOptions {
-        transcode_staging_root: staging_root,
-        transcode_target_dir: out_dir.clone(),
+        output_dir: Some(out_dir.clone()),
         ..ComplianceExecutionOptions::default()
     };
 
@@ -1013,8 +1012,7 @@ async fn zero_survivor_resume_does_not_promote_blocked_branch() {
         .await
         .unwrap();
     let options = ComplianceExecutionOptions {
-        transcode_staging_root: staging_root,
-        transcode_target_dir: out_dir.clone(),
+        output_dir: Some(out_dir.clone()),
         ..ComplianceExecutionOptions::default()
     };
     let runner = cp.clone();

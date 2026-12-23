@@ -376,6 +376,7 @@ async fn seed_without_commit_driver() -> Seeded {
         storage_root.id,
         LibraryRootUpdate {
             default_staging_root_id: Some(Some(storage_root.id)),
+            default_output_root_id: Some(Some(storage_root.id)),
             ..LibraryRootUpdate::default()
         },
     )

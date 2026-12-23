@@ -114,7 +114,7 @@ def main():
         version = command(stack, "policy", ["policy", "create", "--slug", slug, "--file", run / "policy.voom"])["version"]["version_id"]
         inputs = command(stack, "input-set", ["policy", "input", "create-from-scan", "--root", root, "--slug", "publication733"])["input_set"]["input_set_id"]
         arguments = ["compliance", "execute", "--policy-version-id", version, "--input-set-id", inputs,
-                     "--max-in-flight-files", "1", "--staging-root", run / "staging", "--output-dir", run / "output"]
+                     "--max-in-flight-files", "1", "--output-dir", run / "output"]
         if args.mode == "abort":
             started = time.monotonic()
             response = command(stack, "execute", arguments, expect_error=True)

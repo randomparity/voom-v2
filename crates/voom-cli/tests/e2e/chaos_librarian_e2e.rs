@@ -1335,17 +1335,6 @@ async fn seed_materialized_scenario(chaos: &ChaosLibrarian, scenario: &Path) -> 
 }
 
 #[tokio::test]
-async fn staging_path_outside_registered_roots_is_not_a_staging_root() {
-    let library = crate::support::chaos_librarian::retained_tempdir().unwrap();
-    let sibling = crate::support::chaos_librarian::retained_tempdir().unwrap();
-    let db = VoomTestDb::init().await.unwrap();
-    db.configure_local_root(library.path()).await.unwrap();
-
-    assert!(db.is_registered_staging_root(library.path()).await.unwrap());
-    assert!(!db.is_registered_staging_root(sibling.path()).await.unwrap());
-}
-
-#[tokio::test]
 #[ignore = "run with just chaos-e2e-ci; requires real owner workers and media tools"]
 async fn fixed_seed_corpus_production_run_and_replay() {
     corpus_matrix::run().await;

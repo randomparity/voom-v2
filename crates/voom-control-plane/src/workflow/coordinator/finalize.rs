@@ -530,8 +530,8 @@ impl ControlPlane {
     }
 
     /// Scoped live local-path chain-tip file locations, paired with their owning
-    /// asset. The caller filters to those under a working dir after canonicalizing
-    /// both sides so symlinked staging roots still match.
+    /// asset. The caller keeps those still staged, judged by the canonical path and the
+    /// commit record.
     pub(super) async fn working_dir_artifacts(
         &self,
         location_ids: &[FileLocationId],
