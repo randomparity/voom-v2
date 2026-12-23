@@ -23,6 +23,8 @@ points to a defect.
    place of `CONFIG_INVALID`, so class and code agree. The ffmpeg worker also reports a request it
    refuses before running ffmpeg this way, such as a size cap its encoder cannot apply. A source
    that contradicts what the request recorded about it stays `malformed_worker_result`.
+   So does a video copy whose source does not meet the profile, because asking for a copy claims
+   that it does, and a request the worker cannot decode.
 4. `CONFIG_INVALID` stays the control plane's own configuration error and maps to no class.
 5. `PROTOCOL_VERSION` stays 6. The frame shape is unchanged.
 
@@ -35,6 +37,8 @@ points to a defect.
   must (ADR 0016). The version check does not catch a mix here, because both builds report the same
   protocol version. Replace the control plane first: an older control plane cannot read a failure
   report with the new class, so the report is lost and the work is retried when its lease expires.
+  The rejected report also stops the node agent that sent it, and its other leases end with it;
+  restart that agent after the control plane is replaced.
   An older agent with a newer worker records `malformed_worker_result`. Rolling back needs the
   pre-upgrade database snapshot (ADR 0013).
 - A script that matches `malformed_worker_result` to find these errors must also match the new

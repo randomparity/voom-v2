@@ -99,6 +99,8 @@ needs the pre-upgrade database snapshot instead.
 does not catch a mix of builds with and without them. Replace the control plane first, then the
 node agents and bundled workers together. An older control plane cannot read a failure report
 that carries the class: the report is lost and the work is retried when its lease expires.
+The rejection also stops the node agent that sent it, which ends its other leases; restart that
+agent after the control plane is replaced.
 Rolling the control plane back after such a failure was recorded needs the pre-upgrade database
 snapshot.
 

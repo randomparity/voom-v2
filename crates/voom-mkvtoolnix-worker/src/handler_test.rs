@@ -357,6 +357,26 @@ async fn handler_rejects_attachment_head_before_remux_run() {
 }
 
 #[tokio::test]
+async fn a_selected_stream_the_source_lacks_is_a_malformed_result() {
+    let fixture = remux_fixture().await;
+    let mut request = fixture.request;
+    request.selection.keep_streams = vec![
+        video_ref("stream-0", 0),
+        audio_ref("stream-1", 1),
+        audio_ref("stream-9", 9),
+    ];
+    request.selection.default_streams = Vec::new();
+
+    let err = handle_remux(&request, &fixture.config).await.unwrap_err();
+
+    assert_eq!(err.error_code(), ErrorCode::MalformedWorkerResult, "{err}");
+    assert!(
+        err.to_string().contains("missing mkvmerge track id"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn handler_rejects_input_drift_after_provider_run() {
     let fixture = remux_fixture_with_fake_mkvmerge_that_mutates_input().await;
 

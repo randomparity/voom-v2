@@ -323,20 +323,25 @@ fn validate_compatibility_source(
     };
     if !supported
         || !request.audio.add_track
-        || source.channels != Some(u64::from(channels))
-        || source.channel_layout.as_deref() != Some(layout)
-        || source
-            .snapshot_stream_id
-            .as_deref()
-            .is_some_and(|id| id != settings.source_snapshot_stream_id)
         || settings.source_snapshot_stream_id == selected.snapshot_stream_id
         || request.audio.target_codec != if channels <= 2 { "aac" } else { "eac3" }
         || request.audio.target_channels
             != Some(u64::from(if channels == 8 { 6 } else { channels }))
         || settings.target_channel_layout != target_layout
     {
+        return Err(FfmpegError::RequestRejected(
+            "compatibility request does not name a supported source and target".to_owned(),
+        ));
+    }
+    if source.channels != Some(u64::from(channels))
+        || source.channel_layout.as_deref() != Some(layout)
+        || source
+            .snapshot_stream_id
+            .as_deref()
+            .is_some_and(|id| id != settings.source_snapshot_stream_id)
+    {
         return Err(FfmpegError::OutputFactsMismatch(
-            "compatibility source or target differs from actual supported source facts".to_owned(),
+            "compatibility source differs from actual source facts".to_owned(),
         ));
     }
     Ok(())

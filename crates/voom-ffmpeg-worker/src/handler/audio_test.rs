@@ -273,6 +273,23 @@ async fn transcode_audio_rejects_unknown_profile_before_ffmpeg() {
 }
 
 #[tokio::test]
+async fn synthesize_audio_that_is_not_a_downmix_is_config_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mkv");
+    tokio::fs::write(&input, b"input").await.unwrap();
+    let mut request =
+        transcode_audio_request(dir.path(), &input, audio_expected(&input).await, "aac");
+    request.audio.add_track = true;
+    request.audio.target_channels = Some(6);
+    let config = audio_config(dir.path(), "matroska", "aac", "stream-1", "eng", "Main", 1);
+
+    let err = handle_transcode_audio(&request, &config).await.unwrap_err();
+
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid, "{err}");
+    assert!(err.to_string().contains("strict downmix"), "{err}");
+}
+
+#[tokio::test]
 async fn synthesize_audio_without_target_channels_is_config_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.mkv");
