@@ -245,6 +245,15 @@ load_case() {
 load_case 'load loops are reaped after success' 0 true
 load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
 
+# In POSIX mode a second `wait` for a finished job fails with 127.
+printf '%s\n' ". $(printf %q "$fixtures/load-environment")" 'set -o posix' \
+	> "$fixtures/posix-environment" || exit 1
+: > "$fixtures/pids" || exit 1
+BASH_ENV="$fixtures/posix-environment" MOCK_PIDS="$fixtures/pids" \
+	bounded "$script" --cpus 0 --load 1 -- "$fixtures/await-loops" 1 sh -c 'exit 7' >/dev/null 2>&1
+status=$?
+[ "$status" -eq 7 ] || fail "POSIX mode: expected exit 7, got $status"
+
 # The command keeps its stdin when the script stays resident.
 : > "$fixtures/pids" || exit 1
 got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \

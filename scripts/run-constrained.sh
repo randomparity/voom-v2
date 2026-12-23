@@ -20,6 +20,8 @@
 # Linux + systemd + cgroup v2 only. See docs/adr/0079-deterministic-test-temp-root.md.
 
 set -uo pipefail
+# POSIX mode forgets a finished job's status after the first `wait` for it.
+set +o posix
 
 CPUS=0-3
 MEMORY=16G
