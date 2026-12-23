@@ -16,6 +16,7 @@ use voom_store::repo::execution::tickets::{
 };
 
 use super::access_declaration::{DESTINATION_KEY, TicketStorageSource, declare};
+use super::binding::media_dispatch::ticket_output_dir;
 use super::binding::{BranchContext, render_default_payload};
 use super::envelope;
 use super::model::{OperationNode, WorkflowPlan};
@@ -188,7 +189,7 @@ pub(crate) async fn expand_transform_completion(
         let child_envelope = if node_id == "backup" {
             envelope::backup_child_envelope(
                 ctx.control,
-                &branch.branch_id,
+                &ticket_output_dir(ctx.workflow_id, node_id, &branch.branch_id),
                 &transform_payload.rendered_payload,
             )
             .await?
@@ -294,6 +295,7 @@ async fn spec_for_branch(
                 envelope::expansion_envelope(
                     ctx.control,
                     operation,
+                    &ticket_output_dir(ctx.workflow_id, node_id, &branch.branch_id),
                     branch,
                     &rendered_payload,
                     destination,

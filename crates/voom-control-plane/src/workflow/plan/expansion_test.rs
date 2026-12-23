@@ -374,6 +374,10 @@ async fn transform_and_backup_children_render_dispatch_envelopes_from_parent_han
                 backup.source.provider_relative_locator.as_str(),
                 output_locator
             );
+            assert_eq!(
+                backup.destination.provider_relative_locator.as_str(),
+                format!("{}/backup/file-001/file-001.mkv", fixture.ctx().workflow_id)
+            );
             backup.destination.provider_relative_locator.clone()
         }
         other => panic!("unexpected dispatch envelope: {other:?}"),
@@ -521,6 +525,13 @@ async fn quality_completion_remux_child_renders_dispatch_envelope() {
             assert_eq!(
                 remux.output.storage_root_id,
                 voom_store::test_support::TEST_STORAGE_ROOT_ID
+            );
+            assert_eq!(
+                remux.output.provider_relative_locator.as_str(),
+                format!(
+                    "{}/remux/file-001/file-001.remux.mkv",
+                    fixture.ctx().workflow_id
+                )
             );
             assert!(!remux.selection.default_streams.is_empty());
         }
