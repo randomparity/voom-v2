@@ -581,19 +581,6 @@ pub(crate) mod media_dispatch {
         format!("{workflow_id}/{node_id}/{branch_id}")
     }
 
-    /// The `<branch-id>/<file-name>` part of a planned output locator.
-    ///
-    /// Drops the workflow and node levels [`ticket_output_dir`] adds, so a name
-    /// built from it is the same whichever job planned the output. Locators
-    /// recorded before those levels existed are returned whole.
-    pub(crate) fn job_independent_output_name(locator: &ProviderRelativeLocator) -> &str {
-        let locator = locator.as_str();
-        locator
-            .rmatch_indices('/')
-            .nth(1)
-            .map_or(locator, |(index, _)| &locator[index + 1..])
-    }
-
     /// Derive the deterministic provider-relative locator for one planned output.
     ///
     /// Format: `<output-dir>/<file-name>`, with the directory from

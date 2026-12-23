@@ -570,9 +570,9 @@ use crate::workflow::plan::access_declaration::TicketStorageSource;
 use crate::workflow::plan::binding::insert_storage_source;
 use crate::workflow::plan::binding::media_dispatch::{
     DestinationRole, MediaDispatchSource, MediaExtractionRequest, backup_destination_locator,
-    extract_audio_output_file_name, job_independent_output_name, planned_output_locator,
-    remux_output_file_name, render_media_dispatch_back_up_file,
-    render_media_dispatch_extract_audio, render_media_dispatch_probe, render_media_dispatch_remux,
+    extract_audio_output_file_name, planned_output_locator, remux_output_file_name,
+    render_media_dispatch_back_up_file, render_media_dispatch_extract_audio,
+    render_media_dispatch_probe, render_media_dispatch_remux,
     render_media_dispatch_transcode_audio, render_media_dispatch_transcode_video,
     render_media_dispatch_verify_artifact, resolve_destination_root, ticket_output_dir,
     transcode_audio_output_file_name, transcode_video_output_file_name,
@@ -1009,16 +1009,6 @@ fn planned_output_locators_mirror_current_path_based_names_and_are_deterministic
             .as_str(),
         "workflow-7-file-2-phase-0/remux/root/Movie.remux.mkv"
     );
-
-    // Committed names drop the job levels; locators recorded without them are kept.
-    for (planned, name) in [
-        (format!("{dir}/a.ogg"), "root/a.ogg"),
-        ("root/a.ogg".to_owned(), "root/a.ogg"),
-        ("a.ogg".to_owned(), "a.ogg"),
-    ] {
-        let locator = ProviderRelativeLocator::new(planned).unwrap();
-        assert_eq!(job_independent_output_name(&locator), name);
-    }
 
     // The directory cannot smuggle absolute or traversing paths in.
     assert!(planned_output_locator("", "x.mkv").is_err());

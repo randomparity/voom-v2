@@ -1074,8 +1074,8 @@ async fn extraction_admission_refuses_a_dispatched_planned_predecessor() {
     );
 }
 
-/// The operation key hashes the committed target, so neither may name the job: a
-/// second job over the same source has to find the first job's operation.
+/// The operation key and the committed target must not name the job: a second job over
+/// the same source has to find the first job's operation.
 #[tokio::test]
 async fn extraction_in_a_later_job_finds_the_earlier_operation() {
     let fixture = waiter_fixture().await;
@@ -1103,10 +1103,7 @@ async fn extraction_in_a_later_job_finds_the_earlier_operation() {
             .fetch_one(&fixture.publisher)
             .await
             .unwrap();
-    assert!(
-        target.ends_with("/.committed/audio/root/out.eng.opus"),
-        "{target}"
-    );
+    assert!(!target.contains("workflow-1"), "{target}");
 
     fixture.sql_release_lease_and_hold(2).await;
     plan_in_workflow("workflow-2-file-1-phase-0").await;
@@ -1116,6 +1113,52 @@ async fn extraction_in_a_later_job_finds_the_earlier_operation() {
         "{refused}"
     );
     assert_eq!(extraction_operations(&fixture.publisher).await, before);
+}
+
+/// #1236: sources in different folders can share a file name.
+#[tokio::test]
+async fn same_named_sources_extract_to_different_targets() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
+    admit_extraction(cp, LeaseId(1)).await.unwrap();
+
+    // A second source with its own snapshot, planned with the same output name.
+    let pool = &fixture.publisher;
+    let other = voom_store::test_support::seed_synthetic_rooted_locations(pool, 9_200_000, 1)
+        .await
+        .unwrap()[0]
+        .0;
+    sqlx::query(
+        "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+         SELECT 9200001, ?, probed_at, payload FROM media_snapshots WHERE id = 9100001",
+    )
+    .bind(i64::try_from(other.0).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE tickets SET payload = json_set(payload, \
+         '$.rendered_payload.source_file_version_id', ?, \
+         '$.rendered_payload.audio.source_media_snapshot_id', 9200001) WHERE id = 1",
+    )
+    .bind(i64::try_from(other.0).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    fixture.sql_release_lease_and_hold(2).await;
+    admit_extraction(cp, LeaseId(2)).await.unwrap();
+
+    let targets: Vec<String> =
+        sqlx::query_scalar("SELECT target_path FROM audio_extract_operation_outputs")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert_ne!(targets[0], targets[1]);
+    for target in &targets {
+        assert!(target.ends_with("/out.eng.opus"), "{target}");
+    }
 }
 
 /// ADR 0150: after an extraction group is abandoned, the same source and settings
