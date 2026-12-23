@@ -4,7 +4,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use voom_worker_protocol::TranscodeVideoProfile;
 
-use super::audio_probe::disposition_bool;
+use super::audio_probe::{disposition_bool, statistics_tags};
 use super::cover_art;
 use super::process::{classify_process_failure, output_retrying_etxtbsy};
 use super::webvtt::has_unnamed_subtitles;
@@ -94,6 +94,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         codec_level,
         video_stream_count,
         cover_art: cover_art::from_probe(&json)?,
+        statistics_tags: statistics_tags(video_stream),
         attachment_count: json["streams"].as_array().map_or(0, |streams| {
             streams
                 .iter()

@@ -143,6 +143,7 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         video_stream_count: 1,
         cover_art: Vec::new(),
         attachment_count: 0,
+        statistics_tags: Vec::new(),
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,
     }

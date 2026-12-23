@@ -23,6 +23,11 @@ pub(super) fn append_audio_metadata(
             .arg(format!("-metadata:s:a:{output_audio_ordinal}"))
             .arg(format!("snapshot_stream_id={snapshot_stream_id}"));
     }
+    for tag in &source.statistics_tags {
+        command
+            .arg(format!("-metadata:s:a:{output_audio_ordinal}"))
+            .arg(format!("{tag}="));
+    }
     if let Some(disposition) = audio_disposition_arg(source) {
         command
             .arg(format!("-disposition:a:{output_audio_ordinal}"))

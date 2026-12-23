@@ -77,6 +77,11 @@ pub async fn run_ffmpeg_transcode(
     );
     command.args(["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]);
     command.args(["-map_metadata", "0"]);
+    if !request.copy_video {
+        for tag in source.statistics_tags {
+            command.arg("-metadata:s:v:0").arg(format!("{tag}="));
+        }
+    }
     for ordinal in source.forced_subtitle_ordinals {
         command
             .arg(format!("-disposition:s:{ordinal}"))

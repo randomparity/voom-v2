@@ -288,6 +288,7 @@ pub struct InputProbe {
     pub attachment_count: usize,
     pub forced_subtitle_ordinals: Vec<usize>,
     pub has_unnamed_subtitles: bool,
+    pub statistics_tags: Vec<String>,
 }
 
 /// Input facts needed to build a device-correct transcode command.
@@ -300,6 +301,7 @@ pub struct VideoTranscodeInput<'a> {
     pub has_unnamed_subtitles: bool,
     pub cover_art: &'a [CoverArt],
     pub attachment_count: usize,
+    pub statistics_tags: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +328,7 @@ pub struct SourceAudioFact {
     pub disposition: Option<AudioDispositionFact>,
     pub channels: Option<u64>,
     pub channel_layout: Option<String>,
+    pub statistics_tags: Vec<String>,
 }
 
 pub const DEFAULT_PROCESS_TIMEOUT: Duration = Duration::from_hours(2);
