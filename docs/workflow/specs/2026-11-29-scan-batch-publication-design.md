@@ -63,6 +63,7 @@ Successful cancellation and a waited unsuccessful terminal scan use the envelope
 to explain that previously published observations remain and absence was not reconciled. Preserve
 the command data and exit status. The warning is conditional in meaning: a session can have zero
 accepted observations, evidence-less batches, or legacy batches. The accepted count measures rows.
+A refused cancellation carries the same warning, except when the scan had succeeded.
 
 ## Success
 

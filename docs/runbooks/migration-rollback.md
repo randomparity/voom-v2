@@ -36,7 +36,10 @@ agents and workers together, and request the interrupted scans again.
    with the recorded migration count. Otherwise keep writers stopped and preserve the catalog.
    Do not run a down migration, select a binary with a smaller migration set, or restore an older
    snapshot.
-4. The precursor continues to publish on successful completion, including previously marked
+4. Check any scan that was running with `voom scan-session show --id <id>`. The node agent retries a
+   request only for a short time, so a scan can end as failed or stale while the API is down.
+   Request such a scan again.
+5. The precursor continues to publish on successful completion, including previously marked
    batches. Matching content retains its identity and prior snapshots. A marked observation
    can append a snapshot for the same version when the precursor completes its session.
 

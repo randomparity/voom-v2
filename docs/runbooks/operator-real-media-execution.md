@@ -571,11 +571,16 @@ voom policy input create-from-scan --slug one-file \
   --container <container> --video-codec <codec>
 ```
 
-In the first list, find the event whose `provider_relative_locator` is the file and take its
-`file_version_id`. In the second, take the newest `media_snapshot_id` with that `file_version_id`.
-Both lists show the newest events first; pass `next_cursor` to `--after-id` for older ones. Give the
-file's current container (for example `mp4`) and video codec (for example `h264`), as `ffprobe`
-reports them.
+In the first list, find the newest event whose `storage_root_id` and `provider_relative_locator`
+match the file and take its `file_version_id`. A file that was hardlinked, renamed or moved is
+listed under `file_location.rooted_aliased` or `file_location.rooted_recorded_by_move` instead. In
+the second list, take the newest `media_snapshot_id` with that `file_version_id`. Both lists show the
+newest events first; pass `next_cursor` to `--after-id` for older ones.
+
+Give the container as VOOM names it, `mkv` or `mp4`, not as the longer format name that `ffprobe`
+prints; the planner compares this value as text. Give the video codec as `ffprobe` names it, for
+example `h264`. This input carries no width or height, so a video profile with a size limit, such as
+`hevc-1080p`, is blocked for it. Use a root-scoped input with those profiles.
 
 Policy-input creation accepts at most 10,000 aggregate members and 32 MiB of
 serialized draft data. An ordinary whole-scan input uses one member for its
