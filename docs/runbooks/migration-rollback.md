@@ -11,8 +11,18 @@ against it.
 For the batch-publication rollout, keep the database and its evidence in place. The rollback
 target is a completion-only precursor: a build that publishes scan evidence only when the scan
 completes. The precursor and its batch-publishing successor must embed the **same migration set**.
-A precursor that lacks a migration already applied to the database returns `DB_SCHEMA_TOO_NEW`,
-so a precursor stops being a rollback target once a later release adds a migration.
+A precursor that lacks a migration already applied to the database returns `DB_SCHEMA_TOO_NEW`.
+
+A matching migration set is not enough. The precursor must also read every durable value that the
+successor writes. For example, a build from before the `worker_config_invalid` failure class
+(ADR [0160](../adr/0160-worker-configuration-failure-class.md)) passes `voom health` but cannot
+decode an event that carries that class. Use a precursor built from the commit just before the
+successor. An older precursor stops being a rollback target when a later release adds a migration
+or a durable value.
+
+The steps below replace only the CLI and API. They apply when the node agent and worker sources are
+the same in both builds, as they are for the tested pair. Otherwise change the control plane, node
+agents and workers together, and request the interrupted scans again.
 
 1. Before installing the successor, stop the control plane and other writers and install the
    precursor CLI and API together. Run precursor `voom init` once if the database is older, then
@@ -30,7 +40,7 @@ so a precursor stops being a rollback target once a later release adds a migrati
    batches. Matching content retains its identity and prior snapshots. A marked observation
    can append a snapshot for the same version when the precursor completes its session.
 
-The tested precursor is `main` at commit `1da7d4bdf408bc74014a1e44e3ce91abd0b009d2` (12 migrations),
+The tested precursor is `main` at commit `8f241ecca4d705ca2b2d48b26c537725463e7b3e` (12 migrations),
 built on Linux x86_64 with Rust 1.95.0, the locked dependencies and the `dev` profile. The API was
 switched in both directions while a scan of generated media was running: the session, its owner and
 the stored snapshot references were unchanged, a repeated batch published nothing new, and the scan

@@ -325,13 +325,16 @@ fn assert_cancel_command(fixture: &Fixture) {
     let shown = success(fixture, &["scan-session", "show", "--id", &id]);
     assert_eq!(shown["warnings"], serde_json::json!([]));
 
-    let args = ["scan-session", "cancel", "--id", &id, "--reason", "again"];
-    let output = command(&fixture.url, &args).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let refused = single_envelope(output);
-    assert_eq!(refused["error"]["code"], "CONFLICT");
-    assert_eq!(refused["data"], Value::Null);
-    assert_eq!(refused["warnings"], warning);
+    let succeeded = fixture.succeeded_id.0.to_string();
+    for (id, warnings) in [(&id, warning), (&succeeded, serde_json::json!([]))] {
+        let args = ["scan-session", "cancel", "--id", id, "--reason", "again"];
+        let output = command(&fixture.url, &args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let refused = single_envelope(output);
+        assert_eq!(refused["error"]["code"], "CONFLICT");
+        assert_eq!(refused["data"], Value::Null);
+        assert_eq!(refused["warnings"], warnings);
+    }
 }
 
 async fn fixture() -> Fixture {

@@ -564,10 +564,18 @@ published so far.
 To select one published file, also while its scan is still running:
 
 ```
+voom event list --kind file_location.rooted_recorded
+voom event list --kind media_snapshot.recorded
 voom policy input create-from-scan --slug one-file \
-  --file-version-id <version_id> --media-snapshot-id <snapshot_id> \
+  --file-version-id <file_version_id> --media-snapshot-id <media_snapshot_id> \
   --container <container> --video-codec <codec>
 ```
+
+In the first list, find the event whose `provider_relative_locator` is the file and take its
+`file_version_id`. In the second, take the newest `media_snapshot_id` with that `file_version_id`.
+Both lists show the newest events first; pass `next_cursor` to `--after-id` for older ones. Give the
+file's current container (for example `mp4`) and video codec (for example `h264`), as `ffprobe`
+reports them.
 
 Policy-input creation accepts at most 10,000 aggregate members and 32 MiB of
 serialized draft data. An ordinary whole-scan input uses one member for its

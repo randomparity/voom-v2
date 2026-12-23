@@ -2981,10 +2981,11 @@ where
 
 /// Batch-time publication and mixed-ledger completion (ADR 0144).
 mod batch_publication {
-    use voom_core::ScanObservationEvidence;
+    use voom_core::{FileVersionId, MediaSnapshotId, ScanObservationEvidence};
     use voom_store::repo::scan::sessions::{NewScanObservationBatch, SqliteScanSessionRepo};
 
     use super::*;
+    use crate::policy::PolicyInputFromScanInput;
 
     /// One observation; `payload` marks its probe snapshot, `None` is presence only.
     fn seen(locator: &str, content: char, payload: Option<&str>) -> ScanObservation {
@@ -3154,6 +3155,74 @@ mod batch_publication {
         assert_eq!(published(&fixture.cp).await, ["a0", "b1"]);
         assert_eq!(total_event_count(&fixture.cp).await, events);
         assert_eq!(scan_progress(&fixture.cp, session).await, progress);
+    }
+
+    #[tokio::test]
+    async fn one_published_file_is_planned_while_its_scan_runs() {
+        let fixture = fixture().await;
+        let session = running_session(&fixture, 30).await.id;
+        let work = || async {
+            let mut counts = Vec::new();
+            for table in ["jobs", "tickets", "leases", "issues"] {
+                let query = format!("SELECT COUNT(*) FROM {table}");
+                let count: i64 = sqlx::query_scalar(&query)
+                    .fetch_one(fixture.cp.pool_for_test())
+                    .await
+                    .unwrap();
+                counts.push(count);
+            }
+            counts
+        };
+        let before = work().await;
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(
+                &fixture,
+                session,
+                0,
+                "first",
+                vec![seen("a.mp4", 'a', Some("a0"))],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(work().await, before);
+
+        let (snapshot, version): (i64, i64) =
+            sqlx::query_as("SELECT id, file_version_id FROM media_snapshots")
+                .fetch_one(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+        let input = fixture
+            .cp
+            .create_policy_input_set_from_scan(PolicyInputFromScanInput {
+                slug: "early".to_owned(),
+                file_version_id: FileVersionId(u64::try_from(version).unwrap()),
+                media_snapshot_id: MediaSnapshotId(u64::try_from(snapshot).unwrap()),
+                container: "mp4".to_owned(),
+                video_codec: "h264".to_owned(),
+            })
+            .await
+            .unwrap();
+        let policy = fixture
+            .cp
+            .create_policy_document(
+                "early",
+                "policy \"early\" {\n  phase one {\n    container mkv\n  }\n}\n",
+            )
+            .await
+            .unwrap();
+        let report = fixture
+            .cp
+            .generate_compliance_report(policy.version.id, input.input_set_id)
+            .await
+            .unwrap();
+
+        assert_eq!(report.plan.nodes.len(), 1);
+        assert_eq!(work().await, before);
+        assert_eq!(
+            fixture.cp.scan_session(session).await.unwrap().status,
+            ScanSessionStatus::Running
+        );
     }
 
     #[tokio::test]

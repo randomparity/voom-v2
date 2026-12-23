@@ -225,6 +225,11 @@ async fn cancel(cp: &ControlPlane, id: u64, reason: String, local: Local) -> io:
     match cp.cancel_scan_session(ScanSessionId(id), reason).await {
         // The scan already ended, or this cancel found it stale and ended it.
         Err(error @ VoomError::Conflict(_)) => {
+            // A succeeded scan has already reconciled absent locations.
+            let warnings = match cp.scan_session(ScanSessionId(id)).await {
+                Ok(session) if session.status == ScanSessionStatus::Succeeded => Vec::new(),
+                _ => warnings,
+            };
             emit_err_with_data_and_warnings(
                 COMMAND,
                 (),
