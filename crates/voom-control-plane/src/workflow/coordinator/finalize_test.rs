@@ -202,7 +202,7 @@ async fn finalization_attributes_exact_job_commit_when_unrelated_tip_is_newer() 
 async fn finalization_uses_latest_exact_commit_from_multi_operation_phase() {
     let (cp, _tmp) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let output = tmp.path().join("output");
     tokio::fs::create_dir_all(&working).await.unwrap();
     let source = seed_version(&cp, "/library/multi-operation.mkv", "source").await;
@@ -246,17 +246,9 @@ async fn finalization_uses_latest_exact_commit_from_multi_operation_phase() {
     assert_eq!(files[0].version_id, terminal.version_id);
     assert_eq!(active_version_id(&cp, source).await, unrelated);
 
-    cp.reclaim_superseded_intermediates(
-        &crate::cases::policy::compliance::PromotionPlan {
-            pairs: vec![crate::cases::policy::compliance::PromotionPair {
-                working_dir: working,
-                output_dir: output,
-            }],
-        },
-        &rows,
-    )
-    .await
-    .unwrap();
+    cp.reclaim_superseded_intermediates(Some(&output), &rows)
+        .await
+        .unwrap();
 
     assert!(
         !first_path.exists(),
@@ -322,7 +314,7 @@ async fn repointed_fixture_scopes_a_root_alias_before_source_resolution() {
 async fn repeated_terminalization_cleanup_uses_carried_ticket_provenance() {
     let (cp, _tmp) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let output = tmp.path().join("output");
     tokio::fs::create_dir_all(&working).await.unwrap();
     let source = seed_version(&cp, "/library/repeated-resume.mkv", "source").await;
@@ -359,17 +351,9 @@ async fn repeated_terminalization_cleanup_uses_carried_ticket_provenance() {
         phase_summary(first_job.id, 1, &terminal),
     ];
 
-    cp.reclaim_superseded_intermediates(
-        &crate::cases::policy::compliance::PromotionPlan {
-            pairs: vec![crate::cases::policy::compliance::PromotionPair {
-                working_dir: working,
-                output_dir: output,
-            }],
-        },
-        &phases,
-    )
-    .await
-    .unwrap();
+    cp.reclaim_superseded_intermediates(Some(&output), &phases)
+        .await
+        .unwrap();
 
     assert!(
         !first_path.exists(),
@@ -603,7 +587,7 @@ async fn seed_ordered_sidecar_ticket(cp: &crate::ControlPlane) -> OrderedSidecar
 async fn cleanup_rejects_foreign_carried_ticket_provenance() {
     let (cp, _tmp) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let output = tmp.path().join("output");
     tokio::fs::create_dir_all(&working).await.unwrap();
     let source = seed_version(&cp, "/library/owned.mkv", "owned-source").await;
@@ -625,15 +609,7 @@ async fn cleanup_rejects_foreign_carried_ticket_provenance() {
     phases[0].ticket_ids = vec![foreign.ticket_id];
 
     let error = cp
-        .reclaim_superseded_intermediates(
-            &crate::cases::policy::compliance::PromotionPlan {
-                pairs: vec![crate::cases::policy::compliance::PromotionPair {
-                    working_dir: working,
-                    output_dir: output,
-                }],
-            },
-            &phases,
-        )
+        .reclaim_superseded_intermediates(Some(&output), &phases)
         .await
         .unwrap_err();
 

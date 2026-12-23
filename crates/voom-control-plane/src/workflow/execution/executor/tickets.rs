@@ -15,6 +15,7 @@ use crate::operation_source::{require_live_rooted, select_location};
 use crate::workflow::execution::executor::{PlannedLineageGuard, WorkflowExecutor};
 use crate::workflow::execution::timing::{EffectiveTiming, seeded_timing};
 use crate::workflow::plan::access_declaration::{TicketStorageSource, declare};
+use crate::workflow::plan::binding::media_dispatch::ticket_output_dir;
 use crate::workflow::plan::binding::{
     BindingError, BranchContext, PolicyFileSource, render_default_payload,
     render_default_payload_with_fan_out, render_policy_extract_audio_payload,
@@ -221,7 +222,7 @@ impl WorkflowExecutor {
         {
             let envelope = envelope::policy_envelope(
                 &self.control_plane,
-                &branch.branch_id,
+                &ticket_output_dir(workflow_id, node.id(), &branch.branch_id),
                 operation,
                 source,
                 node.operation_payload(),

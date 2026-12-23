@@ -151,7 +151,6 @@ pub struct ExecuteArgs {
     pub resume_job_id: Option<u64>,
     pub max_in_flight_files: usize,
     pub accelerator_unavailable_timeout_seconds: u64,
-    pub staging_root: Option<std::path::PathBuf>,
     pub output_dir: Option<std::path::PathBuf>,
     pub safety_policy: Option<String>,
     pub backup_root: Option<std::path::PathBuf>,
@@ -162,7 +161,7 @@ pub async fn execute(database_url: &str, local: Local, args: ExecuteArgs) -> io:
         Ok(cp) => cp,
         Err(code) => return Ok(code),
     };
-    let mut options = ComplianceExecutionOptions {
+    let options = ComplianceExecutionOptions {
         prior_job_id: args.resume_job_id.map(JobId),
         max_in_flight_files: args.max_in_flight_files,
         accelerator_unavailable_timeout: Duration::from_secs(
@@ -170,14 +169,8 @@ pub async fn execute(database_url: &str, local: Local, args: ExecuteArgs) -> io:
         ),
         safety_policy_slug: args.safety_policy,
         backup_root: args.backup_root,
-        ..ComplianceExecutionOptions::default()
+        output_dir: args.output_dir,
     };
-    if let Some(staging_root) = args.staging_root {
-        options.apply_staging_root(staging_root);
-    }
-    if let Some(output_dir) = args.output_dir {
-        options.apply_output_dir(output_dir);
-    }
     match cp
         .execute_compliance_policy_with_options(
             PolicyVersionId(args.policy_version_id),

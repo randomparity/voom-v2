@@ -5042,6 +5042,52 @@ async fn owner_node_success_settled_after_a_failure_conclusion_is_counted_not_ex
     );
 }
 
+/// #1198: the owner agent clears a planned path before writing it, so two tickets
+/// that can run at once must never plan the same one.
+#[tokio::test]
+async fn same_named_policy_sources_plan_distinct_staging_paths() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture.seed_default_staging_root().await;
+    let first_job = fixture.open_workflow_job().await;
+    let second_job = fixture.open_workflow_job().await;
+    let library = tempfile::tempdir().unwrap();
+
+    let mut locators = std::collections::BTreeSet::new();
+    for (folder, job_id, file) in [
+        ("S01", first_job, 1),
+        ("S02", first_job, 2),
+        ("S03", second_job, 1),
+    ] {
+        let (id, _) = fixture
+            .seed_local_source_at_path(
+                library.path().join(folder).join("clip.mp4"),
+                folder.as_bytes(),
+            )
+            .await;
+        let snapshot_id = fixture.record_source_snapshot(id).await;
+        fixture.plan = policy_remux_plan_for_snapshot(TargetRef::FileVersion { id }, snapshot_id);
+        let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+        let workflow_id = format!("workflow-{}-file-{file}-phase-0", job_id.0);
+        executor
+            .create_root_tickets(&fixture.plan, &workflow_id, job_id, T0)
+            .await
+            .unwrap();
+        let tickets = executor
+            .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
+            .await
+            .unwrap();
+        let payload = parse_payload(&tickets[0]).unwrap();
+        let locator =
+            payload.rendered_payload["media_dispatch"]["output"]["provider_relative_locator"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(locator.ends_with("/clip.remux.mkv"), "{locator}");
+        locators.insert(locator);
+    }
+    assert_eq!(locators.len(), 3, "{locators:?}");
+}
+
 #[tokio::test]
 async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_node() {
     // ADR 0075 flip: a policy remux root ticket whose planning inputs are all

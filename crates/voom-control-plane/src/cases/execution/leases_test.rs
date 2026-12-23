@@ -937,8 +937,30 @@ async fn acquire_lease_emits_lease_acquired_and_ticket_leased() {
     assert_eq!(payload.lease_id, lease.id);
 }
 
+/// End `job_id` as a failed run or an operator cancellation would.
+async fn end_job(cp: &crate::ControlPlane, job_id: JobId, state: JobState) {
+    match state {
+        JobState::Failed => cp.fail_job(job_id, "run failed".to_owned(), T0).await,
+        JobState::Cancelled => {
+            cp.cancel_job(job_id, "operator cancel".to_owned(), T0)
+                .await
+        }
+        JobState::Open | JobState::Succeeded => panic!("not a stopped job: {state:?}"),
+    }
+    .unwrap();
+}
+
+#[tokio::test]
+async fn acquire_lease_rejects_failed_job_without_durable_side_effects() {
+    assert_stopped_job_cannot_lease(JobState::Failed).await;
+}
+
 #[tokio::test]
 async fn acquire_lease_rejects_cancelled_job_without_durable_side_effects() {
+    assert_stopped_job_cannot_lease(JobState::Cancelled).await;
+}
+
+async fn assert_stopped_job_cannot_lease(state: JobState) {
     let (cp, _tmp) = cp().await;
     let job = cp
         .open_job(NewJob {
@@ -954,10 +976,8 @@ async fn acquire_lease_rejects_cancelled_job_without_durable_side_effects() {
         .unwrap();
     cp.mark_ready_if_unblocked(ticket.id, T0).await.unwrap();
     let ready = cp.tickets().get(ticket.id).await.unwrap().unwrap();
-    let worker = eligible_worker(&cp, "cancelled-job-worker", &ticket.kind).await;
-    cp.cancel_job(job.id, "operator cancel".to_owned(), T0)
-        .await
-        .unwrap();
+    let worker = eligible_worker(&cp, "stopped-job-worker", &ticket.kind).await;
+    end_job(&cp, job.id, state).await;
     let lease_events = count(&cp, EventKind::LeaseAcquired).await;
     let ticket_events = count(&cp, EventKind::TicketLeased).await;
 
@@ -985,7 +1005,16 @@ async fn acquire_lease_rejects_cancelled_job_without_durable_side_effects() {
 }
 
 #[tokio::test]
+async fn fail_job_does_not_preempt_held_lease() {
+    assert_stopped_job_keeps_held_lease(JobState::Failed).await;
+}
+
+#[tokio::test]
 async fn cancel_job_does_not_preempt_held_lease() {
+    assert_stopped_job_keeps_held_lease(JobState::Cancelled).await;
+}
+
+async fn assert_stopped_job_keeps_held_lease(state: JobState) {
     let (cp, _tmp) = cp().await;
     let job = cp
         .open_job(NewJob {
@@ -1011,14 +1040,12 @@ async fn cancel_job_does_not_preempt_held_lease() {
         .await
         .unwrap();
 
-    cp.cancel_job(job.id, "operator cancel".to_owned(), T0)
-        .await
-        .unwrap();
+    end_job(&cp, job.id, state).await;
 
     let stored_job = cp.get_job(job.id.0).await.unwrap().unwrap();
     let stored_ticket = cp.tickets().get(ticket.id).await.unwrap().unwrap();
     let stored_lease = cp.leases().get(lease.id).await.unwrap().unwrap();
-    assert_eq!(stored_job.state, JobState::Cancelled);
+    assert_eq!(stored_job.state, state);
     assert_eq!(stored_ticket.state, TicketState::Leased);
     assert_eq!(stored_lease.state, LeaseState::Held);
 }

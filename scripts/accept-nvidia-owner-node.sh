@@ -101,7 +101,7 @@ run_transcode() {
 	voom policy input create-from-scan --root "$input_root" --slug nvenc >"$run_dir/input.json"
 	input_set_id=$(jq -er '.data.input_set.input_set_id' "$run_dir/input.json")
 	voom compliance execute --policy-version-id "$policy_version_id" \
-		--input-set-id "$input_set_id" --staging-root "$run_dir/staging" \
+		--input-set-id "$input_set_id" \
 		--output-dir "$run_dir/output" >"$run_dir/execute.json"
 	acceptance_stop
 

@@ -8,6 +8,8 @@ use tokio::sync::Notify;
 use voom_core::{AudioExtractOperationId, AudioSynthesisOperationId};
 use voom_store::StorePool;
 
+use crate::workflow::plan::binding::media_dispatch::ticket_output_dir;
+
 #[test]
 fn stored_compatibility_corruption_is_database_error() {
     let payload = json!({"media_dispatch": {"operation": "transcode_audio", "settings": {
@@ -1070,6 +1072,50 @@ async fn extraction_admission_refuses_a_dispatched_planned_predecessor() {
         before,
         "a refused admission plans, claims, and dispatches nothing"
     );
+}
+
+/// The operation key hashes the committed target, so neither may name the job: a
+/// second job over the same source has to find the first job's operation.
+#[tokio::test]
+async fn extraction_in_a_later_job_finds_the_earlier_operation() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
+    let plan_in_workflow = async |workflow: &str| {
+        let dir = ticket_output_dir(workflow, "policy-node-1", "root");
+        sqlx::query(
+            "UPDATE tickets SET payload = json_set(payload, \
+             '$.rendered_payload.media_dispatch.outputs[0].output.provider_relative_locator', ?) \
+             WHERE id = 1",
+        )
+        .bind(format!("{dir}/out.eng.opus"))
+        .execute(&fixture.publisher)
+        .await
+        .unwrap();
+    };
+
+    plan_in_workflow("workflow-1-file-1-phase-0").await;
+    admit_extraction(cp, LeaseId(1)).await.unwrap();
+    let before = extraction_operations(&fixture.publisher).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    let target: String =
+        sqlx::query_scalar("SELECT target_path FROM audio_extract_operation_outputs")
+            .fetch_one(&fixture.publisher)
+            .await
+            .unwrap();
+    assert!(
+        target.ends_with("/.committed/audio/root/out.eng.opus"),
+        "{target}"
+    );
+
+    fixture.sql_release_lease_and_hold(2).await;
+    plan_in_workflow("workflow-2-file-1-phase-0").await;
+    let refused = admit_extraction(cp, LeaseId(2)).await.unwrap_err();
+    assert!(
+        matches!(&refused, VoomError::Conflict(message) if message.contains("already dispatched")),
+        "{refused}"
+    );
+    assert_eq!(extraction_operations(&fixture.publisher).await, before);
 }
 
 /// ADR 0150: after an extraction group is abandoned, the same source and settings

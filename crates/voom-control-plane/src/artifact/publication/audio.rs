@@ -23,6 +23,7 @@ use crate::ControlPlane;
 use crate::audio::selection::{
     extract_selection_from_payload_and_snapshot, transcode_selection_from_payload_and_snapshot,
 };
+use crate::workflow::plan::binding::media_dispatch::job_independent_output_name;
 
 #[cfg(test)]
 #[path = "audio_test.rs"]
@@ -1017,9 +1018,11 @@ fn extraction_descriptors(
                 "extraction descriptor/dispatch correlation failed".to_owned(),
             ));
         }
+        // The operation key hashes this path, so it must not name the job: a later
+        // job has to find the operation an earlier one started or committed.
         let target = ProviderRelativeLocator::new(format!(
             ".committed/audio/{}",
-            output.output.provider_relative_locator.as_str()
+            job_independent_output_name(&output.output.provider_relative_locator)
         ))?;
         descriptors.push(NewAudioExtractOutput {
             output_id: selected.output_id.clone(),

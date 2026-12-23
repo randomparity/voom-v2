@@ -154,7 +154,6 @@ run_pipeline() {
   "$voom_bin" --database-url "$database_url" compliance execute \
     --policy-version-id "$policy_version_id" \
     --input-set-id "$input_set_id" \
-    --staging-root "$run_dir/staging" \
     --output-dir "$run_dir/output" >"$run_dir/execute.json" || execute_status=$?
   acceptance_stop
   if ((execute_status != 0)); then

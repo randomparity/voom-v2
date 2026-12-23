@@ -566,9 +566,29 @@ voom compliance execute \
   --policy-version-id <version_id> \
   --input-set-id <input_set_id> \
   --max-in-flight-files 4 \
-  --staging-root /path/to/staging \
   --output-dir /path/to/output
 ```
+
+There is no staging option here. Each library root's saved staging root decides
+where its results are staged. The bootstrap helper sets it; to change it:
+
+```
+voom library root update --root-id <root_id> \
+  --staging-root <staging_root_id> --output-root <output_root_id>
+```
+
+The staging root needs its own default output root too, and `--output-dir` must be
+inside it. Delivery reads that default from the root the staged file is on:
+
+```
+voom library root update --root-id <staging_root_id> --output-root <output_root_id>
+```
+
+Without `--output-dir`, all results stay in staging, including intermediates. The
+command logs a warning on stderr for the final result of each file that finished
+without a blocked or failed phase; the JSON result does not list them. Results of
+blocked or failed files stay in staging with or without `--output-dir`, and are not
+logged.
 
 ## Output, re-runs, and partial failure
 
@@ -576,7 +596,7 @@ voom compliance execute \
   through its phases independently. Its terminal chain tip is promoted as soon
   as that file finishes, then superseded intermediates are removed from staging
   before the slot is refilled.
-- **The file window bounds staging residency.** `--max-in-flight-files` defaults
+- **With `--output-dir`, the file window bounds staging residency.** `--max-in-flight-files` defaults
   to 4. Worker capacity still controls operation concurrency; this option limits
   how many file pipelines may retain staged artifacts at once.
 - **Add-only.** Promotion never overwrites. Source files are never modified. If a
@@ -586,7 +606,7 @@ voom compliance execute \
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, staging/output roots, and safety/backup options.
+  version, input set, file window, output directory, and safety/backup options.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
@@ -606,9 +626,9 @@ voom compliance execute \
   outcome and produced IDs to confirm what committed.
 - **Empty / all-non-video scan:** the input set is empty and `execute` is a no-op
   reporting zero planned / zero committed.
-- **Scale:** size staging for intermediate and terminal artifacts across at most
+- **Scale:** with `--output-dir`, size staging for intermediate and terminal artifacts across at most
   `--max-in-flight-files` active pipelines, plus temporary worker output.
-  Transcodes are long-running.
+  Without it, size staging for every result of the run. Transcodes are long-running.
 
 For example, resume the latest stopped attempt with its original settings:
 
@@ -618,7 +638,6 @@ voom compliance execute \
   --input-set-id <input_set_id> \
   --resume-job-id <prior_job_id> \
   --max-in-flight-files 4 \
-  --staging-root <original_staging_root> \
   --output-dir <original_output_root>
 ```
 
@@ -685,6 +704,26 @@ Cancellation does not preempt work that already has a held lease, and there is
 no scheduler-lease force-release or worker-abort CLI. A held operation may
 finish after the parent job is cancelled. Stop the owning node agent separately when the worker process itself must stop; do not treat
 the cancellation envelope as proof that it stopped.
+
+### Work left behind by a failed run
+
+When a run stops on a fatal error, its job becomes `failed` and the same rules
+apply as after a cancellation:
+
+- **Pending and ready tickets stay in the database.** They record what was
+  planned. A pending ticket may still become ready when running work it depends
+  on finishes, but none of them can start: a ticket whose job is no longer open
+  cannot acquire a lease. No cleanup is needed.
+- **Work that is already running may finish.** An encode can keep a machine busy
+  for a while after its run has failed. To stop it, stop the owning node agent.
+
+A resume opens a new job with its own tickets. The failed job's leftover tickets
+stay under that job.
+
+A run that was interrupted or crashed may leave its job `open` instead, and its
+ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`.
+If the job is still open and nothing is running it, cancel it with
+`voom job cancel --job-id <JOB_ID> --reason <REASON>`.
 
 ## Output layout
 
