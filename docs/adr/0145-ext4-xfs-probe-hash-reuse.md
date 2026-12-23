@@ -14,6 +14,10 @@ during the pre-probe check and O10 during the authoritative hash read on native 
 and XFS. Each filesystem had one default format, one fixture and one measured Linux
 7.3.3 configuration with multigrain timestamps. [Worker results](../media-evidence-baseline/rollout/README.md#ext4-and-xfs-guard-cases-890)
 
+Workers with the rule below gave the same results on Linux 7.2.9. They recomputed the hash on an
+ext3-format disk mounted as ext4.
+[Candidate results](../media-evidence-baseline/rollout/2026-12-22-probe-reuse-candidate-947.md)
+
 ## Decision
 
 With `probe_hash_reuse` enabled, a guarded scan probe may reuse on native XFS and on

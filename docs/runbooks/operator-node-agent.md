@@ -204,8 +204,8 @@ With it on, each scan probe sends the owner hash's ctime and file key as a guard
 worker compares size, mtime, ctime and file key before and after ffprobe. Matching
 facts avoid two full reads and scan evidence records `"hash_source": "reused"`.
 Ext2, ext3, ext4 files without a confirmed extent flag, unlisted filesystems and
-non-Linux hosts use both full reads. The ext4 and XFS admission evidence covers one
-kernel and one default format per filesystem. [ADR 0145](../adr/0145-ext4-xfs-probe-hash-reuse.md)
+non-Linux hosts use both full reads. The ext4 and XFS admission evidence covers two
+kernels and one default format per filesystem. [ADR 0145](../adr/0145-ext4-xfs-probe-hash-reuse.md)
 
 A guard difference records the file without identity. The next scan re-observes it.
 A same-size edit in the same ctime tick, or a forged ctime, can leave probe facts describing
