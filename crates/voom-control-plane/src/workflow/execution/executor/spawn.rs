@@ -636,6 +636,7 @@ impl WorkflowExecutor {
                 state
                     .summary
                     .record_failure(identity.operation, fallback_class);
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
@@ -644,15 +645,18 @@ impl WorkflowExecutor {
         let ticket = match self.control_plane.tickets().get(identity.ticket_id).await {
             Ok(ticket) => ticket,
             Err(error) => {
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
         };
         let Some(ticket) = ticket else {
-            state.record_fatal_error(VoomError::NotFound(format!(
+            let error = VoomError::NotFound(format!(
                 "ticket {} vanished after dispatch failure",
                 identity.ticket_id
-            )));
+            ));
+            super::log_dropped_failure(&error, &source);
+            state.record_fatal_error(error);
             return;
         };
         if ticket.state == TicketState::Failed {
@@ -951,7 +955,7 @@ fn node_local_dispatch_outcome(
     Some(SpawnOutcome::NodeLocalDispatched)
 }
 
-fn record_terminal_dispatch_failure(
+pub(super) fn record_terminal_dispatch_failure(
     state: &mut RunLoopState,
     source: VoomError,
     failure_mode: RunFailureMode,
@@ -959,8 +963,8 @@ fn record_terminal_dispatch_failure(
 ) {
     if lifecycle_fatal || failure_mode == RunFailureMode::AbortJob {
         state.record_fatal_error(source);
-    } else if state.isolated_error.is_none() {
-        state.isolated_error = Some(source);
+    } else {
+        state.record_isolated_error(source);
     }
 }
 

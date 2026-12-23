@@ -863,3 +863,34 @@ async fn invalid_local_media_profile_precedes_self_heal_and_registration() {
         "container\nnative\n"
     );
 }
+
+#[test]
+fn only_a_vanished_process_counts_as_exited() {
+    for (code, exited) in [
+        (libc::ENOENT, true),
+        (libc::ESRCH, true),
+        (libc::EACCES, false),
+        (libc::EIO, false),
+    ] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert_eq!(super::process_exited(&error), exited, "{error}");
+    }
+}
+
+/// This is the race a scan can lose: the process exits between open and read.
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_an_exited_process_through_an_open_handle_counts_as_exited() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let error = std::io::Read::read_to_string(&mut stat, &mut String::new()).unwrap_err();
+
+    assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    assert!(super::process_exited(&error));
+}

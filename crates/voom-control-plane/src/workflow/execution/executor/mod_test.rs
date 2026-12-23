@@ -1669,6 +1669,8 @@ async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
     };
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
     state.active.spawn(async { successful_dispatch_outcome() });
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
 
     let error = state
         .fail_after_drain(
@@ -1687,6 +1689,12 @@ async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
             .contains("without a dispatch identity")
     );
     assert!(!error.source.to_string().contains("retained ticket failure"));
+    assert!(
+        logs.text()
+            .contains("dropped=worker crash: retained ticket failure"),
+        "{}",
+        logs.text()
+    );
     assert!(error.job_failed);
 }
 
@@ -6045,6 +6053,146 @@ async fn dispatching_a_counted_ticket_again_makes_its_next_result_count() {
 
     assert!(matches!(outcome, SpawnOutcome::Spawned(_)));
     assert!(!state.attempt_counted.contains(&ticket_id));
+}
+
+/// The operator needs the cause, and the durable record must name the same one.
+#[tokio::test]
+async fn aborted_job_reports_and_records_its_first_failure() {
+    let (mut fixture, job_id, _) = owner_transcode_fixture("libx265").await;
+    let workflow_id = format!("workflow-{}-several", job_id.0);
+    for (reason, class) in [
+        ("first cause", FailureClass::MalformedMedia),
+        ("later cause", FailureClass::ArtifactUnavailable),
+    ] {
+        let ticket = fixture
+            .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+            .await;
+        fail_owner_ticket(&mut fixture, ticket, reason, class).await;
+    }
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "several",
+        independent_hash_plan(0),
+        super::RunFailureMode::AbortJob,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::MalformedMedia);
+    assert!(error.source.to_string().contains("first cause"));
+    assert!(error.job_failed);
+    let recorded: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'job.failed'",
+    )
+    .fetch_one(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(recorded, error.source.to_string());
+}
+
+/// A failure already recorded outranks one met while the job is being failed.
+#[tokio::test]
+async fn failing_a_job_keeps_a_failure_recorded_earlier() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.record_fatal_error(VoomError::WorkerCrash("first cause".to_owned()));
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
+
+    let error = state
+        .fail_job(
+            &fixture.cp,
+            job_id,
+            VoomError::Internal("later cause".to_owned()),
+            Instant::now(),
+        )
+        .await;
+
+    assert_eq!(error.source.error_code(), ErrorCode::WorkerCrash);
+    assert!(error.job_failed);
+    let output = logs.text();
+    assert!(
+        output.contains("kept=worker crash: first cause"),
+        "{output}"
+    );
+    assert!(output.contains("later cause"), "{output}");
+}
+
+/// A continuing run reports one ticket failure; the operator finds the rest in the log.
+#[tokio::test]
+async fn isolated_failures_keep_the_first_and_log_the_rest() {
+    let mut state = RunLoopState::new(JobId(1), Duration::ZERO);
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
+    for reason in ["first cause", "second cause"] {
+        state.record_ticket_failure(
+            super::RunFailureMode::ContinueIndependent,
+            VoomError::WorkerCrash(reason.to_owned()),
+        );
+    }
+    super::spawn::record_terminal_dispatch_failure(
+        &mut state,
+        VoomError::WorkerCrash("third cause".to_owned()),
+        super::RunFailureMode::ContinueIndependent,
+        false,
+    );
+
+    let kept = state.take_isolated_error().unwrap().to_string();
+    assert!(kept.contains("first cause"), "{kept}");
+    let output = logs.text();
+    for reason in ["second cause", "third cause"] {
+        assert!(
+            output.contains(&format!("dropped=worker crash: {reason}")),
+            "{output}"
+        );
+    }
+}
+
+/// Failures met while draining or settling an ending run are not lost.
+#[tokio::test]
+async fn a_failed_run_logs_every_failure_it_does_not_report() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: "workflow-ended",
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let error = state
+        .fail_job(
+            &fixture.cp,
+            job_id,
+            VoomError::WorkerCrash("run cause".to_owned()),
+            Instant::now(),
+        )
+        .await;
+    state.record_fatal_error(VoomError::WorkerCrash("late fatal".to_owned()));
+    state.record_isolated_error(VoomError::WorkerCrash("late ticket".to_owned()));
+
+    let logs = crate::log_capture::LogBuffer::default();
+    let capture = logs.capture();
+    let error = executor
+        .settle_failed_run(&mut state, &invocation, error)
+        .await;
+    drop(capture);
+
+    assert_eq!(error.source.to_string(), "worker crash: run cause");
+    let output = logs.text();
+    for reason in ["late fatal", "late ticket"] {
+        assert!(
+            output.contains(&format!(
+                "kept=worker crash: run cause dropped=worker crash: {reason}"
+            )),
+            "{output}"
+        );
+    }
 }
 
 /// Settlement folds in media tickets and the join set folds in this run's own
