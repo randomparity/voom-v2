@@ -10,7 +10,7 @@ fn audio_encoder_maps_supported_codecs_and_rejects_others() {
     assert_eq!(audio_encoder("eac3").unwrap(), "eac3");
     assert!(matches!(
         audio_encoder("mp3").unwrap_err(),
-        FfmpegError::OutputFactsMismatch(_)
+        FfmpegError::RequestRejected(_)
     ));
 }
 

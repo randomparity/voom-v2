@@ -105,10 +105,10 @@ async fn run_ffmpeg_synthesize_audio(
     request: &TranscodeAudioRequest,
 ) -> Result<AudioOutputProbe, FfmpegError> {
     let target_channels = request.audio.target_channels.ok_or_else(|| {
-        FfmpegError::OutputFactsMismatch("synthesize audio requires target_channels".to_owned())
+        FfmpegError::RequestRejected("synthesize audio requires target_channels".to_owned())
     })?;
     if request.audio.target_codec == "ac3" && !matches!(target_channels, 1 | 2 | 6) {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "AC-3 synthesis supports only mono/1, stereo/2 or 5.1/6 target channels".to_owned(),
         ));
     }
@@ -131,7 +131,7 @@ async fn run_ffmpeg_synthesize_audio(
                 .is_none_or(|channels| target_channels >= channels)
         })
     {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "ordinary synthesis requires a strict downmix".to_owned(),
         ));
     }
@@ -317,7 +317,7 @@ fn validate_compatibility_source(
         return Ok(());
     };
     let [selected] = request.selection.selected_streams.as_slice() else {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "compatibility requires one selected source".to_owned(),
         ));
     };
@@ -352,20 +352,25 @@ fn validate_compatibility_source(
     };
     if !supported
         || !request.audio.add_track
-        || source.channels != Some(u64::from(channels))
-        || source.channel_layout.as_deref() != Some(layout)
-        || source
-            .snapshot_stream_id
-            .as_deref()
-            .is_some_and(|id| id != settings.source_snapshot_stream_id)
         || settings.source_snapshot_stream_id == selected.snapshot_stream_id
         || request.audio.target_codec != if channels <= 2 { "aac" } else { "eac3" }
         || request.audio.target_channels
             != Some(u64::from(if channels == 8 { 6 } else { channels }))
         || settings.target_channel_layout != target_layout
     {
+        return Err(FfmpegError::RequestRejected(
+            "compatibility request does not name a supported source and target".to_owned(),
+        ));
+    }
+    if source.channels != Some(u64::from(channels))
+        || source.channel_layout.as_deref() != Some(layout)
+        || source
+            .snapshot_stream_id
+            .as_deref()
+            .is_some_and(|id| id != settings.source_snapshot_stream_id)
+    {
         return Err(FfmpegError::OutputFactsMismatch(
-            "compatibility source or target differs from actual supported source facts".to_owned(),
+            "compatibility source differs from actual source facts".to_owned(),
         ));
     }
     Ok(())
@@ -455,7 +460,7 @@ fn append_compatibility_identities(
         );
     }
     let [selected] = request.selection.selected_streams.as_slice() else {
-        return Err(FfmpegError::OutputFactsMismatch(
+        return Err(FfmpegError::RequestRejected(
             "compatibility requires one companion".to_owned(),
         ));
     };

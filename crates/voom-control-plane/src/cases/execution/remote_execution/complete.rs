@@ -336,6 +336,7 @@ pub(super) fn artifact_failure_status(
         FailureClass::ArtifactUnavailable
             | FailureClass::ArtifactChecksumMismatch
             | FailureClass::MalformedWorkerResult
+            | FailureClass::WorkerConfigInvalid
             | FailureClass::MissingCapability
     ) || reason.contains("artifact")
         || reason.contains("access mode")
