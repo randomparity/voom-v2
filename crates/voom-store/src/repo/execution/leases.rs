@@ -118,6 +118,7 @@ pub struct Lease {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseInterval {
+    pub ticket_id: TicketId,
     pub worker_id: WorkerId,
     pub acquired_at: OffsetDateTime,
     pub released_at: Option<OffsetDateTime>,
@@ -1240,8 +1241,8 @@ impl SqliteLeaseRepo {
     ///
     /// Returns [`VoomError::Database`] if the query or typed timestamp decoding fails.
     pub async fn timeline_for_job(&self, job_id: JobId) -> Result<Vec<LeaseInterval>, VoomError> {
-        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT leases.worker_id, leases.acquired_at, leases.released_at \
+        let rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT leases.ticket_id, leases.worker_id, leases.acquired_at, leases.released_at \
              FROM leases \
              JOIN tickets ON tickets.id = leases.ticket_id \
              WHERE tickets.job_id = ? \
@@ -1255,8 +1256,12 @@ impl SqliteLeaseRepo {
         .await
         .map_err(|e| VoomError::database_context("lease timeline for job", e))?;
         rows.into_iter()
-            .map(|(worker_id, acquired_at, released_at)| {
+            .map(|(ticket_id, worker_id, acquired_at, released_at)| {
                 Ok(LeaseInterval {
+                    ticket_id: TicketId(u64_from_i64(
+                        ticket_id,
+                        concat!(module_path!(), ": ", stringify!(ticket_id)),
+                    )?),
                     worker_id: WorkerId(u64_from_i64(
                         worker_id,
                         concat!(module_path!(), ": ", stringify!(worker_id)),

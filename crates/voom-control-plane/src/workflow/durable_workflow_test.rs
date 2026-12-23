@@ -67,9 +67,9 @@ async fn default_ci_workflow_runs_all_branches_through_real_scheduler() -> TestR
             .map_err(|err| io_error(format!("workflow failed: {:?}", err.source)))?;
 
         expect_eq("branch_count", &summary.branch_count, &3)?;
-        // Only generic operations mint leases now: the 12 envelope-family
-        // tickets (3 probes, 2 remux + 1 transcode, 3 backups, 3 verifies)
-        // are executed by their storage owner's agent without a lease.
+        // Counts leases. The 12 envelope-family tickets (3 probes, 2 remux +
+        // 1 transcode, 3 backups, 3 verifies) have none here because the
+        // owner-node emulator completes them directly. A real agent leases them.
         expect_eq("dispatch_count", &summary.dispatch_count, &19)?;
         expect_eq(
             "remux operation count",

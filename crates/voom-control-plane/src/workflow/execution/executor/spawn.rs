@@ -111,10 +111,9 @@ impl WorkflowExecutor {
     ) {
         increment_reservation(&mut state.reservations, identity.worker_id);
         state.attempt_counted.remove(&identity.ticket_id);
-        state.summary.dispatch_count += 1;
         state
             .summary
-            .record_dispatch(identity.operation, identity.worker_id, &state.reservations);
+            .record_dispatch(identity.worker_id, &state.reservations);
         spawn_dispatch_task(
             state,
             DispatchTask {

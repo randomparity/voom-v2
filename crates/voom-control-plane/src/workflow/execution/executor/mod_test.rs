@@ -718,7 +718,10 @@ async fn externally_leased_workflow_ticket_does_not_trigger_no_dispatch_failure(
         .unwrap()
         .unwrap();
 
-    assert_eq!(summary.dispatch_count, 1);
+    assert_eq!(
+        summary.dispatch_count, 2,
+        "the hand-out outside the executor counts too"
+    );
     assert_eq!(fixture.worker_dispatch_count(worker_id), 1);
 }
 
@@ -1099,7 +1102,6 @@ async fn dropped_active_dispatch_recovers_through_durable_lease_expiry() {
     assert!(dispatch.made_progress);
     state.wait_for_one(&restart, &invocation).await;
 
-    assert_eq!(state.summary.dispatch_count, 1);
     assert!(state.fatal_error.is_none());
     assert_eq!(fixture.worker_dispatch_count(worker_id), 1);
     assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
@@ -2571,8 +2573,8 @@ async fn later_invocation_ignores_a_continued_prior_failure() {
     assert_eq!(summary.failure_count, 1);
     assert_eq!(summary.ticket_count, 2);
     assert_eq!(
-        summary.dispatch_count, 1,
-        "dispatch telemetry is local to this invocation"
+        summary.dispatch_count, 2,
+        "dispatches are counted for the job, like tickets"
     );
     assert_eq!(fixture.job_state(job_id).await, "open");
 }

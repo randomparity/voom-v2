@@ -146,8 +146,7 @@ create_profile() {
   jq -e '.status == "ok"' "$task_tmp/profile-$name.json" >/dev/null
 }
 
-# The summary's dispatch_count covers only work the control plane runs itself, so it
-# is 0 here. assert_transcode_hardware proves the single dispatch to the owner node.
+# assert_transcode_hardware proves the single dispatch to the owner node.
 assert_production_execution() {
   local case_name=$1
   local execute_json=$2
@@ -155,6 +154,7 @@ assert_production_execution() {
   if ! jq -e \
     '.status == "ok"
       and .data.summary.per_operation.transcode_video.ticket_count == 1
+      and .data.summary.per_operation.transcode_video.dispatch_count == 1
       and .data.summary.per_operation.transcode_video.success_count == 1
       and .data.summary.failure_count == 0
       and .data.file_phases[0].outcome == "committed"' \
