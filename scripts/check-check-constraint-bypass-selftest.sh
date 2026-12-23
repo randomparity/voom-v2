@@ -5,6 +5,8 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 task_tmp=$(mktemp -d -t voom-check-constraint-bypass.XXXXXX)
 trap 'rm -rf "$task_tmp"' EXIT
 mkdir -p "$task_tmp/crates/voom-store/src" "$task_tmp/crates/example/src"
+# The check must read files that ignore rules would hide from a search tool.
+printf '*\n' > "$task_tmp/.ignore"
 
 cat > "$task_tmp/crates/voom-store/src/test_support.rs" <<'EOF'
 sqlx::query("PRAGMA ignore_check_constraints = ON");

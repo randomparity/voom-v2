@@ -5,11 +5,8 @@ root=${VOOM_CHECK_CONSTRAINT_ROOT:-.}
 helper='crates/voom-store/src/test_support.rs'
 matches=()
 find_matches() {
-    if command -v rg >/dev/null 2>&1; then
-        rg -l 'ignore_check_constraints' "$root/crates" --glob '*.rs' || [[ $? -eq 1 ]]
-    else
-        grep -RIl --include='*.rs' 'ignore_check_constraints' "$root/crates" || [[ $? -eq 1 ]]
-    fi
+    # Not rg: it skips files matched by ignore rules, so the check could miss them.
+    grep -RIil --include='*.rs' 'ignore_check_constraints' "$root/crates" || [[ $? -eq 1 ]]
 }
 while IFS= read -r path; do
     matches+=("$path")
