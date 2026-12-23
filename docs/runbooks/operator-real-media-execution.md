@@ -585,8 +585,10 @@ voom library root update --root-id <staging_root_id> --output-root <output_root_
 ```
 
 Without `--output-dir`, all results stay in staging, including intermediates. The
-command logs a warning on stderr for each final result left there; the JSON result
-does not list them.
+command logs a warning on stderr for the final result of each file that finished
+without a blocked or failed phase; the JSON result does not list them. Results of
+blocked or failed files stay in staging with or without `--output-dir`, and are not
+logged.
 
 ## Output, re-runs, and partial failure
 
@@ -594,7 +596,7 @@ does not list them.
   through its phases independently. Its terminal chain tip is promoted as soon
   as that file finishes, then superseded intermediates are removed from staging
   before the slot is refilled.
-- **The file window bounds staging residency.** `--max-in-flight-files` defaults
+- **With `--output-dir`, the file window bounds staging residency.** `--max-in-flight-files` defaults
   to 4. Worker capacity still controls operation concurrency; this option limits
   how many file pipelines may retain staged artifacts at once.
 - **Add-only.** Promotion never overwrites. Source files are never modified. If a
@@ -624,9 +626,9 @@ does not list them.
   outcome and produced IDs to confirm what committed.
 - **Empty / all-non-video scan:** the input set is empty and `execute` is a no-op
   reporting zero planned / zero committed.
-- **Scale:** size staging for intermediate and terminal artifacts across at most
+- **Scale:** with `--output-dir`, size staging for intermediate and terminal artifacts across at most
   `--max-in-flight-files` active pipelines, plus temporary worker output.
-  Transcodes are long-running.
+  Without it, size staging for every result of the run. Transcodes are long-running.
 
 For example, resume the latest stopped attempt with its original settings:
 

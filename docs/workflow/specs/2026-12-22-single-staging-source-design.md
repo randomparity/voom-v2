@@ -21,8 +21,9 @@ differed, a run succeeded but left its results in staging and never reclaimed in
   result whose commit record says it was already placed: an output folder may have such a name too.
 - Delivery still reads the output root from the root the staged file is on, so every staging root
   needs a default output root that contains `--output-dir`.
-- Without `--output-dir` nothing is delivered or reclaimed, and each final result left in staging
-  is logged as a warning. The command result does not list them.
+- Without `--output-dir` nothing is delivered or reclaimed, and the final result of each file
+  that finished without a blocked or failed phase is logged as a warning. The command result does
+  not list them.
 - The coordinator still moves files itself; this change gives it no new filesystem access.
 
 Moving delivery to the owner node and validating root defaults (#616) are not part of this change.
