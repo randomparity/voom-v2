@@ -3027,14 +3027,15 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
     std::fs::write(
         dir.join("cues.vtt"),
         "WEBVTT\n\nSTYLE\n::cue { color: red }\n\nfirst\n\
-         00:00:00.900 --> 00:00:01.400 line:0 position:20%\nCaf\u{e9} &amp; tea\nsecond line\n\n\
-         00:00:01.600 --> 00:00:01.900\n<v Ann>Goodbye\n",
+         00:00:00.900 --> 00:00:01.400 line:0 position:20%\nCaf\u{e9} &amp; tea\n{second} \\Nine\n\n\
+         00:00:01.500 --> 00:00:01.500\nnever shown\n\n\
+         00:00:01.600 --> 00:00:01.900\n<v Ann>42\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("cues.srt"),
-        "1\n00:00:00,900 --> 00:00:01,400\nCaf\u{e9} & tea\nsecond line\n\n\
-         2\n00:00:01,600 --> 00:00:01,900\nGoodbye\n",
+        "1\n00:00:00,900 --> 00:00:01,400\nCaf\u{e9} & tea\n{second} \\Nine\n\n\
+         2\n00:00:01,600 --> 00:00:01,900\n42\n",
     )
     .unwrap();
     let input = dir.join("webvtt.mkv");
@@ -3127,11 +3128,11 @@ async fn webvtt_subtitles_become_srt_with_their_cues_and_flags() {
         texts.push(std::fs::read_to_string(srt).unwrap().replace('\r', ""));
     }
     assert!(
-        texts[0].contains("Caf\u{e9} & tea\nsecond line"),
+        texts[0].contains("Caf\u{e9} & tea\n{second} \\Nine\n"),
         "{}",
         texts[0]
     );
-    assert!(texts[0].contains("Goodbye"), "{}", texts[0]);
+    assert!(texts[0].contains("\n42\n"), "{}", texts[0]);
     assert_eq!(
         texts[0], texts[1],
         "timing or text differs from a copied track"

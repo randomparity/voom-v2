@@ -18,30 +18,50 @@ fn hex_dump_rejects_other_text() {
     }
 }
 
+const ONE: &str = "\n00000000: 6f6e 650a 0a74 776f                      one..two\n";
+
 #[test]
 fn document_keeps_every_text_line_and_the_timing() {
     let packets = json!({"packets": [
-        {"pts_time": "3661.500000", "duration_time": "1.250000",
-         "data": "\n00000000: 6f6e 650a 0a74 776f                      one..two\n"},
+        {"pts_time": "0.500000", "data": ONE},
+        {"pts_time": "3661.500000", "duration_time": "1.250000", "data": ONE},
     ]});
 
     assert_eq!(
-        String::from_utf8(webvtt_document(&packets).unwrap()).unwrap(),
-        "WEBVTT\n\n01:01:01.500 --> 01:01:02.750\none\ntwo\n\n"
+        srt_document(&packets).unwrap(),
+        "1\n01:01:01,500 --> 01:01:02,750\none\ntwo\n\n",
+        "a cue without a duration is never shown"
     );
+    assert_eq!(srt_document(&json!({"packets": []})).unwrap(), "");
 }
 
 #[test]
-fn a_cue_without_timing_or_text_is_refused() {
-    let data = "\n00000000: 6f6e 65                                  one\n";
+fn text_is_kept_apart_from_webvtt_markup() {
+    for (cue, expected) in [
+        ("{laughs} C:\\path \\N \\h", "{laughs} C:\\path \\N \\h"),
+        ("<i.loud>Hi</i> <v Ann>there</v>", "<i>Hi</i> there"),
+        ("<c.yellow>a</c><00:00:01.000>b <lang en>c</lang>", "ab c"),
+        ("5 < 6 and 7 > 3, a <b", "5 < 6 and 7 > 3, a <b"),
+        ("&amp;&lt;&gt;&quot;&apos;", "&<>\"'"),
+        ("10&nbsp;000 &#169; &#xA9;", "10\u{a0}000 \u{a9} \u{a9}"),
+        ("&amp;lt; Q&A; &#10; &#xD800;", "&lt; Q&A; &#10; &#xD800;"),
+        ("one\r\n \r\n\u{266a} two", "one\n\u{266a} two"),
+        ("<v Ann></v>", ""),
+    ] {
+        assert_eq!(srt_text(cue), expected, "{cue}");
+    }
+}
+
+#[test]
+fn a_track_without_usable_timing_or_text_is_refused() {
     for packet in [
-        json!({"duration_time": "1.0", "data": data}),
-        json!({"pts_time": "1.0", "data": data}),
-        json!({"pts_time": "-1.0", "duration_time": "1.0", "data": data}),
+        json!({"pts_time": "1.0", "data": ONE}),
+        json!({"duration_time": "1.0", "data": ONE}),
+        json!({"pts_time": "-1.0", "duration_time": "1.0", "data": ONE}),
         json!({"pts_time": "1.0", "duration_time": "1.0"}),
     ] {
         let probe = json!({"packets": [packet]});
-        assert!(webvtt_document(&probe).is_err(), "{probe}");
+        assert!(srt_document(&probe).is_err(), "{probe}");
     }
 }
 

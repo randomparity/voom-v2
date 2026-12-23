@@ -813,8 +813,9 @@ outputs reuses the compatibility identity. This sample does not perform a real-l
 or produce library-wide before/after reports.
 
 - A video conversion turns a Matroska WebVTT subtitle track into SRT, because FFmpeg
-  cannot copy or read it. Text, timing, language, title and flags are kept. Styling,
-  positioning and cue names are lost. The worker reads the source once more for each
+  cannot copy or read it. Text, timing, language, title and flags are kept, and so are
+  italic, bold and underline. Other styling, positioning, speaker names, cue names and
+  cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
 - Same-stem, different-extension siblings in one directory can still collide at
   output promotion if their final operation renders the same destination

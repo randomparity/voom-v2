@@ -1,8 +1,10 @@
 //! Converts Matroska `S_TEXT/WEBVTT` subtitle tracks to SRT.
 //!
 //! `FFmpeg` has no codec for these tracks: it cannot copy or decode them, and a forced
-//! decoder exits cleanly with an empty track. `ffprobe` still reads every cue, so the cues
-//! are written to a `WebVTT` file that the main command takes as an extra input.
+//! decoder exits cleanly with an empty track. `ffprobe` still reads every cue, so the worker
+//! writes them to an SRT file that the main command copies from an extra input. The text does
+//! not pass through `FFmpeg`'s `WebVTT` decoder, which changes braces, backslashes and some
+//! character references.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -61,7 +63,8 @@ impl PreparedSubtitles {
         input: &Path,
         staging: &Path,
     ) -> Result<Self, FfmpegError> {
-        let probe = probe_json_with(config, input, &["-show_streams", "-show_data"]).await?;
+        let sections = ["-select_streams", "s", "-show_streams", "-show_data"];
+        let probe = probe_json_with(config, input, &sections).await?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("voom-webvtt-");
         #[cfg(unix)]
@@ -78,7 +81,7 @@ impl PreparedSubtitles {
             .get("streams")
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("missing stream inventory"))?;
-        for (ordinal, stream) in streams.iter().filter(|s| is_subtitle(s)).enumerate() {
+        for (ordinal, stream) in streams.iter().enumerate() {
             let track = if is_webvtt(stream)? {
                 Some(prepared.write_track(config, input, ordinal, stream).await?)
             } else {
@@ -111,8 +114,8 @@ impl PreparedSubtitles {
             ],
         )
         .await?;
-        let path = self.directory.path().join(format!("{ordinal}.vtt"));
-        tokio::fs::write(&path, webvtt_document(&packets)?)
+        let path = self.directory.path().join(format!("{ordinal}.srt"));
+        tokio::fs::write(&path, srt_document(&packets)?)
             .await
             .map_err(invalid)?;
         Ok(Track {
@@ -130,7 +133,7 @@ impl PreparedSubtitles {
             command
                 .arg("-itsoffset")
                 .arg(&self.input_offset)
-                .args(["-f", "webvtt", "-i"])
+                .args(["-f", "srt", "-i"])
                 .arg(&track.path);
         }
     }
@@ -153,7 +156,6 @@ impl PreparedSubtitles {
     pub(super) fn append_options(&self, command: &mut Command) {
         for (ordinal, track) in self.tracks.iter().enumerate() {
             let Some(track) = track else { continue };
-            command.arg(format!("-c:s:{ordinal}")).arg("subrip");
             for (name, value) in [("language", &track.language), ("title", &track.title)] {
                 if let Some(value) = value {
                     command
@@ -214,35 +216,107 @@ fn disposition(stream: &Value) -> String {
     }
 }
 
-/// Rebuilds a `WebVTT` file from `ffprobe` packets. Cue names and settings are left out
-/// because SRT cannot hold them.
-fn webvtt_document(probe: &Value) -> Result<Vec<u8>, FfmpegError> {
+/// Builds an SRT file from `ffprobe` packets. Cue names and settings are left out because
+/// SRT cannot hold them.
+fn srt_document(probe: &Value) -> Result<String, FfmpegError> {
     let packets = probe
         .get("packets")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("missing cue packets"))?;
-    let mut document = b"WEBVTT\n\n".to_vec();
-    for packet in packets {
+    // `ffprobe` leaves out a zero duration, and such a cue is never shown.
+    let visible: Vec<&Value> = packets
+        .iter()
+        .filter(|packet| packet.get("duration_time").is_some())
+        .collect();
+    if visible.is_empty() && !packets.is_empty() {
+        return Err(invalid("no cue has a duration"));
+    }
+    let mut document = String::new();
+    let mut number = 0;
+    for packet in visible {
         let start = packet_time(packet, "pts_time")?;
         let end = start + packet_time(packet, "duration_time")?;
         let dump = packet
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("cue has no text"))?;
-        let mut timing = String::new();
-        let _ = writeln!(timing, "{} --> {}", timestamp(start), timestamp(end));
-        document.extend_from_slice(timing.as_bytes());
-        // A blank line would end the cue early.
-        for line in parse_hex_dump(dump)?
-            .split(|byte| matches!(byte, b'\n' | b'\r'))
-            .filter(|line| !line.is_empty())
-        {
-            document.extend_from_slice(line);
-            document.push(b'\n');
+        let text = srt_text(&String::from_utf8_lossy(&parse_hex_dump(dump)?));
+        if text.is_empty() {
+            continue;
         }
-        document.push(b'\n');
+        number += 1;
+        let (start, end) = (timestamp(start), timestamp(end));
+        let _ = write!(document, "{number}\n{start} --> {end}\n{text}\n\n");
     }
     Ok(document)
+}
+
+/// Cue text for SRT: italic, bold and underline tags stay, other `WebVTT` tags go, and
+/// character references become characters. Blank lines go because they would end the cue.
+fn srt_text(cue: &str) -> String {
+    let mut text = String::with_capacity(cue.len());
+    let mut rest = cue;
+    while let Some(at) = rest.find(['<', '&']) {
+        let (before, special) = rest.split_at(at);
+        text.push_str(before);
+        let parsed = if special.starts_with('<') {
+            tag(special)
+        } else {
+            character_reference(special)
+        };
+        let (replacement, length) = parsed.unwrap_or_else(|| (special[..1].to_owned(), 1));
+        text.push_str(&replacement);
+        rest = &special[length..];
+    }
+    text.push_str(rest);
+    text.split(['\n', '\r'])
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The SRT form of the tag that starts `text`, and the tag's length. `None` when `<` starts
+/// no tag, as in `5 < 6`.
+fn tag(text: &str) -> Option<(String, usize)> {
+    let end = text.find('>')?;
+    let body = &text[1..end];
+    if !body.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/') {
+        return None;
+    }
+    let name = body.split(['.', ' ', '\t', '\n']).next().unwrap_or(body);
+    let kept = matches!(name, "i" | "/i" | "b" | "/b" | "u" | "/u");
+    let replacement = if kept {
+        format!("<{name}>")
+    } else {
+        String::new()
+    };
+    Some((replacement, end + 1))
+}
+
+/// The character that the reference at the start of `text` stands for, and the reference's
+/// length. `None` leaves an unknown reference as it is.
+fn character_reference(text: &str) -> Option<(String, usize)> {
+    let end = text.find(';')?;
+    let name = &text[1..end];
+    let character = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "lrm" => '\u{200e}',
+        "rlm" => '\u{200f}',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => number.parse(),
+            };
+            char::from_u32(code.ok()?).filter(|c| !c.is_control())?
+        }
+    };
+    Some((character.to_string(), end + 1))
 }
 
 fn packet_time(packet: &Value, field: &str) -> Result<Duration, FfmpegError> {
@@ -257,7 +331,7 @@ fn packet_time(packet: &Value, field: &str) -> Result<Duration, FfmpegError> {
 fn timestamp(time: Duration) -> String {
     let millis = (time.as_micros() + 500) / 1000;
     format!(
-        "{:02}:{:02}:{:02}.{:03}",
+        "{:02}:{:02}:{:02},{:03}",
         millis / 3_600_000,
         millis / 60_000 % 60,
         millis / 1000 % 60,
