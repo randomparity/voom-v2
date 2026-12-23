@@ -441,8 +441,18 @@ impl WorkflowExecutor {
         }
 
         let mut settled_any = false;
+        // A dispatch task records its ticket's end before the run loop joins it. The
+        // join counts that ticket, unless the run is over and will not join again.
+        let awaiting_join: HashSet<TicketId> = match mode {
+            SettlementMode::Expand => state
+                .active_identities
+                .values()
+                .map(|identity| identity.ticket_id)
+                .collect(),
+            SettlementMode::CountOnly => HashSet::new(),
+        };
         for ticket_id in candidate_ids {
-            if state.node_local_settled.contains(&ticket_id) {
+            if state.node_local_settled.contains(&ticket_id) || awaiting_join.contains(&ticket_id) {
                 continue;
             }
             let Some(ticket) = self.control_plane.tickets().get(ticket_id).await? else {
@@ -549,7 +559,6 @@ impl WorkflowExecutor {
         match outcome.terminal {
             DispatchTerminal::Success => {
                 state.summary.record_success(identity.operation);
-                state.node_local_settled.insert(identity.ticket_id);
                 if let Err(source) = self
                     .expand_successful_ticket(
                         invocation.plan,
@@ -642,7 +651,6 @@ impl WorkflowExecutor {
             return;
         };
         if ticket.state == TicketState::Failed {
-            state.node_local_settled.insert(identity.ticket_id);
             record_terminal_dispatch_failure(
                 state,
                 source,

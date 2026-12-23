@@ -532,6 +532,7 @@ impl RunLoopState {
             return;
         };
         spawn::decrement_reservation(&mut self.reservations, identity.worker_id);
+        self.node_local_settled.insert(identity.ticket_id);
         executor
             .process_joined_dispatch(
                 joined.map(|(_, outcome)| outcome),

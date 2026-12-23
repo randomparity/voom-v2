@@ -5818,3 +5818,55 @@ async fn media_ticket_dispatched_by_the_control_plane_is_counted_once() {
         assert_eq!(probe.failure_count, 1 - succeeded);
     }
 }
+
+/// A dispatch task ends its ticket before the run loop joins the task. A settlement
+/// pass between the two must leave the ticket to the join, but the last pass of an
+/// ended run must count it, since nothing will join it any more (#1174).
+#[tokio::test]
+async fn ticket_that_ended_before_its_join_is_left_to_the_join() {
+    let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+    fail_owner_ticket(
+        &mut fixture,
+        ticket_id,
+        "ended",
+        FailureClass::MalformedMedia,
+    )
+    .await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let handle = state
+        .active
+        .spawn(async { std::future::pending::<DispatchOutcome>().await });
+    state.active_identities.insert(
+        handle.id(),
+        DispatchIdentity {
+            ticket_id,
+            worker_id: WorkerId(1),
+            lease_id: LeaseId(1),
+            operation: OperationKind::TranscodeVideo,
+        },
+    );
+
+    for (mode, counted) in [
+        (super::spawn::SettlementMode::Expand, false),
+        (super::spawn::SettlementMode::CountOnly, true),
+    ] {
+        let settled = executor
+            .settle_node_local_completions(&mut state, &invocation, mode)
+            .await
+            .unwrap();
+        assert_eq!(settled, counted);
+        assert_eq!(state.has_fatal_error(), counted);
+    }
+    assert_eq!(
+        state.summary.per_operation[&OperationKind::TranscodeVideo].failure_count,
+        1
+    );
+}
