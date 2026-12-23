@@ -943,6 +943,10 @@ fn evaluate_condition(
         }
         CompiledCondition::Exists(CompiledExistsCondition {
             target,
+            filter: Some(filter),
+        }) => filtered_stream_exists(*target, filter, snapshot),
+        CompiledCondition::Exists(CompiledExistsCondition {
+            target,
             filter: None,
         }) => stream_target_count(*target, snapshot).map_or(ConditionEval::Unknown, |count| {
             ConditionEval::from_bool(count > 0)
@@ -952,12 +956,29 @@ fn evaluate_condition(
                 compare_numbers(count, *op, *value)
             })
         }
-        CompiledCondition::Exists(CompiledExistsCondition {
-            target: _,
-            filter: Some(_),
-        })
-        | CompiledCondition::Predicate(CompiledPredicateCondition { .. }) => ConditionEval::Unknown,
+        CompiledCondition::Predicate(CompiledPredicateCondition { .. }) => ConditionEval::Unknown,
     }
+}
+
+/// Matched as soon as one track matches. Otherwise a track whose facts do not answer the filter
+/// makes the result unknown, because it might be the match.
+fn filtered_stream_exists(
+    target: TrackTarget,
+    filter: &TrackFilter,
+    snapshot: &MediaSnapshotInput,
+) -> ConditionEval {
+    let Ok(facts) = remux::stream_facts(snapshot) else {
+        return ConditionEval::Unknown;
+    };
+    let mut result = ConditionEval::NotMatched;
+    for fact in facts.iter().filter(|fact| fact.kind == target) {
+        match remux::evaluate_filter(filter, fact) {
+            Ok(true) => return ConditionEval::Matched,
+            Ok(false) => {}
+            Err(_) => result = ConditionEval::Unknown,
+        }
+    }
+    result
 }
 
 fn stream_target_count(target: TrackTarget, snapshot: &MediaSnapshotInput) -> Option<u64> {

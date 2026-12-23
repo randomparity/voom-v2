@@ -146,4 +146,5 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0163](0163-owner-node-removes-worker-staging-files.md) | The owner node removes a worker's staging output when its step ends | Accepted |
 | [0164](0164-video-stream-facts.md) | Policies can test facts about the video stream | Accepted |
 | [0165](0165-output-depth-and-level-are-decided-at-planning.md) | Output bit depth and codec level are decided at planning | Accepted |
+| [0166](0166-filtered-exists-and-titled-commentary.md) | Conditions can test for a matching track | Accepted |
 | [0167](0167-record-every-tool-run.md) | Every FFmpeg, FFprobe and mkvmerge run is recorded | Accepted |

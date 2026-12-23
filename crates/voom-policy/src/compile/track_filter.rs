@@ -1,4 +1,4 @@
-use crate::text::quoted_text_end;
+use crate::text::{quoted_text_end, words};
 
 use super::compiled::{ComparisonOp, TrackFilter};
 
@@ -12,13 +12,15 @@ pub(super) fn parse_track_filter(text: &str) -> Result<TrackFilter, ParseError> 
 }
 
 pub(super) fn parse_optional_filter(text: &str) -> Result<Option<TrackFilter>, ParseError> {
-    if let Some((_, filter)) = text.split_once(" where ") {
-        return parse_track_filter(filter).map(Some);
-    }
-    if text.split_ascii_whitespace().any(|word| word == "where") {
+    let (head, filter) = match text.split_once(" where ") {
+        Some((head, filter)) => (head, Some(filter)),
+        None => (text, None),
+    };
+    // A `where` not between spaces must not be skipped in favour of a later one.
+    if words(head).contains(&"where") {
         return Err(ParseError);
     }
-    Ok(None)
+    filter.map(parse_track_filter).transpose()
 }
 
 pub(super) fn parse_required_filter(text: &str) -> Result<TrackFilter, ParseError> {

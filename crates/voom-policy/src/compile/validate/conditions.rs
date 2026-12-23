@@ -1,3 +1,4 @@
+use crate::compile::track_filter::parse_optional_filter;
 use crate::text::{
     comparison_rhs, is_decimal, is_single_value, split_bool_expression, strip_outer_group, words,
 };
@@ -36,7 +37,12 @@ impl Validator<'_> {
             self.error(
                 DiagnosticCode::UnknownPhaseStatementOrOperation,
                 statement.span(),
-                "invalid condition expression",
+                if text.contains(" where ") {
+                    "invalid condition expression; a `where` filter runs to the end of the \
+                     condition, so nest `when` blocks to combine it with other conditions"
+                } else {
+                    "invalid condition expression"
+                },
             );
         }
     }
@@ -62,9 +68,21 @@ impl Validator<'_> {
 
         let tokens = words(text);
         match tokens.as_slice() {
+            ["exists", target] => {
+                self.validate_track_target(statement.span(), target);
+                is_published_stream_target(target)
+            }
+            ["exists", target, "where", ..] => {
+                self.validate_track_target(statement.span(), target);
+                let Ok(Some(filter)) = parse_optional_filter(text) else {
+                    return false;
+                };
+                self.validate_filter_languages(statement, &filter);
+                is_published_stream_target(target)
+            }
             ["exists", target, ..] => {
                 self.validate_track_target(statement.span(), target);
-                tokens.len() == 2 && is_published_stream_target(target)
+                false
             }
             ["count", target, op, value] => {
                 self.validate_track_target(statement.span(), target);

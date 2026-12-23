@@ -571,6 +571,7 @@ async fn stored_stream_plan_rejects_unpublished_condition_before_non_file_member
     let mut compiled_json = created_policy.version.compiled_json;
     compiled_json["phases"][0]["operations"][0]["condition"]["filter"] =
         serde_json::json!({"type": "commentary"});
+    compiled_json["phases"][0]["operations"][0]["condition"]["target"] = serde_json::json!("video");
     sqlx::query("DROP TRIGGER policy_versions_are_immutable")
         .execute(cp.pool_for_test())
         .await
@@ -646,6 +647,9 @@ async fn stored_policy_loader_rejects_raw_and_typed_unpublished_stream_shapes() 
     let mut typed_invalid = created.version;
     typed_invalid.compiled_json["phases"][0]["operations"][0]["condition"]["filter"] =
         serde_json::json!({"type": "commentary"});
+    deserialize_stored_compiled_policy(&typed_invalid).unwrap();
+    typed_invalid.compiled_json["phases"][0]["operations"][0]["condition"]["target"] =
+        serde_json::json!("video");
 
     let typed_error = deserialize_stored_compiled_policy(&typed_invalid).unwrap_err();
 
@@ -657,7 +661,7 @@ async fn stored_policy_loader_rejects_raw_and_typed_unpublished_stream_shapes() 
     assert!(
         typed_error
             .to_string()
-            .contains("exists target=audio filter=present")
+            .contains("exists target=video filter=present")
     );
 }
 

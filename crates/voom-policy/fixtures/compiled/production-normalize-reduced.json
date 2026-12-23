@@ -1,7 +1,7 @@
 {
   "policy_name": "production-normalize-reduced",
   "slug": "production-normalize-reduced",
-  "source_hash": "b9ea0c3302a45e5238e5c632202b6930ac0c8475b0835b1fa5c908e87cab2a07",
+  "source_hash": "2e1f66ad8f1c6132753ba5ef84cd61aa3accc8a8b27e3c76a6178bd16031fd99",
   "schema_version": 2,
   "metadata": {
     "profile": "production",
