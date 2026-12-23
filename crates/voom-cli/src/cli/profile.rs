@@ -93,9 +93,10 @@ pub struct EncoderTuningFields {
     /// Longest distance between keyframes, in seconds.
     #[arg(long)]
     pub keyframe_seconds: Option<u32>,
-    /// Highest bitrate, measured over the buffer that `--bufsize-kbps` sets.
-    #[arg(long, requires = "bufsize_kbps")]
+    /// Highest bitrate. `libx265` also needs `--bufsize-kbps`.
+    #[arg(long)]
     pub maxrate_kbps: Option<u32>,
+    /// The buffer over which `libx265` measures the highest bitrate.
     #[arg(long, requires = "maxrate_kbps")]
     pub bufsize_kbps: Option<u32>,
     #[arg(long, value_enum)]

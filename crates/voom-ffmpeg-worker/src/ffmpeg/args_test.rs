@@ -318,11 +318,15 @@ fn encoder_tuning_becomes_the_arguments_each_encoder_reads() {
 
     let mut nvenc = profile_nvenc(voom_core::VideoDecodeMode::default());
     let before = joined(&video_codec_args(&nvenc, false).unwrap());
-    nvenc.tuning = all;
+    nvenc.tuning = voom_core::EncoderTuning {
+        lookahead_frames: Some(27),
+        bufsize_kbps: None,
+        ..all
+    };
     assert_eq!(
         joined(&video_codec_args(&nvenc, false).unwrap()),
         format!(
-            "{before} -bf 3 -maxrate 8000k -bufsize 16000k -rc-lookahead 40 -spatial-aq 1 \
+            "{before} -bf 3 -maxrate 8000k -rc-lookahead 27 -spatial-aq 1 \
              -temporal-aq 0 -aq-strength 12"
         )
     );
@@ -330,10 +334,9 @@ fn encoder_tuning_becomes_the_arguments_each_encoder_reads() {
     let mut svtav1 = profile_svtav1();
     let before = joined(&video_codec_args(&svtav1, false).unwrap());
     svtav1.tuning.maxrate_kbps = Some(8_000);
-    svtav1.tuning.bufsize_kbps = Some(16_000);
     let with = joined(&video_codec_args(&svtav1, false).unwrap());
-    assert!(with.contains(" -maxrate 8000k -bufsize 16000k"), "{with}");
-    assert_eq!(with.replace(" -maxrate 8000k -bufsize 16000k", ""), before);
+    assert!(with.contains(" -maxrate 8000k"), "{with}");
+    assert_eq!(with.replace(" -maxrate 8000k", ""), before);
 
     let mut libaom = profile_libaom();
     libaom.tuning.lookahead_frames = Some(30);
@@ -379,6 +382,10 @@ fn keyframe_distance_needs_the_frame_rate_only_when_it_is_set() {
         joined(&keyframe_args(&profile, Some((24_000, 1001))).unwrap()),
         "-g 120"
     );
+    let slow = Some((1, 1));
+    assert_eq!(joined(&keyframe_args(&profile, slow).unwrap()), "-g 5");
+    profile.encoder = "hevc_nvenc".to_owned();
+    assert_eq!(joined(&keyframe_args(&profile, slow).unwrap()), "-g 6");
     let error = keyframe_args(&profile, None).unwrap_err();
     assert!(error.to_string().contains("frame rate"), "{error}");
 }

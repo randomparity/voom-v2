@@ -3453,7 +3453,7 @@ async fn every_offered_software_tuning_changes_the_encoded_video() {
         .unwrap();
     assert!(status.success(), "fixture generation failed");
 
-    let settings: [(&str, &[(&str, &str)]); 6] = [
+    let settings: [(&str, &[(&str, &str)]); 8] = [
         ("lookahead", &[("lookahead_frames", "48")]),
         ("b-frames", &[("b_frames", "1")]),
         ("keyframes", &[("keyframe_seconds", "1")]),
@@ -3461,6 +3461,11 @@ async fn every_offered_software_tuning_changes_the_encoded_video() {
             "maxrate",
             &[("maxrate_kbps", "200"), ("bufsize_kbps", "200")],
         ),
+        (
+            "bufsize",
+            &[("maxrate_kbps", "200"), ("bufsize_kbps", "2000")],
+        ),
+        ("maxrate-only", &[("maxrate_kbps", "200")]),
         ("aq-off", &[("adaptive_quantization", "off")]),
         (
             "aq-strength",
@@ -3485,7 +3490,7 @@ async fn every_offered_software_tuning_changes_the_encoded_video() {
         profile.target_codec = codec.to_owned();
         profile.crf = Some(crf);
         profile.preset = Some(preset.to_owned());
-        let mut plain = None;
+        let mut seen = Vec::new();
         for (name, settings) in [("plain", &[][..])].into_iter().chain(settings) {
             let settings: std::collections::BTreeMap<_, _> = settings.iter().copied().collect();
             profile.tuning = voom_core::EncoderTuning::from_text(|key| {
@@ -3495,7 +3500,7 @@ async fn every_offered_software_tuning_changes_the_encoded_video() {
             let descriptor = voom_core::encoder_descriptor(encoder).unwrap();
             if profile
                 .tuning
-                .validate(descriptor, Some(preset), None)
+                .validate(descriptor, Some(preset), None, None)
                 .is_err()
             {
                 continue;
@@ -3512,10 +3517,8 @@ async fn every_offered_software_tuning_changes_the_encoded_video() {
                     assert!(pair[1] - pair[0] <= 24, "{encoder}: {keyframes:?}");
                 }
             }
-            match &plain {
-                None => plain = Some(hash),
-                Some(plain) => assert_ne!(plain, &hash, "{encoder} ignores {name}"),
-            }
+            assert!(!seen.contains(&hash), "{encoder} ignores {name}");
+            seen.push(hash);
         }
     }
 }

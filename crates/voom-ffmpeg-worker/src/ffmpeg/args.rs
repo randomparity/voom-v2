@@ -235,6 +235,13 @@ pub fn keyframe_args(
                 "keyframe_seconds needs the frame rate, which the input does not state".to_owned(),
             )
         })?;
+    // NVENC stops when the distance is not longer than its B-frames, at most five in a row. Only
+    // sources of a few frames per second come this low.
+    let frames = if profile.encoder == "hevc_nvenc" {
+        frames.max(6)
+    } else {
+        frames
+    };
     let mut args = Vec::new();
     push_option(&mut args, "-g", &frames);
     Ok(args)

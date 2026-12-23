@@ -692,12 +692,14 @@ impl Validator<'_> {
         tune: Option<&str>,
     ) {
         let preset = self.inline_optional_str(span, by_key, "preset");
+        let codec_level = self.inline_optional_str(span, by_key, "codec_level");
         let values: BTreeMap<_, _> = voom_core::EncoderTuning::KEYS
             .into_iter()
             .filter_map(|key| Some((key, self.inline_optional_str(span, by_key, key)?)))
             .collect();
-        let checked = voom_core::EncoderTuning::from_text(|key| values.get(key).cloned())
-            .and_then(|tuning| tuning.validate(descriptor, preset.as_deref(), tune));
+        let checked = voom_core::EncoderTuning::from_text(|key| values.get(key).cloned()).and_then(
+            |tuning| tuning.validate(descriptor, preset.as_deref(), tune, codec_level.as_deref()),
+        );
         if let Err(message) = checked {
             self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
         }

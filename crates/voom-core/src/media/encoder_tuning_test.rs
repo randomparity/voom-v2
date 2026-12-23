@@ -16,15 +16,15 @@ fn check(
     tune: Option<&str>,
     settings: &[(&str, &str)],
 ) -> Result<(), String> {
-    tuning(settings)?.validate(encoder_descriptor(encoder).unwrap(), preset, tune)
+    tuning(settings)?.validate(encoder_descriptor(encoder).unwrap(), preset, tune, None)
 }
 
 /// The table of ADR 0170.
 #[test]
 fn every_encoder_takes_exactly_the_settings_it_was_tested_with() {
-    let settings: [(Settings, &[&str]); 9] = [
+    let settings: [(Settings, &[&str]); 10] = [
         (
-            &[("lookahead_frames", "40")],
+            &[("lookahead_frames", "27")],
             &["libx265", "libaom-av1", "hevc_nvenc"],
         ),
         (&[("b_frames", "3")], &["libx265", "hevc_nvenc"]),
@@ -34,8 +34,9 @@ fn every_encoder_takes_exactly_the_settings_it_was_tested_with() {
         ),
         (
             &[("maxrate_kbps", "8000"), ("bufsize_kbps", "16000")],
-            &["libx265", "libsvtav1", "hevc_nvenc"],
+            &["libx265"],
         ),
+        (&[("maxrate_kbps", "8000")], &["libsvtav1", "hevc_nvenc"]),
         (
             &[("adaptive_quantization", "off")],
             &["libx265", "hevc_nvenc"],
@@ -90,8 +91,8 @@ fn values_outside_the_tested_range_are_refused() {
         ),
         (
             "hevc_nvenc",
-            &[("lookahead_frames", "51")],
-            "between 10 and 50",
+            &[("lookahead_frames", "28")],
+            "between 10 and 27",
         ),
         (
             "libaom-av1",
@@ -105,16 +106,16 @@ fn values_outside_the_tested_range_are_refused() {
         ("libx265", &[("bufsize_kbps", "8000")], "set together"),
         (
             "libsvtav1",
-            &[("maxrate_kbps", "100001"), ("bufsize_kbps", "100001")],
+            &[("maxrate_kbps", "100001")],
             "between 100 and 100000",
         ),
         (
-            "libsvtav1",
+            "libx265",
             &[("maxrate_kbps", "1000"), ("bufsize_kbps", "10001")],
             "ten times maxrate_kbps",
         ),
         (
-            "libsvtav1",
+            "libx265",
             &[("maxrate_kbps", "1001"), ("bufsize_kbps", "500")],
             "half of maxrate_kbps",
         ),
@@ -153,7 +154,7 @@ fn values_outside_the_tested_range_are_refused() {
 }
 
 #[test]
-fn x265_needs_a_longer_lookahead_than_b_frames() {
+fn x265_frame_settings_that_stop_or_do_nothing_are_refused() {
     let lookahead = ("lookahead_frames", "10");
     for (preset, tune, settings, allowed) in [
         ("ultrafast", None, &[("b_frames", "4")][..], true),
@@ -166,8 +167,18 @@ fn x265_needs_a_longer_lookahead_than_b_frames() {
             "medium",
             Some("zerolatency"),
             &[("b_frames", "8"), lookahead],
+            false,
+        ),
+        ("medium", Some("zerolatency"), &[lookahead], false),
+        (
+            "medium",
+            Some("zerolatency"),
+            &[lookahead, ("maxrate_kbps", "500"), ("bufsize_kbps", "500")],
             true,
         ),
+        ("fast", Some("grain"), &[lookahead], false),
+        ("medium", Some("grain"), &[lookahead], true),
+        ("fast", Some("animation"), &[lookahead], true),
     ] {
         let result = check("libx265", Some(preset), tune, settings);
         assert_eq!(result.is_ok(), allowed, "{preset} {tune:?} {settings:?}");
@@ -176,7 +187,7 @@ fn x265_needs_a_longer_lookahead_than_b_frames() {
 
 #[test]
 fn nvenc_tunes_that_decide_for_themselves_refuse_the_setting() {
-    let maxrate = [("maxrate_kbps", "8000"), ("bufsize_kbps", "8000")];
+    let maxrate = [("maxrate_kbps", "8000")];
     for (tune, settings, allowed) in [
         ("uhq", &[("lookahead_frames", "20")][..], false),
         ("uhq", &[("b_frames", "4")], false),
@@ -191,6 +202,36 @@ fn nvenc_tunes_that_decide_for_themselves_refuse_the_setting() {
     ] {
         let result = check("hevc_nvenc", Some("p5"), Some(tune), settings);
         assert_eq!(result.is_ok(), allowed, "{tune} {settings:?}: {result:?}");
+    }
+}
+
+#[test]
+fn a_ceiling_above_the_codec_level_is_refused() {
+    for (encoder, level, maxrate, bufsize, allowed) in [
+        ("hevc_nvenc", "4.0", "12000", None, true),
+        ("hevc_nvenc", "4.0", "12001", None, false),
+        ("hevc_nvenc", "6.2", "100000", None, true),
+        // libx265 uses the High tier, which NVENC does not.
+        ("libx265", "4.0", "30000", Some("30000"), true),
+        ("libx265", "4.0", "30001", Some("30000"), false),
+        ("libx265", "4.0", "12000", Some("30001"), false),
+        ("libsvtav1", "4.0", "100000", None, true),
+    ] {
+        let settings: Vec<_> = [("maxrate_kbps", maxrate)]
+            .into_iter()
+            .chain(bufsize.map(|bufsize| ("bufsize_kbps", bufsize)))
+            .collect();
+        let descriptor = encoder_descriptor(encoder).unwrap();
+        let tuning = tuning(&settings).unwrap();
+        let result = tuning.validate(descriptor, None, None, Some(level));
+        assert_eq!(result.is_ok(), allowed, "{encoder} {level} {result:?}");
+        assert_eq!(tuning.validate(descriptor, None, None, None), Ok(()));
+    }
+    // Every level that either encoder offers has a limit.
+    for encoder in ["libx265", "hevc_nvenc"] {
+        for level in encoder_descriptor(encoder).unwrap().codec_levels {
+            assert!(hevc_level_kbps(level).is_some(), "{encoder} {level}");
+        }
     }
 }
 

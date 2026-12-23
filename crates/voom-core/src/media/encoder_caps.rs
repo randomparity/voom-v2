@@ -119,6 +119,7 @@ const X265: EncoderDescriptor = EncoderDescriptor {
         b_frames: Some(8),
         keyframe_seconds: true,
         maxrate: true,
+        bufsize: true,
         adaptive_quantization: &[AdaptiveQuantization::Off, AdaptiveQuantization::Spatial],
     },
 };
@@ -193,11 +194,13 @@ const HEVC_NVENC: EncoderDescriptor = EncoderDescriptor {
     requires_bitrate_zero: true,
     writes_requested_level: true,
     tuning: TuningSupport {
-        // FFmpeg cuts a longer lookahead without failing.
-        lookahead_frames: Some((10, 50)),
+        // NVENC looks at most 31 frames minus the B-frames ahead and ignores the rest.
+        lookahead_frames: Some((10, 27)),
         b_frames: Some(4),
         keyframe_seconds: true,
         maxrate: true,
+        // With a constant quality NVENC ignores the buffer.
+        bufsize: false,
         adaptive_quantization: &[
             AdaptiveQuantization::Off,
             AdaptiveQuantization::Spatial,

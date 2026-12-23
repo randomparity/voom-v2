@@ -529,23 +529,26 @@ transcode video to hevc {
 
 | Setting | Meaning | Encoders |
 |---|---|---|
-| `lookahead_frames` | How many frames the encoder looks ahead. More is slower. | `libx265` 10–250, `hevc_nvenc` 10–50, `libaom-av1` 10–48 |
+| `lookahead_frames` | How many frames the encoder looks ahead. More is slower. | `libx265` 10–250, `hevc_nvenc` 10–27, `libaom-av1` 10–48 |
 | `b_frames` | Most B-frames in a row. | `libx265` 0–8, `hevc_nvenc` 0–4 |
 | `keyframe_seconds` | Longest distance between keyframes, 1–60. Shorter makes seeking faster and files larger. | `libx265`, `libsvtav1`, `libaom-av1`, `hevc_nvenc` |
-| `maxrate_kbps`, `bufsize_kbps` | Ceiling of the bit rate, 100–100000, and the buffer over which it is measured, half to ten times the ceiling. Always set both. | `libx265`, `libsvtav1`, `hevc_nvenc` |
+| `maxrate_kbps` | Ceiling of the average bit rate, 100–100000. | `libx265`, `libsvtav1`, `hevc_nvenc` |
+| `bufsize_kbps` | The buffer over which the ceiling is measured, half to ten times the ceiling. Always set it together with `maxrate_kbps`. | `libx265` only; the others choose the buffer themselves |
 | `adaptive_quantization` | Moves bits to where the eye notices them: `off`, `spatial` (within a picture), `temporal` (between pictures) or `both`. | `hevc_nvenc` all, `libx265` only `off` and `spatial` |
 | `adaptive_quantization_strength` | 1–15; 8 is the encoder's default. Needs `spatial` or `both`. | `libx265`, `hevc_nvenc` |
 
 - A setting that the encoder does not have, or a value outside its limits, is refused when the policy
   is uploaded. VAAPI and VideoToolbox have none of these settings yet.
-- With `libx265` and the preset `ultrafast` or tune `zerolatency`, set `lookahead_frames` too when
-  `b_frames` is refused.
+- With `libx265` and the preset `ultrafast`, five or more `b_frames` also need `lookahead_frames`. Tune
+  `zerolatency` takes no `b_frames`, and it takes `lookahead_frames` only with a ceiling. So does tune
+  `grain` with a preset faster than `medium`.
 - On `hevc_nvenc`, tune `uhq` chooses lookahead, B-frames and adaptive quantization itself, and tune
   `lossless` has no ceiling and no adaptive quantization.
 - `keyframe_seconds` needs the frame rate. A file whose scan found none is blocked.
-- The ceiling is an average over the buffer, so single seconds can be higher. `hevc_nvenc` can go two to
+- The ceiling is an average, so single seconds can be higher. `hevc_nvenc` can go two to
   three times above it in the first second of a file.
-- With `codec_level`, `libx265` lowers a ceiling that is above the limit of that level.
+- With `codec_level`, a ceiling or buffer above the limit of that level is refused. For level 4.0 that
+  is 30000 on `libx265` and 12000 on `hevc_nvenc`.
 - A new setting does not convert files again that already count as done.
 
 See [ADR 0170](../adr/0170-encoder-settings-with-one-meaning.md).

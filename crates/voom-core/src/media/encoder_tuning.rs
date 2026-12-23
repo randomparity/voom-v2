@@ -58,7 +58,7 @@ impl AdaptiveQuantization {
     }
 }
 
-/// What one encoder supports. Every entry passed a real encode before it was added.
+/// What one encoder supports. Every entry changed the video and passed a real encode before it was added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TuningSupport {
     /// Smallest and largest `lookahead_frames`.
@@ -67,6 +67,8 @@ pub struct TuningSupport {
     pub b_frames: Option<u32>,
     pub keyframe_seconds: bool,
     pub maxrate: bool,
+    /// Whether `bufsize_kbps` changes anything. If so, it is needed with `maxrate_kbps`.
+    pub bufsize: bool,
     pub adaptive_quantization: &'static [AdaptiveQuantization],
 }
 
@@ -76,6 +78,7 @@ impl TuningSupport {
         b_frames: None,
         keyframe_seconds: false,
         maxrate: false,
+        bufsize: false,
         adaptive_quantization: &[],
     };
 }
@@ -188,6 +191,7 @@ impl EncoderTuning {
         descriptor: &EncoderDescriptor,
         preset: Option<&str>,
         tune: Option<&str>,
+        codec_level: Option<&str>,
     ) -> Result<(), String> {
         let encoder = descriptor.encoder;
         let support = &descriptor.tuning;
@@ -212,8 +216,14 @@ impl EncoderTuning {
         self.validate_maxrate(descriptor)?;
         self.validate_adaptive_quantization(descriptor)?;
         match encoder {
-            "libx265" => self.validate_x265_frames(preset, tune),
-            "hevc_nvenc" => self.validate_nvenc_tune(tune),
+            "libx265" => {
+                self.validate_level(codec_level, |(_, high_tier)| high_tier)?;
+                self.validate_x265_frames(preset, tune)
+            }
+            "hevc_nvenc" => {
+                self.validate_level(codec_level, |(main_tier, _)| main_tier)?;
+                self.validate_nvenc_tune(tune)
+            }
             _ => Ok(()),
         }
     }
@@ -227,9 +237,13 @@ impl EncoderTuning {
             limits,
         )?;
         match (self.maxrate_kbps, self.bufsize_kbps) {
+            (_, Some(_)) if !descriptor.tuning.bufsize => Err(format!(
+                "bufsize_kbps is not supported by `{}`, which chooses the buffer itself",
+                descriptor.encoder
+            )),
+            (Some(_), None) if !descriptor.tuning.bufsize => Ok(()),
             (None, None) => Ok(()),
             (Some(maxrate), Some(bufsize)) => {
-                // SVT-AV1 refuses a buffer above ten seconds and one that is nearly empty.
                 if bufsize < maxrate.div_ceil(2) || bufsize > maxrate * 10 {
                     return Err(format!(
                         "bufsize_kbps `{bufsize}` must be between half of maxrate_kbps and ten \
@@ -272,27 +286,60 @@ impl EncoderTuning {
         )
     }
 
-    /// libx265 stops when it does not look further ahead than it may place B-frames. The smallest
-    /// `lookahead_frames` is above the largest `b_frames`, so only the defaults matter here.
-    fn validate_x265_frames(&self, preset: Option<&str>, tune: Option<&str>) -> Result<(), String> {
-        let default_lookahead = match (tune, preset) {
-            (Some("zerolatency"), _) => 0,
-            (_, Some("ultrafast")) => 5,
-            _ => return Ok(()),
+    /// Above the limit of the level libx265 lowers the value and NVENC stops.
+    fn validate_level(
+        &self,
+        codec_level: Option<&str>,
+        tier: impl Fn((u32, u32)) -> u32,
+    ) -> Result<(), String> {
+        let Some((level, limits)) =
+            codec_level.and_then(|level| Some((level, hevc_level_kbps(level)?)))
+        else {
+            return Ok(());
         };
-        match self.b_frames {
-            Some(b_frames)
-                if self.lookahead_frames.is_none()
-                    && b_frames > 0
-                    && b_frames >= default_lookahead =>
-            {
-                Err(format!(
-                    "b_frames `{b_frames}` needs lookahead_frames with this preset or tune, which \
-                     looks only {default_lookahead} frames ahead"
-                ))
+        let most = tier(limits);
+        for (key, value) in [
+            ("maxrate_kbps", self.maxrate_kbps),
+            ("bufsize_kbps", self.bufsize_kbps),
+        ] {
+            if let Some(value) = value.filter(|value| *value > most) {
+                return Err(format!(
+                    "{key} `{value}` is above {most}, the limit of codec_level `{level}`"
+                ));
             }
-            _ => Ok(()),
         }
+        Ok(())
+    }
+
+    /// Refuses frame settings that libx265 stops on or ignores.
+    fn validate_x265_frames(&self, preset: Option<&str>, tune: Option<&str>) -> Result<(), String> {
+        let b_frames = self.b_frames.unwrap_or(0);
+        if tune == Some("zerolatency") && b_frames > 0 {
+            return Err("b_frames cannot be combined with tune `zerolatency`".to_owned());
+        }
+        // It stops when it does not look further ahead than it may place B-frames.
+        if preset == Some("ultrafast") && b_frames >= 5 && self.lookahead_frames.is_none() {
+            return Err(format!(
+                "b_frames `{b_frames}` needs lookahead_frames with preset `ultrafast`, which looks \
+                 only 5 frames ahead"
+            ));
+        }
+        // These turn off everything that uses the lookahead, except the bit-rate ceiling.
+        let ignores_lookahead = match tune {
+            Some("zerolatency") => true,
+            Some("grain") => preset.is_some_and(|preset| {
+                ["ultrafast", "superfast", "veryfast", "faster", "fast"].contains(&preset)
+            }),
+            _ => false,
+        };
+        if ignores_lookahead && self.lookahead_frames.is_some() && self.maxrate_kbps.is_none() {
+            return Err(format!(
+                "lookahead_frames has no effect with tune `{}` and this preset unless maxrate_kbps \
+                 is set",
+                tune.unwrap_or_default()
+            ));
+        }
+        Ok(())
     }
 
     fn validate_nvenc_tune(&self, tune: Option<&str>) -> Result<(), String> {
@@ -326,6 +373,22 @@ impl EncoderTuning {
             None => Ok(()),
         }
     }
+}
+
+/// Highest bit rate, and the equal highest buffer, of an HEVC level in the Main and the High tier.
+fn hevc_level_kbps(level: &str) -> Option<(u32, u32)> {
+    Some(match level {
+        "3.0" => (6_000, 6_000),
+        "3.1" => (10_000, 10_000),
+        "4.0" => (12_000, 30_000),
+        "4.1" => (20_000, 50_000),
+        "5.0" => (25_000, 100_000),
+        "5.1" => (40_000, 160_000),
+        "5.2" | "6.0" => (60_000, 240_000),
+        "6.1" => (120_000, 480_000),
+        "6.2" => (240_000, 800_000),
+        _ => return None,
+    })
 }
 
 fn check_range(

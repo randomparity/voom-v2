@@ -80,6 +80,7 @@ pub fn validate_profile_against_descriptor(profile: &TranscodeVideoProfile) -> R
         descriptor,
         profile.preset.as_deref(),
         profile.tune.as_deref(),
+        profile.codec_level.as_deref(),
     )?;
     if let Some(tune) = &profile.tune
         && !descriptor.accepts_tune(tune)

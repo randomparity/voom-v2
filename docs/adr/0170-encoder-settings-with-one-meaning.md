@@ -21,24 +21,31 @@ policies, because VOOM cannot check them.
 
    | | `libx265` | `libsvtav1` | `hevc_nvenc` | `libaom-av1` | VAAPI, VideoToolbox |
    |---|---|---|---|---|---|
-   | `lookahead_frames` | 10–250 | – | 10–50 | 10–48 | – |
+   | `lookahead_frames` | 10–250 | – | 10–27 | 10–48 | – |
    | `b_frames` | 0–8 | – | 0–4 | – | – |
    | `keyframe_seconds` | 1–60 | 1–60 | 1–60 | 1–60 | – |
-   | `maxrate_kbps`, `bufsize_kbps` | yes | yes | yes | – | – |
+   | `maxrate_kbps` | 100–100,000 | 100–100,000 | 100–100,000 | – | – |
+   | `bufsize_kbps` | with the ceiling | – | – | – | – |
    | `adaptive_quantization` | off, spatial | – | all | – | – |
 
 3. Anything else is refused when the policy is uploaded or the profile is stored. So are
    combinations that the encoder refuses or silently ignores:
-   - `maxrate_kbps` without `bufsize_kbps`, and the reverse. The ceiling is 100 to 100,000, and the
-     buffer half to ten times the ceiling;
-   - `b_frames` with the `libx265` preset `ultrafast` or tune `zerolatency` when the default
-     lookahead is not longer than the B-frames, unless `lookahead_frames` is set too;
+   - on `libx265`, only one of `maxrate_kbps` and `bufsize_kbps`. The buffer is half to ten times the
+     ceiling;
+   - a ceiling or buffer above the limit of `codec_level`, in the High tier for `libx265` and the
+     Main tier for NVENC;
+   - five or more `b_frames` with the `libx265` preset `ultrafast`, unless `lookahead_frames` is set;
+   - `b_frames` with the `libx265` tune `zerolatency`;
+   - `lookahead_frames` with the `libx265` tune `zerolatency`, or tune `grain` and a preset faster than
+     `medium`, unless there is a ceiling. Nothing else uses the lookahead there;
    - lookahead, B-frames and adaptive quantization with the NVENC tune `uhq`;
    - a ceiling and adaptive quantization other than `off` with the NVENC tune `lossless`.
 4. Adaptive quantization strength is 1 to 15 on every encoder, and 8 is the encoder's own default.
    For `libx265` it is divided by 8, for NVENC it is passed on as it is.
 5. `keyframe_seconds` becomes a number of frames with the frame rate that the worker's FFprobe
-   reports. The planner blocks a file whose scan found no frame rate.
+   reports. The planner blocks a file whose scan found no frame rate. On NVENC the distance is at
+   least 6 frames, because it must be longer than the run of B-frames. That matters only below 6
+   frames per second.
 6. An absent setting leaves the choice to the encoder. It does not change the command or the ID of
    an inline profile, so existing profiles stay as they are.
 
@@ -51,9 +58,9 @@ policies, because VOOM cannot check them.
   a file with a changing frame rate the distance in seconds varies.
 - The same strength number gives a similar, not an equal, effect on `libx265` and NVENC.
 - `temporal` on NVENC changes only some content.
-- A `maxrate_kbps` above the limit of the chosen `codec_level` is lowered by `libx265`, which only
-  prints a warning.
-- The ceiling holds over the buffer, not in every second. NVENC goes above it at the start of a file:
+- A longer lookahead on NVENC often gives the same file as a shorter one. How much of it the encoder
+  uses depends on the content and the picture size.
+- The ceiling is an average, not a limit for every second. NVENC goes above it at the start of a file:
   hard test content reached two to three times the ceiling in the first second and kept to it on
   average after about five.
 - A setting does not make a finished file count as unfinished.
@@ -66,7 +73,10 @@ policies, because VOOM cannot check them.
   file as the default, and fewer nearly doubled its size.
 - **`keyframe_seconds` for VAAPI and VideoToolbox.** judgment: the design listed it, but no such
   hardware was available, and nothing is offered untested.
-- **`maxrate_kbps` alone.** judgment: encoders choose very different buffers, so the same ceiling
-  would mean different things.
+- **`bufsize_kbps` on every encoder with a ceiling.** verified: the design listed it, but with FFmpeg
+  8.1.3 buffers from half to ten times the ceiling gave the same file on SVT-AV1 3.1.2, and on NVENC
+  with the constant quality that VOOM always sets.
+- **A `lookahead_frames` above 27 on NVENC.** verified: the NVIDIA header `nvEncodeAPI.h` gives the
+  range as 0 to 31 minus the number of B-frames, and FFmpeg accepts more without an error.
 - **The scales of the encoders for strength.** judgment: the same number would be weak on one encoder
   and very strong on another.
