@@ -36,8 +36,9 @@ policies, because VOOM cannot check them.
      Main tier for NVENC;
    - five or more `b_frames` with the `libx265` preset `ultrafast`, unless `lookahead_frames` is set;
    - `b_frames` with the `libx265` tune `zerolatency`;
-   - `lookahead_frames` with the `libx265` tune `zerolatency`, or tune `grain` and a preset faster than
-     `medium`, unless there is a ceiling. Nothing else uses the lookahead there;
+   - `lookahead_frames` with the `libx265` tune `zerolatency`, or tune `grain` and either a preset
+     faster than `medium` or no B-frames, unless there is a ceiling. Little or nothing else uses the
+     lookahead there;
    - lookahead, B-frames and adaptive quantization with the NVENC tune `uhq`;
    - a ceiling and adaptive quantization other than `off` with the NVENC tune `lossless`.
 4. Adaptive quantization strength is 1 to 15 on every encoder, and 8 is the encoder's own default.

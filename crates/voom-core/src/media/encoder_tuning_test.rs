@@ -178,6 +178,13 @@ fn x265_frame_settings_that_stop_or_do_nothing_are_refused() {
         ),
         ("fast", Some("grain"), &[lookahead], false),
         ("medium", Some("grain"), &[lookahead], true),
+        (
+            "medium",
+            Some("grain"),
+            &[lookahead, ("b_frames", "0")],
+            false,
+        ),
+        ("medium", None, &[lookahead, ("b_frames", "0")], true),
         ("fast", Some("animation"), &[lookahead], true),
     ] {
         let result = check("libx265", Some(preset), tune, settings);

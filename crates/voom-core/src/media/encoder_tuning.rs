@@ -324,18 +324,22 @@ impl EncoderTuning {
                  only 5 frames ahead"
             ));
         }
-        // These turn off everything that uses the lookahead, except the bit-rate ceiling.
+        // These turn off what uses the lookahead, except the bit-rate ceiling: `grain` leaves only
+        // the placement of B-frames, which the presets from `medium` on decide with it.
         let ignores_lookahead = match tune {
             Some("zerolatency") => true,
-            Some("grain") => preset.is_some_and(|preset| {
-                ["ultrafast", "superfast", "veryfast", "faster", "fast"].contains(&preset)
-            }),
+            Some("grain") => {
+                self.b_frames == Some(0)
+                    || preset.is_some_and(|preset| {
+                        ["ultrafast", "superfast", "veryfast", "faster", "fast"].contains(&preset)
+                    })
+            }
             _ => false,
         };
         if ignores_lookahead && self.lookahead_frames.is_some() && self.maxrate_kbps.is_none() {
             return Err(format!(
-                "lookahead_frames has no effect with tune `{}` and this preset unless maxrate_kbps \
-                 is set",
+                "lookahead_frames has little or no effect with tune `{}` and these settings unless \
+                 maxrate_kbps is set",
                 tune.unwrap_or_default()
             ));
         }

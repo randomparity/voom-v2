@@ -541,7 +541,7 @@ transcode video to hevc {
   is uploaded. VAAPI and VideoToolbox have none of these settings yet.
 - With `libx265` and the preset `ultrafast`, five or more `b_frames` also need `lookahead_frames`. Tune
   `zerolatency` takes no `b_frames`, and it takes `lookahead_frames` only with a ceiling. So does tune
-  `grain` with a preset faster than `medium`.
+  `grain` with a preset faster than `medium` or with `b_frames: 0`.
 - On `hevc_nvenc`, tune `uhq` chooses lookahead, B-frames and adaptive quantization itself, and tune
   `lossless` has no ceiling and no adaptive quantization.
 - `keyframe_seconds` needs the frame rate. A file whose scan found none is blocked.
