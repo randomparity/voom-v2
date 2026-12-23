@@ -9,7 +9,8 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use voom_worker_protocol::{
-    ClientHandle, HttpClient, HttpServer, NdjsonOutcome, ServerHandle, WorkerCredentials,
+    ClientHandle, HttpClient, HttpServer, NdjsonOutcome, ServerHandle, ToolRunReport,
+    WorkerCredentials,
 };
 
 // The pending future is injected at the file-work boundary: this verifies real HTTP
@@ -127,6 +128,7 @@ fn held_operation_handler(
                 req.lease_id,
                 OffsetDateTime::now_utc(),
                 req.progress_idle_deadline_ms,
+                voom_worker_protocol::ToolRunRecorder::channel().1,
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     release.notified().await;
@@ -308,10 +310,20 @@ async fn normalization_classification_survives_http_terminal_frames() {
             .dispatch(&credentials, "normalization", req)
             .await
             .unwrap();
+        let mut runs = Vec::new();
         loop {
             match dispatch.frames.next_frame().await.unwrap() {
+                NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }) => runs.push(report),
                 NdjsonOutcome::Frame(_) => {}
                 NdjsonOutcome::Terminated(ProgressFrame::Error { class, code, .. }) => {
+                    let [ToolRunReport::Started(start), ToolRunReport::Ended(end)] = &runs[..]
+                    else {
+                        panic!("one probe is one run, reported before the error: {runs:?}")
+                    };
+                    assert_eq!(start.run_id, end.run_id);
+                    assert_eq!(start.args.last().unwrap(), &media.display().to_string());
+                    assert_eq!(start.tool_version.as_deref(), Some("handler-test"));
+                    assert_eq!(end.exit_code, Some(0));
                     assert_eq!(class, expected, "{raw}");
                     assert_eq!(code, expected.into_error_code(), "{raw}");
                     break;
@@ -341,6 +353,7 @@ async fn the_probe_ends_when_its_caller_goes_away() {
         voom_core::LeaseId(1),
         OffsetDateTime::UNIX_EPOCH,
         60_000,
+        voom_worker_protocol::ToolRunRecorder::channel().1,
         async move {
             let _guard = guard;
             std::future::pending().await

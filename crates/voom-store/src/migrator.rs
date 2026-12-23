@@ -80,6 +80,10 @@ const MIGRATION_0048_SQL: &str = include_str!("../../../migrations/0048_drop_com
 const MIGRATION_0050_SQL: &str =
     include_str!("../../../migrations/0050_fk_delete_target_indexes.sql");
 
+/// Migration 0051 (physical version 13): records of the media tools workers
+/// ran (issue #1246, ADR 0167). Additive; see the file header.
+const MIGRATION_0051_SQL: &str = include_str!("../../../migrations/0051_tool_runs.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -177,6 +181,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("fk_delete_target_indexes"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0050_SQL),
+            false,
+        ),
+        Migration::new(
+            13,
+            Cow::Borrowed("tool_runs"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0051_SQL),
             false,
         ),
     ]),

@@ -7,11 +7,14 @@ use std::{
     time::Duration,
 };
 
+use voom_worker_protocol::{MediaTool, ToolRunPurpose, ToolRunRecorder, startup_recorder};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MkvmergeConfig {
     pub command: PathBuf,
     pub provider_version: String,
     pub timeout: Duration,
+    pub(crate) tool_runs: ToolRunRecorder,
 }
 
 impl MkvmergeConfig {
@@ -21,6 +24,7 @@ impl MkvmergeConfig {
             command,
             provider_version,
             timeout,
+            tool_runs: ToolRunRecorder::default(),
         }
     }
 
@@ -30,6 +34,7 @@ impl MkvmergeConfig {
             command: PathBuf::from("mkvmerge"),
             provider_version: "mkvmerge v80.0 ('Roundabout') 64-bit".to_owned(),
             timeout: Duration::from_secs(5),
+            tool_runs: ToolRunRecorder::default(),
         }
     }
 }
@@ -192,6 +197,18 @@ fn command_text(
 }
 
 fn command_output(command: &mut Command) -> io::Result<Output> {
+    let run = startup_recorder().start(
+        command,
+        ToolRunPurpose::StartupCheck,
+        MediaTool::Mkvmerge,
+        None,
+    )?;
+    let output = output_with_retry(command);
+    run.output(&output);
+    output
+}
+
+fn output_with_retry(command: &mut Command) -> io::Result<Output> {
     let mut attempts_remaining = 3;
     loop {
         attempts_remaining -= 1;

@@ -172,6 +172,11 @@ impl ApiFixture {
                     "class": FailureClass::WorkerTimeout
                 }),
             ),
+            (
+                "/v1/execution/tool-runs".to_owned(),
+                "execution.tool_runs",
+                json!({"node_id": fixture.node_id.0, "runs": []}),
+            ),
         ])
     }
 
@@ -564,6 +569,11 @@ async fn unconfigured_execution_routes_reject_invalid_bearer_syntax() {
                 "class": FailureClass::WorkerTimeout
             }),
         ),
+        (
+            "/v1/execution/tool-runs",
+            "execution.tool_runs",
+            json!({"node_id": 1, "runs": []}),
+        ),
     ];
     let authorization_cases = [
         ("missing", None),
@@ -768,11 +778,46 @@ async fn execution_routes_reject_unknown_body_fields() {
                 "unknown": true
             }),
         ),
+        (
+            "/v1/execution/tool-runs".to_owned(),
+            "tool-runs-unknown-body",
+            "execution.tool_runs",
+            json!({"node_id": fixture.node_id.0, "runs": [], "unknown": true}),
+        ),
     ];
 
     for (path, key, command, body) in cases {
         let response = fixture.post_json(&path, key, body).await;
         assert_bad_args_envelope(response, command).await;
+    }
+}
+
+#[tokio::test]
+async fn tool_runs_route_stores_reports_once_and_returns_only_their_count() {
+    let fixture = api_fixture().await;
+    let body = json!({
+        "node_id": fixture.node_id.0,
+        "runs": [{
+            "worker_id": fixture.worker_id.0,
+            "report": {
+                "event": "started",
+                "run_id": "startup",
+                "purpose": "startup_check",
+                "tool": "ffmpeg",
+                "program": "/opt/ffmpeg",
+                "args": ["-version"],
+                "started_at": "1970-01-01T00:00:00Z"
+            }
+        }]
+    });
+
+    for (key, recorded) in [("first", 1), ("again", 0)] {
+        let response = fixture
+            .post_json_with_token("/v1/execution/tool-runs", key, &fixture.token, body.clone())
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer = response_json(response).await;
+        assert_eq!(answer["data"], json!({"recorded": recorded}));
     }
 }
 

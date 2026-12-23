@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::path::Path;
 use tokio::process::Command;
-use voom_worker_protocol::{ExtractAudioRequest, TranscodeAudioRequest};
+use voom_worker_protocol::{ExtractAudioRequest, ToolRunPurpose, TranscodeAudioRequest};
 
 use super::audio_args::{
     append_audio_encoding, append_audio_metadata, audio_container_format, audio_encoder,
@@ -69,7 +69,7 @@ pub async fn run_ffmpeg_transcode_audio(
         .arg(output)
         .kill_on_drop(true);
 
-    run_ffmpeg_command(config, command).await?;
+    run_ffmpeg_command(config, command, ToolRunPurpose::Encode).await?;
     let probe = probe_audio_output(
         config,
         output,
@@ -178,7 +178,7 @@ async fn run_ffmpeg_synthesize_audio(
         .arg(output)
         .kill_on_drop(true);
 
-    run_ffmpeg_command(config, command).await?;
+    run_ffmpeg_command(config, command, ToolRunPurpose::Encode).await?;
     let probe = probe_audio_output(
         config,
         output,
@@ -598,7 +598,7 @@ pub async fn run_ffmpeg_extract_audio(
         .arg(output)
         .kill_on_drop(true);
 
-    run_ffmpeg_command(config, command).await?;
+    run_ffmpeg_command(config, command, ToolRunPurpose::Encode).await?;
     let probe = probe_audio_output(
         config,
         output,

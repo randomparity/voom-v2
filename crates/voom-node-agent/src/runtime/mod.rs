@@ -22,6 +22,7 @@ use crate::client::{
 };
 use crate::commit::{CommitCoordinatorContext, run_commit_coordinator};
 use crate::config::{LoadedAgentConfig, WorkerConfig};
+use crate::tool_runs::ToolRunQueue;
 use rand::TryRngCore;
 use rand::rngs::{OsRng, StdRng};
 use secrecy::SecretString;
@@ -51,6 +52,9 @@ pub(crate) use self::lease::{LeaseOutcome, consume_progress_stream, open_worker_
 pub(crate) use self::schedule::{centered_jitter, duration_millis_u32, new_key};
 pub use self::shutdown::ShutdownBudgets;
 pub(crate) use self::shutdown::{LeaseSettlement, RuntimeFatal, ShutdownForce, ShutdownKind};
+
+/// How long an exiting agent waits for its last tool-run reports.
+const TOOL_RUN_EXIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// One live child's dispatch surface, published by its coordinator so the
 /// scan-session pump can reach workers it does not own (ADR 0077 plan-review
@@ -224,8 +228,23 @@ impl AgentRuntime {
 
     async fn run_with_seeded_shutdowns(
         self,
+        signals: mpsc::UnboundedReceiver<()>,
+        schedule_rng: StdRng,
+    ) -> Result<(), VoomError> {
+        let tool_runs = ToolRunQueue::start(self.client.clone(), self.config.config.node_id);
+        let result = self
+            .run_incarnation(signals, schedule_rng, &tool_runs)
+            .await;
+        // Startup checks that failed are reported only here.
+        tool_runs.flush(TOOL_RUN_EXIT_LIMIT).await;
+        result
+    }
+
+    async fn run_incarnation(
+        self,
         mut signals: mpsc::UnboundedReceiver<()>,
         mut schedule_rng: StdRng,
+        tool_runs: &ToolRunQueue,
     ) -> Result<(), VoomError> {
         let incarnation_id = NodeIncarnationId::generate()?;
         let activation = tokio::select! {
@@ -245,7 +264,8 @@ impl AgentRuntime {
 
         let specs = self.child_specs(&activation)?;
         let startup_supervisor =
-            ChildSupervisor::new(self.shutdown_grace(), self.budgets.reap_after_kill);
+            ChildSupervisor::new(self.shutdown_grace(), self.budgets.reap_after_kill)
+                .with_tool_runs(tool_runs.clone());
         let children = match startup_supervisor.start_all(specs).await {
             Ok(children) => children,
             Err(error) => {
@@ -281,6 +301,7 @@ impl AgentRuntime {
             incarnation_id,
             &shutdown_rx,
             &fatal_tx,
+            tool_runs,
             &mut schedule_rng,
         )?;
         let exit = tokio::select! {
@@ -514,6 +535,7 @@ impl AgentRuntime {
         incarnation_id: NodeIncarnationId,
         shutdown: &watch::Receiver<ShutdownKind>,
         fatal_tx: &mpsc::UnboundedSender<RuntimeFatal>,
+        tool_runs: &ToolRunQueue,
         schedule_rng: &mut StdRng,
     ) -> Result<JoinSet<CoordinatorExit>, VoomError> {
         let workers = self
@@ -547,6 +569,7 @@ impl AgentRuntime {
                 worker: (*worker).clone(),
                 storage_roots: storage_roots.clone(),
                 probe_hash_reuse: self.config.config.probe_hash_reuse,
+                tool_runs: tool_runs.clone(),
                 fatal_tx: fatal_tx.clone(),
             };
             let coordinator_rng = derive_schedule_rng(schedule_rng);

@@ -29,7 +29,7 @@ use voom_store::repo::media::artifacts::{
 };
 use voom_store::repo::media::identity::NewMediaSnapshot;
 use voom_worker_protocol::{
-    MediaDispatch, MediaPlannedOutput, OwnerObservedEvidence, OwnerProbeEvidence,
+    MediaDispatch, MediaPlannedOutput, OwnerObservedEvidence, OwnerProbeEvidence, ToolRunPurpose,
     decode_media_dispatch,
 };
 
@@ -196,6 +196,7 @@ pub(crate) async fn stage_in_tx(
     {
         return Ok(Some(pending));
     }
+    require_tool_runs_in_tx(cp, tx, context.lease_id, &outputs).await?;
     let publication = StagingPublication {
         context: &context,
         operation: payload.operation,
@@ -219,6 +220,38 @@ pub(crate) async fn stage_in_tx(
         audio::bind_in_tx(tx, audio, &raw, &audio_stages, now).await?;
     }
     Ok(Some(PendingMedia { context, commits }))
+}
+
+/// Every output must have the record of the finished run that wrote it (ADR 0167).
+async fn require_tool_runs_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    lease_id: LeaseId,
+    outputs: &[MediaPlannedOutput],
+) -> Result<(), VoomError> {
+    let writes = [ToolRunPurpose::Encode, ToolRunPurpose::Remux].map(ToolRunPurpose::as_str);
+    let mut runs = cp.tool_runs().list_for_lease_in_tx(tx, lease_id).await?;
+    runs.retain(|run| {
+        writes.contains(&run.command.purpose.as_str())
+            && run
+                .result
+                .as_ref()
+                .is_some_and(|result| result.exit_code == Some(0))
+    });
+    for output in outputs {
+        let locator = output.provider_relative_locator.as_str();
+        if !runs.iter().any(|run| {
+            run.command
+                .args
+                .iter()
+                .any(|arg| std::path::Path::new(arg).ends_with(locator))
+        }) {
+            return Err(VoomError::Conflict(format!(
+                "no record of the finished tool run that wrote {locator:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn planned_outputs(dispatch: &MediaDispatch) -> Option<Vec<MediaPlannedOutput>> {

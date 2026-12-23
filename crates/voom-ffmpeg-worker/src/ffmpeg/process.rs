@@ -1,6 +1,6 @@
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
-use voom_worker_protocol::bounded_error_diagnostic;
+use voom_worker_protocol::{MediaTool, ToolRunPurpose, bounded_error_diagnostic};
 
 use super::{FfmpegConfig, FfmpegError};
 
@@ -53,9 +53,7 @@ pub(super) fn is_text_file_busy(err: &std::io::Error) -> bool {
 /// with a short backoff. See [`is_text_file_busy`] for why the condition is
 /// transient. A real ffmpeg binary is never rewritten, so this only fires in
 /// tests that stub the executable.
-pub(super) async fn output_retrying_etxtbsy(
-    command: &mut Command,
-) -> std::io::Result<std::process::Output> {
+async fn output_retrying_etxtbsy(command: &mut Command) -> std::io::Result<std::process::Output> {
     const MAX_ATTEMPTS: u32 = 5;
     command.env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string());
     let mut attempt: u32 = 0;
@@ -70,17 +68,44 @@ pub(super) async fn output_retrying_etxtbsy(
     }
 }
 
+/// Runs one tool under the process timeout and reports it (ADR 0167).
+pub(super) async fn recorded_output(
+    config: &FfmpegConfig,
+    command: &mut Command,
+    purpose: ToolRunPurpose,
+    tool: MediaTool,
+    failed: impl Fn(String) -> FfmpegError,
+) -> Result<std::process::Output, FfmpegError> {
+    let version = match tool {
+        MediaTool::Ffmpeg => Some(config.provider_version.as_str()),
+        MediaTool::Ffprobe | MediaTool::Mkvmerge => config.ffprobe_version.as_deref(),
+    };
+    let run = config
+        .tool_runs
+        .start(command.as_std(), purpose, tool, version)
+        .map_err(|err| FfmpegError::RequestRejected(err.to_string()))?;
+    if let Ok(output) = timeout(config.process_timeout, output_retrying_etxtbsy(command)).await {
+        run.output(&output);
+        return output.map_err(|err| failed(err.to_string()));
+    }
+    let message = format!("{} timed out", tool.as_str());
+    run.failed(&message);
+    Err(failed(message))
+}
+
 pub(super) async fn run_ffmpeg_command(
     config: &FfmpegConfig,
     mut command: Command,
+    purpose: ToolRunPurpose,
 ) -> Result<(), FfmpegError> {
-    let process_output = timeout(
-        config.process_timeout,
-        output_retrying_etxtbsy(&mut command),
+    let process_output = recorded_output(
+        config,
+        &mut command,
+        purpose,
+        MediaTool::Ffmpeg,
+        FfmpegError::FfmpegFailed,
     )
-    .await
-    .map_err(|_| FfmpegError::FfmpegFailed("ffmpeg timed out".to_owned()))?
-    .map_err(|err| FfmpegError::FfmpegFailed(err.to_string()))?;
+    .await?;
     if !process_output.status.success() {
         return Err(classify_process_failure(
             &process_output,

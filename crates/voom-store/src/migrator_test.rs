@@ -147,14 +147,14 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 8);
+    assert_eq!(report.migrations_applied, 9);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 }
 
 /// Seed one commit record with its own handle, staging location, and
@@ -279,7 +279,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 6);
+    assert_eq!(report.migrations_applied, 7);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -346,7 +346,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 5);
+    assert_eq!(upgrade.migrations_applied, 6);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     let legacy: (String, String, i64) = sqlx::query_as(
@@ -651,7 +651,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 3);
+    assert_eq!(upgrade.migrations_applied, 4);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -747,7 +747,7 @@ async fn migration_0048_drops_empty_destructive_commit_tables() {
     apply_through_version(&pool, 10).await;
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 2);
+    assert_eq!(upgrade.migrations_applied, 3);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
          ('commit_intents', 'commit_intent_scope_members')",
@@ -861,7 +861,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
     );
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 1);
+    assert_eq!(upgrade.migrations_applied, 2);
     let after = unindexed(probe_plans(pool.clone(), "after").await);
     assert!(after.is_empty(), "FK probes still scan: {after:?}");
 

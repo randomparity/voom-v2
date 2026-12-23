@@ -239,6 +239,17 @@ macro_rules! never_called {
 }
 
 #[async_trait::async_trait]
+impl crate::tool_runs::ToolRunReceiver for UnusedControlPlane {
+    async fn record_tool_runs(
+        &self,
+        request: &RetryRequest<voom_worker_protocol::ToolRunBatch>,
+    ) -> Result<voom_worker_protocol::ToolRunBatchOutcome, VoomError> {
+        let _ = request;
+        never_called!()
+    }
+}
+
+#[async_trait::async_trait]
 impl ControlPlaneApi for UnusedControlPlane {
     async fn activate(
         &self,
@@ -367,6 +378,7 @@ fn context(
     endpoints: ChildEndpointRegistry,
 ) -> CoordinatorContext {
     CoordinatorContext {
+        tool_runs: crate::tool_runs::ToolRunQueue::start(Arc::new(UnusedControlPlane), NodeId(7)),
         client: Arc::new(UnusedControlPlane),
         scan_client: None,
         node_id: NodeId(7),
@@ -624,7 +636,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 6")
+            if reason.contains("media dispatch schema 3 does not match protocol version 7")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }

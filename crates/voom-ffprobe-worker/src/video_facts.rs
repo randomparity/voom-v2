@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tokio::process::Command;
-use tokio::time::timeout;
+use voom_worker_protocol::ToolRunPurpose;
 
-use crate::ffprobe::{FfprobeConfig, FfprobeError, command_output, run_ffprobe_json};
+use crate::ffprobe::{FfprobeConfig, FfprobeError, recorded_output, run_ffprobe_json};
 use crate::normalize::normalize_with_measured_bitrate;
 
 /// The scan has just hashed the file, so its data is usually still in memory. The limit stays
@@ -161,7 +161,13 @@ async fn measure_bitrate(path: &Path, config: &FfprobeConfig, seconds: f64) -> O
         .args(["-show_entries", "packet=size", "-of", "csv=p=0"])
         .arg(path)
         .kill_on_drop(true);
-    let failure = match timeout(PACKET_SCAN_TIMEOUT, command_output(&mut command)).await {
+    let scan = recorded_output(
+        config,
+        &mut command,
+        ToolRunPurpose::MeasureBitrate,
+        PACKET_SCAN_TIMEOUT,
+    );
+    let failure = match scan.await {
         Ok(Ok(output)) if output.status.success() => {
             return bitrate_from_packet_sizes(&String::from_utf8_lossy(&output.stdout), seconds);
         }

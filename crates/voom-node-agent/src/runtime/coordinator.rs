@@ -15,6 +15,7 @@ use super::{ChildEndpoint, ChildEndpointRegistry};
 use crate::child::{ChildErrorKind, ChildSpec, ChildSupervisor, RunningChild};
 use crate::client::{ControlPlaneClient, StorageRootProof};
 use crate::config::WorkerConfig;
+use crate::tool_runs::ToolRunQueue;
 use rand::Rng;
 use rand::rngs::StdRng;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -48,6 +49,7 @@ pub(crate) struct CoordinatorContext {
     pub(crate) storage_roots: HashMap<u64, PathBuf>,
     /// Owner-node `probe_hash_reuse` setting, consumed by the scan pump.
     pub(crate) probe_hash_reuse: bool,
+    pub(crate) tool_runs: ToolRunQueue,
     pub(crate) fatal_tx: mpsc::UnboundedSender<RuntimeFatal>,
 }
 
@@ -307,7 +309,8 @@ pub(super) async fn restart_child(
     spec: ChildSpec,
 ) -> Result<RunningChild, ChildErrorKind> {
     let mut supervisor =
-        ChildSupervisor::new(context.shutdown_grace, context.budgets.reap_after_kill);
+        ChildSupervisor::new(context.shutdown_grace, context.budgets.reap_after_kill)
+            .with_tool_runs(context.tool_runs.clone());
     loop {
         match supervisor.restart(&spec).await {
             Ok(child) => return Ok(child),

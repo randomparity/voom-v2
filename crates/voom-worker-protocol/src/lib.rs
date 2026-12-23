@@ -21,6 +21,7 @@ pub mod http;
 pub mod low_level;
 mod operations;
 pub mod startup;
+pub mod tool_run;
 pub mod transport;
 pub mod video_acceleration;
 mod wire;
@@ -90,6 +91,11 @@ pub use startup::{
     FFPROBE_VERSION_TIMEOUT, WORKER_BIND_ENV, WORKER_EPOCH_ENV, WORKER_ID_ENV, WORKER_SECRET_ENV,
     WorkerStartupError, load_worker_bind_addr_from_env, load_worker_credentials_from_env,
     serve_worker_http,
+};
+pub use tool_run::{
+    ActiveToolRun, MAX_TOOL_RUN_LOG_BYTES, MediaTool, NodeToolRun, STARTUP_REPORTS_ENV,
+    ToolRunBatch, ToolRunBatchOutcome, ToolRunEnd, ToolRunPurpose, ToolRunRecorder, ToolRunReport,
+    ToolRunReports, ToolRunStart, parse_startup_report, startup_recorder, tool_run_frame,
 };
 pub use transport::{ClientHandle, DispatchStream, NdjsonStream, ServerHandle, ServerRunning};
 pub use video_acceleration::{

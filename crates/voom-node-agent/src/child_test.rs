@@ -960,3 +960,73 @@ async fn mixed_workers_receive_independent_explicit_profiles() {
     native_server.stop().await;
     container_server.stop().await;
 }
+
+/// Collects the ids of the startup runs it is sent.
+#[derive(Debug, Default)]
+struct StartupRuns(tokio::sync::Mutex<Vec<voom_worker_protocol::NodeToolRun>>);
+
+#[async_trait::async_trait]
+impl crate::tool_runs::ToolRunReceiver for StartupRuns {
+    async fn record_tool_runs(
+        &self,
+        request: &crate::client::RetryRequest<voom_worker_protocol::ToolRunBatch>,
+    ) -> Result<voom_worker_protocol::ToolRunBatchOutcome, voom_core::VoomError> {
+        let batch: voom_worker_protocol::ToolRunBatch =
+            serde_json::from_slice(request.body()).unwrap();
+        let recorded = batch.runs.len();
+        self.0.lock().await.extend(batch.runs);
+        Ok(voom_worker_protocol::ToolRunBatchOutcome { recorded })
+    }
+}
+
+#[tokio::test]
+async fn startup_checks_are_reported_whether_or_not_the_worker_starts() {
+    let credentials = credentials(6, 2, "startup-secret");
+    let server = identity_server(credentials.clone()).await;
+    let report = voom_worker_protocol::ToolRunReport::Ended(voom_worker_protocol::ToolRunEnd {
+        run_id: "check".to_owned(),
+        duration_ms: 4,
+        exit_code: Some(1),
+        signal: None,
+        failure: None,
+        log_tail: "bad driver".to_owned(),
+    });
+    let run = format!("TOOL_RUN {}", serde_json::to_string(&report).unwrap());
+    for (last_line, starts) in [
+        (format!("BOUND addr={}", server.bound()), true),
+        ("not readiness".to_owned(), false),
+    ] {
+        let received = Arc::new(StartupRuns::default());
+        let queue = ToolRunQueue::start(received.clone(), voom_core::NodeId(7));
+        let fixture = ChildFixture::new();
+        fixture.write(
+            &format!("{run}\nTOOL_RUN damaged\n{last_line}"),
+            0,
+            true,
+            false,
+        );
+        let supervisor = ChildSupervisor::with_timeouts(
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        )
+        .with_tool_runs(queue.clone());
+
+        let started = supervisor
+            .start_all(vec![fixture.spec("startup", credentials.clone(), &[])])
+            .await;
+
+        assert_eq!(started.is_ok(), starts, "{last_line}");
+        if let Ok(children) = started {
+            supervisor.shutdown_all(children).await.unwrap();
+        }
+        queue.flush(Duration::from_secs(5)).await;
+        let runs = received.0.lock().await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].report, report);
+        assert_eq!((runs[0].worker_id, runs[0].lease_id), (WorkerId(6), None));
+        let record = fixture.record();
+        assert!(record.env.contains_key("VOOM_STARTUP_TOOL_RUNS"));
+    }
+    server.stop().await;
+}

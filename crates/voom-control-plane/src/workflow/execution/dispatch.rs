@@ -296,7 +296,7 @@ async fn handle_terminal_frame(
             let source = voom_error_for_failure_class(class, message);
             fail_lease_and_return(control, lease_id, class, source).await
         }
-        ProgressFrame::Progress { .. } => Err(VoomError::Internal(
+        ProgressFrame::Progress { .. } | ProgressFrame::ToolRun { .. } => Err(VoomError::Internal(
             "progress frame cannot be terminal".to_owned(),
         )),
     }

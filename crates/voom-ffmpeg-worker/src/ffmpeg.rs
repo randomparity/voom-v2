@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 use tokio::time::Duration;
 use voom_worker_protocol::{
-    AudioDispositionFact, AudioOutputStreamFact, NvidiaVideoAcceleratorDescriptor,
+    AudioDispositionFact, AudioOutputStreamFact, NvidiaVideoAcceleratorDescriptor, ToolRunRecorder,
     VaapiVideoAcceleratorDescriptor, VideoToolboxVideoAcceleratorDescriptor,
 };
 
@@ -91,6 +91,8 @@ pub struct FfmpegConfig {
     available_audio_encoders: BTreeSet<String>,
     pcm_wavex: bool,
     audio_duration: bool,
+    pub(crate) ffprobe_version: Option<String>,
+    pub(crate) tool_runs: ToolRunRecorder,
 }
 
 impl FfmpegConfig {
@@ -115,6 +117,8 @@ impl FfmpegConfig {
             accelerator: None,
             pcm_wavex: false,
             audio_duration: false,
+            ffprobe_version: None,
+            tool_runs: ToolRunRecorder::default(),
             available_audio_encoders: ALL_AUDIO_ENCODERS
                 .iter()
                 .map(|item| (*item).to_owned())
@@ -124,6 +128,13 @@ impl FfmpegConfig {
                 .map(|encoder| (*encoder).to_owned())
                 .collect(),
         }
+    }
+
+    /// Records the observed `ffprobe` version, for the reports of its runs.
+    #[must_use]
+    pub fn with_ffprobe_version(mut self, version: String) -> Self {
+        self.ffprobe_version = Some(version);
+        self
     }
 
     /// Restricts the config to the given set of available video encoders.

@@ -597,3 +597,33 @@ async fn worker_output_is_kept_when_the_lease_is_fenced() {
 
     assert!(lease.output.exists(), "another lease may own this path");
 }
+
+#[tokio::test(start_paused = true)]
+async fn tool_runs_reach_the_control_plane_before_the_job_is_settled() {
+    let control = Arc::new(FakeControlPlane::default());
+    let gate = Arc::new(Notify::new());
+    *control.complete_gate.lock().await = Some(gate);
+    let permits = Arc::new(Semaphore::new(1));
+    let (_cancel, cancel_rx) = watch::channel(LeaseCancellation::Running);
+    let (_shutdown, shutdown_rx) = watch::channel(ShutdownKind::Running);
+    let held = held_lease(permits).await;
+    let lease_id = held.dispatch.lease_id;
+    let task = tokio::spawn(run_lease(
+        held,
+        Arc::new(CapturingWorker::new()),
+        credentials(),
+        context(control.clone()),
+        cancel_rx,
+        shutdown_rx,
+        StdRng::seed_from_u64(459),
+    ));
+
+    wait_for_count(&control.complete_started, &control.complete_calls, 1).await;
+
+    let runs = control.tool_runs.lock().await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].report.run_id(), "captured");
+    assert_eq!(runs[0].lease_id, Some(lease_id));
+    assert_eq!(runs[0].worker_id, credentials().worker_id);
+    task.abort();
+}

@@ -85,6 +85,7 @@ pub(super) struct FakeControlPlane {
     pub(super) reject_complete: AtomicBool,
     pub(super) lose_lease_on_complete: AtomicBool,
     pub(super) events: Mutex<Vec<String>>,
+    pub(super) tool_runs: Mutex<Vec<voom_worker_protocol::NodeToolRun>>,
 }
 
 impl Default for FakeControlPlane {
@@ -122,7 +123,24 @@ impl Default for FakeControlPlane {
             reject_complete: AtomicBool::new(false),
             lose_lease_on_complete: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
+            tool_runs: Mutex::new(Vec::new()),
         }
+    }
+}
+
+#[async_trait]
+impl crate::tool_runs::ToolRunReceiver for FakeControlPlane {
+    async fn record_tool_runs(
+        &self,
+        request: &RetryRequest<voom_worker_protocol::ToolRunBatch>,
+    ) -> Result<voom_worker_protocol::ToolRunBatchOutcome, VoomError> {
+        let batch: voom_worker_protocol::ToolRunBatch =
+            serde_json::from_slice(request.body()).unwrap();
+        let recorded = batch.runs.len();
+        // Slow enough that a completion which does not wait for it comes first.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        self.tool_runs.lock().await.extend(batch.runs);
+        Ok(voom_worker_protocol::ToolRunBatchOutcome { recorded })
     }
 }
 
@@ -513,17 +531,28 @@ impl ClientHandle for CapturingWorker {
     ) -> Result<DispatchStream, ProtocolError> {
         *self.key.lock().await = Some(idempotency_key.to_owned());
         *self.request.lock().await = Some(request.clone());
-        let frame = ProgressFrame::Result {
+        let report = voom_worker_protocol::ToolRunReport::Ended(voom_worker_protocol::ToolRunEnd {
+            run_id: "captured".to_owned(),
+            duration_ms: 1,
+            exit_code: Some(0),
+            signal: None,
+            failure: None,
+            log_tail: String::new(),
+        });
+        let run = voom_worker_protocol::tool_run_frame(request.lease_id, 0, report);
+        let result = ProgressFrame::Result {
             lease_id: request.lease_id,
-            seq: 0,
+            seq: 1,
             emitted_at: OffsetDateTime::UNIX_EPOCH,
             payload: serde_json::json!({"ok": true, "validated": true}),
         };
         let (mut writer, reader) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let mut bytes = serde_json::to_vec(&frame).unwrap();
-            bytes.push(b'\n');
-            let _ = writer.write_all(&bytes).await;
+            for frame in [run, result] {
+                let mut bytes = serde_json::to_vec(&frame).unwrap();
+                bytes.push(b'\n');
+                let _ = writer.write_all(&bytes).await;
+            }
         });
         let reader: Pin<Box<dyn AsyncRead + Send + Unpin>> = Box::pin(reader);
         Ok(DispatchStream {

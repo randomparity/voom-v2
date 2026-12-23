@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::process::Command;
+use voom_worker_protocol::ToolRunPurpose;
 
 use super::audio_probe::stream_tag;
 use super::probe::probe_json_with;
@@ -64,7 +65,7 @@ impl PreparedSubtitles {
         staging: &Path,
     ) -> Result<Self, FfmpegError> {
         let sections = ["-select_streams", "s", "-show_streams", "-show_data"];
-        let probe = probe_json_with(config, input, &sections).await?;
+        let probe = probe_json_with(config, input, &sections, ToolRunPurpose::Probe).await?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("voom-webvtt-");
         #[cfg(unix)]
@@ -112,6 +113,7 @@ impl PreparedSubtitles {
                 "-show_packets",
                 "-show_data",
             ],
+            ToolRunPurpose::ExtractSubtitles,
         )
         .await?;
         let path = self.directory.path().join(format!("{ordinal}.srt"));

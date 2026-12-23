@@ -23,7 +23,14 @@ async fn publish(
     let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
         .await
         .unwrap();
-    let summary = publish_evidence_in_tx(cp, &mut tx, &observations, ROOT, T0).await?;
+    let summary = publish_evidence_in_tx(
+        cp,
+        &mut tx,
+        &observations,
+        (voom_core::ScanSessionId(1), ROOT),
+        T0,
+    )
+    .await?;
     tx.commit().await.unwrap();
     Ok(summary)
 }

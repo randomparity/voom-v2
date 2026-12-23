@@ -334,6 +334,8 @@ where
                     .await
                     .map_err(|source| WorkerStreamError::ProgressHandler { source })?;
             }
+            // Media jobs settle only through a node agent, which sends these on (ADR 0167).
+            NdjsonOutcome::Frame(ProgressFrame::ToolRun { .. }) => {}
             NdjsonOutcome::Frame(_) => {
                 return Err(WorkerStreamError::TerminalFrameAsProgress {
                     message: labels.terminal_frame_as_progress.to_owned(),
@@ -358,7 +360,9 @@ where
                     message,
                 });
             }
-            NdjsonOutcome::Terminated(ProgressFrame::Progress { .. }) => {
+            NdjsonOutcome::Terminated(
+                ProgressFrame::Progress { .. } | ProgressFrame::ToolRun { .. },
+            ) => {
                 return Err(WorkerStreamError::ProgressFrameAsTerminal {
                     message: labels.progress_terminal.to_owned(),
                 });

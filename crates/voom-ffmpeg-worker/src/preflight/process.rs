@@ -2,13 +2,18 @@ use std::{
     ffi::OsStr,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
 
-use voom_worker_protocol::VIDEOTOOLBOX_PROBE_TIMEOUT;
+use voom_worker_protocol::{
+    ActiveToolRun, MediaTool, ToolRunPurpose, VIDEOTOOLBOX_PROBE_TIMEOUT, startup_recorder,
+};
 
 use super::FfmpegPreflightError;
 
@@ -110,12 +115,84 @@ pub(super) fn command_output(command: &mut Command) -> io::Result<Output> {
     command_output_within(command, PROBE_TIMEOUT)
 }
 
-pub(super) fn wait_child_output(
+/// The version line of the one `FFmpeg` this process checks, once it is known.
+static FFMPEG_VERSION: OnceLock<String> = OnceLock::new();
+
+pub(super) fn note_ffmpeg_version(version: &str) {
+    // A later check of the same process keeps the first answer.
+    drop(FFMPEG_VERSION.set(version.to_owned()));
+}
+
+fn record(command: &Command, tool: MediaTool) -> io::Result<ActiveToolRun> {
+    let version = match tool {
+        MediaTool::Ffmpeg => FFMPEG_VERSION.get().map(String::as_str),
+        MediaTool::Ffprobe | MediaTool::Mkvmerge => None,
+    };
+    startup_recorder().start(command, ToolRunPurpose::StartupCheck, tool, version)
+}
+
+/// [`command_output_within`] for a media tool, reported as a tool run (ADR 0167).
+pub(super) fn tool_output_within(
+    tool: MediaTool,
+    command: &mut Command,
+    deadline: Duration,
+) -> io::Result<Output> {
+    let run = record(command, tool)?;
+    let output = command_output_within(command, deadline);
+    run.output(&output);
+    output
+}
+
+pub(super) fn ffmpeg_output(command: &mut Command) -> io::Result<Output> {
+    tool_output_within(MediaTool::Ffmpeg, command, PROBE_TIMEOUT)
+}
+
+/// An `FFmpeg` process a startup check watches while it runs.
+pub(super) struct FfmpegChild {
     child: Child,
+    run: ActiveToolRun,
+}
+
+impl FfmpegChild {
+    pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
+        let run = record(command, MediaTool::Ffmpeg)?;
+        match command.spawn() {
+            Ok(child) => Ok(Self { child, run }),
+            Err(error) => {
+                run.failed(&error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Ends the process if it still runs. `log` is what it wrote to a file, if anything.
+    pub(super) fn stop(mut self, log: &[u8]) {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.run.exited(status, log);
+        } else {
+            kill_and_reap(&mut self.child);
+            self.run
+                .stopped("stopped by the check that started it", log);
+        }
+    }
+}
+
+pub(super) fn wait_child_output(
+    FfmpegChild { child, run }: FfmpegChild,
     deadline: Duration,
     label: &str,
 ) -> Result<Output, FfmpegPreflightError> {
-    wait_child_output_io(child, deadline, label).map_err(|error| {
+    let output = wait_child_output_io(child, deadline, label);
+    run.output(&output);
+    output.map_err(|error| {
         FfmpegPreflightError::Failed(format!("{label} failed while waiting: {error}"))
     })
 }
@@ -163,16 +240,15 @@ pub(super) fn progress_reports_frame(progress: &str) -> bool {
     })
 }
 
-pub(super) fn kill_and_reap(child: &mut Child) {
+fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
-pub(super) fn kill_and_reap_all(children: &mut Vec<Child>) {
-    for child in &mut *children {
-        kill_and_reap(child);
+pub(super) fn stop_all(children: &mut Vec<FfmpegChild>) {
+    for child in children.drain(..) {
+        child.stop(&[]);
     }
-    children.clear();
 }
 
 fn is_text_file_busy(err: &io::Error) -> bool {

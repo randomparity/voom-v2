@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId};
 use voom_worker_protocol::{
     ExtractAudioRequest, OperationFuture, OperationHandler, OperationKind, OperationRequest,
-    ProtocolError, TranscodeAudioRequest, TranscodeVideoRequest,
+    ProtocolError, ToolRunRecorder, TranscodeAudioRequest, TranscodeVideoRequest,
 };
 
 pub use audio::{handle_extract_audio, handle_transcode_audio};
@@ -153,7 +153,7 @@ fn handle_operation_with_config(
                 name: format!("{operation:?}"),
             });
         }
-        let Some(config) = config else {
+        let Some(mut config) = config else {
             return error_dispatch(
                 lease_id,
                 accepted_at,
@@ -161,6 +161,8 @@ fn handle_operation_with_config(
                 0,
             );
         };
+        let (recorder, tool_runs) = ToolRunRecorder::channel();
+        config.tool_runs = recorder;
 
         match operation {
             OperationKind::TranscodeVideo => {
@@ -181,6 +183,7 @@ fn handle_operation_with_config(
                         started_message: "video transcode started",
                         active_message: "video transcode in progress",
                     },
+                    tool_runs,
                     async move { handle_transcode_video(&payload, &config).await },
                 )
             }
@@ -202,6 +205,7 @@ fn handle_operation_with_config(
                         started_message: "audio transcode started",
                         active_message: "audio transcode in progress",
                     },
+                    tool_runs,
                     async move { handle_transcode_audio(&payload, &config).await },
                 )
             }
@@ -223,6 +227,7 @@ fn handle_operation_with_config(
                         started_message: "audio extraction started",
                         active_message: "audio extraction in progress",
                     },
+                    tool_runs,
                     async move { handle_extract_audio(&payload, &config).await },
                 )
             }

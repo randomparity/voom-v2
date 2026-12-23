@@ -33,6 +33,7 @@ const NODE_HEARTBEAT_COMMAND: &str = "execution.node_heartbeat";
 const LEASE_HEARTBEAT_COMMAND: &str = "execution.lease_heartbeat";
 const COMPLETE_COMMAND: &str = "execution.complete";
 const FAIL_COMMAND: &str = "execution.fail";
+const TOOL_RUNS_COMMAND: &str = "execution.tool_runs";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +131,7 @@ pub(crate) fn routes() -> axum::Router<AppState> {
         )
         .route("/v1/execution/lease/{lease_id}/complete", post(complete))
         .route("/v1/execution/lease/{lease_id}/fail", post(fail))
+        .route("/v1/execution/tool-runs", post(tool_runs))
 }
 
 async fn activate(
@@ -514,6 +516,33 @@ async fn fail(
     {
         Ok(outcome) => ok_response(FAIL_COMMAND, outcome),
         Err(err) => voom_route_error_response(FAIL_COMMAND, &err),
+    }
+}
+
+/// Stores reports only. No route returns them, because commands hold local paths (ADR 0167).
+async fn tool_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<JsonValue>, JsonRejection>,
+) -> axum::response::Response {
+    let (token, _idempotency_key) = match request_credentials(&headers) {
+        Ok(credentials) => credentials,
+        Err(error) => return credentials_error_response(TOOL_RUNS_COMMAND, error),
+    };
+    let Some(control_plane) = configured_control_plane(state) else {
+        return not_configured_response(TOOL_RUNS_COMMAND);
+    };
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(error) => return json_body_error_response(TOOL_RUNS_COMMAND, error),
+    };
+    let batch = match parse_request_body(&body) {
+        Ok(batch) => batch,
+        Err(message) => return bad_args_response(TOOL_RUNS_COMMAND, message),
+    };
+    match control_plane.record_tool_runs(&token, batch).await {
+        Ok(outcome) => ok_response(TOOL_RUNS_COMMAND, outcome),
+        Err(error) => voom_route_error_response(TOOL_RUNS_COMMAND, &error),
     }
 }
 

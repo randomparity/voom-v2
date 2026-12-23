@@ -27,6 +27,7 @@ pub(crate) use complete::validated_artifact_complete_evidence;
 mod fail;
 mod heartbeat;
 mod recover;
+mod tool_runs;
 
 #[cfg(test)]
 use acquire::{

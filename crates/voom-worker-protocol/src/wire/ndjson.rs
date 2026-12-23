@@ -325,6 +325,7 @@ impl<W: AsyncWrite + Unpin> NdjsonWriter<W> {
 fn set_frame_seq(frame: &mut ProgressFrame, seq: u64) {
     match frame {
         ProgressFrame::Progress { seq: s, .. }
+        | ProgressFrame::ToolRun { seq: s, .. }
         | ProgressFrame::Result { seq: s, .. }
         | ProgressFrame::Error { seq: s, .. } => *s = seq,
     }

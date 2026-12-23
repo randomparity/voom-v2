@@ -10,6 +10,7 @@ pub mod remote_idempotency;
 pub mod scheduler_decisions;
 pub mod scheduler_node_limits;
 pub mod tickets;
+pub mod tool_runs;
 pub mod workers;
 pub mod workflow_progress;
 pub mod workflow_summaries;

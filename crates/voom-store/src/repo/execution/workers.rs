@@ -1456,17 +1456,33 @@ impl SqliteWorkerRepo {
         worker_id: WorkerId,
         node_id: NodeId,
     ) -> Result<Worker, VoomError> {
+        let worker = self.worker_of_node_in_tx(tx, worker_id, node_id).await?;
+        if worker.status == WorkerStatus::Retired {
+            return Err(VoomError::Conflict(format!(
+                "worker {worker_id} is retired"
+            )));
+        }
+        Ok(worker)
+    }
+
+    /// Return a worker, live or retired, only when it belongs to `node_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::NotFound`] when the worker is absent and
+    /// [`VoomError::Conflict`] when another node owns it.
+    pub async fn worker_of_node_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        worker_id: WorkerId,
+        node_id: NodeId,
+    ) -> Result<Worker, VoomError> {
         let worker = get_in_tx(tx, worker_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("worker {worker_id}")))?;
         if worker.node_id != Some(node_id) {
             return Err(VoomError::Conflict(format!(
                 "worker {worker_id} is not owned by node {node_id}"
-            )));
-        }
-        if worker.status == WorkerStatus::Retired {
-            return Err(VoomError::Conflict(format!(
-                "worker {worker_id} is retired"
             )));
         }
         Ok(worker)
