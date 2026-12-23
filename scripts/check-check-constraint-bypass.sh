@@ -4,16 +4,20 @@ set -euo pipefail
 root=${VOOM_CHECK_CONSTRAINT_ROOT:-.}
 helper='crates/voom-store/src/test_support.rs'
 matches=()
+# macOS grep reports a missing folder as "no match".
+if [[ ! -d "$root/crates" ]]; then
+    echo "check-check-constraint-bypass: $root/crates is not a folder" >&2
+    exit 2
+fi
 find_matches() {
-    if command -v rg >/dev/null 2>&1; then
-        rg -l 'ignore_check_constraints' "$root/crates" --glob '*.rs' || [[ $? -eq 1 ]]
-    else
-        grep -RIl --include='*.rs' 'ignore_check_constraints' "$root/crates" || [[ $? -eq 1 ]]
-    fi
+    # Not rg: it skips files matched by ignore rules, so the check could miss them.
+    grep -RIil --include='*.rs' 'ignore_check_constraints' "$root/crates" || [[ $? -eq 1 ]]
 }
+# Assigned first, so that a search error stops the check instead of passing it.
+found=$(find_matches)
 while IFS= read -r path; do
-    matches+=("$path")
-done < <(find_matches)
+    [[ -z "$path" ]] || matches+=("$path")
+done <<< "$found"
 
 errors=0
 if (( ${#matches[@]} > 0 )); then
