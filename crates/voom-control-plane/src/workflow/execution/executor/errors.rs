@@ -58,12 +58,12 @@ impl WorkflowExecutor {
                     // #957: a ticket the executor contained through the
                     // lease-free writer fails without decoding; any other
                     // failed row that does not decode is corrupt.
-                    if self.ticket_failure_class(ticket_id).await?
+                    let recorded = self.recorded_ticket_failure(ticket_id).await?;
+                    if recorded.as_ref().map(|failure| failure.class)
                         == Some(FailureClass::MalformedTicketPayload)
                     {
-                        return Ok(Some(VoomError::MalformedTicketPayload(format!(
-                            "workflow ticket {ticket_id} failed"
-                        ))));
+                        let subject = format!("workflow ticket {ticket_id} failed");
+                        return Ok(Some(recorded_failure_error(&subject, recorded).1));
                     }
                     return Err(VoomError::Internal(format!(
                         "workflow failed ticket {ticket_id} payload decode: {e}"
