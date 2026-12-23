@@ -79,7 +79,7 @@ fn videotoolbox_profiles_do_not_require_a_software_worker() {
     let requirements = super::policy_video_backend_requirements(&policy).unwrap();
 
     assert!(!requirements.software);
-    assert!(!requirements.nvidia.required);
+    assert!(requirements.nvidia.is_empty());
     assert!(requirements.videotoolbox.hardware_decode);
     assert!(
         requirements
@@ -276,6 +276,7 @@ async fn activation_descriptors_satisfy_owner_preflight_for_every_video_backend(
                 encoders: vec!["hevc_nvenc".to_owned()],
                 decoders: vec!["hevc_cuvid".to_owned()],
                 max_sessions: 2,
+                encode_pixel_formats: vec!["yuv420p".to_owned()],
             }),
             compile_policy(
                 "policy \"remote-nvidia\" { \
@@ -1994,4 +1995,53 @@ async fn targets_sharing_one_file_version_resolve_to_the_same_owner() {
             .all(|o| matches!(o, super::TargetOwner::Owned(id) if *id == owner.node_id))
     );
     assert_eq!(owners.len(), 2);
+}
+
+#[tokio::test]
+async fn nvidia_ten_bit_profile_requires_a_proven_ten_bit_encode() {
+    let (cp, _tmp) = cp().await;
+    let uuid = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let token = format!("nvidia:{uuid}");
+    let mut extra = json!({"accelerator": {
+        "backend": "nvidia", "hardware_token": token, "device_uuid": uuid,
+        "device_name": "Test GPU", "driver_version": "595.80",
+        "encoders": ["hevc_nvenc"], "decoders": [], "max_sessions": 2
+    }});
+    let policy = compile_policy(
+        "policy \"ten-bit\" { \
+         metadata { requires_tools: [ffmpeg] } \
+         phase encode { transcode video to hevc { \
+         encoder: hevc_nvenc cq: 23 preset: p4 pixel_format: yuv420p10le } } }",
+    )
+    .unwrap()
+    .policy;
+    let operation = TicketOperation::from(OperationKind::TranscodeVideo);
+    let hardware = vec![token.clone()];
+    let unproven = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-nvidia-eight-bit",
+        &operation,
+        hardware.clone(),
+        extra.clone(),
+        2,
+    )
+    .await;
+    let error = preflight_video_hardware_for_test(&cp, &policy, &[&unproven])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("yuv420p10le"), "{error}");
+
+    extra["accelerator"]["encode_pixel_formats"] = json!(["yuv420p", "yuv420p10le"]);
+    let proven = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-nvidia-ten-bit",
+        &operation,
+        hardware,
+        extra,
+        2,
+    )
+    .await;
+    preflight_video_hardware_for_test(&cp, &policy, &[&proven])
+        .await
+        .unwrap();
 }

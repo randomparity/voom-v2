@@ -264,3 +264,26 @@ fn no_vaapi_failure_path_substitutes_a_software_encoder() {
         }
     }
 }
+
+#[test]
+fn codec_level_is_passed_in_the_form_each_software_encoder_obeys() {
+    let mut x265 = TranscodeVideoProfile::default_hevc();
+    x265.codec_level = Some("5.1".to_owned());
+    let args = video_codec_args(&x265, false).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-x265-params", "level-idc=5.1"]),
+        "{args:?}"
+    );
+    assert!(!args.contains(&OsString::from("-level")), "{args:?}");
+
+    let mut svtav1 = profile_svtav1();
+    svtav1.tune = None;
+    svtav1.codec_level = Some("5.1".to_owned());
+    let args = video_codec_args(&svtav1, false).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-svtav1-params", "level=51"]),
+        "{args:?}"
+    );
+}

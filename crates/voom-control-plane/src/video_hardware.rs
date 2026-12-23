@@ -140,15 +140,18 @@ pub(crate) fn video_hardware_requirement(
     })?;
     match descriptor.backend {
         VideoEncoderBackend::Software => Ok(Some(VideoHardwareRequirement::software())),
-        VideoEncoderBackend::Nvidia => Ok(Some(VideoHardwareRequirement::nvidia(
-            &profile.encoder,
-            nvidia_decode_requirement(&profile, payload)?,
+        VideoEncoderBackend::Nvidia => Ok(Some(VideoHardwareRequirement::Nvidia(
+            NvidiaVideoHardwareRequirement {
+                encoder: profile.encoder.clone(),
+                decoder: nvidia_decode_requirement(&profile, payload)?,
+                encode_pixel_format: ten_bit_encode_format(profile.pixel_format.as_deref()),
+            },
         ))),
         VideoEncoderBackend::Vaapi => Ok(Some(VideoHardwareRequirement::Vaapi(
             VaapiVideoHardwareRequirement {
                 encoder: profile.encoder.clone(),
                 decoder: vaapi_decode_requirement(&profile, payload)?,
-                encode_pixel_format: vaapi_encode_requirement(&profile),
+                encode_pixel_format: ten_bit_encode_format(profile.pixel_format.as_deref()),
             },
         ))),
         VideoEncoderBackend::VideoToolbox => Ok(Some(VideoHardwareRequirement::video_toolbox(
@@ -176,10 +179,10 @@ fn nvidia_decode_requirement(
     Ok(Some(decoder.to_owned()))
 }
 
-/// Only a ten-bit surface needs proof beyond the 8-bit baseline every device has;
-/// profile validation makes an absent `pixel_format` the 8-bit default.
-fn vaapi_encode_requirement(profile: &TranscodeVideoProfile) -> Option<String> {
-    let format = profile.pixel_format.as_deref()?;
+/// Only a ten-bit format needs proof beyond the 8-bit baseline every device has. Planning always
+/// names the format in the job (ADR 0165).
+pub(crate) fn ten_bit_encode_format(pixel_format: Option<&str>) -> Option<String> {
+    let format = pixel_format?;
     (voom_core::video_pixel_format_depth(format) == Some(10)).then(|| format.to_owned())
 }
 
@@ -366,6 +369,18 @@ fn nvidia_matches(
             .decoder
             .as_ref()
             .is_none_or(|decoder| device.decoders.contains(decoder))
+        && nvidia_encode_format_proven(required, device)
+}
+
+/// The NVIDIA counterpart of [`vaapi_encode_format_proven`] (ADR 0165).
+pub(crate) fn nvidia_encode_format_proven(
+    required: &NvidiaVideoHardwareRequirement,
+    device: &NvidiaVideoAcceleratorDescriptor,
+) -> bool {
+    required
+        .encode_pixel_format
+        .as_ref()
+        .is_none_or(|format| device.encode_pixel_formats.contains(format))
 }
 
 /// A requirement naming an encode surface format matches only a device whose startup

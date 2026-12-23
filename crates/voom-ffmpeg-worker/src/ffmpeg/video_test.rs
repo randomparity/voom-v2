@@ -24,7 +24,7 @@ fn hevc_mkv_ffprobe(dir: &Path) -> PathBuf {
     stub_bin(
         dir,
         "ffprobe",
-        "#!/bin/sh\ncat <<'JSON'\n{\"format\":{\"format_name\":\"matroska,webm\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"width\":1920,\"height\":1080,\"pix_fmt\":\"yuv420p\"}]}\nJSON\n",
+        "#!/bin/sh\ncat <<'JSON'\n{\"format\":{\"format_name\":\"matroska,webm\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"width\":1920,\"height\":1080,\"pix_fmt\":\"yuv420p\",\"level\":153}]}\nJSON\n",
     )
 }
 
@@ -92,6 +92,7 @@ fn video_source(
         cover_art: &[],
         attachment_count: 0,
         statistics_tags: &[],
+        unstated_colour: &[],
     }
 }
 
@@ -133,6 +134,7 @@ fn nvidia_descriptor() -> NvidiaVideoAcceleratorDescriptor {
             "av1_cuvid".to_owned(),
         ],
         max_sessions: 2,
+        encode_pixel_formats: vec!["yuv420p".to_owned()],
     }
 }
 
@@ -334,6 +336,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         cover_art: &[],
         attachment_count: 0,
         statistics_tags: &[],
+        unstated_colour: &[],
     };
 
     run_ffmpeg_transcode(&config, &request, source)
@@ -361,7 +364,7 @@ fn nvenc_scales_in_system_memory_for_either_decoder() {
         profile.max_height = Some(720);
         profile.pixel_format = Some("yuv420p10le".to_owned());
 
-        let args = video_filter_args(&profile, 1920, 1080, false).unwrap();
+        let args = video_filter_args(&profile, video_source(1920, 1080, &[]), false).unwrap();
 
         assert_eq!(
             args,
@@ -1071,6 +1074,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         cover_art: &[],
         attachment_count: 0,
         statistics_tags: &[],
+        unstated_colour: &[],
     };
 
     let err = run_ffmpeg_transcode(&config, &request, source)
@@ -1088,7 +1092,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
 fn vaapi_rejects_a_pixel_format_outside_the_surface_vocabulary() {
     let profile = profile_vaapi(voom_core::VideoDecodeMode::default(), Some("yuv420p"), None);
 
-    let err = video_filter_args(&profile, 1920, 1080, false).unwrap_err();
+    let err = video_filter_args(&profile, video_source(1920, 1080, &[]), false).unwrap_err();
 
     assert!(err.to_string().contains("yuv420p"), "{err}");
 }
@@ -1103,8 +1107,8 @@ fn vaapi_refuses_a_downscale_it_has_no_verified_filter_for() {
     profile.max_width = Some(1280);
     profile.max_height = Some(720);
 
-    let within = video_filter_args(&profile, 1280, 720, false).unwrap();
-    let err = video_filter_args(&profile, 1920, 1080, false).unwrap_err();
+    let within = video_filter_args(&profile, video_source(1280, 720, &[]), false).unwrap();
+    let err = video_filter_args(&profile, video_source(1920, 1080, &[]), false).unwrap_err();
 
     assert_eq!(
         within,
@@ -1375,5 +1379,36 @@ async fn only_a_new_encode_drops_the_source_statistics_tags() {
         let args = std::fs::read_to_string(args_path).unwrap();
         let cleared = args.matches("-metadata:s:v:0\nBPS-eng=\n").count();
         assert_eq!(cleared, expected, "{args}");
+    }
+}
+
+#[test]
+fn nvidia_decode_marks_unstated_colour_as_unknown_before_any_other_filter() {
+    let mut source = video_source(1920, 1080, &[]);
+    source.unstated_colour = &["colorspace", "color_trc"];
+
+    let nvidia = profile_nvenc(voom_core::VideoDecodeMode::nvidia());
+    let args = video_filter_args(&nvidia, source, false).unwrap();
+    assert_eq!(
+        args[1],
+        "setparams=colorspace=unknown:color_trc=unknown,format=nv12"
+    );
+
+    // Software decoding reports missing colour information correctly by itself.
+    let software = profile_nvenc(voom_core::VideoDecodeMode::default());
+    let args = video_filter_args(&software, source, false).unwrap();
+    assert_eq!(args[1], "format=nv12");
+}
+
+/// The worker never picks a bit depth itself: a job without one predates ADR 0165.
+#[test]
+fn hardware_encoders_refuse_a_job_without_a_pixel_format() {
+    let mut nvenc = profile_nvenc(voom_core::VideoDecodeMode::default());
+    nvenc.pixel_format = None;
+    let mut vaapi = profile_vaapi(voom_core::VideoDecodeMode::default(), None, None);
+    vaapi.pixel_format = None;
+    for profile in [nvenc, vaapi] {
+        let error = video_filter_args(&profile, video_source(1920, 1080, &[]), false).unwrap_err();
+        assert!(error.to_string().contains("plan the file again"), "{error}");
     }
 }

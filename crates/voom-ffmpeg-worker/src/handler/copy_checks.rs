@@ -1,5 +1,5 @@
 use crate::ffmpeg::InputProbe;
-use voom_core::expected_output_pixel_format;
+use voom_core::{expected_output_pixel_format, pixel_format_conforms};
 use voom_worker_protocol::{TranscodeVideoProfile, TranscodeVideoRequest};
 
 use super::{TranscodeVideoError, malformed_worker_result};
@@ -104,7 +104,7 @@ fn validate_copy_pixel_format(
             ),
         ));
     }
-    if probe.pixel_format != required_pf {
+    if !pixel_format_conforms(required_pf, &probe.pixel_format) {
         return Err(malformed_worker_result(
             "copy_video",
             format!(
@@ -161,9 +161,7 @@ fn validate_copy_codec_level(
             ),
         ));
     };
-    if voom_worker_protocol::normalize_codec_token(source_cl)
-        != voom_worker_protocol::normalize_codec_token(required_cl)
-    {
+    if !voom_core::codec_level_conforms(profile, source_cl) {
         return Err(malformed_worker_result(
             "copy_video",
             format!("copy_video source codec_level `{source_cl}` != required `{required_cl}`"),

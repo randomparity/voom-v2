@@ -100,6 +100,7 @@ pub async fn handle_transcode_video(
             cover_art: &input_probe.cover_art,
             attachment_count: input_probe.attachment_count,
             statistics_tags: &input_probe.statistics_tags,
+            unstated_colour: &input_probe.unstated_colour,
         },
     )
     .await

@@ -16,7 +16,10 @@ use super::{OperationPlan, PlanGenerationError, serialization_error, video_strea
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TranscodeVideoShape {
     Compliant,
-    NeedsTranscode,
+    /// The file keeps its video; the reason says why.
+    Skipped(String),
+    /// Carries the profile with the output format decided for this file.
+    NeedsTranscode(Box<voom_core::TranscodeVideoProfile>),
     InsufficientFacts(String),
     UnsupportedShape(String),
 }
@@ -28,7 +31,7 @@ pub(super) fn plan(
     container: &str,
 ) -> Result<OperationPlan, PlanGenerationError> {
     let target_codec = &resolved.target_codec;
-    let payload = transcode_video_payload(resolved, container, snapshot)
+    let mut payload = transcode_video_payload(resolved, container, snapshot)
         .map_err(|error| serialization_error(&error))?;
     let observed_state = transcode_video_observed_state(snapshot);
     let mut notes = Vec::new();
@@ -40,8 +43,11 @@ pub(super) fn plan(
                 None,
                 None,
             ),
-            TranscodeVideoShape::NeedsTranscode => {
-                notes = transcode_video_notes(resolved, snapshot);
+            TranscodeVideoShape::Skipped(message) => (NodeStatus::NoOp, message, None, None),
+            TranscodeVideoShape::NeedsTranscode(output_profile) => {
+                payload = transcode_video_payload(&output_profile, container, snapshot)
+                    .map_err(|error| serialization_error(&error))?;
+                notes = transcode_video_notes(&output_profile, snapshot);
                 (
                     NodeStatus::Planned,
                     format!("video will be transcoded to {target_codec} in {container}"),
@@ -130,37 +136,21 @@ fn transcode_video_shape(
             "snapshot video codec is unknown".to_owned(),
         );
     };
-    let needs_change = match transcode_video_needs_change(
-        snapshot,
-        resolved,
-        container,
-        video_codec,
-        target_container,
-    ) {
-        Ok(needs_change) => needs_change,
+    let needs_change =
+        transcode_video_needs_change(snapshot, resolved, container, video_codec, target_container);
+    if needs_change != Ok(false)
+        && let Some(shape) = hdr_shape(snapshot)
+    {
+        return shape;
+    }
+    let output_profile = match needs_change {
+        Ok(true) => match transcode_profile(snapshot, resolved, video_codec, target_container) {
+            Ok(profile) => Some(profile),
+            Err(shape) => return shape,
+        },
+        Ok(false) => None,
         Err(shape) => return shape,
     };
-    if needs_change && let Some(shape) = cover_art_shape(snapshot, target_container) {
-        return shape;
-    }
-    if needs_change && let Some(shape) = unsupported_hardware_decode_shape(resolved, video_codec) {
-        return shape;
-    }
-    if needs_change
-        && resolved.decode.is_video_toolbox()
-        && let Some(shape) = videotoolbox_decode_shape(snapshot, resolved)
-    {
-        return shape;
-    }
-    if needs_change
-        && resolved.decode.is_vaapi()
-        && let Some(shape) = vaapi_decode_shape(snapshot, resolved)
-    {
-        return shape;
-    }
-    if needs_change && let Some(shape) = vaapi_dimension_shape(snapshot, resolved) {
-        return shape;
-    }
 
     if target_container.eq_ignore_ascii_case(voom_core::TRANSCODE_VIDEO_CONTAINER_MP4)
         && let Some(shape) = mp4_gate_shape(snapshot)
@@ -168,10 +158,65 @@ fn transcode_video_shape(
         return shape;
     }
 
-    if needs_change {
-        TranscodeVideoShape::NeedsTranscode
+    output_profile.map_or(TranscodeVideoShape::Compliant, |profile| {
+        TranscodeVideoShape::NeedsTranscode(Box::new(profile))
+    })
+}
+
+/// HDR files keep their video until HDR quality can be measured (ADR 0165). A file scanned before
+/// the HDR fact existed is never assumed to be SDR unless it is 8-bit.
+fn hdr_shape(snapshot: &MediaSnapshotInput) -> Option<TranscodeVideoShape> {
+    match super::video_facts::hdr(snapshot) {
+        Some("none") => None,
+        Some(_) => Some(TranscodeVideoShape::Skipped(
+            "HDR video is not converted yet".to_owned(),
+        )),
+        None => {
+            let pixel_format = video_stream_field(snapshot, "pixel_format")?;
+            (voom_core::pixel_format_bit_depth(pixel_format) != Some(8)).then(|| {
+                TranscodeVideoShape::InsufficientFacts(format!(
+                    "snapshot does not say whether this `{pixel_format}` video is HDR; rescan \
+                     this file"
+                ))
+            })
+        }
+    }
+}
+
+/// The profile to encode this file with, or the per-file fact that rules the encode out.
+fn transcode_profile(
+    snapshot: &MediaSnapshotInput,
+    resolved: &voom_core::TranscodeVideoProfile,
+    video_codec: &str,
+    target_container: &str,
+) -> Result<voom_core::TranscodeVideoProfile, TranscodeVideoShape> {
+    if let Some(shape) = cover_art_shape(snapshot, target_container)
+        .or_else(|| unsupported_hardware_decode_shape(resolved, video_codec))
+    {
+        return Err(shape);
+    }
+    let profile = match video_stream_field(snapshot, "pixel_format") {
+        Some(source) => voom_core::resolve_output_pixel_format(resolved, source)
+            .map_err(TranscodeVideoShape::UnsupportedShape)?,
+        None if resolved.pixel_format.is_some() || encoder_is_software(resolved) => {
+            resolved.clone()
+        }
+        None => {
+            return Err(TranscodeVideoShape::InsufficientFacts(
+                "snapshot video pixel_format is unknown".to_owned(),
+            ));
+        }
+    };
+    let decode_shape = if profile.decode.is_video_toolbox() {
+        videotoolbox_decode_shape(snapshot, &profile)
+    } else if profile.decode.is_vaapi() {
+        vaapi_decode_shape(snapshot, &profile)
     } else {
-        TranscodeVideoShape::Compliant
+        None
+    };
+    match decode_shape.or_else(|| vaapi_dimension_shape(snapshot, &profile)) {
+        Some(shape) => Err(shape),
+        None => Ok(profile),
     }
 }
 
@@ -228,10 +273,6 @@ fn videotoolbox_decode_shape(
 /// decoder chose, because the command carries no filter to convert it. The worker
 /// refuses the pairing, so without this gate the planner would keep producing tickets
 /// that can only fail — a per-file fact turned into a dispatch loop (ADR 0049 §5).
-///
-/// An absent `pixel_format` means nv12, exactly as the worker's
-/// `vaapi_surface_format` reads it; the two must agree or the planner blocks work the
-/// worker would have run.
 fn vaapi_decode_shape(
     snapshot: &MediaSnapshotInput,
     resolved: &voom_core::TranscodeVideoProfile,
@@ -246,7 +287,7 @@ fn vaapi_decode_shape(
             "VAAPI decode does not support source pixel format `{source_pixel_format}`"
         )));
     };
-    let surface_format = resolved.pixel_format.as_deref().unwrap_or("nv12");
+    let surface_format = resolved.pixel_format.as_deref().unwrap_or("unknown");
     if video_pixel_format_depth(surface_format) == Some(source_depth) {
         return None;
     }
@@ -291,6 +332,11 @@ fn vaapi_dimension_shape(
 fn encoder_is_vaapi(resolved: &voom_core::TranscodeVideoProfile) -> bool {
     voom_core::encoder_descriptor(&resolved.encoder)
         .is_some_and(|descriptor| descriptor.backend == voom_core::VideoEncoderBackend::Vaapi)
+}
+
+fn encoder_is_software(resolved: &voom_core::TranscodeVideoProfile) -> bool {
+    voom_core::encoder_descriptor(&resolved.encoder)
+        .is_some_and(|descriptor| descriptor.backend == voom_core::VideoEncoderBackend::Software)
 }
 
 fn transcode_video_needs_change(
@@ -362,7 +408,7 @@ fn pixel_format_needs_change(
             "snapshot video pixel_format is unknown".to_owned(),
         ));
     };
-    Ok(!observed.eq_ignore_ascii_case(target))
+    Ok(!voom_core::pixel_format_conforms(target, observed))
 }
 
 fn codec_profile_needs_change(
@@ -384,15 +430,15 @@ fn codec_level_needs_change(
     snapshot: &MediaSnapshotInput,
     resolved: &voom_core::TranscodeVideoProfile,
 ) -> Result<bool, TranscodeVideoShape> {
-    let Some(target) = resolved.codec_level.as_deref() else {
+    if resolved.codec_level.is_none() {
         return Ok(false);
-    };
+    }
     let Some(observed) = video_stream_field(snapshot, "level") else {
         return Err(TranscodeVideoShape::InsufficientFacts(
             "snapshot video codec level is unknown".to_owned(),
         ));
     };
-    Ok(voom_core::normalize_codec_token(observed) != voom_core::normalize_codec_token(target))
+    Ok(!voom_core::codec_level_conforms(resolved, observed))
 }
 
 fn cover_art_shape(snapshot: &MediaSnapshotInput, container: &str) -> Option<TranscodeVideoShape> {

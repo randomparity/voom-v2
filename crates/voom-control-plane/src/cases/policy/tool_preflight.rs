@@ -16,7 +16,7 @@ use voom_worker_protocol::VideoAcceleratorDescriptor;
 
 use crate::ControlPlane;
 use crate::operation_source::single_live_rooted;
-use crate::video_hardware::candidate_accelerator_descriptor;
+use crate::video_hardware::{candidate_accelerator_descriptor, ten_bit_encode_format};
 
 const LEGACY_REQUIRES_TOOLS_WARNING: &str = "metadata_requires_tools_deferred";
 
@@ -395,11 +395,12 @@ impl ControlPlane {
     }
 }
 
-/// VAAPI tracks uncovered profile pairs because separate profiles may use different devices.
+/// NVIDIA and VAAPI track uncovered profiles because separate profiles may use different devices.
 #[derive(Default)]
 struct BackendAvailability {
     available: BTreeSet<VideoEncoderBackend>,
-    missing_vaapi: BTreeSet<VaapiBackendRequirement>,
+    missing_nvidia: BTreeSet<DeviceRequirement>,
+    missing_vaapi: BTreeSet<DeviceRequirement>,
 }
 
 fn backend_availability(
@@ -408,6 +409,7 @@ fn backend_availability(
     requirements: &VideoBackendRequirements,
 ) -> BackendAvailability {
     let mut availability = BackendAvailability {
+        missing_nvidia: requirements.nvidia.clone(),
         missing_vaapi: requirements.vaapi.clone(),
         ..BackendAvailability::default()
     };
@@ -430,29 +432,24 @@ fn backend_availability(
             }
         };
         match descriptor {
-            Some(VideoAcceleratorDescriptor::Nvidia(device)) => {
-                let has_encoder = device
+            Some(VideoAcceleratorDescriptor::Nvidia(device))
+                if device
                     .encoders
                     .iter()
-                    .any(|encoder| encoder == "hevc_nvenc");
-                let has_decoder =
-                    !requirements.nvidia.hardware_decode || !device.decoders.is_empty();
-                if has_encoder && has_decoder {
-                    availability.available.insert(VideoEncoderBackend::Nvidia);
-                }
+                    .any(|encoder| encoder == "hevc_nvenc") =>
+            {
+                availability.missing_nvidia.retain(|required| {
+                    !required.met_by(&device.decoders, &device.encode_pixel_formats)
+                });
             }
-            Some(VideoAcceleratorDescriptor::Vaapi(device)) => {
-                let has_encoder = device
+            Some(VideoAcceleratorDescriptor::Vaapi(device))
+                if device
                     .encoders
                     .iter()
-                    .any(|encoder| encoder == "hevc_vaapi");
+                    .any(|encoder| encoder == "hevc_vaapi") =>
+            {
                 availability.missing_vaapi.retain(|required| {
-                    let has_decoder = !required.hardware_decode || !device.decoders.is_empty();
-                    let has_format = required
-                        .encode_pixel_format
-                        .as_ref()
-                        .is_none_or(|format| device.encode_pixel_formats.contains(format));
-                    !(has_encoder && has_decoder && has_format)
+                    !required.met_by(&device.decoders, &device.encode_pixel_formats)
                 });
             }
             Some(VideoAcceleratorDescriptor::VideoToolbox(device)) => {
@@ -471,7 +468,8 @@ fn backend_availability(
             None if candidate.hardware.is_empty() => {
                 availability.available.insert(VideoEncoderBackend::Software);
             }
-            None => {}
+            Some(VideoAcceleratorDescriptor::Nvidia(_) | VideoAcceleratorDescriptor::Vaapi(_))
+            | None => {}
         }
     }
     availability
@@ -496,19 +494,16 @@ fn missing_backend_workers(
             guidance("an unbound ffmpeg worker")
         ));
     }
-    if requirements.nvidia.required
-        && !availability
-            .available
-            .contains(&VideoEncoderBackend::Nvidia)
-    {
-        let decoder = if requirements.nvidia.hardware_decode {
+    for required in &availability.missing_nvidia {
+        let decoder = if required.hardware_decode {
             " with at least one advertised CUVID decoder"
         } else {
             ""
         };
+        let format = required.encode_format_clause();
         missing.push(format!(
-            "hevc_nvenc profiles require a live NVIDIA-bound ffmpeg worker{decoder} on owner \
-             node \"{owner_node}\"; configure the owner node's ffmpeg worker with its \
+            "hevc_nvenc profiles require a live NVIDIA-bound ffmpeg worker{decoder}{format} on \
+             owner node \"{owner_node}\"; configure the owner node's ffmpeg worker with its \
              probe-verified NVIDIA accelerator descriptor"
         ));
     }
@@ -518,12 +513,7 @@ fn missing_backend_workers(
         } else {
             ""
         };
-        let format = required
-            .encode_pixel_format
-            .as_ref()
-            .map_or_else(String::new, |format| {
-                format!(" with proven encode pixel format `{format}`")
-            });
+        let format = required.encode_format_clause();
         missing.push(format!(
             "hevc_vaapi profiles require a live VAAPI-bound ffmpeg worker{decoder}{format} on owner \
              node \"{owner_node}\"; configure the owner node's ffmpeg worker with its \
@@ -566,9 +556,36 @@ struct BackendRequirement {
 
 /// One profile must find its encode and decode proof on the same device.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct VaapiBackendRequirement {
+struct DeviceRequirement {
     hardware_decode: bool,
     encode_pixel_format: Option<String>,
+}
+
+impl DeviceRequirement {
+    /// Match spawn: only ten-bit formats need proof beyond the baseline. A profile that names no
+    /// format gets one per file at planning, so it asks for nothing here.
+    fn new(hardware_decode: bool, pixel_format: Option<&str>) -> Self {
+        Self {
+            hardware_decode,
+            encode_pixel_format: ten_bit_encode_format(pixel_format),
+        }
+    }
+
+    fn met_by(&self, decoders: &[String], encode_pixel_formats: &[String]) -> bool {
+        (!self.hardware_decode || !decoders.is_empty())
+            && self
+                .encode_pixel_format
+                .as_ref()
+                .is_none_or(|format| encode_pixel_formats.contains(format))
+    }
+
+    fn encode_format_clause(&self) -> String {
+        self.encode_pixel_format
+            .as_ref()
+            .map_or_else(String::new, |format| {
+                format!(" with proven encode pixel format `{format}`")
+            })
+    }
 }
 
 /// Software has no decode variant to track: software decode is the omitted default
@@ -576,8 +593,8 @@ struct VaapiBackendRequirement {
 #[derive(Default)]
 struct VideoBackendRequirements {
     software: bool,
-    nvidia: BackendRequirement,
-    vaapi: BTreeSet<VaapiBackendRequirement>,
+    nvidia: BTreeSet<DeviceRequirement>,
+    vaapi: BTreeSet<DeviceRequirement>,
     videotoolbox: BackendRequirement,
     /// `VideoToolbox` is the one backend with more than one encoder, so preflight
     /// must check the device advertises the specific encoders the policy names
@@ -588,7 +605,7 @@ struct VideoBackendRequirements {
 impl VideoBackendRequirements {
     fn any(&self) -> bool {
         self.software
-            || self.nvidia.required
+            || !self.nvidia.is_empty()
             || !self.vaapi.is_empty()
             || self.videotoolbox.required
     }
@@ -646,18 +663,14 @@ fn record_transcode_video_requirement(
     match descriptor.backend {
         VideoEncoderBackend::Software => requirements.software = true,
         VideoEncoderBackend::Nvidia => {
-            requirements.nvidia.required = true;
-            requirements.nvidia.hardware_decode |= decode.is_nvidia();
+            requirements
+                .nvidia
+                .insert(DeviceRequirement::new(decode.is_nvidia(), pixel_format));
         }
         VideoEncoderBackend::Vaapi => {
-            // Match spawn: only ten-bit surfaces need proof beyond the legacy baseline.
-            let encode_pixel_format = pixel_format
-                .filter(|format| voom_core::video_pixel_format_depth(format) == Some(10))
-                .map(str::to_owned);
-            requirements.vaapi.insert(VaapiBackendRequirement {
-                hardware_decode: decode.is_vaapi(),
-                encode_pixel_format,
-            });
+            requirements
+                .vaapi
+                .insert(DeviceRequirement::new(decode.is_vaapi(), pixel_format));
         }
         VideoEncoderBackend::VideoToolbox => {
             requirements.videotoolbox.required = true;

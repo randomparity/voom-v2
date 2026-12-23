@@ -289,6 +289,8 @@ pub struct InputProbe {
     pub forced_subtitle_ordinals: Vec<usize>,
     pub has_unnamed_subtitles: bool,
     pub statistics_tags: Vec<String>,
+    /// Colour properties the video stream does not state, by their `setparams` option name.
+    pub unstated_colour: Vec<&'static str>,
 }
 
 /// Input facts needed to build a device-correct transcode command.
@@ -302,6 +304,7 @@ pub struct VideoTranscodeInput<'a> {
     pub cover_art: &'a [CoverArt],
     pub attachment_count: usize,
     pub statistics_tags: &'a [String],
+    pub unstated_colour: &'a [&'static str],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

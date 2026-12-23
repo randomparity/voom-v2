@@ -906,3 +906,46 @@ fn videotoolbox_requirement_uses_source_codec_and_pixel_format() {
         )
     );
 }
+
+/// ADR 0165: a 10-bit NVENC job goes only to a device that proved 10-bit encoding, in live
+/// selection and in the recovery projection alike.
+#[test]
+fn nvidia_ten_bit_job_needs_a_proven_ten_bit_encode() {
+    let requirement = |pixel_format: &str| {
+        video_hardware_requirement(
+            OperationKind::TranscodeVideo,
+            &serde_json::json!({"resolved_profile": {
+                "name": "nvenc", "target_codec": "hevc", "encoder": "hevc_nvenc",
+                "cq": 24, "preset": "p5", "pixel_format": pixel_format
+            }}),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let (eight_bit, ten_bit) = (requirement("yuv420p"), requirement("yuv420p10le"));
+    assert_eq!(
+        eight_bit,
+        VideoHardwareRequirement::nvidia("hevc_nvenc", None)
+    );
+
+    let unproven = nvidia_candidate(1, "nvidia:GPU-a", 2, &[]);
+    let mut proven = unproven.clone();
+    proven.capability_extra[0]["accelerator"]["encode_pixel_formats"] =
+        serde_json::json!(["yuv420p", "yuv420p10le"]);
+    for (candidate, required, expected) in [
+        (&unproven, &eight_bit, true),
+        (&unproven, &ten_bit, false),
+        (&proven, &eight_bit, true),
+        (&proven, &ten_bit, true),
+    ] {
+        let live = compatible_assignment(candidate, Some(required), &HashSet::new())
+            != CandidateCompatibility::Incompatible;
+        assert_eq!(live, expected);
+        let descriptor: VideoAcceleratorDescriptor =
+            serde_json::from_value(candidate.capability_extra[0]["accelerator"].clone()).unwrap();
+        assert_eq!(
+            historical_descriptor_matches(required, &descriptor),
+            expected
+        );
+    }
+}

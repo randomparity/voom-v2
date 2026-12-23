@@ -466,3 +466,112 @@ fn profile_validates_against_its_encoder_descriptor() {
     bad_pixel_format.pixel_format = Some("rgb24".to_owned());
     assert!(validate_profile_against_descriptor(&bad_pixel_format).is_err());
 }
+
+fn profile_for(encoder: &str, codec_profile: Option<&str>) -> TranscodeVideoProfile {
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    profile.encoder = encoder.to_owned();
+    profile.target_codec = encoder_descriptor(encoder).unwrap().target_codec.to_owned();
+    profile.codec_profile = codec_profile.map(str::to_owned);
+    profile
+}
+
+#[test]
+fn an_unset_pixel_format_keeps_the_source_bit_depth() {
+    for (encoder, codec_profile, source, expected) in [
+        ("hevc_nvenc", None, "yuv420p", Some("yuv420p")),
+        ("hevc_nvenc", None, "yuv420p10le", Some("yuv420p10le")),
+        ("hevc_nvenc", None, "yuvj420p", Some("yuv420p")),
+        ("hevc_vaapi", None, "yuv420p", Some("nv12")),
+        ("hevc_vaapi", None, "yuv420p10le", Some("p010")),
+        ("libx265", None, "yuv420p10le", Some("yuv420p10le")),
+        ("libx265", None, "yuv422p10le", Some("yuv422p10le")),
+        ("libsvtav1", None, "yuv420p10le", Some("yuv420p10le")),
+        // The Main profile is 8-bit only, so naming it asks for 8-bit.
+        ("hevc_nvenc", Some("main"), "yuv420p10le", Some("yuv420p")),
+        ("hevc_vaapi", Some("main"), "yuv420p10le", Some("nv12")),
+        ("libx265", Some("main"), "yuv420p10le", Some("yuv420p")),
+        // Software encoders still choose for themselves when nothing listed matches.
+        ("libx265", None, "yuv420p12le", None),
+        ("libsvtav1", None, "yuv422p10le", None),
+        ("libx265", None, "yuvj420p", None),
+    ] {
+        let resolved =
+            resolve_output_pixel_format(&profile_for(encoder, codec_profile), source).unwrap();
+        assert_eq!(
+            resolved.pixel_format.as_deref(),
+            expected,
+            "{encoder} {source}"
+        );
+    }
+}
+
+#[test]
+fn an_explicit_pixel_format_is_obeyed() {
+    let mut profile = profile_for("hevc_nvenc", None);
+    profile.pixel_format = Some("yuv420p".to_owned());
+    for source in ["yuv420p10le", "yuv444p12le"] {
+        assert_eq!(
+            resolve_output_pixel_format(&profile, source).unwrap(),
+            profile
+        );
+    }
+}
+
+#[test]
+fn a_hardware_encoder_refuses_a_source_it_cannot_keep() {
+    for encoder in ["hevc_nvenc", "hevc_vaapi"] {
+        for source in ["yuv420p12le", "yuv444p", "yuv422p10le"] {
+            let error =
+                resolve_output_pixel_format(&profile_for(encoder, None), source).unwrap_err();
+            assert!(error.contains(encoder) && error.contains(source), "{error}");
+        }
+    }
+}
+
+#[test]
+fn codec_level_is_exact_except_for_an_encoder_that_ignores_it() {
+    let with_level = |encoder: &str| {
+        let mut profile = profile_for(encoder, None);
+        profile.codec_level = Some("5.1".to_owned());
+        profile
+    };
+    for (encoder, observed, conforms) in [
+        ("libx265", "153", true),
+        ("libx265", "120", false),
+        ("libx265", "156", false),
+        ("libsvtav1", "13", true),
+        ("libsvtav1", "8", false),
+        ("libaom-av1", "13", true),
+        ("libaom-av1", "8", true),
+        ("libaom-av1", "16", false),
+        ("libaom-av1", "31", false),
+    ] {
+        assert_eq!(
+            codec_level_conforms(&with_level(encoder), observed),
+            conforms,
+            "{encoder} {observed}"
+        );
+    }
+    assert!(codec_level_conforms(
+        &profile_for("libx265", None),
+        "unknown"
+    ));
+}
+
+#[test]
+fn full_range_video_carries_the_same_pixel_format() {
+    for (expected, observed, conforms) in [
+        ("yuv420p", "yuv420p", true),
+        ("yuv420p", "yuvj420p", true),
+        ("yuv444p", "yuvj444p", true),
+        ("yuv420p", "yuvj422p", false),
+        ("yuv420p10le", "yuvj420p", false),
+        ("yuv420p", "yuv420p10le", false),
+    ] {
+        assert_eq!(
+            pixel_format_conforms(expected, observed),
+            conforms,
+            "{expected} {observed}"
+        );
+    }
+}
