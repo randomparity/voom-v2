@@ -203,7 +203,8 @@ impl SqliteLibraryRepo {
         let root = get_root_in_tx(tx, id).await?.ok_or_else(|| {
             VoomError::Internal(format!("library_roots post-insert row vanished: {id}"))
         })?;
-        require_usable_defaults(tx, &root).await?;
+        // A refusal rolls the insert back, so its message must not show this id.
+        require_usable_defaults(tx, "the new storage root", &root).await?;
         Ok(root)
     }
 
@@ -333,7 +334,7 @@ impl SqliteLibraryRepo {
             require_default_ids_in_library(&mut tx, previous.library_id, &defaults).await?;
             update_root_settings(&mut tx, id, &update, &timestamp).await?;
             let updated = required_root_in_tx(&mut tx, id).await?;
-            require_usable_defaults(&mut tx, &updated).await?;
+            require_usable_defaults(&mut tx, &root_name(id), &updated).await?;
             if previous.default_output_root_id.is_some() && updated.default_output_root_id.is_none()
             {
                 require_no_staging_users(&mut tx, id).await?;
@@ -419,9 +420,9 @@ impl SqliteLibraryRepo {
         .map_err(|error| map_root_write_error(id, "assign owner", error))?;
         require_one_row(result.rows_affected(), id, "assign owner")?;
         let assigned = required_root_in_tx(tx, id).await?;
-        require_default_owners_agree(tx, &assigned).await?;
+        require_default_owners_agree(tx, &root_name(id), &assigned).await?;
         for user in live_roots_naming(tx, id).await? {
-            require_same_owner(&user, &assigned)?;
+            require_same_owner(&root_name(user.id), &user, &assigned)?;
         }
         Ok(assigned)
     }
@@ -775,27 +776,33 @@ async fn require_default_ids_in_library(
 /// its own, because promotion resolves the final address from it. Paths are never compared.
 async fn require_usable_defaults(
     tx: &mut StoreTx<'_>,
+    name: &str,
     root: &LibraryRoot,
 ) -> Result<(), VoomError> {
-    require_default_owners_agree(tx, root).await?;
+    require_default_owners_agree(tx, name, root).await?;
     if let Some(staging_id) = root.default_staging_root_id {
         let staging = required_root_in_tx(tx, staging_id).await?;
         if staging.default_output_root_id.is_none() {
             return Err(VoomError::Conflict(format!(
-                "storage root {} cannot use root {staging_id} for staging: root {staging_id} has \
-                 no default output root; set one with `voom library root update --root-id \
-                 {staging_id} --output-root <id>`",
-                root.id
+                "{name} cannot use root {staging_id} for staging: root {staging_id} has no \
+                 default output root; set one with `voom library root update --root-id \
+                 {staging_id} --output-root <id>`"
             )));
         }
         let staging_output = [staging.default_output_root_id, None, None];
         require_default_ids_in_library(tx, root.library_id, &staging_output).await?;
+        require_default_owners_agree(tx, &root_name(staging_id), &staging).await?;
     }
     Ok(())
 }
 
+fn root_name(id: StorageRootId) -> String {
+    format!("storage root {id}")
+}
+
 async fn require_default_owners_agree(
     tx: &mut StoreTx<'_>,
+    name: &str,
     root: &LibraryRoot,
 ) -> Result<(), VoomError> {
     for default_id in [
@@ -807,20 +814,23 @@ async fn require_default_owners_agree(
     .flatten()
     {
         let default = required_root_in_tx(tx, default_id).await?;
-        require_same_owner(root, &default)?;
+        require_same_owner(name, root, &default)?;
     }
     Ok(())
 }
 
 /// Agreement is undecidable while either owner is absent; assigning one decides it.
-fn require_same_owner(root: &LibraryRoot, default: &LibraryRoot) -> Result<(), VoomError> {
+fn require_same_owner(
+    name: &str,
+    root: &LibraryRoot,
+    default: &LibraryRoot,
+) -> Result<(), VoomError> {
     match (root.owner_node_id, default.owner_node_id) {
         (Some(owner), Some(other)) if owner != other => Err(VoomError::Conflict(format!(
-            "storage root {} (node {owner}) and its default root {} (node {other}) must share one \
-             owner node; to change nodes, clear the default with `voom library root update` \
-             (--clear-output-root, --clear-staging-root or --clear-backup-root), assign both \
-             roots, then set it again",
-            root.id, default.id
+            "{name} (node {owner}) and its default root {} (node {other}) must share one owner \
+             node; use a default root on node {owner}, or clear this default with `voom library \
+             root update` (--clear-output-root, --clear-staging-root or --clear-backup-root)",
+            default.id
         ))),
         _ => Ok(()),
     }

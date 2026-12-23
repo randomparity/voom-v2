@@ -889,7 +889,8 @@ async fn create_and_update_refuse_a_default_on_another_owner_node() {
             format!("node {}", p.node_b),
         ];
         let needles = needles.each_ref().map(String::as_str);
-        assert_conflict(p.create("/refused", defaults).await, &needles);
+        let created = p.create("/refused", defaults).await;
+        assert_conflict(created, &[needles[0], needles[1], "the new storage root"]);
         let updated = p
             .repo
             .update_library_root(media.id, naming(defaults), at(50));
@@ -1050,6 +1051,54 @@ async fn a_staging_root_stored_without_an_output_default_accepts_other_updates()
         .await
         .unwrap();
     assert_eq!(updated.stability_seconds, 9);
+}
+
+#[tokio::test]
+async fn a_staging_root_stored_with_a_foreign_output_default_is_refused() {
+    let p = pairing().await;
+    sqlx::query("UPDATE library_roots SET default_output_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(p.foreign.id.0).unwrap())
+        .bind(i64::try_from(p.staging.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+    let refused = p.create("/media", [Some(p.staging.id), None, None]).await;
+    let staging = format!("storage root {} (node {})", p.staging.id, p.node_a);
+    assert_conflict(
+        refused,
+        &[&staging, &format!("default root {}", p.foreign.id)],
+    );
+}
+
+// Only a live root that names this one decides whether its owner may change.
+#[tokio::test]
+async fn owner_assignment_checks_backup_users_and_ignores_retired_ones() {
+    let p = pairing().await;
+    let backup = p.create("/backup", [None; 3]).await.unwrap();
+    let media = p
+        .create("/media", [None, None, Some(backup.id)])
+        .await
+        .unwrap();
+    clear_owner(&p.repo, backup.id).await;
+    let refused = assign_owner(&p.repo, backup.id, p.node_b).await;
+    assert_conflict(refused, &["must share one owner node"]);
+
+    retire(&p.repo, media.id, at(40)).await.unwrap();
+    let assigned = assign_owner(&p.repo, backup.id, p.node_b).await.unwrap();
+    assert_eq!(assigned.owner_node_id, Some(p.node_b));
+}
+
+#[tokio::test]
+async fn a_root_used_only_for_output_or_backup_can_clear_its_output_default() {
+    let p = pairing().await;
+    let target = Some(p.staging.id);
+    p.create("/media", [None, target, target]).await.unwrap();
+    let clear = LibraryRootUpdate {
+        default_output_root_id: Some(None),
+        ..LibraryRootUpdate::default()
+    };
+    let cleared = p.repo.update_library_root(p.staging.id, clear, at(50));
+    assert_eq!(cleared.await.unwrap().default_output_root_id, None);
 }
 
 // ADR 0097: a staging default contains pre-promotion artifacts, so retiring it while a
