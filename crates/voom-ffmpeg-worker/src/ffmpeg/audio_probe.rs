@@ -47,9 +47,40 @@ pub(super) fn audio_facts_from_probe(json: &Value) -> Result<Vec<SourceAudioFact
                             .get("channel_layout")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        statistics_tags: statistics_tags(stream),
                     }),
             )
         })
+        .collect()
+}
+
+/// Names of the Matroska statistics tags of a stream, with or without a language suffix.
+/// They describe the encoded data, so a new encode must not inherit them. The muxer
+/// rewrites a plain `DURATION` itself.
+pub(super) fn statistics_tags(stream: &Value) -> Vec<String> {
+    stream
+        .get("tags")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|tags| tags.keys())
+        .filter(|key| {
+            let upper = key.to_ascii_uppercase();
+            let (name, suffix) = upper
+                .split_once('-')
+                .map_or((upper.as_str(), None), |(name, suffix)| {
+                    (name, Some(suffix))
+                });
+            matches!(
+                name,
+                "BPS"
+                    | "NUMBER_OF_FRAMES"
+                    | "NUMBER_OF_BYTES"
+                    | "_STATISTICS_WRITING_APP"
+                    | "_STATISTICS_WRITING_DATE_UTC"
+                    | "_STATISTICS_TAGS"
+            ) || (name == "DURATION" && suffix.is_some())
+        })
+        .cloned()
         .collect()
 }
 

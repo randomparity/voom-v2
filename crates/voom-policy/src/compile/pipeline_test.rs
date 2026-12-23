@@ -874,3 +874,77 @@ fn conformance_keep_without_where_compiles_clean() {
 fn conformance_remove_without_where_compiles_clean() {
     assert_compiles_clean("remove subtitle");
 }
+
+#[test]
+fn compile_policy_lowers_decimal_condition_values_to_numbers() {
+    let out = compile_policy(
+        "policy \"p\" { phase a { when video.bits_per_pixel < 0.05 { clear_tags } } }",
+    )
+    .unwrap();
+    let CompiledOperation::Conditional(conditional) = &out.policy.phases[0].operations[0] else {
+        unreachable!("expected a conditional operation");
+    };
+    let CompiledCondition::FieldComparison(comparison) = &conditional.condition else {
+        unreachable!("expected a field comparison");
+    };
+
+    assert_eq!(
+        comparison.value,
+        crate::CompiledValue::Number(crate::compiled::CompiledNumberValue {
+            value: "0.05".to_owned()
+        })
+    );
+}
+
+#[test]
+fn compile_policy_rejects_malformed_or_oversized_decimals() {
+    for value in [
+        "0.",
+        ".5",
+        "1.2.3",
+        "1.5x",
+        "0.1234567890",
+        "12345678901.5",
+        "-0.5",
+    ] {
+        let source = format!(
+            "policy \"p\" {{ phase a {{ when video.frame_rate > {value} {{ clear_tags }} }} }}"
+        );
+        assert!(compile_policy(&source).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn compile_policy_rejects_decimals_that_are_not_compared() {
+    for body in [
+        "when 0.5 { clear_tags }",
+        "when not 0.5 { clear_tags }",
+        "when 1.5 > video.width { clear_tags }",
+        "when video.width > 1.5, { clear_tags }",
+        "when video.width > (1.5) { clear_tags }",
+        "skip when 1.5:",
+        "set_tag \"title\" 1.5",
+    ] {
+        let source = format!("policy \"p\" {{ phase a {{ {body} }} }}");
+        assert!(compile_policy(&source).is_err(), "{body}");
+    }
+    let grouped = "policy \"p\" { phase a { when (video.frame_rate > 1.5) and \
+                   (video.width > 1 or video.frame_rate < 2.5) { clear_tags } } }";
+    assert!(compile_policy(grouped).is_ok());
+}
+
+#[test]
+fn compile_policy_accepts_every_video_fact() {
+    for condition in [
+        "video.bit_depth >= 10",
+        "video.hdr == \"hdr10\"",
+        "video.interlaced == true",
+        "video.frame_rate > 29.97",
+        "video.stream_bitrate > 8000000",
+        "video.bits_per_pixel < 0.05",
+        "video.stream_bitrate",
+    ] {
+        let source = format!("policy \"p\" {{ phase a {{ when {condition} {{ clear_tags }} }} }}");
+        assert!(compile_policy(&source).is_ok(), "{condition}");
+    }
+}

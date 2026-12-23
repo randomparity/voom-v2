@@ -13,9 +13,9 @@ use voom_worker_protocol::{
     ObservedFileFacts, ProbeFileRequest, ProbeFileResult, ProbeFileStatus, ProbeGuard,
 };
 
-use crate::ffprobe::{FfprobeConfig, FfprobeError, run_ffprobe_json};
-use crate::normalize_ffprobe_json;
+use crate::ffprobe::{FfprobeConfig, FfprobeError};
 use crate::observe::{modified_at, open_regular_file};
+use crate::video_facts::probe_snapshot;
 
 // Linux UAPI FS_EXTENT_FL: this inode uses an ext4 extent tree. Ext2 and
 // ext3 share ext4's filesystem magic but use block maps.
@@ -106,10 +106,8 @@ pub(crate) async fn probe_reused(
     }
     drop(file);
 
-    let raw = run_ffprobe_json(path, config).await?;
     let probed_at = format_iso8601(OffsetDateTime::now_utc());
-    let snapshot = normalize_ffprobe_json(raw, config.provider_version(), &probed_at)
-        .map_err(FfprobeError::from)?;
+    let snapshot = probe_snapshot(path, config, &probed_at).await?;
 
     // Re-open by path so a file renamed over it during ffprobe fails the
     // file-key comparison instead of passing on the old descriptor.

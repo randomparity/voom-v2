@@ -3,6 +3,8 @@ use thiserror::Error;
 use voom_core::FailureClass;
 use voom_worker_protocol::MAX_PROBE_SNAPSHOT_BYTES;
 
+use crate::video_facts;
+
 #[derive(Debug, Error)]
 pub enum WorkerError {
     #[error("artifact unavailable: {0}")]
@@ -32,6 +34,17 @@ pub fn normalize_ffprobe_json(
     provider_version: &str,
     probed_at: &str,
 ) -> Result<Value, WorkerError> {
+    normalize_with_measured_bitrate(raw, provider_version, probed_at, None)
+}
+
+/// `measured_bitrate` belongs to the first video stream and is used only when the file
+/// states no usable value.
+pub(crate) fn normalize_with_measured_bitrate(
+    raw: Value,
+    provider_version: &str,
+    probed_at: &str,
+    measured_bitrate: Option<u64>,
+) -> Result<Value, WorkerError> {
     let root = raw
         .as_object()
         .ok_or_else(|| malformed("ffprobe output must be a JSON object"))?;
@@ -53,7 +66,9 @@ pub fn normalize_ffprobe_json(
     }
 
     if let Some(streams) = optional_array(root, "streams")? {
-        snapshot.insert("streams".to_owned(), Value::Array(stream_objects(streams)?));
+        let mut normalized = stream_objects(streams)?;
+        insert_video_facts(root, streams, &mut normalized, measured_bitrate);
+        snapshot.insert("streams".to_owned(), Value::Array(normalized));
     }
 
     bound_snapshot(snapshot, raw)
@@ -252,6 +267,35 @@ fn stream_objects(streams: &[Value]) -> Result<Vec<Value>, WorkerError> {
             Ok(Value::Object(output))
         })
         .collect()
+}
+
+fn insert_video_facts(
+    root: &Map<String, Value>,
+    streams: &[Value],
+    normalized: &mut [Value],
+    mut measured_bitrate: Option<u64>,
+) {
+    let trust_tags = video_facts::statistics_tags_fit(root);
+    for (input, output) in streams.iter().zip(normalized) {
+        let (Some(input), Some(output)) = (input.as_object(), output.as_object_mut()) else {
+            continue;
+        };
+        if !video_facts::is_primary_video(input) {
+            continue;
+        }
+        output.insert(
+            "hdr_format".to_owned(),
+            video_facts::hdr_format(input).into(),
+        );
+        output.insert(
+            "interlaced".to_owned(),
+            video_facts::is_interlaced(input).into(),
+        );
+        let measured = measured_bitrate.take();
+        if let Some(rate) = video_facts::stated_bitrate(input, trust_tags).or(measured) {
+            output.insert("bit_rate".to_owned(), rate.into());
+        }
+    }
 }
 
 fn insert_stream_tags(

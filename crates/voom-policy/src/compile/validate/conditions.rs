@@ -1,5 +1,5 @@
 use crate::text::{
-    comparison_rhs, is_single_value, split_bool_expression, strip_outer_group, words,
+    comparison_rhs, is_decimal, is_single_value, split_bool_expression, strip_outer_group, words,
 };
 use crate::{DiagnosticCode, SourceSpan, StatementAst};
 
@@ -135,9 +135,24 @@ pub(super) fn is_reference_token(token: &str) -> bool {
         .is_some_and(|byte| byte.is_ascii_alphabetic())
 }
 
+/// Removes the decimals that directly follow a comparison operator. Anywhere else a token
+/// with a dot is a field path.
+#[must_use]
+fn without_compared_decimals(text: &str) -> String {
+    let mut after_operator = false;
+    text.split_ascii_whitespace()
+        .filter(|word| {
+            let compared = after_operator && is_decimal(word.trim_end_matches(')'));
+            after_operator = is_comparison_op(word);
+            !compared
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[must_use]
 fn field_path_tokens(text: &str) -> Vec<String> {
-    let text = without_quoted_text(text);
+    let text = without_compared_decimals(&without_quoted_text(text));
     text.split(|ch: char| {
         ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | '[' | ']' | '(' | ')' | '{' | '}')
     })
@@ -209,6 +224,11 @@ fn is_valid_core_field_path(root: &str, rest: &str) -> bool {
                 | "height"
                 | "hdr"
                 | "bitrate"
+                | "bit_depth"
+                | "interlaced"
+                | "frame_rate"
+                | "stream_bitrate"
+                | "bits_per_pixel"
                 | "duration"
                 | "duration_millis"
                 | "health_flags"]

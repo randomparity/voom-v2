@@ -39,3 +39,28 @@ fn pcm_target_precision_is_explicit_and_never_reduces_source() {
         }
     }
 }
+
+#[test]
+fn encoded_audio_drops_the_source_statistics_tags() {
+    let mut source = flac_source_json();
+    source["tags"] = serde_json::json!({
+        "BPS": "900000", "NUMBER_OF_BYTES-eng": "5", "BPSX": "1", "DURATION": "1", "title": "Main"
+    });
+    let sources = audio_facts_from_probe(&serde_json::json!({"streams":[source]})).unwrap();
+    let mut command = Command::new("ffmpeg");
+
+    append_audio_metadata(&mut command, 2, &sources[0]);
+
+    let args = command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    for tag in ["BPS=", "NUMBER_OF_BYTES-eng="] {
+        assert!(
+            args.windows(2).any(|pair| pair == ["-metadata:s:a:2", tag]),
+            "{tag}: {args:?}"
+        );
+    }
+    assert!(!args.iter().any(|arg| arg == "BPSX=" || arg == "DURATION="));
+}

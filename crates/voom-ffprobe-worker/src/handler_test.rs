@@ -324,3 +324,40 @@ async fn normalization_classification_survives_http_terminal_frames() {
         assert_eq!(std::fs::read(media).unwrap(), b"source bytes");
     }
 }
+
+struct SetOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn the_probe_ends_when_its_caller_goes_away() {
+    let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = SetOnDrop(ended.clone());
+    let dispatch = stream_operation(
+        voom_core::LeaseId(1),
+        OffsetDateTime::UNIX_EPOCH,
+        60_000,
+        async move {
+            let _guard = guard;
+            std::future::pending().await
+        },
+    )
+    .unwrap();
+
+    drop(dispatch);
+
+    let wait = async {
+        while !ended.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .is_ok()
+    );
+}

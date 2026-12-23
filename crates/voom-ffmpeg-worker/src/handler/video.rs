@@ -99,6 +99,7 @@ pub async fn handle_transcode_video(
             has_unnamed_subtitles: input_probe.has_unnamed_subtitles,
             cover_art: &input_probe.cover_art,
             attachment_count: input_probe.attachment_count,
+            statistics_tags: &input_probe.statistics_tags,
         },
     )
     .await

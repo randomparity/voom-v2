@@ -726,6 +726,14 @@ The V1 condition and track-filter vocabulary is intentionally finite:
   | video.width <op> <number>
   | video.height <op> <number>
   | video.bitrate <op> <number>
+  | video.stream_bitrate <op> <number>
+  | video.bits_per_pixel <op> <number>
+  | video.frame_rate <op> <number>
+  | video.bit_depth <op> <number>
+  | video.interlaced == true|false
+  | video.interlaced
+  | video.hdr == "none"|"hdr10"|"hlg"|"dolby_vision"
+  | video.hdr
   | exists audio|subtitle
   | count audio|subtitle <op> <number>
   | not <condition>
@@ -748,6 +756,20 @@ The V1 condition and track-filter vocabulary is intentionally finite:
 
 <op> = == | != | < | <= | > | >=
 ```
+
+Condition numbers may be decimals (`0.05`, `29.97`) with up to ten digits before the point and
+nine after it. They are compared exactly: a file at 30000/1001 frames per second (29.97003) does not
+equal `29.97`, so test a range such as `video.frame_rate > 29.9 and video.frame_rate < 30`.
+`video.bitrate` is the bitrate of the whole file and
+`video.stream_bitrate` that of the first video stream. HDR10+ is reported as `hdr10`.
+
+Interlacing and the frame rate are what the file states, which can be wrong for film on DVD. A rule
+that compares a fact VOOM does not know blocks the file, and the reason names the fact. A fact
+without a comparison never blocks: `video.hdr` and `video.interlaced` are true when the file is
+known to have that property, and any other fact when it is known. For a file scanned earlier,
+`video.hdr` is therefore false even if the file is HDR; `video.hdr != "none"` blocks it. Files scanned
+before these facts existed need one rescan, except for the bit depth and frame rate, which earlier
+scans already recorded. See [ADR 0164](../adr/0164-video-stream-facts.md).
 
 #### Quoted track-filter strings
 

@@ -114,6 +114,16 @@ def decode(ffmpeg, path, index, stage, channels=None, bits=32):
     return result
 
 
+STATISTICS_TAGS = {
+    "bps",
+    "number_of_frames",
+    "number_of_bytes",
+    "_statistics_writing_app",
+    "_statistics_writing_date_utc",
+    "_statistics_tags",
+}
+
+
 def tags(stream):
     # DURATION is regenerated mux bookkeeping, not user metadata.
     return {key.lower(): value for key, value in stream.get("tags", {}).items()
@@ -181,6 +191,10 @@ def check_preservation(before, after, codec, downmix, timing_differences):
     assert target["disposition"] == expected_disposition, "selected full dispositions changed"
     expected_tags = tags(source[1])
     expected_tags.pop("encoder", None)
+    # Matroska statistics describe the source's data, so a new encode must drop them.
+    for key in [key for key in expected_tags if key.split("-")[0] in STATISTICS_TAGS]:
+        del expected_tags[key]
+        assert key not in tags(target), f"stale statistics tag {key}"
     assert all(tags(target).get(key) == value for key, value in expected_tags.items()), (
         "selected user metadata changed")
     if codec in ARCHIVAL:

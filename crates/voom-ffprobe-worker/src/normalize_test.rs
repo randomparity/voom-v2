@@ -840,3 +840,47 @@ fn normalization_keeps_provider_contract_errors_fatal() {
         );
     }
 }
+
+#[test]
+fn records_facts_about_primary_video_streams_only() {
+    let raw = serde_json::json!({
+        "format": {"format_name": "matroska,webm", "bit_rate": "9000000"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "mjpeg",
+             "disposition": {"attached_pic": 1}},
+            {"index": 1, "codec_type": "video", "codec_name": "hevc",
+             "color_transfer": "smpte2084", "field_order": "progressive"},
+            {"index": 2, "codec_type": "audio", "codec_name": "aac", "bit_rate": "128000"}
+        ]
+    });
+
+    let snapshot =
+        normalize_with_measured_bitrate(raw, "8.0.1", "2026-10-28T00:00:00Z", Some(7_000_000))
+            .unwrap();
+
+    let video = &snapshot["streams"][1];
+    assert_eq!(video["hdr_format"], "hdr10");
+    assert_eq!(video["interlaced"], false);
+    assert_eq!(video["bit_rate"], 7_000_000);
+    for other in [0, 2] {
+        for key in ["hdr_format", "interlaced", "bit_rate"] {
+            assert!(
+                snapshot["streams"][other].get(key).is_none(),
+                "{other} {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn omits_the_video_bitrate_when_nothing_states_or_measures_it() {
+    let raw = serde_json::json!({
+        "format": {"format_name": "matroska,webm"},
+        "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264"}]
+    });
+
+    let snapshot = normalize_ffprobe_json(raw, "8.0.1", "2026-10-28T00:00:00Z").unwrap();
+
+    assert!(snapshot["streams"][0].get("bit_rate").is_none());
+    assert_eq!(snapshot["streams"][0]["hdr_format"], "none");
+}

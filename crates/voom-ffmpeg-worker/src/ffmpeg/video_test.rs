@@ -91,6 +91,7 @@ fn video_source(
         has_unnamed_subtitles: false,
         cover_art: &[],
         attachment_count: 0,
+        statistics_tags: &[],
     }
 }
 
@@ -332,6 +333,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         has_unnamed_subtitles: false,
         cover_art: &[],
         attachment_count: 0,
+        statistics_tags: &[],
     };
 
     run_ffmpeg_transcode(&config, &request, source)
@@ -1068,6 +1070,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         has_unnamed_subtitles: false,
         cover_art: &[],
         attachment_count: 0,
+        statistics_tags: &[],
     };
 
     let err = run_ffmpeg_transcode(&config, &request, source)
@@ -1345,4 +1348,32 @@ async fn cover_art_forced_decoder_preserves_discovery() {
     assert_eq!(streams[1]["codec_name"], "mjpeg");
     assert_eq!(streams[1]["width"], 16);
     assert_eq!(streams[1]["disposition"]["attached_pic"], 1);
+}
+
+/// Matroska statistics tags describe the source's data. A new encode must not inherit them;
+/// a copied stream keeps them because they still describe it.
+#[tokio::test]
+async fn only_a_new_encode_drops_the_source_statistics_tags() {
+    for (copy_video, expected) in [(false, 1), (true, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ffmpeg, args_path) = arg_capture_ffmpeg(dir.path());
+        let ffprobe = hevc_mkv_ffprobe(dir.path());
+        tokio::fs::write(dir.path().join("input.mkv"), b"input")
+            .await
+            .unwrap();
+        let mut request = basic_request(dir.path(), "mkv", "hevc", profile_x265());
+        request.copy_video = copy_video;
+        let config = FfmpegConfig::new(ffmpeg, ffprobe, "test".to_owned(), DEFAULT_PROCESS_TIMEOUT);
+        let tags = ["BPS-eng".to_owned()];
+        let mut source = video_source(1920, 1080, &[]);
+        source.statistics_tags = &tags;
+
+        run_ffmpeg_transcode(&config, &request, source)
+            .await
+            .unwrap();
+
+        let args = std::fs::read_to_string(args_path).unwrap();
+        let cleared = args.matches("-metadata:s:v:0\nBPS-eng=\n").count();
+        assert_eq!(cleared, expected, "{args}");
+    }
 }

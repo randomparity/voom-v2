@@ -97,6 +97,17 @@ pub(crate) fn is_single_value(text: &str) -> bool {
     words(text).len() == 1
 }
 
+/// A decimal literal such as `0.05`. The digit limits keep exact comparison within range.
+#[must_use]
+pub(crate) fn is_decimal(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(whole, fraction)| {
+        let digits = |part: &str, max: usize| {
+            (1..=max).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        digits(whole, 10) && digits(fraction, 9)
+    })
+}
+
 #[must_use]
 pub(crate) fn comparison_rhs<'a>(text: &'a str, op: &str) -> Option<&'a str> {
     let spaced_op = format!(" {op} ");
