@@ -267,6 +267,7 @@ impl From<FfmpegError> for TranscodeVideoError {
                 payload: serde_json::json!({"stage": "input_probe", "message": message}),
                 message,
             },
+            FfmpegError::RequestRejected(message) => config_invalid("request", message),
         }
     }
 }

@@ -94,6 +94,14 @@ downgrade still needs the same drain or operator disposition of unfinished schem
 because a protocol-5 binary rejects every schema-6 envelope; once reused evidence rows exist it
 needs the pre-upgrade database snapshot instead.
 
+**Worker configuration failure class (ADR 0160).** `worker_config_invalid` and
+`WORKER_CONFIG_INVALID` are new persisted values under protocol 6, so the protocol version check
+does not catch a mix of builds with and without them. Replace the control plane first, then the
+node agents and bundled workers together. An older control plane cannot read a failure report
+that carries the class: the report is lost and the work is retried when its lease expires.
+Rolling the control plane back after such a failure was recorded needs the pre-upgrade database
+snapshot.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

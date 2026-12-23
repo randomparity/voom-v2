@@ -418,3 +418,28 @@ async fn multi_video_stream_source_is_rejected() {
         "error should name the video stream count: {err}"
     );
 }
+
+#[tokio::test]
+async fn a_size_cap_the_encoder_cannot_apply_is_config_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mkv");
+    tokio::fs::write(&input, b"input").await.unwrap();
+    let mut req = request(dir.path(), &input).await;
+    let mut profile = vaapi_copy_profile();
+    profile.copy_compatible = false;
+    profile.max_width = Some(640);
+    profile.max_height = Some(360);
+    req.profile = profile;
+    req.hardware_assignment = Some(VideoHardwareAssignment::vaapi(
+        vaapi_hardware_token("0000:f4:00.0"),
+        "0000:f4:00.0",
+    ));
+    let config =
+        config(dir.path()).with_vaapi_device(vaapi_binding(dir.path(), vec!["hevc".to_owned()]));
+
+    let err = handle_transcode_video(&req, &config).await.unwrap_err();
+
+    assert!(err.to_string().contains("caps output at 640x360"), "{err}");
+    assert_eq!(err.failure_class(), FailureClass::WorkerConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
+}

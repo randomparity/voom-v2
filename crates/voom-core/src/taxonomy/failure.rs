@@ -47,8 +47,9 @@ pub enum FailureClass {
     MalformedTicketPayload,
     // The worker is set up in a way, or was asked for something, that it
     // cannot carry out: no usable tool, a missing hardware assignment, an
-    // unsupported request. No result was produced, unlike
-    // `MalformedWorkerResult`. (#1189, ADR 0160.)
+    // unsupported request. `MalformedWorkerResult` covers facts that
+    // disagree: a result with its request, or a source with what the
+    // request recorded about it. (#1189, ADR 0160.)
     WorkerConfigInvalid,
     // Operator-required — execution cannot proceed until an operator
     // takes some action (re-evaluate evidence, resolve a closure,
