@@ -10,8 +10,8 @@ use voom_worker_protocol::{
 
 use super::*;
 use crate::ffmpeg::ffmpeg_test_support::{
-    arg_capture_ffmpeg, profile_1080p, profile_libaom, profile_svtav1, profile_vaapi,
-    profile_x265_main10, stub_bin,
+    arg_capture_ffmpeg, profile_1080p, profile_libaom, profile_nvenc, profile_svtav1,
+    profile_vaapi, profile_x265_main10, stub_bin,
 };
 use crate::ffmpeg::probe::probe_json;
 use crate::ffmpeg::process::run_ffmpeg_command;
@@ -95,34 +95,13 @@ fn video_source(
         statistics_tags: &[],
         unstated_colour: &[],
         unmarked_field_order: None,
+        frame_rate: None,
         tags: &SourceTags::NONE,
     }
 }
 
 fn profile_x265() -> TranscodeVideoProfile {
     TranscodeVideoProfile::default_hevc()
-}
-
-fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVideoProfile {
-    TranscodeVideoProfile {
-        name: "hevc-nvenc".to_owned(),
-        target_codec: "hevc".to_owned(),
-        encoder: "hevc_nvenc".to_owned(),
-        crf: None,
-        cq: Some(22),
-        qp: None,
-        bitrate_kbps: None,
-        preset: Some("p5".to_owned()),
-        tune: Some("hq".to_owned()),
-        codec_profile: Some("main".to_owned()),
-        codec_level: Some("5.1".to_owned()),
-        pixel_format: Some("yuv420p".to_owned()),
-        max_width: None,
-        max_height: None,
-        decode,
-        deinterlace: voom_core::DeinterlaceMode::Off,
-        copy_compatible: false,
-    }
 }
 
 fn nvidia_descriptor() -> NvidiaVideoAcceleratorDescriptor {
@@ -204,6 +183,7 @@ fn profile_videotoolbox(
         copy_compatible: false,
         decode,
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -343,6 +323,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         statistics_tags: &[],
         unstated_colour: &[],
         unmarked_field_order: None,
+        frame_rate: None,
         tags: &SourceTags::NONE,
     };
 
@@ -1085,6 +1066,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         statistics_tags: &[],
         unstated_colour: &[],
         unmarked_field_order: None,
+        frame_rate: None,
         tags: &SourceTags::NONE,
     };
 

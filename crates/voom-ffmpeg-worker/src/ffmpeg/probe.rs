@@ -48,6 +48,16 @@ fn unmarked_field_order(video_stream: &Value) -> Option<&'static str> {
     }
 }
 
+/// The average frame rate as a fraction; `FFprobe` reports `0/0` when it does not know it.
+fn frame_rate(video_stream: &Value) -> Option<(u64, u64)> {
+    let (numerator, denominator) = video_stream
+        .get("avg_frame_rate")
+        .and_then(Value::as_str)?
+        .split_once('/')?;
+    let rate = (numerator.parse().ok()?, denominator.parse().ok()?);
+    (rate.0 > 0 && rate.1 > 0).then_some(rate)
+}
+
 /// Probes the input file and returns key video stream facts needed for
 /// downscale and copy-video revalidation.
 pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProbe, FfmpegError> {
@@ -127,6 +137,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         statistics_tags: statistics_tags(video_stream),
         unstated_colour: unstated_colour(video_stream),
         unmarked_field_order: unmarked_field_order(video_stream),
+        frame_rate: frame_rate(video_stream),
         tags: SourceTags::from_probe(&json),
         attachment_count: json["streams"].as_array().map_or(0, |streams| {
             streams

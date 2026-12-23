@@ -491,7 +491,7 @@ impl Validator<'_> {
         let mut ok = true;
         for setting in settings {
             let key = setting.key.value.as_str();
-            if !ALLOWED.contains(&key) {
+            if !ALLOWED.contains(&key) && !voom_core::EncoderTuning::KEYS.contains(&key) {
                 self.error(
                     DiagnosticCode::InvalidVideoProfileSetting,
                     span,
@@ -632,6 +632,7 @@ impl Validator<'_> {
                 format!("tune `{tune}` invalid for `{}`", descriptor.encoder),
             );
         }
+        self.validate_inline_tuning(span, descriptor, by_key, tune.as_deref());
         let codec_profile = self.inline_optional_str(span, by_key, "codec_profile");
         if let Some(codec_profile) = &codec_profile
             && !descriptor.accepts_codec_profile(codec_profile)
@@ -680,6 +681,25 @@ impl Validator<'_> {
             {
                 self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
             }
+        }
+    }
+
+    fn validate_inline_tuning(
+        &mut self,
+        span: SourceSpan,
+        descriptor: &voom_core::EncoderDescriptor,
+        by_key: &BTreeMap<&str, &ExprAst>,
+        tune: Option<&str>,
+    ) {
+        let preset = self.inline_optional_str(span, by_key, "preset");
+        let values: BTreeMap<_, _> = voom_core::EncoderTuning::KEYS
+            .into_iter()
+            .filter_map(|key| Some((key, self.inline_optional_str(span, by_key, key)?)))
+            .collect();
+        let checked = voom_core::EncoderTuning::from_text(|key| values.get(key).cloned())
+            .and_then(|tuning| tuning.validate(descriptor, preset.as_deref(), tune));
+        if let Err(message) = checked {
+            self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
         }
     }
 

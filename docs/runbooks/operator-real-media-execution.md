@@ -510,6 +510,46 @@ transcode video to hevc {
 
 See [ADR 0169](../adr/0169-deinterlace-files-marked-interlaced.md).
 
+#### Encoder settings
+
+These settings mean the same on every encoder that has them. They go next to `preset` and `crf`, or
+as options such as `--keyframe-seconds 5` to `voom profile create`. Leave a setting out to let the
+encoder choose.
+
+```
+transcode video to hevc {
+  encoder: libx265
+  preset: medium
+  crf: 20
+  keyframe_seconds: 5
+  maxrate_kbps: 12000
+  bufsize_kbps: 24000
+}
+```
+
+| Setting | Meaning | Encoders |
+|---|---|---|
+| `lookahead_frames` | How many frames the encoder looks ahead. More is slower. | `libx265` 10–250, `hevc_nvenc` 10–50, `libaom-av1` 10–48 |
+| `b_frames` | Most B-frames in a row. | `libx265` 0–8, `hevc_nvenc` 0–4 |
+| `keyframe_seconds` | Longest distance between keyframes, 1–60. Shorter makes seeking faster and files larger. | `libx265`, `libsvtav1`, `libaom-av1`, `hevc_nvenc` |
+| `maxrate_kbps`, `bufsize_kbps` | Ceiling of the bit rate, 100–100000, and the buffer over which it is measured, half to ten times the ceiling. Always set both. | `libx265`, `libsvtav1`, `hevc_nvenc` |
+| `adaptive_quantization` | Moves bits to where the eye notices them: `off`, `spatial` (within a picture), `temporal` (between pictures) or `both`. | `hevc_nvenc` all, `libx265` only `off` and `spatial` |
+| `adaptive_quantization_strength` | 1–15; 8 is the encoder's default. Needs `spatial` or `both`. | `libx265`, `hevc_nvenc` |
+
+- A setting that the encoder does not have, or a value outside its limits, is refused when the policy
+  is uploaded. VAAPI and VideoToolbox have none of these settings yet.
+- With `libx265` and the preset `ultrafast` or tune `zerolatency`, set `lookahead_frames` too when
+  `b_frames` is refused.
+- On `hevc_nvenc`, tune `uhq` chooses lookahead, B-frames and adaptive quantization itself, and tune
+  `lossless` has no ceiling and no adaptive quantization.
+- `keyframe_seconds` needs the frame rate. A file whose scan found none is blocked.
+- The ceiling is an average over the buffer, so single seconds can be higher. `hevc_nvenc` can go two to
+  three times above it in the first second of a file.
+- With `codec_level`, `libx265` lowers a ceiling that is above the limit of that level.
+- A new setting does not convert files again that already count as done.
+
+See [ADR 0170](../adr/0170-encoder-settings-with-one-meaning.md).
+
 #### Sample policy catalog
 
 The two-phase policy above is the minimal example. A set of committed samples in

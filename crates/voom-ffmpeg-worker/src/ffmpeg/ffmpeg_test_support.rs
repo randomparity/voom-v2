@@ -40,6 +40,7 @@ pub(super) fn profile_x265_main10() -> TranscodeVideoProfile {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -62,6 +63,7 @@ pub(super) fn profile_svtav1() -> TranscodeVideoProfile {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -84,6 +86,7 @@ pub(super) fn profile_libaom() -> TranscodeVideoProfile {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -106,6 +109,7 @@ pub(super) fn profile_1080p() -> TranscodeVideoProfile {
         copy_compatible: true,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -247,6 +251,7 @@ pub(super) fn profile_vaapi(
         max_height: None,
         decode,
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
         copy_compatible: false,
     }
 }
@@ -281,5 +286,28 @@ pub(super) fn extract_audio_request(root: &Path, selected: u32) -> ExtractAudioR
             provider_stream_index: selected,
         },
         outputs: None,
+    }
+}
+
+pub(super) fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVideoProfile {
+    TranscodeVideoProfile {
+        name: "hevc-nvenc".to_owned(),
+        target_codec: "hevc".to_owned(),
+        encoder: "hevc_nvenc".to_owned(),
+        crf: None,
+        cq: Some(22),
+        qp: None,
+        bitrate_kbps: None,
+        preset: Some("p5".to_owned()),
+        tune: Some("hq".to_owned()),
+        codec_profile: Some("main".to_owned()),
+        codec_level: Some("5.1".to_owned()),
+        pixel_format: Some("yuv420p".to_owned()),
+        max_width: None,
+        max_height: None,
+        decode,
+        deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
+        copy_compatible: false,
     }
 }

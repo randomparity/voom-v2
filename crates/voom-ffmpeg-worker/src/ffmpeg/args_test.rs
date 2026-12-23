@@ -4,7 +4,8 @@ use voom_worker_protocol::TranscodeVideoProfile;
 use super::*;
 use crate::ffmpeg::FfmpegError;
 use crate::ffmpeg::ffmpeg_test_support::{
-    profile_1080p, profile_libaom, profile_svtav1, profile_vaapi, profile_x265_main10,
+    profile_1080p, profile_libaom, profile_nvenc, profile_svtav1, profile_vaapi,
+    profile_x265_main10,
 };
 
 #[test]
@@ -286,4 +287,98 @@ fn codec_level_is_passed_in_the_form_each_software_encoder_obeys() {
             .any(|pair| pair == ["-svtav1-params", "level=51"]),
         "{args:?}"
     );
+}
+
+fn joined(args: &[OsString]) -> String {
+    args.iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn encoder_tuning_becomes_the_arguments_each_encoder_reads() {
+    let all = voom_core::EncoderTuning {
+        lookahead_frames: Some(40),
+        b_frames: Some(3),
+        keyframe_seconds: Some(5),
+        maxrate_kbps: Some(8_000),
+        bufsize_kbps: Some(16_000),
+        adaptive_quantization: Some(voom_core::AdaptiveQuantization::Spatial),
+        adaptive_quantization_strength: Some(12),
+    };
+    let mut x265 = TranscodeVideoProfile::default_hevc();
+    x265.codec_level = Some("5.1".to_owned());
+    x265.tuning = all;
+    assert_eq!(
+        joined(&video_codec_args(&x265, false).unwrap()),
+        "-c:v libx265 -crf 23 -preset medium -bf 3 -maxrate 8000k -bufsize 16000k \
+         -x265-params level-idc=5.1:rc-lookahead=40:aq-mode=2:aq-strength=1.5"
+    );
+
+    let mut nvenc = profile_nvenc(voom_core::VideoDecodeMode::default());
+    let before = joined(&video_codec_args(&nvenc, false).unwrap());
+    nvenc.tuning = all;
+    assert_eq!(
+        joined(&video_codec_args(&nvenc, false).unwrap()),
+        format!(
+            "{before} -bf 3 -maxrate 8000k -bufsize 16000k -rc-lookahead 40 -spatial-aq 1 \
+             -temporal-aq 0 -aq-strength 12"
+        )
+    );
+
+    let mut svtav1 = profile_svtav1();
+    let before = joined(&video_codec_args(&svtav1, false).unwrap());
+    svtav1.tuning.maxrate_kbps = Some(8_000);
+    svtav1.tuning.bufsize_kbps = Some(16_000);
+    let with = joined(&video_codec_args(&svtav1, false).unwrap());
+    assert!(with.contains(" -maxrate 8000k -bufsize 16000k"), "{with}");
+    assert_eq!(with.replace(" -maxrate 8000k -bufsize 16000k", ""), before);
+
+    let mut libaom = profile_libaom();
+    libaom.tuning.lookahead_frames = Some(30);
+    let with = joined(&video_codec_args(&libaom, false).unwrap());
+    assert!(with.contains(" -lag-in-frames 30"), "{with}");
+}
+
+#[test]
+fn adaptive_quantization_modes_are_always_stated_in_full() {
+    use voom_core::AdaptiveQuantization::{Both, Off, Spatial, Temporal};
+    for (mode, x265, nvenc) in [
+        (Off, "aq-mode=0", "-spatial-aq 0 -temporal-aq 0"),
+        (
+            Spatial,
+            "aq-mode=2:aq-strength=1",
+            "-spatial-aq 1 -temporal-aq 0 -aq-strength 8",
+        ),
+        (Temporal, "", "-spatial-aq 0 -temporal-aq 1"),
+        (Both, "", "-spatial-aq 1 -temporal-aq 1 -aq-strength 8"),
+    ] {
+        let mut profile = profile_nvenc(voom_core::VideoDecodeMode::default());
+        profile.tuning.adaptive_quantization = Some(mode);
+        let args = joined(&video_codec_args(&profile, false).unwrap());
+        assert!(args.ends_with(nvenc), "{mode:?}: {args}");
+        if !x265.is_empty() {
+            let mut profile = TranscodeVideoProfile::default_hevc();
+            profile.tuning.adaptive_quantization = Some(mode);
+            let args = joined(&video_codec_args(&profile, false).unwrap());
+            assert!(
+                args.ends_with(&format!("-x265-params {x265}")),
+                "{mode:?}: {args}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keyframe_distance_needs_the_frame_rate_only_when_it_is_set() {
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    assert!(keyframe_args(&profile, None).unwrap().is_empty());
+    profile.tuning.keyframe_seconds = Some(5);
+    assert_eq!(
+        joined(&keyframe_args(&profile, Some((24_000, 1001))).unwrap()),
+        "-g 120"
+    );
+    let error = keyframe_args(&profile, None).unwrap_err();
+    assert!(error.to_string().contains("frame rate"), "{error}");
 }

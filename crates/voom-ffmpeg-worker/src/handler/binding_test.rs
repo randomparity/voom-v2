@@ -26,6 +26,7 @@ fn vaapi_profile(decode: voom_core::VideoDecodeMode) -> TranscodeVideoProfile {
         max_height: None,
         decode,
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
         copy_compatible: false,
     }
 }
@@ -53,6 +54,7 @@ async fn one_shot_nvenc_request_requires_configured_run_local_worker() {
         statistics_tags: Vec::new(),
         unstated_colour: Vec::new(),
         unmarked_field_order: None,
+        frame_rate: None,
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,

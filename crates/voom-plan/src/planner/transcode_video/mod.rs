@@ -207,6 +207,13 @@ fn transcode_profile(
             ));
         }
     };
+    if profile.tuning.keyframe_seconds.is_some()
+        && super::video_facts::frame_rate(snapshot).is_none()
+    {
+        return Err(TranscodeVideoShape::InsufficientFacts(
+            "keyframe_seconds needs the frame rate, which the snapshot does not have".to_owned(),
+        ));
+    }
     if needs_deinterlacing(snapshot, resolved)? {
         if let Some(shape) = deinterlace_shape(snapshot) {
             return Err(shape);
@@ -598,6 +605,7 @@ fn transcode_video_notes(
     if !resolved.deinterlace.is_off() {
         notes.push("deinterlace=bwdif".to_owned());
     }
+    notes.extend(resolved.tuning.parts());
     // Never on a VAAPI profile: that combination is blocked at planning, so a
     // `downscale=` note there would describe work no device will perform.
     if !encoder_is_vaapi(resolved)

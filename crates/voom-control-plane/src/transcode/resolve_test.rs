@@ -26,6 +26,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         copy_compatible: None,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -92,10 +93,12 @@ async fn descriptor_invalid_named_profile_is_config_invalid() {
 async fn inline_profile_gets_synthetic_identity() {
     let (repo, _tmp) = seeded_repo().await;
     let settings = inline_av1_settings(); // libsvtav1, crf 28, preset 6, mp4
-    let resolved =
-        resolve_video_profile_ref(&repo, &voom_policy::VideoProfileRef::Inline(settings))
-            .await
-            .unwrap();
+    let resolved = resolve_video_profile_ref(
+        &repo,
+        &voom_policy::VideoProfileRef::Inline(Box::new(settings)),
+    )
+    .await
+    .unwrap();
     assert!(resolved.profile.name.starts_with("inline-"));
     assert_eq!(resolved.profile.target_codec, "av1");
     assert_eq!(resolved.output_container, "mp4");
@@ -117,11 +120,12 @@ fn offline_resolution_rejects_named_profile_nested_in_rules() {
 }
 
 #[test]
-fn inline_deinterlacing_reaches_the_profile_that_the_planner_reads() {
-    for (setting, expected) in [
-        ("deinterlace: auto", voom_core::DeinterlaceMode::Auto),
-        ("deinterlace: off", voom_core::DeinterlaceMode::Off),
-        ("", voom_core::DeinterlaceMode::Off),
+fn inline_settings_reach_the_profile_that_the_planner_reads() {
+    for (setting, expected, b_frames) in [
+        ("deinterlace: auto", voom_core::DeinterlaceMode::Auto, None),
+        ("deinterlace: off", voom_core::DeinterlaceMode::Off, None),
+        ("b_frames: 2", voom_core::DeinterlaceMode::Off, Some(2)),
+        ("", voom_core::DeinterlaceMode::Off, None),
     ] {
         let mut policy = voom_policy::compile_policy(&format!(
             r#"policy "p" {{ phase v {{ transcode video to hevc {{
@@ -139,5 +143,6 @@ fn inline_deinterlacing_reaches_the_profile_that_the_planner_reads() {
         };
         let resolved = operation.resolved_profile.as_ref().unwrap();
         assert_eq!(resolved.deinterlace, expected, "{setting}");
+        assert_eq!(resolved.tuning.b_frames, b_frames, "{setting}");
     }
 }

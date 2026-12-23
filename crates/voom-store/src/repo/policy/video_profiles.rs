@@ -2,7 +2,8 @@ use crate::StorePool;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{
-    DeinterlaceMode, TranscodeVideoProfile, VideoDecodeMode, VoomError, encoder_descriptor,
+    DeinterlaceMode, EncoderTuning, TranscodeVideoProfile, VideoDecodeMode, VoomError,
+    encoder_descriptor,
 };
 
 use super::Repository;
@@ -33,6 +34,7 @@ pub struct VideoProfile {
     pub copy_compatible: bool,
     pub decode: VideoDecodeMode,
     pub deinterlace: DeinterlaceMode,
+    pub tuning: EncoderTuning,
     /// Soft-retire marker (migration 0021). `None` for active profiles; a
     /// retired profile is hidden from `list` but still resolves by name.
     pub retired_at: Option<OffsetDateTime>,
@@ -61,6 +63,7 @@ pub struct NewVideoProfile {
     pub copy_compatible: bool,
     pub decode: VideoDecodeMode,
     pub deinterlace: DeinterlaceMode,
+    pub tuning: EncoderTuning,
 }
 
 impl NewVideoProfile {
@@ -98,6 +101,7 @@ impl NewVideoProfile {
             copy_compatible: self.copy_compatible,
             decode: self.decode,
             deinterlace: self.deinterlace,
+            tuning: self.tuning,
         };
         voom_core::validate_profile_against_descriptor(&typed).map_err(VoomError::Config)?;
         if !voom_core::is_supported_transcode_video_container(&self.output_container) {
@@ -141,6 +145,7 @@ impl VideoProfile {
             copy_compatible: self.copy_compatible,
             decode: self.decode,
             deinterlace: self.deinterlace,
+            tuning: self.tuning,
         }
     }
 }
@@ -164,7 +169,7 @@ impl Repository for SqliteVideoProfileRepo {}
 const SELECT_COLUMNS: &str = "id, name, target_codec, encoder, crf, cq, qp, bitrate_kbps, \
     preset, tune, codec_profile, codec_level, pixel_format, max_width, max_height, \
     output_container, \
-    copy_compatible, retired_at, decode_backend, deinterlace";
+    copy_compatible, retired_at, decode_backend, deinterlace, tuning";
 
 impl SqliteVideoProfileRepo {
     /// List active (non-retired) profiles ordered by name.
@@ -206,8 +211,8 @@ impl SqliteVideoProfileRepo {
             "INSERT INTO video_profiles \
              (id, name, target_codec, encoder, crf, cq, qp, bitrate_kbps, preset, tune, \
               codec_profile, codec_level, pixel_format, max_width, max_height, \
-              output_container, copy_compatible, decode_backend, deinterlace) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              output_container, copy_compatible, decode_backend, deinterlace, tuning) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&input.name)
@@ -228,6 +233,7 @@ impl SqliteVideoProfileRepo {
         .bind(i64::from(input.copy_compatible))
         .bind(input.decode.as_str())
         .bind(input.deinterlace.as_str())
+        .bind(encode_tuning(input.tuning)?)
         .execute(&self.pool)
         .await;
         match res {
@@ -251,6 +257,7 @@ impl SqliteVideoProfileRepo {
                 copy_compatible: input.copy_compatible,
                 decode: input.decode,
                 deinterlace: input.deinterlace,
+                tuning: input.tuning,
                 retired_at: None,
             }),
             Err(err) => Err(self.classify_insert_error(&input.name, err).await),
@@ -278,7 +285,7 @@ impl SqliteVideoProfileRepo {
                  preset = ?, tune = ?, codec_profile = ?, codec_level = ?, pixel_format = ?, \
                  max_width = ?, \
                  max_height = ?, output_container = ?, copy_compatible = ?, decode_backend = ?, \
-                 deinterlace = ? \
+                 deinterlace = ?, tuning = ? \
              WHERE name = ?",
         )
         .bind(target_codec)
@@ -298,6 +305,7 @@ impl SqliteVideoProfileRepo {
         .bind(i64::from(input.copy_compatible))
         .bind(input.decode.as_str())
         .bind(input.deinterlace.as_str())
+        .bind(encode_tuning(input.tuning)?)
         .bind(&input.name)
         .execute(&self.pool)
         .await
@@ -333,6 +341,11 @@ impl SqliteVideoProfileRepo {
     }
 }
 
+fn encode_tuning(tuning: EncoderTuning) -> Result<String, VoomError> {
+    serde_json::to_string(&tuning)
+        .map_err(|error| VoomError::database(format!("video_profiles.tuning: {error}")))
+}
+
 fn row_to_video_profile(row: &sqlx::sqlite::SqliteRow) -> Result<VideoProfile, VoomError> {
     let map = |field: &'static str| {
         move |e: sqlx::Error| VoomError::database_context(format!("video_profiles.{field}"), e)
@@ -351,6 +364,7 @@ fn row_to_video_profile(row: &sqlx::sqlite::SqliteRow) -> Result<VideoProfile, V
         .try_get("decode_backend")
         .map_err(map("decode_backend"))?;
     let deinterlace: String = row.try_get("deinterlace").map_err(map("deinterlace"))?;
+    let tuning: String = row.try_get("tuning").map_err(map("tuning"))?;
     let to_u32 = |value: i64| {
         u32::try_from(value).map_err(|_| VoomError::database("video_profiles dimension overflow"))
     };
@@ -389,6 +403,8 @@ fn row_to_video_profile(row: &sqlx::sqlite::SqliteRow) -> Result<VideoProfile, V
         retired_at: retired_at.as_deref().map(parse_iso8601).transpose()?,
         decode: VideoDecodeMode::parse(&decode_backend).map_err(VoomError::database)?,
         deinterlace: DeinterlaceMode::parse(&deinterlace).map_err(VoomError::database)?,
+        tuning: serde_json::from_str(&tuning)
+            .map_err(|error| VoomError::database(format!("video_profiles.tuning: {error}")))?,
     })
 }
 

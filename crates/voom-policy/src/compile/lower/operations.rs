@@ -250,7 +250,7 @@ fn lower_transcode_inline(header: &str, settings: &[crate::SettingAst]) -> Compi
     CompiledOperation::TranscodeVideo(crate::compiled::CompiledTranscodeVideoOperation {
         target_codec: codec,
         container,
-        profile: crate::VideoProfileRef::Inline(inline),
+        profile: crate::VideoProfileRef::Inline(Box::new(inline)),
         resolved_profile: None,
     })
 }
@@ -349,6 +349,7 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
         deinterlace: str_at("deinterlace")
             .and_then(|value| voom_core::DeinterlaceMode::parse(&value).ok())
             .unwrap_or_default(),
+        tuning: voom_core::EncoderTuning::from_text(str_at).unwrap_or_default(),
     }
 }
 
