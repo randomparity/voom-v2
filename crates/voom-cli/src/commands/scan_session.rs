@@ -6,15 +6,20 @@ use voom_control_plane::scan::{
     ScanReconciliationEvidence, ScanReconciliationQuery, ScanSession, ScanSessionListQuery,
 };
 use voom_core::{
-    FileLocationId, ScanSessionId, ScanSessionStatus, ScanTerminalReason, StorageRootId,
+    FileLocationId, ScanSessionId, ScanSessionStatus, ScanTerminalReason, StorageRootId, VoomError,
     format_iso8601,
 };
 
 use crate::cli::{ScanSessionCommand, ScanSessionStatusArg};
 use crate::commands::common::{emit_voom_error, open_control_plane};
-use crate::envelope::{Local, emit_ok, emit_ok_page};
+use crate::envelope::{Local, emit_err_with_data_and_warnings, emit_ok, emit_ok_page};
 
 const COMMAND: &str = "scan-session";
+
+/// Shown when a scan ends without success (ADR 0144). True for a session that
+/// published nothing, so it makes no claim about how many files were kept.
+pub(super) const RETAINED_SCAN_WARNING: &str = "Previously published observations remain in the \
+     catalog. Only successful scan completion reconciles absent locations.";
 
 #[derive(Debug, Serialize)]
 struct SessionEnvelopeData {
@@ -143,11 +148,12 @@ async fn request(
         cp.request_scan_session(StorageRootId(root), idle_timeout_seconds)
             .await,
         local,
+        Vec::new(),
     )
 }
 
 async fn show(cp: &ControlPlane, id: u64, local: Local) -> io::Result<i32> {
-    emit_session(cp.scan_session(ScanSessionId(id)).await, local)
+    emit_session(cp.scan_session(ScanSessionId(id)).await, local, Vec::new())
 }
 
 async fn list(
@@ -215,15 +221,29 @@ async fn cancel(cp: &ControlPlane, id: u64, reason: String, local: Local) -> io:
         Ok(reason) => reason,
         Err(error) => return emit_voom_error(COMMAND, &error, local),
     };
-    emit_session(
-        cp.cancel_scan_session(ScanSessionId(id), reason).await,
-        local,
-    )
+    let warnings = vec![RETAINED_SCAN_WARNING.to_owned()];
+    match cp.cancel_scan_session(ScanSessionId(id), reason).await {
+        // The scan already ended, or this cancel found it stale and ended it.
+        Err(error @ VoomError::Conflict(_)) => {
+            emit_err_with_data_and_warnings(
+                COMMAND,
+                (),
+                error.code(),
+                error.to_string(),
+                None,
+                Some(local),
+                warnings,
+            )?;
+            Ok(2)
+        }
+        result => emit_session(result, local, warnings),
+    }
 }
 
 fn emit_session(
-    result: Result<ScanSession, voom_core::VoomError>,
+    result: Result<ScanSession, VoomError>,
     local: Local,
+    warnings: Vec<String>,
 ) -> io::Result<i32> {
     match result {
         Ok(session) => emit_ok(
@@ -232,7 +252,7 @@ fn emit_session(
                 session: SessionData::from(session),
             },
             Some(local),
-            Vec::new(),
+            warnings,
         )
         .map(|()| 0),
         Err(error) => emit_voom_error(COMMAND, &error, local),

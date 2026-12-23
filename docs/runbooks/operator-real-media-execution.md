@@ -406,16 +406,27 @@ voom scan --root <storage-root-id>
 Requests a durable scan run and polls it to a terminal state (`--no-wait`
 exits after the request). The bytes are read by the storage-owner node's
 agent, so that node's config must declare `scan_library`, `hash_file`, and
-`probe_file` workers (see `operator-node-agent.md`); publication happens when
-the session completes. Non-media files (unsupported extensions) are excluded
-at discovery.
+`probe_file` workers (see `operator-node-agent.md`). Non-media files
+(unsupported extensions) are excluded at discovery.
+
+Files become usable while the scan runs: each accepted batch publishes its files
+at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
+how to select one file. Publishing starts no work by itself.
+
+Only a successful scan tells you what is missing. It marks unseen files of that
+root as absent. A failed, cancelled or stale scan keeps what it published, marks
+nothing as absent, and can leave the root partly refreshed. `voom scan` and
+`voom scan-session cancel` print a warning that says so. `observation_count`
+counts the files the scan reported, not the files it published. Before you treat
+an input set as the whole library, check that the latest scan of every root in it
+succeeded.
 
 Run the same command again to refresh provider facts, such as cover-art metadata,
 for files ingested by an older probe worker. A rescan covers the selected root;
-there is no file-selection flag. Successful completion appends a snapshot for each
+there is no file-selection flag. Each accepted batch appends a snapshot for each
 primary with agreed probe evidence, including unchanged files. Unchanged content
 keeps its file-version identity. Files without usable probe evidence retain their
-previous snapshots, and failed completion publishes no refresh.
+previous snapshots.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an
@@ -547,7 +558,16 @@ voom policy input create-from-scan --root <storage-root-id> --slug lib1
 
 Builds one input set covering live **video** file-versions under this root; non-video /
 unprobeable files are skipped (the envelope reports `included_count` /
-`skipped_count`). Capture `input_set_id`.
+`skipped_count`). Capture `input_set_id`. During a scan it covers only the files
+published so far.
+
+To select one published file, also while its scan is still running:
+
+```
+voom policy input create-from-scan --slug one-file \
+  --file-version-id <version_id> --media-snapshot-id <snapshot_id> \
+  --container <container> --video-codec <codec>
+```
 
 Policy-input creation accepts at most 10,000 aggregate members and 32 MiB of
 serialized draft data. An ordinary whole-scan input uses one member for its

@@ -16,7 +16,7 @@ use voom_store::repo::execution::remote_idempotency::{
 use voom_store::repo::library::library_roots::EffectiveLibraryRoot;
 use voom_store::repo::scan::sessions::{
     CompleteScanSessionInput, NewScanObservationBatch, NewScanSession, ScanBatchOutcome,
-    ScanCompletionRecord, is_completion_commit_lock_conflict,
+    ScanCompletionRecord, SqliteScanSessionRepo, is_completion_commit_lock_conflict,
 };
 pub use voom_store::repo::scan::sessions::{
     ScanObservation, ScanReconciliationEvidence, ScanReconciliationPage, ScanReconciliationQuery,
@@ -533,17 +533,9 @@ impl ControlPlane {
         let mut mutation =
             voom_store::tx::begin_savepoint(&mut tx, "scan completion publication savepoint")
                 .await?;
-        super::publish::publish_session_evidence_in_tx(
-            self,
-            &mut mutation,
-            session.id,
-            session.storage_root_id,
-            now,
-        )
-        .await?;
-        let completion = self
+        let prepared = self
             .scan_session_repo()
-            .complete_in_tx(
+            .prepare_completion_in_tx(
                 &mut mutation,
                 CompleteScanSessionInput {
                     scan_session_id: session.id,
@@ -557,6 +549,22 @@ impl ControlPlane {
                 },
             )
             .await;
+        let completion = match prepared {
+            Ok(prepared) => {
+                super::publish::publish_evidence_in_tx(
+                    self,
+                    &mut mutation,
+                    prepared.unpublished(),
+                    session.storage_root_id,
+                    now,
+                )
+                .await?;
+                self.scan_session_repo()
+                    .complete_in_tx(&mut mutation, prepared)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let completion = match completion {
             Ok(completion) => {
                 commit_tx(mutation).await?;
@@ -601,31 +609,55 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &replay, session, error, now)
                 .await;
         }
-        let outcome = self
-            .scan_session_repo()
-            .accepted_batch_in_tx(
-                &mut tx,
-                NewScanObservationBatch {
-                    scan_session_id: input.scan_session_id,
-                    sequence: input.sequence,
-                    request_hash: input.request_hash,
-                    observations: input.observations,
-                    accepted_at: now,
-                    next_progress_deadline_at: progress_deadline(
-                        now,
-                        session.idle_timeout_seconds,
-                    )?,
-                },
-            )
-            .await;
-        let outcome = match outcome {
-            Ok(outcome) => RemoteScanBatchOutcome::from(outcome),
-            Err(error) => return self.finish_scan_error(tx, &replay, error).await,
+        let batch = NewScanObservationBatch {
+            scan_session_id: input.scan_session_id,
+            sequence: input.sequence,
+            request_hash: input.request_hash,
+            observations: input.observations,
+            accepted_at: now,
+            next_progress_deadline_at: progress_deadline(now, session.idle_timeout_seconds)?,
         };
-        append_batch_event(self, &mut tx, &outcome, now).await?;
+        // A replayable error commits its outer replay reservation. Isolate the
+        // batch so that error cannot commit partial observations or identity.
+        let mut mutation =
+            voom_store::tx::begin_savepoint(&mut tx, "scan batch publication savepoint").await?;
+        let outcome = match self
+            .persist_and_publish_batch_in_tx(&mut mutation, batch, session.storage_root_id, now)
+            .await
+        {
+            Ok(outcome) => {
+                commit_tx(mutation).await?;
+                outcome
+            }
+            Err(error) => {
+                mutation.rollback().await.map_err(|rollback| {
+                    VoomError::database_context("scan batch publication rollback", rollback)
+                })?;
+                return self.finish_scan_error(tx, &replay, error).await;
+            }
+        };
         self.complete_scan_ok_in_tx(&mut tx, &replay, &outcome)
             .await?;
         commit_tx(tx).await?;
+        Ok(outcome)
+    }
+
+    async fn persist_and_publish_batch_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        batch: NewScanObservationBatch,
+        storage_root_id: StorageRootId,
+        now: OffsetDateTime,
+    ) -> Result<RemoteScanBatchOutcome, VoomError> {
+        let accepted = self
+            .scan_session_repo()
+            .accepted_batch_in_tx(tx, batch)
+            .await?;
+        let observations = SqliteScanSessionRepo::batch_observations_in_tx(tx, &accepted).await?;
+        super::publish::publish_evidence_in_tx(self, tx, &observations, storage_root_id, now)
+            .await?;
+        let outcome = RemoteScanBatchOutcome::from(accepted);
+        append_batch_event(self, tx, &outcome, now).await?;
         Ok(outcome)
     }
 

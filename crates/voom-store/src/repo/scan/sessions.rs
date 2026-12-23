@@ -485,16 +485,34 @@ impl SqliteScanSessionRepo {
             })
     }
 
-    pub async fn complete_in_tx(
+    /// Check the whole ledger and collect evidence no batch has published yet.
+    ///
+    /// The caller publishes [`PreparedScanCompletion::unpublished`] and passes
+    /// the value to [`Self::complete_in_tx`] in the same transaction.
+    pub async fn prepare_completion_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         input: CompleteScanSessionInput,
-    ) -> Result<ScanCompletionRecord, VoomError> {
+    ) -> Result<PreparedScanCompletion, VoomError> {
         let session = completion_session_in_tx(tx, &input).await?;
         validate_completion_high_watermark_in_tx(tx, &session).await?;
         validate_completion_authority_binding(&session, &input)?;
-        validate_completion_ledger_in_tx(tx, &session).await?;
+        let unpublished = validate_completion_ledger_in_tx(tx, &session).await?;
         validate_completion_request_watermark(&session, &input)?;
+        Ok(PreparedScanCompletion {
+            session,
+            input,
+            unpublished,
+        })
+    }
+
+    /// Reconcile absent locations and mark the prepared session succeeded.
+    pub async fn complete_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        prepared: PreparedScanCompletion,
+    ) -> Result<ScanCompletionRecord, VoomError> {
+        let PreparedScanCompletion { session, input, .. } = prepared;
         let candidates = completion_candidates_in_tx(tx, &session).await?;
         if let Some((intent_id, state, location_id)) =
             consult_scan_reconciliation_artifact_intent_lock_in_tx(
@@ -521,43 +539,36 @@ impl SqliteScanSessionRepo {
         })
     }
 
-    /// Load every observation of one session in discovery order.
+    /// Load the observations of one accepted batch in discovery order.
     ///
-    /// Publication input for completion (ADR 0077): evidence-bearing rows
-    /// carry their strict evidence payload, decoded and validated here so the
-    /// control plane never trusts raw persisted JSON.
-    pub async fn session_observations_in_tx(
+    /// Publication input (ADR 0144): evidence is decoded and validated here so
+    /// the control plane never trusts raw persisted JSON.
+    pub async fn batch_observations_in_tx(
         tx: &mut StoreTx<'_>,
-        scan_session_id: ScanSessionId,
+        batch: &ScanBatchOutcome,
     ) -> Result<Vec<ScanObservation>, VoomError> {
-        let session_id = i64_from_u64(scan_session_id.0, "scan session ID")?;
-        let mut after_sequence: Option<i64> = None;
-        let mut after_ordinal: Option<i64> = None;
-        let mut observations = Vec::new();
-        loop {
-            let rows = sqlx::query(COMPLETION_OBSERVATION_PAGE_SQL)
-                .bind(session_id)
-                .bind(after_sequence)
-                .bind(after_sequence)
-                .bind(after_sequence)
-                .bind(after_ordinal)
-                .bind(COMPLETION_LEDGER_PAGE_SIZE)
-                .fetch_all(tx.raw_conn())
-                .await
-                .map_err(|error| {
-                    VoomError::database_context("scan session observation page", error)
-                })?;
-            if rows.is_empty() {
-                return Ok(observations);
+        let rows = sqlx::query(
+            "SELECT ordinal, provider_relative_locator, provider_object_identity, size_bytes, \
+             modified_at, stability_started_at, stability_confirmed_at, evidence_json \
+             FROM scan_observations WHERE scan_session_id = ? AND batch_sequence = ? \
+             ORDER BY ordinal ASC",
+        )
+        .bind(i64_from_u64(batch.scan_session_id.0, "scan session ID")?)
+        .bind(i64_from_u64(batch.sequence, "scan batch sequence")?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("scan batch observations", error))?;
+        let mut observations = Vec::with_capacity(rows.len());
+        for (expected, row) in (0_u64..).zip(&rows) {
+            if checked_u64(row, "ordinal")? != expected {
+                return Err(invalid_batch_observations(batch));
             }
-            for row in &rows {
-                let sequence = checked_u64(row, "batch_sequence")?;
-                let ordinal = checked_u64(row, "ordinal")?;
-                after_sequence = Some(i64_from_u64(sequence, "scan observation batch sequence")?);
-                after_ordinal = Some(i64_from_u64(ordinal, "scan observation ordinal")?);
-                observations.push(decode_observation_row(row)?);
-            }
+            observations.push(decode_observation_row(row)?);
         }
+        if u64::try_from(observations.len()).ok() != Some(batch.accepted_observation_count) {
+            return Err(invalid_batch_observations(batch));
+        }
+        Ok(observations)
     }
 
     pub async fn list(&self, query: ScanSessionListQuery) -> Result<ScanSessionPage, VoomError> {
@@ -831,6 +842,24 @@ pub struct CompleteScanSessionInput {
     pub completed_at: OffsetDateTime,
 }
 
+/// A checked completion, with the evidence it still has to publish.
+///
+/// Valid only inside the transaction that prepared it.
+#[derive(Debug)]
+pub struct PreparedScanCompletion {
+    session: ScanSession,
+    input: CompleteScanSessionInput,
+    unpublished: Vec<ScanObservation>,
+}
+
+impl PreparedScanCompletion {
+    /// Evidence from batches accepted without publication, in discovery order.
+    #[must_use]
+    pub fn unpublished(&self) -> &[ScanObservation] {
+        &self.unpublished
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanCompletionRecord {
     pub session: ScanSession,
@@ -987,12 +1016,18 @@ const COMPLETION_BATCH_PAGE_SQL: &str = "SELECT sequence, request_hash, observat
      FROM scan_observation_batches \
      WHERE scan_session_id = ? AND (? IS NULL OR sequence > ?) \
      ORDER BY sequence ASC LIMIT ?";
-const COMPLETION_OBSERVATION_PAGE_SQL: &str = "SELECT batch_sequence, ordinal, \
-     provider_relative_locator, provider_object_identity, size_bytes, modified_at, \
-     stability_started_at, stability_confirmed_at, evidence_json FROM scan_observations \
-     WHERE scan_session_id = ? AND (? IS NULL OR batch_sequence > ? \
-       OR (batch_sequence = ? AND ordinal > ?)) \
-     ORDER BY batch_sequence ASC, ordinal ASC LIMIT ?";
+const COMPLETION_OBSERVATION_PAGE_SQL: &str = "SELECT observation.batch_sequence, \
+     observation.ordinal, observation.provider_relative_locator, \
+     observation.provider_object_identity, observation.size_bytes, observation.modified_at, \
+     observation.stability_started_at, observation.stability_confirmed_at, \
+     observation.evidence_json, batch.published_at_acceptance \
+     FROM scan_observations AS observation \
+     LEFT JOIN scan_observation_batches AS batch \
+       ON batch.scan_session_id = observation.scan_session_id \
+      AND batch.sequence = observation.batch_sequence \
+     WHERE observation.scan_session_id = ? AND (? IS NULL OR observation.batch_sequence > ? \
+       OR (observation.batch_sequence = ? AND observation.ordinal > ?)) \
+     ORDER BY observation.batch_sequence ASC, observation.ordinal ASC LIMIT ?";
 const COMPLETION_OBSERVATION_DISTRIBUTION_SQL: &str = "SELECT (EXISTS( \
      SELECT 1 FROM scan_observation_batches AS batch \
      LEFT JOIN scan_observations AS observation \
@@ -1072,7 +1107,7 @@ struct CompletionLedgerSummary {
 async fn validate_completion_ledger_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-) -> Result<(), VoomError> {
+) -> Result<Vec<ScanObservation>, VoomError> {
     if session.batch_count != session.next_sequence {
         return Err(invalid_completion_ledger(
             session,
@@ -1089,14 +1124,14 @@ async fn validate_completion_ledger_in_tx(
         ));
     }
     validate_completion_observation_distribution_in_tx(tx, session).await?;
-    let actual = validate_completion_observations_in_tx(tx, session).await?;
+    let (actual, unpublished) = validate_completion_observations_in_tx(tx, session).await?;
     if actual != summary.observation_count {
         return Err(invalid_completion_ledger(
             session,
             "observation rows do not equal accepted batch totals",
         ));
     }
-    Ok(())
+    Ok(unpublished)
 }
 
 async fn validate_completion_batches_in_tx(
@@ -1157,7 +1192,7 @@ fn validate_completion_batch_row(
     session: &ScanSession,
     summary: &mut CompletionLedgerSummary,
 ) -> Result<(), VoomError> {
-    validate_publication_mark(row)?;
+    published_at_acceptance(row)?;
     let request_hash = string_column(row, "request_hash")?;
     if !is_lowercase_sha256(&request_hash) {
         return Err(invalid_completion_ledger(
@@ -1212,14 +1247,17 @@ async fn validate_completion_observation_distribution_in_tx(
     Ok(())
 }
 
+/// Decode every observation; return the row count and the evidence-bearing rows
+/// whose batch was not published at acceptance, in discovery order.
 async fn validate_completion_observations_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
-) -> Result<u64, VoomError> {
+) -> Result<(u64, Vec<ScanObservation>), VoomError> {
     let session_id = i64_from_u64(session.id.0, "scan completion session ID")?;
     let mut after_sequence = None;
     let mut after_ordinal = None;
     let mut actual = 0_u64;
+    let mut unpublished = Vec::new();
     loop {
         let rows = sqlx::query(COMPLETION_OBSERVATION_PAGE_SQL)
             .bind(session_id)
@@ -1234,10 +1272,13 @@ async fn validate_completion_observations_in_tx(
                 VoomError::database_context("scan completion observation ledger", error)
             })?;
         if rows.is_empty() {
-            return Ok(actual);
+            return Ok((actual, unpublished));
         }
         for row in &rows {
-            decode_observation_row(row)?;
+            let observation = decode_observation_row(row)?;
+            if !published_at_acceptance(row)? && observation.evidence.is_some() {
+                unpublished.push(observation);
+            }
             let sequence = checked_u64(row, "batch_sequence")?;
             let ordinal = checked_u64(row, "ordinal")?;
             after_sequence = Some(i64_from_u64(sequence, "scan observation batch sequence")?);
@@ -1247,6 +1288,13 @@ async fn validate_completion_observations_in_tx(
             })?;
         }
     }
+}
+
+fn invalid_batch_observations(batch: &ScanBatchOutcome) -> VoomError {
+    VoomError::database(format!(
+        "scan session {} batch {} observation rows do not match its accepted count",
+        batch.scan_session_id, batch.sequence
+    ))
 }
 
 fn invalid_completion_ledger(session: &ScanSession, detail: &str) -> VoomError {
@@ -1529,7 +1577,11 @@ pub fn decode_observation_row(row: &sqlx::sqlite::SqliteRow) -> Result<ScanObser
         .try_get::<Option<String>, _>("evidence_json")
         .map_err(|error| VoomError::database_context("scan_observations.evidence_json", error))?
     {
-        Some(json) => Some(ScanObservationEvidence::parse_database(&json)?),
+        Some(json) => Some(
+            ScanObservationEvidence::parse_database(&json).map_err(|error| {
+                VoomError::database_context("scan_observations.evidence_json", error)
+            })?,
+        ),
         None => None,
     };
     let observation = ScanObservation {
@@ -1946,7 +1998,7 @@ fn validate_batch_link(
     session_id: ScanSessionId,
     sequence: u64,
 ) -> Result<ScanBatchOutcome, VoomError> {
-    validate_publication_mark(row)?;
+    published_at_acceptance(row)?;
     let outcome = batch_outcome_from_row(row, session_id, sequence)?;
     let previous = optional_u64_column(row, "previous_sequence")?;
     let predecessor_sequence = optional_u64_column(row, "predecessor_sequence")?;
@@ -1974,9 +2026,10 @@ fn validate_batch_link(
     Ok(outcome)
 }
 
-fn validate_publication_mark(row: &sqlx::sqlite::SqliteRow) -> Result<(), VoomError> {
+fn published_at_acceptance(row: &sqlx::sqlite::SqliteRow) -> Result<bool, VoomError> {
     match optional_u64_column(row, "published_at_acceptance")? {
-        Some(0 | 1) => Ok(()),
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
         _ => Err(VoomError::database(
             "scan_observation_batches.published_at_acceptance must be 0 or 1",
         )),
@@ -1996,8 +2049,8 @@ async fn insert_batch_in_tx(
 ) -> Result<(), VoomError> {
     sqlx::query(
         "INSERT INTO scan_observation_batches (scan_session_id, sequence, previous_sequence, \
-         request_hash, observation_count, accepted_at, cumulative_observation_count) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         request_hash, observation_count, accepted_at, cumulative_observation_count, \
+         published_at_acceptance) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
     )
     .bind(input.session_id)
     .bind(input.sequence_i64)
