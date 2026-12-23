@@ -961,7 +961,12 @@ async fn plan_extraction_in_tx(
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(|| VoomError::database("extraction staging root missing".to_owned()))?;
-    let descriptors = extraction_descriptors(dispatch, &selection, &root)?;
+    // The key hashes these paths, so they must not name the job: a later job has to find
+    // the operation an earlier one started or committed. Operations from before #1236
+    // also published there.
+    let keyed = extraction_descriptors(dispatch, &selection, &root, |locator| {
+        format!(".committed/audio/{}", job_independent_output_name(locator))
+    })?;
     let mut hash = Sha256::new();
     for field in [
         source_id.0.to_string(),
@@ -972,7 +977,7 @@ async fn plan_extraction_in_tx(
             .unwrap_or_else(|| "legacy".to_owned()),
     ]
     .iter()
-    .chain(descriptors.iter().map(|output| &output.target_path))
+    .chain(keyed.iter().map(|output| &output.target_path))
     {
         hash.update(field.len().to_string());
         hash.update(b":");
@@ -983,7 +988,18 @@ async fn plan_extraction_in_tx(
     let bundle = cp
         .resolve_or_create_primary_bundle_in_tx(tx, source_id, source_path, now)
         .await?;
-    let operation = SqliteAudioExtractOperationRepo::create_planned_in_tx(
+    // Files in different source folders can share a name, so each file has its own folder.
+    // Its versions share that folder: promotion drops a folder that all results of the
+    // file have in common. Where an earlier scan or operation holds a name, use the next.
+    let layout = |kind: &str, key: &str| {
+        extraction_descriptors(dispatch, &selection, &root, |locator| {
+            committed_audio_path(kind, key, locator)
+        })
+    };
+    let by_file = layout("file", &bundle.bundle_id.0.to_string())?;
+    let by_scan = layout("scan", &format!("{}:{}", source_id.0, snapshot_id.0))?;
+    let by_operation = layout("operation", &operation_key)?;
+    let operation = SqliteAudioExtractOperationRepo::create_planned_with_layouts_in_tx(
         tx,
         &NewAudioExtractOperation {
             operation_key: operation_key.clone(),
@@ -992,17 +1008,26 @@ async fn plan_extraction_in_tx(
             source_bundle_id: bundle.bundle_id,
             source_media_snapshot_id: snapshot_id,
         },
-        &descriptors,
+        &[&by_file, &by_scan, &by_operation, &keyed],
         now,
     )
     .await?;
     Ok((operation, root))
 }
 
+/// `.committed/audio/<kind>-<token of key>/<file name>`.
+fn committed_audio_path(kind: &str, key: &str, locator: &ProviderRelativeLocator) -> String {
+    let token = blake3::hash(key.as_bytes()).to_hex();
+    let locator = locator.as_str();
+    let name = locator.rsplit('/').next().unwrap_or(locator);
+    format!(".committed/audio/{kind}-{}/{name}", &token[..16])
+}
+
 fn extraction_descriptors(
     dispatch: &voom_worker_protocol::MediaExtractAudioDispatch,
     selection: &crate::audio::selection::ExtractAudioSelectionPlan,
     root: &voom_store::repo::library::library_roots::LibraryRoot,
+    target: impl Fn(&ProviderRelativeLocator) -> String,
 ) -> Result<Vec<NewAudioExtractOutput>, VoomError> {
     let root_id = root.id;
     let mut descriptors = Vec::with_capacity(selection.outputs.len());
@@ -1018,12 +1043,8 @@ fn extraction_descriptors(
                 "extraction descriptor/dispatch correlation failed".to_owned(),
             ));
         }
-        // The operation key hashes this path, so it must not name the job: a later
-        // job has to find the operation an earlier one started or committed.
-        let target = ProviderRelativeLocator::new(format!(
-            ".committed/audio/{}",
-            job_independent_output_name(&output.output.provider_relative_locator)
-        ))?;
+        let target =
+            ProviderRelativeLocator::new(target(&output.output.provider_relative_locator))?;
         descriptors.push(NewAudioExtractOutput {
             output_id: selected.output_id.clone(),
             source_snapshot_stream_id: selected.stream.snapshot_stream_id.clone(),
@@ -1063,22 +1084,15 @@ async fn plan_synthesis_in_tx(
         .operation_id
         .ok_or_else(|| VoomError::database("synthesis operation id missing".to_owned()))?;
     let key = format!("synthesize:{}:{operation_id}", source_id.0);
-    let token = blake3::hash(key.as_bytes()).to_hex();
     let root = cp
         .libraries()
         .get_library_root_in_tx(tx, dispatch.output.storage_root_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis staging root missing".to_owned()))?;
-    let name = dispatch
-        .output
-        .provider_relative_locator
-        .as_str()
-        .rsplit('/')
-        .next()
-        .ok_or_else(|| VoomError::database("synthesis output name missing".to_owned()))?;
-    let target = ProviderRelativeLocator::new(format!(
-        ".committed/audio/operation-{}/{name}",
-        &token[..16]
+    let target = ProviderRelativeLocator::new(committed_audio_path(
+        "operation",
+        &key,
+        &dispatch.output.provider_relative_locator,
     ))?;
     let descriptors: Vec<voom_plan::planner::audio::SynthesizeAudioCompanionDescriptor> =
         serde_json::from_value(

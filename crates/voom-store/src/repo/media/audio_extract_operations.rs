@@ -583,7 +583,7 @@ impl SqliteAudioExtractOperationRepo {
         let Some(record) = load_record_by_key(tx, &input.operation_key).await? else {
             return Ok(None);
         };
-        require_exact_replay(&record, input, outputs)?;
+        require_exact_replay(&record, input, &[outputs])?;
         Ok(Some(record))
     }
 
@@ -897,12 +897,31 @@ impl SqliteAudioExtractOperationRepo {
         outputs: &[NewAudioExtractOutput],
         now: OffsetDateTime,
     ) -> Result<AudioExtractOperationRecord, VoomError> {
-        validate_new_operation(input, outputs)?;
+        Self::create_planned_with_layouts_in_tx(tx, input, &[outputs], now).await
+    }
+
+    /// Like [`Self::create_planned_in_tx`], for outputs that can go to several places.
+    ///
+    /// `layouts` holds the same outputs with different target paths, best first. A new
+    /// operation gets the first one that no other operation reserves; a stored operation
+    /// keeps the one it was recorded with.
+    ///
+    /// # Errors
+    /// As [`Self::create_planned_in_tx`]; `Conflict` only when every layout is reserved.
+    pub async fn create_planned_with_layouts_in_tx(
+        tx: &mut StoreTx<'_>,
+        input: &NewAudioExtractOperation,
+        layouts: &[&[NewAudioExtractOutput]],
+        now: OffsetDateTime,
+    ) -> Result<AudioExtractOperationRecord, VoomError> {
+        for outputs in layouts {
+            validate_new_operation(input, outputs)?;
+        }
         let mut epoch: u32 = 0;
         loop {
             let operation_key = abandonment_epoch_key(&input.operation_key, epoch);
             let Some(existing) = load_record_by_key(tx, &operation_key).await? else {
-                require_unreserved_targets(tx, outputs).await?;
+                let outputs = first_unreserved_layout(tx, layouts).await?;
                 let planned = NewAudioExtractOperation {
                     operation_key,
                     ..input.clone()
@@ -910,7 +929,7 @@ impl SqliteAudioExtractOperationRepo {
                 return insert_planned(tx, &planned, outputs, now).await;
             };
             if existing.operation.state != AudioExtractOperationState::Abandoned {
-                require_exact_replay(&existing, input, outputs)?;
+                require_exact_replay(&existing, input, layouts)?;
                 return Ok(existing);
             }
             epoch = epoch.checked_add(1).ok_or_else(|| {
@@ -2138,6 +2157,21 @@ fn abandonment_epoch_key(base: &str, epoch: u32) -> String {
     }
 }
 
+async fn first_unreserved_layout<'a>(
+    tx: &mut StoreTx<'_>,
+    layouts: &[&'a [NewAudioExtractOutput]],
+) -> Result<&'a [NewAudioExtractOutput], VoomError> {
+    let mut held = VoomError::Internal("audio extraction operation has no layout".to_owned());
+    for outputs in layouts {
+        match require_unreserved_targets(tx, outputs).await {
+            Ok(()) => return Ok(outputs),
+            Err(error @ VoomError::Conflict(_)) => held = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(held)
+}
+
 /// Refuse a plan whose target path a non-abandoned operation still reserves.
 async fn require_unreserved_targets(
     tx: &mut StoreTx<'_>,
@@ -2557,18 +2591,20 @@ fn optional_id<T>(
 fn require_exact_replay(
     record: &AudioExtractOperationRecord,
     input: &NewAudioExtractOperation,
-    outputs: &[NewAudioExtractOutput],
+    layouts: &[&[NewAudioExtractOutput]],
 ) -> Result<(), VoomError> {
     let operation_matches = record.operation.operation_id == input.operation_id
         && record.operation.source_file_version_id == input.source_file_version_id
         && record.operation.source_bundle_id == input.source_bundle_id
         && record.operation.source_media_snapshot_id == input.source_media_snapshot_id;
-    let outputs_match = record.outputs.len() == outputs.len()
-        && record
-            .outputs
-            .iter()
-            .zip(outputs)
-            .all(|(stored, requested)| output_matches(stored, requested));
+    let outputs_match = layouts.iter().any(|outputs| {
+        record.outputs.len() == outputs.len()
+            && record
+                .outputs
+                .iter()
+                .zip(*outputs)
+                .all(|(stored, requested)| output_matches(stored, requested))
+    });
     if operation_matches && outputs_match {
         return Ok(());
     }
