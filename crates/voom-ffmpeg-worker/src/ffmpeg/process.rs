@@ -105,26 +105,25 @@ fn command_error(output: &std::process::Output) -> String {
     )
 }
 
-/// Cut each long line to its start, so `FFmpeg`'s multi-kilobyte pixel-format lists do not
-/// push the lines naming the cause out of the bounded diagnostic. A carriage return also
-/// ends a line: `FFmpeg` ends progress updates with one and may write an error straight after.
+/// Cut the middle out of each long line, so `FFmpeg`'s multi-kilobyte pixel-format lists do
+/// not push the lines naming the cause out of the bounded diagnostic. The end stays because
+/// `FFmpeg` writes the cause after a path. A carriage return also ends a line: `FFmpeg` ends progress updates with one and may write an error straight after.
 fn shorten_long_lines(diagnostic: &str) -> String {
-    const MAX_LINE_BYTES: usize = 300;
+    const HEAD_BYTES: usize = 200;
+    const TAIL_BYTES: usize = 200;
     let mut shortened = String::with_capacity(diagnostic.len());
     for line in diagnostic.split_inclusive(['\n', '\r']) {
         let text = line.trim_end_matches(['\n', '\r']);
-        if text.len() <= MAX_LINE_BYTES {
+        if text.len() <= HEAD_BYTES + TAIL_BYTES {
             shortened.push_str(line);
             continue;
         }
-        let mut end = MAX_LINE_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let head = text.floor_char_boundary(HEAD_BYTES);
+        let tail = text.ceil_char_boundary(text.len() - TAIL_BYTES);
         shortened.extend([
-            &text[..end],
-            &format!(" [{} bytes omitted]", text.len() - end),
-            &line[text.len()..],
+            &text[..head],
+            &format!(" [{} bytes omitted] ", tail - head),
+            &line[tail..],
         ]);
     }
     shortened

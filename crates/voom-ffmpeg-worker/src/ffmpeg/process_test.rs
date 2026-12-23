@@ -46,7 +46,7 @@ fn command_error_drops_long_format_lists_and_keeps_the_cause() {
          [vf#0:0] Error reinitializing filters!\n"
     )));
 
-    assert!(message.len() < 600, "{} bytes: {message}", message.len());
+    assert!(message.len() < 700, "{} bytes: {message}", message.len());
     assert!(
         message.starts_with("status 218: [graph] Impossible to convert"),
         "{message}"
@@ -73,8 +73,25 @@ fn command_error_keeps_an_error_written_after_carriage_return_progress() {
 }
 
 #[test]
-fn command_error_shortens_multibyte_lines_on_a_character_boundary() {
-    let message = command_error(&failed_output(&"é".repeat(1000)));
+fn command_error_keeps_the_cause_after_a_long_path() {
+    let path = "folder/".repeat(100);
+    let message = command_error(&failed_output(&format!(
+        "Error opening output {path}title.mkv: No such file or directory\n"
+    )));
 
-    assert!(message.contains("[1700 bytes omitted]"), "{message}");
+    assert!(
+        message.contains("Error opening output folder/"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("title.mkv: No such file or directory\n"),
+        "{message}"
+    );
+}
+
+#[test]
+fn command_error_shortens_multibyte_lines_on_a_character_boundary() {
+    let message = command_error(&failed_output(&format!("x{}", "é".repeat(1000))));
+
+    assert!(message.contains("[1602 bytes omitted]"), "{message}");
 }
