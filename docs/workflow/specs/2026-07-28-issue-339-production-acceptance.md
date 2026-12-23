@@ -120,7 +120,6 @@ voom compliance execute \
   --policy-version-id <version-id> \
   --input-set-id <input-set-id> \
   --max-in-flight-files 4 \
-  --staging-root <staging-root> \
   --output-dir <output-root>
 voom compliance report --job-id <job-id>
 # Only after the prior executor has stopped; retain all original settings:
@@ -129,7 +128,6 @@ voom compliance execute \
   --input-set-id <input-set-id> \
   --resume-job-id <latest-attempt-job-id> \
   --max-in-flight-files 4 \
-  --staging-root <staging-root> \
   --output-dir <output-root>
 ```
 

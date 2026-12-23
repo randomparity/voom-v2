@@ -268,8 +268,7 @@ def execute_case(stack, source, codec, mode, tools, stage, output, timing_differ
     assert plan["summary"]["executable_node_count"] == 1
     assert plan["summary"]["blocked_node_count"] == 0
     previous = set(output.rglob("*.mkv"))
-    execution = stack.voom("compliance", "execute", *select, "--staging-root", stage,
-                           "--output-dir", output)["data"]
+    execution = stack.voom("compliance", "execute", *select, "--output-dir", output)["data"]
     assert execution["summary"]["failure_count"] == 0, execution
     assert execution["summary"]["per_operation"]["transcode_audio"]["success_count"] == 1
     assert len(execution["file_phases"]) == 1
@@ -320,7 +319,7 @@ def execute_negative(stack, source, codec, version, diagnostic, stage, output, n
     existing = set(stage.rglob("*")) | set(output.rglob("*"))
     try:
         stack.voom(
-            "compliance", "execute", *select, "--staging-root", stage, "--output-dir", output)
+            "compliance", "execute", *select, "--output-dir", output)
     except RuntimeError as error:
         assert "exit 2" in str(error), error
         evidence = json.loads((stack.evidence / f"cli-{stack.counter:04}.json").read_text())

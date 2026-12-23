@@ -57,8 +57,7 @@ pub fn execute_core(media: &ScenarioMedia) -> io::Result<()> {
     let input_id = run.create_input("published-grammar-core-input", 1)?;
     let preview = run.preview(version_id, input_id)?;
     assert_core_preview(&preview)?;
-    let staging = media.library.clone();
-    let execute = run.execute(version_id, input_id, &staging)?;
+    let execute = run.execute(version_id, input_id)?;
     assert_all_phases_complete(&execute, &["containerize", "encode", "verify"], "C1")?;
     assert_committed_rows(&execute, "C1")?;
     let job_id = number(&execute["data"]["summary"]["job_id"], "C1 job id")?;
@@ -104,8 +103,7 @@ pub fn execute_tracks(media: &ScenarioMedia) -> io::Result<()> {
             && preview["data"]["plan"]["summary"]["blocked_node_count"] == 0,
         format!("T1 preview shape: {preview}"),
     )?;
-    let staging = media.library.clone();
-    let execute = run.execute(version_id, input_id, &staging)?;
+    let execute = run.execute(version_id, input_id)?;
     assert_no_failures(&execute, "T1")?;
     assert_committed_rows(&execute, "T1")?;
     run.assert_cover_art_has_no_flag_placement()?;
@@ -138,8 +136,7 @@ pub fn execute_audio(media: &ScenarioMedia) -> io::Result<()> {
     // This scenario therefore asserts the executable prefix of the chain
     // (every transcode/companion mutation phase commits) and that the run
     // terminates with a well-formed envelope instead of hanging.
-    let staging = media.library.clone();
-    let execute = run.execute_tolerant(version_id, input_id, &staging)?;
+    let execute = run.execute_tolerant(version_id, input_id)?;
     require(
         execute["status"] == "ok" || execute["status"] == "error",
         format!("A1 terminal envelope: {execute}"),
@@ -182,8 +179,7 @@ pub fn execute_control_flow(media: &ScenarioMedia) -> io::Result<()> {
     let input_id = run.create_input("published-grammar-control-flow-input", 3)?;
     let preview = run.preview(version_id, input_id)?;
     assert_control_flow_preview(&preview)?;
-    let staging = media.library.clone();
-    let execute = run.execute(version_id, input_id, &staging)?;
+    let execute = run.execute(version_id, input_id)?;
     assert_control_flow_execute(&execute)?;
     let job_id = number(&execute["data"]["summary"]["job_id"], "F1 job id")?;
     let stored = run.ok(
@@ -423,7 +419,7 @@ impl ScenarioRun {
         )
     }
 
-    fn execute(&self, version_id: u64, input_id: u64, staging: &Path) -> io::Result<Value> {
+    fn execute(&self, version_id: u64, input_id: u64) -> io::Result<Value> {
         self.ok(
             &[
                 "compliance",
@@ -432,8 +428,6 @@ impl ScenarioRun {
                 &version_id.to_string(),
                 "--input-set-id",
                 &input_id.to_string(),
-                "--staging-root",
-                &staging.display().to_string(),
                 "--output-dir",
                 &self.library.join("output").display().to_string(),
             ],
@@ -445,12 +439,7 @@ impl ScenarioRun {
     /// Run `compliance execute` and return its envelope whatever the exit
     /// code — for scenarios whose tail phases are covered by deferred
     /// durable-row wiring.
-    fn execute_tolerant(
-        &self,
-        version_id: u64,
-        input_id: u64,
-        staging: &Path,
-    ) -> io::Result<Value> {
+    fn execute_tolerant(&self, version_id: u64, input_id: u64) -> io::Result<Value> {
         let output = run_cli(
             &self.url,
             &[
@@ -460,8 +449,6 @@ impl ScenarioRun {
                 &version_id.to_string(),
                 "--input-set-id",
                 &input_id.to_string(),
-                "--staging-root",
-                &staging.display().to_string(),
                 "--output-dir",
                 &self.library.join("output").display().to_string(),
             ],

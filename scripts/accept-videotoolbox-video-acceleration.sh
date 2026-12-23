@@ -245,7 +245,6 @@ execute_case() {
     --policy-version-id "$policy_version_id" \
     --input-set-id "$input_set_id" \
     --max-in-flight-files 1 \
-    --staging-root "$task_tmp/media/staging" \
     --output-dir "$task_tmp/media/output"
   assert_production_execution "$case_name" "$execute_json"
 
