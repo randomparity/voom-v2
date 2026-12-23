@@ -805,8 +805,9 @@ Each command has a `command_line` that you can paste into a shell. It names the 
 so change that path first. Some commands read temporary files that no longer exist. For a remux,
 leave out `--global-tags` and the file after it.
 
-Every MKV file that VOOM converted has a short tag of four entries: `VOOM_VERSION`, `VOOM_POLICY`,
-`VOOM_ENCODER` and `VOOM_RECORD`. `VOOM_ENCODER` describes the video encode and is missing if VOOM did not encode
+Every file that VOOM converted has a short tag of up to four entries: `VOOM_VERSION`, `VOOM_POLICY`,
+`VOOM_ENCODER` and `VOOM_RECORD`. In extracted OGG audio, `ffprobe` shows them on the audio stream.
+`VOOM_ENCODER` describes the video encode and is missing if VOOM did not encode
 the video. If you have only the file, read its `VOOM_RECORD` and use
 `voom file explain --record <ID>`.
 

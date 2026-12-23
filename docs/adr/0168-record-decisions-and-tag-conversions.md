@@ -22,12 +22,13 @@ policy and settings that made it.
 4. `voom file explain "<path>"` and `voom file explain --record <id>` read the stored rows. They show
    the file's versions back to the original and, newest first, each run with its decisions, work,
    attempts, failures and commands (ADR 0167). They change nothing.
-5. FFmpeg and mkvmerge write four entries into each file they make: `VOOM_VERSION`, `VOOM_POLICY`,
+5. FFmpeg and mkvmerge write up to four entries into each file they make: `VOOM_VERSION`, `VOOM_POLICY`,
    `VOOM_ENCODER` and `VOOM_RECORD`. The record is the ticket ID, which `--record` takes. The entries
    hold no paths or host names. The control plane sets them when it hands out the work.
 6. In MP4 the entries go into the `grouping` field. Its other text is kept, and entries of an earlier
    conversion are replaced.
-7. `VOOM_ENCODER` describes the video. A step that copies the video keeps it.
+7. `VOOM_ENCODER` describes the video. A step that copies the video keeps it, and extracted audio has
+   none.
 8. ADR 0161 also applies to the output of `voom file explain`: it contains local paths and is only
    for the operator.
 
@@ -37,6 +38,11 @@ policy and settings that made it.
   after unfinished media work is drained.
 - Files and runs from before the upgrade have no decisions and no tag. `voom file explain` shows
   what exists.
+- Statements that lead to one remux share its outcome, reason and settings, also a statement that
+  the file already met.
+- A phase that VOOM refuses to run as planned still has its decisions. If the planner itself fails,
+  there are none, and the reason is only in the output of the command that started the run.
+- A remux drops other container tags of the source, such as a comment, as it did before.
 - The workers can tag MP4 files, but the control plane currently asks only for Matroska video files.
 - The same conversion made by two jobs gives files with different bytes, because the record differs.
 - Reused audio (ADR 0109) keeps the record of the job that made it.

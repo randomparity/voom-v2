@@ -6,8 +6,9 @@ use super::dispositions::{Disposition, phase_error_strategy};
 use super::finalize::phase_ordinal;
 use super::planning::{classify_phase, phase_draft, resolved_phase_policy};
 use super::{
-    FilePipelineFailure, FilePipelineOutcome, PhaseDispatchFailure, PhaseEntry, PhaseFile,
-    PhaseLoopInputs, PlannedPhase, file_pipeline_failure, should_continue_after_dispatch_failure,
+    DecidedPhase, FilePipelineFailure, FilePipelineOutcome, PhaseDispatchFailure, PhaseEntry,
+    PhaseFile, PhaseLoopInputs, PlannedPhase, file_pipeline_failure,
+    should_continue_after_dispatch_failure,
 };
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -146,17 +147,20 @@ impl<'a> PhaseLoop<'a> {
                     self.last_run.as_ref(),
                 ));
             }
-            let mut planned = self
+            let decided = self
                 .plan_phase_for_files(phase_name, &entry.entering)
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             self.record_phase_decisions(
                 phase_ordinal,
                 phase_name,
                 &entry.entering,
-                &planned.decisions,
+                &decided.decisions,
             )
             .await
             .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
+            let mut planned = decided
+                .planned
+                .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             self.record_phase_entry(phase_ordinal, phase_name, &entry.entering)
                 .await
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
@@ -396,7 +400,7 @@ impl<'a> PhaseLoop<'a> {
         &self,
         phase_name: &str,
         entering: &[PhaseFile],
-    ) -> Result<PlannedPhase, VoomError> {
+    ) -> Result<DecidedPhase, VoomError> {
         let gate_admission = phase_gate_admission(&self.policy, phase_name, entering)?;
         let admitted = entering
             .iter()
@@ -423,7 +427,6 @@ impl<'a> PhaseLoop<'a> {
         .map_err(voom_plan::PlanGenerationError::into_voom_error)?;
         let report = voom_plan::generate_compliance_report(&plan)
             .map_err(voom_plan::ComplianceReportError::into_voom_error)?;
-        let dispositions = classify_phase(entering, &plan)?;
         let error_strategy = phase_error_strategy(&self.policy, phase_name)?;
         let decisions = phase_decisions(
             &self.policy,
@@ -432,13 +435,13 @@ impl<'a> PhaseLoop<'a> {
             &gate_admission,
             planned_decisions,
         )?;
-        Ok(PlannedPhase {
+        let planned = classify_phase(entering, &plan).map(|dispositions| PlannedPhase {
             plan,
             report,
             dispositions,
             error_strategy,
-            decisions,
-        })
+        });
+        Ok(DecidedPhase { decisions, planned })
     }
 
     async fn dispatch_phase_work(

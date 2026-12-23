@@ -154,6 +154,12 @@ async fn a_record_leaves_out_what_happened_to_the_file_later() {
         .await
         .unwrap();
 
+    let versions: Vec<_> = explanation
+        .versions
+        .iter()
+        .map(|version| version.file_version_id)
+        .collect();
+    assert_eq!(versions, [2, 1]);
     assert_eq!(explanation.runs.len(), 1);
     assert_eq!(explanation.runs[0].job_id, 7);
     let unknown = cp

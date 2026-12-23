@@ -13,7 +13,7 @@ use voom_store::repo::execution::file_history::{
 };
 use voom_store::repo::execution::policy_decisions::RecordedDecision;
 use voom_store::repo::execution::tool_runs::ToolRun;
-use voom_store::tx::begin_read_then_write;
+use voom_store::tx::begin_read_only;
 
 use crate::ControlPlane;
 use crate::workflow::plan::policy_bridge::policy_workflow_node_id;
@@ -172,7 +172,7 @@ impl ControlPlane {
         &self,
         subject: &ExplainSubject,
     ) -> Result<FileExplanation, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "explain file").await?;
+        let mut tx = begin_read_only(&self.pool, "explain file").await?;
         let history = self.file_history();
         let (versions, up_to_job) = match subject {
             ExplainSubject::Path { path, root } => {
@@ -182,7 +182,7 @@ impl ControlPlane {
                 (versions, None)
             }
             ExplainSubject::Record(ticket_id) => {
-                let (job_id, source) = history
+                let ticket = history
                     .ticket_source_in_tx(&mut tx, *ticket_id)
                     .await?
                     .ok_or_else(|| {
@@ -190,8 +190,14 @@ impl ControlPlane {
                             "record {ticket_id} names no work on a file in this database"
                         ))
                     })?;
-                let versions = history.versions_in_tx(&mut tx, &[source], false).await?;
-                (versions, Some(job_id))
+                let mut seeds = vec![ticket.file_version_id];
+                if let Some(result) = &ticket.result {
+                    let mut results = BTreeSet::new();
+                    collect_results(result, &mut results);
+                    seeds.extend(results.into_iter().map(FileVersionId));
+                }
+                let versions = history.versions_in_tx(&mut tx, &seeds, false).await?;
+                (versions, Some(ticket.job_id))
             }
         };
         let version_ids: Vec<FileVersionId> = versions.iter().map(|version| version.id).collect();

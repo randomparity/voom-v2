@@ -49,6 +49,14 @@ pub struct RunRecord {
     pub starting_file_version_id: FileVersionId,
 }
 
+/// What a ticket worked on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TicketSource {
+    pub job_id: JobId,
+    pub file_version_id: FileVersionId,
+    pub result: Option<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkRecord {
     pub ticket_id: TicketId,
@@ -247,7 +255,7 @@ impl SqliteFileHistoryRepo {
         .collect()
     }
 
-    /// The job and file version a ticket worked on.
+    /// The job and file version a ticket worked on, and its stored result.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the row cannot be read.
@@ -255,9 +263,9 @@ impl SqliteFileHistoryRepo {
         &self,
         tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
-    ) -> Result<Option<(JobId, FileVersionId)>, VoomError> {
+    ) -> Result<Option<TicketSource>, VoomError> {
         let row = sqlx::query(
-            "SELECT job_id, \
+            "SELECT job_id, result, \
                     json_extract(payload, '$.rendered_payload.source_file_version_id') AS source_id \
              FROM tickets WHERE id = ?",
         )
@@ -268,8 +276,17 @@ impl SqliteFileHistoryRepo {
         let Some(row) = row else {
             return Ok(None);
         };
-        let job_id = optional_number(&row, "job_id")?.map(JobId);
-        Ok(job_id.zip(optional_number(&row, "source_id")?.map(FileVersionId)))
+        let (Some(job_id), Some(source)) = (
+            optional_number(&row, "job_id")?,
+            optional_number(&row, "source_id")?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(TicketSource {
+            job_id: JobId(job_id),
+            file_version_id: FileVersionId(source),
+            result: stored_result(&row)?,
+        }))
     }
 
     /// The attempts at a ticket, in the order they began.
@@ -374,6 +391,12 @@ async fn paths(tx: &mut StoreTx<'_>, version: FileVersionId) -> Result<Vec<PathR
     .collect()
 }
 
+fn stored_result(row: &SqliteRow) -> Result<Option<Value>, VoomError> {
+    column::<Option<String>>(row, "result")?
+        .map(|result| json(&result))
+        .transpose()
+}
+
 fn work(row: &SqliteRow) -> Result<WorkRecord, VoomError> {
     Ok(WorkRecord {
         ticket_id: TicketId(number(row, "id")?),
@@ -382,9 +405,7 @@ fn work(row: &SqliteRow) -> Result<WorkRecord, VoomError> {
         workflow_id: column(row, "workflow_id")?,
         node_id: column(row, "node_id")?,
         source_file_version_id: optional_number(row, "source_id")?.map(FileVersionId),
-        result: column::<Option<String>>(row, "result")?
-            .map(|result| json(&result))
-            .transpose()?,
+        result: stored_result(row)?,
         created_at: time(row, "created_at")?,
         state_changed_at: time(row, "state_changed_at")?,
     })
