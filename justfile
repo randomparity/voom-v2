@@ -135,6 +135,8 @@ _coverage +REPORT:
     export CARGO_TARGET_DIR=target/llvm-cov-target
     source <(cargo llvm-cov show-env --sh)
     cargo llvm-cov clean --workspace
+    # Profiles an earlier run left beside the sources would fail the check below.
+    git clean -fq -- '*.profraw'
     cargo build --workspace --all-features --all-targets
     VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
     cargo llvm-cov report {{REPORT}}
