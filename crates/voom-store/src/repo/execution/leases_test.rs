@@ -2099,11 +2099,13 @@ async fn timeline_for_job_returns_held_and_released_worker_intervals_in_order() 
         timeline,
         vec![
             LeaseInterval {
+                ticket_id: first_ticket_id,
                 worker_id: first_worker_id,
                 acquired_at: T0,
                 released_at: Some(T0 + Duration::seconds(10)),
             },
             LeaseInterval {
+                ticket_id: second_ticket.id,
                 worker_id: second_worker.id,
                 acquired_at: T0 + Duration::seconds(5),
                 released_at: None,

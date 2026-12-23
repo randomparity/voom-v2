@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use voom_core::OperationKind;
-use voom_core::{FailureClass, JobId, VoomError, WorkerId};
+use voom_core::{FailureClass, JobId, TicketId, VoomError, WorkerId};
 use voom_store::repo::execution::leases::{LeaseInterval, SqliteLeaseRepo};
 use voom_store::repo::execution::tickets::{SqliteTicketRepo, TicketState};
 
@@ -14,6 +14,8 @@ pub struct WorkflowRunSummary {
     pub job_id: JobId,
     pub branch_count: u32,
     pub ticket_count: u32,
+    /// Times work of the job was handed to a worker, on any node and including retries:
+    /// one for each lease.
     pub dispatch_count: u64,
     pub retry_count: u64,
     pub failure_count: u64,
@@ -29,7 +31,7 @@ impl WorkflowRunSummary {
     pub(crate) fn merge_invocation(&mut self, next: Self) {
         self.branch_count = self.branch_count.max(next.branch_count);
         self.ticket_count = self.ticket_count.max(next.ticket_count);
-        self.dispatch_count += next.dispatch_count;
+        self.dispatch_count = self.dispatch_count.max(next.dispatch_count);
         self.retry_count = self.retry_count.max(next.retry_count);
         self.failure_count = self.failure_count.max(next.failure_count);
         self.peak_active_workflow_leases = self
@@ -40,7 +42,7 @@ impl WorkflowRunSummary {
         for (operation, next) in next.per_operation {
             let summary = self.per_operation.entry(operation).or_default();
             summary.ticket_count = summary.ticket_count.max(next.ticket_count);
-            summary.dispatch_count += next.dispatch_count;
+            summary.dispatch_count = summary.dispatch_count.max(next.dispatch_count);
             summary.success_count += next.success_count;
             summary.retry_count += next.retry_count;
             summary.failure_count += next.failure_count;
@@ -118,14 +120,9 @@ impl WorkflowRunSummary {
 
     pub(super) fn record_dispatch(
         &mut self,
-        operation: OperationKind,
         worker_id: WorkerId,
         reservations: &HashMap<WorkerId, u32>,
     ) {
-        self.per_operation
-            .entry(operation)
-            .or_default()
-            .dispatch_count += 1;
         let active_total: u32 = reservations.values().copied().sum();
         self.peak_active_workflow_leases = self.peak_active_workflow_leases.max(active_total);
         let active_for_worker = reservations.get(&worker_id).copied().unwrap_or(0);
@@ -154,7 +151,13 @@ impl WorkflowRunSummary {
         elapsed: Duration,
     ) -> Result<(), VoomError> {
         self.elapsed = elapsed;
+        let intervals = leases.timeline_for_job(job_id).await?;
+        self.dispatch_count = u64::try_from(intervals.len()).unwrap_or(u64::MAX);
         self.throughput_per_second = throughput(self.dispatch_count, elapsed);
+        let mut ticket_dispatches: HashMap<TicketId, u64> = HashMap::new();
+        for interval in &intervals {
+            *ticket_dispatches.entry(interval.ticket_id).or_default() += 1;
+        }
         let tickets = tickets.list_for_job(job_id).await?;
         self.ticket_count = u32::try_from(tickets.len()).unwrap_or(u32::MAX);
         let retry_count = tickets.iter().fold(0_u64, |total, ticket| {
@@ -170,8 +173,9 @@ impl WorkflowRunSummary {
             .max(u64::try_from(failure_count).unwrap_or(u64::MAX));
 
         let mut branches = HashSet::new();
-        let mut ticket_counts: BTreeMap<OperationKind, u64> = BTreeMap::new();
+        let mut counts: BTreeMap<OperationKind, (u64, u64)> = BTreeMap::new();
         for ticket in tickets {
+            let dispatches = ticket_dispatches.get(&ticket.id).copied().unwrap_or(0);
             // Skipping is right: a payload this code cannot read says nothing about
             // branches or per-operation counts. Staying silent about it is the spec's
             // decision, not an oversight — see §6a of
@@ -189,18 +193,20 @@ impl WorkflowRunSummary {
             if !is_synthetic_root_ticket(&workflow_payload) {
                 branches.insert(workflow_payload.branch_id);
             }
-            *ticket_counts.entry(workflow_payload.operation).or_default() += 1;
+            let (tickets, dispatched) = counts.entry(workflow_payload.operation).or_default();
+            *tickets += 1;
+            *dispatched += dispatches;
         }
         self.branch_count = u32::try_from(branches.len()).unwrap_or(u32::MAX);
-        for (operation, count) in ticket_counts {
+        for (operation, (tickets, dispatched)) in counts {
             let operation_summary = self.per_operation.entry(operation).or_default();
-            operation_summary.ticket_count = count;
+            operation_summary.ticket_count = tickets;
+            operation_summary.dispatch_count = dispatched;
             operation_summary.elapsed = elapsed;
             operation_summary.throughput_per_second =
                 throughput(operation_summary.dispatch_count, elapsed);
         }
 
-        let intervals = leases.timeline_for_job(job_id).await?;
         let mut transitions = Vec::with_capacity(intervals.len() * 2);
         for LeaseInterval {
             acquired_at,

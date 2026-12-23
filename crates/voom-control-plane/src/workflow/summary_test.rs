@@ -56,7 +56,82 @@ async fn refresh_counts_uses_job_wall_time_and_overlapping_durable_leases() {
 
     assert_eq!(summary.elapsed, elapsed);
     assert_eq!(summary.ticket_count, 2);
+    assert_eq!(summary.dispatch_count, 2);
     assert_eq!(summary.peak_active_workflow_leases, 2);
+}
+
+/// #1178: an owner node's worker takes its lease without the executor, so the count must
+/// come from the leases. A lost first attempt counts too.
+#[tokio::test]
+async fn dispatches_are_counted_from_the_leases_of_any_worker() {
+    let (control, _db) = crate::cases::cp().await;
+    let payload = crate::workflow::plan::ticket_payload::WorkflowTicketPayload::new_for_test(
+        "wf-74",
+        "plan-74",
+        "node-a",
+        "branch-a",
+        OperationKind::IdentifyMedia,
+        serde_json::json!({}),
+    )
+    .to_ticket_payload()
+    .unwrap()
+    .to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) \
+         VALUES (74, 'workflow', 'open', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'); \
+         INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at) \
+         VALUES (84, 'node-worker', 'remote', 'active', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(control.pool_for_test())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tickets \
+         (id, job_id, kind, state, payload, attempt, max_attempts, next_eligible_at, \
+          created_at, state_changed_at) VALUES \
+         (94, 74, 'synthetic.workflow.operation.identify_media', 'succeeded', ?, 2, 2, \
+          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:10Z')",
+    )
+    .bind(&payload)
+    .execute(control.pool_for_test())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO leases \
+         (id, ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, \
+          ttl_seconds, release_reason, released_at) VALUES \
+         (104, 94, 84, 'expired', '2026-01-01T00:00:00Z', '2026-01-01T00:00:02Z', \
+          '2026-01-01T00:00:00Z', 2, 'issuer_lost', '2026-01-01T00:00:02Z'), \
+         (105, 94, 84, 'released', '2026-01-01T00:00:03Z', '2026-01-01T00:01:03Z', \
+          '2026-01-01T00:00:03Z', 60, 'succeeded', '2026-01-01T00:00:10Z')",
+    )
+    .execute(control.pool_for_test())
+    .await
+    .unwrap();
+    let mut summary = WorkflowRunSummary::empty(JobId(74), Duration::ZERO);
+
+    // A second refresh, as after the last file of a run, must not count twice.
+    for _ in 0..2 {
+        summary
+            .refresh_counts(
+                &control.tickets(),
+                &control.leases(),
+                JobId(74),
+                Duration::from_secs(20),
+            )
+            .await
+            .unwrap();
+    }
+
+    let identify = &summary.per_operation[&OperationKind::IdentifyMedia];
+    assert_eq!((summary.dispatch_count, identify.dispatch_count), (2, 2));
+    for throughput in [
+        summary.throughput_per_second,
+        identify.throughput_per_second,
+    ] {
+        assert!((throughput - 0.1).abs() < 1e-9, "{throughput}");
+    }
 }
 
 #[tokio::test]
@@ -193,19 +268,21 @@ async fn an_undecodable_ticket_is_counted_in_the_total_and_missing_from_per_oper
 fn merge_invocation_accumulates_per_operation_successes_across_phases() {
     // Issue #545: the phase-barrier coordinator merges one run summary per
     // phase invocation, so `per_operation` is accumulated, never replaced. The
-    // field-by-field asymmetry is deliberate and load-bearing: `dispatch_count`
-    // and `success_count` are in-memory per-invocation counters and add, while
-    // `ticket_count`, `retry_count` and `failure_count` are recomputed
+    // field-by-field asymmetry is deliberate and load-bearing: `success_count` is an
+    // in-memory per-invocation counter and adds, while `ticket_count`,
+    // `dispatch_count`, `retry_count` and `failure_count` are recomputed
     // job-cumulatively from durable rows by `refresh_counts`, so merging them
     // takes the maximum instead of double-counting the earlier phase.
     let mut accumulated = WorkflowRunSummary::empty(JobId(1), Duration::from_secs(1));
     accumulated.record_success(OperationKind::Remux);
     accumulated.ticket_count = 1;
-    accumulated
+    accumulated.dispatch_count = 1;
+    let remux = accumulated
         .per_operation
         .entry(OperationKind::Remux)
-        .or_default()
-        .ticket_count = 1;
+        .or_default();
+    remux.ticket_count = 1;
+    remux.dispatch_count = 1;
 
     // The transcode phase's own `refresh_counts` sees both phases' durable
     // tickets, so it reports the remux operation again — with a zero success
@@ -213,11 +290,13 @@ fn merge_invocation_accumulates_per_operation_successes_across_phases() {
     let mut transcode_phase = WorkflowRunSummary::empty(JobId(1), Duration::from_secs(2));
     transcode_phase.record_success(OperationKind::TranscodeVideo);
     transcode_phase.ticket_count = 2;
-    transcode_phase
+    transcode_phase.dispatch_count = 2;
+    let remux = transcode_phase
         .per_operation
         .entry(OperationKind::Remux)
-        .or_default()
-        .ticket_count = 1;
+        .or_default();
+    remux.ticket_count = 1;
+    remux.dispatch_count = 1;
     transcode_phase
         .per_operation
         .entry(OperationKind::TranscodeVideo)
@@ -232,8 +311,7 @@ fn merge_invocation_accumulates_per_operation_successes_across_phases() {
         1
     );
     assert_eq!(accumulated.ticket_count, 2);
-    assert_eq!(
-        accumulated.per_operation[&OperationKind::Remux].ticket_count,
-        1
-    );
+    assert_eq!(accumulated.dispatch_count, 2);
+    let remux = &accumulated.per_operation[&OperationKind::Remux];
+    assert_eq!((remux.ticket_count, remux.dispatch_count), (1, 1));
 }

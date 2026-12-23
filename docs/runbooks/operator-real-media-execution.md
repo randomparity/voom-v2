@@ -724,6 +724,10 @@ read-only while the run is in flight — reads never block the running writer.
   counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.
 
+  `summary.dispatch_count` is how many times work was handed to a worker, on any node.
+  Each retry counts again, and so does an audio extraction or synthesis that reuses an
+  earlier result. `summary.per_operation` has the same count for each operation.
+
   This is a **recorded-run breakdown, not a live ticker**: the workflow summary
   and per-file-phase rows are written once, when the run finalizes (or when a
   partial-failure run finalizes what committed). `report --job-id` therefore

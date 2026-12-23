@@ -208,6 +208,8 @@ def main():
             (run / "group-proof-checks.json").write_text(json.dumps(stack.proxy.checks, indent=2))
         before = state()
         bootstrap.private_json(run / "state-before-resume.json", before)
+        job_tickets = [ticket for ticket in before["tickets"] if ticket["job_id"] == executed["summary"]["job_id"]]
+        assert executed["summary"]["dispatch_count"] == len(job_tickets) > 0, "work of the owner node must be counted"
         expected_commits = 4 if args.mode == "chain" else 2
         assert len(before["artifact_commit_records"]) == expected_commits, "every real mutation output must publish a commit"
         assert all(record["state"] == "committed" for record in before["artifact_commit_records"])
