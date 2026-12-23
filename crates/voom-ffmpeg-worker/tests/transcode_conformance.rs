@@ -1079,13 +1079,15 @@ async fn eac3_transcode_preserves_5_1_channels() {
 }
 
 #[tokio::test]
-async fn add_track_synthesis_preserves_surround_and_appends_stereo_companion() {
+async fn add_track_synthesis_places_stereo_companion_after_surround() {
     let preflight = preflight_from_process_env()
         .expect("preflight failed — ensure ffmpeg and ffprobe are available");
     for source_default in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("source.mkv");
         let output = dir.path().join("synthesized.mkv");
+        let subtitles = dir.path().join("source.srt");
+        std::fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:00,200\ntext\n").unwrap();
         let generated = Command::new(&preflight.ffmpeg_path)
             .args([
                 "-hide_banner",
@@ -1095,6 +1097,18 @@ async fn add_track_synthesis_preserves_surround_and_appends_stereo_companion() {
                 "lavfi",
                 "-i",
                 "anullsrc=channel_layout=5.1:sample_rate=48000",
+                "-i",
+            ])
+            .arg(&subtitles)
+            .arg("-attach")
+            .arg(&subtitles)
+            .args([
+                "-metadata:s:t:0",
+                "mimetype=text/plain",
+                "-map",
+                "0:a",
+                "-map",
+                "1:s",
                 // 12032 samples plus the 256-sample E-AC-3 encoder delay fill exactly
                 // eight 1536-sample frames. A partial final frame (FFmpeg 9.1+ flushes
                 // one with discard padding and a short BlockDuration) is not
@@ -1249,7 +1263,7 @@ fn assert_synthesized_audio_file(
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_name,channels:stream_disposition:stream_tags",
+            "stream=index,codec_type,codec_name,channels:stream_disposition:stream_tags",
             "-of",
             "json",
         ])
@@ -1265,7 +1279,11 @@ fn assert_synthesized_audio_file(
         result.selected_output_streams
     );
     let streams = payload["streams"].as_array().unwrap();
-    assert_eq!(streams.len(), 2);
+    let kinds = streams
+        .iter()
+        .map(|stream| stream["codec_type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["audio", "audio", "subtitle", "attachment"]);
     assert_eq!(streams[0]["codec_name"], "eac3");
     assert_eq!(streams[0]["channels"], 6);
     assert_eq!(streams[1]["codec_name"], "aac");
@@ -1279,7 +1297,7 @@ fn assert_synthesized_audio_file(
         streams[1]["disposition"]["default"], 0,
         "AAC companion must not compete with EAC3"
     );
-    for stream in streams {
+    for stream in &streams[..2] {
         assert_eq!(stream["disposition"]["forced"], 1);
         assert_eq!(stream["disposition"]["comment"], 1);
     }

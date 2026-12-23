@@ -94,9 +94,9 @@ pub async fn run_ffmpeg_transcode_audio(
     Ok(probe)
 }
 
-/// `synthesize audio` (ADR 0026, #276): keep every source stream (`-map 0 -c
-/// copy`) and *append* a downmixed companion (`-ac <target_channels>`) per
-/// selected source. Each companion is tagged with the request's (new) snapshot
+/// `synthesize audio` (ADR 0026, #276): copy every source stream and add a downmixed
+/// companion (`-ac <target_channels>`) per selected source, directly after the last
+/// source audio stream. Attachments stay last. Each companion is tagged with the request's (new) snapshot
 /// stream id so the output probe and lineage can identify the derived track.
 async fn run_ffmpeg_synthesize_audio(
     config: &FfmpegConfig,
@@ -146,12 +146,9 @@ async fn run_ffmpeg_synthesize_audio(
     command
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
-        .arg("-map")
-        .arg("0")
-        .arg("-map")
-        .arg("-0:t?")
-        .arg("-c")
-        .arg("copy");
+        .args(["-c", "copy"]);
+    let (through_audio, after_audio) = split_after_last_audio(&input_probe)?;
+    map_source_streams(&mut command, &through_audio);
     append_synthesis_tracks(
         &mut command,
         request,
@@ -159,6 +156,7 @@ async fn run_ffmpeg_synthesize_audio(
         &source_streams,
         target_channels,
     )?;
+    map_source_streams(&mut command, &after_audio);
     if let Some(compatibility) = &request.audio.compatibility {
         append_compatibility_identities(&mut command, &input_probe, compatibility, request)?;
     }
@@ -204,6 +202,37 @@ async fn run_ffmpeg_synthesize_audio(
     Ok(probe)
 }
 
+/// The input indexes of all streams except attachments, split after the last audio one.
+fn split_after_last_audio(probe: &Value) -> Result<(Vec<u64>, Vec<u64>), FfmpegError> {
+    let mut indexes = Vec::new();
+    let mut through_audio = 0;
+    for stream in probe
+        .get("streams")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kind = stream.get("codec_type").and_then(Value::as_str);
+        if kind == Some("attachment") {
+            continue;
+        }
+        indexes.push(stream.get("index").and_then(Value::as_u64).ok_or_else(|| {
+            FfmpegError::OutputFactsMismatch("source stream has no index".to_owned())
+        })?);
+        if kind == Some("audio") {
+            through_audio = indexes.len();
+        }
+    }
+    let after_audio = indexes.split_off(through_audio);
+    Ok((indexes, after_audio))
+}
+
+fn map_source_streams(command: &mut Command, indexes: &[u64]) {
+    for index in indexes {
+        command.arg("-map").arg(format!("0:{index}"));
+    }
+}
+
 fn append_synthesis_tracks(
     command: &mut Command,
     request: &TranscodeAudioRequest,
@@ -222,8 +251,8 @@ fn append_synthesis_tracks(
                 "-default"
             });
     }
-    // Companions are appended after the copied originals, so their output audio
-    // ordinal starts at the original audio-stream count.
+    // Companions follow the copied original audio, so their output audio ordinal
+    // starts at the original audio-stream count.
     let original_audio_count = source_streams.len();
 
     let preserve_observed_ids = source_streams
@@ -388,7 +417,7 @@ fn retained_compatibility_streams<'a>(
         pairs.push((stream, identity));
         previous = Some(identity.provider_stream_index);
     }
-    // Synthesis maps non-attachments, appends one companion, then attachments.
+    // Synthesis keeps source order but maps attachments last.
     pairs.sort_by_key(|(stream, identity)| {
         (
             stream.get("codec_type").and_then(Value::as_str) == Some("attachment"),
@@ -407,10 +436,8 @@ fn append_compatibility_identities(
     let retained = retained_compatibility_streams(probe, settings)?;
     let companion_index = retained
         .iter()
-        .filter(|(stream, _)| {
-            stream.get("codec_type").and_then(Value::as_str) != Some("attachment")
-        })
-        .count();
+        .rposition(|(stream, _)| stream.get("codec_type").and_then(Value::as_str) == Some("audio"))
+        .map_or(0, |last_audio| last_audio + 1);
     for (ordinal, (stream, identity)) in retained.iter().enumerate() {
         let output_index = ordinal + usize::from(ordinal >= companion_index);
         command
