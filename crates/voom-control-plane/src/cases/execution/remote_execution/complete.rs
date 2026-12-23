@@ -1,7 +1,7 @@
 //! Remote lease completion: success path and complete-evidence validation.
 
 use serde_json::Value as JsonValue;
-use voom_core::{FailureClass, NodeId, VoomError, WorkerId};
+use voom_core::{FailureClass, NodeId, TicketId, VoomError, WorkerId};
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
@@ -153,7 +153,7 @@ impl ControlPlane {
         Ok(outcome)
     }
 
-    async fn remote_complete_preflight_in_tx(
+    pub(super) async fn remote_complete_preflight_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         input: &RemoteCompleteInput,
@@ -163,7 +163,8 @@ impl ControlPlane {
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases()
+        let lease = self
+            .leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         let plan = self
@@ -177,10 +178,41 @@ impl ControlPlane {
                 ))
             })?;
         let evidence = validated_artifact_complete_evidence(&input.result, &plan)?;
+        self.require_dispatched_assignment_in_tx(tx, input, lease.ticket_id)
+            .await?;
         Ok(RemoteCompletePrepared {
             plan_id: plan.id,
             evidence,
         })
+    }
+
+    /// The result must repeat the hardware assignment that was dispatched, or none
+    /// when none was (ADR 0049 §7).
+    async fn require_dispatched_assignment_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        input: &RemoteCompleteInput,
+        ticket_id: TicketId,
+    ) -> Result<(), VoomError> {
+        let ticket = self
+            .tickets()
+            .get_in_tx(tx, ticket_id)
+            .await?
+            .ok_or_else(|| VoomError::database("held completion ticket disappeared".to_owned()))?;
+        let sent = self
+            .dispatched_assignment_in_tx(tx, input.worker_id, &ticket.kind, &ticket.payload)
+            .await?;
+        let sent = serde_json::to_value(sent).map_err(|error| {
+            VoomError::Internal(format!("serialize hardware assignment: {error}"))
+        })?;
+        let reported = &input.result["hardware_assignment"];
+        if *reported != sent {
+            return Err(VoomError::Conflict(format!(
+                "remote complete rejected: reported hardware assignment {reported} does not \
+                 match the dispatched {sent}"
+            )));
+        }
+        Ok(())
     }
 
     async fn remote_complete_mutation_in_tx(
@@ -276,7 +308,7 @@ impl ControlPlane {
     }
 }
 
-struct RemoteCompletePrepared {
+pub(super) struct RemoteCompletePrepared {
     plan_id: u64,
     evidence: JsonValue,
 }
