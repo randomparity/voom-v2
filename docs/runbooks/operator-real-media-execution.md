@@ -621,7 +621,8 @@ Without `--output-dir`, all results stay in staging, including intermediates. Th
 command logs a warning on stderr for the final result of each file that finished
 without a blocked or failed phase; the JSON result does not list them. Results of
 blocked or failed files stay in staging with or without `--output-dir`, and are not
-logged.
+logged. "Results" here are committed copies, under `.committed/`. The files the workers
+wrote are removed separately; see "Worker output in staging" below.
 
 ## Output, re-runs, and partial failure
 
@@ -632,6 +633,14 @@ logged.
 - **With `--output-dir`, the file window bounds staging residency.** `--max-in-flight-files` defaults
   to 4. Worker capacity still controls operation concurrency; this option limits
   how many file pipelines may retain staged artifacts at once.
+- **Worker output in staging.** A worker writes each step's output to staging, and VOOM
+  commits a copy of it under `.committed/`. The node agent removes the worker's original as
+  soon as the copy is recorded, and the partial output of a step that fails. The failure
+  reason, with the FFmpeg message, stays in the database. Empty folders stay. If a file
+  cannot be removed, the run continues and the node agent logs `worker_output_kept`. Not
+  removed:
+  - the output of a commit that did not finish, because recovery may need it;
+  - what a node agent was working on when it was killed or crashed.
 - **Add-only.** Promotion never overwrites. Source files are never modified. If a
   destination in `--output-dir` already exists, the run fails rather than
   overwrite.
@@ -660,7 +669,7 @@ logged.
 - **Empty / all-non-video scan:** the input set is empty and `execute` is a no-op
   reporting zero planned / zero committed.
 - **Scale:** with `--output-dir`, size staging for intermediate and terminal artifacts across at most
-  `--max-in-flight-files` active pipelines, plus temporary worker output.
+  `--max-in-flight-files` active pipelines. While a step commits, its output is there twice.
   Without it, size staging for every result of the run. Transcodes are long-running.
 
 For example, resume the latest stopped attempt with its original settings:
@@ -754,6 +763,12 @@ apply as after a cancellation:
 
 A resume opens a new job with its own tickets. The failed job's leftover tickets
 stay under that job.
+
+A node agent that was killed or crashed can also leave worker output in staging, outside
+`.committed/`, in `workflow-<job_id>-…` and `operation-…` folders. You can delete these
+folders by hand once no job is open, no node agent is working, and
+`voom artifact list --state <STATE>` shows nothing for `staged`, `verified` and
+`recovery_required`: an unfinished commit still needs its file. Do not delete `.committed/`: it holds results that a resume uses.
 
 A run that was interrupted or crashed may leave its job `open` instead, and its
 ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`.

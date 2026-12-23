@@ -450,3 +450,150 @@ async fn local_fence_diagnostic_excludes_confirmed_remote_terminality() {
     .unwrap();
     assert!(capture.0.lock().unwrap().is_empty());
 }
+
+/// A worker output in staging, and a lease whose payload plans it. The plain
+/// operation skips media validation, so only the settlement rules are tested.
+fn staged_output() -> (tempfile::TempDir, std::path::PathBuf, serde_json::Value) {
+    let root = tempfile::TempDir::new().unwrap();
+    let output = root.path().join("out.mkv");
+    std::fs::write(&output, b"worker output").unwrap();
+    let payload = json!({"rendered_payload": {"media_dispatch": {
+        "operation": "transcode_audio",
+        "schema": voom_core::PROTOCOL_VERSION,
+        "source": {"storage_root_id": 1, "provider_relative_locator": "source.mkv"},
+        "expected": {
+            "size_bytes": 1,
+            "content_hash": format!("blake3:{}", "0".repeat(64)),
+            "modified_at": null,
+            "local_file_key": null
+        },
+        "output_container": "mkv",
+        "output": {
+            "storage_root_id": 1,
+            "provider_relative_locator": "out.mkv",
+            "overwrite": false
+        },
+        "selection": {"selected_streams": [
+            {"snapshot_stream_id": "s1", "provider_stream_index": 1}
+        ]},
+        "settings": {"target_codec": "opus", "profile": "default"}
+    }}});
+    (root, output, payload)
+}
+
+struct StagedLease {
+    output: std::path::PathBuf,
+    cancel: watch::Sender<LeaseCancellation>,
+    task: tokio::task::JoinHandle<()>,
+    _root: tempfile::TempDir,
+    _shutdown: watch::Sender<ShutdownKind>,
+}
+
+async fn run_staged_lease(
+    control: &Arc<FakeControlPlane>,
+    worker: Arc<dyn voom_worker_protocol::ClientHandle>,
+) -> StagedLease {
+    let (root, output, payload) = staged_output();
+    let mut held = held_lease(Arc::new(Semaphore::new(1))).await;
+    held.dispatch.dispatch_payload = payload;
+    let mut context = context(control.clone());
+    context.storage_roots.insert(1, root.path().to_path_buf());
+    let (cancel, cancel_rx) = watch::channel(LeaseCancellation::Running);
+    let (shutdown, shutdown_rx) = watch::channel(ShutdownKind::Running);
+    let task = tokio::spawn(run_lease(
+        held,
+        worker,
+        credentials(),
+        context,
+        cancel_rx,
+        shutdown_rx,
+        StdRng::seed_from_u64(1227),
+    ));
+    StagedLease {
+        output,
+        cancel,
+        task,
+        _root: root,
+        _shutdown: shutdown,
+    }
+}
+
+#[tokio::test]
+async fn worker_output_is_removed_only_after_the_completion_is_accepted() {
+    let control = Arc::new(FakeControlPlane::default());
+    let gate = Arc::new(Notify::new());
+    *control.complete_gate.lock().await = Some(Arc::clone(&gate));
+    let lease = run_staged_lease(&control, Arc::new(CapturingWorker::new())).await;
+
+    wait_for_count(&control.complete_started, &control.complete_calls, 1).await;
+    assert!(lease.output.exists(), "the commit still reads this file");
+    gate.notify_one();
+    lease.task.await.unwrap();
+
+    assert!(!lease.output.exists());
+    assert!(control.failures.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn worker_output_of_a_rejected_completion_is_kept() {
+    let control = Arc::new(FakeControlPlane::default());
+    control.reject_complete.store(true, Ordering::SeqCst);
+    let lease = run_staged_lease(&control, Arc::new(CapturingWorker::new())).await;
+    lease.task.await.unwrap();
+
+    assert!(lease.output.exists(), "a stopped commit may still need it");
+}
+
+#[tokio::test]
+async fn worker_output_is_kept_when_the_lease_is_unknown_at_completion() {
+    let control = Arc::new(FakeControlPlane::default());
+    control.lose_lease_on_complete.store(true, Ordering::SeqCst);
+    let lease = run_staged_lease(&control, Arc::new(CapturingWorker::new())).await;
+    lease.task.await.unwrap();
+
+    assert!(
+        lease.output.exists(),
+        "nothing says the commit was recorded"
+    );
+}
+
+#[tokio::test]
+async fn worker_output_is_kept_when_the_completion_is_interrupted() {
+    let control = Arc::new(FakeControlPlane::default());
+    *control.complete_gate.lock().await = Some(Arc::new(Notify::new()));
+    let lease = run_staged_lease(&control, Arc::new(CapturingWorker::new())).await;
+    wait_for_count(&control.complete_started, &control.complete_calls, 1).await;
+    lease.cancel.send(LeaseCancellation::User).unwrap();
+    lease.task.await.unwrap();
+
+    assert!(
+        lease.output.exists(),
+        "the commit may have been recorded or not"
+    );
+}
+
+#[tokio::test]
+async fn worker_output_of_a_failed_step_is_gone_before_the_failure_is_reported() {
+    let control = Arc::new(FakeControlPlane::default());
+    let gate = Arc::new(Notify::new());
+    *control.fail_gate.lock().await = Some(Arc::clone(&gate));
+    let lease = run_staged_lease(&control, Arc::new(FakeWorker::new(WorkerMode::Error))).await;
+
+    wait_for_count(&control.fail_started, &control.fail_started_count, 1).await;
+    assert!(!lease.output.exists(), "a retry may already use this path");
+    gate.notify_one();
+    lease.task.await.unwrap();
+    assert_eq!(*control.failures.lock().await, [FailureClass::WorkerCrash]);
+}
+
+#[tokio::test]
+async fn worker_output_is_kept_when_the_lease_is_fenced() {
+    let control = Arc::new(FakeControlPlane::default());
+    let worker = Arc::new(FakeWorker::new(WorkerMode::PendingDispatch));
+    let lease = run_staged_lease(&control, worker.clone()).await;
+    wait_for_count(&worker.dispatched, &worker.dispatches, 1).await;
+    lease.cancel.send(LeaseCancellation::Fenced).unwrap();
+    lease.task.await.unwrap();
+
+    assert!(lease.output.exists(), "another lease may own this path");
+}

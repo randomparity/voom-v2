@@ -217,6 +217,55 @@ pub(crate) async fn media_outcome(
     .await
 }
 
+/// Remove what a worker wrote to staging for one media mutation (ADR 0163).
+///
+/// The caller must know that no unfinished commit names these files. Only the
+/// four staged-output operations are covered: the destination of `back_up_file`
+/// is the backup itself. A file that cannot be removed is logged and kept.
+pub(crate) async fn remove_worker_outputs(
+    dispatch: &LeaseDispatch,
+    storage_roots: &HashMap<u64, PathBuf>,
+) {
+    let envelope = dispatch
+        .dispatch_payload
+        .get("rendered_payload")
+        .and_then(|payload| payload.get("media_dispatch"))
+        .map(decode_media_dispatch);
+    let Some(Ok(envelope)) = envelope else {
+        return;
+    };
+    let outputs: Vec<&MediaPlannedOutput> = match &envelope {
+        MediaDispatch::TranscodeAudio(audio) => vec![&audio.output],
+        MediaDispatch::TranscodeVideo(video) => vec![&video.output],
+        MediaDispatch::Remux(remux) => vec![&remux.output],
+        MediaDispatch::ExtractAudio(extract) => extract
+            .outputs
+            .iter()
+            .map(|output| &output.output)
+            .collect(),
+        MediaDispatch::Probe(_)
+        | MediaDispatch::VerifyArtifact(_)
+        | MediaDispatch::BackUpFile(_) => return,
+    };
+    for output in outputs {
+        let locator = output.provider_relative_locator.as_str();
+        let removed = match rooted_path(storage_roots, output.storage_root_id, locator).await {
+            Ok(path) => remove_file_if_exists(&path).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = removed {
+            tracing::warn!(
+                event = "worker_output_kept",
+                lease_id = %dispatch.lease_id,
+                ticket_id = %dispatch.ticket_id,
+                locator,
+                %error,
+                "could not remove worker output from staging"
+            );
+        }
+    }
+}
+
 /// Resolve every handle of `envelope` against the node's bindings, clearing
 /// stale residue at each planned-output path (a crashed prior attempt may
 /// have left bytes there; retry stays idempotent because planned outputs hold

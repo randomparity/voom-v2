@@ -37,7 +37,7 @@ use crate::config::WorkerConfig;
 use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, ControlPlaneApi, CoordinatorContext};
 
 use super::is_media_dispatch_operation;
-use super::media_outcome;
+use super::{media_outcome, remove_worker_outputs};
 
 /// Shared fixture bytes: what the "source" file on disk contains.
 const SOURCE_BYTES: &[u8] = b"voom-media-source-bytes";
@@ -893,7 +893,7 @@ async fn happy_path_completes_with_agent_observed_evidence() {
         "probe attribution must name the actual child, not mutation credentials"
     );
 
-    // The staged output survives completion; settlement stays data-only.
+    // Validation keeps the output: the commit still has to read it.
     assert_eq!(std::fs::read(&output).unwrap(), OUTPUT_BYTES);
 }
 
@@ -1105,4 +1105,91 @@ async fn restored_mtime_edit_before_transform_fails_checksum_mismatch() {
         "{outcome:?}"
     );
     assert!(recorded_requests(&worker).await.is_empty());
+}
+
+fn planned(locator: &str) -> JsonValue {
+    json!({
+        "storage_root_id": 1,
+        "provider_relative_locator": locator,
+        "overwrite": false
+    })
+}
+
+#[tokio::test]
+async fn every_output_of_an_extraction_is_removed_and_a_missing_one_is_fine() {
+    let root = TempDir::new().unwrap();
+    let source = write_source(&root);
+    let first = ensure_output_parent(&root);
+    std::fs::write(&first, OUTPUT_BYTES).unwrap();
+    let neighbour = first.with_file_name("neighbour.mkv");
+    std::fs::write(&neighbour, OUTPUT_BYTES).unwrap();
+    let mut envelope = transcode_audio_envelope(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES));
+    let object = envelope.as_object_mut().unwrap();
+    object.insert("operation".to_owned(), json!("extract_audio"));
+    for field in ["output", "selection", "settings"] {
+        object.remove(field);
+    }
+    let output = |id: &str, locator: &str| {
+        json!({
+            "output_id": id,
+            "selection": {"snapshot_stream_id": id, "provider_stream_index": 1},
+            "audio_codec": "opus",
+            "output": planned(locator)
+        })
+    };
+    // The missing output comes first, so stopping there would leave the other.
+    object.insert(
+        "outputs".to_owned(),
+        json!([
+            output("s1", "staged/missing.mkv"),
+            output("s2", "staged/out.mkv")
+        ]),
+    );
+    voom_worker_protocol::decode_media_dispatch(&envelope).unwrap();
+
+    let dispatch = media_dispatch("extract_audio", media_payload(&envelope));
+    remove_worker_outputs(&dispatch, &storage_roots(&root)).await;
+
+    assert!(!first.exists());
+    assert!(neighbour.exists());
+    assert!(source.exists());
+}
+
+#[tokio::test]
+async fn a_backup_is_never_removed() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    let backup = ensure_output_parent(&root);
+    std::fs::write(&backup, SOURCE_BYTES).unwrap();
+    let envelope = json!({
+        "operation": "back_up_file",
+        "schema": voom_core::PROTOCOL_VERSION,
+        "source": {
+            "storage_root_id": 1,
+            "provider_relative_locator": "media/source.mkv"
+        },
+        "destination": planned("staged/out.mkv")
+    });
+    voom_worker_protocol::decode_media_dispatch(&envelope).unwrap();
+
+    let dispatch = media_dispatch("back_up_file", media_payload(&envelope));
+    remove_worker_outputs(&dispatch, &storage_roots(&root)).await;
+
+    assert!(backup.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_does_not_follow_a_symlinked_folder() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let victim = outside.path().join("out.mkv");
+    std::fs::write(&victim, b"not ours").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("staged")).unwrap();
+    let envelope = transcode_audio_envelope(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES));
+
+    let dispatch = media_dispatch("transcode_audio", media_payload(&envelope));
+    remove_worker_outputs(&dispatch, &storage_roots(&root)).await;
+
+    assert!(victim.exists());
 }

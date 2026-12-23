@@ -83,6 +83,7 @@ pub(super) struct FakeControlPlane {
     pub(super) complete_gate: Mutex<Option<Arc<Notify>>>,
     pub(super) complete_started: Notify,
     pub(super) reject_complete: AtomicBool,
+    pub(super) lose_lease_on_complete: AtomicBool,
     pub(super) events: Mutex<Vec<String>>,
 }
 
@@ -119,6 +120,7 @@ impl Default for FakeControlPlane {
             complete_gate: Mutex::new(None),
             complete_started: Notify::new(),
             reject_complete: AtomicBool::new(false),
+            lose_lease_on_complete: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
         }
     }
@@ -288,6 +290,9 @@ impl ControlPlaneApi for FakeControlPlane {
         self.complete_started.notify_waiters();
         if let Some(gate) = self.complete_gate.lock().await.clone() {
             gate.notified().await;
+        }
+        if self.lose_lease_on_complete.load(Ordering::SeqCst) {
+            return Err(VoomError::NotFound("lease".to_owned()));
         }
         if self.reject_complete.load(Ordering::SeqCst) {
             return Err(VoomError::Conflict(
