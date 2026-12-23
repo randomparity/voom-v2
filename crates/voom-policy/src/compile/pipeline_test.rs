@@ -915,6 +915,25 @@ fn compile_policy_rejects_malformed_or_oversized_decimals() {
 }
 
 #[test]
+fn compile_policy_rejects_decimals_that_are_not_compared() {
+    for body in [
+        "when 0.5 { clear_tags }",
+        "when not 0.5 { clear_tags }",
+        "when 1.5 > video.width { clear_tags }",
+        "when video.width > 1.5, { clear_tags }",
+        "when video.width > (1.5) { clear_tags }",
+        "skip when 1.5:",
+        "set_tag \"title\" 1.5",
+    ] {
+        let source = format!("policy \"p\" {{ phase a {{ {body} }} }}");
+        assert!(compile_policy(&source).is_err(), "{body}");
+    }
+    let grouped = "policy \"p\" { phase a { when (video.frame_rate > 1.5) and \
+                   (video.width > 1 or video.frame_rate < 2.5) { clear_tags } } }";
+    assert!(compile_policy(grouped).is_ok());
+}
+
+#[test]
 fn compile_policy_accepts_every_video_fact() {
     for condition in [
         "video.bit_depth >= 10",

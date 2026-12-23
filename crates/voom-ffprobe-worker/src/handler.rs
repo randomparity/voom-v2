@@ -157,6 +157,8 @@ where
                     let _ = writer.write_frame(&frame);
                     return;
                 }
+                // Returning drops the operation, which ends its ffprobe.
+                () = writer.closed() => return,
                 _ = ticker.tick() => {
                     if writer.write_frame(&progress_frame(lease_id, seq)).is_err() {
                         return;

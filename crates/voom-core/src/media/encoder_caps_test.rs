@@ -277,12 +277,16 @@ fn pixel_format_bit_depth_reads_formats_voom_cannot_encode() {
         ("p010", 10),
         ("p010le", 10),
         ("p416le", 16),
+        ("rgb24", 8),
+        ("bgr0", 8),
+        ("pal8", 8),
+        ("uyvy422", 8),
+        ("y210le", 10),
+        ("rgb48le", 16),
     ] {
         assert_eq!(pixel_format_bit_depth(format), Some(depth), "{format}");
     }
-    for format in [
-        "", "p", "yuv", "yuv420p7", "pal8", "rgb24", "cuda", "unknown",
-    ] {
+    for format in ["", "p", "yuv", "yuv420p7", "rgb565", "cuda", "unknown"] {
         assert_eq!(pixel_format_bit_depth(format), None, "{format}");
     }
 }

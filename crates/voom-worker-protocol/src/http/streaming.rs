@@ -121,6 +121,12 @@ impl StreamingFrameWriter {
         Ok(())
     }
 
+    /// Resolves once the response body is dropped, because the caller read it to the end or
+    /// went away.
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
     pub fn finish(&mut self) -> Result<(), ProtocolError> {
         Ok(())
     }

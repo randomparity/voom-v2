@@ -19,14 +19,14 @@ copied those tags into files it converted, so there they describe the old video.
 2. A statistics tag is used only if every video, audio and subtitle stream states a bitrate and
    together they do not exceed the bitrate of the file.
 3. Without a usable value, the probe adds up the packet sizes of the video stream. If that fails,
-   the bitrate stays unknown and the probe still succeeds.
+   or takes over two minutes, the bitrate stays unknown and the probe still succeeds.
 4. VOOM removes the statistics tags from every stream it encodes, and keeps them on copied ones.
 5. `video.bitrate` keeps its meaning, the bitrate of the whole file. The new fact is
    `video.stream_bitrate`.
 6. Policies accept decimal numbers. Values are compared as fractions of integers, never as
    floating-point numbers.
-7. A condition whose fact is unknown blocks the operation, as before. The reason names the facts
-   and advises a rescan.
+7. A comparison with an unknown fact blocks the operation, as before. The reason names the facts
+   and advises a rescan. A fact without a comparison is a test for presence and never blocks.
 
 ## Consequences
 

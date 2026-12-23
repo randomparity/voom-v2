@@ -4590,6 +4590,19 @@ fn video_facts_are_compared_exactly() {
 }
 
 #[test]
+fn interlaced_alone_is_false_for_progressive_files() {
+    let interlaced = snapshot_with_video_facts();
+    let mut progressive = interlaced.clone();
+    progressive.stream_summary["streams"][1]["interlaced"] = serde_json::json!(false);
+
+    assert_eq!(plan_when("video.interlaced", interlaced).nodes.len(), 1);
+    let plan = plan_when("video.interlaced", progressive.clone());
+    assert!(plan.nodes.is_empty());
+    let plan = plan_when("not video.interlaced", progressive);
+    assert_eq!(plan.nodes.len(), 1);
+}
+
+#[test]
 fn hdr_presence_is_true_for_an_hdr_signal() {
     let mut snapshot = snapshot_with_video_facts();
     snapshot.stream_summary["streams"][1]["hdr_format"] = serde_json::json!("hlg");

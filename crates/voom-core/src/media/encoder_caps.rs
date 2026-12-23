@@ -307,19 +307,21 @@ pub const fn video_pixel_format_depth(pixel_format: &str) -> Option<u8> {
     }
 }
 
-/// Bits per sample of any planar, semi-planar or gray `FFmpeg` pixel format, as a fact about a
-/// file. Unlike [`video_pixel_format_depth`] it says nothing about what VOOM can encode.
+/// Bits per sample of an `FFmpeg` pixel format, as a fact about a file. Unlike [`video_pixel_format_depth`] it says nothing about what VOOM can encode.
 #[must_use]
 pub fn pixel_format_bit_depth(pixel_format: &str) -> Option<u8> {
     let name = pixel_format
         .strip_suffix("le")
         .or_else(|| pixel_format.strip_suffix("be"))
         .unwrap_or(pixel_format);
-    if matches!(name, "nv12" | "nv21" | "nv16" | "nv24" | "nv42" | "gray") {
-        return Some(8);
-    }
-    if name == "nv20" {
-        return Some(10);
+    match name {
+        "nv12" | "nv21" | "nv16" | "nv24" | "nv42" | "gray" | "ya8" | "pal8" | "yuyv422"
+        | "uyvy422" | "yvyu422" | "rgb24" | "bgr24" | "rgba" | "bgra" | "argb" | "abgr"
+        | "rgb0" | "bgr0" | "0rgb" | "0bgr" => return Some(8),
+        "nv20" | "y210" | "x2rgb10" | "x2bgr10" | "xv30" => return Some(10),
+        "y212" | "xv36" => return Some(12),
+        "ya16" | "rgb48" | "bgr48" | "rgba64" | "bgra64" => return Some(16),
+        _ => {}
     }
     let digits = if let Some(semi_planar) = name.strip_prefix('p') {
         // p010, p210, p416: chroma layout, then the depth.

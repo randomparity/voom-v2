@@ -10,8 +10,9 @@ use tokio::time::timeout;
 use crate::ffprobe::{FfprobeConfig, FfprobeError, command_output, run_ffprobe_json};
 use crate::normalize::normalize_with_measured_bitrate;
 
-/// Reading every packet header takes about as long as reading the file once.
-const PACKET_SCAN_TIMEOUT: Duration = Duration::from_mins(30);
+/// The scan has just hashed the file, so its data is usually still in memory. The limit stays
+/// well below the time a scan session may wait for its next results.
+const PACKET_SCAN_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// Probe a file and return its normalized snapshot. The video bitrate is measured from
 /// packet sizes when the file states none that can be used.

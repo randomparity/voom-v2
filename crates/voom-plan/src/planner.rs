@@ -1050,10 +1050,14 @@ fn snapshot_field<'a>(
     }
 }
 
-/// `video.hdr` alone asks whether the file has an HDR signal, so `none` counts as absent.
+/// `video.hdr` and `video.interlaced` alone ask whether the file has that property, so `none`
+/// and `false` count as absent.
 fn field_is_present(path: &[String], snapshot: &MediaSnapshotInput) -> bool {
     match snapshot_field(path, snapshot) {
         Some(SnapshotFieldValue::String("none")) => canonical_field_path(path) != Some("hdr"),
+        Some(SnapshotFieldValue::Boolean(false)) => {
+            canonical_field_path(path) != Some("interlaced")
+        }
         value => value.is_some(),
     }
 }

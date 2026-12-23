@@ -135,14 +135,29 @@ pub(super) fn is_reference_token(token: &str) -> bool {
         .is_some_and(|byte| byte.is_ascii_alphabetic())
 }
 
+/// Removes the decimals that directly follow a comparison operator. Anywhere else a token
+/// with a dot is a field path.
+#[must_use]
+fn without_compared_decimals(text: &str) -> String {
+    let mut after_operator = false;
+    text.split_ascii_whitespace()
+        .filter(|word| {
+            let compared = after_operator && is_decimal(word.trim_end_matches(')'));
+            after_operator = is_comparison_op(word);
+            !compared
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[must_use]
 fn field_path_tokens(text: &str) -> Vec<String> {
-    let text = without_quoted_text(text);
+    let text = without_compared_decimals(&without_quoted_text(text));
     text.split(|ch: char| {
         ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | '[' | ']' | '(' | ')' | '{' | '}')
     })
     .map(|token| token.trim_matches(|ch: char| matches!(ch, ',' | ':')))
-    .filter(|token| token.contains('.') && !is_decimal(token))
+    .filter(|token| token.contains('.'))
     .map(str::to_owned)
     .collect()
 }
