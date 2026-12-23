@@ -1073,3 +1073,39 @@ fn inline_deinterlace_is_checked_against_the_decoder() {
         );
     }
 }
+
+#[test]
+fn inline_encoder_tuning_is_checked_against_the_encoder() {
+    let inline = |settings: &str| {
+        format!("policy \"p\" {{ phase a {{ transcode video to hevc {{ {settings} }} }} }}")
+    };
+    let x265 = "encoder: libx265 crf: 23 preset: medium";
+    for settings in [
+        "lookahead_frames: 40 b_frames: 4 keyframe_seconds: 10",
+        "maxrate_kbps: 8000 bufsize_kbps: 16000",
+        "adaptive_quantization: spatial adaptive_quantization_strength: 10",
+        "adaptive_quantization: off",
+    ] {
+        let found = codes(&inline(&format!("{x265} {settings}")));
+        assert!(found.is_empty(), "{settings}: {found:?}");
+    }
+    for settings in [
+        "adaptive_quantization: temporal",
+        "maxrate_kbps: 8000",
+        "b_frames: many",
+        "b_frames: true",
+        "b_frames: 3 b_frames: 4",
+        "tune: zerolatency b_frames: 2",
+        "lookahead: 40",
+    ] {
+        assert_eq!(
+            codes(&inline(&format!("{x265} {settings}"))),
+            ["invalid_video_profile_setting"],
+            "{settings}"
+        );
+    }
+    assert_eq!(
+        codes(&inline("encoder: hevc_vaapi qp: 23 keyframe_seconds: 5")),
+        ["invalid_video_profile_setting"]
+    );
+}

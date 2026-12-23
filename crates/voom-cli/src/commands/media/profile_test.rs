@@ -26,6 +26,7 @@ fn profile_data_maps_every_field_from_video_profile() {
         copy_compatible: true,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
         retired_at: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()),
     };
 
@@ -78,6 +79,7 @@ fn vaapi_fields_convert_to_a_qp_profile_with_no_preset() {
         copy_compatible: false,
         decode: VideoDecodeBackendArg::Vaapi,
         deinterlace: DeinterlaceArg::Off,
+        tuning: crate::cli::EncoderTuningFields::default(),
     };
 
     let new = NewVideoProfile::from(fields);
@@ -114,6 +116,15 @@ fn a_supplied_preset_survives_the_conversion() {
         copy_compatible: false,
         decode: VideoDecodeBackendArg::Software,
         deinterlace: DeinterlaceArg::Auto,
+        tuning: crate::cli::EncoderTuningFields {
+            lookahead_frames: Some(40),
+            b_frames: Some(3),
+            keyframe_seconds: Some(5),
+            maxrate_kbps: Some(8_000),
+            bufsize_kbps: Some(16_000),
+            adaptive_quantization: Some(crate::cli::AdaptiveQuantizationArg::Both),
+            adaptive_quantization_strength: Some(12),
+        },
     };
 
     let new = NewVideoProfile::from(fields);
@@ -123,6 +134,11 @@ fn a_supplied_preset_survives_the_conversion() {
     assert!(new.qp.is_none());
     assert!(new.decode.is_software());
     assert_eq!(new.deinterlace, voom_core::DeinterlaceMode::Auto);
+    assert_eq!(
+        new.tuning.parts().join(";"),
+        "lookahead_frames=40;b_frames=3;keyframe_seconds=5;maxrate_kbps=8000;bufsize_kbps=16000;\
+         adaptive_quantization=both;adaptive_quantization_strength=12"
+    );
 }
 
 /// `hardware_backend` evidence starts here: a stored VAAPI profile reports its `qp`
@@ -150,6 +166,7 @@ fn profile_data_reports_a_vaapi_profiles_qp_and_omits_its_preset() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::vaapi(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
         retired_at: None,
     };
 

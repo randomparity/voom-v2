@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use voom_core::VideoEncoderBackend;
+use voom_core::{DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, EncoderTuning, VideoEncoderBackend};
 use voom_worker_protocol::TranscodeVideoProfile;
 
 use super::{FfmpegError, VAAPI_HEVC_ENCODER};
@@ -61,10 +61,11 @@ fn video_codec_args_x265(profile: &TranscodeVideoProfile) -> Result<Vec<OsString
         args.push(OsString::from("-profile:v"));
         args.push(OsString::from(codec_profile));
     }
-    if let Some(level) = &profile.codec_level {
-        // libx265 ignores `-level`.
+    append_rate_and_frame_args(&mut args, &profile.tuning);
+    let params = x265_params(profile);
+    if !params.is_empty() {
         args.push(OsString::from("-x265-params"));
-        args.push(OsString::from(format!("level-idc={level}")));
+        args.push(OsString::from(params.join(":")));
     }
     append_pixel_format_arg(&mut args, profile);
     Ok(args)
@@ -96,6 +97,7 @@ fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
         args.push(OsString::from("-svtav1-params"));
         args.push(OsString::from(svt_params.join(":")));
     }
+    append_rate_and_frame_args(&mut args, &profile.tuning);
     append_pixel_format_arg(&mut args, profile);
     Ok(args)
 }
@@ -113,6 +115,9 @@ fn video_codec_args_libaom(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
         OsString::from("-cpu-used"),
         required_preset(profile)?,
     ];
+    if let Some(frames) = profile.tuning.lookahead_frames {
+        push_option(&mut args, "-lag-in-frames", &frames);
+    }
     if let Some(tune) = &profile.tune {
         args.push(OsString::from("-tune"));
         args.push(OsString::from(tune));
@@ -150,6 +155,95 @@ fn video_codec_args_nvenc(profile: &TranscodeVideoProfile) -> Result<Vec<OsStrin
         args.push(OsString::from("-level"));
         args.push(OsString::from(level));
     }
+    append_rate_and_frame_args(&mut args, &profile.tuning);
+    if let Some(frames) = profile.tuning.lookahead_frames {
+        push_option(&mut args, "-rc-lookahead", &frames);
+    }
+    if let Some(mode) = profile.tuning.adaptive_quantization {
+        push_option(&mut args, "-spatial-aq", &u8::from(mode.is_spatial()));
+        push_option(&mut args, "-temporal-aq", &u8::from(mode.is_temporal()));
+        if mode.is_spatial() {
+            push_option(&mut args, "-aq-strength", &strength(&profile.tuning));
+        }
+    }
+    Ok(args)
+}
+
+/// libx265 ignores `-level`, `-rc-lookahead` and `-aq-strength`, so these go here.
+fn x265_params(profile: &TranscodeVideoProfile) -> Vec<String> {
+    let mut params = Vec::new();
+    if let Some(level) = &profile.codec_level {
+        params.push(format!("level-idc={level}"));
+    }
+    if let Some(frames) = profile.tuning.lookahead_frames {
+        params.push(format!("rc-lookahead={frames}"));
+    }
+    match profile.tuning.adaptive_quantization {
+        Some(mode) if mode.is_spatial() => {
+            // The default strength of libx265 is 1.0. Some presets and tunes change it, so it is
+            // always stated.
+            let strength = f64::from(strength(&profile.tuning))
+                / f64::from(DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH);
+            params.push("aq-mode=2".to_owned());
+            params.push(format!("aq-strength={strength}"));
+        }
+        Some(_) => params.push("aq-mode=0".to_owned()),
+        None => {}
+    }
+    params
+}
+
+fn strength(tuning: &EncoderTuning) -> u32 {
+    tuning
+        .adaptive_quantization_strength
+        .unwrap_or(DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH)
+}
+
+/// The options that every supporting encoder reads under the same name.
+fn append_rate_and_frame_args(args: &mut Vec<OsString>, tuning: &EncoderTuning) {
+    if let Some(frames) = tuning.b_frames {
+        push_option(args, "-bf", &frames);
+    }
+    if let Some(kbps) = tuning.maxrate_kbps {
+        push_option(args, "-maxrate", &format!("{kbps}k"));
+    }
+    if let Some(kbps) = tuning.bufsize_kbps {
+        push_option(args, "-bufsize", &format!("{kbps}k"));
+    }
+}
+
+fn push_option(args: &mut Vec<OsString>, option: &str, value: &impl ToString) {
+    args.push(OsString::from(option));
+    args.push(OsString::from(value.to_string()));
+}
+
+/// The longest keyframe distance in frames of this source.
+///
+/// # Errors
+/// Returns `FfmpegError::RequestRejected` when the frame rate of the source is unknown.
+pub fn keyframe_args(
+    profile: &TranscodeVideoProfile,
+    frame_rate: Option<(u64, u64)>,
+) -> Result<Vec<OsString>, FfmpegError> {
+    if profile.tuning.keyframe_seconds.is_none() {
+        return Ok(Vec::new());
+    }
+    let frames = frame_rate
+        .and_then(|rate| profile.tuning.keyframe_frames(rate))
+        .ok_or_else(|| {
+            FfmpegError::RequestRejected(
+                "keyframe_seconds needs the frame rate, which the input does not state".to_owned(),
+            )
+        })?;
+    // NVENC stops when the distance is not longer than its B-frames, at most five in a row. Only
+    // sources of a few frames per second come this low.
+    let frames = if profile.encoder == "hevc_nvenc" {
+        frames.max(6)
+    } else {
+        frames
+    };
+    let mut args = Vec::new();
+    push_option(&mut args, "-g", &frames);
     Ok(args)
 }
 

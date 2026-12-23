@@ -125,6 +125,23 @@ async fn input_probe_takes_the_field_order_only_from_codecs_that_do_not_mark_fra
 }
 
 #[tokio::test]
+async fn input_probe_reads_the_average_frame_rate() {
+    for (rate, expected) in [
+        ("24000/1001", Some((24_000, 1001))),
+        ("0/0", None),
+        ("25", None),
+        ("25/0", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = video_probe_config(dir.path(), &format!("\"avg_frame_rate\":\"{rate}\""));
+        let probe = probe_input(&config, &dir.path().join("input.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(probe.frame_rate, expected, "{rate}");
+    }
+}
+
+#[tokio::test]
 async fn output_with_another_codec_level_or_bit_depth_is_refused() {
     let mut profile = TranscodeVideoProfile::default_hevc();
     profile.codec_level = Some("5.1".to_owned());

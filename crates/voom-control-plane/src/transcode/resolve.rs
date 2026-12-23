@@ -78,6 +78,7 @@ fn inline_to_worker_profile(s: &VideoProfileSettings) -> Result<TranscodeVideoPr
         copy_compatible: s.copy_compatible.unwrap_or(false),
         decode: s.decode,
         deinterlace: s.deinterlace,
+        tuning: s.tuning,
     })
 }
 

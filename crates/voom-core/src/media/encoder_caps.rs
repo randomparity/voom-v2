@@ -1,6 +1,8 @@
 //! Protocol-neutral encoder capability descriptors shared by policy validation,
 //! planning, store-backed profile rows, and worker request validation.
 
+use crate::encoder_tuning::{AdaptiveQuantization, TuningSupport};
+
 /// How an encoder spells its speed knob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetDomain {
@@ -69,6 +71,8 @@ pub struct EncoderDescriptor {
     /// Whether the encoder writes the `codec_level` it is given. `libaom-av1` ignores it and
     /// picks the level itself, so there the setting is an upper limit (ADR 0165).
     pub writes_requested_level: bool,
+    /// Lookahead, B-frames and the other settings of ADR 0170.
+    pub tuning: TuningSupport,
 }
 
 const X265_PRESETS: &[&str] = &[
@@ -110,6 +114,14 @@ const X265: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
     writes_requested_level: true,
+    tuning: TuningSupport {
+        lookahead_frames: Some((10, 250)),
+        b_frames: Some(8),
+        keyframe_seconds: true,
+        maxrate: true,
+        bufsize: true,
+        adaptive_quantization: &[AdaptiveQuantization::Off, AdaptiveQuantization::Spatial],
+    },
 };
 
 const SVTAV1: EncoderDescriptor = EncoderDescriptor {
@@ -128,6 +140,13 @@ const SVTAV1: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
     writes_requested_level: true,
+    tuning: TuningSupport {
+        // A lookahead of 32 frames or more changes nothing, and a shorter one makes files much
+        // larger (SVT-AV1 3.1.2), so it is not offered.
+        keyframe_seconds: true,
+        maxrate: true,
+        ..TuningSupport::NONE
+    },
 };
 
 const LIBAOM: EncoderDescriptor = EncoderDescriptor {
@@ -147,6 +166,11 @@ const LIBAOM: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: true,
     writes_requested_level: false,
+    tuning: TuningSupport {
+        lookahead_frames: Some((10, 48)),
+        keyframe_seconds: true,
+        ..TuningSupport::NONE
+    },
 };
 
 const NVIDIA_PRESETS: &[&str] = &["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
@@ -169,6 +193,21 @@ const HEVC_NVENC: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: true,
     writes_requested_level: true,
+    tuning: TuningSupport {
+        // NVENC looks at most 31 frames minus the B-frames ahead and ignores the rest.
+        lookahead_frames: Some((10, 27)),
+        b_frames: Some(4),
+        keyframe_seconds: true,
+        maxrate: true,
+        // With a constant quality NVENC ignores the buffer.
+        bufsize: false,
+        adaptive_quantization: &[
+            AdaptiveQuantization::Off,
+            AdaptiveQuantization::Spatial,
+            AdaptiveQuantization::Temporal,
+            AdaptiveQuantization::Both,
+        ],
+    },
 };
 
 /// `-qp` is `0..52` on this encoder and 0 means auto, so the operator range starts at 1.
@@ -191,6 +230,7 @@ const HEVC_VAAPI: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[("nv12", "yuv420p"), ("p010", "yuv420p10le")],
     requires_bitrate_zero: false,
     writes_requested_level: true,
+    tuning: TuningSupport::NONE,
 };
 
 /// `VideoToolbox` consumes and records the same file formats, so it declares no
@@ -214,6 +254,7 @@ const H264_VIDEOTOOLBOX: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
     writes_requested_level: true,
+    tuning: TuningSupport::NONE,
 };
 
 const HEVC_VIDEOTOOLBOX: EncoderDescriptor = EncoderDescriptor {
@@ -235,6 +276,7 @@ const HEVC_VIDEOTOOLBOX: EncoderDescriptor = EncoderDescriptor {
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
     writes_requested_level: true,
+    tuning: TuningSupport::NONE,
 };
 
 const DESCRIPTORS: &[EncoderDescriptor] = &[

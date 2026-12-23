@@ -264,6 +264,7 @@ async fn libsvtav1_av1_mkv_transcode_succeeds() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -318,6 +319,7 @@ async fn libaom_av1_mkv_transcode_succeeds() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -410,6 +412,7 @@ async fn av1_mp4_output_uses_av01_tag() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mp4", "av1", profile),
@@ -454,6 +457,7 @@ async fn downscale_applied_when_source_exceeds_cap() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -506,6 +510,7 @@ async fn copy_video_path_uses_stream_copy() {
         copy_compatible: true,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let mut request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -798,6 +803,7 @@ async fn pixel_format_constraint_is_honored_in_output() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -845,6 +851,7 @@ async fn output_codec_mismatch_is_malformed_result() {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -3395,6 +3402,123 @@ async fn deinterlacing_changes_the_picture_and_keeps_every_frame() {
             } else {
                 assert!(interlaced <= 10, "{source} {name}: {interlaced}");
             }
+        }
+    }
+}
+
+/// The presentation of the video packets, and which of them start with a keyframe.
+fn video_packets(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    path: &Path,
+) -> (String, Vec<usize>) {
+    let hash = Command::new(&preflight.ffmpeg_path)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "md5", "-"])
+        .output()
+        .unwrap();
+    assert!(hash.status.success(), "{hash:?}");
+    let flags = Command::new(&preflight.ffprobe_path)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "packet=flags", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let keyframes = String::from_utf8(flags.stdout)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .filter_map(|(index, flags)| flags.starts_with('K').then_some(index))
+        .collect();
+    (String::from_utf8(hash.stdout).unwrap(), keyframes)
+}
+
+/// An encoder can accept an option and ignore it, so each setting must change the encoded video.
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "libaom-av1 is optional; its absence is logged, not hidden"
+)]
+async fn every_offered_software_tuning_changes_the_encoded_video() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mkv");
+    let status = Command::new(&preflight.ffmpeg_path)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x180:rate=24000/1001,noise=alls=12:allf=t")
+        .args(["-t", "4", "-pix_fmt", "yuv420p", "-c:v", "ffv1"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture generation failed");
+
+    let settings: [(&str, &[(&str, &str)]); 8] = [
+        ("lookahead", &[("lookahead_frames", "48")]),
+        ("b-frames", &[("b_frames", "1")]),
+        ("keyframes", &[("keyframe_seconds", "1")]),
+        (
+            "maxrate",
+            &[("maxrate_kbps", "200"), ("bufsize_kbps", "200")],
+        ),
+        (
+            "bufsize",
+            &[("maxrate_kbps", "200"), ("bufsize_kbps", "2000")],
+        ),
+        ("maxrate-only", &[("maxrate_kbps", "200")]),
+        ("aq-off", &[("adaptive_quantization", "off")]),
+        (
+            "aq-strength",
+            &[
+                ("adaptive_quantization", "spatial"),
+                ("adaptive_quantization_strength", "15"),
+            ],
+        ),
+    ];
+    for (encoder, codec, crf, preset) in [
+        // Faster presets turn adaptive quantization off, so `off` would change nothing.
+        ("libx265", "hevc", 24, "veryfast"),
+        ("libsvtav1", "av1", 35, "10"),
+        ("libaom-av1", "av1", 35, "8"),
+    ] {
+        if !preflight.has_encoder(encoder) {
+            eprintln!("SKIP {encoder}: not available in this FFmpeg");
+            continue;
+        }
+        let mut profile = TranscodeVideoProfile::default_hevc();
+        profile.encoder = encoder.to_owned();
+        profile.target_codec = codec.to_owned();
+        profile.crf = Some(crf);
+        profile.preset = Some(preset.to_owned());
+        let mut seen = Vec::new();
+        for (name, settings) in [("plain", &[][..])].into_iter().chain(settings) {
+            let settings: std::collections::BTreeMap<_, _> = settings.iter().copied().collect();
+            profile.tuning = voom_core::EncoderTuning::from_text(|key| {
+                settings.get(key).map(|value| (*value).to_owned())
+            })
+            .unwrap();
+            let descriptor = voom_core::encoder_descriptor(encoder).unwrap();
+            if profile
+                .tuning
+                .validate(descriptor, Some(preset), None, None)
+                .is_err()
+            {
+                continue;
+            }
+            let output = dir.path().join(format!("{encoder}.{name}.mkv"));
+            let request = basic_request(&input, &output, dir.path(), "mkv", codec, profile.clone());
+            let request = with_real_expected(request, &input).await;
+            handle_transcode_video(&request, &config).await.unwrap();
+
+            let (hash, keyframes) = video_packets(&preflight, &output);
+            if name == "keyframes" {
+                assert!(keyframes.len() >= 4, "{encoder}: {keyframes:?}");
+                for pair in keyframes.windows(2) {
+                    assert!(pair[1] - pair[0] <= 24, "{encoder}: {keyframes:?}");
+                }
+            }
+            assert!(!seen.contains(&hash), "{encoder} ignores {name}");
+            seen.push(hash);
         }
     }
 }

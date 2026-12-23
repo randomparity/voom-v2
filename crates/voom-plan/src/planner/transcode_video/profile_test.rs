@@ -18,6 +18,7 @@ fn sample_settings() -> voom_policy::VideoProfileSettings {
         copy_compatible: None,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -138,4 +139,18 @@ fn inline_hash_changes_only_when_deinterlacing_is_on() {
     // Stored plans and jobs without the setting keep their text.
     let old = serde_json::to_value(&absent).unwrap();
     assert!(old.get("deinterlace").is_none(), "{old}");
+}
+
+#[test]
+fn inline_hash_changes_only_when_encoder_tuning_is_set() {
+    let absent = sample_settings();
+    let mut tuned = absent.clone();
+    tuned.tuning.b_frames = Some(0);
+    assert_ne!(inline_profile_id(&absent), inline_profile_id(&tuned));
+    let mut other = absent.clone();
+    other.tuning.b_frames = Some(1);
+    assert_ne!(inline_profile_id(&tuned), inline_profile_id(&other));
+
+    let old = serde_json::to_value(&absent).unwrap();
+    assert!(old.get("tuning").is_none(), "{old}");
 }

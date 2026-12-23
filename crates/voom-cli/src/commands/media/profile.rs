@@ -2,7 +2,7 @@ use std::io;
 
 use serde::Serialize;
 use voom_control_plane::ControlPlane;
-use voom_core::{DeinterlaceMode, ErrorCode, VideoDecodeMode};
+use voom_core::{DeinterlaceMode, EncoderTuning, ErrorCode, VideoDecodeMode};
 use voom_store::repo::policy::video_profiles::{NewVideoProfile, VideoProfile};
 
 use crate::cli::{ProfileCommand, VideoProfileFields};
@@ -51,6 +51,8 @@ struct ProfileData {
     decode: VideoDecodeMode,
     #[serde(skip_serializing_if = "DeinterlaceMode::is_off")]
     deinterlace: DeinterlaceMode,
+    #[serde(skip_serializing_if = "EncoderTuning::is_empty")]
+    tuning: EncoderTuning,
     retired_at: Option<String>,
 }
 
@@ -160,6 +162,7 @@ impl From<VideoProfileFields> for NewVideoProfile {
             copy_compatible: fields.copy_compatible,
             decode: fields.decode.into(),
             deinterlace: fields.deinterlace.into(),
+            tuning: fields.tuning.into(),
         }
     }
 }
@@ -186,6 +189,7 @@ impl From<VideoProfile> for ProfileData {
             copy_compatible: profile.copy_compatible,
             decode: profile.decode,
             deinterlace: profile.deinterlace,
+            tuning: profile.tuning,
             retired_at: profile.retired_at.map(voom_core::format_iso8601),
         }
     }

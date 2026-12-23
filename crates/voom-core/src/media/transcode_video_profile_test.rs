@@ -218,6 +218,7 @@ fn vaapi_hevc_profile() -> TranscodeVideoProfile {
         max_height: None,
         decode: VideoDecodeMode::vaapi(),
         deinterlace: DeinterlaceMode::Off,
+        tuning: crate::EncoderTuning::default(),
         copy_compatible: false,
     }
 }

@@ -4,7 +4,7 @@ use tokio::process::Command;
 use voom_core::{VideoEncoderBackend, nvidia_decoder_for_video_codec};
 use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
-use super::args::{container_args, cpu_filter_args, cpu_filters, video_codec_args};
+use super::args::{container_args, cpu_filter_args, cpu_filters, keyframe_args, video_codec_args};
 use super::cover_art;
 use super::probe::probe_output;
 use super::process::run_ffmpeg_command;
@@ -59,7 +59,7 @@ pub async fn run_ffmpeg_transcode(
     }
     append_maps(&mut command, subtitles.as_ref());
 
-    let codec_args = video_codec_args(profile, request.copy_video)?;
+    let codec_args = codec_args(profile, source, request.copy_video)?;
     append_primary_options(&mut command, codec_args.clone(), scope_primary);
     append_primary_options(
         &mut command,
@@ -147,6 +147,18 @@ fn append_maps(command: &mut Command, subtitles: Option<&PreparedSubtitles>) {
         }
     }
     command.args(["-map", "0:t?"]);
+}
+
+fn codec_args(
+    profile: &TranscodeVideoProfile,
+    source: VideoTranscodeInput<'_>,
+    copy_video: bool,
+) -> Result<Vec<OsString>, FfmpegError> {
+    let mut args = video_codec_args(profile, copy_video)?;
+    if !copy_video {
+        args.extend(keyframe_args(profile, source.frame_rate)?);
+    }
+    Ok(args)
 }
 
 fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bool) {

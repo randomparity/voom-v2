@@ -59,6 +59,7 @@ fn sample_new(name: &str) -> NewVideoProfile {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -338,4 +339,29 @@ async fn deinterlacing_is_stored_updated_and_off_for_seeded_profiles() {
     profile.deinterlace = voom_core::DeinterlaceMode::Off;
     let updated = repo.update(profile).await.unwrap().unwrap();
     assert!(updated.deinterlace.is_off());
+}
+
+#[tokio::test]
+async fn encoder_tuning_is_stored_updated_checked_and_empty_for_seeded_profiles() {
+    let (repo, _pool, _tmp) = repo().await;
+    for profile in repo.list().await.unwrap() {
+        assert!(profile.tuning.is_empty(), "{}", profile.name);
+    }
+
+    let mut profile = sample_new("tuned-hevc");
+    profile.tuning.keyframe_seconds = Some(5);
+    profile.tuning.adaptive_quantization = Some(voom_core::AdaptiveQuantization::Spatial);
+    let created = repo.create(profile.clone()).await.unwrap();
+    assert_eq!(created.tuning, profile.tuning);
+    let read = repo.get_by_name("tuned-hevc").await.unwrap().unwrap();
+    assert_eq!(read, created);
+    assert_eq!(read.to_worker_profile().tuning, profile.tuning);
+
+    profile.tuning = voom_core::EncoderTuning::default();
+    let updated = repo.update(profile.clone()).await.unwrap().unwrap();
+    assert!(updated.tuning.is_empty());
+
+    profile.tuning.maxrate_kbps = Some(8_000);
+    let error = repo.update(profile).await.unwrap_err();
+    assert!(error.to_string().contains("set together"), "{error}");
 }

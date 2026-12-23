@@ -150,3 +150,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0167](0167-record-every-tool-run.md) | Every FFmpeg, FFprobe and mkvmerge run is recorded | Accepted |
 | [0168](0168-record-decisions-and-tag-conversions.md) | Decisions are recorded and converted files are tagged | Accepted |
 | [0169](0169-deinterlace-files-marked-interlaced.md) | A profile can deinterlace files that are marked interlaced | Accepted |
+| [0170](0170-encoder-settings-with-one-meaning.md) | Encoder settings mean the same on every encoder | Accepted |

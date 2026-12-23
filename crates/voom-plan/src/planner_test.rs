@@ -2364,6 +2364,7 @@ fn profile_videotoolbox_main10() -> voom_core::TranscodeVideoProfile {
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::video_toolbox(),
         deinterlace: voom_core::DeinterlaceMode::Off,
+        tuning: voom_core::EncoderTuning::default(),
     }
 }
 
@@ -4993,4 +4994,34 @@ fn a_filtered_exists_is_unknown_only_when_no_track_is_known_to_match() {
     let negated = format!("not {condition}");
     assert_eq!(status(&[known(false)], &negated), Some(NodeStatus::Planned));
     assert_eq!(status(&[known(true)], &negated), None);
+}
+
+#[test]
+fn a_keyframe_distance_needs_the_frame_rate_of_the_file() {
+    let mut profile = voom_core::TranscodeVideoProfile::default_hevc();
+    profile.tuning.keyframe_seconds = Some(5);
+
+    let mut source = h264_source("yuv420p", None);
+    let plan = plan_transcode_with_container(profile.clone(), source.clone(), "mkv");
+    assert_eq!(node_status(&plan), NodeStatus::Blocked);
+    let reason = blocked_reason(&plan);
+    assert!(reason.contains("frame rate"), "{reason}");
+
+    source.stream_summary["streams"][0]["avg_frame_rate"] = serde_json::json!("25/1");
+    let plan = plan_transcode_with_container(profile.clone(), source, "mkv");
+    assert_eq!(node_status(&plan), NodeStatus::Planned);
+    let node = &plan.nodes[0];
+    assert_eq!(
+        node.operation_payload["resolved_profile"]["tuning"],
+        serde_json::json!({"keyframe_seconds": 5})
+    );
+    let note = "keyframe_seconds=5".to_owned();
+    assert!(node.resource_estimates.notes.contains(&note));
+
+    let plan = plan_transcode_with_container(profile, source_hevc_8bit(), "mkv");
+    assert_eq!(
+        node_status(&plan),
+        NodeStatus::NoOp,
+        "tuning alone changes no file"
+    );
 }

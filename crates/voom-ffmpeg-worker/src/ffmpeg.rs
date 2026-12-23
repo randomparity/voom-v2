@@ -321,6 +321,8 @@ pub struct InputProbe {
     pub unstated_colour: Vec<&'static str>,
     /// `setfield` mode of an interlaced source whose codec does not mark its frames.
     pub unmarked_field_order: Option<&'static str>,
+    /// Average frames per second as a fraction, when the file states it.
+    pub frame_rate: Option<(u64, u64)>,
     pub tags: SourceTags,
 }
 
@@ -337,6 +339,8 @@ pub struct VideoTranscodeInput<'a> {
     pub statistics_tags: &'a [String],
     pub unstated_colour: &'a [&'static str],
     pub unmarked_field_order: Option<&'static str>,
+    /// Average frames per second as a fraction, when the file states it.
+    pub frame_rate: Option<(u64, u64)>,
     pub tags: &'a SourceTags,
 }
 

@@ -78,6 +78,65 @@ pub struct VideoProfileFields {
     /// `auto` makes a file that is marked interlaced progressive.
     #[arg(long, value_enum, default_value_t = DeinterlaceArg::Off)]
     pub deinterlace: DeinterlaceArg,
+    #[command(flatten)]
+    pub tuning: EncoderTuningFields,
+}
+
+#[derive(clap::Args, Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncoderTuningFields {
+    /// Frames the encoder looks ahead.
+    #[arg(long)]
+    pub lookahead_frames: Option<u32>,
+    /// Most B-frames in a row.
+    #[arg(long)]
+    pub b_frames: Option<u32>,
+    /// Longest distance between keyframes, in seconds.
+    #[arg(long)]
+    pub keyframe_seconds: Option<u32>,
+    /// Highest bitrate. `libx265` also needs `--bufsize-kbps`.
+    #[arg(long)]
+    pub maxrate_kbps: Option<u32>,
+    /// The buffer over which `libx265` measures the highest bitrate.
+    #[arg(long, requires = "maxrate_kbps")]
+    pub bufsize_kbps: Option<u32>,
+    #[arg(long, value_enum)]
+    pub adaptive_quantization: Option<AdaptiveQuantizationArg>,
+    /// 1 to 15; 8 is the default of the encoder.
+    #[arg(long, requires = "adaptive_quantization")]
+    pub adaptive_quantization_strength: Option<u32>,
+}
+
+impl From<EncoderTuningFields> for voom_core::EncoderTuning {
+    fn from(fields: EncoderTuningFields) -> Self {
+        Self {
+            lookahead_frames: fields.lookahead_frames,
+            b_frames: fields.b_frames,
+            keyframe_seconds: fields.keyframe_seconds,
+            maxrate_kbps: fields.maxrate_kbps,
+            bufsize_kbps: fields.bufsize_kbps,
+            adaptive_quantization: fields.adaptive_quantization.map(Into::into),
+            adaptive_quantization_strength: fields.adaptive_quantization_strength,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
+pub enum AdaptiveQuantizationArg {
+    Off,
+    Spatial,
+    Temporal,
+    Both,
+}
+
+impl From<AdaptiveQuantizationArg> for voom_core::AdaptiveQuantization {
+    fn from(value: AdaptiveQuantizationArg) -> Self {
+        match value {
+            AdaptiveQuantizationArg::Off => Self::Off,
+            AdaptiveQuantizationArg::Spatial => Self::Spatial,
+            AdaptiveQuantizationArg::Temporal => Self::Temporal,
+            AdaptiveQuantizationArg::Both => Self::Both,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, PartialEq, Eq)]

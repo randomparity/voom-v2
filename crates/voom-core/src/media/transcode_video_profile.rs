@@ -4,6 +4,7 @@ use crate::encoder_caps::{
     EncoderDescriptor, PresetDomain, QualityDomain, VideoEncoderBackend, codec_level_tenths,
     encoder_descriptor, video_pixel_format_depth,
 };
+use crate::encoder_tuning::EncoderTuning;
 
 pub const TRANSCODE_VIDEO_CONTAINER: &str = "mkv";
 pub const TRANSCODE_VIDEO_CONTAINER_MP4: &str = "mp4";
@@ -75,6 +76,12 @@ pub fn validate_profile_against_descriptor(profile: &TranscodeVideoProfile) -> R
     validate_decode_pairing(descriptor, profile)?;
     validate_deinterlace(profile.deinterlace, profile.decode)?;
     validate_preset(descriptor, profile)?;
+    profile.tuning.validate(
+        descriptor,
+        profile.preset.as_deref(),
+        profile.tune.as_deref(),
+        profile.codec_level.as_deref(),
+    )?;
     if let Some(tune) = &profile.tune
         && !descriptor.accepts_tune(tune)
     {
@@ -594,6 +601,8 @@ pub struct TranscodeVideoProfile {
     pub decode: VideoDecodeMode,
     #[serde(default, skip_serializing_if = "DeinterlaceMode::is_off")]
     pub deinterlace: DeinterlaceMode,
+    #[serde(default, skip_serializing_if = "EncoderTuning::is_empty")]
+    pub tuning: EncoderTuning,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_compatible: bool,
 }
@@ -626,6 +635,7 @@ impl TranscodeVideoProfile {
             max_height: None,
             decode: VideoDecodeMode::default(),
             deinterlace: DeinterlaceMode::Off,
+            tuning: EncoderTuning::default(),
             copy_compatible: false,
         }
     }

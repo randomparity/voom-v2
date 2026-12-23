@@ -2,17 +2,17 @@ use super::*;
 use crate::ProtocolError;
 
 #[test]
-fn protocol_version_is_nine_for_deinterlacing() {
-    assert_eq!(voom_core::PROTOCOL_VERSION, 9);
+fn protocol_version_is_ten_for_encoder_tuning() {
+    assert_eq!(voom_core::PROTOCOL_VERSION, 10);
 }
 
 #[test]
-fn previous_worker_cannot_negotiate_without_deinterlacing() {
+fn previous_worker_cannot_negotiate_without_encoder_tuning() {
     assert!(matches!(
-        negotiate(8),
+        negotiate(9),
         Err(ProtocolError::UnsupportedProtocolVersion {
-            offered: 8,
-            expected: 9
+            offered: 9,
+            expected: 10
         })
     ));
 }
