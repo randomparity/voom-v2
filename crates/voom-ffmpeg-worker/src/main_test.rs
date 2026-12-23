@@ -52,6 +52,15 @@ fn unproven_ten_bit_encode_is_reported_with_the_device() {
         "{lines:?}"
     );
     assert!(unproven_encode_lines(&preflight_with(None, Some(vaapi_preflight()))).is_empty());
+
+    let mut nvidia = nvidia_preflight();
+    nvidia.encode_diagnostics = vec!["yuv420p10le: no capable device".to_owned()];
+    let lines = unproven_encode_lines(&preflight_with(Some(nvidia), None));
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("GPU-aaaaaaaa") && lines[0].contains("yuv420p10le"),
+        "{lines:?}"
+    );
 }
 
 fn nvidia_preflight() -> preflight::NvidiaPreflight {
@@ -62,6 +71,8 @@ fn nvidia_preflight() -> preflight::NvidiaPreflight {
         max_sessions: 1,
         decoders: Vec::new(),
         decoder_diagnostics: Vec::new(),
+        encode_pixel_formats: vec!["yuv420p".to_owned()],
+        encode_diagnostics: Vec::new(),
     }
 }
 

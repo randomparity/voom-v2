@@ -10,6 +10,7 @@ fn nvidia_descriptor_round_trips_and_rejects_unknown_fields() {
         encoders: vec!["hevc_nvenc".to_owned()],
         decoders: vec!["h264_cuvid".to_owned(), "hevc_cuvid".to_owned()],
         max_sessions: 4,
+        encode_pixel_formats: vec!["yuv420p".to_owned()],
     };
     let mut value = serde_json::to_value(&descriptor).unwrap();
     assert_eq!(
@@ -269,6 +270,7 @@ fn nvidia_descriptor() -> NvidiaVideoAcceleratorDescriptor {
         encoders: vec!["hevc_nvenc".to_owned()],
         decoders: vec!["h264_cuvid".to_owned(), "hevc_cuvid".to_owned()],
         max_sessions: 4,
+        encode_pixel_formats: vec!["yuv420p".to_owned()],
     }
 }
 
@@ -625,4 +627,37 @@ fn vaapi_requirement_pixel_format_is_additive() {
             if requirement.encode_pixel_format.as_deref() == Some("p010")
     ));
     assert_eq!(serde_json::to_value(&parsed).unwrap(), ten_bit);
+}
+
+/// ADR 0165: the NVIDIA field follows the same wire rules as the VAAPI one.
+#[test]
+fn nvidia_encode_pixel_formats_are_additive_on_the_wire() {
+    let eight_bit = serde_json::to_value(nvidia_descriptor()).unwrap();
+    assert!(
+        eight_bit.get("encode_pixel_formats").is_none(),
+        "{eight_bit}"
+    );
+    assert_eq!(
+        serde_json::from_value::<NvidiaVideoAcceleratorDescriptor>(eight_bit).unwrap(),
+        nvidia_descriptor()
+    );
+
+    let mut ten_bit = nvidia_descriptor();
+    ten_bit.encode_pixel_formats.push("yuv420p10le".to_owned());
+    let value = serde_json::to_value(&ten_bit).unwrap();
+    assert_eq!(
+        value["encode_pixel_formats"],
+        serde_json::json!(["yuv420p", "yuv420p10le"])
+    );
+    assert_eq!(
+        serde_json::from_value::<NvidiaVideoAcceleratorDescriptor>(value).unwrap(),
+        ten_bit
+    );
+
+    let mut no_baseline = nvidia_descriptor();
+    no_baseline.encode_pixel_formats = vec!["yuv420p10le".to_owned()];
+    let error = VideoAcceleratorDescriptor::from(no_baseline)
+        .validate_declaration()
+        .unwrap_err();
+    assert!(error.contains("yuv420p"), "{error}");
 }

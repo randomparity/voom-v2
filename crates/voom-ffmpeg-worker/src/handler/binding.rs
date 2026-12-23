@@ -155,10 +155,7 @@ fn validate_vaapi_bit_depth(
     request: &TranscodeVideoRequest,
     source_pixel_format: &str,
 ) -> Result<(), TranscodeVideoError> {
-    // `vaapi_surface_format` defaults an absent `pixel_format` to nv12, so this
-    // must default identically: reading it as "no declared depth" would reject
-    // every profile that leaves the field unset.
-    let surface_format = request.profile.pixel_format.as_deref().unwrap_or("nv12");
+    let surface_format = request.profile.pixel_format.as_deref().unwrap_or("unset");
     let source_depth = video_pixel_format_depth(source_pixel_format);
     if source_depth.is_some() && source_depth == video_pixel_format_depth(surface_format) {
         return Ok(());

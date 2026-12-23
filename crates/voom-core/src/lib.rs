@@ -45,7 +45,7 @@ pub mod config {
 pub mod encoder_caps {
     pub use crate::media::encoder_caps::{
         EncoderDescriptor, NVIDIA_VIDEO_DECODERS, PresetDomain, QualityDomain,
-        VAAPI_VIDEO_DECODERS, VideoEncoderBackend, encoder_descriptor,
+        VAAPI_VIDEO_DECODERS, VideoEncoderBackend, codec_level_tenths, encoder_descriptor,
         nvidia_decoder_for_video_codec, pixel_format_bit_depth, vaapi_video_decode_codec,
         video_pixel_format_depth,
     };
@@ -108,9 +108,9 @@ pub mod transcode_video_profile {
         TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CODEC_H264,
         TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
         TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
-        canonical_video_codec, expected_output_pixel_format, is_supported_transcode_video_codec,
-        is_supported_transcode_video_container, normalize_codec_token,
-        validate_profile_against_descriptor,
+        canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
+        is_supported_transcode_video_codec, is_supported_transcode_video_container,
+        normalize_codec_token, resolve_output_pixel_format, validate_profile_against_descriptor,
     };
 }
 
@@ -127,7 +127,7 @@ pub use clock::{Clock, SystemClock, format_iso8601};
 pub use config::{Config, EnvSource, LogFormat, MapEnv, ProcessEnv};
 pub use encoder_caps::{
     EncoderDescriptor, NVIDIA_VIDEO_DECODERS, PresetDomain, QualityDomain, VAAPI_VIDEO_DECODERS,
-    VideoEncoderBackend, encoder_descriptor, nvidia_decoder_for_video_codec,
+    VideoEncoderBackend, codec_level_tenths, encoder_descriptor, nvidia_decoder_for_video_codec,
     pixel_format_bit_depth, vaapi_video_decode_codec, video_pixel_format_depth,
 };
 pub use error::{ErrorCode, VoomError};
@@ -171,9 +171,9 @@ pub use transcode_video_profile::{
     TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CODEC_H264,
     TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
     TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
-    canonical_video_codec, expected_output_pixel_format, is_supported_transcode_video_codec,
-    is_supported_transcode_video_container, normalize_codec_token,
-    validate_profile_against_descriptor,
+    canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
+    is_supported_transcode_video_codec, is_supported_transcode_video_container,
+    normalize_codec_token, resolve_output_pixel_format, validate_profile_against_descriptor,
 };
 pub use version::VersionInfo;
 

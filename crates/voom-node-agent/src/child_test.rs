@@ -859,6 +859,7 @@ fn nvidia_descriptor_data() -> NvidiaVideoAcceleratorDescriptor {
         encoders: vec!["hevc_nvenc".to_owned()],
         decoders: vec!["hevc_cuvid".to_owned()],
         max_sessions: 2,
+        encode_pixel_formats: vec!["yuv420p".to_owned()],
     }
 }
 

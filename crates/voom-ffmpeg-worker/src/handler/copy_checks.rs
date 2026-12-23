@@ -161,9 +161,7 @@ fn validate_copy_codec_level(
             ),
         ));
     };
-    if voom_worker_protocol::normalize_codec_token(source_cl)
-        != voom_worker_protocol::normalize_codec_token(required_cl)
-    {
+    if !voom_core::codec_level_conforms(profile, source_cl) {
         return Err(malformed_worker_result(
             "copy_video",
             format!("copy_video source codec_level `{source_cl}` != required `{required_cl}`"),

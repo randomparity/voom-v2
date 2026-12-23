@@ -2295,7 +2295,8 @@ fn vaapi_decode_blocks_either_direction_of_a_bit_depth_mismatch() {
             "codec_name": "hevc",
             "width": 1280,
             "height": 720,
-            "pixel_format": "yuv420p10le"
+            "pixel_format": "yuv420p10le",
+            "hdr_format": "none"
         }],
     });
     let plan = plan_transcode_with_container(eight_bit_profile, ten_bit_source, "mkv");
@@ -2329,6 +2330,7 @@ fn videotoolbox_decode_plans_matching_ten_bit_downscale() {
     let mut source = source_hevc_2160_mkv();
     source.stream_summary["streams"][0]["pixel_format"] = serde_json::json!("yuv420p10le");
     source.stream_summary["streams"][0]["profile"] = serde_json::json!("Main 10");
+    source.stream_summary["streams"][0]["hdr_format"] = serde_json::json!("none");
 
     let plan = plan_transcode_with_container(profile, source, "mkv");
 
@@ -4643,4 +4645,164 @@ fn missing_video_facts_are_named_and_advise_a_rescan() {
     }
     // The pixel format was already recorded by earlier versions.
     assert_eq!(plan_when("video.bit_depth == 10", snapshot).nodes.len(), 1);
+}
+
+fn profile_nvenc() -> voom_core::TranscodeVideoProfile {
+    let mut profile = voom_core::TranscodeVideoProfile::default_hevc();
+    profile.name = "hevc-nvenc".to_owned();
+    profile.encoder = "hevc_nvenc".to_owned();
+    profile.crf = None;
+    profile.cq = Some(22);
+    profile.preset = Some("p5".to_owned());
+    profile
+}
+
+/// An H.264 source, so every profile here needs a transcode.
+fn h264_source(pixel_format: &str, hdr_format: Option<&str>) -> MediaSnapshotInput {
+    let mut source = vaapi_decode_source("h264");
+    source.stream_summary["streams"][0]["pixel_format"] = serde_json::json!(pixel_format);
+    if let Some(hdr_format) = hdr_format {
+        source.stream_summary["streams"][0]["hdr_format"] = serde_json::json!(hdr_format);
+    }
+    source
+}
+
+#[test]
+fn the_job_names_the_output_format_decided_for_the_file() {
+    for (profile, source, expected) in [
+        (profile_nvenc(), "yuv420p10le", "yuv420p10le"),
+        (profile_nvenc(), "yuv420p", "yuv420p"),
+        (profile_hevc_mp4(), "yuv420p10le", "yuv420p10le"),
+    ] {
+        let plan = plan_transcode_with_container(profile, h264_source(source, Some("none")), "mkv");
+
+        assert_eq!(node_status(&plan), NodeStatus::Planned, "{source}");
+        assert_eq!(
+            plan.nodes[0].operation_payload["resolved_profile"]["pixel_format"],
+            expected
+        );
+    }
+}
+
+/// Deciding the format must not add a requirement: a finished file stays finished, and its node
+/// keeps the profile as the policy wrote it.
+#[test]
+fn a_compliant_file_is_not_replanned_for_a_decided_format() {
+    let mut source = source_hevc_8bit();
+    source.stream_summary["streams"][0]["pixel_format"] = serde_json::json!("yuv420p10le");
+    let plan = plan_transcode_with_container(profile_nvenc(), source, "mkv");
+
+    assert_eq!(node_status(&plan), NodeStatus::NoOp);
+    assert!(plan.nodes[0].operation_payload["resolved_profile"]["pixel_format"].is_null());
+}
+
+#[test]
+fn a_hardware_encoder_blocks_a_source_it_cannot_keep() {
+    for source in ["yuv420p12le", "yuv444p"] {
+        let plan = plan_transcode_with_container(
+            profile_nvenc(),
+            h264_source(source, Some("none")),
+            "mkv",
+        );
+        assert_eq!(node_status(&plan), NodeStatus::Blocked);
+        assert!(
+            blocked_reason(&plan).contains(source),
+            "{}",
+            blocked_reason(&plan)
+        );
+
+        let plan = plan_transcode_with_container(
+            profile_hevc_mp4(),
+            h264_source(source, Some("none")),
+            "mkv",
+        );
+        assert_eq!(node_status(&plan), NodeStatus::Planned, "software {source}");
+    }
+}
+
+#[test]
+fn a_hardware_encoder_needs_a_known_source_format() {
+    let mut source = source_without_pixel_format();
+    source.container = Some("avi".to_owned());
+    let plan = plan_transcode_with_container(profile_nvenc(), source, "mkv");
+
+    assert_eq!(node_status(&plan), NodeStatus::Blocked);
+    assert_eq!(
+        blocked_reason(&plan),
+        "snapshot video pixel_format is unknown"
+    );
+}
+
+#[test]
+fn hdr_video_is_skipped_with_a_reason_and_without_an_error() {
+    for hdr in ["hdr10", "hlg", "dolby_vision"] {
+        for mut profile in [profile_nvenc(), profile_hevc_mp4()] {
+            // Not even an explicit 8-bit request converts it.
+            profile.pixel_format = Some("yuv420p".to_owned());
+            let plan = plan_transcode_with_container(
+                profile,
+                h264_source("yuv420p10le", Some(hdr)),
+                "mkv",
+            );
+
+            assert_eq!(node_status(&plan), NodeStatus::NoOp);
+            assert_eq!(
+                plan.nodes[0].status_reason,
+                "HDR video is not converted yet"
+            );
+            assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+        }
+    }
+}
+
+/// A missing fact that only decides whether to convert does not matter for a file that keeps its
+/// video anyway.
+#[test]
+fn hdr_video_with_an_unknown_codec_level_is_skipped_not_blocked() {
+    let mut profile = profile_nvenc();
+    profile.codec_level = Some("5.1".to_owned());
+    let mut source = source_hevc_8bit();
+    source.stream_summary["streams"][0]["hdr_format"] = serde_json::json!("hdr10");
+    let plan = plan_transcode_with_container(profile, source, "mkv");
+
+    assert_eq!(node_status(&plan), NodeStatus::NoOp);
+    assert_eq!(
+        plan.nodes[0].status_reason,
+        "HDR video is not converted yet"
+    );
+}
+
+#[test]
+fn a_ten_bit_file_scanned_before_the_hdr_fact_asks_for_a_rescan() {
+    let plan =
+        plan_transcode_with_container(profile_nvenc(), h264_source("yuv420p10le", None), "mkv");
+    assert_eq!(node_status(&plan), NodeStatus::Blocked);
+    assert!(
+        blocked_reason(&plan).contains("rescan this file"),
+        "{}",
+        blocked_reason(&plan)
+    );
+    assert_eq!(
+        plan.diagnostics[0].code.as_str(),
+        "insufficient_snapshot_facts"
+    );
+
+    let plan = plan_transcode_with_container(profile_nvenc(), h264_source("yuv420p", None), "mkv");
+    assert_eq!(
+        node_status(&plan),
+        NodeStatus::Planned,
+        "8-bit needs no rescan"
+    );
+}
+
+#[test]
+fn codec_level_is_compared_by_meaning() {
+    let mut profile = profile_hevc_mp4();
+    profile.codec_level = Some("5.1".to_owned());
+    for (level, status) in [("153", NodeStatus::NoOp), ("120", NodeStatus::Planned)] {
+        let mut source = source_hevc_8bit();
+        source.stream_summary["streams"][0]["level"] = serde_json::json!(level);
+        let plan = plan_transcode_with_container(profile.clone(), source, "mkv");
+        assert_eq!(node_status(&plan), status, "level {level}");
+    }
 }

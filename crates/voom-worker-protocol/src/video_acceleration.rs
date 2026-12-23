@@ -47,6 +47,14 @@ pub const MAX_ACCELERATOR_DESCRIPTOR_COLLECTION_ITEMS: usize = 64;
 /// headroom for the address and framing inside the supervisor's 4 KiB readiness line.
 pub const MAX_ACCELERATOR_DESCRIPTOR_ENCODED_BYTES: usize = 3 * 1024;
 
+/// NVENC output format of an 8-bit encode; startup always proves it (ADR 0165).
+pub const NVIDIA_PIXEL_FORMAT_8BIT: &str = "yuv420p";
+/// NVENC output format of a 10-bit (Main10) encode (ADR 0165).
+pub const NVIDIA_PIXEL_FORMAT_10BIT: &str = "yuv420p10le";
+
+/// Capability of the NVIDIA device a worker bound itself to. `encode_pixel_formats` lists the
+/// formats NVENC proved; it is omitted from the wire when only 8-bit was proven, so older readers
+/// still parse such rows (ADR 0165).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NvidiaVideoAcceleratorDescriptor {
@@ -57,6 +65,19 @@ pub struct NvidiaVideoAcceleratorDescriptor {
     pub encoders: Vec<String>,
     pub decoders: Vec<String>,
     pub max_sessions: u32,
+    #[serde(
+        default = "legacy_nvidia_encode_pixel_formats",
+        skip_serializing_if = "is_legacy_nvidia_encode_pixel_formats"
+    )]
+    pub encode_pixel_formats: Vec<String>,
+}
+
+fn legacy_nvidia_encode_pixel_formats() -> Vec<String> {
+    vec![NVIDIA_PIXEL_FORMAT_8BIT.to_owned()]
+}
+
+fn is_legacy_nvidia_encode_pixel_formats(formats: &[String]) -> bool {
+    formats == [NVIDIA_PIXEL_FORMAT_8BIT]
 }
 
 /// Capability of the VAAPI device a worker bound itself to.
@@ -203,6 +224,11 @@ fn validate_nvidia_descriptor(nvidia: &NvidiaVideoAcceleratorDescriptor) -> Resu
     }
     validate_string_collection("NVIDIA encoders", &nvidia.encoders)?;
     validate_string_collection("NVIDIA decoders", &nvidia.decoders)?;
+    validate_encode_pixel_formats(
+        "NVIDIA",
+        &nvidia.encode_pixel_formats,
+        NVIDIA_PIXEL_FORMAT_8BIT,
+    )?;
     if !is_full_nvidia_uuid(&nvidia.device_uuid) {
         return Err("NVIDIA device_uuid must be a full GPU- UUID".to_owned());
     }
@@ -222,17 +248,11 @@ fn validate_vaapi_descriptor(vaapi: &VaapiVideoAcceleratorDescriptor) -> Result<
     }
     validate_string_collection("VAAPI encoders", &vaapi.encoders)?;
     validate_string_collection("VAAPI decoders", &vaapi.decoders)?;
-    validate_string_collection("VAAPI encode_pixel_formats", &vaapi.encode_pixel_formats)?;
-    if !vaapi
-        .encode_pixel_formats
-        .iter()
-        .any(|format| format == VAAPI_PIXEL_FORMAT_8BIT)
-    {
-        return Err(format!(
-            "VAAPI encode_pixel_formats must include `{VAAPI_PIXEL_FORMAT_8BIT}`, which startup \
-             always proves"
-        ));
-    }
+    validate_encode_pixel_formats(
+        "VAAPI",
+        &vaapi.encode_pixel_formats,
+        VAAPI_PIXEL_FORMAT_8BIT,
+    )?;
     if !is_pci_address(&vaapi.pci_address) {
         return Err(
             "VAAPI pci_address must be lowercase `dddd:bb:dd.f`, not a render-node path or ordinal"
@@ -240,6 +260,20 @@ fn validate_vaapi_descriptor(vaapi: &VaapiVideoAcceleratorDescriptor) -> Result<
         );
     }
     validate_session_capacity("VAAPI", vaapi.max_sessions)
+}
+
+fn validate_encode_pixel_formats(
+    backend: &str,
+    formats: &[String],
+    baseline: &str,
+) -> Result<(), String> {
+    validate_string_collection(&format!("{backend} encode_pixel_formats"), formats)?;
+    if formats.iter().any(|format| format == baseline) {
+        return Ok(());
+    }
+    Err(format!(
+        "{backend} encode_pixel_formats must include `{baseline}`, which startup always proves"
+    ))
 }
 
 fn validate_videotoolbox_descriptor(
@@ -391,6 +425,9 @@ pub struct NvidiaVideoHardwareRequirement {
     pub encoder: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder: Option<String>,
+    /// Encode format the job needs; absent means the 8-bit baseline (ADR 0165).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_pixel_format: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +476,7 @@ impl VideoHardwareRequirement {
         Self::Nvidia(NvidiaVideoHardwareRequirement {
             encoder: encoder.into(),
             decoder,
+            encode_pixel_format: None,
         })
     }
 

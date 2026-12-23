@@ -103,6 +103,11 @@ mapping, executes HEVC NVENC and per-decoder smoke probes, and proves the declar
 concurrency before the worker becomes ready. A second live supervisor cannot
 claim the same UUID.
 
+Startup also tries one 10-bit (Main 10) HEVC encode. A device that fails it stays usable for
+8-bit, and 10-bit jobs go only to devices that passed. Without `pixel_format`, a job keeps the
+bit depth of its source, so 10-bit sources need a device that passed; if no worker did, their
+jobs fail with `NO_ELIGIBLE_WORKER`.
+
 If an advertised device disappears during a run, its tickets remain ready and
 do not consume attempts for 15 minutes. A replacement worker for the same UUID
 can resume them. Capacity saturation uses the shorter one-minute capacity wait.
@@ -141,12 +146,13 @@ scripts/accept-nvidia-owner-node.sh \
 It transcodes generated media on each GPU with software and NVIDIA decode, and keeps its
 evidence directory.
 
-An NVIDIA worker still binds when a CUVID decode probe fails; it prints one line on
-stderr before `BOUND` and does not advertise that decoder:
+An NVIDIA worker still binds when a CUVID decode probe or the 10-bit encode probe fails; it
+prints one line on stderr before `BOUND` and does not advertise that decoder or format:
 
 | Diagnostic | What to do |
 |---|---|
 | `NVIDIA decode probe on UUID ... did not prove <decoder>: <reason>` | That decoder was not proven on this device and driver, so sources in that codec will not be hardware-decoded; they still transcode with software decode. Read the quoted FFmpeg reason and check the driver version after a driver update. |
+| `NVIDIA encode probe on UUID ... did not prove yuv420p10le: <reason>` | The device gets no 10-bit jobs. To convert 10-bit sources on it anyway, set `pixel_format: yuv420p`, which makes the output 8-bit. |
 
 #### AMD VAAPI HEVC encoding
 
@@ -223,10 +229,8 @@ After the 8-bit (`nv12`) probe, the worker also tries one 10-bit (`p010`,
 Main10) encode. If it succeeds the descriptor records `p010` in
 `encode_pixel_formats` (ADR 0158). If it fails the device stays usable for 8-bit
 and the worker prints `VAAPI encode probe on PCI address ... did not prove p010`
-on stderr; that is not a startup failure. Scheduler exclusion of a `p010`
-profile from a device that did not prove it is not in place yet, so run
-`scripts/accept-vaapi-video-acceleration.sh` (below) before relying on a
-`p010` profile on a host whose driver build you have not previously exercised.
+on stderr; that is not a startup failure. 10-bit jobs go only to devices that
+proved `p010`.
 
 ##### A VAAPI profile cannot downscale
 
@@ -249,9 +253,9 @@ run on an unbound worker.
 
 ##### `pixel_format` is load-bearing on a VAAPI profile
 
-`pixel_format` is how 10-bit is requested (`p010`; `nv12` is 8-bit) and it is
-what decides whether a produced artifact is judged compliant on the next run.
-Treat it as required, not optional. It names a GPU **surface** format, while the
+`pixel_format` sets the bit depth of the output (`p010` is 10-bit, `nv12` is
+8-bit), and a file with another depth does not count as done. Without it, each
+output keeps the bit depth of its source (ADR 0165). It names a GPU **surface** format, while the
 encoded file reports a **file** format:
 
 | Profile `pixel_format` | `codec_profile` | The file ffprobe reports |
@@ -261,16 +265,17 @@ encoded file reports a **file** format:
 
 Both mismatched pairings are rejected when the profile is created, not at encode
 time: `main` with `p010` (an 8-bit profile cannot carry a 10-bit surface) and
-`main10` with `nv12` — including `main10` with no `pixel_format` at all, since
-absent means `nv12`. Left to FFmpeg, each of them reports only `No usable
+`main10` with `nv12`. `main10` with no `pixel_format` is rejected too: set
+`p010`, or leave both out. Left to FFmpeg, each of them reports only `No usable
 encoding profile found`.
 
 ##### With `decode: vaapi`, the surface must match the source's bit depth
 
 A hardware-decoded source stays in GPU frames all the way to the encoder — that
 is the point of the mode, and it is why the command carries no filter at all. So
-nothing can convert the frame in flight, and the profile's surface must already
-match the source's depth:
+nothing can convert the frame in flight, and the surface must already match the
+source's depth. A profile that sets neither `pixel_format` nor `codec_profile`
+always matches. Otherwise:
 
 | Source | Profile |
 |---|---|

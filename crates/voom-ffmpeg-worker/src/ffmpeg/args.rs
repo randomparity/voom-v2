@@ -62,8 +62,9 @@ fn video_codec_args_x265(profile: &TranscodeVideoProfile) -> Result<Vec<OsString
         args.push(OsString::from(codec_profile));
     }
     if let Some(level) = &profile.codec_level {
-        args.push(OsString::from("-level"));
-        args.push(OsString::from(level));
+        // libx265 ignores `-level`.
+        args.push(OsString::from("-x265-params"));
+        args.push(OsString::from(format!("level-idc={level}")));
     }
     append_pixel_format_arg(&mut args, profile);
     Ok(args)
@@ -88,7 +89,8 @@ fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
         svt_params.push(format!("tune={tune}"));
     }
     if let Some(level) = &profile.codec_level {
-        svt_params.push(format!("level={level}"));
+        // SVT-AV1 takes 5.1 as 51 and ignores the dotted form.
+        svt_params.push(format!("level={}", level.replace('.', "")));
     }
     if !svt_params.is_empty() {
         args.push(OsString::from("-svtav1-params"));
@@ -98,6 +100,8 @@ fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
     Ok(args)
 }
 
+/// `codec_level` is not passed: libaom-av1 ignores it in every form, so the output check applies
+/// it as an upper limit instead (ADR 0165).
 fn video_codec_args_libaom(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
     let mut args = vec![
         OsString::from("-c:v"),

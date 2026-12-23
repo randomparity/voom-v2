@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::encoder_caps::{
-    EncoderDescriptor, PresetDomain, QualityDomain, VideoEncoderBackend, encoder_descriptor,
+    EncoderDescriptor, PresetDomain, QualityDomain, VideoEncoderBackend, codec_level_tenths,
+    encoder_descriptor, video_pixel_format_depth,
 };
 
 pub const TRANSCODE_VIDEO_CONTAINER: &str = "mkv";
@@ -111,8 +112,8 @@ pub fn validate_profile_against_descriptor(profile: &TranscodeVideoProfile) -> R
         }
     }
     // Outside the `if let` above, deliberately: the ten-bit direction has to reject
-    // an absent `pixel_format` too, because on a surface encoder absent resolves to
-    // the eight-bit default and the profile then fails at execution rather than here.
+    // an absent `pixel_format` too, because on a surface encoder absent follows
+    // the source, and an eight-bit source then fails at execution rather than here.
     if !descriptor.profile_requires_ten_bit_pixel_format(
         profile.codec_profile.as_deref(),
         profile.pixel_format.as_deref(),
@@ -161,6 +162,76 @@ pub fn expected_output_pixel_format(
                 profile.encoder
             )
         })
+}
+
+/// `profile` with the `pixel_format` an encode of a source in `source_pixel_format` uses.
+///
+/// An explicit setting is obeyed. Otherwise the output keeps the source's bit depth, except that
+/// an 8-bit-only `codec_profile` asks for 8-bit (ADR 0165). It stays unset when a software encoder
+/// has no listed format for the source; that encoder then picks one itself.
+///
+/// # Errors
+/// Returns `Err` when a hardware encoder cannot keep the source's format.
+pub fn resolve_output_pixel_format(
+    profile: &TranscodeVideoProfile,
+    source_pixel_format: &str,
+) -> Result<TranscodeVideoProfile, String> {
+    let mut resolved = profile.clone();
+    if profile.pixel_format.is_some() {
+        return Ok(resolved);
+    }
+    let descriptor = encoder_descriptor(&profile.encoder)
+        .ok_or_else(|| format!("unknown encoder `{}`", profile.encoder))?;
+    let source_depth = match source_pixel_format {
+        // The same 8-bit 4:2:0 samples as `yuv420p`, in full range.
+        "yuvj420p" => Some(8),
+        other => video_pixel_format_depth(other),
+    };
+    let eight_bit_only = profile
+        .codec_profile
+        .as_deref()
+        .is_some_and(|name| descriptor.eight_bit_only_profiles.contains(&name));
+    let output_depth = source_depth.map(|depth| if eight_bit_only { 8 } else { depth });
+    let software = descriptor.backend == VideoEncoderBackend::Software;
+    let format = descriptor.pixel_formats.iter().find(|format| {
+        if software && output_depth == source_depth {
+            **format == source_pixel_format
+        } else {
+            output_depth.is_some() && video_pixel_format_depth(format) == output_depth
+        }
+    });
+    if format.is_none() && !software {
+        return Err(format!(
+            "`{}` cannot keep source pixel format `{source_pixel_format}`; set pixel_format to \
+             convert it, or use a software encoder",
+            profile.encoder
+        ));
+    }
+    resolved.pixel_format = format.map(|format| (*format).to_owned());
+    Ok(resolved)
+}
+
+/// Whether a stream whose level `ffprobe` reports as `observed` meets the profile's
+/// `codec_level`. A profile that sets no level accepts any.
+#[must_use]
+pub fn codec_level_conforms(profile: &TranscodeVideoProfile, observed: &str) -> bool {
+    let Some(requested) = profile.codec_level.as_deref() else {
+        return true;
+    };
+    let codec = &profile.target_codec;
+    let (Some(requested), Some(observed)) = (
+        codec_level_tenths(codec, requested),
+        codec_level_tenths(codec, observed),
+    ) else {
+        return false;
+    };
+    let exact = encoder_descriptor(&profile.encoder)
+        .is_none_or(|descriptor| descriptor.writes_requested_level);
+    if exact {
+        observed == requested
+    } else {
+        observed <= requested
+    }
 }
 
 /// Exactly one quality field is legal per encoder — the one its `QualityDomain` names.

@@ -6,6 +6,9 @@ use std::{
 };
 
 use voom_core::NVIDIA_VIDEO_DECODERS;
+use voom_worker_protocol::video_acceleration::{
+    NVIDIA_PIXEL_FORMAT_8BIT, NVIDIA_PIXEL_FORMAT_10BIT,
+};
 
 use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
@@ -35,6 +38,10 @@ pub struct NvidiaPreflight {
     pub max_sessions: u32,
     pub decoders: Vec<String>,
     pub decoder_diagnostics: Vec<String>,
+    /// Formats NVENC encoded on the device; always starts with 8-bit (ADR 0165).
+    pub encode_pixel_formats: Vec<String>,
+    /// Why 10-bit encode was not proven; never a startup refusal.
+    pub encode_diagnostics: Vec<String>,
 }
 
 /// Binds `FFmpeg` probes to one NVIDIA UUID and proves identity and capacity.
@@ -59,7 +66,8 @@ pub fn preflight_with_nvidia(
     let (device_name, driver_version) = probe_nvidia_identity(config)?;
     require_nvidia_build_features(ffmpeg_path)?;
     prove_nvidia_process_identity(ffmpeg_path, config)?;
-    run_hevc_nvenc_smoke(ffmpeg_path, config)?;
+    run_hevc_nvenc_smoke(ffmpeg_path, config, &[])?;
+    let (encode_pixel_formats, encode_diagnostics) = probe_ten_bit_encode(ffmpeg_path, config);
     let (decoders, decoder_diagnostics) = probe_nvidia_decoders(ffmpeg_path, config)?;
     prove_nvidia_capacity(ffmpeg_path, config)?;
     preflight.nvidia = Some(NvidiaPreflight {
@@ -69,6 +77,8 @@ pub fn preflight_with_nvidia(
         max_sessions: config.max_sessions,
         decoders,
         decoder_diagnostics,
+        encode_pixel_formats,
+        encode_diagnostics,
     });
     Ok(preflight)
 }
@@ -248,9 +258,25 @@ fn query_compute_uuid(
     Ok(None)
 }
 
+/// ADR 0165: also try a 10-bit (Main10) encode. A failure leaves the device usable for 8-bit.
+fn probe_ten_bit_encode(
+    ffmpeg_path: &Path,
+    config: &NvidiaPreflightConfig,
+) -> (Vec<String>, Vec<String>) {
+    let mut formats = vec![NVIDIA_PIXEL_FORMAT_8BIT.to_owned()];
+    let mut diagnostics = Vec::new();
+    let ten_bit = ["-vf", "format=p010le", "-profile:v", "main10"];
+    match run_hevc_nvenc_smoke(ffmpeg_path, config, &ten_bit) {
+        Ok(()) => formats.push(NVIDIA_PIXEL_FORMAT_10BIT.to_owned()),
+        Err(error) => diagnostics.push(format!("{NVIDIA_PIXEL_FORMAT_10BIT}: {error}")),
+    }
+    (formats, diagnostics)
+}
+
 fn run_hevc_nvenc_smoke(
     ffmpeg_path: &Path,
     config: &NvidiaPreflightConfig,
+    format_args: &[&str],
 ) -> Result<(), FfmpegPreflightError> {
     let mut command = nvidia_ffmpeg_command(ffmpeg_path, config);
     command.args([
@@ -273,10 +299,8 @@ fn run_hevc_nvenc_smoke(
         "0",
         "-preset",
         "p4",
-        "-f",
-        "null",
-        "-",
     ]);
+    command.args(format_args).args(["-f", "null", "-"]);
     command_text("HEVC NVENC smoke encode", command_output(&mut command)).map(|_| ())
 }
 

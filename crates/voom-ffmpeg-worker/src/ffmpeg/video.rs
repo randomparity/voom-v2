@@ -72,7 +72,7 @@ pub async fn run_ffmpeg_transcode(
     );
     append_primary_options(
         &mut command,
-        video_filter_args(profile, source.width, source.height, request.copy_video)?,
+        video_filter_args(profile, source, request.copy_video)?,
         scope_primary,
     );
     command.args(["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]);
@@ -263,19 +263,19 @@ fn append_videotoolbox_input_args(
 
 fn video_filter_args(
     profile: &TranscodeVideoProfile,
-    src_width: u32,
-    src_height: u32,
+    source: VideoTranscodeInput<'_>,
     copy_video: bool,
 ) -> Result<Vec<OsString>, FfmpegError> {
     if copy_video {
         return Ok(Vec::new());
     }
+    let (src_width, src_height) = (source.width, source.height);
     let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
         FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
         VideoEncoderBackend::Software => Ok(scale_args(profile, src_width, src_height)),
-        VideoEncoderBackend::Nvidia => nvenc_filter_args(profile, src_width, src_height),
+        VideoEncoderBackend::Nvidia => nvenc_filter_args(profile, source),
         VideoEncoderBackend::Vaapi => vaapi_filter_args(profile, src_width, src_height),
         VideoEncoderBackend::VideoToolbox => {
             videotoolbox_filter_args(profile, src_width, src_height)
@@ -315,15 +315,24 @@ fn vaapi_filter_args(
 
 /// A VAAPI `pixel_format` names a hardware **surface** format, not the software
 /// format the other encoders take. `nv12` and `p010` are the two the `HEVC_VAAPI`
-/// descriptor allows and the two spec §2.2 verified end to end.
+/// descriptor allows and the two spec §2.2 verified end to end. The planner always names one.
 fn vaapi_surface_format(profile: &TranscodeVideoProfile) -> Result<&str, FfmpegError> {
     match profile.pixel_format.as_deref() {
-        None | Some("nv12") => Ok("nv12"),
+        Some("nv12") => Ok("nv12"),
         Some("p010") => Ok("p010"),
         Some(other) => Err(FfmpegError::RequestRejected(format!(
             "unsupported VAAPI surface format `{other}` (nv12 or p010)"
         ))),
+        None => Err(missing_pixel_format(profile)),
     }
+}
+
+/// Choosing a depth here could silently turn a 10-bit source into 8-bit (ADR 0165).
+fn missing_pixel_format(profile: &TranscodeVideoProfile) -> FfmpegError {
+    FfmpegError::RequestRejected(format!(
+        "`{}` job names no pixel format, which planning always sets; plan the file again",
+        profile.encoder
+    ))
 }
 
 /// NVENC takes system-memory frames and uploads them itself. Frames already in CUDA
@@ -331,25 +340,33 @@ fn vaapi_surface_format(profile: &TranscodeVideoProfile) -> Result<&str, FfmpegE
 /// tags or size change mid-stream (ADR 0162).
 fn nvenc_filter_args(
     profile: &TranscodeVideoProfile,
-    src_width: u32,
-    src_height: u32,
+    source: VideoTranscodeInput<'_>,
 ) -> Result<Vec<OsString>, FfmpegError> {
     let pixel_format = match profile.pixel_format.as_deref() {
-        None | Some("yuv420p") => "nv12",
+        Some("yuv420p") => "nv12",
         Some("yuv420p10le") => "p010le",
         Some(other) => {
             return Err(FfmpegError::RequestRejected(format!(
                 "unsupported NVENC pixel format `{other}`"
             )));
         }
+        None => return Err(missing_pixel_format(profile)),
     };
-    let filter = software_scale_filter(profile, src_width, src_height).map_or_else(
-        || format!("format={pixel_format}"),
-        |scale| format!("{scale},format={pixel_format}"),
-    );
+    let mut filters = Vec::new();
+    if profile.decode.is_nvidia() && !source.unstated_colour.is_empty() {
+        // CUVID gives a source without colour information a false label, e.g. `gbr` for MPEG-2.
+        let unknown: Vec<String> = source
+            .unstated_colour
+            .iter()
+            .map(|option| format!("{option}=unknown"))
+            .collect();
+        filters.push(format!("setparams={}", unknown.join(":")));
+    }
+    filters.extend(software_scale_filter(profile, source.width, source.height));
+    filters.push(format!("format={pixel_format}"));
     Ok(vec![
         OsString::from("-vf"),
-        OsString::from(filter),
+        OsString::from(filters.join(",")),
         // `CUDA_VISIBLE_DEVICES` leaves only the assigned device, at index 0.
         OsString::from("-gpu"),
         OsString::from("0"),
@@ -390,11 +407,7 @@ fn videotoolbox_filter_args(
                 "unsupported VideoToolbox pixel format `{other}`"
             )));
         }
-        None => {
-            return Err(FfmpegError::RequestRejected(
-                "VideoToolbox profile omitted pixel format".to_owned(),
-            ));
-        }
+        None => return Err(missing_pixel_format(profile)),
     };
     let filter = software_scale_filter(profile, src_width, src_height).map_or_else(
         || format!("format={format}"),

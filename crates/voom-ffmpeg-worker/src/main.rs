@@ -90,20 +90,27 @@ fn report_unproven_capabilities(preflight: &preflight::FfmpegPreflight) {
     }
 }
 
-/// One line per VAAPI encode pixel format whose probe failed; the device stays usable for
-/// the formats it did prove (ADR 0158).
+/// One line per encode pixel format whose probe failed; the device stays usable for the formats
+/// it did prove (ADR 0158, ADR 0165).
 fn unproven_encode_lines(preflight: &preflight::FfmpegPreflight) -> Vec<String> {
-    preflight
-        .vaapi
-        .iter()
-        .flat_map(|vaapi| {
-            vaapi.encode_diagnostics.iter().map(|diagnostic| {
-                format!(
-                    "VAAPI encode probe on PCI address `{}` did not prove {diagnostic}; \
-                 that pixel format is not advertised",
-                    vaapi.pci_address
-                )
-            })
+    let nvidia = preflight.nvidia.iter().flat_map(|nvidia| {
+        let device = format!("NVIDIA encode probe on UUID `{}`", nvidia.device_uuid);
+        nvidia
+            .encode_diagnostics
+            .iter()
+            .map(move |diagnostic| (device.clone(), diagnostic))
+    });
+    let vaapi = preflight.vaapi.iter().flat_map(|vaapi| {
+        let device = format!("VAAPI encode probe on PCI address `{}`", vaapi.pci_address);
+        vaapi
+            .encode_diagnostics
+            .iter()
+            .map(move |diagnostic| (device.clone(), diagnostic))
+    });
+    nvidia
+        .chain(vaapi)
+        .map(|(probe, diagnostic)| {
+            format!("{probe} did not prove {diagnostic}; that pixel format is not advertised")
         })
         .collect()
 }
@@ -171,6 +178,7 @@ fn nvidia_descriptor(nvidia: preflight::NvidiaPreflight) -> NvidiaVideoAccelerat
         encoders: vec!["hevc_nvenc".to_owned()],
         decoders: nvidia.decoders,
         max_sessions: nvidia.max_sessions,
+        encode_pixel_formats: nvidia.encode_pixel_formats,
     }
 }
 

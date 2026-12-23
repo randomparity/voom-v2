@@ -66,6 +66,9 @@ pub struct EncoderDescriptor {
     pub surface_output_pixel_formats: &'static [(&'static str, &'static str)],
     /// `libaom-av1` constant-quality mode requires `-b:v 0`.
     pub requires_bitrate_zero: bool,
+    /// Whether the encoder writes the `codec_level` it is given. `libaom-av1` ignores it and
+    /// picks the level itself, so there the setting is an upper limit (ADR 0165).
+    pub writes_requested_level: bool,
 }
 
 const X265_PRESETS: &[&str] = &[
@@ -106,6 +109,7 @@ const X265: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &[],
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
+    writes_requested_level: true,
 };
 
 const SVTAV1: EncoderDescriptor = EncoderDescriptor {
@@ -123,6 +127,7 @@ const SVTAV1: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &[],
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
+    writes_requested_level: true,
 };
 
 const LIBAOM: EncoderDescriptor = EncoderDescriptor {
@@ -141,6 +146,7 @@ const LIBAOM: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &[],
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: true,
+    writes_requested_level: false,
 };
 
 const NVIDIA_PRESETS: &[&str] = &["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
@@ -162,6 +168,7 @@ const HEVC_NVENC: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &[],
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: true,
+    writes_requested_level: true,
 };
 
 /// `-qp` is `0..52` on this encoder and 0 means auto, so the operator range starts at 1.
@@ -183,6 +190,7 @@ const HEVC_VAAPI: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &["main10"],
     surface_output_pixel_formats: &[("nv12", "yuv420p"), ("p010", "yuv420p10le")],
     requires_bitrate_zero: false,
+    writes_requested_level: true,
 };
 
 /// `VideoToolbox` consumes and records the same file formats, so it declares no
@@ -205,6 +213,7 @@ const H264_VIDEOTOOLBOX: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &[],
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
+    writes_requested_level: true,
 };
 
 const HEVC_VIDEOTOOLBOX: EncoderDescriptor = EncoderDescriptor {
@@ -225,6 +234,7 @@ const HEVC_VIDEOTOOLBOX: EncoderDescriptor = EncoderDescriptor {
     ten_bit_only_profiles: &[],
     surface_output_pixel_formats: &[],
     requires_bitrate_zero: false,
+    writes_requested_level: true,
 };
 
 const DESCRIPTORS: &[EncoderDescriptor] = &[
@@ -341,6 +351,30 @@ pub fn pixel_format_bit_depth(pixel_format: &str) -> Option<u8> {
         .parse()
         .ok()
         .filter(|depth| matches!(depth, 9 | 10 | 12 | 14 | 16))
+}
+
+/// The level of a video stream in tenths (`51` for 5.1). `level` is either the operator's form
+/// (`5.1`) or the number `ffprobe` reports, whose scale depends on the codec: 153 for HEVC, 51
+/// for H.264 and 13 for AV1.
+#[must_use]
+pub fn codec_level_tenths(codec: &str, level: &str) -> Option<u32> {
+    let level = level.trim();
+    if let Some((major, minor)) = level.split_once('.') {
+        let minor = minor.parse().ok().filter(|minor| *minor < 10)?;
+        return major
+            .parse::<u32>()
+            .ok()?
+            .checked_mul(10)?
+            .checked_add(minor);
+    }
+    let number: u32 = level.parse().ok()?;
+    match crate::canonical_video_codec(codec)? {
+        "hevc" => (number > 0 && number.is_multiple_of(3)).then_some(number / 3),
+        "h264" => (number > 0).then_some(number),
+        // AV1 numbers its levels 0..=23 for 2.0..=7.3; 31 means no level.
+        "av1" => (number <= 23).then_some((number / 4 + 2) * 10 + number % 4),
+        _ => None,
+    }
 }
 
 impl EncoderDescriptor {

@@ -20,8 +20,9 @@ use crate::cases::execution::tickets::PreLeaseFailureOutcome;
 use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 use crate::video_hardware::{
     CandidateCompatibility, candidate_accelerator_descriptor, compatible_assignment,
-    historical_accelerator_descriptor, owner_node_requirement, requires_accelerator,
-    vaapi_encode_format_proven, video_hardware_requirement, videotoolbox_decoder_matches,
+    historical_accelerator_descriptor, nvidia_encode_format_proven, owner_node_requirement,
+    requires_accelerator, vaapi_encode_format_proven, video_hardware_requirement,
+    videotoolbox_decoder_matches,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::{
@@ -811,6 +812,7 @@ fn historical_descriptor_matches(
             VideoAcceleratorDescriptor::Nvidia(device),
         ) => {
             device.encoders.contains(&required.encoder)
+                && nvidia_encode_format_proven(required, device)
                 && required
                     .decoder
                     .as_ref()

@@ -50,6 +50,7 @@ async fn one_shot_nvenc_request_requires_configured_run_local_worker() {
         cover_art: Vec::new(),
         attachment_count: 0,
         statistics_tags: Vec::new(),
+        unstated_colour: Vec::new(),
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,
     };
@@ -214,9 +215,8 @@ async fn vaapi_decode_rejects_a_source_whose_bit_depth_the_surface_cannot_carry(
 }
 
 /// The check pins depth, not format spelling: `p010` surfaces carry the 10-bit
-/// source the previous test rejects, and an absent `pixel_format` must default to
-/// nv12 exactly as `vaapi_surface_format` does — reading it as "no declared
-/// depth" would reject every profile that omits the field.
+/// source the previous test rejects. Planning always names a surface, so a job without
+/// one is refused rather than read as 8-bit (ADR 0165).
 #[tokio::test]
 async fn vaapi_decode_accepts_each_surface_that_matches_the_source_bit_depth() {
     let dir = tempfile::tempdir().unwrap();
@@ -239,7 +239,7 @@ async fn vaapi_decode_accepts_each_surface_that_matches_the_source_bit_depth() {
     validate_video_hardware_binding(&request, &config, &ten_bit).unwrap();
 
     request.profile.pixel_format = None;
-    validate_video_hardware_binding(&request, &config, &eight_bit).unwrap();
+    validate_video_hardware_binding(&request, &config, &eight_bit).unwrap_err();
 }
 
 /// Software decode uploads through `format=<surface>,hwupload`, which converts the

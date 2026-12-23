@@ -290,3 +290,27 @@ fn pixel_format_bit_depth_reads_formats_voom_cannot_encode() {
         assert_eq!(pixel_format_bit_depth(format), None, "{format}");
     }
 }
+
+#[test]
+fn codec_levels_are_read_in_each_codecs_own_scale() {
+    for (codec, level, tenths) in [
+        ("hevc", "5.1", Some(51)),
+        ("hevc", "153", Some(51)),
+        ("h265", "120", Some(40)),
+        ("h264", "41", Some(41)),
+        ("h264", "4.1", Some(41)),
+        ("av1", "13", Some(51)),
+        ("av1", "8", Some(40)),
+        ("av1", "16", Some(60)),
+        ("av1", "5.1", Some(51)),
+        // No level, or not a level of that codec.
+        ("av1", "31", None),
+        ("hevc", "0", None),
+        ("hevc", "152", None),
+        ("vp9", "41", None),
+        ("hevc", "unknown", None),
+        ("hevc", "5.10", None),
+    ] {
+        assert_eq!(codec_level_tenths(codec, level), tenths, "{codec} {level}");
+    }
+}

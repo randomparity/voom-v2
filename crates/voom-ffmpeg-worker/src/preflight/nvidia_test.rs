@@ -148,6 +148,38 @@ fn nvidia_preflight_runs_the_device_bound_stages_in_order() {
     assert_eq!(nvidia.device_uuid, config.device_uuid);
     assert_eq!(nvidia.decoders, ["h264_cuvid", "hevc_cuvid", "av1_cuvid"]);
     assert!(nvidia.decoder_diagnostics.is_empty());
+    assert!(
+        commands.contains("format=p010le -profile:v main10"),
+        "{commands}"
+    );
+    assert_eq!(nvidia.encode_pixel_formats, ["yuv420p", "yuv420p10le"]);
+    assert!(nvidia.encode_diagnostics.is_empty());
+}
+
+/// ADR 0165: a device that cannot encode 10-bit stays usable for 8-bit.
+#[cfg(unix)]
+#[test]
+fn failed_nvidia_ten_bit_probe_leaves_the_device_eight_bit_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let ffmpeg = stub_bin(
+        temp.path(),
+        "ffmpeg",
+        "#!/bin/sh\ncase \"$*\" in *main10*) echo 'No capable devices found' >&2; exit 1 ;; esac\n",
+    );
+    let config = NvidiaPreflightConfig {
+        device_uuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+        max_sessions: 1,
+        nvidia_smi_path: temp.path().join("nvidia-smi"),
+    };
+
+    let (formats, diagnostics) = probe_ten_bit_encode(&ffmpeg, &config);
+
+    assert_eq!(formats, ["yuv420p"]);
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0].contains("No capable devices found"),
+        "{diagnostics:?}"
+    );
 }
 
 #[cfg(unix)]

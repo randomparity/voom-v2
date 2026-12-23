@@ -15,6 +15,23 @@ fn is_primary_video(stream: &Value) -> bool {
         && disposition_bool(stream, "attached_pic") != Some(true)
 }
 
+fn unstated_colour(video_stream: &Value) -> Vec<&'static str> {
+    [
+        ("color_space", "colorspace"),
+        ("color_primaries", "color_primaries"),
+        ("color_transfer", "color_trc"),
+    ]
+    .into_iter()
+    .filter(|(field, _)| {
+        matches!(
+            video_stream.get(field).and_then(Value::as_str),
+            None | Some("unknown")
+        )
+    })
+    .map(|(_, option)| option)
+    .collect()
+}
+
 /// Probes the input file and returns key video stream facts needed for
 /// downscale and copy-video revalidation.
 pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProbe, FfmpegError> {
@@ -52,10 +69,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
     let codec_level = video_stream
         .get("level")
         .and_then(Value::as_u64)
-        .map(|level_int| {
-            // ffprobe reports level as integer * 10 (e.g., 40 = 4.0)
-            format!("{}.{}", level_int / 10, level_int % 10)
-        });
+        .map(|level| level.to_string());
 
     let video_stream_count = json
         .get("streams")
@@ -95,6 +109,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         video_stream_count,
         cover_art: cover_art::from_probe(&json)?,
         statistics_tags: statistics_tags(video_stream),
+        unstated_colour: unstated_colour(video_stream),
         attachment_count: json["streams"].as_array().map_or(0, |streams| {
             streams
                 .iter()
@@ -201,6 +216,17 @@ pub(super) async fn probe_output(
                 "expected pixel_format {expected_pf}, got {pixel_format}"
             )));
         }
+    }
+
+    let level = video_stream
+        .and_then(|s| s.get("level"))
+        .and_then(Value::as_u64);
+    let level = level.map_or_else(|| "unknown".to_owned(), |level| level.to_string());
+    if !voom_core::codec_level_conforms(profile, &level) {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "expected codec_level {}, but ffprobe reports level {level}",
+            profile.codec_level.as_deref().unwrap_or("unset")
+        )));
     }
 
     Ok(OutputProbe {
