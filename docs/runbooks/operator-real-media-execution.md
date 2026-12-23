@@ -686,6 +686,26 @@ no scheduler-lease force-release or worker-abort CLI. A held operation may
 finish after the parent job is cancelled. Stop the owning node agent separately when the worker process itself must stop; do not treat
 the cancellation envelope as proof that it stopped.
 
+### Work left behind by a failed run
+
+When a run stops on a fatal error, its job becomes `failed` and the same rules
+apply as after a cancellation:
+
+- **Pending and ready tickets stay in the database.** They record what was
+  planned. A pending ticket may still become ready when running work it depends
+  on finishes, but none of them can start: a ticket whose job is no longer open
+  cannot acquire a lease. No cleanup is needed.
+- **Work that is already running may finish.** An encode can keep a machine busy
+  for a while after its run has failed. To stop it, stop the owning node agent.
+
+A resume opens a new job with its own tickets. The failed job's leftover tickets
+stay under that job.
+
+A run that was interrupted or crashed may leave its job `open` instead, and its
+ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`.
+If the job is still open and nothing is running it, cancel it with
+`voom job cancel --job-id <JOB_ID> --reason <REASON>`.
+
 ## Output layout
 
 Outputs mirror the source tree. Each terminal artifact lands under
