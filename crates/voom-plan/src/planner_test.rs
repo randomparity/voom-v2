@@ -549,6 +549,11 @@ fn transcode_audio_untagged_language_emits_per_file_warning() {
         .collect::<Vec<_>>();
     assert_eq!(warnings.len(), 1, "{:?}", plan.diagnostics);
     assert_eq!(warnings[0].severity, PlanningDiagnosticSeverity::Warning);
+    // The filter asks for `eng`, so the untagged track did not match it (#1192).
+    assert_eq!(
+        warnings[0].message,
+        "an untagged audio track was evaluated as language und by this filter"
+    );
 }
 
 #[test]
