@@ -636,7 +636,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 7")
+            if reason.contains("media dispatch schema 3 does not match protocol version 8")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }
@@ -987,7 +987,7 @@ async fn output_fact_mismatch_fails_with_evidence() {
 }
 
 #[tokio::test]
-async fn compatibility_fields_reach_child_request() {
+async fn compatibility_fields_and_the_tag_reach_child_request() {
     let root = TempDir::new().unwrap();
     write_source(&root);
     let output = ensure_output_parent(&root);
@@ -1005,12 +1005,15 @@ async fn compatibility_fields_reach_child_request() {
     });
     envelope["settings"] = json!({"target_codec": "aac", "profile": "default", "add_track": true,
         "target_channels": 2, "compatibility": compatibility});
+    let mut payload = media_payload(&envelope);
+    let tag = json!({"policy": "movies v3", "record": 7, "source_encoder": "libx265 crf=20"});
+    payload["conversion_tag"] = tag.clone();
     let worker = ScriptedMediaWorker::new(transcode_script(output));
     let outcome = run(
         &root,
         worker.clone(),
         registry_with(Some(ScriptedMediaWorker::new(probe_script()))),
-        media_payload(&envelope),
+        payload,
     )
     .await;
     assert!(
@@ -1020,6 +1023,7 @@ async fn compatibility_fields_reach_child_request() {
     let requests = recorded_requests(&worker).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].1["audio"], envelope["settings"]);
+    assert_eq!(requests[0].1["tag"], tag);
     assert_eq!(requests[0].1["selection"], envelope["selection"]);
     assert_eq!(
         requests[0].1["audio"]["compatibility"]["source_snapshot_stream_id"],
@@ -1048,7 +1052,7 @@ async fn media_probes_send_no_guard() {
     let plan = super::resolve_plan(&storage_roots(&root), &decoded)
         .await
         .unwrap();
-    let (operation, payload) = super::child_request(&decoded, &plan).unwrap();
+    let (operation, payload) = super::child_request(&decoded, &plan, None).unwrap();
     assert_eq!(operation, OperationKind::ProbeFile);
     assert!(payload.get("guard").is_none(), "{payload}");
 

@@ -1085,6 +1085,7 @@ async fn request_for_paths(
         }
     };
     RemuxRequest {
+        tag: None,
         input: RemuxInput {
             path: input.to_string_lossy().into_owned(),
             expected,

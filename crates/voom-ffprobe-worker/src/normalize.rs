@@ -2,6 +2,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use voom_core::FailureClass;
 use voom_worker_protocol::MAX_PROBE_SNAPSHOT_BYTES;
+use voom_worker_protocol::conversion_tag::encoder_from_tags;
 
 use crate::video_facts;
 
@@ -223,6 +224,13 @@ fn container_object(format: &Map<String, Value>) -> Result<Map<String, Value>, W
     insert_string(format, &mut container, "format_long_name");
     insert_f64_string(format, &mut container, "duration", "duration_seconds")?;
     insert_u64_string(format, &mut container, "bit_rate", "bit_rate")?;
+    let encoder = format
+        .get("tags")
+        .and_then(Value::as_object)
+        .and_then(encoder_from_tags);
+    if let Some(encoder) = encoder {
+        container.insert("voom_encoder".to_owned(), Value::String(encoder));
+    }
 
     Ok(container)
 }

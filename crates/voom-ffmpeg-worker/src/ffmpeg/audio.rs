@@ -8,8 +8,8 @@ use super::audio_args::{
     pcm_precision, validate_ac3_source_facts, validate_eac3_source_facts,
 };
 use super::audio_probe::{
-    audio_facts_from_probe, disposition_bool, probe_audio_output, probe_audio_streams,
-    selected_source_streams, stream_tag,
+    audio_facts_from_probe, disposition_bool, probe_audio_output, selected_source_streams,
+    stream_tag,
 };
 use super::audio_verify::{
     same_language, verify_extract_audio_probe, verify_synthesize_audio_probe,
@@ -18,6 +18,7 @@ use super::audio_verify::{
 use super::copied_audio;
 use super::probe::probe_json;
 use super::process::run_ffmpeg_command;
+use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
 
 pub async fn run_ffmpeg_transcode_audio(
@@ -29,7 +30,8 @@ pub async fn run_ffmpeg_transcode_audio(
     if request.audio.add_track {
         return run_ffmpeg_synthesize_audio(config, input, output, request).await;
     }
-    let source_streams = probe_audio_streams(config, input).await?;
+    let input_probe = probe_json(config, input).await?;
+    let source_streams = audio_facts_from_probe(&input_probe)?;
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
     validate_ac3_source_facts(request, &selected)?;
     validate_eac3_source_facts(request, &selected)?;
@@ -64,6 +66,12 @@ pub async fn run_ffmpeg_transcode_audio(
     command
         .arg("-map_metadata")
         .arg("0")
+        .args(tag_args(
+            request.tag.as_ref(),
+            &SourceTags::from_probe(&input_probe),
+            &VideoOrigin::Copied,
+            &request.output.container,
+        ))
         .arg("-f")
         .arg(audio_container_format(&request.output.container)?)
         .arg(output)
@@ -117,24 +125,8 @@ async fn run_ffmpeg_synthesize_audio(
     let source_streams = audio_facts_from_probe(&input_probe)?;
     if request.audio.compatibility.is_some() {
         validate_compatibility_source(request, &source_streams)?;
-    } else if source_streams
-        .iter()
-        .filter(|source| {
-            request
-                .selection
-                .selected_streams
-                .iter()
-                .any(|selected| selected.provider_stream_index == source.provider_stream_index)
-        })
-        .any(|source| {
-            source
-                .channels
-                .is_none_or(|channels| target_channels >= channels)
-        })
-    {
-        return Err(FfmpegError::RequestRejected(
-            "ordinary synthesis requires a strict downmix".to_owned(),
-        ));
+    } else {
+        validate_strict_downmix(request, &source_streams, target_channels)?;
     }
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
     validate_ac3_source_facts(request, &selected)?;
@@ -173,6 +165,12 @@ async fn run_ffmpeg_synthesize_audio(
         .arg("0:t?")
         .arg("-map_metadata")
         .arg("0")
+        .args(tag_args(
+            request.tag.as_ref(),
+            &SourceTags::from_probe(&input_probe),
+            &VideoOrigin::Copied,
+            &request.output.container,
+        ))
         .arg("-f")
         .arg(audio_container_format(&request.output.container)?)
         .arg(output)
@@ -201,6 +199,32 @@ async fn run_ffmpeg_synthesize_audio(
     )
     .await?;
     Ok(probe)
+}
+
+fn validate_strict_downmix(
+    request: &TranscodeAudioRequest,
+    source_streams: &[SourceAudioFact],
+    target_channels: u64,
+) -> Result<(), FfmpegError> {
+    let selected = &request.selection.selected_streams;
+    let not_a_downmix = source_streams
+        .iter()
+        .filter(|source| {
+            selected
+                .iter()
+                .any(|selected| selected.provider_stream_index == source.provider_stream_index)
+        })
+        .any(|source| {
+            source
+                .channels
+                .is_none_or(|channels| target_channels >= channels)
+        });
+    if not_a_downmix {
+        return Err(FfmpegError::RequestRejected(
+            "ordinary synthesis requires a strict downmix".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The input indexes of all streams except attachments, split after the last audio one.
@@ -567,7 +591,8 @@ pub async fn run_ffmpeg_extract_audio(
     output: &Path,
     request: &ExtractAudioRequest,
 ) -> Result<AudioOutputProbe, FfmpegError> {
-    let source_streams = probe_audio_streams(config, input).await?;
+    let input_probe = probe_json(config, input).await?;
+    let source_streams = audio_facts_from_probe(&input_probe)?;
     let selected =
         selected_source_streams(&source_streams, std::slice::from_ref(&request.selection))?;
     let source = selected.first().ok_or_else(|| {
@@ -593,6 +618,12 @@ pub async fn run_ffmpeg_extract_audio(
     }
     append_audio_metadata(&mut command, 0, source);
     command
+        .args(tag_args(
+            request.tag.as_ref(),
+            &SourceTags::from_probe(&input_probe),
+            &VideoOrigin::NoVideo,
+            &request.output.container,
+        ))
         .arg("-f")
         .arg(audio_container_format(&request.output.container)?)
         .arg(output)

@@ -1,6 +1,8 @@
 //! Acquire replay validation against durable rows.
 
+use serde_json::Value;
 use voom_store::StoreTx;
+use voom_worker_protocol::conversion_tag::CONVERSION_TAG_KEY;
 
 use crate::ControlPlane;
 use crate::cases::commit_tx;
@@ -270,6 +272,14 @@ impl ControlPlane {
             .await?
         {
             assign_owner_node_hardware(&mut expected_payload, &assignment)?;
+        }
+        // Neither does it store the conversion tag. Its values are not derived again, because a
+        // newer probe of the source may differ.
+        if let Some(tag) = dispatch.dispatch_payload.get(CONVERSION_TAG_KEY) {
+            if tag.get("record").and_then(Value::as_u64) != Some(ticket.id.0) {
+                return Err(Self::replay_mismatch("conversion tag names another ticket"));
+            }
+            expected_payload[CONVERSION_TAG_KEY] = tag.clone();
         }
         if expected_payload != dispatch.dispatch_payload {
             return Err(Self::replay_mismatch(

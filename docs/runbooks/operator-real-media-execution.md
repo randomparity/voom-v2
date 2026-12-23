@@ -790,6 +790,30 @@ ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`
 If the job is still open and nothing is running it, cancel it with
 `voom job cancel --job-id <JOB_ID> --reason <REASON>`.
 
+### Find out why a file was changed, skipped or blocked
+
+`voom file explain "<path>"` shows what VOOM decided about a file and what it did. The path can be a
+file in the library or a delivered output. If the same path exists on more than one storage root, the
+command names them and asks for `--root <ROOT_ID>`. The output has:
+
+- `versions`: the file and the files it was made from, back to the original.
+- `runs`, newest first. Each phase lists its `decisions`, with the facts, conditions and values that
+  were seen, and its `work`, with every attempt, failure and command.
+- `scan_commands`: the FFprobe commands of the scans that found the file.
+
+Each command has a `command_line` that you can paste into a shell. It names the original output path,
+so change that path first. Some commands read temporary files that no longer exist. For a remux,
+leave out `--global-tags` and the file after it.
+
+Every file that VOOM converted has a short tag of up to four entries: `VOOM_VERSION`, `VOOM_POLICY`,
+`VOOM_ENCODER` and `VOOM_RECORD`. In extracted OGG audio, `ffprobe` shows them on the audio stream.
+`VOOM_ENCODER` describes the video encode and is missing if VOOM did not encode
+the video. If you have only the file, read its `VOOM_RECORD` and use
+`voom file explain --record <ID>`.
+
+Work done before this version has no recorded decisions and no tag
+([ADR 0168](../adr/0168-record-decisions-and-tag-conversions.md)).
+
 ### Before you share output
 
 Failure reasons, command output, logs, reports and database copies can contain file paths
@@ -797,7 +821,7 @@ from your machines. A path often shows a media title, a user name or a share nam
 may shorten a long reason but never removes paths from it
 ([ADR 0161](../adr/0161-local-paths-in-failure-reasons.md)). The database also holds the full
 command of every FFmpeg, FFprobe and mkvmerge run
-([ADR 0167](../adr/0167-record-every-tool-run.md)).
+([ADR 0167](../adr/0167-record-every-tool-run.md)), and `voom file explain` prints them.
 
 Before you post any of this outside your installation, for example in a bug report:
 

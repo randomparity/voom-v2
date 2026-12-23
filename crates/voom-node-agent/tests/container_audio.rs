@@ -133,6 +133,7 @@ async fn verify_pcm(children: &[RunningChild], directory: &Path, bits: u16) {
         .unwrap();
     let codec = format!("pcm_s{bits}le");
     let request = TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected: AudioExpectedFacts {

@@ -18,13 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use voom_ffmpeg_worker::handler::handle_transcode_audio;
+use voom_ffmpeg_worker::handler::{handle_extract_audio, handle_transcode_audio};
 use voom_ffmpeg_worker::{
     DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, handle_transcode_video, preflight_from_process_env,
 };
 use voom_worker_protocol::{
     AUDIO_PROFILE_DEFAULT, AudioCompatibilitySettings, AudioExpectedFacts, AudioStreamRef,
-    ClientHandle, CompatibilityStreamIdentity, HttpClient, NdjsonOutcome, OperationKind,
+    ClientHandle, CompatibilityStreamIdentity, ConversionTag, ExtractAudioInput,
+    ExtractAudioOutput, ExtractAudioRequest, HttpClient, NdjsonOutcome, OperationKind,
     OperationRequest, ProgressFrame, TranscodeAudioInput, TranscodeAudioOutput,
     TranscodeAudioRequest, TranscodeAudioResult, TranscodeAudioSelection, TranscodeAudioSettings,
     TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile,
@@ -161,6 +162,7 @@ fn basic_request(
     // Input facts will be computed after the file exists; provide placeholder
     // that matches the actual file via `observed_facts`.
     TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -560,6 +562,7 @@ async fn missing_input_fails_with_artifact_unavailable() {
     let output = dir.path().join("out.mkv");
 
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -609,6 +612,7 @@ async fn wrong_expected_input_facts_is_checksum_mismatch() {
 
     // Provide wrong expected size/hash — pre-observation rejects it.
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -999,6 +1003,7 @@ async fn eac3_transcode_preserves_5_1_channels() {
         let source_identity = audio_expected(&input).await;
 
         let request = TranscodeAudioRequest {
+            tag: None,
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
                 expected: audio_expected(&input).await,
@@ -1080,6 +1085,64 @@ async fn eac3_transcode_preserves_5_1_channels() {
 }
 
 #[tokio::test]
+async fn extracted_audio_replaces_the_tag_of_its_source() {
+    let preflight = preflight_from_process_env().expect("ffmpeg must be available");
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.mkv");
+    let input = dir.path().join("converted.mkv");
+    generate_5_1_audio_fixture(&preflight.ffmpeg_path, &plain, "flac");
+    let tagged = Command::new(&preflight.ffmpeg_path)
+        .args(["-v", "error", "-i"])
+        .arg(&plain)
+        .args(["-map", "0", "-c", "copy"])
+        .args(["-metadata", "VOOM_ENCODER=libx265 crf=20"])
+        .args(["-metadata", "VOOM_RECORD=7"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(tagged.success());
+    let output = dir.path().join("out.ogg");
+    let request = ExtractAudioRequest {
+        tag: Some(ConversionTag {
+            policy: Some("p v1".to_owned()),
+            record: 9,
+            source_encoder: Some("libx265 crf=20".to_owned()),
+        }),
+        input: ExtractAudioInput {
+            path: input.to_string_lossy().into_owned(),
+            expected: audio_expected(&input).await,
+        },
+        output: ExtractAudioOutput {
+            staging_root: dir.path().to_string_lossy().into_owned(),
+            path: output.to_string_lossy().into_owned(),
+            container: "ogg".to_owned(),
+            audio_codec: "opus".to_owned(),
+            overwrite: false,
+        },
+        selection: AudioStreamRef {
+            snapshot_stream_id: "audio-0".to_owned(),
+            provider_stream_index: 0,
+        },
+        outputs: None,
+    };
+
+    handle_extract_audio(&request, &ffmpeg_config(&preflight))
+        .await
+        .unwrap();
+
+    let probed = Command::new(&preflight.ffprobe_path)
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    let probed: serde_json::Value = serde_json::from_slice(&probed.stdout).unwrap();
+    let tags = &probed["streams"][0]["tags"];
+    assert_eq!(tags["VOOM_RECORD"], "9");
+    assert_eq!(tags["VOOM_POLICY"], "p v1");
+    assert_eq!(tags["VOOM_ENCODER"], serde_json::Value::Null, "{tags}");
+}
+
+#[tokio::test]
 async fn add_track_synthesis_places_stereo_companion_after_surround() {
     let preflight = preflight_from_process_env()
         .expect("preflight failed — ensure ffmpeg and ffprobe are available");
@@ -1135,6 +1198,7 @@ async fn add_track_synthesis_places_stereo_companion_after_surround() {
         assert!(generated.success());
         let companion_id = "synth_companion_stable".to_owned();
         let request = TranscodeAudioRequest {
+            tag: None,
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
                 expected: audio_expected(&input).await,
@@ -1209,6 +1273,7 @@ async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
     ] {
         let output = dir.path().join(format!("{name}.mkv"));
         let request = TranscodeAudioRequest {
+            tag: None,
             input: TranscodeAudioInput {
                 path: input.to_string_lossy().into_owned(),
                 expected: audio_expected(&input).await,
@@ -1471,6 +1536,7 @@ async fn verify_dolby_case(
     );
     let expected = audio_expected(&input).await;
     let request = TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected: expected.clone(),
@@ -1710,6 +1776,7 @@ async fn lossless_request(
     synthesis: Option<u64>,
 ) -> TranscodeAudioRequest {
     TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: input.to_string_lossy().into_owned(),
             expected: audio_expected(input).await,

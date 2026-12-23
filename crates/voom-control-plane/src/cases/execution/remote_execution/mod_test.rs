@@ -4706,6 +4706,30 @@ async fn owner_node_devices_each_take_their_own_work_within_their_session_limit(
 }
 
 #[tokio::test]
+async fn a_conversion_is_handed_out_with_a_tag_that_the_ticket_does_not_hold() {
+    let (fixture, root, location) = transcode_fixture(None).await;
+    let ticket_id = ready_transcode_ticket(&fixture, root, location, 0, software_profile()).await;
+    let input = fixture.acquire_input("tag", "tag");
+
+    let first = fixture.cp.remote_acquire(input.clone()).await.unwrap();
+
+    let tag = &leased_dispatch(&first).dispatch_payload["conversion_tag"];
+    assert_eq!(tag["record"], json!(ticket_id));
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    assert!(ticket.payload.get("conversion_tag").is_none());
+    assert_eq!(
+        fixture.cp.remote_acquire(input.clone()).await.unwrap(),
+        first
+    );
+
+    let mut data = stored_acquire_data(&fixture, "tag").await;
+    data["dispatch_payload"]["conversion_tag"]["record"] = json!(ticket_id.0 + 1);
+    overwrite_acquire_data(&fixture, "tag", data).await;
+    let error = fixture.cp.remote_acquire(input).await.unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::DbUnreachable);
+}
+
+#[tokio::test]
 async fn owner_node_replay_returns_only_the_original_assignment() {
     let nvidia = || {
         let device = nvidia_accelerator(GPU_A, &[]);

@@ -84,6 +84,11 @@ const MIGRATION_0050_SQL: &str =
 /// ran (issue #1246, ADR 0167). Additive; see the file header.
 const MIGRATION_0051_SQL: &str = include_str!("../../../migrations/0051_tool_runs.sql");
 
+/// Migration 0052 (physical version 14): what each run decided for each policy
+/// statement, and each job's policy version (issue #1247, ADR 0168). Additive;
+/// see the file header.
+const MIGRATION_0052_SQL: &str = include_str!("../../../migrations/0052_policy_decisions.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -188,6 +193,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("tool_runs"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0051_SQL),
+            false,
+        ),
+        Migration::new(
+            14,
+            Cow::Borrowed("policy_decisions"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0052_SQL),
             false,
         ),
     ]),

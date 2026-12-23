@@ -28,8 +28,10 @@ use voom_core::{Clock, NodeId, SystemClock, VoomError};
 use voom_store::repo::{
     audit::events::SqliteEventRepo,
     execution::{
-        jobs::SqliteJobRepo, leases::SqliteLeaseRepo, node_incarnations::SqliteNodeIncarnationRepo,
-        nodes::SqliteNodeRepo, remote_idempotency::SqliteRemoteIdempotencyRepo,
+        file_history::SqliteFileHistoryRepo, jobs::SqliteJobRepo, leases::SqliteLeaseRepo,
+        node_incarnations::SqliteNodeIncarnationRepo, nodes::SqliteNodeRepo,
+        policy_decisions::SqlitePolicyDecisionRepo,
+        remote_idempotency::SqliteRemoteIdempotencyRepo,
         scheduler_decisions::SqliteSchedulerDecisionRepo,
         scheduler_node_limits::SqliteSchedulerNodeLimitRepo, tickets::SqliteTicketRepo,
         tool_runs::SqliteToolRunRepo, workers::SqliteWorkerRepo,
@@ -133,6 +135,14 @@ pub mod workers {
     };
     pub use crate::node_auth::{
         GeneratedNodeToken, hash_node_token, token_hint, verify_node_token,
+    };
+}
+
+pub mod file {
+    pub use crate::cases::media::explain::{
+        ExplainSubject, ExplainedAttempt, ExplainedCommand, ExplainedDecision, ExplainedFailure,
+        ExplainedPath, ExplainedPhase, ExplainedRun, ExplainedVersion, ExplainedWork,
+        FileExplanation, PlannedFile,
     };
 }
 
@@ -359,6 +369,8 @@ repo_views! {
         use_leases: SqliteUseLeaseRepo,
         policy_inputs: SqlitePolicyInputRepo,
         tool_runs: SqliteToolRunRepo,
+        policy_decisions: SqlitePolicyDecisionRepo,
+        file_history: SqliteFileHistoryRepo,
     }
 }
 

@@ -37,6 +37,7 @@ use super::execution::executor::WorkflowFailureDisposition;
 
 mod admission;
 mod barrier;
+mod decisions;
 mod dispositions;
 mod finalize;
 mod phase_loop;
@@ -181,6 +182,12 @@ struct PlannedPhase {
     report: voom_plan::ComplianceReport,
     dispositions: Vec<Disposition>,
     error_strategy: voom_policy::ErrorStrategy,
+}
+
+/// What the planner decided for a phase, also when the phase cannot run as planned.
+struct DecidedPhase {
+    decisions: Vec<voom_plan::PolicyDecision>,
+    planned: Result<PlannedPhase, VoomError>,
 }
 
 #[derive(Clone)]

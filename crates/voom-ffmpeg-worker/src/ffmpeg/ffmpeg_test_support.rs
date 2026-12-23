@@ -147,6 +147,7 @@ pub(super) fn transcode_audio_request(
     target_codec: &str,
 ) -> TranscodeAudioRequest {
     TranscodeAudioRequest {
+        tag: None,
         input: voom_worker_protocol::TranscodeAudioInput {
             path: root.join("input.mkv").to_string_lossy().into_owned(),
             expected: voom_worker_protocol::AudioExpectedFacts {
@@ -253,6 +254,7 @@ pub(super) fn flac_source_json() -> Value {
 
 pub(super) fn extract_audio_request(root: &Path, selected: u32) -> ExtractAudioRequest {
     ExtractAudioRequest {
+        tag: None,
         input: voom_worker_protocol::ExtractAudioInput {
             path: root.join("input.mkv").to_string_lossy().into_owned(),
             expected: voom_worker_protocol::AudioExpectedFacts {

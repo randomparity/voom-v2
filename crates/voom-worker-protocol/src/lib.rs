@@ -15,6 +15,7 @@
 mod audio_facts;
 mod bootstrap;
 pub mod container_extent;
+pub mod conversion_tag;
 pub mod encoder_caps;
 pub mod file_observation;
 pub mod http;
@@ -31,6 +32,7 @@ pub use audio_facts::{
 };
 
 pub use bootstrap::{run_worker_main, wait_for_stdin_eof_and_shutdown};
+pub use conversion_tag::ConversionTag;
 pub use encoder_caps::{EncoderDescriptor, PresetDomain, encoder_descriptor};
 pub use http::{
     HttpClient, HttpServer, OperationDispatch, OperationFuture, OperationHandler, RoutePolicy,

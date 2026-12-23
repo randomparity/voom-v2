@@ -168,6 +168,7 @@ fn fake_transcoder_rejects_legacy_payload() {
 fn fake_transcoder_returns_typed_audio_result_for_protocol_payload() {
     let output_path = unique_output_path("fake-transcoder-audio.mkv");
     let request_payload = serde_json::to_value(TranscodeAudioRequest {
+        tag: None,
         input: TranscodeAudioInput {
             path: "/library/file-001.mkv".to_owned(),
             expected: AudioExpectedFacts {
@@ -219,6 +220,7 @@ fn fake_transcoder_returns_typed_audio_result_for_protocol_payload() {
 fn fake_transcoder_returns_typed_video_result_for_protocol_payload() {
     let output_path = unique_output_path("fake-transcoder-video.mkv");
     let mut request_payload = serde_json::to_value(TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: "/library/file-001.mkv".to_owned(),
             expected: TranscodeVideoExpectedFacts {

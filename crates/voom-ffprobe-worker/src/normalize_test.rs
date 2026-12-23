@@ -91,11 +91,13 @@ fn compatibility_language_marker_preserves_ordinary_semantics() {
 fn normalizes_ffprobe_json_into_sprint10_snapshot() {
     let raw_result = serde_json::from_str(include_str!("../fixtures/ffprobe/basic-mp4.json"));
     assert!(raw_result.is_ok());
-    let Ok(raw) = raw_result else {
+    let Ok(mut raw) = raw_result else {
         return;
     };
+    let raw: &mut serde_json::Value = &mut raw;
+    raw["format"]["tags"]["VOOM_ENCODER"] = "libx265 crf=20".into();
 
-    let snapshot_result = normalize_ffprobe_json(raw, "7.0", "2026-05-24T00:00:00Z");
+    let snapshot_result = normalize_ffprobe_json(raw.clone(), "7.0", "2026-05-24T00:00:00Z");
     assert!(snapshot_result.is_ok());
     let Ok(snapshot) = snapshot_result else {
         return;
@@ -109,6 +111,7 @@ fn normalizes_ffprobe_json_into_sprint10_snapshot() {
     assert!(snapshot["probe"].get("observed_at").is_none());
     assert_eq!(snapshot["container"]["duration_seconds"], 1.0);
     assert_eq!(snapshot["container"]["bit_rate"], 128_000);
+    assert_eq!(snapshot["container"]["voom_encoder"], "libx265 crf=20");
     assert_eq!(snapshot["streams"][0]["kind"], "video");
     assert_eq!(snapshot["streams"][0]["avg_frame_rate"], "30/1");
     assert_eq!(snapshot["streams"][1]["kind"], "audio");

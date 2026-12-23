@@ -12,6 +12,7 @@ mod build_script;
 mod bundle_envelope;
 mod compliance_envelope;
 mod external_system_envelope;
+mod file_envelope;
 mod global_flags_envelope;
 mod health_envelope;
 mod init_envelope;

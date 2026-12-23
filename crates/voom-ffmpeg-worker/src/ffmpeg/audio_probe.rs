@@ -6,6 +6,7 @@ use super::audio_args::audio_probe_container;
 use super::probe::probe_json;
 use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
 
+#[cfg(test)]
 pub(super) async fn probe_audio_streams(
     config: &FfmpegConfig,
     path: &Path,

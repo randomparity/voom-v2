@@ -54,6 +54,7 @@ fn basic_request(
 ) -> TranscodeVideoRequest {
     let input = dir.join("input.mkv");
     TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -93,6 +94,7 @@ fn video_source(
         attachment_count: 0,
         statistics_tags: &[],
         unstated_colour: &[],
+        tags: &SourceTags::NONE,
     }
 }
 
@@ -337,6 +339,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         attachment_count: 0,
         statistics_tags: &[],
         unstated_colour: &[],
+        tags: &SourceTags::NONE,
     };
 
     run_ffmpeg_transcode(&config, &request, source)
@@ -684,6 +687,7 @@ async fn ffmpeg_non_zero_exit_is_error() {
     let output = dir.path().join("out.mkv");
     tokio::fs::write(&input, b"input").await.unwrap();
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -736,6 +740,7 @@ async fn ffmpeg_success_requires_hevc_matroska_probe() {
     let output = dir.path().join("out.mkv");
     tokio::fs::write(&input, b"input").await.unwrap();
     let request = TranscodeVideoRequest {
+        tag: None,
         input: TranscodeVideoInput {
             path: input.to_string_lossy().into_owned(),
             expected: TranscodeVideoExpectedFacts {
@@ -1075,6 +1080,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         attachment_count: 0,
         statistics_tags: &[],
         unstated_colour: &[],
+        tags: &SourceTags::NONE,
     };
 
     let err = run_ffmpeg_transcode(&config, &request, source)

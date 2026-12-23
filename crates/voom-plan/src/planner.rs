@@ -3,20 +3,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::json;
 use voom_policy::compiled::{
     CompiledAndCondition, CompiledBooleanValue, CompiledClearTagsOperation,
-    CompiledClearTrackActionsOperation, CompiledConditionalOperation, CompiledCountCondition,
-    CompiledDeleteTagOperation, CompiledExistsCondition, CompiledExtractAudioOperation,
-    CompiledFieldComparisonCondition, CompiledFieldExistsCondition, CompiledFieldPathValue,
-    CompiledKeepTracksOperation, CompiledListValue, CompiledNotCondition, CompiledNumberValue,
-    CompiledOrCondition, CompiledPredicateCondition, CompiledRemoveTracksOperation,
-    CompiledReorderTracksOperation, CompiledRulesOperation, CompiledSetContainerOperation,
-    CompiledSetDefaultsOperation, CompiledSetTagOperation, CompiledStringValue,
-    CompiledSynthesizeAudioOperation, CompiledTranscodeAudioOperation,
+    CompiledClearTrackActionsOperation, CompiledCountCondition, CompiledDeleteTagOperation,
+    CompiledExistsCondition, CompiledExtractAudioOperation, CompiledFieldComparisonCondition,
+    CompiledFieldExistsCondition, CompiledFieldPathValue, CompiledKeepTracksOperation,
+    CompiledListValue, CompiledNotCondition, CompiledNumberValue, CompiledOrCondition,
+    CompiledPredicateCondition, CompiledRemoveTracksOperation, CompiledReorderTracksOperation,
+    CompiledSetContainerOperation, CompiledSetDefaultsOperation, CompiledSetTagOperation,
+    CompiledStringValue, CompiledSynthesizeAudioOperation, CompiledTranscodeAudioOperation,
     CompiledTranscodeVideoOperation, CompiledVerifyArtifactOperation,
 };
 use voom_policy::{
-    ComparisonOp, CompiledCondition, CompiledOperation, CompiledPolicy, CompiledRule,
-    CompiledValue, DiagnosticSeverity, MediaSnapshotInput, PolicyDiagnostic, PolicyInputSetDraft,
-    RuleMatchMode, TrackFilter, TrackTarget, validate_empty_scan_input,
+    ComparisonOp, CompiledCondition, CompiledOperation, CompiledPolicy, CompiledValue,
+    DiagnosticSeverity, MediaSnapshotInput, PolicyDiagnostic, PolicyInputSetDraft, TrackFilter,
+    TrackTarget, validate_empty_scan_input,
 };
 
 use crate::{
@@ -28,10 +27,16 @@ use crate::{
 };
 
 pub mod audio;
+mod decisions;
 pub mod remux;
 pub mod transcode_video;
 mod video_facts;
 
+pub use decisions::{
+    ConditionSource, ConditionTrace, DecisionCondition, DecisionOutcome, PolicyDecision,
+    gated_out_decisions,
+};
+use decisions::{DecisionLog, SnapshotOperation, Statement, StatementWalk};
 pub use transcode_video::video_stream_field;
 use video_facts::Ratio;
 
@@ -60,9 +65,9 @@ pub fn generate_plan(request: PlanningRequest) -> Result<ExecutionPlan, PlanGene
     validate_policy_eligibility(&policy)?;
     validate_input(&input)?;
 
-    let mut builder = PlanBuilder::new(&policy, &input, &context);
+    let mut builder = PlanBuilder::new(&policy, &input, &context, DecisionLog::default());
     builder.expand();
-    builder.finish()
+    builder.finish().map(|(plan, _)| plan)
 }
 
 /// Plans exactly one named phase against the supplied planning input.
@@ -92,6 +97,26 @@ pub fn plan_phase(
     request: PlanningRequest,
     phase_name: &str,
 ) -> Result<ExecutionPlan, PlanGenerationError> {
+    plan_one_phase(request, phase_name, DecisionLog::default()).map(|(plan, _)| plan)
+}
+
+/// [`plan_phase`], and what was decided for each statement of the phase and each file.
+///
+/// # Errors
+///
+/// The same as [`plan_phase`].
+pub fn plan_phase_with_decisions(
+    request: PlanningRequest,
+    phase_name: &str,
+) -> Result<(ExecutionPlan, Vec<PolicyDecision>), PlanGenerationError> {
+    plan_one_phase(request, phase_name, DecisionLog::recording())
+}
+
+fn plan_one_phase(
+    request: PlanningRequest,
+    phase_name: &str,
+    decisions: DecisionLog,
+) -> Result<(ExecutionPlan, Vec<PolicyDecision>), PlanGenerationError> {
     let PlanningRequest {
         policy,
         input,
@@ -118,7 +143,7 @@ pub fn plan_phase(
         ));
     }
 
-    let mut builder = PlanBuilder::new(&policy, &input, &context);
+    let mut builder = PlanBuilder::new(&policy, &input, &context, decisions);
     builder.expand_declared_phase(phase_name);
     builder.finish()
 }
@@ -152,6 +177,7 @@ struct PlanBuilder<'a> {
     warnings: Vec<String>,
     diagnostics: Vec<PlanningDiagnostic>,
     fatal: Option<PlanGenerationError>,
+    decisions: DecisionLog,
 }
 
 #[derive(Debug)]
@@ -203,6 +229,7 @@ impl<'a> PlanBuilder<'a> {
         policy: &'a CompiledPolicy,
         input: &'a PolicyInputSetDraft,
         context: &'a PlanningContext,
+        decisions: DecisionLog,
     ) -> Self {
         Self {
             policy,
@@ -212,6 +239,7 @@ impl<'a> PlanBuilder<'a> {
             warnings: policy_warnings(policy),
             diagnostics: Vec::new(),
             fatal: None,
+            decisions,
         }
     }
 
@@ -266,151 +294,135 @@ impl<'a> PlanBuilder<'a> {
         skip_if: Option<&CompiledCondition>,
         operations: &[CompiledOperation],
     ) {
-        if has_unresolved_run_if {
-            for snapshot in &self.input.media_snapshots {
-                self.expand_blocked_insufficient_facts_for_operations(
-                    phase_name, snapshot, operations, None,
-                );
-            }
-            return;
-        }
-
-        match skip_if {
-            None => {
-                for snapshot in &self.input.media_snapshots {
-                    self.expand_operations_for_snapshot(phase_name, snapshot, operations);
+        for snapshot in &self.input.media_snapshots {
+            let conditions = match skip_if {
+                Some(skip_if) if !has_unresolved_run_if && self.decisions.is_recording() => {
+                    vec![DecisionCondition::skip_if(skip_if, snapshot)]
                 }
-            }
-            Some(skip_if) => {
-                for snapshot in &self.input.media_snapshots {
-                    match evaluate_condition(skip_if, snapshot) {
-                        ConditionEval::NotMatched => {
-                            self.expand_operations_for_snapshot(phase_name, snapshot, operations);
-                        }
-                        ConditionEval::Matched => {}
-                        ConditionEval::Unknown => {
-                            self.expand_blocked_insufficient_facts_for_operations(
-                                phase_name,
-                                snapshot,
-                                operations,
-                                Some(skip_if),
-                            );
-                        }
+                _ => Vec::new(),
+            };
+            let mut walk = StatementWalk::new(snapshot, &mut self.decisions, conditions);
+            if has_unresolved_run_if {
+                let reason = insufficient_facts_reason(None, snapshot);
+                walk.block(operations, "operations", &reason);
+            } else {
+                match skip_if.map_or(ConditionEval::NotMatched, |skip_if| {
+                    evaluate_condition(skip_if, snapshot)
+                }) {
+                    ConditionEval::NotMatched => walk.apply(operations, "operations"),
+                    ConditionEval::Matched => {
+                        walk.skip(operations, "operations", "the phase's skip_if matched");
+                    }
+                    ConditionEval::Unknown => {
+                        let reason = insufficient_facts_reason(skip_if, snapshot);
+                        walk.block(operations, "operations", &reason);
                     }
                 }
             }
+            let statements = walk.finish();
+            self.expand_statements(phase_name, snapshot, statements);
         }
     }
 
-    fn expand_blocked_insufficient_facts_for_operations(
+    fn expand_statements(
         &mut self,
         phase_name: &str,
         snapshot: &MediaSnapshotInput,
-        operations: &[CompiledOperation],
-        condition: Option<&CompiledCondition>,
+        statements: Vec<SnapshotOperation<'_>>,
     ) {
-        let reason = insufficient_facts_reason(condition, snapshot);
-        for operation in operations {
-            self.expand_blocked_insufficient_facts_for_snapshot(
-                phase_name, snapshot, operation, &reason,
-            );
-        }
-    }
-
-    fn expand_operations_for_snapshot(
-        &mut self,
-        phase_name: &str,
-        snapshot: &MediaSnapshotInput,
-        operations: &[CompiledOperation],
-    ) {
-        let operations = snapshot_operations(snapshot, operations);
         let mut remux_operations = Vec::new();
+        let mut remux_statements = Vec::new();
         let mut remux_source_index = None;
         let mut items = Vec::new();
 
-        for (source_index, operation) in operations.into_iter().enumerate() {
-            match operation {
-                SnapshotOperation::Operation(operation) => {
-                    if remux::candidate_kind(operation).is_some() {
-                        match remux::candidate_support(operation) {
-                            remux::CandidateSupport::Supported => {
-                                remux_source_index.get_or_insert(source_index);
-                                remux_operations.push(operation);
-                            }
-                            remux::CandidateSupport::Unsupported(message) => {
-                                items.push(PhaseItem::BlockedUnsupportedRemux {
-                                    source_index,
-                                    operation,
-                                    message,
-                                });
-                            }
-                        }
-                    } else {
-                        items.push(PhaseItem::Operation {
-                            source_index,
-                            operation,
-                        });
+        for (source_index, statement) in statements.into_iter().enumerate() {
+            let SnapshotOperation {
+                statement,
+                operation,
+                blocked,
+            } = statement;
+            let work = if let Some(reason) = blocked {
+                PhaseWork::BlockedInsufficient { operation, reason }
+            } else if remux::candidate_kind(operation).is_some() {
+                match remux::candidate_support(operation) {
+                    remux::CandidateSupport::Supported => {
+                        remux_source_index.get_or_insert(source_index);
+                        remux_operations.push(operation);
+                        remux_statements.push(statement);
+                        continue;
+                    }
+                    remux::CandidateSupport::Unsupported(message) => {
+                        PhaseWork::BlockedUnsupportedRemux { operation, message }
                     }
                 }
-                SnapshotOperation::BlockedInsufficient(operation, reason) => {
-                    items.push(PhaseItem::BlockedInsufficient {
-                        source_index,
-                        operation,
-                        reason,
-                    });
-                }
-            }
-        }
-
-        if let Some(source_index) = remux_source_index {
-            items.push(PhaseItem::RemuxGroup {
+            } else {
+                PhaseWork::Operation(operation)
+            };
+            items.push(PhaseItem {
                 source_index,
-                operations: remux_operations,
+                statements: vec![statement],
+                work,
             });
         }
 
-        items.sort_by_key(PhaseItem::source_index);
+        if let Some(source_index) = remux_source_index {
+            items.push(PhaseItem {
+                source_index,
+                statements: remux_statements,
+                work: PhaseWork::RemuxGroup(remux_operations),
+            });
+        }
+
+        items.sort_by_key(|item| item.source_index);
 
         for item in items {
-            match item {
-                PhaseItem::Operation { operation, .. } => {
-                    self.expand_operation_for_snapshot(phase_name, snapshot, operation);
-                }
-                PhaseItem::BlockedInsufficient {
-                    operation, reason, ..
-                } => {
-                    self.expand_blocked_insufficient_facts_for_snapshot(
-                        phase_name, snapshot, operation, &reason,
-                    );
-                }
-                PhaseItem::BlockedUnsupportedRemux {
-                    operation, message, ..
-                } => {
-                    let operation_kind = operation_kind(operation);
-                    self.push_operation_plan(
+            self.expand_work(phase_name, snapshot, item.work);
+            if let Some(node) = self.nodes.last() {
+                self.decisions.resolve(&item.statements, node);
+            }
+        }
+    }
+
+    /// Adds exactly one node, unless it records a fatal error.
+    fn expand_work(
+        &mut self,
+        phase_name: &str,
+        snapshot: &MediaSnapshotInput,
+        work: PhaseWork<'_>,
+    ) {
+        match work {
+            PhaseWork::Operation(operation) => {
+                self.expand_operation_for_snapshot(phase_name, snapshot, operation);
+            }
+            PhaseWork::BlockedInsufficient { operation, reason } => {
+                self.expand_blocked_insufficient_facts_for_snapshot(
+                    phase_name, snapshot, operation, &reason,
+                );
+            }
+            PhaseWork::BlockedUnsupportedRemux { operation, message } => {
+                self.push_operation_plan(
+                    phase_name,
+                    snapshot,
+                    remux::plan_blocked_candidate(
                         phase_name,
                         snapshot,
-                        remux::plan_blocked_candidate(
-                            phase_name,
-                            snapshot,
-                            operation_kind,
-                            operation_payload(operation),
-                            message,
-                        ),
-                    );
-                }
-                PhaseItem::RemuxGroup { operations, .. } => {
-                    self.push_operation_plan(
+                        operation_kind(operation),
+                        operation_payload(operation),
+                        message,
+                    ),
+                );
+            }
+            PhaseWork::RemuxGroup(operations) => {
+                self.push_operation_plan(
+                    phase_name,
+                    snapshot,
+                    remux::plan_group(
                         phase_name,
                         snapshot,
-                        remux::plan_group(
-                            phase_name,
-                            snapshot,
-                            &operations,
-                            &self.policy.config.languages,
-                        ),
-                    );
-                }
+                        &operations,
+                        &self.policy.config.languages,
+                    ),
+                );
             }
         }
     }
@@ -661,7 +673,7 @@ impl<'a> PlanBuilder<'a> {
         ));
     }
 
-    fn finish(mut self) -> Result<ExecutionPlan, PlanGenerationError> {
+    fn finish(mut self) -> Result<(ExecutionPlan, Vec<PolicyDecision>), PlanGenerationError> {
         if let Some(fatal) = self.fatal.take() {
             return Err(fatal);
         }
@@ -697,7 +709,7 @@ impl<'a> PlanBuilder<'a> {
             provenance,
         };
         plan.plan_hash = plan_hash(&plan).map_err(|error| serialization_error(&error))?;
-        Ok(plan)
+        Ok((plan, self.decisions.into_decisions()))
     }
 
     fn plan_id(
@@ -723,139 +735,23 @@ impl<'a> PlanBuilder<'a> {
     }
 }
 
-enum SnapshotOperation<'a> {
-    Operation(&'a CompiledOperation),
-    BlockedInsufficient(&'a CompiledOperation, String),
+struct PhaseItem<'a> {
+    source_index: usize,
+    statements: Vec<Statement>,
+    work: PhaseWork<'a>,
 }
 
-enum PhaseItem<'a> {
-    Operation {
-        source_index: usize,
-        operation: &'a CompiledOperation,
-    },
+enum PhaseWork<'a> {
+    Operation(&'a CompiledOperation),
     BlockedInsufficient {
-        source_index: usize,
         operation: &'a CompiledOperation,
         reason: String,
     },
     BlockedUnsupportedRemux {
-        source_index: usize,
         operation: &'a CompiledOperation,
         message: &'static str,
     },
-    RemuxGroup {
-        source_index: usize,
-        operations: Vec<&'a CompiledOperation>,
-    },
-}
-
-impl PhaseItem<'_> {
-    const fn source_index(&self) -> usize {
-        match self {
-            Self::Operation { source_index, .. }
-            | Self::BlockedInsufficient { source_index, .. }
-            | Self::BlockedUnsupportedRemux { source_index, .. }
-            | Self::RemuxGroup { source_index, .. } => *source_index,
-        }
-    }
-}
-
-fn snapshot_operations<'a>(
-    snapshot: &MediaSnapshotInput,
-    operations: &'a [CompiledOperation],
-) -> Vec<SnapshotOperation<'a>> {
-    let mut flattened = Vec::new();
-    append_snapshot_operations(snapshot, operations, &mut flattened);
-    flattened
-}
-
-fn append_snapshot_operations<'a>(
-    snapshot: &MediaSnapshotInput,
-    operations: &'a [CompiledOperation],
-    flattened: &mut Vec<SnapshotOperation<'a>>,
-) {
-    for operation in operations {
-        match operation {
-            CompiledOperation::Conditional(CompiledConditionalOperation {
-                condition,
-                operations,
-            }) => match evaluate_condition(condition, snapshot) {
-                ConditionEval::Matched => {
-                    append_snapshot_operations(snapshot, operations, flattened);
-                }
-                ConditionEval::NotMatched => {}
-                ConditionEval::Unknown => {
-                    let reason = insufficient_facts_reason(Some(condition), snapshot);
-                    append_blocked_insufficient_operations(operations, &reason, flattened);
-                }
-            },
-            CompiledOperation::Rules(CompiledRulesOperation { mode, rules }) => {
-                append_rule_operations(snapshot, *mode, rules, flattened);
-            }
-            operation => flattened.push(SnapshotOperation::Operation(operation)),
-        }
-    }
-}
-
-fn append_rule_operations<'a>(
-    snapshot: &MediaSnapshotInput,
-    mode: RuleMatchMode,
-    rules: &'a [CompiledRule],
-    flattened: &mut Vec<SnapshotOperation<'a>>,
-) {
-    match mode {
-        RuleMatchMode::First => {
-            for rule in rules {
-                match rule_condition_matches(rule, snapshot) {
-                    ConditionEval::Matched => {
-                        append_snapshot_operations(snapshot, &rule.operations, flattened);
-                        break;
-                    }
-                    ConditionEval::NotMatched => {}
-                    ConditionEval::Unknown => {
-                        let reason = insufficient_facts_reason(rule.condition.as_ref(), snapshot);
-                        append_blocked_insufficient_operations(
-                            &rule.operations,
-                            &reason,
-                            flattened,
-                        );
-                        break;
-                    }
-                }
-            }
-        }
-        RuleMatchMode::All => {
-            for rule in rules {
-                match rule_condition_matches(rule, snapshot) {
-                    ConditionEval::Matched => {
-                        append_snapshot_operations(snapshot, &rule.operations, flattened);
-                    }
-                    ConditionEval::NotMatched => {}
-                    ConditionEval::Unknown => {
-                        let reason = insufficient_facts_reason(rule.condition.as_ref(), snapshot);
-                        append_blocked_insufficient_operations(
-                            &rule.operations,
-                            &reason,
-                            flattened,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn append_blocked_insufficient_operations<'a>(
-    operations: &'a [CompiledOperation],
-    reason: &str,
-    flattened: &mut Vec<SnapshotOperation<'a>>,
-) {
-    for operation in operations {
-        flattened.push(SnapshotOperation::BlockedInsufficient(
-            operation,
-            reason.to_owned(),
-        ));
-    }
+    RemuxGroup(Vec<&'a CompiledOperation>),
 }
 
 fn video_stream_count(snapshot: &MediaSnapshotInput) -> Option<u64> {
@@ -876,14 +772,6 @@ fn policy_warnings(policy: &CompiledPolicy) -> Vec<String> {
 
 fn policy_warning(warning: &PolicyDiagnostic) -> String {
     format!("policy:{}:{}", warning.code, warning.message)
-}
-
-fn rule_condition_matches(rule: &CompiledRule, snapshot: &MediaSnapshotInput) -> ConditionEval {
-    rule.condition
-        .as_ref()
-        .map_or(ConditionEval::Matched, |condition| {
-            evaluate_condition(condition, snapshot)
-        })
 }
 
 fn operation_payload(operation: &CompiledOperation) -> serde_json::Value {
@@ -991,8 +879,9 @@ fn stream_target_count(target: TrackTarget, snapshot: &MediaSnapshotInput) -> Op
     u64::try_from(count).ok()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConditionEval {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionEval {
     Matched,
     NotMatched,
     Unknown,
@@ -1459,10 +1348,8 @@ fn operation_kind(operation: &CompiledOperation) -> PlanOperationKind {
         CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {}) => {
             PlanOperationKind::VerifyArtifact
         }
-        CompiledOperation::Conditional(CompiledConditionalOperation { .. }) => {
-            PlanOperationKind::Conditional
-        }
-        CompiledOperation::Rules(CompiledRulesOperation { .. }) => PlanOperationKind::Rules,
+        CompiledOperation::Conditional(_) => PlanOperationKind::Conditional,
+        CompiledOperation::Rules(_) => PlanOperationKind::Rules,
     }
 }
 

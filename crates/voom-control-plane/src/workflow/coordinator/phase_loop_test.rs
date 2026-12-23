@@ -96,6 +96,8 @@ async fn phase_planning_applies_each_files_modified_gate_decision() {
 
     let planned = phase_loop
         .plan_phase_for_files("normalize", &files)
+        .unwrap()
+        .planned
         .unwrap();
 
     assert!(
@@ -148,6 +150,8 @@ async fn phase_planning_reports_zero_checks_when_no_files_pass_the_gate() {
 
     let planned = phase_loop
         .plan_phase_for_files("normalize", &files)
+        .unwrap()
+        .planned
         .unwrap();
 
     assert!(planned.plan.nodes.is_empty());
@@ -155,6 +159,50 @@ async fn phase_planning_reports_zero_checks_when_no_files_pass_the_gate() {
     let Disposition::Skipped = &planned.dispositions[0] else {
         panic!("the unmodified file must be classified as skipped");
     };
+}
+
+#[tokio::test]
+async fn a_phase_that_cannot_run_as_planned_keeps_its_decisions() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/two-mutations/a.mkv",
+        "hash-two-mutations",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let files = vec![phase_file(&cp, version, "a").await];
+    let policy = voom_policy::compile_policy(
+        "policy \"p\" { phase normalize { transcode audio to opus container mkv } }",
+    )
+    .unwrap()
+    .policy;
+    let phase_loop = PhaseLoop::new(
+        &cp,
+        PhaseLoopInputs {
+            job_id: JobId(1),
+            policy,
+            context: voom_plan::PlanningContext::default(),
+            base_draft: file_draft("two-mutations", &[files[0].snapshot.clone()]),
+            files: files.clone(),
+            seed_file_phases: Vec::new(),
+            options: ComplianceExecutionOptions::default(),
+            runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
+        },
+        std::path::PathBuf::new(),
+        None,
+        FileAdmissionGate::new(),
+    );
+
+    let decided = phase_loop
+        .plan_phase_for_files("normalize", &files)
+        .unwrap();
+
+    let Err(error) = decided.planned else {
+        unreachable!("two file mutations in one phase must be refused");
+    };
+    assert!(error.to_string().contains("planned 2 file mutations"));
+    assert_eq!(decided.decisions.len(), 2);
 }
 
 #[tokio::test]
