@@ -469,16 +469,8 @@ fn mp4_muxable(kind: &str, codec_name: &str) -> bool {
 /// `stream_summary.streams` array.
 #[must_use]
 pub fn video_stream_field<'a>(snapshot: &'a MediaSnapshotInput, key: &str) -> Option<&'a str> {
-    snapshot
-        .stream_summary
-        .get("streams")
-        .and_then(serde_json::Value::as_array)?
-        .iter()
-        .find(|stream| {
-            stream.get("kind").and_then(serde_json::Value::as_str) == Some("video")
-                && !is_cover_art(stream)
-        })
-        .and_then(|stream| stream.get(key))
+    super::video_facts::primary_video_stream(snapshot)?
+        .get(key)
         .and_then(serde_json::Value::as_str)
 }
 

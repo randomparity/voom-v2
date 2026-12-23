@@ -307,6 +307,40 @@ pub const fn video_pixel_format_depth(pixel_format: &str) -> Option<u8> {
     }
 }
 
+/// Bits per sample of any planar, semi-planar or gray `FFmpeg` pixel format, as a fact about a
+/// file. Unlike [`video_pixel_format_depth`] it says nothing about what VOOM can encode.
+#[must_use]
+pub fn pixel_format_bit_depth(pixel_format: &str) -> Option<u8> {
+    let name = pixel_format
+        .strip_suffix("le")
+        .or_else(|| pixel_format.strip_suffix("be"))
+        .unwrap_or(pixel_format);
+    if matches!(name, "nv12" | "nv21" | "nv16" | "nv24" | "nv42" | "gray") {
+        return Some(8);
+    }
+    if name == "nv20" {
+        return Some(10);
+    }
+    let digits = if let Some(semi_planar) = name.strip_prefix('p') {
+        // p010, p210, p416: chroma layout, then the depth.
+        semi_planar.get(1..).filter(|rest| rest.len() == 2)?
+    } else if let Some(gray) = name.strip_prefix("gray") {
+        gray
+    } else if name.starts_with("yuv") || name.starts_with("gbr") {
+        let (_, depth) = name.rsplit_once('p')?;
+        if depth.is_empty() {
+            return Some(8);
+        }
+        depth
+    } else {
+        return None;
+    };
+    digits
+        .parse()
+        .ok()
+        .filter(|depth| matches!(depth, 9 | 10 | 12 | 14 | 16))
+}
+
 impl EncoderDescriptor {
     #[must_use]
     pub const fn accepts_crf(&self, crf: u8) -> bool {

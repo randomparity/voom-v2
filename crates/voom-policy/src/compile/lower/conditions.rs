@@ -1,4 +1,4 @@
-use crate::text::{comparison_rhs, split_bool_expression, strip_outer_group, words};
+use crate::text::{comparison_rhs, is_decimal, split_bool_expression, strip_outer_group, words};
 
 use super::super::compiled::{ComparisonOp, CompiledCondition, CompiledValue, TrackTarget};
 
@@ -74,6 +74,11 @@ pub(super) fn compiled_value(text: &str) -> CompiledValue {
     }
     if text == "false" {
         return CompiledValue::Boolean(crate::compiled::CompiledBooleanValue { value: false });
+    }
+    if is_decimal(text) {
+        return CompiledValue::Number(crate::compiled::CompiledNumberValue {
+            value: text.to_owned(),
+        });
     }
     if text.contains('.') {
         return CompiledValue::FieldPath(crate::compiled::CompiledFieldPathValue {

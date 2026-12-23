@@ -1,5 +1,5 @@
 use crate::text::{
-    comparison_rhs, is_single_value, split_bool_expression, strip_outer_group, words,
+    comparison_rhs, is_decimal, is_single_value, split_bool_expression, strip_outer_group, words,
 };
 use crate::{DiagnosticCode, SourceSpan, StatementAst};
 
@@ -142,7 +142,7 @@ fn field_path_tokens(text: &str) -> Vec<String> {
         ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | '[' | ']' | '(' | ')' | '{' | '}')
     })
     .map(|token| token.trim_matches(|ch: char| matches!(ch, ',' | ':')))
-    .filter(|token| token.contains('.'))
+    .filter(|token| token.contains('.') && !is_decimal(token))
     .map(str::to_owned)
     .collect()
 }
@@ -209,6 +209,11 @@ fn is_valid_core_field_path(root: &str, rest: &str) -> bool {
                 | "height"
                 | "hdr"
                 | "bitrate"
+                | "bit_depth"
+                | "interlaced"
+                | "frame_rate"
+                | "stream_bitrate"
+                | "bits_per_pixel"
                 | "duration"
                 | "duration_millis"
                 | "health_flags"]

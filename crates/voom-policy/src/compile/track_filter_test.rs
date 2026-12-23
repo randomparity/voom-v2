@@ -33,6 +33,7 @@ fn rejects_unpublished_and_malformed_leaves() {
         "codec in [aac]",
         "title matches \"Signs\"",
         "channels = 2",
+        "channels >= 5.1",
         "channels contains 2",
         "channels matches 2",
         "channels >= 18446744073709551616",

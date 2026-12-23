@@ -30,8 +30,10 @@ use crate::{
 pub mod audio;
 pub mod remux;
 pub mod transcode_video;
+mod video_facts;
 
 pub use transcode_video::video_stream_field;
+use video_facts::Ratio;
 
 #[derive(Debug)]
 pub struct PlanGenerationError {
@@ -267,7 +269,7 @@ impl<'a> PlanBuilder<'a> {
         if has_unresolved_run_if {
             for snapshot in &self.input.media_snapshots {
                 self.expand_blocked_insufficient_facts_for_operations(
-                    phase_name, snapshot, operations,
+                    phase_name, snapshot, operations, None,
                 );
             }
             return;
@@ -288,7 +290,10 @@ impl<'a> PlanBuilder<'a> {
                         ConditionEval::Matched => {}
                         ConditionEval::Unknown => {
                             self.expand_blocked_insufficient_facts_for_operations(
-                                phase_name, snapshot, operations,
+                                phase_name,
+                                snapshot,
+                                operations,
+                                Some(skip_if),
                             );
                         }
                     }
@@ -302,9 +307,13 @@ impl<'a> PlanBuilder<'a> {
         phase_name: &str,
         snapshot: &MediaSnapshotInput,
         operations: &[CompiledOperation],
+        condition: Option<&CompiledCondition>,
     ) {
+        let reason = insufficient_facts_reason(condition, snapshot);
         for operation in operations {
-            self.expand_blocked_insufficient_facts_for_snapshot(phase_name, snapshot, operation);
+            self.expand_blocked_insufficient_facts_for_snapshot(
+                phase_name, snapshot, operation, &reason,
+            );
         }
     }
 
@@ -343,10 +352,11 @@ impl<'a> PlanBuilder<'a> {
                         });
                     }
                 }
-                SnapshotOperation::BlockedInsufficient(operation) => {
+                SnapshotOperation::BlockedInsufficient(operation, reason) => {
                     items.push(PhaseItem::BlockedInsufficient {
                         source_index,
                         operation,
+                        reason,
                     });
                 }
             }
@@ -366,9 +376,11 @@ impl<'a> PlanBuilder<'a> {
                 PhaseItem::Operation { operation, .. } => {
                     self.expand_operation_for_snapshot(phase_name, snapshot, operation);
                 }
-                PhaseItem::BlockedInsufficient { operation, .. } => {
+                PhaseItem::BlockedInsufficient {
+                    operation, reason, ..
+                } => {
                     self.expand_blocked_insufficient_facts_for_snapshot(
-                        phase_name, snapshot, operation,
+                        phase_name, snapshot, operation, &reason,
                     );
                 }
                 PhaseItem::BlockedUnsupportedRemux {
@@ -600,9 +612,9 @@ impl<'a> PlanBuilder<'a> {
         phase_name: &str,
         snapshot: &MediaSnapshotInput,
         operation: &CompiledOperation,
+        message: &str,
     ) {
         let operation_kind = operation_kind(operation);
-        let message = "snapshot facts are insufficient to evaluate condition";
         self.diagnostics.push(
             PlanningDiagnostic::error(PlanningDiagnosticCode::InsufficientSnapshotFacts, message)
                 .with_phase(phase_name)
@@ -713,7 +725,7 @@ impl<'a> PlanBuilder<'a> {
 
 enum SnapshotOperation<'a> {
     Operation(&'a CompiledOperation),
-    BlockedInsufficient(&'a CompiledOperation),
+    BlockedInsufficient(&'a CompiledOperation, String),
 }
 
 enum PhaseItem<'a> {
@@ -724,6 +736,7 @@ enum PhaseItem<'a> {
     BlockedInsufficient {
         source_index: usize,
         operation: &'a CompiledOperation,
+        reason: String,
     },
     BlockedUnsupportedRemux {
         source_index: usize,
@@ -772,7 +785,8 @@ fn append_snapshot_operations<'a>(
                 }
                 ConditionEval::NotMatched => {}
                 ConditionEval::Unknown => {
-                    append_blocked_insufficient_operations(operations, flattened);
+                    let reason = insufficient_facts_reason(Some(condition), snapshot);
+                    append_blocked_insufficient_operations(operations, &reason, flattened);
                 }
             },
             CompiledOperation::Rules(CompiledRulesOperation { mode, rules }) => {
@@ -799,7 +813,12 @@ fn append_rule_operations<'a>(
                     }
                     ConditionEval::NotMatched => {}
                     ConditionEval::Unknown => {
-                        append_blocked_insufficient_operations(&rule.operations, flattened);
+                        let reason = insufficient_facts_reason(rule.condition.as_ref(), snapshot);
+                        append_blocked_insufficient_operations(
+                            &rule.operations,
+                            &reason,
+                            flattened,
+                        );
                         break;
                     }
                 }
@@ -813,7 +832,12 @@ fn append_rule_operations<'a>(
                     }
                     ConditionEval::NotMatched => {}
                     ConditionEval::Unknown => {
-                        append_blocked_insufficient_operations(&rule.operations, flattened);
+                        let reason = insufficient_facts_reason(rule.condition.as_ref(), snapshot);
+                        append_blocked_insufficient_operations(
+                            &rule.operations,
+                            &reason,
+                            flattened,
+                        );
                     }
                 }
             }
@@ -823,10 +847,14 @@ fn append_rule_operations<'a>(
 
 fn append_blocked_insufficient_operations<'a>(
     operations: &'a [CompiledOperation],
+    reason: &str,
     flattened: &mut Vec<SnapshotOperation<'a>>,
 ) {
     for operation in operations {
-        flattened.push(SnapshotOperation::BlockedInsufficient(operation));
+        flattened.push(SnapshotOperation::BlockedInsufficient(
+            operation,
+            reason.to_owned(),
+        ));
     }
 }
 
@@ -878,7 +906,7 @@ fn evaluate_condition(
             value,
         }) => evaluate_field_comparison(path, *op, value, snapshot),
         CompiledCondition::FieldExists(CompiledFieldExistsCondition { path }) => {
-            ConditionEval::from_bool(snapshot_field(path, snapshot).is_some())
+            ConditionEval::from_bool(field_is_present(path, snapshot))
         }
         CompiledCondition::Not(CompiledNotCondition { inner }) => {
             evaluate_condition(inner, snapshot).negate()
@@ -982,10 +1010,11 @@ fn evaluate_field_comparison(
     compare_snapshot_values(&left, op, &right)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum SnapshotFieldValue<'a> {
     String(&'a str),
     Number(u64),
+    Ratio(Ratio),
     Boolean(bool),
 }
 
@@ -1009,11 +1038,81 @@ fn snapshot_field<'a>(
         "height" => snapshot
             .height
             .map(|value| SnapshotFieldValue::Number(u64::from(value))),
-        "hdr" => snapshot.hdr.as_deref().map(SnapshotFieldValue::String),
+        "hdr" => video_facts::hdr(snapshot).map(SnapshotFieldValue::String),
+        "bit_depth" => video_facts::bit_depth(snapshot).map(SnapshotFieldValue::Number),
+        "interlaced" => video_facts::interlaced(snapshot).map(SnapshotFieldValue::Boolean),
+        "frame_rate" => video_facts::frame_rate(snapshot).map(SnapshotFieldValue::Ratio),
+        "stream_bitrate" => video_facts::stream_bitrate(snapshot).map(SnapshotFieldValue::Number),
+        "bits_per_pixel" => video_facts::bits_per_pixel(snapshot).map(SnapshotFieldValue::Ratio),
         "bitrate" => snapshot.bitrate.map(SnapshotFieldValue::Number),
         "duration_millis" => snapshot.duration_millis.map(SnapshotFieldValue::Number),
         _ => None,
     }
+}
+
+/// `video.hdr` alone asks whether the file has an HDR signal, so `none` counts as absent.
+fn field_is_present(path: &[String], snapshot: &MediaSnapshotInput) -> bool {
+    match snapshot_field(path, snapshot) {
+        Some(SnapshotFieldValue::String("none")) => canonical_field_path(path) != Some("hdr"),
+        value => value.is_some(),
+    }
+}
+
+/// The file facts a condition needs that this snapshot does not hold.
+fn collect_missing_facts(
+    condition: &CompiledCondition,
+    snapshot: &MediaSnapshotInput,
+    missing: &mut BTreeSet<String>,
+) {
+    match condition {
+        CompiledCondition::FieldComparison(CompiledFieldComparisonCondition {
+            path,
+            value,
+            ..
+        }) => {
+            let compared = match value {
+                CompiledValue::FieldPath(CompiledFieldPathValue { path }) => Some(path),
+                _ => None,
+            };
+            for path in std::iter::once(path).chain(compared) {
+                if canonical_field_path(path).is_some() && snapshot_field(path, snapshot).is_none()
+                {
+                    missing.insert(path.join("."));
+                }
+            }
+        }
+        CompiledCondition::Not(CompiledNotCondition { inner }) => {
+            collect_missing_facts(inner, snapshot, missing);
+        }
+        CompiledCondition::And(CompiledAndCondition { conditions })
+        | CompiledCondition::Or(CompiledOrCondition { conditions }) => {
+            for condition in conditions {
+                collect_missing_facts(condition, snapshot, missing);
+            }
+        }
+        CompiledCondition::FieldExists(_)
+        | CompiledCondition::Exists(_)
+        | CompiledCondition::Count(_)
+        | CompiledCondition::Predicate(_) => {}
+    }
+}
+
+fn insufficient_facts_reason(
+    condition: Option<&CompiledCondition>,
+    snapshot: &MediaSnapshotInput,
+) -> String {
+    let mut missing = BTreeSet::new();
+    if let Some(condition) = condition {
+        collect_missing_facts(condition, snapshot, &mut missing);
+    }
+    let reason = "snapshot facts are insufficient to evaluate condition";
+    if missing.is_empty() {
+        return reason.to_owned();
+    }
+    let missing = missing.into_iter().collect::<Vec<_>>().join(", ");
+    format!(
+        "{reason}: {missing} not known for this file; rescan it if an earlier version scanned it"
+    )
 }
 
 fn canonical_field_path(path: &[String]) -> Option<&'static str> {
@@ -1035,6 +1134,11 @@ fn canonical_field_path(path: &[String]) -> Option<&'static str> {
             "hdr" => Some("hdr"),
             "bitrate" => Some("bitrate"),
             "duration_millis" => Some("duration_millis"),
+            "bit_depth" => Some("bit_depth"),
+            "interlaced" => Some("interlaced"),
+            "frame_rate" => Some("frame_rate"),
+            "stream_bitrate" => Some("stream_bitrate"),
+            "bits_per_pixel" => Some("bits_per_pixel"),
             _ => None,
         },
         [scope, field] if scope == "media" => match field.as_str() {
@@ -1059,7 +1163,11 @@ fn condition_value<'a>(
             Some(SnapshotFieldValue::String(value))
         }
         CompiledValue::Number(CompiledNumberValue { value }) => {
-            value.parse::<u64>().ok().map(SnapshotFieldValue::Number)
+            if value.contains('.') {
+                Ratio::from_decimal(value).map(SnapshotFieldValue::Ratio)
+            } else {
+                value.parse::<u64>().ok().map(SnapshotFieldValue::Number)
+            }
         }
         CompiledValue::Boolean(CompiledBooleanValue { value }) => {
             Some(SnapshotFieldValue::Boolean(*value))
@@ -1080,6 +1188,15 @@ fn compare_snapshot_values(
         }
         (SnapshotFieldValue::Number(left), SnapshotFieldValue::Number(right)) => {
             compare_numbers(*left, op, *right)
+        }
+        (SnapshotFieldValue::Ratio(left), SnapshotFieldValue::Ratio(right)) => {
+            compare_ratios(*left, op, *right)
+        }
+        (SnapshotFieldValue::Ratio(left), SnapshotFieldValue::Number(right)) => {
+            compare_ratios(*left, op, Ratio::whole(*right))
+        }
+        (SnapshotFieldValue::Number(left), SnapshotFieldValue::Ratio(right)) => {
+            compare_ratios(Ratio::whole(*left), op, *right)
         }
         (SnapshotFieldValue::Boolean(left), SnapshotFieldValue::Boolean(right)) => {
             compare_booleans(*left, op, *right)
@@ -1120,6 +1237,11 @@ fn compare_numbers(left: u64, op: ComparisonOp, right: u64) -> ConditionEval {
         ComparisonOp::Gte => ConditionEval::from_bool(left >= right),
         ComparisonOp::Contains | ComparisonOp::Matches => ConditionEval::Unknown,
     }
+}
+
+fn compare_ratios(left: Ratio, op: ComparisonOp, right: Ratio) -> ConditionEval {
+    left.compare(op, right)
+        .map_or(ConditionEval::Unknown, ConditionEval::from_bool)
 }
 
 fn compare_booleans(left: bool, op: ComparisonOp, right: bool) -> ConditionEval {

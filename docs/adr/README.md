@@ -144,3 +144,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0161](0161-local-paths-in-failure-reasons.md) | Failure reasons may contain local paths | Accepted |
 | [0162](0162-nvenc-uploads-system-memory-frames.md) | NVENC takes frames from system memory | Accepted |
 | [0163](0163-owner-node-removes-worker-staging-files.md) | The owner node removes a worker's staging output when its step ends | Accepted |
+| [0164](0164-video-stream-facts.md) | Policies can test facts about the video stream | Accepted |

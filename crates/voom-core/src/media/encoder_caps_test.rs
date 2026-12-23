@@ -260,3 +260,29 @@ fn pixel_format_depth_maps_both_file_and_surface_vocabularies() {
     assert_eq!(video_pixel_format_depth("yuv444p"), None);
     assert_eq!(video_pixel_format_depth(""), None);
 }
+
+#[test]
+fn pixel_format_bit_depth_reads_formats_voom_cannot_encode() {
+    for (format, depth) in [
+        ("yuv420p", 8),
+        ("yuvj420p", 8),
+        ("yuva444p", 8),
+        ("gbrp", 8),
+        ("gray", 8),
+        ("nv12", 8),
+        ("yuv422p10le", 10),
+        ("yuv444p12be", 12),
+        ("gbrp10le", 10),
+        ("gray10le", 10),
+        ("p010", 10),
+        ("p010le", 10),
+        ("p416le", 16),
+    ] {
+        assert_eq!(pixel_format_bit_depth(format), Some(depth), "{format}");
+    }
+    for format in [
+        "", "p", "yuv", "yuv420p7", "pal8", "rgb24", "cuda", "unknown",
+    ] {
+        assert_eq!(pixel_format_bit_depth(format), None, "{format}");
+    }
+}

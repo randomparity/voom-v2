@@ -726,6 +726,13 @@ The V1 condition and track-filter vocabulary is intentionally finite:
   | video.width <op> <number>
   | video.height <op> <number>
   | video.bitrate <op> <number>
+  | video.stream_bitrate <op> <number>
+  | video.bits_per_pixel <op> <number>
+  | video.frame_rate <op> <number>
+  | video.bit_depth <op> <number>
+  | video.interlaced == true|false
+  | video.hdr == "none"|"hdr10"|"hlg"|"dolby_vision"
+  | video.hdr
   | exists audio|subtitle
   | count audio|subtitle <op> <number>
   | not <condition>
@@ -748,6 +755,16 @@ The V1 condition and track-filter vocabulary is intentionally finite:
 
 <op> = == | != | < | <= | > | >=
 ```
+
+Condition numbers may be decimals (`0.05`, `29.97`) with up to ten digits before the point and
+nine after it. They are compared exactly. `video.bitrate` is the bitrate of the whole file and
+`video.stream_bitrate` that of the first video stream. `video.hdr` alone is true when the file has
+an HDR signal; HDR10+ is reported as `hdr10`.
+
+Interlacing and the frame rate are what the file states, which can be wrong for film on DVD. A rule
+that uses a fact VOOM does not know blocks the file, and the reason names the fact. Files scanned
+before these facts existed need one rescan, except for the bit depth and frame rate, which earlier
+scans already recorded. See [ADR 0164](../adr/0164-video-stream-facts.md).
 
 #### Quoted track-filter strings
 

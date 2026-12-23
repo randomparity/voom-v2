@@ -4540,3 +4540,94 @@ fn transcode_video_blocks_unsupported_cover_art() {
         assert!(blocked_reason(&plan).contains("cover art"));
     }
 }
+
+fn snapshot_with_video_facts() -> MediaSnapshotInput {
+    let mut snapshot = snapshot_with(Some("mp4"), Some("h264"), Some(1));
+    snapshot.width = Some(1920);
+    snapshot.height = Some(1080);
+    snapshot.stream_summary = serde_json::json!({
+        "video_stream_count": 1,
+        "streams": [
+            {"index": 0, "kind": "video", "codec_name": "mjpeg", "pixel_format": "yuvj420p",
+             "disposition": {"attached_pic": true}},
+            {"index": 1, "kind": "video", "codec_name": "h264", "pixel_format": "yuv422p10le",
+             "avg_frame_rate": "30000/1001", "bit_rate": 6_214_586, "interlaced": true,
+             "hdr_format": "none"}
+        ]
+    });
+    snapshot
+}
+
+fn plan_when(condition: &str, snapshot: MediaSnapshotInput) -> crate::ExecutionPlan {
+    let source = format!("policy \"p\" {{ phase a {{ when {condition} {{ container mkv }} }} }}");
+    let policy = voom_policy::compile_policy(&source).unwrap().policy;
+    generate_plan(request(policy, snapshot)).unwrap()
+}
+
+#[test]
+fn video_facts_are_compared_exactly() {
+    // 6214586 bit/s at 1920x1080 and 30000/1001 frames per second is just above 0.1.
+    for (condition, matches) in [
+        ("video.bit_depth >= 10", true),
+        ("video.bit_depth == 8", false),
+        ("video.interlaced == true", true),
+        ("video.hdr == \"none\"", true),
+        ("video.hdr", false),
+        ("video.stream_bitrate > 6000000", true),
+        ("video.stream_bitrate > 6214585.5", true),
+        ("video.stream_bitrate", true),
+        ("video.frame_rate < 30", true),
+        ("video.frame_rate > 29.97", true),
+        ("video.frame_rate == 29.97", false),
+        ("video.frame_rate != 29.97", true),
+        ("video.bits_per_pixel > 0.1", true),
+        ("video.bits_per_pixel < 0.100001", true),
+    ] {
+        let plan = plan_when(condition, snapshot_with_video_facts());
+        assert!(plan.diagnostics.is_empty(), "{condition}");
+        assert_eq!(!plan.nodes.is_empty(), matches, "{condition}");
+    }
+}
+
+#[test]
+fn hdr_presence_is_true_for_an_hdr_signal() {
+    let mut snapshot = snapshot_with_video_facts();
+    snapshot.stream_summary["streams"][1]["hdr_format"] = serde_json::json!("hlg");
+
+    assert_eq!(plan_when("video.hdr", snapshot.clone()).nodes.len(), 1);
+    assert_eq!(plan_when("video.hdr == \"hlg\"", snapshot).nodes.len(), 1);
+}
+
+#[test]
+fn missing_video_facts_are_named_and_advise_a_rescan() {
+    let mut snapshot = snapshot_with_video_facts();
+    let stream = snapshot.stream_summary["streams"][1]
+        .as_object_mut()
+        .unwrap();
+    for key in ["bit_rate", "interlaced", "hdr_format"] {
+        stream.remove(key);
+    }
+    stream.insert("avg_frame_rate".to_owned(), serde_json::json!("0/0"));
+
+    for (condition, missing) in [
+        ("video.stream_bitrate > 1", "video.stream_bitrate"),
+        (
+            "video.interlaced == true or video.bits_per_pixel < 0.05",
+            "video.bits_per_pixel, video.interlaced",
+        ),
+        ("not video.hdr == \"none\"", "video.hdr"),
+        ("video.frame_rate > 30", "video.frame_rate"),
+    ] {
+        let plan = plan_when(condition, snapshot.clone());
+        assert_eq!(plan.nodes[0].status, NodeStatus::Blocked, "{condition}");
+        assert_eq!(
+            plan.diagnostics[0].message,
+            format!(
+                "snapshot facts are insufficient to evaluate condition: {missing} not known for \
+                 this file; rescan it if an earlier version scanned it"
+            )
+        );
+    }
+    // The pixel format was already recorded by earlier versions.
+    assert_eq!(plan_when("video.bit_depth == 10", snapshot).nodes.len(), 1);
+}
