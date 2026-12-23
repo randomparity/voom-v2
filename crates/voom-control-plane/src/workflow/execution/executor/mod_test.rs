@@ -1669,6 +1669,8 @@ async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
     };
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
     state.active.spawn(async { successful_dispatch_outcome() });
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
 
     let error = state
         .fail_after_drain(
@@ -1687,6 +1689,12 @@ async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
             .contains("without a dispatch identity")
     );
     assert!(!error.source.to_string().contains("retained ticket failure"));
+    assert!(
+        logs.text()
+            .contains("dropped=worker crash: retained ticket failure"),
+        "{}",
+        logs.text()
+    );
     assert!(error.job_failed);
 }
 
@@ -5790,6 +5798,8 @@ async fn failing_a_job_keeps_a_failure_recorded_earlier() {
     let job_id = fixture.open_workflow_job().await;
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
     state.record_fatal_error(VoomError::WorkerCrash("first cause".to_owned()));
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
 
     let error = state
         .fail_job(
@@ -5802,6 +5812,12 @@ async fn failing_a_job_keeps_a_failure_recorded_earlier() {
 
     assert_eq!(error.source.error_code(), ErrorCode::WorkerCrash);
     assert!(error.job_failed);
+    let output = logs.text();
+    assert!(
+        output.contains("kept=worker crash: first cause"),
+        "{output}"
+    );
+    assert!(output.contains("later cause"), "{output}");
 }
 
 /// A continuing run reports one ticket failure; the operator finds the rest in the log.

@@ -226,6 +226,8 @@ async fn pipeline_failure_outranks_supervisory_admission_failure() {
     .await
     .unwrap();
 
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
     let error = cp
         .run_sliding_file_window(PhaseLoopInputs {
             job_id: job.id,
@@ -253,6 +255,13 @@ async fn pipeline_failure_outranks_supervisory_admission_failure() {
             .source
             .to_string()
             .contains("forced pipeline phase-entry failure")
+    );
+    let output = logs.text();
+    assert!(
+        output.lines().any(|line| {
+            line.contains("kept=") && line.contains("dropped=policy execution error")
+        }),
+        "{output}"
     );
     assert_eq!(job_state(&cp, job.id).await, "failed");
 }

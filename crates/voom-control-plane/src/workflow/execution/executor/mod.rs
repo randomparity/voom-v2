@@ -575,6 +575,14 @@ impl RunLoopState {
     }
 }
 
+/// Keep the first failure in `slot` and log `source` when it is not the first.
+pub(in crate::workflow) fn keep_first_failure(slot: &mut Option<VoomError>, source: VoomError) {
+    match slot {
+        Some(first) => log_dropped_failure(first, &source),
+        None => *slot = Some(source),
+    }
+}
+
 /// A run reports one error; the others stay visible in the log.
 fn log_dropped_failure(kept: &VoomError, dropped: &VoomError) {
     tracing::warn!(%kept, %dropped, "workflow run dropped a failure in favour of another");

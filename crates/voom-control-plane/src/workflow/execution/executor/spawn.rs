@@ -621,6 +621,7 @@ impl WorkflowExecutor {
                 state
                     .summary
                     .record_failure(identity.operation, fallback_class);
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
@@ -629,15 +630,18 @@ impl WorkflowExecutor {
         let ticket = match self.control_plane.tickets().get(identity.ticket_id).await {
             Ok(ticket) => ticket,
             Err(error) => {
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
         };
         let Some(ticket) = ticket else {
-            state.record_fatal_error(VoomError::NotFound(format!(
+            let error = VoomError::NotFound(format!(
                 "ticket {} vanished after dispatch failure",
                 identity.ticket_id
-            )));
+            ));
+            super::log_dropped_failure(&error, &source);
+            state.record_fatal_error(error);
             return;
         };
         if ticket.state == TicketState::Failed {
