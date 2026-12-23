@@ -1211,27 +1211,47 @@ async fn extraction_recorded_at_the_old_shared_target_is_found_again() {
     assert_eq!(extraction_targets(pool).await, [old_target]);
 }
 
-/// A changed policy can plan the same output of the same scan again as a new operation.
+/// Versions of one file share a folder, so that promotion can drop it. A name that an
+/// earlier scan or operation holds goes to the next kind of folder.
 #[tokio::test]
-async fn another_extraction_of_the_same_output_gets_its_own_target() {
+async fn extraction_folder_is_shared_by_a_file_until_a_name_is_held() {
     let fixture = waiter_fixture().await;
     extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
     let pool = &fixture.publisher;
-    admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
-    plan_extraction_ticket(&fixture, "node-other").await;
-    fixture.sql_release_lease_and_hold(2).await;
-    admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap();
+    admit_extraction(cp, LeaseId(1)).await.unwrap();
+
+    for (lease, operation, name) in [
+        (2, "node-a", "other"),
+        (3, "node-b", "out"),
+        (4, "node-c", "out"),
+    ] {
+        plan_extraction_ticket(&fixture, operation).await;
+        sqlx::query(
+            "UPDATE tickets SET payload = json_set(payload, \
+             '$.rendered_payload.media_dispatch.outputs[0].output.provider_relative_locator', ?) \
+             WHERE id = 1",
+        )
+        .bind(format!("extract-stage/{name}.eng.opus"))
+        .execute(pool)
+        .await
+        .unwrap();
+        fixture.sql_release_lease_and_hold(lease).await;
+        admit_extraction(cp, LeaseId(u64::try_from(lease).unwrap()))
+            .await
+            .unwrap();
+    }
 
     let targets = extraction_targets(pool).await;
-    assert_eq!(targets.len(), 2, "{targets:?}");
-    assert!(
-        targets[0].contains("/.committed/audio/source-"),
-        "{targets:?}"
-    );
-    assert!(
-        targets[1].contains("/.committed/audio/operation-"),
-        "{targets:?}"
-    );
+    let folders = targets
+        .iter()
+        .map(|target| target.rsplit('/').nth(1).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(folders.len(), 4, "{targets:?}");
+    assert!(folders[0].starts_with("file-"), "{targets:?}");
+    assert_eq!(folders[0], folders[1]);
+    assert!(folders[2].starts_with("scan-"), "{targets:?}");
+    assert!(folders[3].starts_with("operation-"), "{targets:?}");
 }
 
 /// A moved staging root means a new place to publish, not a drift of the old operation.

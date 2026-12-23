@@ -984,19 +984,21 @@ async fn plan_extraction_in_tx(
         hash.update(field.as_bytes());
     }
     let operation_key = format!("{:x}", hash.finalize());
-    // Files in different source folders can share a name, so each scanned source has its
-    // own folder. A second operation on it that repeats a name gets a folder of its own.
-    let source_key = format!("{}:{}", source_id.0, snapshot_id.0);
-    let by_source = extraction_descriptors(dispatch, &selection, &root, |locator| {
-        committed_audio_path("source", &source_key, locator)
-    })?;
-    let by_operation = extraction_descriptors(dispatch, &selection, &root, |locator| {
-        committed_audio_path("operation", &operation_key, locator)
-    })?;
     let source_path = std::path::Path::new(dispatch.source.provider_relative_locator.as_str());
     let bundle = cp
         .resolve_or_create_primary_bundle_in_tx(tx, source_id, source_path, now)
         .await?;
+    // Files in different source folders can share a name, so each file has its own folder.
+    // Its versions share that folder: promotion drops a folder that all results of the
+    // file have in common. Where an earlier scan or operation holds a name, use the next.
+    let layout = |kind: &str, key: &str| {
+        extraction_descriptors(dispatch, &selection, &root, |locator| {
+            committed_audio_path(kind, key, locator)
+        })
+    };
+    let by_file = layout("file", &bundle.bundle_id.0.to_string())?;
+    let by_scan = layout("scan", &format!("{}:{}", source_id.0, snapshot_id.0))?;
+    let by_operation = layout("operation", &operation_key)?;
     let operation = SqliteAudioExtractOperationRepo::create_planned_with_layouts_in_tx(
         tx,
         &NewAudioExtractOperation {
@@ -1006,7 +1008,7 @@ async fn plan_extraction_in_tx(
             source_bundle_id: bundle.bundle_id,
             source_media_snapshot_id: snapshot_id,
         },
-        &[&by_source, &by_operation, &keyed],
+        &[&by_file, &by_scan, &by_operation, &keyed],
         now,
     )
     .await?;
