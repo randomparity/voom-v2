@@ -1235,6 +1235,11 @@ impl ControlPlane {
             if metadata.len() != version.size_bytes {
                 continue;
             }
+            // The link count is not checked. Promotion links its temp file to
+            // the destination and then removes the temp name, so a crash in
+            // between leaves two links, which is a state recovered here. An
+            // extra link is harmless: recovery writes nothing through the
+            // destination, and the only name it removes is that temp file.
             let observed = observe_regular_file(dest).await?;
             if observed.size_bytes == version.size_bytes
                 && observed.content_hash == version.content_hash
