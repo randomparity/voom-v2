@@ -256,6 +256,11 @@ pub enum FfmpegError {
     OutputFactsMismatch(String),
     #[error("unsupported input: {0}")]
     UnsupportedInput(String),
+    /// Refused before ffmpeg ran: this worker cannot do what the request asks,
+    /// or cannot do it for this source. A source that contradicts what the
+    /// request recorded about it is an `OutputFactsMismatch`.
+    #[error("request rejected: {0}")]
+    RequestRejected(String),
 }
 
 /// Facts probed from the output file after a successful transcode.

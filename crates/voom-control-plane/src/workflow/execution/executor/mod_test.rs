@@ -5592,9 +5592,9 @@ async fn failed_owner_node_transcode_reports_the_recorded_reason() {
     let long = format!("artifact unavailable: {}the end", "x".repeat(5000));
     let cases = [
         (
-            FailureClass::MalformedWorkerResult,
+            FailureClass::WorkerConfigInvalid,
             "config invalid: hevc_vaapi requires scheduler assignment",
-            ErrorCode::MalformedWorkerResult,
+            ErrorCode::WorkerConfigInvalid,
         ),
         (
             FailureClass::MalformedMedia,

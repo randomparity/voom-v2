@@ -15,7 +15,7 @@ use super::{FfmpegError, VAAPI_HEVC_ENCODER};
 /// software encoder, which needs no device arguments at all.
 ///
 /// # Errors
-/// Returns `FfmpegError::OutputFactsMismatch` for an encoder with no descriptor,
+/// Returns `FfmpegError::RequestRejected` for an encoder with no descriptor,
 /// and for a software encoder this function has no flags for. Both are defensive:
 /// the handler's contract validation rejects unknown encoders first, and neither
 /// may silently pass through.
@@ -27,7 +27,7 @@ pub fn video_codec_args(
         return Ok(vec![OsString::from("-c:v"), OsString::from("copy")]);
     }
     let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
-        FfmpegError::OutputFactsMismatch(format!("unknown video encoder `{}`", profile.encoder))
+        FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
         VideoEncoderBackend::Nvidia => video_codec_args_nvenc(profile),
@@ -37,7 +37,7 @@ pub fn video_codec_args(
             "libx265" => video_codec_args_x265(profile),
             "libsvtav1" => video_codec_args_svtav1(profile),
             "libaom-av1" => video_codec_args_libaom(profile),
-            other => Err(FfmpegError::OutputFactsMismatch(format!(
+            other => Err(FfmpegError::RequestRejected(format!(
                 "unknown video encoder `{other}`"
             ))),
         },
@@ -163,7 +163,7 @@ fn video_codec_args_nvenc(profile: &TranscodeVideoProfile) -> Result<Vec<OsStrin
 /// hardware surface and is carried by the upload filter.
 fn video_codec_args_vaapi(profile: &TranscodeVideoProfile) -> Result<Vec<OsString>, FfmpegError> {
     if let Some(level) = &profile.codec_level {
-        return Err(FfmpegError::OutputFactsMismatch(format!(
+        return Err(FfmpegError::RequestRejected(format!(
             "encoder `{VAAPI_HEVC_ENCODER}` accepts no codec_level; got `{level}`"
         )));
     }
@@ -186,7 +186,7 @@ fn video_codec_args_videotoolbox(
     profile: &TranscodeVideoProfile,
 ) -> Result<Vec<OsString>, FfmpegError> {
     let bitrate_kbps = profile.bitrate_kbps.ok_or_else(|| {
-        FfmpegError::OutputFactsMismatch(format!(
+        FfmpegError::RequestRejected(format!(
             "encoder `{}` requires `bitrate_kbps`",
             profile.encoder
         ))
@@ -214,7 +214,7 @@ fn video_codec_args_videotoolbox(
 /// contract violation to report — never a value to substitute.
 fn required_preset(profile: &TranscodeVideoProfile) -> Result<OsString, FfmpegError> {
     let Some(preset) = &profile.preset else {
-        return Err(FfmpegError::OutputFactsMismatch(format!(
+        return Err(FfmpegError::RequestRejected(format!(
             "encoder `{}` requires `preset`",
             profile.encoder
         )));
@@ -228,7 +228,7 @@ fn required_quality(
     encoder: &str,
 ) -> Result<OsString, FfmpegError> {
     let Some(value) = value else {
-        return Err(FfmpegError::OutputFactsMismatch(format!(
+        return Err(FfmpegError::RequestRejected(format!(
             "encoder `{encoder}` requires `{field}`"
         )));
     };
@@ -250,7 +250,7 @@ fn append_pixel_format_arg(args: &mut Vec<OsString>, profile: &TranscodeVideoPro
 /// - `mp4` + `av1` → `-f mp4 -tag:v av01`
 ///
 /// # Errors
-/// Returns `FfmpegError::OutputFactsMismatch` for an mp4 container with a video
+/// Returns `FfmpegError::RequestRejected` for an mp4 container with a video
 /// codec that has no defined mp4 tag, or for any container other than mkv/mp4.
 /// `validate_request_contract` already gates the container to mkv/mp4, so an
 /// unsupported container here means an upstream contract was bypassed; we fail
@@ -264,7 +264,7 @@ pub fn container_args(container: &str, codec: &str) -> Result<Vec<OsString>, Ffm
                 "hevc" => "hvc1",
                 "av1" => "av01",
                 other => {
-                    return Err(FfmpegError::OutputFactsMismatch(format!(
+                    return Err(FfmpegError::RequestRejected(format!(
                         "unsupported mp4 video codec {other}"
                     )));
                 }
@@ -276,7 +276,7 @@ pub fn container_args(container: &str, codec: &str) -> Result<Vec<OsString>, Ffm
                 OsString::from(tag),
             ])
         }
-        other => Err(FfmpegError::OutputFactsMismatch(format!(
+        other => Err(FfmpegError::RequestRejected(format!(
             "unsupported transcode_video output container `{other}` (mkv or mp4)"
         ))),
     }
