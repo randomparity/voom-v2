@@ -40,8 +40,10 @@ policy and settings that made it.
   what exists.
 - Statements that lead to one remux share its outcome, reason and settings, also a statement that
   the file already met.
-- A phase that VOOM refuses to run as planned still has its decisions. If the planner itself fails,
-  there are none, and the reason is only in the output of the command that started the run.
+- A phase that VOOM refuses to run as planned still has its decisions. They say `run` although
+  nothing ran. If the planner itself fails, there are none. In both cases the reason is in the output
+  of the command that started the run, and the job's `job.failed` event holds the reason of its first
+  failure.
 - A remux drops other container tags of the source, such as a comment, as it did before.
 - The workers can tag MP4 files, but the control plane currently asks only for Matroska video files.
 - The same conversion made by two jobs gives files with different bytes, because the record differs.
