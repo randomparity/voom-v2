@@ -94,6 +94,9 @@ async fn tls_request(
     let mut stream = TlsConnector::from(client).connect(name, tcp).await?;
     let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     stream.write_all(request).await?;
+    // `write_all` can return with the last records still in the TLS buffer, and reading
+    // does not send them; the server would then wait for the rest of the request.
+    stream.flush().await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;
     Ok((response, alpn))
@@ -357,7 +360,11 @@ async fn chunked_oversized_execution_json_uses_exact_413_envelope() -> TestResul
     request.extend_from_slice(b"\r\n0\r\n\r\n");
 
     let (response, _) = tls_request(server.local_addr(), client, &request).await?;
-    assert!(response.starts_with(b"HTTP/1.1 413 Payload Too Large\r\n"));
+    assert!(
+        response.starts_with(b"HTTP/1.1 413 Payload Too Large\r\n"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(http_response_body(&response)?)?,
         json!({

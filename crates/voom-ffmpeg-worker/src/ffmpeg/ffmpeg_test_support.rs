@@ -117,22 +117,27 @@ pub(super) fn synthesize_audio_request(root: &Path) -> TranscodeAudioRequest {
 
 /// ffprobe stub for synthesis: a 5.1 source (index 1) plus the stereo companion
 /// (index 4) tagged with the new snapshot id, so the output probe resolves the
-/// appended downmixed stream.
+/// new downmixed stream.
 pub(super) fn ffprobe_synthesize_stub(dir: &Path) -> PathBuf {
     let source = serde_json::json!({"format":{"format_name":"matroska"},"streams":[
         {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,
          "tags":{"language":"eng","title":"Main"},"disposition":{"default":1,"forced":0,"comment":0}},
         {"index":4,"codec_type":"audio","codec_name":"aac","channels":2,
-         "tags":{"language":"jpn"},"disposition":{"default":0}}
+         "tags":{"language":"jpn"},"disposition":{"default":0}},
+        {"index":5,"codec_type":"subtitle","codec_name":"subrip"},
+        {"index":6,"codec_type":"attachment","codec_name":"ttf"}
     ]});
     let mut output = source.clone();
-    output["streams"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({
+    let streams = output["streams"].as_array_mut().unwrap();
+    streams[2]["index"] = serde_json::json!(6);
+    streams[3]["index"] = serde_json::json!(7);
+    streams.insert(
+        2,
+        serde_json::json!({
             "index":5,"codec_type":"audio","codec_name":"aac","channels":2,
             "tags":{"language":"eng","snapshot_stream_id":"synth-1"},"disposition":{"default":0}
-        }));
+        }),
+    );
     audio_probe_stub(dir, source, output)
 }
 
@@ -183,6 +188,9 @@ pub(super) fn audio_probe_stub(dir: &Path, mut source: Value, mut output: Value)
         let streams = probe["streams"].as_array_mut().unwrap();
         let mut packets = String::new();
         for stream in streams {
+            if stream["codec_type"] != "audio" {
+                continue;
+            }
             stream["time_base"] = serde_json::json!("1/1000");
             writeln!(
                 packets,

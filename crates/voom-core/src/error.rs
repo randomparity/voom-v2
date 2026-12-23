@@ -90,6 +90,7 @@ pub enum ErrorCode {
     /// A stored ticket payload the control plane cannot decode. Permanent —
     /// retrying the same row cannot succeed.
     MalformedTicketPayload,
+    WorkerConfigInvalid,
     /// A user/operator cancelled the work in progress.
     UserCancellation,
     /// An operator approval is required before progress can continue.
@@ -155,6 +156,7 @@ impl ErrorCode {
         Self::MalformedWorkerResult,
         Self::MalformedMedia,
         Self::MalformedTicketPayload,
+        Self::WorkerConfigInvalid,
         Self::UserCancellation,
         Self::ApprovalRequired,
         Self::PriorityPolicyConflict,
@@ -204,6 +206,7 @@ impl ErrorCode {
             Self::MalformedWorkerResult => "MALFORMED_WORKER_RESULT",
             Self::MalformedMedia => "MALFORMED_MEDIA",
             Self::MalformedTicketPayload => "MALFORMED_TICKET_PAYLOAD",
+            Self::WorkerConfigInvalid => "WORKER_CONFIG_INVALID",
             Self::UserCancellation => "USER_CANCELLATION",
             Self::ApprovalRequired => "APPROVAL_REQUIRED",
             Self::PriorityPolicyConflict => "PRIORITY_POLICY_CONFLICT",
@@ -307,6 +310,9 @@ pub enum VoomError {
     MalformedMedia(String),
     #[error("malformed ticket payload: {0}")]
     MalformedTicketPayload(String),
+
+    #[error("worker config invalid: {0}")]
+    WorkerConfigInvalid(String),
     #[error("user cancellation: {0}")]
     UserCancellation(String),
     #[error("approval required: {0}")]
@@ -388,6 +394,7 @@ impl VoomError {
             Self::MalformedWorkerResult(_) => ErrorCode::MalformedWorkerResult,
             Self::MalformedMedia(_) => ErrorCode::MalformedMedia,
             Self::MalformedTicketPayload(_) => ErrorCode::MalformedTicketPayload,
+            Self::WorkerConfigInvalid(_) => ErrorCode::WorkerConfigInvalid,
             Self::UserCancellation(_) => ErrorCode::UserCancellation,
             Self::ApprovalRequired(_) => ErrorCode::ApprovalRequired,
             Self::PriorityPolicyConflict(_) => ErrorCode::PriorityPolicyConflict,

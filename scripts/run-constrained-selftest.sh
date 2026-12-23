@@ -245,6 +245,15 @@ load_case() {
 load_case 'load loops are reaped after success' 0 true
 load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
 
+# In POSIX mode a second `wait` for a finished job fails with 127.
+printf '%s\n' ". $(printf %q "$fixtures/load-environment")" 'set -o posix' \
+	> "$fixtures/posix-environment" || exit 1
+: > "$fixtures/pids" || exit 1
+BASH_ENV="$fixtures/posix-environment" MOCK_PIDS="$fixtures/pids" \
+	bounded "$script" --cpus 0 --load 1 -- "$fixtures/await-loops" 1 sh -c 'exit 7' >/dev/null 2>&1
+status=$?
+[ "$status" -eq 7 ] || fail "POSIX mode: expected exit 7, got $status"
+
 # The command keeps its stdin when the script stays resident.
 : > "$fixtures/pids" || exit 1
 got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
@@ -257,10 +266,11 @@ got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pi
 # control keeps the background launch from inheriting an ignored SIGINT, which
 # the script could not trap.
 signal_case() {
-	local signal=$1 want_status=$2 pid status tries=0
+	local signal=$1 want_status=$2 environment=${3:-load-environment} pid status tries=0
 	: > "$fixtures/pids" || exit 1
 	set -m
-	env BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
+	env BASH_ENV="$fixtures/$environment" MOCK_PIDS="$fixtures/pids" \
+		FIXTURE_LOAD_ENVIRONMENT="$fixtures/load-environment" \
 		"$script" --cpus 0-1 --load 1 -- sleep 30 >/dev/null 2>&1 &
 	pid=$!
 	set +m
@@ -285,6 +295,20 @@ signal_case TERM 143
 signal_case INT 143
 signal_case HUP 143
 signal_case QUIT 143
+
+# The command may be gone before the script checks for it. Holding the trap
+# until the forwarded TERM has ended the command forces that order, in which the
+# script once returned the interrupted `wait` status (HUP: 129) instead.
+cat > "$fixtures/slow-trap-environment" <<'MOCKS' || exit 1
+. "$FIXTURE_LOAD_ENVIRONMENT"
+kill() {
+	builtin kill "$@" || return
+	[ "$1" != -TERM ] || while builtin kill -0 "$2" 2>/dev/null; do sleep 0.1; done
+}
+MOCKS
+signal_case INT 143 slow-trap-environment
+signal_case HUP 143 slow-trap-environment
+signal_case QUIT 143 slow-trap-environment
 
 # A signal after the loops start but before the forwarding trap exists must
 # still reap them. Without the early trap the outcome depends on the bash

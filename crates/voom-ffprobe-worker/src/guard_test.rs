@@ -17,21 +17,39 @@ const FIXTURE_JSON: &str = include_str!("../fixtures/ffprobe/basic-mp4.json");
 const FOREIGN_HASH: &str =
     "blake3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
-/// Reuse-listed directories this host offers: tmpfs always, and the pinned
-/// test root when it is btrfs (developer hosts). A test root outside the list
-/// takes the fallback assertions in `handler_test.rs` instead.
-fn reuse_dirs() -> Vec<tempfile::TempDir> {
+/// Keep each test inode with its directory since ext4 eligibility is per inode.
+fn reuse_files() -> Vec<(tempfile::TempDir, PathBuf)> {
     let tmpfs = tempfile::tempdir_in("/dev/shm").unwrap();
+    let media = write_media(tmpfs.path());
     assert!(
-        on_reuse_listed_filesystem(std::fs::File::open(tmpfs.path()).unwrap()),
+        on_reuse_listed_filesystem(std::fs::File::open(&media).unwrap()),
         "gate G4 needs /dev/shm on tmpfs"
     );
-    let mut dirs = vec![tmpfs];
+    let mut files = vec![(tmpfs, media)];
     let test_root = tempfile::tempdir().unwrap();
-    if on_reuse_listed_filesystem(std::fs::File::open(test_root.path()).unwrap()) {
-        dirs.push(test_root);
+    let media = write_media(test_root.path());
+    if on_reuse_listed_filesystem(std::fs::File::open(&media).unwrap()) {
+        files.push((test_root, media));
     }
-    dirs
+    files
+}
+
+/// The kernel's answer, not this module's: hosted Linux runs on ext4, which
+/// maps new files with extents, and btrfs answers without the extent flag.
+#[test]
+fn extent_flag_comes_from_the_kernel() {
+    use std::os::fd::AsFd;
+    let root = tempfile::tempdir().unwrap();
+    let file = std::fs::File::open(write_media(root.path())).unwrap();
+    let flags = inode_flags(file.as_fd());
+    match rustix::fs::fstatfs(&file).unwrap().f_type {
+        libc::EXT4_SUPER_MAGIC => {
+            assert_ne!(flags.unwrap() & FS_EXTENT_FL, 0);
+            assert!(on_reuse_listed_filesystem(&file));
+        }
+        libc::BTRFS_SUPER_MAGIC => assert_eq!(flags.unwrap() & FS_EXTENT_FL, 0),
+        _ => assert_eq!(flags.unwrap_or(0) & FS_EXTENT_FL, 0),
+    }
 }
 
 /// A fake ffprobe that runs `before_output` against the probed path (its last
@@ -113,18 +131,43 @@ fn assert_guard_failure(
 }
 
 #[test]
-fn reuse_list_is_btrfs_and_tmpfs_only() {
-    assert!(reuse_listed(0x9123_683E), "btrfs");
-    assert!(reuse_listed(0x0102_1994), "tmpfs");
-    for unlisted in [0xEF53, 0x6969, 0xFE53_4D42, 0xFF53_4D42, 0x6573_5546, 0] {
-        assert!(!reuse_listed(unlisted), "{unlisted:#x}");
+fn reuse_list_requires_positive_native_identity() {
+    // All magic other than the ext family must be decided without querying flags.
+    for (magic, expected) in [
+        (0x9123_683E, true),  // btrfs
+        (0x0102_1994, true),  // tmpfs
+        (0x5846_5342, true),  // XFS
+        (0x6969, false),      // NFS
+        (0xFE53_4D42, false), // SMB2
+        (0xFF53_4D42, false), // CIFS
+        (0x6573_5546, false), // FUSE
+        (0x794C_7630, false), // overlayfs
+        (0, false),
+    ] {
+        let mut queried = false;
+        let eligible = reuse_listed(magic, || {
+            queried = true;
+            Some(0x0008_0000)
+        });
+        assert_eq!(eligible, expected, "filesystem magic {magic:#x}");
+        assert!(!queried, "unexpected inode query on {magic:#x}");
+    }
+
+    // Shared ext magic: ext2 and ext3 flags lack the ext4-only extent bit.
+    for (flags, expected) in [
+        (Some(0x0008_0000), true),
+        (Some(0x0008_0040), true),
+        (Some(0), false),
+        (Some(0x0000_4000), false),
+        (None, false),
+    ] {
+        assert_eq!(reuse_listed(0xEF53, || flags), expected, "{flags:?}");
     }
 }
 
 #[tokio::test]
 async fn guarded_probe_reuses_hash_without_reading_bytes() {
-    for dir in reuse_dirs() {
-        let media = write_media(dir.path());
+    for (dir, media) in reuse_files() {
         let config = fake_ffprobe(dir.path(), ":");
         let request = guarded_request(&media, FOREIGN_HASH);
 
@@ -142,8 +185,7 @@ async fn guarded_probe_reuses_hash_without_reading_bytes() {
 // G4(a): a same-size edit between hash and probe with mtime restored.
 #[tokio::test]
 async fn guard_detects_restored_mtime_edit_before_probe() {
-    for dir in reuse_dirs() {
-        let media = write_media(dir.path());
+    for (dir, media) in reuse_files() {
         let config = fake_ffprobe(dir.path(), ":");
         let request = guarded_request(&media, FOREIGN_HASH);
 
@@ -160,8 +202,7 @@ async fn guard_detects_restored_mtime_edit_before_probe() {
 // G4(a) during ffprobe: the edit lands after the pre check passed.
 #[tokio::test]
 async fn guard_detects_restored_mtime_edit_during_probe() {
-    for dir in reuse_dirs() {
-        let media = write_media(dir.path());
+    for (dir, media) in reuse_files() {
         let reference = dir.path().join("mtime-reference");
         std::fs::write(&reference, b"").unwrap();
         std::fs::File::options()
@@ -197,8 +238,7 @@ async fn guard_detects_restored_mtime_edit_during_probe() {
 // G4(c): an ordinary write that moves mtime.
 #[tokio::test]
 async fn guard_detects_mtime_moving_write() {
-    for dir in reuse_dirs() {
-        let media = write_media(dir.path());
+    for (dir, media) in reuse_files() {
         let config = fake_ffprobe(dir.path(), ":");
         let request = guarded_request(&media, FOREIGN_HASH);
 
@@ -216,8 +256,7 @@ async fn guard_detects_mtime_moving_write() {
 // A different file renamed over the path keeps nothing but the path.
 #[tokio::test]
 async fn guard_detects_a_file_renamed_over_the_path() {
-    for dir in reuse_dirs() {
-        let media = write_media(dir.path());
+    for (dir, media) in reuse_files() {
         let config = fake_ffprobe(dir.path(), ":");
         let request = guarded_request(&media, FOREIGN_HASH);
         let replacement = dir.path().join("replacement.mkv");
@@ -234,8 +273,7 @@ async fn guard_detects_a_file_renamed_over_the_path() {
 
 #[tokio::test]
 async fn guarded_probe_refuses_a_symlink() {
-    for dir in reuse_dirs() {
-        let media = write_media(dir.path());
+    for (dir, media) in reuse_files() {
         let link = dir.path().join("link.mkv");
         std::os::unix::fs::symlink(&media, &link).unwrap();
         let config = fake_ffprobe(dir.path(), ":");

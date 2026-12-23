@@ -683,6 +683,8 @@ fn main() {
                 env.insert(name.to_owned(), value.to_owned());
             }
         }
+        // Present only in coverage runs.
+        env.remove("LLVM_PROFILE_FILE");
         ChildRecord {
             argv,
             env,
@@ -799,8 +801,10 @@ sys.stdout.flush()
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(bytes) = std::fs::read(&self.record_path)
-                && let Ok(record) = serde_json::from_slice(&bytes)
+                && let Ok(mut record) = serde_json::from_slice::<ChildRecord>(&bytes)
             {
+                // Present only in coverage runs.
+                record.env.remove("LLVM_PROFILE_FILE");
                 return record;
             }
             assert!(

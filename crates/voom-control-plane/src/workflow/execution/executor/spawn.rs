@@ -110,6 +110,7 @@ impl WorkflowExecutor {
         identity: DispatchIdentity,
     ) {
         increment_reservation(&mut state.reservations, identity.worker_id);
+        state.attempt_counted.remove(&identity.ticket_id);
         state.summary.dispatch_count += 1;
         state
             .summary
@@ -440,8 +441,18 @@ impl WorkflowExecutor {
         }
 
         let mut settled_any = false;
+        // A dispatch task records its ticket's end before the run loop joins it. The
+        // join counts that ticket, unless the run is over and will not join again.
+        let awaiting_join: HashSet<TicketId> = match mode {
+            SettlementMode::Expand => state
+                .active_identities
+                .values()
+                .map(|identity| identity.ticket_id)
+                .collect(),
+            SettlementMode::CountOnly => HashSet::new(),
+        };
         for ticket_id in candidate_ids {
-            if state.node_local_settled.contains(&ticket_id) {
+            if state.node_local_settled.contains(&ticket_id) || awaiting_join.contains(&ticket_id) {
                 continue;
             }
             let Some(ticket) = self.control_plane.tickets().get(ticket_id).await? else {
@@ -458,9 +469,12 @@ impl WorkflowExecutor {
             };
             state.node_local_settled.insert(ticket_id);
             settled_any = true;
+            let counted = state.attempt_counted.contains(&ticket_id);
             match ticket.state {
                 TicketState::Succeeded => {
-                    state.summary.record_success(operation);
+                    if !counted {
+                        state.summary.record_success(operation);
+                    }
                     if mode == SettlementMode::Expand {
                         self.expand_successful_ticket(
                             invocation.plan,
@@ -476,7 +490,9 @@ impl WorkflowExecutor {
                         &format!("node-locally dispatched {operation:?} ticket {ticket_id} failed"),
                         self.recorded_ticket_failure(ticket_id).await?,
                     );
-                    state.summary.record_failure(operation, class);
+                    if !counted {
+                        state.summary.record_failure(operation, class);
+                    }
                     record_terminal_dispatch_failure(state, source, invocation.failure_mode, false);
                 }
                 TicketState::Pending | TicketState::Ready | TicketState::Leased => {}
@@ -546,6 +562,7 @@ impl WorkflowExecutor {
         }
         match outcome.terminal {
             DispatchTerminal::Success => {
+                state.node_local_settled.insert(identity.ticket_id);
                 state.summary.record_success(identity.operation);
                 if let Err(source) = self
                     .expand_successful_ticket(
@@ -619,6 +636,7 @@ impl WorkflowExecutor {
                 state
                     .summary
                     .record_failure(identity.operation, fallback_class);
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
@@ -627,18 +645,22 @@ impl WorkflowExecutor {
         let ticket = match self.control_plane.tickets().get(identity.ticket_id).await {
             Ok(ticket) => ticket,
             Err(error) => {
+                super::log_dropped_failure(&error, &source);
                 state.record_fatal_error(error);
                 return;
             }
         };
         let Some(ticket) = ticket else {
-            state.record_fatal_error(VoomError::NotFound(format!(
+            let error = VoomError::NotFound(format!(
                 "ticket {} vanished after dispatch failure",
                 identity.ticket_id
-            )));
+            ));
+            super::log_dropped_failure(&error, &source);
+            state.record_fatal_error(error);
             return;
         };
         if ticket.state == TicketState::Failed {
+            state.node_local_settled.insert(identity.ticket_id);
             record_terminal_dispatch_failure(
                 state,
                 source,
@@ -933,7 +955,7 @@ fn node_local_dispatch_outcome(
     Some(SpawnOutcome::NodeLocalDispatched)
 }
 
-fn record_terminal_dispatch_failure(
+pub(super) fn record_terminal_dispatch_failure(
     state: &mut RunLoopState,
     source: VoomError,
     failure_mode: RunFailureMode,
@@ -941,8 +963,8 @@ fn record_terminal_dispatch_failure(
 ) {
     if lifecycle_fatal || failure_mode == RunFailureMode::AbortJob {
         state.record_fatal_error(source);
-    } else if state.isolated_error.is_none() {
-        state.isolated_error = Some(source);
+    } else {
+        state.record_isolated_error(source);
     }
 }
 

@@ -99,6 +99,7 @@ pub fn voom_error_hint(err: &VoomError) -> Option<String> {
         | ErrorCode::MalformedWorkerResult
         | ErrorCode::MalformedMedia
         | ErrorCode::MalformedTicketPayload
+        | ErrorCode::WorkerConfigInvalid
         | ErrorCode::UserCancellation
         | ErrorCode::ApprovalRequired
         | ErrorCode::PriorityPolicyConflict

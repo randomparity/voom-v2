@@ -227,11 +227,16 @@ struct RunLoopState {
     /// remote completion. The executor owns no lease for these; it polls their
     /// durable states and runs expansion/failure handling as they settle.
     node_local_outstanding: HashMap<TicketId, OperationKind>,
-    /// Media tickets whose settlement has already been folded into the run.
+    /// Tickets already folded into the run, whether settled here or dispatched by
+    /// this executor, so a later pass does not count them again.
     /// Settlement is driven off durable state, not just the outstanding map:
     /// an agent can complete a ticket between observation windows — before it
     /// was ever seen `ready` — and its expansion children must still run.
     node_local_settled: HashSet<TicketId>,
+    /// Tickets whose latest dispatch by this executor has been joined and counted.
+    /// Such a ticket may still end later, when a lease the dispatch left open
+    /// expires; settlement then records that end without counting it again.
+    attempt_counted: HashSet<TicketId>,
 }
 
 struct RunInvocation<'a> {
@@ -293,6 +298,7 @@ impl RunLoopState {
             accelerator_history: HashMap::new(),
             node_local_outstanding: HashMap::new(),
             node_local_settled: HashSet::new(),
+            attempt_counted: HashSet::new(),
         }
     }
 
@@ -304,18 +310,43 @@ impl RunLoopState {
         self.active.len() < max_in_flight
     }
 
+    /// Keep the first fatal error: it is normally the cause of the ones after it.
     fn record_fatal_error(&mut self, source: VoomError) {
-        self.fatal_error = Some(source);
+        let first = self.first_fatal_error(source);
+        self.fatal_error = Some(first);
+    }
+
+    /// Take the fatal error already recorded, or `source` when there is none.
+    fn first_fatal_error(&mut self, source: VoomError) -> VoomError {
+        match self.take_fatal_error() {
+            Some(first) => {
+                log_dropped_failure(&first, &source);
+                first
+            }
+            None => source,
+        }
     }
 
     fn record_ticket_failure(&mut self, mode: RunFailureMode, source: VoomError) {
         match mode {
             RunFailureMode::AbortJob => self.record_fatal_error(source),
-            RunFailureMode::ContinueIndependent => {
-                if self.isolated_error.is_none() {
-                    self.isolated_error = Some(source);
-                }
-            }
+            RunFailureMode::ContinueIndependent => self.record_isolated_error(source),
+        }
+    }
+
+    /// Keep the first isolated ticket failure, as for fatal errors.
+    fn record_isolated_error(&mut self, source: VoomError) {
+        match &self.isolated_error {
+            Some(first) => log_dropped_failure(first, &source),
+            None => self.isolated_error = Some(source),
+        }
+    }
+
+    /// Log failures still recorded when the run reports `reported` instead.
+    fn log_leftover_failures(&mut self, reported: &VoomError) {
+        let leftovers = [self.take_fatal_error(), self.take_isolated_error()];
+        for dropped in leftovers.iter().flatten() {
+            log_dropped_failure(reported, dropped);
         }
     }
 
@@ -400,6 +431,7 @@ impl RunLoopState {
         source: VoomError,
         started: Instant,
     ) -> WorkflowRunError {
+        let source = self.first_fatal_error(source);
         let transition_error = control
             .fail_job(job_id, source.to_string(), control.clock().now())
             .await
@@ -454,7 +486,14 @@ impl RunLoopState {
             ..*invocation
         };
         self.drain_active(executor, &drain_invocation).await;
-        let source = self.take_fatal_error().unwrap_or(source);
+        // A failure of the drain itself outranks the ticket failure that started it.
+        let source = match self.take_fatal_error() {
+            Some(drain_error) => {
+                log_dropped_failure(&drain_error, &source);
+                drain_error
+            }
+            None => source,
+        };
         self.fail_job(&executor.control_plane, invocation.job_id, source, started)
             .await
     }
@@ -531,6 +570,7 @@ impl RunLoopState {
             return;
         };
         spawn::decrement_reservation(&mut self.reservations, identity.worker_id);
+        self.attempt_counted.insert(identity.ticket_id);
         executor
             .process_joined_dispatch(
                 joined.map(|(_, outcome)| outcome),
@@ -540,6 +580,19 @@ impl RunLoopState {
             )
             .await;
     }
+}
+
+/// Keep the first failure in `slot` and log `source` when it is not the first.
+pub(in crate::workflow) fn keep_first_failure(slot: &mut Option<VoomError>, source: VoomError) {
+    match slot {
+        Some(first) => log_dropped_failure(first, &source),
+        None => *slot = Some(source),
+    }
+}
+
+/// A run reports one error; the others stay visible in the log.
+fn log_dropped_failure(kept: &VoomError, dropped: &VoomError) {
+    tracing::warn!(%kept, %dropped, "workflow run dropped a failure in favour of another");
 }
 
 fn joined_task_id(joined: &Result<(Id, DispatchOutcome), tokio::task::JoinError>) -> Id {
@@ -1272,20 +1325,20 @@ impl WorkflowExecutor {
         invocation: &RunInvocation<'_>,
         mut error: WorkflowRunError,
     ) -> WorkflowRunError {
-        if !state.dispatch_started {
-            return error;
-        }
-        match self
-            .settle_node_local_completions(state, invocation, SettlementMode::CountOnly)
-            .await
-        {
-            Ok(_) => error.summary = state.summary.clone(),
-            Err(settle_error) => {
-                error.source =
-                    settlement_failure_source(invocation.job_id, error.source, &settle_error);
-                error.disposition = WorkflowFailureDisposition::Fatal;
+        if state.dispatch_started {
+            match self
+                .settle_node_local_completions(state, invocation, SettlementMode::CountOnly)
+                .await
+            {
+                Ok(_) => error.summary = state.summary.clone(),
+                Err(settle_error) => {
+                    error.source =
+                        settlement_failure_source(invocation.job_id, error.source, &settle_error);
+                    error.disposition = WorkflowFailureDisposition::Fatal;
+                }
             }
         }
+        state.log_leftover_failures(&error.source);
         error
     }
 

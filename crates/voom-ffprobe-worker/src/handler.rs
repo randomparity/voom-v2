@@ -55,8 +55,7 @@ async fn probe_file(
     request: &ProbeFileRequest,
     config: &FfprobeConfig,
 ) -> Result<ProbeFileResult, FfprobeError> {
-    // ADR 0120: a guarded scan probe on btrfs or tmpfs reuses the owner hash;
-    // everywhere else, and on other platforms, the hash is recomputed below.
+    // ADRs 0120 and 0145 admit only positively identified native files.
     #[cfg(target_os = "linux")]
     if let Some(guard) = &request.guard
         && let Some(result) = Box::pin(crate::guard::probe_reused(request, guard, config)).await?

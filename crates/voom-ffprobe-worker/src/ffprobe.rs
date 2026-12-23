@@ -151,18 +151,14 @@ impl FfprobeError {
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
             Self::ExternalSystemUnavailable { .. } => FailureClass::ExternalSystemUnavailable,
             Self::MalformedMedia { .. } => FailureClass::MalformedMedia,
-            Self::ConfigInvalid { .. } | Self::MalformedWorkerResult { .. } => {
-                FailureClass::MalformedWorkerResult
-            }
+            Self::ConfigInvalid { .. } => FailureClass::WorkerConfigInvalid,
+            Self::MalformedWorkerResult { .. } => FailureClass::MalformedWorkerResult,
         }
     }
 
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
-        match self {
-            Self::ConfigInvalid { .. } => ErrorCode::ConfigInvalid,
-            _ => self.failure_class().into_error_code(),
-        }
+        self.failure_class().into_error_code()
     }
 
     #[must_use]

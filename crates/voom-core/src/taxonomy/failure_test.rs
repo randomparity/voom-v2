@@ -5,7 +5,7 @@ fn all_contains_every_failure_class_once() {
     use std::collections::HashSet;
 
     let all = FailureClass::ALL;
-    assert_eq!(all.len(), 24);
+    assert_eq!(all.len(), 25);
     let unique = all.iter().copied().collect::<HashSet<_>>();
     assert_eq!(unique.len(), all.len());
     assert!(unique.contains(&FailureClass::WorkerTimeout));
@@ -24,6 +24,7 @@ fn all_contains_every_failure_class_once() {
     assert!(unique.contains(&FailureClass::MalformedWorkerResult));
     assert!(unique.contains(&FailureClass::MalformedMedia));
     assert!(unique.contains(&FailureClass::MalformedTicketPayload));
+    assert!(unique.contains(&FailureClass::WorkerConfigInvalid));
     assert!(unique.contains(&FailureClass::UserCancellation));
     assert!(unique.contains(&FailureClass::StaleIdentityEvidence));
     assert!(unique.contains(&FailureClass::ClosureResolutionIncomplete));
@@ -254,5 +255,26 @@ fn malformed_ticket_payload_is_non_retriable_and_round_trips() {
     assert_eq!(
         crate::VoomError::MalformedTicketPayload("x".into()).error_code(),
         ErrorCode::MalformedTicketPayload
+    );
+}
+
+/// A worker that cannot run as set up or asked is not a corrupt result (#1189).
+#[test]
+fn worker_config_invalid_is_non_retriable_and_round_trips() {
+    let class = FailureClass::WorkerConfigInvalid;
+    assert_eq!(
+        FailureClass::from_wire_str("worker_config_invalid"),
+        Some(class)
+    );
+    assert_eq!(class.retry_class(), FailureRetryClass::NonRetriable);
+    assert_eq!(class.into_error_code().as_str(), "WORKER_CONFIG_INVALID");
+    assert_eq!(
+        FailureClass::from_error_code(ErrorCode::WorkerConfigInvalid),
+        Some(class)
+    );
+    assert_eq!(
+        FailureClass::from_error_code(ErrorCode::ConfigInvalid),
+        None,
+        "a control-plane configuration error is not a worker failure"
     );
 }
