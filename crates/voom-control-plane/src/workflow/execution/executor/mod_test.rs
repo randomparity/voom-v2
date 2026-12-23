@@ -5870,3 +5870,179 @@ async fn ticket_that_ended_before_its_join_is_left_to_the_join() {
         1
     );
 }
+
+/// A dispatch can fail and leave its lease open, so the ticket ends only when the
+/// lease expires. That end must still abort the job, and count once (#1174).
+#[tokio::test]
+async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture
+        .register_worker(
+            "verify-worker",
+            OperationKind::VerifyArtifact,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+    let job_id = fixture.open_workflow_job().await;
+    let payload = WorkflowTicketPayload::new_for_test(
+        &format!("workflow-{}-verify-once", job_id.0),
+        "verify-plan",
+        "verify-0",
+        "root",
+        OperationKind::VerifyArtifact,
+        // An unknown file version makes the dispatch return before it ends the lease.
+        json!({"operation": "verify_artifact", "source_file_version_id": 999_999}),
+    );
+    let ticket = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: Some(job_id),
+            kind: workflow_ticket_op(OperationKind::VerifyArtifact),
+            priority: 0,
+            payload: payload.to_ticket_payload().unwrap(),
+            max_attempts: 1,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(ticket.id, T0)
+        .await
+        .unwrap();
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.timing.lease_ttl = Duration::from_secs(1);
+    options.queue.capacity_retry_interval = Duration::from_millis(5);
+    let clock = fixture.clock.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            clock.advance(time::Duration::seconds(1));
+        }
+    });
+
+    let error = run_invocation(
+        &fixture,
+        options,
+        job_id,
+        "verify-once",
+        independent_hash_plan(0),
+        super::RunFailureMode::AbortJob,
+    )
+    .await
+    .unwrap_err();
+    ticker.abort();
+
+    assert!(
+        error.source.to_string().contains("lease expired"),
+        "{}",
+        error.source
+    );
+    let verify = &error.summary.per_operation[&OperationKind::VerifyArtifact];
+    assert_eq!(verify.dispatch_count, 1);
+    assert_eq!(verify.failure_count, 1);
+}
+
+/// The end of a ticket is recorded even when its last attempt was already counted (#1174).
+#[tokio::test]
+async fn settlement_records_a_counted_ticket_without_counting_it_again() {
+    let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+    fail_owner_ticket(
+        &mut fixture,
+        ticket_id,
+        "ended",
+        FailureClass::MalformedMedia,
+    )
+    .await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    for (counted, failures) in [(true, 0), (false, 1)] {
+        let mut state = RunLoopState::new(job_id, Duration::ZERO);
+        if counted {
+            state.attempt_counted.insert(ticket_id);
+        }
+        let settled = executor
+            .settle_node_local_completions(
+                &mut state,
+                &invocation,
+                super::spawn::SettlementMode::CountOnly,
+            )
+            .await
+            .unwrap();
+        assert!(settled);
+        assert!(state.has_fatal_error());
+        let recorded = state
+            .summary
+            .per_operation
+            .get(&OperationKind::TranscodeVideo)
+            .map_or(0, |operation| operation.failure_count);
+        assert_eq!(recorded, failures);
+    }
+}
+
+/// A retry is a new attempt, so its result must be counted again (#1174).
+#[tokio::test]
+async fn dispatching_a_counted_ticket_again_makes_its_next_result_count() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture
+        .register_worker(
+            "hash-worker",
+            OperationKind::HashFile,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let payload = WorkflowTicketPayload::new_for_test(
+        &workflow_id,
+        "hash-plan",
+        "hash-0",
+        "root",
+        OperationKind::HashFile,
+        json!({"operation": "hash_file"}),
+    );
+    let ticket = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: Some(job_id),
+            kind: workflow_ticket_op(OperationKind::HashFile),
+            priority: 0,
+            payload: payload.to_ticket_payload().unwrap(),
+            max_attempts: 2,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    let ticket_id = ticket.id;
+    let ticket = fixture
+        .cp
+        .mark_ready_if_unblocked(ticket_id, T0)
+        .await
+        .unwrap()
+        .remove(0);
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.attempt_counted.insert(ticket_id);
+
+    let outcome = executor
+        .try_spawn_dispatch(&mut state, &invocation, ticket, &mut None)
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, SpawnOutcome::Spawned(_)));
+    assert!(!state.attempt_counted.contains(&ticket_id));
+}

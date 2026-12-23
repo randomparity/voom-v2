@@ -111,6 +111,7 @@ impl WorkflowExecutor {
         identity: DispatchIdentity,
     ) {
         increment_reservation(&mut state.reservations, identity.worker_id);
+        state.attempt_counted.remove(&identity.ticket_id);
         state.summary.dispatch_count += 1;
         state
             .summary
@@ -469,9 +470,12 @@ impl WorkflowExecutor {
             };
             state.node_local_settled.insert(ticket_id);
             settled_any = true;
+            let counted = state.attempt_counted.contains(&ticket_id);
             match ticket.state {
                 TicketState::Succeeded => {
-                    state.summary.record_success(operation);
+                    if !counted {
+                        state.summary.record_success(operation);
+                    }
                     if mode == SettlementMode::Expand {
                         self.expand_successful_ticket(
                             invocation.plan,
@@ -488,7 +492,9 @@ impl WorkflowExecutor {
                         ticket_id,
                         self.recorded_ticket_failure(ticket_id).await?,
                     );
-                    state.summary.record_failure(operation, class);
+                    if !counted {
+                        state.summary.record_failure(operation, class);
+                    }
                     record_terminal_dispatch_failure(state, source, invocation.failure_mode, false);
                 }
                 TicketState::Pending | TicketState::Ready | TicketState::Leased => {}
@@ -558,6 +564,7 @@ impl WorkflowExecutor {
         }
         match outcome.terminal {
             DispatchTerminal::Success => {
+                state.node_local_settled.insert(identity.ticket_id);
                 state.summary.record_success(identity.operation);
                 if let Err(source) = self
                     .expand_successful_ticket(
@@ -651,6 +658,7 @@ impl WorkflowExecutor {
             return;
         };
         if ticket.state == TicketState::Failed {
+            state.node_local_settled.insert(identity.ticket_id);
             record_terminal_dispatch_failure(
                 state,
                 source,
