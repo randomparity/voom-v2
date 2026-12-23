@@ -309,7 +309,7 @@ fn binding_result<E: From<VoomError>>(
 /// verify tickets, which stay bundled until #528/#424 retargets them.
 pub(crate) async fn policy_envelope(
     cp: &ControlPlane,
-    branch_id: &str,
+    output_dir: &str,
     operation: OperationKind,
     source: &PolicyFileSource,
     operation_payload: &Value,
@@ -353,7 +353,7 @@ pub(crate) async fn policy_envelope(
                 ))
             })?;
             binding_result(media_dispatch::render_media_dispatch_transcode_video(
-                branch_id,
+                output_dir,
                 &source_ref,
                 facts.video(),
                 required_destination(operation, destination)?,
@@ -370,7 +370,7 @@ pub(crate) async fn policy_envelope(
             )
             .map_err(|error| selection_error("remux", error))?;
             binding_result(media_dispatch::render_media_dispatch_remux(
-                branch_id,
+                output_dir,
                 &source_ref,
                 facts.remux(),
                 selection,
@@ -380,7 +380,7 @@ pub(crate) async fn policy_envelope(
         OperationKind::TranscodeAudio | OperationKind::ExtractAudio => {
             audio_envelope(
                 cp,
-                branch_id,
+                output_dir,
                 &source_ref,
                 source.file_version_id,
                 operation_payload,
@@ -443,7 +443,7 @@ pub(crate) struct ChildEnvelope {
 /// resolve — with the bundled adapters removed there is no fallback contract.
 async fn audio_envelope(
     cp: &ControlPlane,
-    branch_id: &str,
+    output_dir: &str,
     source_ref: &media_dispatch::MediaDispatchSource,
     file_version_id: FileVersionId,
     operation_payload: &Value,
@@ -482,7 +482,7 @@ async fn audio_envelope(
                 });
             }
             binding_result(media_dispatch::render_media_dispatch_extract_audio(
-                branch_id,
+                output_dir,
                 source_ref,
                 facts.audio(),
                 &extractions,
@@ -506,7 +506,7 @@ async fn audio_envelope(
                 target_channels: plan.target_channels,
             };
             binding_result(media_dispatch::render_media_dispatch_transcode_audio(
-                branch_id,
+                output_dir,
                 source_ref,
                 facts.audio(),
                 plan.selection.clone(),
@@ -564,12 +564,12 @@ pub(crate) fn observed_output_facts(ticket_result: &Value) -> Option<SourceFacts
 /// bundled backup path that used to absorb both cases is gone.
 pub(crate) async fn backup_child_envelope(
     cp: &ControlPlane,
-    branch_id: &str,
+    output_dir: &str,
     parent_rendered_payload: &Value,
 ) -> Result<Option<ChildEnvelope>, VoomError> {
     let (root, locator) = parent_envelope_output(parent_rendered_payload).ok_or_else(|| {
         VoomError::Config(format!(
-            "media dispatch envelope: parent of backup child {branch_id} recorded no staged \
+            "media dispatch envelope: parent of backup child {output_dir} recorded no staged \
              output"
         ))
     })?;
@@ -580,7 +580,7 @@ pub(crate) async fn backup_child_envelope(
     };
     Ok(
         binding_result(media_dispatch::render_media_dispatch_back_up_staged_output(
-            branch_id,
+            output_dir,
             &source,
             destination,
         ))?
@@ -635,6 +635,7 @@ pub(crate) fn verify_child_envelope(
 pub(crate) async fn expansion_envelope(
     cp: &ControlPlane,
     operation: OperationKind,
+    output_dir: &str,
     branch: &crate::workflow::plan::binding::BranchContext,
     rendered_payload: &Value,
     destination: Option<StorageRootId>,
@@ -684,7 +685,7 @@ pub(crate) async fn expansion_envelope(
                 ))
             })?;
             binding_result(media_dispatch::render_media_dispatch_transcode_video(
-                &branch.branch_id,
+                output_dir,
                 &source_ref,
                 facts.video(),
                 required_destination(operation, destination)?,
@@ -727,7 +728,7 @@ pub(crate) async fn expansion_envelope(
                 ))
             })?;
             binding_result(media_dispatch::render_media_dispatch_remux(
-                &branch.branch_id,
+                output_dir,
                 &source_ref,
                 facts.remux(),
                 selection,
