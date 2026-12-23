@@ -127,5 +127,5 @@ There is no code change. `classify_single_file_error` already maps
 ## Validation
 
 Focused tests prove Success 1–3 and the headroom pins
-([plan](../plans/2026-10-30-probe-frame-cap.md)). Success 4 is an out-of-tree corpus check
+([plan](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-10-30-probe-frame-cap.md)). Success 4 is an out-of-tree corpus check
 that runs under the corpus lock and leaves the corpus read-only. Guardrail: `just ci`.

@@ -1,6 +1,14 @@
 use super::*;
 use voom_core::ErrorCode;
 
+impl ControlPlane {
+    /// Raw pool for SQL fixtures in sibling test files.
+    #[must_use]
+    pub(crate) fn pool_for_test(&self) -> &sqlx::SqlitePool {
+        self.pool.as_raw()
+    }
+}
+
 fn fresh_url() -> (voom_test_support::TempDatabase, String) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let url = format!("sqlite://{}", tmp.path().display());
@@ -12,19 +20,19 @@ async fn open_exposes_seeded_video_profiles() {
     let (_keep, url) = fresh_url();
     voom_store::init(&url).await.unwrap();
     let cp = ControlPlane::open(&url).await.unwrap();
-    let profiles = cp.video_profiles.list().await.unwrap();
+    let profiles = cp.video_profiles().list().await.unwrap();
     assert_eq!(profiles.len(), 6);
     let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
     assert!(names.contains(&"default-hevc"));
 }
 
 #[tokio::test]
-async fn debug_includes_the_scan_session_repository() {
+async fn debug_shows_the_shared_pool() {
     let (_keep, url) = fresh_url();
     voom_store::init(&url).await.unwrap();
     let cp = ControlPlane::open(&url).await.unwrap();
 
-    assert!(format!("{cp:?}").contains("scan_sessions"));
+    assert!(format!("{cp:?}").contains("pool"));
 }
 
 #[tokio::test]

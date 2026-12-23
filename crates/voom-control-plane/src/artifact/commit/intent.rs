@@ -5,19 +5,17 @@
 //! mutation inside one transaction, and a stored replay outcome. Fence values
 //! travel only in the authorize outcome payload — never in events.
 
+use super::pipeline::{RecoveryRequiredCommit, mark_recovery_required_with_event_in_tx};
 use constant_time_eq::constant_time_eq;
 use secrecy::SecretString;
 use serde_json::Value as JsonValue;
-use sqlx::Sqlite;
-use voom_artifact::commit_pipeline::{
-    RecoveryRequiredCommit, mark_recovery_required_with_event_in_tx,
-};
 use voom_core::ids::{ArtifactCommitIntentId, ArtifactHandleId};
 use voom_core::{ErrorCode, FailureClass, NodeId, NodeIncarnationId, VoomError};
 use voom_events::Event;
 use voom_events::payload::{
     ArtifactCommitIntentAuthorizedPayload, ArtifactCommitReceiptReportedPayload,
 };
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
@@ -26,7 +24,9 @@ use voom_store::repo::media::artifact_commit_intents::{
     CommitExpectedFacts, CommitObservedFacts, CommitReceipt, MismatchedReceipt,
     OutcomeUnknownReceipt,
 };
-use voom_store::repo::media::artifacts::{ArtifactCommitFailure, ArtifactCommitRecord};
+use voom_store::repo::media::artifacts::{
+    ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
+};
 
 use crate::ControlPlane;
 use crate::artifact::commit::finalize;
@@ -37,7 +37,7 @@ use crate::cases::execution::remote_execution::{
     validate_remote_node_live,
 };
 use crate::cases::{append_event, commit_tx};
-use voom_store::tx::{begin_read_then_write, begin_serialized_read};
+use voom_store::tx::begin_read_then_write;
 
 /// Supplemental-receipt reason written by the current owner's re-observation
 /// when the target is absent with no temp sibling: positive evidence that
@@ -290,14 +290,16 @@ async fn begin_intent_case<'a>(
     identity: &CaseIdentity<'_>,
     now: time::OffsetDateTime,
 ) -> Result<CaseReservation<'a>, VoomError> {
-    let mut tx = begin_read_then_write(&cp.pool, "intent: begin_intent_case").await?;
+    let mut tx = cp
+        .begin_authenticated_remote_tx("intent: begin_intent_case", node_id, token)
+        .await?;
     let auth = cp
         .require_remote_incarnation_fence_in_tx(&mut tx, node_id, token, incarnation_id, None)
         .await?;
     validate_remote_node_live(&auth, node_id, now, false)?;
     let replay_key = incarnation_replay_key(incarnation_id, identity.idempotency_key);
     match cp
-        .remote_idempotency
+        .remote_idempotency()
         .reserve_or_replay_in_tx(
             &mut tx,
             RemoteIdempotencyInput {
@@ -331,11 +333,11 @@ struct CaseIdentity<'a> {
 /// fresh reservation holding the open transaction and the replay key.
 enum CaseReservation<'a> {
     Fresh {
-        tx: sqlx::Transaction<'a, Sqlite>,
+        tx: StoreTx<'a>,
         replay_key: String,
     },
     Replay {
-        tx: sqlx::Transaction<'a, Sqlite>,
+        tx: StoreTx<'a>,
         replay: RemoteMutationReplay,
         replay_key: String,
     },
@@ -344,7 +346,7 @@ enum CaseReservation<'a> {
 /// Finish the replay branch of an intent case with `decode`.
 async fn finish_intent_replay<T>(
     cp: &ControlPlane,
-    tx: sqlx::Transaction<'_, Sqlite>,
+    tx: StoreTx<'_>,
     node_id: NodeId,
     route_key: String,
     replay_key: String,
@@ -370,7 +372,7 @@ async fn finish_intent_replay<T>(
 /// directly so dropping `tx` rolls the reservation back.
 async fn store_case_error(
     cp: &ControlPlane,
-    mut tx: sqlx::Transaction<'_, Sqlite>,
+    mut tx: StoreTx<'_>,
     node_id: NodeId,
     route_key: &str,
     replay_key: &str,
@@ -468,7 +470,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -477,7 +479,8 @@ impl ControlPlane {
     /// Authorize a pending commit intent for the requesting storage owner
     /// (spec step 2): revalidate ownership, liveness, pinned epochs and the
     /// lineage safety gate, then transition `pending -> authorized`, minting
-    /// the one-time fence. Drift aborts the still-pending intent fail-closed.
+    /// the one-time fence. A refusal settles the still-pending attempt: intent
+    /// aborted, record failed and unchanged staging retired (#928).
     ///
     /// # Errors
     /// Authentication/liveness errors, `Conflict` on any drift or non-pending
@@ -521,13 +524,12 @@ impl ControlPlane {
             CaseReservation::Fresh { mut tx, replay_key } => {
                 let outcome = match authorize_pending_mutation(self, &mut tx, &input, now).await {
                     Ok(outcome) => outcome,
-                    // Any authorization failure is drift evidence: the
-                    // still-pending intent aborts fail-closed (authorized
-                    // intents are never touched here — a duplicate authorize
-                    // is not drift against a live fence, G2).
+                    // A refusal settles the still-pending attempt it leaves
+                    // behind (#928); authorized intents are never touched — a
+                    // duplicate authorize is not drift against a live fence (G2).
                     Err(err) => {
                         if is_remote_replayable_error(&err) {
-                            abort_pending_on_drift(self, &mut tx, input.intent_id, now).await;
+                            settle_refused_authorization(self, &mut tx, &input, now, &err).await;
                             return Err(store_case_error(
                                 self,
                                 tx,
@@ -540,15 +542,9 @@ impl ControlPlane {
                         }
                         // Transient drift (e.g. `BlockedByUseLease`) is not
                         // replay-stored: the reservation rolls back, but the
-                        // fail-closed abort must persist.
+                        // settlement must persist.
                         drop(tx);
-                        let mut abort_tx = begin_read_then_write(
-                            &self.pool,
-                            "intent: remote_authorize_commit_intent",
-                        )
-                        .await?;
-                        abort_pending_on_drift(self, &mut abort_tx, input.intent_id, now).await;
-                        commit_tx(abort_tx).await?;
+                        settle_refused_authorization_alone(self, &input, now, &err).await;
                         return Err(err);
                     }
                 };
@@ -561,7 +557,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -635,7 +631,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -714,7 +710,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -790,7 +786,7 @@ impl ControlPlane {
                     &outcome,
                 )
                 .await?;
-                commit_tx(tx).await?;
+                self.commit_and_wake(tx).await?;
                 Ok(outcome)
             }
         }
@@ -813,11 +809,16 @@ impl ControlPlane {
         &self,
         input: RemoteCommitIntentsOpenInput,
     ) -> Result<RemoteCommitIntentsOpenOutcome, VoomError> {
-        use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
+        use voom_store::repo::media::identity::FileLocationAddress;
 
         let now = self.clock().now();
-        let mut tx =
-            begin_serialized_read(&self.pool, "intent: remote_open_commit_intents").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "intent: remote_open_commit_intents",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -829,7 +830,7 @@ impl ControlPlane {
             .await?;
         validate_remote_node_live(&auth, input.node_id, now, false)?;
         let intents = self
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .list_open_for_roots_in_tx(&mut tx, input.node_id)
             .await?;
         let mut listed = Vec::with_capacity(intents.len());
@@ -846,7 +847,7 @@ impl ControlPlane {
                 })
             } else { None };
             let Some(location) = self
-                .identity
+                .identity()
                 .get_file_location_in_tx(&mut tx, intent.staging_location_id)
                 .await?
             else {
@@ -879,14 +880,14 @@ impl ControlPlane {
                 group,
             });
         }
-        commit_tx(tx).await?;
+        self.commit_and_wake(tx).await?;
         Ok(RemoteCommitIntentsOpenOutcome { intents: listed })
     }
 }
 
 async fn complete_group_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCommitGroupCompleteInput,
     now: time::OffsetDateTime,
 ) -> Result<voom_worker_protocol::CommitGroupCompleteOutcome, VoomError> {
@@ -911,11 +912,11 @@ async fn complete_group_mutation(
             ));
         }
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .require_intent_in_tx(tx, member.intent_id)
             .await?;
         let record = cp
-            .artifacts
+            .artifacts()
             .get_commit_record_in_tx(tx, intent.commit_record_id)
             .await?
             .ok_or_else(|| VoomError::database("group commit record missing".to_owned()))?;
@@ -987,7 +988,7 @@ async fn complete_group_mutation(
 /// Journal the `applying` receipt on the authorized intent (spec step 3).
 async fn applying_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCommitApplyingInput,
     now: time::OffsetDateTime,
 ) -> Result<RemoteCommitApplyingOutcome, VoomError> {
@@ -1007,7 +1008,7 @@ async fn applying_mutation(
 /// survives.
 async fn outcome_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCommitOutcomeInput,
     now: time::OffsetDateTime,
 ) -> Result<RemoteCommitReceiptOutcome, VoomError> {
@@ -1032,14 +1033,14 @@ async fn outcome_mutation(
         }
     };
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, input.intent_id)
         .await?;
     if intent.state == ArtifactCommitIntentState::RecoveryRequired {
         // Supplemental re-observation by the current root owner; the
         // original evidence survives alongside it.
         guard_intent_scope_in_tx(cp, tx, &intent, input.node_id).await?;
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .append_supplemental_receipt_in_tx(tx, input.intent_id, receipt)
             .await?;
     } else {
@@ -1063,7 +1064,7 @@ async fn outcome_mutation(
 /// then converge the intent through the finalize transaction.
 async fn complete_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCommitCompleteInput,
     now: time::OffsetDateTime,
 ) -> Result<RemoteCommitCompleteOutcome, VoomError> {
@@ -1086,7 +1087,7 @@ async fn complete_mutation(
 
 async fn complete_mutation_inner(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCommitCompleteInput,
     now: time::OffsetDateTime,
 ) -> Result<RemoteCommitCompleteOutcome, VoomError> {
@@ -1105,7 +1106,7 @@ async fn complete_mutation_inner(
 /// minting, and the authorized audit event.
 async fn authorize_pending_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &RemoteCommitAuthorizeInput,
     now: time::OffsetDateTime,
 ) -> Result<AuthorizeCommitOutcome, VoomError> {
@@ -1116,11 +1117,11 @@ async fn authorize_pending_mutation(
         evaluate_commit_safety_gate(cp, tx, source_asset_id, intent.source_file_version_id, now)
             .await?;
     let authorized = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .authorize_in_tx(tx, intent.id, input.incarnation_id, now)
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         voom_events::SubjectType::ArtifactHandle,
         Some(intent.artifact_handle_id.0),
@@ -1138,38 +1139,160 @@ async fn authorize_pending_mutation(
     Ok(authorize_outcome(&authorized, &staging_address))
 }
 
-/// Abort a still-pending intent fail-closed after an authorization drift.
-/// Authorized intents are never touched here — a duplicate authorize is not
-/// drift evidence against a live fence (G2).
-pub(super) async fn abort_pending_on_drift(
+/// Settle a non-replayable refusal in its own immediate transaction. Failing to
+/// open or commit it is logged; the caller still reports the refusal.
+async fn settle_refused_authorization_alone(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
-    intent_id: ArtifactCommitIntentId,
+    input: &RemoteCommitAuthorizeInput,
     now: time::OffsetDateTime,
+    refusal: &VoomError,
 ) {
-    let Ok(intent) = cp
-        .artifact_commit_intents
-        .require_intent_in_tx(tx, intent_id)
-        .await
-    else {
-        return;
+    let settled = async {
+        let mut tx =
+            begin_read_then_write(&cp.pool, "intent: remote_authorize_commit_intent").await?;
+        settle_refused_authorization(cp, &mut tx, input, now, refusal).await;
+        cp.commit_and_wake(tx).await
+    }
+    .await;
+    if let Err(error) = settled {
+        tracing::warn!(intent_id = %input.intent_id, %error, %refusal,
+            "authorization drift settlement transaction failed; the intent stays pending");
+    }
+}
+
+/// Settle what a refused authorization leaves behind (#928). Storage faults are
+/// not drift and settle nothing. A refused settlement rolls back to its
+/// savepoint; the caller keeps reporting the original refusal.
+async fn settle_refused_authorization(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    input: &RemoteCommitAuthorizeInput,
+    now: time::OffsetDateTime,
+    refusal: &VoomError,
+) {
+    use voom_core::ErrorCode::{
+        DbDirtyMigration, DbPartialSchema, DbSchemaTooNew, DbUninitialized, DbUnreachable, Internal,
     };
-    if intent.state != ArtifactCommitIntentState::Pending {
+    if matches!(
+        refusal.error_code(),
+        DbUnreachable
+            | DbUninitialized
+            | DbPartialSchema
+            | DbDirtyMigration
+            | DbSchemaTooNew
+            | Internal
+    ) {
         return;
     }
-    let _ = cp
-        .artifact_commit_intents
-        .mark_aborted_in_tx(tx, intent_id, now)
-        .await;
+    let settled = async {
+        let mut settlement =
+            voom_store::tx::begin_savepoint(tx, "authorization drift settlement").await?;
+        if let Err(error) =
+            settle_pending_on_drift_in_tx(cp, &mut settlement, input, now, refusal).await
+        {
+            settlement.rollback().await.map_err(|rollback| {
+                VoomError::database_context("authorization drift settlement rollback", rollback)
+            })?;
+            return Err(error);
+        }
+        commit_tx(settlement).await
+    }
+    .await;
+    if let Err(error) = settled {
+        tracing::warn!(intent_id = %input.intent_id, %error, %refusal,
+            "authorization drift settlement refused; the intent stays pending");
+    }
+}
+
+/// Validate and settle the pending attempt named by a refused authorization:
+/// ADR 0139 scope, bound target root and owner evidence are read in the same
+/// transaction that aborts the intent, fails its record and retires its
+/// unchanged staging pin.
+pub(super) async fn settle_pending_on_drift_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    input: &RemoteCommitAuthorizeInput,
+    now: time::OffsetDateTime,
+    refusal: &VoomError,
+) -> Result<(), VoomError> {
+    use super::recovery::{
+        guard_retired_staging_in_tx, read_receiptless_scope_in_tx, settle_receiptless_in_tx,
+    };
+    let intent = match cp
+        .artifact_commit_intents()
+        .require_intent_in_tx(tx, input.intent_id)
+        .await
+    {
+        Err(VoomError::NotFound(_)) => return Ok(()),
+        intent => intent?,
+    };
+    if intent.state != ArtifactCommitIntentState::Pending {
+        return Ok(());
+    }
+    let root = cp
+        .libraries()
+        .get_library_root_in_tx(tx, intent.target_storage_root_id)
+        .await?
+        .ok_or_else(|| {
+            VoomError::database(format!("commit intent {} target root missing", intent.id))
+        })?;
+    if input.node_id != intent.owner_node_id && root.owner_node_id != Some(input.node_id) {
+        return Ok(());
+    }
+    let scope = read_receiptless_scope_in_tx(cp, tx, &intent).await?;
+    if intent.receipt.is_some()
+        || intent.supplemental_receipt.is_some()
+        || intent.intent_epoch != 0
+        || scope.record.state != ArtifactCommitState::Pending
+    {
+        return Err(VoomError::database(format!(
+            "pending commit intent {} contradicts its receiptless pending record",
+            intent.id
+        )));
+    }
+    if scope.extraction_member {
+        // Extraction-group abandonment (#927) owns the record and staging.
+        cp.artifact_commit_intents()
+            .mark_aborted_in_tx(tx, intent.id, now)
+            .await?;
+        return Ok(());
+    }
+    if scope.location.retired_at.is_some() {
+        guard_retired_staging_in_tx(tx, &intent, &scope.prepared_address).await?;
+    }
+    crate::artifact::publication::validate_verification_evidence_in_tx(
+        cp,
+        tx,
+        intent.verification_id,
+        scope.record.id,
+    )
+    .await?;
+    settle_receiptless_in_tx(
+        cp,
+        tx,
+        &intent,
+        &scope,
+        ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: format!(
+                "authorization refused pending commit intent {}: {refusal}",
+                intent.id
+            ),
+            finished_at: now,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn require_pending_intent_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent_id: ArtifactCommitIntentId,
 ) -> Result<ArtifactCommitIntent, VoomError> {
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, intent_id)
         .await?;
     if intent.state != ArtifactCommitIntentState::Pending {
@@ -1187,12 +1310,12 @@ async fn require_pending_intent_in_tx(
 /// at the pinned epoch, requester owns the target root.
 async fn require_authorized_intent_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent_id: ArtifactCommitIntentId,
     node_id: NodeId,
 ) -> Result<ArtifactCommitIntent, VoomError> {
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(tx, intent_id)
         .await?;
     if intent.state != ArtifactCommitIntentState::Authorized {
@@ -1217,11 +1340,11 @@ pub(super) struct StagingAddress {
 /// return the pinned staging rooted address for the fenced payload.
 pub(super) async fn guard_intent_scope_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     node_id: NodeId,
 ) -> Result<StagingAddress, VoomError> {
-    use voom_store::repo::media::identity::{FileLocationAddress, FileLocationRepo};
+    use voom_store::repo::media::identity::FileLocationAddress;
 
     crate::artifact::publication::guard_verification_source_in_tx(
         cp,
@@ -1231,7 +1354,7 @@ pub(super) async fn guard_intent_scope_in_tx(
     )
     .await?;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, intent.target_storage_root_id)
         .await?
         .ok_or_else(|| {
@@ -1255,7 +1378,7 @@ pub(super) async fn guard_intent_scope_in_tx(
         return Err(scope_drift(intent, "target root epoch"));
     }
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, intent.staging_location_id)
         .await?
         .ok_or_else(|| {
@@ -1330,13 +1453,13 @@ fn validate_fence_and_evidence(
 /// and its commit record to `recovery_required` in the same transaction.
 async fn record_receipt_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     receipt: CommitReceipt,
     now: time::OffsetDateTime,
 ) -> Result<(), VoomError> {
     let kind = receipt.kind_str();
-    cp.artifact_commit_intents
+    cp.artifact_commit_intents()
         .record_receipt_in_tx(tx, intent.id, receipt.clone())
         .await?;
     let (reason, observed) = match &receipt {
@@ -1358,7 +1481,7 @@ async fn record_receipt_in_tx(
         CommitReceipt::OutcomeUnknown(unknown) => (Some(unknown.reason.clone()), None),
     };
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         voom_events::SubjectType::ArtifactHandle,
         Some(intent.artifact_handle_id.0),
@@ -1378,7 +1501,7 @@ async fn record_receipt_in_tx(
         receipt,
         CommitReceipt::Mismatched(_) | CommitReceipt::OutcomeUnknown(_)
     ) {
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .mark_recovery_required_in_tx(tx, intent.id, now)
             .await?;
         let (failure_class, error_code) = if matches!(receipt, CommitReceipt::Mismatched(_)) {
@@ -1393,8 +1516,8 @@ async fn record_receipt_in_tx(
         let recovery_reason = format!("intent_receipt_{kind}");
         let message = format!("commit intent {} reported {kind}", intent.id);
         mark_recovery_required_with_event_in_tx(
-            &cp.artifacts,
-            &cp.events,
+            &cp.artifacts(),
+            &cp.events(),
             tx,
             RecoveryRequiredCommit {
                 commit_record_id: record.id,
@@ -1432,7 +1555,7 @@ async fn require_commit_record(
     intent: &ArtifactCommitIntent,
 ) -> Result<ArtifactCommitRecord, VoomError> {
     let commit_record_id = intent.commit_record_id;
-    cp.artifacts
+    cp.artifacts()
         .get_commit_record(commit_record_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("artifact_commit_records {commit_record_id}")))
@@ -1448,7 +1571,7 @@ async fn require_commit_record(
 /// fail-closed gate re-run evaluated).
 pub(crate) async fn converge_intent_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     record: &ArtifactCommitRecord,
     now: time::OffsetDateTime,
@@ -1499,7 +1622,7 @@ pub(crate) async fn converge_intent_in_tx(
         gate_evaluated_lease_ids,
     };
     let report = finalize::finalize_commit_in_tx(cp, tx, &finalize_input, &facts).await?;
-    cp.artifact_commit_intents
+    cp.artifact_commit_intents()
         .mark_completed_in_tx(tx, intent.id, now)
         .await?;
     if let (Some(version_id), Some(location_id)) = (
@@ -1519,11 +1642,10 @@ pub(crate) async fn converge_intent_in_tx(
 
 pub(crate) async fn intent_source_asset_id(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
 ) -> Result<voom_core::FileAssetId, VoomError> {
-    use voom_store::repo::media::identity::FileVersionRepo;
-    cp.identity
+    cp.identity()
         .get_file_version_in_tx(tx, intent.source_file_version_id)
         .await?
         .map(|version| version.file_asset_id)
@@ -1534,10 +1656,10 @@ pub(crate) async fn intent_source_asset_id(
 
 async fn live_staging_artifact_location(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     record: &ArtifactCommitRecord,
 ) -> Result<voom_core::ArtifactLocationId, VoomError> {
-    cp.artifacts
+    cp.artifacts()
         .live_location_of_kind_in_tx(
             tx,
             record.artifact_handle_id,

@@ -7,7 +7,9 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use voom_core::{FailureClass, JobId, TicketId, VoomError};
 use voom_events::Event;
+use voom_worker_protocol::bounded_error_diagnostic;
 
+use crate::workflow::execution::dispatch::voom_error_for_failure_class;
 use crate::workflow::execution::executor::WorkflowExecutor;
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 use crate::workflow::summary::WorkflowRunSummary;
@@ -27,6 +29,13 @@ pub struct WorkflowRunError {
     pub(crate) dispatch_started: bool,
 }
 
+/// The class and reason recorded by a ticket's latest failure event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecordedTicketFailure {
+    pub(super) class: FailureClass,
+    pub(super) reason: String,
+}
+
 impl WorkflowExecutor {
     pub(super) async fn first_failed_ticket_error(
         &self,
@@ -35,42 +44,71 @@ impl WorkflowExecutor {
     ) -> Result<Option<VoomError>, VoomError> {
         let Some(ticket) = self
             .control_plane
-            .tickets
+            .tickets()
             .first_failed_workflow_ticket(job_id, workflow_id)
             .await?
         else {
             return Ok(None);
         };
+        let ticket_id = ticket.id;
         let workflow_payload =
-            WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload).map_err(
-                |e| {
-                    VoomError::Internal(format!(
-                        "workflow failed ticket {} payload decode: {e}",
-                        ticket.id
-                    ))
-                },
-            )?;
-        Ok(Some(VoomError::Internal(format!(
-            "workflow ticket {} failed",
-            workflow_payload.node_id
-        ))))
+            match WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    // #957: a ticket the executor contained through the
+                    // lease-free writer fails without decoding; any other
+                    // failed row that does not decode is corrupt.
+                    let recorded = self.recorded_ticket_failure(ticket_id).await?;
+                    if recorded.as_ref().map(|failure| failure.class)
+                        == Some(FailureClass::MalformedTicketPayload)
+                    {
+                        let subject = format!("workflow ticket {ticket_id} failed");
+                        return Ok(Some(recorded_failure_error(&subject, recorded).1));
+                    }
+                    return Err(VoomError::Internal(format!(
+                        "workflow failed ticket {ticket_id} payload decode: {e}"
+                    )));
+                }
+            };
+        let recorded = self.recorded_ticket_failure(ticket_id).await?;
+        let (_, source) = recorded_failure_error(
+            &format!("workflow ticket {} failed", workflow_payload.node_id),
+            recorded,
+        );
+        Ok(Some(source))
     }
 
     pub(super) async fn ticket_failure_class(
         &self,
         ticket_id: TicketId,
     ) -> Result<Option<FailureClass>, VoomError> {
+        Ok(self
+            .recorded_ticket_failure(ticket_id)
+            .await?
+            .map(|failure| failure.class))
+    }
+
+    pub(super) async fn recorded_ticket_failure(
+        &self,
+        ticket_id: TicketId,
+    ) -> Result<Option<RecordedTicketFailure>, VoomError> {
         let Some(event) = self
             .control_plane
-            .events
+            .events()
             .latest_ticket_failure(ticket_id)
             .await?
         else {
             return Ok(None);
         };
         match event.payload {
-            Event::TicketFailedTerminal(payload) => Ok(Some(payload.class)),
-            Event::TicketFailedRetriable(payload) => Ok(Some(payload.class)),
+            Event::TicketFailedTerminal(payload) => Ok(Some(RecordedTicketFailure {
+                class: payload.class,
+                reason: payload.reason,
+            })),
+            Event::TicketFailedRetriable(payload) => Ok(Some(RecordedTicketFailure {
+                class: payload.class,
+                reason: payload.reason,
+            })),
             other => Err(VoomError::Internal(format!(
                 "latest failure event for {ticket_id} had unexpected kind {:?}",
                 other.kind()
@@ -86,7 +124,7 @@ impl WorkflowExecutor {
     ) -> Result<Option<Duration>, VoomError> {
         let Some(next_eligible) = self
             .control_plane
-            .tickets
+            .tickets()
             .retry_eligible_at(job_id, workflow_id, now)
             .await?
         else {
@@ -96,6 +134,25 @@ impl WorkflowExecutor {
         Duration::try_from(wait)
             .map(Some)
             .map_err(|e| VoomError::Internal(format!("workflow retry delay for {job_id}: {e}")))
+    }
+}
+
+/// The class and error for a failed ticket this run did not see fail. The reason comes
+/// from a worker or node, so it is bounded like other worker diagnostics (ADR 0128).
+pub(super) fn recorded_failure_error(
+    subject: &str,
+    recorded: Option<RecordedTicketFailure>,
+) -> (FailureClass, VoomError) {
+    match recorded {
+        Some(RecordedTicketFailure { class, reason }) => {
+            let reason = bounded_error_diagnostic(&reason);
+            let source = voom_error_for_failure_class(class, format!("{subject}: {reason}"));
+            (class, source)
+        }
+        None => (
+            FailureClass::VerificationFailure,
+            VoomError::Internal(format!("{subject} with no recorded failure")),
+        ),
     }
 }
 

@@ -1,5 +1,8 @@
 # Partial-fingerprint candidates (#796)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 under the frozen [protocol](../../media-evidence-protocol.md), stage 3.
 The design is [the #796 spec](../../workflow/specs/2026-10-29-fingerprint-candidates-design.md).
 The raw records are the JSON files beside this note, and every number below comes from them.
@@ -13,9 +16,9 @@ for #791 to decide. That hint's eventual cost belongs to #797.
 
 ## What ran
 
-`scripts/media-evidence-fingerprint.py` builds an experiment-only `Fingerprint`. It holds the
+`scripts/media-evidence-fingerprint.py` built an experiment-only `Fingerprint`. It held the
 size, the mtime in ns, the file key (dev, ino), and a BLAKE2b digest of the sampled ranges. It
-converts into no production type. `just check-media-evidence-fingerprint-guard` keeps
+converted into no production type. A removed guard script kept
 production identity fields, store writers, and the #788 worker replay out of the experiment's
 scripts and records.
 
@@ -37,7 +40,9 @@ Each record carries the script's and the imported #788 helper's SHA-256. The scr
 is that of `scripts/media-evidence-fingerprint.py` at `0c487038`; later commits only split
 record validation into smaller functions.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-baseline.py manifest <local-root> \
   --label local-corpus --output <private-dir>/local-manifest.json
 python3 scripts/media-evidence-baseline.py manifest <network-root> \

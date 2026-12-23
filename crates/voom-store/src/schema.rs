@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 use time::OffsetDateTime;
 use voom_core::VoomError;
 
+use crate::StorePool;
 use crate::migrator::MIGRATOR;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +58,11 @@ static EMBEDDED_VERSIONS: LazyLock<HashMap<i64, Vec<u8>>> = LazyLock::new(|| {
 });
 
 /// Inspect the schema without modifying it.
-pub async fn probe_schema(pool: &SqlitePool) -> Result<SchemaState, VoomError> {
+pub async fn probe_schema(pool: &StorePool) -> Result<SchemaState, VoomError> {
+    probe_schema_raw(pool.raw_pool()).await
+}
+
+pub(crate) async fn probe_schema_raw(pool: &SqlitePool) -> Result<SchemaState, VoomError> {
     // Identity guard + presence check in one statement-atomic scan.
     //
     // An empty SQLite file with no tables is a fresh DB we own. An existing

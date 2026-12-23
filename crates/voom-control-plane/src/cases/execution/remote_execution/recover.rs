@@ -1,9 +1,9 @@
 //! Remote recovery primitives and node-validation helpers.
 
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::{NodeId, NodeIncarnationId, VoomError, WorkerId};
+use voom_store::StoreTx;
 use voom_store::repo::execution::nodes::{NodeAuthRecord, NodeKind, NodeStatus};
 use voom_store::repo::execution::workers::{Worker, WorkerKind};
 
@@ -13,7 +13,7 @@ use crate::cases::execution::remote_execution::RemoteRecoverReport;
 use crate::node_auth::verify_node_token;
 
 use super::append_scan_stale_events_in_tx;
-use voom_store::tx::begin_read_then_write;
+use voom_store::tx::{begin_read_only, begin_read_then_write};
 
 const REMOTE_NODE_AUTH_FAILURE: &str = "remote node authentication failed";
 
@@ -50,21 +50,57 @@ impl ControlPlane {
     ) -> Result<Vec<voom_core::ScanSessionId>, VoomError> {
         let mut tx =
             begin_read_then_write(&self.pool, "recover: recover_expired_scan_sessions").await?;
-        let stale = self.scan_sessions.stale_expired_in_tx(&mut tx, now).await?;
+        let stale = self
+            .scan_session_repo()
+            .stale_expired_in_tx(&mut tx, now)
+            .await?;
         append_scan_stale_events_in_tx(self, &mut tx, &stale, now).await?;
         let ids = stale.iter().map(|session| session.id).collect();
         commit_tx(tx).await?;
         Ok(ids)
     }
 
+    /// Open the write transaction for a node-authenticated remote route, after
+    /// verifying the bearer token in a read-only transaction.
+    ///
+    /// `begin_read_then_write` takes `SQLite`'s write lock (`BEGIN IMMEDIATE`), so an
+    /// unauthenticated caller must be refused before it, or any request with an
+    /// arbitrary bearer string could occupy a pooled connection and queue on the
+    /// lock (debt 0007). The read-only probe takes no write lock.
+    ///
+    /// The probe is not the fence: the caller still runs
+    /// [`Self::require_remote_incarnation_fence_in_tx`] (or the token check) inside
+    /// the returned transaction, which serializes the decision against concurrent
+    /// retirement, deactivation, and token rotation. A token revoked between the
+    /// two is refused there.
+    ///
+    /// # Errors
+    /// [`VoomError::Unauthorized`] when the token does not verify, or a database
+    /// error opening either transaction.
+    pub(crate) async fn begin_authenticated_remote_tx(
+        &self,
+        context: &'static str,
+        node_id: NodeId,
+        token: &SecretString,
+    ) -> Result<StoreTx<'static>, VoomError> {
+        let mut probe = begin_read_only(&self.pool, context).await?;
+        self.verify_remote_node_token_in_tx(&mut probe, node_id, token)
+            .await?;
+        probe
+            .rollback()
+            .await
+            .map_err(|e| VoomError::database_context(context, e))?;
+        begin_read_then_write(&self.pool, context).await
+    }
+
     pub(crate) async fn verify_remote_node_token_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         token: &SecretString,
     ) -> Result<NodeAuthRecord, VoomError> {
         let auth = self
-            .nodes
+            .nodes()
             .auth_record_in_tx(tx, node_id)
             .await?
             .ok_or_else(|| VoomError::Unauthorized(REMOTE_NODE_AUTH_FAILURE.to_owned()))?;
@@ -79,7 +115,7 @@ impl ControlPlane {
 
     pub(crate) async fn require_remote_incarnation_fence_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         token: &SecretString,
         incarnation_id: NodeIncarnationId,
@@ -88,11 +124,11 @@ impl ControlPlane {
         let auth = self
             .verify_remote_node_token_in_tx(tx, node_id, token)
             .await?;
-        self.nodes
+        self.nodes()
             .require_active_incarnation_in_tx(tx, node_id, incarnation_id)
             .await?;
         if let Some(worker_id) = worker_id {
-            self.workers
+            self.workers()
                 .incarnation_owned_worker_in_tx(tx, worker_id, node_id, incarnation_id)
                 .await?;
         }
@@ -163,3 +199,7 @@ pub(super) fn require_positive_ttl(ttl_seconds: i64) -> Result<(), VoomError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "recover_test.rs"]
+mod recover_test;

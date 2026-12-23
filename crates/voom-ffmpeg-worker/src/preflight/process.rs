@@ -154,6 +154,15 @@ fn wait_child_output_io(mut child: Child, deadline: Duration, label: &str) -> io
     }
 }
 
+/// Whether an `ffmpeg -progress` report shows at least one encoded frame.
+pub(super) fn progress_reports_frame(progress: &str) -> bool {
+    progress.lines().any(|line| {
+        line.strip_prefix("frame=")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|frame| frame > 0)
+    })
+}
+
 pub(super) fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();

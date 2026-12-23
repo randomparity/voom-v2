@@ -312,3 +312,7 @@ pub(super) fn initial_phase_files(
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "planning_test.rs"]
+mod tests;

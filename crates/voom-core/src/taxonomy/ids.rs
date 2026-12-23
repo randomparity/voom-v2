@@ -174,15 +174,11 @@ define_id!(IssueId);
 // --- M3 (use leases) ---
 define_id!(UseLeaseId);
 
-// --- M3 Phase 2 (commit safety gate) ---
-define_id!(CommitId);
-
 // --- Sprint 17 (backups) ---
 define_id!(BackupId);
 
 // --- Library config (Sprint 17, T11) ---
 define_id!(LibraryId);
-define_id!(LibraryRootId);
 define_id!(StorageRootId);
 define_id!(ScanSessionId);
 
@@ -190,6 +186,12 @@ define_id!(ScanSessionId);
 define_id!(ExternalSystemId);
 define_id!(ExternalPathMappingId);
 define_id!(ExternalSystemLinkId);
+
+// --- Audio operations (#1048) ---
+define_id!(AudioExtractOperationId);
+define_id!(AudioExtractDispatchAttemptId);
+define_id!(AudioSynthesisOperationId);
+define_id!(AudioSynthesisDispatchAttemptId);
 
 #[cfg(test)]
 #[path = "ids_test.rs"]

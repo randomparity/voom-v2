@@ -1,7 +1,10 @@
 //! External-system registration, health probe, path-mapping CRUD, and link
 //! primitives.
+//!
+//! The link primitives (`link_external_ref` / `unlink_external_ref`) are unwired
+//! today: no sync loop calls them yet. They are retained for the daemon (#1026)
+//! sync API (`docs/adr/0029`). Registration, health and path mappings are live.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, VoomError};
 use voom_events::payload::{
@@ -9,6 +12,7 @@ use voom_events::payload::{
     ExternalSystemRegisteredPayload, ExternalSystemUnlinkedPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::external::links::{ExternalSystemLink, NewExternalLink};
 use voom_store::repo::external::path_mappings::{
     ExternalPathMapping, NewExternalPathMapping, PathMappingUpdate,
@@ -35,11 +39,11 @@ impl ControlPlane {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "systems: register_external_system").await?;
         let system = self
-            .external_systems
+            .external_systems()
             .register_in_tx(&mut tx, input, now)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ExternalSystem,
             Some(system.id.0),
@@ -64,7 +68,7 @@ impl ControlPlane {
         &self,
         id: ExternalSystemId,
     ) -> Result<Option<ExternalSystem>, VoomError> {
-        self.external_systems.get(id).await
+        self.external_systems().get(id).await
     }
 
     /// List active external systems in id order.
@@ -72,7 +76,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn list_external_systems(&self) -> Result<Vec<ExternalSystem>, VoomError> {
-        self.external_systems.list().await
+        self.external_systems().list().await
     }
 
     /// Probe an external system's health and record the result, emitting
@@ -86,7 +90,7 @@ impl ControlPlane {
         id: ExternalSystemId,
     ) -> Result<ExternalSystem, VoomError> {
         let system = self
-            .external_systems
+            .external_systems()
             .get(id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("external system id={id} not found")))?;
@@ -111,24 +115,24 @@ impl ControlPlane {
     /// event-append errors.
     pub(crate) async fn record_probed_health_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ExternalSystemId,
         probed: ExternalSystemHealth,
         now: OffsetDateTime,
     ) -> Result<ExternalSystem, VoomError> {
         let current = self
-            .external_systems
+            .external_systems()
             .get_in_tx(tx, id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("external system id={id} not found")))?;
         let updated = self
-            .external_systems
+            .external_systems()
             .set_health_in_tx(tx, id, probed)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("external system id={id} not found")))?;
         if current.health_status != probed {
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::ExternalSystem,
                 Some(id.0),
@@ -154,7 +158,10 @@ impl ControlPlane {
         if system.kind != ExternalSystemKind::Filesystem {
             return Ok(ExternalSystemHealth::Unknown);
         }
-        let mappings = self.external_systems.list_path_mappings(system.id).await?;
+        let mappings = self
+            .external_systems()
+            .list_path_mappings(system.id)
+            .await?;
         if mappings.is_empty() {
             return Ok(ExternalSystemHealth::Unknown);
         }
@@ -184,7 +191,7 @@ impl ControlPlane {
         &self,
         input: NewExternalPathMapping,
     ) -> Result<ExternalPathMapping, VoomError> {
-        self.external_systems
+        self.external_systems()
             .create_path_mapping(input, self.clock().now())
             .await
     }
@@ -197,7 +204,7 @@ impl ControlPlane {
         &self,
         id: ExternalPathMappingId,
     ) -> Result<Option<ExternalPathMapping>, VoomError> {
-        self.external_systems.get_path_mapping(id).await
+        self.external_systems().get_path_mapping(id).await
     }
 
     /// List active path mappings for a system.
@@ -208,7 +215,7 @@ impl ControlPlane {
         &self,
         system_id: ExternalSystemId,
     ) -> Result<Vec<ExternalPathMapping>, VoomError> {
-        self.external_systems.list_path_mappings(system_id).await
+        self.external_systems().list_path_mappings(system_id).await
     }
 
     /// Apply a partial update to a path mapping.
@@ -220,7 +227,9 @@ impl ControlPlane {
         id: ExternalPathMappingId,
         update: PathMappingUpdate,
     ) -> Result<Option<ExternalPathMapping>, VoomError> {
-        self.external_systems.update_path_mapping(id, update).await
+        self.external_systems()
+            .update_path_mapping(id, update)
+            .await
     }
 
     /// Retire (soft-delete) a path mapping. Returns whether a row was retired.
@@ -231,7 +240,7 @@ impl ControlPlane {
         &self,
         id: ExternalPathMappingId,
     ) -> Result<bool, VoomError> {
-        self.external_systems
+        self.external_systems()
             .retire_path_mapping(id, self.clock().now())
             .await
     }
@@ -248,11 +257,11 @@ impl ControlPlane {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "systems: link_external_ref").await?;
         let link = self
-            .external_systems
+            .external_systems()
             .record_link_in_tx(&mut tx, input, now)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ExternalSystem,
             Some(link.external_system_id.0),
@@ -282,7 +291,7 @@ impl ControlPlane {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "systems: unlink_external_ref").await?;
         let Some(link) = self
-            .external_systems
+            .external_systems()
             .retire_link_in_tx(&mut tx, id, now)
             .await?
         else {
@@ -290,7 +299,7 @@ impl ControlPlane {
             return Ok(None);
         };
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::ExternalSystem,
             Some(link.external_system_id.0),

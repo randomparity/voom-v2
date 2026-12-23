@@ -9,14 +9,10 @@
 //! workers and their own suites; the corpus here proves grammar
 //! executability end to end through the CLI.
 
-#![allow(
-    dead_code,
-    reason = "execution helpers are shared as corpus scenarios are added serially"
-)]
-
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -26,19 +22,23 @@ use voom_test_support::TempDatabase;
 use voom_test_support::scan_seed::{SeedFile, SeededSource, seed_scanned_files};
 use voom_test_support::worker::cargo_build_package;
 
-#[path = "owner_node.rs"]
-mod owner_node;
-
+use crate::owner_node::OwnerNodeEmulator;
 use crate::published_grammar_media::ScenarioMedia;
-use owner_node::OwnerNodeEmulator;
 
 pub struct WorkerBinaryGuard;
 
 pub fn prepare_worker_binaries() -> io::Result<WorkerBinaryGuard> {
     // Verification remains a bundled control-plane operation; build its
     // worker before the scenarios so a test never relinks it during dispatch.
-    cargo_build_package("voom-verify-artifact-worker")
-        .map_err(|error| io::Error::other(error.to_string()))?;
+    // The scenarios run in parallel, so build once per process: a second
+    // build could relink the worker while another scenario executes it.
+    static BUILT: OnceLock<Result<(), String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            cargo_build_package("voom-verify-artifact-worker").map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(io::Error::other)?;
     Ok(WorkerBinaryGuard)
 }
 
@@ -57,8 +57,7 @@ pub fn execute_core(media: &ScenarioMedia) -> io::Result<()> {
     let input_id = run.create_input("published-grammar-core-input", 1)?;
     let preview = run.preview(version_id, input_id)?;
     assert_core_preview(&preview)?;
-    let staging = media.library.clone();
-    let execute = run.execute(version_id, input_id, &staging)?;
+    let execute = run.execute(version_id, input_id)?;
     assert_all_phases_complete(&execute, &["containerize", "encode", "verify"], "C1")?;
     assert_committed_rows(&execute, "C1")?;
     let job_id = number(&execute["data"]["summary"]["job_id"], "C1 job id")?;
@@ -104,8 +103,7 @@ pub fn execute_tracks(media: &ScenarioMedia) -> io::Result<()> {
             && preview["data"]["plan"]["summary"]["blocked_node_count"] == 0,
         format!("T1 preview shape: {preview}"),
     )?;
-    let staging = media.library.clone();
-    let execute = run.execute(version_id, input_id, &staging)?;
+    let execute = run.execute(version_id, input_id)?;
     assert_no_failures(&execute, "T1")?;
     assert_committed_rows(&execute, "T1")?;
     run.assert_cover_art_has_no_flag_placement()?;
@@ -138,8 +136,7 @@ pub fn execute_audio(media: &ScenarioMedia) -> io::Result<()> {
     // This scenario therefore asserts the executable prefix of the chain
     // (every transcode/companion mutation phase commits) and that the run
     // terminates with a well-formed envelope instead of hanging.
-    let staging = media.library.clone();
-    let execute = run.execute_tolerant(version_id, input_id, &staging)?;
+    let execute = run.execute_tolerant(version_id, input_id)?;
     require(
         execute["status"] == "ok" || execute["status"] == "error",
         format!("A1 terminal envelope: {execute}"),
@@ -182,8 +179,7 @@ pub fn execute_control_flow(media: &ScenarioMedia) -> io::Result<()> {
     let input_id = run.create_input("published-grammar-control-flow-input", 3)?;
     let preview = run.preview(version_id, input_id)?;
     assert_control_flow_preview(&preview)?;
-    let staging = media.library.clone();
-    let execute = run.execute(version_id, input_id, &staging)?;
+    let execute = run.execute(version_id, input_id)?;
     assert_control_flow_execute(&execute)?;
     let job_id = number(&execute["data"]["summary"]["job_id"], "F1 job id")?;
     let stored = run.ok(
@@ -423,7 +419,7 @@ impl ScenarioRun {
         )
     }
 
-    fn execute(&self, version_id: u64, input_id: u64, staging: &Path) -> io::Result<Value> {
+    fn execute(&self, version_id: u64, input_id: u64) -> io::Result<Value> {
         self.ok(
             &[
                 "compliance",
@@ -432,8 +428,6 @@ impl ScenarioRun {
                 &version_id.to_string(),
                 "--input-set-id",
                 &input_id.to_string(),
-                "--staging-root",
-                &staging.display().to_string(),
                 "--output-dir",
                 &self.library.join("output").display().to_string(),
             ],
@@ -445,12 +439,7 @@ impl ScenarioRun {
     /// Run `compliance execute` and return its envelope whatever the exit
     /// code — for scenarios whose tail phases are covered by deferred
     /// durable-row wiring.
-    fn execute_tolerant(
-        &self,
-        version_id: u64,
-        input_id: u64,
-        staging: &Path,
-    ) -> io::Result<Value> {
+    fn execute_tolerant(&self, version_id: u64, input_id: u64) -> io::Result<Value> {
         let output = run_cli(
             &self.url,
             &[
@@ -460,8 +449,6 @@ impl ScenarioRun {
                 &version_id.to_string(),
                 "--input-set-id",
                 &input_id.to_string(),
-                "--staging-root",
-                &staging.display().to_string(),
                 "--output-dir",
                 &self.library.join("output").display().to_string(),
             ],
@@ -481,7 +468,7 @@ fn wait_for_owner_tooling(url: &str) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(owner_node::wait_for_owner_tooling(url))
+    runtime.block_on(crate::owner_node::wait_for_owner_tooling(url))
 }
 
 // --- shared execution-shape assertions ---
@@ -720,23 +707,6 @@ fn policy_fixture(file_name: &str) -> io::Result<PathBuf> {
     Ok(workspace
         .join("crates/voom-control-plane/tests/fixtures/policies")
         .join(file_name))
-}
-
-fn files_under(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut files = Vec::new();
-    while let Some(path) = pending.pop() {
-        for entry in std::fs::read_dir(path)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
 }
 
 fn array<'a>(value: &'a Value, what: &str) -> io::Result<&'a Vec<Value>> {

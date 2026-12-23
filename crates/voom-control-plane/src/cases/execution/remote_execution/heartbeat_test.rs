@@ -85,7 +85,7 @@ async fn fixture() -> (
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(T0));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock.clone(),
         Arc::new(Mutex::new(FrozenRng::new(0x417))),
     )
@@ -113,6 +113,7 @@ async fn activate(
     let incarnation_id = "0123456789abcdef0123456789abcdef".parse().unwrap();
     cp.remote_activate(RemoteActivateInput {
         storage_roots: Vec::new(),
+        max_parallel_jobs: 1,
         node_id: registered.node.id,
         token: registered.token.clone(),
         idempotency_key: "activate".to_owned(),

@@ -1,7 +1,7 @@
 # Apply ADR 0097 containment in the commit/promotion target resolver
 
 Issue: #625. Scope: q625-5d20d907. Lane: full-spec, M (250 lines).
-Plan: `docs/workflow/plans/2026-10-01-resolver-staging-containment.md`.
+Plan: [2026-10-01-resolver-staging-containment.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-10-01-resolver-staging-containment.md).
 Governing decision: [ADR 0097](../../adr/0097-pre-promotion-addresses-contained-by-their-own-root.md).
 
 ## Problem

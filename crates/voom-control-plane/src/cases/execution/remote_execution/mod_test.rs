@@ -1,5 +1,9 @@
 use super::*;
 
+use crate::scheduler::{
+    NodeCandidate, SCORING_VERSION, SchedulerCandidate, ScoreDecision, ScoreOutcome,
+    ScoreReasonCode, TicketCandidate, WorkerCandidate,
+};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use voom_core::{
@@ -8,10 +12,6 @@ use voom_core::{
     StorageRootId, TicketId, TicketOperation, WorkerReadiness, clock_test_support::FrozenClock,
 };
 use voom_events::EventKind;
-use voom_scheduler::{
-    NodeCandidate, SCORING_VERSION, SchedulerCandidate, ScoreDecision, ScoreOutcome,
-    ScoreReasonCode, TicketCandidate, WorkerCandidate,
-};
 use voom_store::repo::execution::node_incarnations::NewNodeIncarnation;
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
@@ -396,6 +396,7 @@ async fn node_incarnations_may_reuse_external_idempotency_keys() {
         .cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: fixture.node_id,
             token: fixture.token.clone(),
             idempotency_key: "activate-next-incarnation".to_owned(),
@@ -482,6 +483,64 @@ async fn remote_lease_mutation_fences_precede_replay_reservation() {
         .unwrap();
         assert_eq!(reserved, 0);
     }
+}
+
+#[tokio::test]
+async fn remote_acquire_keeps_due_sibling_when_future_offset_crosses_calendar_range() {
+    let fixture = remote_fixture(&[(OP, vec!["shared_mount"])], &[OP], &[]).await;
+    let due = fixture.ready_ticket(OP).await;
+    let future = fixture.ready_ticket_with_priority(OP, 100).await;
+    sqlx::query(
+        "UPDATE tickets SET next_eligible_at = '9999-12-31T23:59.999999999999-24:00' WHERE id = ?",
+    )
+    .bind(i64::try_from(future.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("offset-range-pull", "offset-range-hash"))
+        .await
+        .unwrap();
+    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
+        panic!("expected due sibling dispatch, got {outcome:?}");
+    };
+    assert_eq!(dispatch.ticket_id, due);
+    let future = fixture.cp.tickets().get(future).await.unwrap().unwrap();
+    assert_eq!(future.state, TicketState::Ready);
+    assert_eq!(future.attempt, 0);
+    assert_eq!(count(&fixture.cp, EventKind::LeaseAcquired).await, 1);
+}
+
+#[tokio::test]
+async fn remote_acquire_positive_offset_is_due_on_first_pull() {
+    let fixture = remote_fixture(&[(OP, vec!["shared_mount"])], &[OP], &[]).await;
+    let due = fixture.ready_ticket(OP).await;
+    let future = fixture.ready_ticket_with_priority(OP, 100).await;
+    for (ticket_id, timestamp) in [
+        (due, "1970-01-01T04:00:00+05:00"),
+        (future, "1969-12-31T21:00:00.000000001-03:00"),
+    ] {
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+    }
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("offset-first-pull", "offset-hash"))
+        .await
+        .unwrap();
+    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
+        panic!("expected due positive-offset ticket on first pull, got {outcome:?}");
+    };
+    assert_eq!(dispatch.ticket_id, due);
+    let future = fixture.cp.tickets().get(future).await.unwrap().unwrap();
+    assert_eq!(future.state, TicketState::Ready);
+    assert_eq!(future.attempt, 0);
+    assert_eq!(count(&fixture.cp, EventKind::LeaseAcquired).await, 1);
 }
 
 #[tokio::test]
@@ -882,7 +941,7 @@ async fn suppression_counts_persist_distinct_producer_decisions() {
             };
             let row = fixture
                 .cp
-                .scheduler_decisions
+                .scheduler_decision_repo()
                 .create_or_suppress(decision)
                 .await
                 .unwrap();
@@ -976,13 +1035,13 @@ async fn suppression_preserves_history_and_rejects_incompatible_reuse() {
     legacy.suppression_key = Some(old_key.clone());
     let historical = fixture
         .cp
-        .scheduler_decisions
+        .scheduler_decision_repo()
         .create_or_suppress(legacy)
         .await
         .unwrap();
     let new = fixture
         .cp
-        .scheduler_decisions
+        .scheduler_decision_repo()
         .create_or_suppress(current.clone())
         .await
         .unwrap();
@@ -999,7 +1058,7 @@ async fn suppression_preserves_history_and_rejects_incompatible_reuse() {
     incompatible.candidate_count = 1;
     let error = fixture
         .cp
-        .scheduler_decisions
+        .scheduler_decision_repo()
         .create_or_suppress(incompatible)
         .await
         .unwrap_err();
@@ -1666,7 +1725,7 @@ async fn markerless_policy_verifier_stays_available_to_legacy_claim() {
     assert_eq!(
         fixture
             .cp
-            .tickets
+            .tickets()
             .get(ticket.id)
             .await
             .unwrap()
@@ -1850,6 +1909,105 @@ async fn remote_acquire_rejects_byte_work_owned_by_another_node() {
         .await
         .unwrap();
     assert_eq!(leased, 0);
+}
+
+#[tokio::test]
+async fn remote_acquire_never_admits_undecodable_workflow_ticket() {
+    let operation = "synthetic.workflow.operation.edit_tracks";
+    let fixture = remote_fixture(&[(operation, vec!["shared_mount"])], &[operation], &[]).await;
+    let ticket = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: None,
+            kind: ticket_op(operation),
+            priority: 0,
+            payload: json!({"not": "a workflow ticket payload"}),
+            max_attempts: 1,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(ticket.id, T0)
+        .await
+        .unwrap();
+
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("gate-undecodable", "hash-gate-undecodable"))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(outcome, RemoteAcquireOutcome::Idle { .. }),
+        "an undecodable workflow ticket must not be admitted: {outcome:?}"
+    );
+    let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    let plans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifact_access_plans")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(plans, 0);
+}
+
+/// One undecodable node-local media-dispatch ticket must not poison remote
+/// acquisition for every worker that sees it (#982): it is skipped, never
+/// leased, and left ready for the local executor's lease-free terminal
+/// settlement (ADR 0149), while the valid sibling in the same snapshot is
+/// still served.
+#[tokio::test]
+async fn remote_acquire_skips_undecodable_media_dispatch_ticket_and_serves_sibling() {
+    let media = "synthetic.workflow.operation.verify_artifact";
+    let fixture = remote_fixture(
+        &[(media, vec!["shared_mount"]), (OP, vec!["shared_mount"])],
+        &[media, OP],
+        &[],
+    )
+    .await;
+    let undecodable = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: None,
+            kind: ticket_op(media),
+            priority: 100,
+            payload: json!({"not": "a workflow ticket payload"}),
+            max_attempts: 1,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(undecodable.id, T0)
+        .await
+        .unwrap();
+    let valid = fixture.ready_ticket(OP).await;
+
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("undecodable-media", "hash-undecodable-media"))
+        .await
+        .unwrap();
+
+    let RemoteAcquireOutcome::Leased(dispatch) = outcome else {
+        panic!("expected the valid sibling to be served, got {outcome:?}");
+    };
+    assert_eq!(dispatch.ticket_id, valid);
+    let skipped = fixture
+        .cp
+        .tickets()
+        .get(undecodable.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(skipped.state, TicketState::Ready);
+    assert_eq!(skipped.attempt, 0);
+    assert_eq!(count(&fixture.cp, EventKind::LeaseAcquired).await, 1);
 }
 
 #[tokio::test]
@@ -2612,8 +2770,10 @@ async fn fixture_with_options(
         .await
         .unwrap();
     let incarnation_id: NodeIncarnationId = "0123456789abcdef0123456789abcdef".parse().unwrap();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
-    cp.node_incarnations
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.node_incarnations()
         .insert_in_tx(
             &mut tx,
             NewNodeIncarnation {
@@ -2624,11 +2784,11 @@ async fn fixture_with_options(
         )
         .await
         .unwrap();
-    cp.nodes
+    cp.nodes()
         .activate_incarnation_in_tx(&mut tx, registered.node.id, None, incarnation_id, T0)
         .await
         .unwrap();
-    cp.workers
+    cp.workers()
         .bind_incarnation_in_tx(&mut tx, worker.id, registered.node.id, incarnation_id)
         .await
         .unwrap();
@@ -2661,7 +2821,7 @@ async fn cp_at(now: OffsetDateTime) -> (crate::ControlPlane, voom_test_support::
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(FrozenClock::new(now)),
         std::sync::Arc::new(std::sync::Mutex::new(
             voom_core::rng_test_support::FrozenRng::new(0x0808_0808),
@@ -3144,6 +3304,7 @@ async fn ready_byte_work_ticket(fixture: &RemoteFixture, root_id: StorageRootId,
             "operation": "back_up_file",
             "source_storage_root_id": root_id.0,
             "source_location_id": location_id,
+            "destination_storage_root_id": root_id.0,
             "media_dispatch": backup_envelope(root_id.0),
         },
         "timing": {"duration_ms": 25, "progress_interval_ms": 10},
@@ -3721,8 +3882,10 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
                 .parse()
                 .unwrap();
 
-        let mut tx = cp.pool_for_test().begin().await.unwrap();
-        cp.node_incarnations
+        let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+            .await
+            .unwrap();
+        cp.node_incarnations()
             .insert_in_tx(
                 &mut tx,
                 NewNodeIncarnation {
@@ -3733,11 +3896,11 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
             )
             .await
             .unwrap();
-        cp.nodes
+        cp.nodes()
             .activate_incarnation_in_tx(&mut tx, registered.node.id, None, incarnation_id, T0)
             .await
             .unwrap();
-        cp.workers
+        cp.workers()
             .bind_incarnation_in_tx(&mut tx, worker.id, registered.node.id, incarnation_id)
             .await
             .unwrap();
@@ -3841,7 +4004,7 @@ async fn assert_losers_lost_on_readiness(
 ) {
     for decision_id in decision_ids {
         let decision = cp
-            .scheduler_decisions
+            .scheduler_decision_repo()
             .get(*decision_id)
             .await
             .unwrap()
@@ -3854,7 +4017,7 @@ async fn assert_losers_lost_on_readiness(
         // Redundant with the kind today — the `ScoreOutcome::Idle` arm is the only
         // producer of an Idle decision and its reason comes from scoring an empty
         // candidate slice, which is unconditionally `NoReadyTicket`
-        // (voom-scheduler/src/lib.rs:178-183). That redundancy is control-flow
+        // (scheduler/mod.rs:178-183). That redundancy is control-flow
         // dependent, and this half of the outcome is what #578 and #577 were told
         // the remote path produces, so it gets its own guard.
         assert_eq!(
@@ -4051,4 +4214,650 @@ async fn standalone_audio_dispatch_does_not_enter_workflow_operation_admission()
         operations, 0,
         "standalone work has no workflow semantic-operation authority"
     );
+}
+
+const TRANSCODE_WF_OP: &str = "synthetic.workflow.operation.transcode_video";
+const GPU_A: &str = "GPU-aaaaaaaa-0000-0000-0000-000000000001";
+const GPU_B: &str = "GPU-bbbbbbbb-0000-0000-0000-000000000002";
+
+fn nvidia_accelerator(uuid: &str, decoders: &[&str]) -> serde_json::Value {
+    json!({
+        "backend": "nvidia",
+        "hardware_token": format!("nvidia:{uuid}"),
+        "device_uuid": uuid,
+        "device_name": "Test GPU",
+        "driver_version": "595.80",
+        "encoders": ["hevc_nvenc"],
+        "decoders": decoders,
+        "max_sessions": 1
+    })
+}
+
+fn nvidia_assignment(uuid: &str) -> serde_json::Value {
+    json!({
+        "backend": "nvidia",
+        "hardware_token": format!("nvidia:{uuid}"),
+        "device_uuid": uuid
+    })
+}
+
+/// Replace a worker's transcode capability with one bound to `accelerator`,
+/// or with an unbound one.
+async fn declare_transcode_device(
+    fixture: &RemoteFixture,
+    worker_id: voom_core::WorkerId,
+    accelerator: Option<serde_json::Value>,
+) {
+    let (hardware, extra) = accelerator.map_or_else(
+        || (json!([]), json!({})),
+        |device| {
+            // A VAAPI descriptor carries no token; it is derived from the address.
+            let token = device["pci_address"].as_str().map_or_else(
+                || device["hardware_token"].clone(),
+                |address| json!(format!("vaapi:pci-{address}")),
+            );
+            (json!([token]), json!({"accelerator": device}))
+        },
+    );
+    let updated = sqlx::query(
+        "UPDATE worker_capabilities SET hardware = ?, extra = ? \
+         WHERE worker_id = ? AND operation = 'transcode_video'",
+    )
+    .bind(hardware.to_string())
+    .bind(extra.to_string())
+    .bind(i64::try_from(worker_id.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(
+        updated, 1,
+        "fixture worker must declare transcode_video once"
+    );
+}
+
+/// One transcode worker on a node that owns a rooted source file.
+async fn transcode_fixture(
+    accelerator: Option<serde_json::Value>,
+) -> (RemoteFixture, StorageRootId, u64) {
+    let fixture = remote_fixture(
+        &[("transcode_video", vec!["shared_mount"])],
+        &["transcode_video"],
+        &[],
+    )
+    .await;
+    declare_transcode_device(&fixture, fixture.worker_id, accelerator).await;
+    let root = create_remote_scan_root(&fixture, "transcode").await;
+    let location = seed_scan_location(&fixture.cp, root, "movie.mkv").await;
+    (fixture, root, location)
+}
+
+fn nvenc_profile(decode: &str) -> serde_json::Value {
+    let mut profile = json!({
+        "name": "hevc-nvenc", "target_codec": "hevc", "encoder": "hevc_nvenc", "preset": "p5", "cq": 24
+    });
+    if decode != "software" {
+        profile["decode"] = json!({"backend": decode});
+    }
+    profile
+}
+
+fn software_profile() -> serde_json::Value {
+    json!({"name": "hevc-software", "target_codec": "hevc", "encoder": "libx265",
+        "preset": "medium", "crf": 24})
+}
+
+async fn ready_transcode_ticket(
+    fixture: &RemoteFixture,
+    root: StorageRootId,
+    location: u64,
+    priority: i64,
+    profile: serde_json::Value,
+) -> TicketId {
+    let payload = WorkflowTicketPayload::new_for_test(
+        "wf-transcode",
+        "plan-transcode",
+        "node-transcode",
+        &format!("branch-transcode-{priority}"),
+        OperationKind::TranscodeVideo,
+        json!({
+            "operation": "transcode_video",
+            "source_storage_root_id": root.0,
+            "source_location_id": location,
+            "destination_storage_root_id": root.0,
+            "resolved_profile": profile,
+            "source_video_codec": "h264",
+            "media_dispatch": {
+                "operation": "transcode_video",
+                "source": {"storage_root_id": root.0,
+                           "provider_relative_locator": "movie.mkv"},
+                "output": {"storage_root_id": root.0,
+                           "provider_relative_locator": "out/movie.mkv", "overwrite": false}
+            },
+        }),
+    )
+    .to_ticket_payload()
+    .unwrap();
+    let ticket = fixture
+        .cp
+        .create_ticket(NewTicket {
+            job_id: None,
+            kind: ticket_op(TRANSCODE_WF_OP),
+            priority,
+            payload,
+            max_attempts: 2,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .mark_ready_if_unblocked(ticket.id, T0)
+        .await
+        .unwrap();
+    ticket.id
+}
+
+async fn raise_node_limit(fixture: &RemoteFixture, max_parallel_jobs: u32) {
+    let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .scheduler_node_limits()
+        .set_node_limit_in_tx(&mut tx, fixture.node_id, max_parallel_jobs, T0)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A second ready transcode worker on the fixture's node.
+async fn add_transcode_worker(
+    fixture: &RemoteFixture,
+    accelerator: Option<serde_json::Value>,
+) -> voom_core::WorkerId {
+    let worker = fixture
+        .cp
+        .register_worker_for_node(RegisterWorkerForNodeInput {
+            node_id: fixture.node_id,
+            token: fixture.token.clone(),
+            name: "second-transcode-worker".to_owned(),
+            kind: WorkerKind::Remote,
+            capabilities: vec![NewWorkerCapabilityDraft {
+                operation: ticket_op("transcode_video"),
+                codecs: Vec::new(),
+                hardware: Vec::new(),
+                artifact_access: vec!["shared_mount".to_owned()],
+                extra: json!({}),
+            }],
+            grants: vec![NewWorkerGrantDraft {
+                can_execute: vec![ticket_op("transcode_video")],
+                can_access_read: Vec::new(),
+                can_access_write: Vec::new(),
+                denies: Vec::new(),
+                max_parallel: json!({"*": 1}),
+            }],
+        })
+        .await
+        .unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .workers()
+        .bind_incarnation_in_tx(&mut tx, worker.id, fixture.node_id, fixture.incarnation_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    fixture
+        .cp
+        .remote_worker_readiness(RemoteWorkerReadinessInput {
+            node_id: fixture.node_id,
+            token: fixture.token.clone(),
+            incarnation_id: fixture.incarnation_id,
+            worker_id: worker.id,
+            readiness: WorkerReadiness::Ready,
+        })
+        .await
+        .unwrap();
+    declare_transcode_device(fixture, worker.id, accelerator).await;
+    worker.id
+}
+
+fn dispatched_assignment(dispatch: &RemoteLeaseDispatch) -> Option<&serde_json::Value> {
+    dispatch
+        .dispatch_payload
+        .pointer("/rendered_payload/media_dispatch/hardware_assignment")
+}
+
+async fn assert_missing_capability(fixture: &RemoteFixture, key: &str) {
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input(key, key))
+        .await
+        .unwrap();
+    let RemoteAcquireOutcome::NoCandidate {
+        scheduler_decision_id,
+        ..
+    } = outcome
+    else {
+        panic!("{key}: expected no candidate, got {outcome:?}");
+    };
+    let decision = fixture
+        .cp
+        .scheduler_decision(scheduler_decision_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decision.reason_code,
+        SchedulerReasonCode::MissingCapability,
+        "{key}"
+    );
+    assert_eq!(evidence_counts(fixture).await.0, 0, "{key}: no lease");
+}
+
+#[tokio::test]
+async fn owner_node_nvenc_dispatch_names_the_leasing_workers_device() {
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    let ticket =
+        ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("software")).await;
+    let before = fixture.cp.tickets().get(ticket).await.unwrap().unwrap();
+
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("nvenc", "nvenc"))
+        .await
+        .unwrap();
+
+    let dispatch = leased_dispatch(&outcome);
+    assert_eq!(
+        dispatched_assignment(dispatch),
+        Some(&nvidia_assignment(GPU_A))
+    );
+    let after = fixture.cp.tickets().get(ticket).await.unwrap().unwrap();
+    assert_eq!(
+        after.payload, before.payload,
+        "a retry may use another device"
+    );
+}
+
+#[tokio::test]
+async fn owner_node_transcode_is_not_leased_to_a_worker_that_cannot_run_it() {
+    for (name, accelerator, profile) in [
+        ("nvenc-on-software-worker", None, nvenc_profile("software")),
+        (
+            "missing-decoder",
+            Some(nvidia_accelerator(GPU_A, &["hevc_cuvid"])),
+            nvenc_profile("nvidia"),
+        ),
+        (
+            "software-on-bound-worker",
+            Some(nvidia_accelerator(GPU_A, &[])),
+            software_profile(),
+        ),
+    ] {
+        let (fixture, root, location) = transcode_fixture(accelerator).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        assert_missing_capability(&fixture, name).await;
+    }
+}
+
+#[tokio::test]
+async fn owner_node_software_transcode_carries_no_assignment() {
+    let (fixture, root, location) = transcode_fixture(None).await;
+    ready_transcode_ticket(&fixture, root, location, 0, software_profile()).await;
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("software", "software"))
+        .await
+        .unwrap();
+    assert_eq!(dispatched_assignment(leased_dispatch(&outcome)), None);
+}
+
+/// ADR 0049 §7: completion repeats the assignment that was dispatched. The node agent
+/// turns the conflict into a `MalformedWorkerResult` failure of the ticket.
+#[tokio::test]
+async fn owner_node_transcode_completes_only_with_the_assignment_it_was_sent() {
+    let nvidia = || {
+        (
+            Some(nvidia_accelerator(GPU_A, &[])),
+            nvenc_profile("software"),
+        )
+    };
+    let vaapi = || {
+        (
+            Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &[])),
+            vaapi_profile("nv12", "software"),
+        )
+    };
+    let software = || (None, software_profile());
+    // (name, device with its profile, reported assignment, whether it is accepted)
+    for (name, (device, profile), reported, accepted) in [
+        (
+            "nvidia-match",
+            nvidia(),
+            Some(nvidia_assignment(GPU_A)),
+            true,
+        ),
+        (
+            "nvidia-other",
+            nvidia(),
+            Some(nvidia_assignment(GPU_B)),
+            false,
+        ),
+        ("nvidia-missing", nvidia(), None, false),
+        ("nvidia-unreadable", nvidia(), Some(json!("gpu")), false),
+        (
+            "vaapi-match",
+            vaapi(),
+            Some(vaapi_assignment(PCI_8BIT)),
+            true,
+        ),
+        (
+            "vaapi-other",
+            vaapi(),
+            Some(vaapi_assignment(PCI_10BIT)),
+            false,
+        ),
+        ("software-match", software(), None, true),
+        (
+            "software-null",
+            software(),
+            Some(serde_json::Value::Null),
+            true,
+        ),
+        (
+            "software-on-gpu",
+            software(),
+            Some(nvidia_assignment(GPU_A)),
+            false,
+        ),
+    ] {
+        let (fixture, root, location) = transcode_fixture(device).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        let outcome = fixture
+            .cp
+            .remote_acquire(fixture.acquire_input(name, name))
+            .await
+            .unwrap();
+        let dispatch = leased_dispatch(&outcome);
+        let plan = &dispatch.artifact_access_plan;
+        let mut input = fixture.complete_input(dispatch.lease_id, name, name);
+        input.result = json!({"artifact_access": {
+            "validated": true,
+            "owner_node_id": plan.owner_node_id,
+            "access_evidence": plan.access_evidence,
+        }});
+        if let Some(reported) = reported {
+            input.result["hardware_assignment"] = reported;
+        }
+        let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+        let checked = fixture
+            .cp
+            .remote_complete_preflight_in_tx(&mut tx, &input)
+            .await
+            .map(|_| ());
+        drop(tx);
+        if accepted {
+            checked.unwrap_or_else(|error| panic!("{name}: {error}"));
+            continue;
+        }
+        let error = fixture.cp.remote_complete(input).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Conflict, "{name}: {error}");
+        assert!(
+            error.to_string().contains("hardware assignment"),
+            "{name}: {error}"
+        );
+        assert_eq!(
+            count(&fixture.cp, EventKind::TicketSucceeded).await,
+            0,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_node_transcode_with_an_underivable_requirement_reaches_the_worker() {
+    // NVIDIA decode of a codec no decoder exists for: skipping it would leave the
+    // ticket ready forever, so the worker takes it and reports the failure.
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    let ticket = ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("nvidia")).await;
+    sqlx::query(
+        "UPDATE tickets SET payload = \
+         json_set(payload, '$.rendered_payload.source_video_codec', 'prores') WHERE id = ?",
+    )
+    .bind(i64::try_from(ticket.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    let input = fixture.acquire_input("underivable", "underivable");
+    let outcome = fixture.cp.remote_acquire(input.clone()).await.unwrap();
+    assert_eq!(dispatched_assignment(leased_dispatch(&outcome)), None);
+    assert_eq!(fixture.cp.remote_acquire(input).await.unwrap(), outcome);
+}
+
+#[tokio::test]
+async fn an_incompatible_transcode_does_not_block_an_eligible_one() {
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    ready_transcode_ticket(&fixture, root, location, 10, software_profile()).await;
+    let nvenc =
+        ready_transcode_ticket(&fixture, root, location, 0, nvenc_profile("software")).await;
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("skip", "skip"))
+        .await
+        .unwrap();
+    assert_eq!(leased_dispatch(&outcome).ticket_id, nvenc);
+}
+
+#[tokio::test]
+async fn owner_node_devices_each_take_their_own_work_within_their_session_limit() {
+    let (fixture, root, location) = transcode_fixture(Some(nvidia_accelerator(GPU_A, &[]))).await;
+    let second = add_transcode_worker(&fixture, Some(nvidia_accelerator(GPU_B, &[]))).await;
+    // The node default admits one lease; this test is about device limits.
+    raise_node_limit(&fixture, 8).await;
+    for priority in 0..3 {
+        ready_transcode_ticket(
+            &fixture,
+            root,
+            location,
+            priority,
+            nvenc_profile("software"),
+        )
+        .await;
+    }
+    for (key, worker_id, uuid) in [
+        ("device-a", fixture.worker_id, GPU_A),
+        ("device-b", second, GPU_B),
+    ] {
+        let mut input = fixture.acquire_input(key, key);
+        input.worker_id = worker_id;
+        let outcome = fixture.cp.remote_acquire(input).await.unwrap();
+        assert_eq!(
+            dispatched_assignment(leased_dispatch(&outcome)),
+            Some(&nvidia_assignment(uuid)),
+            "{key}"
+        );
+    }
+    let full = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("device-a-full", "device-a-full"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(full, RemoteAcquireOutcome::NoCandidate { .. }),
+        "one session per device: {full:?}"
+    );
+}
+
+#[tokio::test]
+async fn owner_node_replay_returns_only_the_original_assignment() {
+    let nvidia = || {
+        let device = nvidia_accelerator(GPU_A, &[]);
+        (device, nvenc_profile("software"), nvidia_assignment(GPU_A))
+    };
+    let vaapi = || {
+        let device = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &["h264"]);
+        (
+            device,
+            vaapi_profile("nv12", "vaapi"),
+            vaapi_assignment(PCI_10BIT),
+        )
+    };
+    // (name, device with its profile and assignment, assignment that replaces the stored one)
+    let cases = [
+        ("nvidia-intact", nvidia(), None),
+        (
+            "nvidia-other-token",
+            nvidia(),
+            Some(json!({"backend": "nvidia", "device_uuid": GPU_A,
+                "hardware_token": format!("nvidia:{GPU_B}")})),
+        ),
+        (
+            "nvidia-other-uuid",
+            nvidia(),
+            Some(json!({"backend": "nvidia", "device_uuid": GPU_B,
+                "hardware_token": format!("nvidia:{GPU_A}")})),
+        ),
+        ("nvidia-removed", nvidia(), Some(serde_json::Value::Null)),
+        ("vaapi-intact", vaapi(), None),
+        (
+            "vaapi-other-device",
+            vaapi(),
+            Some(vaapi_assignment(PCI_8BIT)),
+        ),
+        ("vaapi-removed", vaapi(), Some(serde_json::Value::Null)),
+    ];
+    for (name, (device, profile, expected), replacement) in cases {
+        let (fixture, root, location) = transcode_fixture(Some(device)).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        let input = fixture.acquire_input(name, name);
+        let first = fixture.cp.remote_acquire(input.clone()).await.unwrap();
+        let assigned = dispatched_assignment(leased_dispatch(&first));
+        assert_eq!(assigned, Some(&expected), "{name}");
+        let Some(replacement) = replacement else {
+            assert_eq!(fixture.cp.remote_acquire(input).await.unwrap(), first);
+            continue;
+        };
+        let mut data = stored_acquire_data(&fixture, name).await;
+        let envelope = data
+            .pointer_mut("/dispatch_payload/rendered_payload/media_dispatch")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        envelope.insert("hardware_assignment".to_owned(), replacement);
+        envelope.retain(|_, value| !value.is_null());
+        overwrite_acquire_data(&fixture, name, data).await;
+        let error = fixture.cp.remote_acquire(input).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{name}");
+    }
+}
+
+const PCI_8BIT: &str = "0000:03:00.0";
+const PCI_10BIT: &str = "0000:f4:00.0";
+
+fn vaapi_accelerator(address: &str, formats: &[&str], decoders: &[&str]) -> serde_json::Value {
+    let mut device = json!({
+        "backend": "vaapi",
+        "pci_address": address,
+        "device_name": "Test GPU",
+        "driver_version": "Mesa Gallium 26.1.5 radeonsi",
+        "encoders": ["hevc_vaapi"],
+        "decoders": decoders,
+        "max_sessions": 1
+    });
+    // A real 8-bit-only row omits the key (ADR 0158).
+    if formats != ["nv12"] {
+        device["encode_pixel_formats"] = json!(formats);
+    }
+    device
+}
+
+fn vaapi_assignment(address: &str) -> serde_json::Value {
+    json!({
+        "backend": "vaapi",
+        "hardware_token": format!("vaapi:pci-{address}"),
+        "pci_address": address
+    })
+}
+
+fn vaapi_profile(pixel_format: &str, decode: &str) -> serde_json::Value {
+    let codec_profile = if pixel_format == "p010" {
+        "main10"
+    } else {
+        "main"
+    };
+    json!({"name": "hevc-vaapi", "target_codec": "hevc", "encoder": "hevc_vaapi", "qp": 24,
+        "codec_profile": codec_profile, "pixel_format": pixel_format,
+        "decode": {"backend": decode}})
+}
+
+#[tokio::test]
+async fn owner_node_vaapi_work_goes_only_to_a_device_that_supports_it() {
+    // The basic device takes only the last ticket; the other two need the full one.
+    let (fixture, root, location) =
+        transcode_fixture(Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &[]))).await;
+    let full = vaapi_accelerator(PCI_10BIT, &["nv12", "p010"], &["h264"]);
+    let second = add_transcode_worker(&fixture, Some(full)).await;
+    raise_node_limit(&fixture, 8).await;
+    let mut tickets = Vec::new();
+    for (priority, profile) in [
+        (2, vaapi_profile("p010", "software")),
+        (1, vaapi_profile("nv12", "vaapi")),
+        (0, vaapi_profile("nv12", "software")),
+    ] {
+        tickets.push(ready_transcode_ticket(&fixture, root, location, priority, profile).await);
+    }
+    for (key, worker_id, ticket, address) in [
+        ("basic", fixture.worker_id, tickets[2], PCI_8BIT),
+        ("full", second, tickets[0], PCI_10BIT),
+    ] {
+        let mut input = fixture.acquire_input(key, key);
+        input.worker_id = worker_id;
+        let outcome = fixture.cp.remote_acquire(input).await.unwrap();
+        let dispatch = leased_dispatch(&outcome);
+        assert_eq!(dispatch.ticket_id, ticket, "{key}");
+        assert_eq!(
+            dispatched_assignment(dispatch),
+            Some(&vaapi_assignment(address)),
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_node_vaapi_transcode_is_not_leased_to_a_worker_that_cannot_run_it() {
+    let basic = || Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &["hevc"]));
+    for (name, accelerator, profile) in [
+        (
+            "ten-bit-on-8-bit-device",
+            basic(),
+            vaapi_profile("p010", "software"),
+        ),
+        (
+            "missing-decode-codec",
+            basic(),
+            vaapi_profile("nv12", "vaapi"),
+        ),
+        (
+            "vaapi-on-software-worker",
+            None,
+            vaapi_profile("nv12", "software"),
+        ),
+        (
+            "vaapi-on-nvidia-device",
+            Some(nvidia_accelerator(GPU_A, &[])),
+            vaapi_profile("nv12", "software"),
+        ),
+        ("nvenc-on-vaapi-device", basic(), nvenc_profile("software")),
+        ("software-on-vaapi-device", basic(), software_profile()),
+    ] {
+        let (fixture, root, location) = transcode_fixture(accelerator).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        assert_missing_capability(&fixture, name).await;
+    }
 }

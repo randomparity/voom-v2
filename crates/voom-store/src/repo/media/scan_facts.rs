@@ -8,7 +8,8 @@
 //! ino)` is the physical-object key; the caller additionally confirms content
 //! identity before attaching, because filesystems recycle inode numbers.
 
-use sqlx::{Row, Sqlite, Transaction};
+use crate::StoreTx;
+use sqlx::Row;
 use time::OffsetDateTime;
 use voom_core::{
     FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator, StorageRootId, VoomError,
@@ -39,7 +40,7 @@ pub struct ScannedAddressMatch {
 
 /// Find the live file identity currently occupying one exact rooted address.
 pub async fn find_live_scanned_address_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
 ) -> Result<Option<ScannedAddressMatch>, VoomError> {
@@ -54,7 +55,7 @@ pub async fn find_live_scanned_address_in_tx(
     )
     .bind(i64_from_u64(storage_root_id.0, "scan storage root id")?)
     .bind(provider_relative_locator.as_str())
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|error| VoomError::database_context("scan rooted-address lookup", error))?;
     let Some(row) = row else {
@@ -91,7 +92,7 @@ pub async fn find_live_scanned_address_in_tx(
 /// are stored as the signed reinterpretation of the OS-reported `u64`
 /// identifiers (lossless).
 pub async fn record_scan_fact_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_location_id: FileLocationId,
     dev: u64,
     ino: u64,
@@ -120,7 +121,7 @@ pub async fn record_scan_fact_in_tx(
         concat!(module_path!(), ": ", stringify!(nlink)),
     )?)
     .bind(&ts)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("scan_file_facts insert", e))?;
     Ok(())
@@ -135,7 +136,7 @@ pub async fn record_scan_fact_in_tx(
 /// the physical object (a first sighting, a same-path re-scan, or a
 /// byte-identical copy on a different inode).
 pub async fn find_live_hardlink_location_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     dev: u64,
     ino: u64,
     storage_root_id: StorageRootId,
@@ -174,7 +175,7 @@ pub async fn find_live_hardlink_location_in_tx(
         "candidate storage root id",
     )?)
     .bind(provider_relative_locator.as_str())
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("scan_file_facts hardlink lookup", e))?;
 

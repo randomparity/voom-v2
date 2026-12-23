@@ -29,6 +29,20 @@ pub(crate) fn parse_iso8601(s: &str) -> Result<OffsetDateTime, VoomError> {
         .map_err(|e| VoomError::database_context(format!("parse iso8601 {s:?}"), e))
 }
 
+/// `now + ttl`, rejected before any write when it leaves the timestamp range.
+pub(crate) fn checked_expiry(
+    now: OffsetDateTime,
+    ttl: time::Duration,
+    operation: &str,
+) -> Result<OffsetDateTime, VoomError> {
+    now.checked_add(ttl).ok_or_else(|| {
+        VoomError::Config(format!(
+            "{operation}: ttl {}s from {now} exceeds the representable timestamp range",
+            ttl.whole_seconds()
+        ))
+    })
+}
+
 pub(crate) fn serialize_json<T: Serialize + ?Sized>(
     v: &T,
     field: &str,

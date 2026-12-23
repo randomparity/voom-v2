@@ -13,6 +13,7 @@ use time::{Duration, OffsetDateTime};
 use voom_core::{IssueId, IssuePriority, VoomError};
 use voom_events::payload::IssueLifecyclePayload;
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::issues::{IssueFilter, IssueListPage, IssueRecord};
 
 use crate::ControlPlane;
@@ -30,7 +31,7 @@ impl ControlPlane {
         cursor: Option<u64>,
         limit: u32,
     ) -> Result<IssueListPage, VoomError> {
-        self.issues.list_issues(filter, cursor, limit).await
+        self.issues().list_issues(filter, cursor, limit).await
     }
 
     /// Read one issue by id.
@@ -38,7 +39,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn get_issue(&self, id: IssueId) -> Result<Option<IssueRecord>, VoomError> {
-        self.issues.get_issue(id).await
+        self.issues().get_issue(id).await
     }
 
     /// Override an issue's priority (and optionally its reason), emitting
@@ -55,7 +56,7 @@ impl ControlPlane {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "issues: update_issue_priority").await?;
         let record = self
-            .issues
+            .issues()
             .update_priority_in_tx(&mut tx, id, priority, priority_reason.as_deref(), now)
             .await?;
         if let Some(record) = &record {
@@ -73,7 +74,7 @@ impl ControlPlane {
     pub async fn resolve_issue(&self, id: IssueId) -> Result<Option<IssueRecord>, VoomError> {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "issues: resolve_issue").await?;
-        let record = self.issues.resolve_in_tx(&mut tx, id, now).await?;
+        let record = self.issues().resolve_in_tx(&mut tx, id, now).await?;
         if let Some(record) = &record {
             self.emit_issue_event(&mut tx, record, true, now).await?;
         }
@@ -94,7 +95,10 @@ impl ControlPlane {
         let now = self.clock().now();
         let until = now + Duration::days(i64::from(days));
         let mut tx = begin_write_first(&self.pool, "issues: suppress_issue").await?;
-        let record = self.issues.suppress_in_tx(&mut tx, id, until, now).await?;
+        let record = self
+            .issues()
+            .suppress_in_tx(&mut tx, id, until, now)
+            .await?;
         if let Some(record) = &record {
             self.emit_issue_event(&mut tx, record, false, now).await?;
         }
@@ -110,7 +114,7 @@ impl ControlPlane {
     pub async fn accept_issue(&self, id: IssueId) -> Result<Option<IssueRecord>, VoomError> {
         let now = self.clock().now();
         let mut tx = begin_write_first(&self.pool, "issues: accept_issue").await?;
-        let record = self.issues.accept_in_tx(&mut tx, id, now).await?;
+        let record = self.issues().accept_in_tx(&mut tx, id, now).await?;
         if let Some(record) = &record {
             self.emit_issue_event(&mut tx, record, false, now).await?;
         }
@@ -120,7 +124,7 @@ impl ControlPlane {
 
     async fn emit_issue_event(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         record: &IssueRecord,
         is_resolution: bool,
         now: OffsetDateTime,
@@ -139,7 +143,7 @@ impl ControlPlane {
             Event::IssueUpdated(payload)
         };
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::System,
             Some(record.id.0),

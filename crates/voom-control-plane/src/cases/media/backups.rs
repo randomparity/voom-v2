@@ -19,7 +19,7 @@ impl ControlPlane {
         after_id: Option<u64>,
         limit: u32,
     ) -> Result<Vec<Backup>, VoomError> {
-        self.backups.list(status, after_id, limit).await
+        self.backups().list(status, after_id, limit).await
     }
 
     /// Fetch one backup record by id.
@@ -27,6 +27,6 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `SqliteBackupRepo::get` errors.
     pub async fn get_backup(&self, id: BackupId) -> Result<Option<Backup>, VoomError> {
-        self.backups.get(id).await
+        self.backups().get(id).await
     }
 }

@@ -23,8 +23,9 @@ use voom_store::repo::execution::leases::NewLease;
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 use voom_store::repo::execution::workers::{NewCapability, NewGrant};
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileAssetRepo, FileVersionRepo, IngestOutcome, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, NewFileVersion, ProducedBy,
 };
+use voom_store::test_support::IdentityRepoTestExt as _;
 use voom_worker_protocol::{
     ClientHandle, DispatchStream, HandshakeResponse, NdjsonReader, OperationKind, OperationRequest,
     OperationResponse, PercentBps, ProgressFrame, ProtocolError, WorkerCredentials,
@@ -34,7 +35,7 @@ use super::super::leases::retry_on_database_locked;
 use super::{
     CapacityDeferredTestSync, DispatchIdentity, DispatchReadyOutcome, NodeLocalSettleTestSync,
     RunInvocation, RunLoopState, SpawnOutcome, WorkflowFailureDisposition, WorkflowIdleState,
-    workflow_failure_source,
+    settlement_failure_source, workflow_failure_source,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal};
 use crate::workflow::execution::executor::WorkflowExecutorOptions;
@@ -52,6 +53,61 @@ use crate::workflow::{WorkflowExecutor, WorkflowRunSummary};
 use voom_plan::TargetRef;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
+
+#[tokio::test]
+async fn offset_eligibility_executor_waits_and_dispatches_at_the_deadline() {
+    let fixture = ExecutorFixture::with_ready_tickets(1).await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    executor
+        .create_root_tickets(&fixture.plan, &workflow_id, job_id, T0)
+        .await
+        .unwrap();
+    let ticket = executor
+        .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    sqlx::query(
+        "UPDATE tickets SET next_eligible_at = '1969-12-31T21:00:00.000000001-03:00' WHERE id = ?",
+    )
+    .bind(i64::try_from(ticket.id.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    assert!(
+        !state.has_fatal_error(),
+        "a future ticket must not fail its workflow"
+    );
+    assert_eq!(fixture.lease_count().await, 0);
+    assert_eq!(
+        executor
+            .retry_delay(job_id, &workflow_id, T0)
+            .await
+            .unwrap(),
+        Some(Duration::from_nanos(1))
+    );
+    fixture.clock.advance(time::Duration::nanoseconds(1));
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    assert!(!state.has_fatal_error());
+    state.drain_active(&executor, &invocation).await;
+    assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
+    assert_eq!(fixture.job_state(job_id).await, "open");
+}
 
 #[tokio::test]
 async fn retry_on_database_locked_retries_locked_errors_until_success() {
@@ -114,7 +170,7 @@ async fn fail_job_reports_transition_failure_without_claiming_durable_failure() 
          BEFORE INSERT ON events WHEN NEW.kind = 'job.failed' \
          BEGIN SELECT RAISE(ABORT, 'reject job.failed'); END",
     )
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -129,7 +185,7 @@ async fn fail_job_reports_transition_failure_without_claiming_durable_failure() 
         .await;
 
     sqlx::query("DROP TRIGGER reject_job_failed_event")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(!error.job_failed);
@@ -161,11 +217,11 @@ async fn fail_job_preserves_transition_and_refresh_failures_in_order() {
          BEFORE INSERT ON events WHEN NEW.kind = 'job.failed' \
          BEGIN SELECT RAISE(ABORT, 'reject job.failed'); END",
     )
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     sqlx::query("ALTER TABLE leases RENAME TO unavailable_leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -180,11 +236,11 @@ async fn fail_job_preserves_transition_and_refresh_failures_in_order() {
         .await;
 
     sqlx::query("ALTER TABLE unavailable_leases RENAME TO leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     sqlx::query("DROP TRIGGER reject_job_failed_event")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(!error.job_failed);
@@ -212,7 +268,7 @@ async fn fail_job_preserves_original_when_refresh_fails_after_durable_transition
     let fixture = ExecutorFixture::without_workers(0).await;
     let job_id = fixture.open_workflow_job().await;
     sqlx::query("ALTER TABLE leases RENAME TO unavailable_leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -227,7 +283,7 @@ async fn fail_job_preserves_original_when_refresh_fails_after_durable_transition
         .await;
 
     sqlx::query("ALTER TABLE unavailable_leases RENAME TO leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(error.job_failed);
@@ -288,6 +344,25 @@ async fn fail_job_preserves_primary_database_source_when_transition_is_non_datab
 }
 
 #[test]
+fn settlement_failure_is_attached_to_the_primary_failure_source() {
+    let error = settlement_failure_source(
+        JobId(42),
+        VoomError::database_context("primary workflow query", sqlx::Error::RowNotFound),
+        &VoomError::Conflict("settlement poll failed".to_owned()),
+    );
+
+    assert_sqlx_source(&error, "no rows returned");
+    assert_fragments_in_order(
+        &error.to_string(),
+        &[
+            "primary workflow query",
+            "settling owner-node completions for job",
+            "settlement poll failed",
+        ],
+    );
+}
+
+#[test]
 fn failure_source_preserves_primary_database_source_when_refresh_is_non_database() {
     let error = workflow_failure_source(
         JobId(42),
@@ -314,7 +389,7 @@ async fn isolated_failure_refresh_error_is_fatal_and_preserves_ticket_diagnostic
     let fixture = ExecutorFixture::without_workers(0).await;
     let job_id = fixture.open_workflow_job().await;
     sqlx::query("ALTER TABLE leases RENAME TO unavailable_leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
@@ -329,7 +404,7 @@ async fn isolated_failure_refresh_error_is_fatal_and_preserves_ticket_diagnostic
         .await;
 
     sqlx::query("ALTER TABLE unavailable_leases RENAME TO leases")
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
     assert!(!error.job_failed);
@@ -913,7 +988,7 @@ async fn stopped_capacity_wait_leaves_restartable_durable_state() {
     assert!(run.await.unwrap_err().is_cancelled());
     let ticket_after = fixture
         .cp
-        .tickets
+        .tickets()
         .get(ticket_before.id)
         .await
         .unwrap()
@@ -1029,6 +1104,117 @@ async fn dropped_active_dispatch_recovers_through_durable_lease_expiry() {
     assert_eq!(fixture.worker_dispatch_count(worker_id), 1);
     assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
     assert_eq!(fixture.held_lease_count().await, 0);
+}
+
+/// Issue #937: the selector runs outside any transaction, so an operator's
+/// cancellation can commit after a worker selection fails and before the
+/// failure is recorded. The cancellation must win: the unserved ticket keeps its
+/// history exactly as cancellation found it, the run stops as a user
+/// cancellation instead of re-selecting, and work already in flight finishes on
+/// its own lease rather than being abandoned mid-lease.
+#[tokio::test]
+async fn cancellation_between_selection_and_record_preserves_ticket_history() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture.plan = WorkflowPlan {
+        id: "selection-cancel-test".to_owned(),
+        seed: 2,
+        nodes: vec![
+            simple_operation_node("hash-active", OperationKind::HashFile),
+            simple_operation_node("identify-unserved", OperationKind::IdentifyMedia),
+        ],
+        fan_out: crate::workflow::plan::model::FanOutPolicy { max_files: 2 },
+        concurrency: ConcurrencyPolicy {
+            max_in_flight_dispatches: 4,
+        },
+        timing: crate::workflow::plan::model::TimingPolicy {
+            base_duration_ms: 10,
+            jitter_ms: 0,
+        },
+    };
+    let hash_worker = fixture
+        .register_worker(
+            "hash-worker",
+            OperationKind::HashFile,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+    let job_id = fixture.open_workflow_job().await;
+    let sync = CapacityDeferredTestSync {
+        observed: Arc::new(tokio::sync::Notify::new()),
+        resume: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.pre_lease_record_sync = Some(sync.clone());
+    let executor = fixture.executor_with_options(options);
+    let plan = fixture.plan.clone();
+    let run = tokio::spawn(async move {
+        executor
+            .submit_and_run_invocation_in_job(
+                job_id,
+                "selection-cancel",
+                plan,
+                super::RunFailureMode::AbortJob,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), sync.observed.notified())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .cancel_job(job_id, "operator cancelled workflow".to_owned(), T0)
+        .await
+        .unwrap();
+    sync.resume.notify_one();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap_or_else(|_| panic!("a cancelled run must stop rather than re-select the ticket"))
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::UserCancellation);
+    assert!(!error.job_failed);
+    assert_eq!(error.summary.failure_count, 0);
+    assert_eq!(fixture.job_state(job_id).await, "cancelled");
+    assert_eq!(fixture.event_count("job.failed").await, 0);
+    let unserved = ticket_of_kind(&fixture, OperationKind::IdentifyMedia).await;
+    assert_eq!(unserved.state.as_str(), "ready");
+    assert_eq!(unserved.attempt, 0);
+    assert_eq!(
+        ticket_event_kinds(&fixture, unserved.id).await,
+        ["ticket.created", "ticket.ready"]
+    );
+    let drained = ticket_of_kind(&fixture, OperationKind::HashFile).await;
+    assert_eq!(drained.state.as_str(), "succeeded");
+    assert_eq!(fixture.worker_dispatch_count(hash_worker), 1);
+    assert_eq!(fixture.held_lease_count().await, 0);
+}
+
+async fn ticket_of_kind(fixture: &ExecutorFixture, operation: OperationKind) -> Ticket {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM tickets WHERE kind = ?")
+        .bind(workflow_ticket_op(operation).as_str())
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .tickets()
+        .get(TicketId(u64::try_from(id).unwrap()))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn ticket_event_kinds(fixture: &ExecutorFixture, ticket_id: TicketId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT kind FROM events WHERE subject_type = 'ticket' AND subject_id = ? ORDER BY event_id",
+    )
+    .bind(i64::try_from(ticket_id.0).unwrap())
+    .fetch_all(fixture.cp.pool_for_test())
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1438,6 +1624,38 @@ async fn mismatched_completed_task_identity_is_a_contextual_fatal_error() {
     }
 }
 
+/// #957: when a cancelled run drains its in-flight work and that drain records
+/// a fatal error, the fatal error is what the run reports. Replacing it with a
+/// plain cancellation would hide a lifecycle failure behind an operator action.
+#[tokio::test]
+async fn fatal_drain_error_survives_cancellation() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: "cancelled-drain-failure",
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.active.spawn(async { successful_dispatch_outcome() });
+
+    let error = state
+        .finish_cancelled_after_drain(&executor, &invocation, std::time::Instant::now())
+        .await;
+
+    assert_eq!(error.source.error_code(), ErrorCode::Internal);
+    assert!(
+        error
+            .source
+            .to_string()
+            .contains("without a dispatch identity")
+    );
+    assert_eq!(error.disposition, WorkflowFailureDisposition::Fatal);
+    assert!(!error.job_failed);
+}
+
 #[tokio::test]
 async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
     let fixture = ExecutorFixture::without_workers(0).await;
@@ -1451,6 +1669,8 @@ async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
     };
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
     state.active.spawn(async { successful_dispatch_outcome() });
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
 
     let error = state
         .fail_after_drain(
@@ -1469,6 +1689,12 @@ async fn drain_infrastructure_failure_supersedes_retained_ticket_error() {
             .contains("without a dispatch identity")
     );
     assert!(!error.source.to_string().contains("retained ticket failure"));
+    assert!(
+        logs.text()
+            .contains("dropped=worker crash: retained ticket failure"),
+        "{}",
+        logs.text()
+    );
     assert!(error.job_failed);
 }
 
@@ -1537,7 +1763,7 @@ async fn join_cleanup_database_failure_preserves_source_and_operation_count() {
         .spawn(async { std::future::pending::<DispatchOutcome>().await });
     state.active_identities.insert(handle.id(), identity);
     state.active.abort_all();
-    fixture.cp.pool.close().await;
+    fixture.cp.pool_for_test().close().await;
 
     state.drain_active(&executor, &invocation).await;
 
@@ -1596,27 +1822,388 @@ async fn ready_lookup_is_scoped_to_active_workflow_job() {
     assert_eq!(fixture.other_job_ready_count().await, 1);
 }
 
-#[tokio::test]
-async fn malformed_ready_ticket_payload_reports_read_error() {
-    let fixture = ExecutorFixture::without_workers(0).await;
-    let job_id = fixture.open_workflow_job().await;
-    fixture.seed_malformed_ready_workflow_ticket(job_id).await;
-    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+fn policy_hash_chain_plan() -> WorkflowPlan {
+    policy_chain_plan(vec![
+        policy_hash_node("policy-node_a", &[]),
+        policy_hash_node("policy-node_b", &["policy-node_a"]),
+    ])
+}
 
-    let err = executor
-        .submit_and_run_invocation_in_job(
+async fn hash_fixture() -> ExecutorFixture {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture
+        .register_worker(
+            "hash-worker",
+            OperationKind::HashFile,
+            4,
+            FakeBehavior::Success,
+        )
+        .await;
+    fixture
+}
+
+async fn run_invocation(
+    fixture: &ExecutorFixture,
+    options: WorkflowExecutorOptions,
+    job_id: JobId,
+    invocation_id: &str,
+    plan: WorkflowPlan,
+    mode: super::RunFailureMode,
+) -> Result<WorkflowRunSummary, crate::workflow::execution::executor::WorkflowRunError> {
+    let executor = fixture.executor_with_options(options);
+    let run = executor.submit_and_run_invocation_in_job(job_id, invocation_id, plan, mode);
+    match tokio::time::timeout(Duration::from_secs(10), run).await {
+        Ok(result) => result,
+        Err(elapsed) => panic!("a run holding an undecodable ticket must terminate: {elapsed}"),
+    }
+}
+
+async fn ticket_lease_count(fixture: &ExecutorFixture, ticket_id: TicketId) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE ticket_id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap()
+}
+
+async fn policy_node_ticket_state(fixture: &ExecutorFixture, node_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT state FROM tickets WHERE json_extract(payload, '$.node_id') = ?")
+        .bind(node_id)
+        .fetch_optional(fixture.cp.pool_for_test())
+        .await
+        .unwrap()
+}
+
+/// #957: one undecodable ticket no longer fails its whole run. It fails alone,
+/// through the lease-free writer (#956), and the decodable chain beside it —
+/// root and expansion child — still runs to success.
+#[tokio::test]
+async fn undecodable_ticket_in_mixed_batch_fails_alone_under_continue_independent() {
+    let fixture = hash_fixture().await;
+    let job_id = fixture.open_workflow_job().await;
+    let bad = fixture
+        .seed_malformed_ready_ticket(job_id, "mixed", 0)
+        .await;
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "mixed",
+        policy_hash_chain_plan(),
+        super::RunFailureMode::ContinueIndependent,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        error.disposition,
+        WorkflowFailureDisposition::IsolatedTicket
+    );
+    assert_eq!(error.source.error_code(), ErrorCode::MalformedTicketPayload);
+    assert!(!error.job_failed);
+    assert_eq!(fixture.ticket_state(bad.id).await, "failed");
+    assert_eq!(
+        fixture.first_ticket_failed_class().await,
+        "malformed_ticket_payload"
+    );
+    assert_eq!(ticket_lease_count(&fixture, bad.id).await, 0);
+    assert_eq!(
+        crate::cases::terminal_failure_issues(&fixture.cp)
+            .await
+            .len(),
+        1
+    );
+    for node in ["policy-node_a", "policy-node_b"] {
+        assert_eq!(
+            policy_node_ticket_state(&fixture, node).await.as_deref(),
+            Some("succeeded")
+        );
+    }
+}
+
+/// #957: a sibling already in flight when the undecodable ticket is settled is
+/// not abandoned in either mode: it finishes and its expansion child is
+/// created. `AbortJob` then fails the job, as for any terminal ticket failure.
+#[tokio::test]
+async fn undecodable_ticket_with_held_sibling_keeps_sibling_and_child_in_both_modes() {
+    for mode in [
+        super::RunFailureMode::AbortJob,
+        super::RunFailureMode::ContinueIndependent,
+    ] {
+        let fixture = hash_fixture().await;
+        let job_id = fixture.open_workflow_job().await;
+        // Priority -1 orders the root sibling first, so it is already spawned
+        // when the undecodable row is reached in the same batch.
+        let bad = fixture
+            .seed_malformed_ready_ticket(job_id, "held", -1)
+            .await;
+
+        let error = run_invocation(
+            &fixture,
+            WorkflowExecutorOptions::for_tests(),
             job_id,
-            "malformed-ready",
-            independent_hash_plan(0),
-            super::RunFailureMode::AbortJob,
+            "held",
+            policy_hash_chain_plan(),
+            mode,
         )
         .await
         .unwrap_err();
 
-    assert_eq!(err.source.error_code(), ErrorCode::Internal);
-    assert!(err.source.to_string().contains("workflow ready tickets"));
-    assert!(err.source.to_string().contains("payload decode"));
-    assert!(!err.source.to_string().contains("no dispatchable work"));
+        assert_eq!(error.source.error_code(), ErrorCode::MalformedTicketPayload);
+        assert_eq!(fixture.ticket_state(bad.id).await, "failed");
+        assert_eq!(
+            policy_node_ticket_state(&fixture, "policy-node_a")
+                .await
+                .as_deref(),
+            Some("succeeded")
+        );
+        let child = policy_node_ticket_state(&fixture, "policy-node_b").await;
+        assert!(
+            child.is_some(),
+            "the held sibling's expansion child must exist"
+        );
+        match mode {
+            super::RunFailureMode::AbortJob => assert!(error.job_failed),
+            super::RunFailureMode::ContinueIndependent => {
+                assert!(!error.job_failed);
+                assert_eq!(child.as_deref(), Some("succeeded"));
+            }
+        }
+    }
+}
+
+/// #957: a batch holding only an undecodable ticket terminates in both modes
+/// instead of spinning on a row that can never lease.
+#[tokio::test]
+async fn all_undecodable_batch_terminates_in_both_modes() {
+    for mode in [
+        super::RunFailureMode::AbortJob,
+        super::RunFailureMode::ContinueIndependent,
+    ] {
+        let fixture = ExecutorFixture::without_workers(0).await;
+        let job_id = fixture.open_workflow_job().await;
+        let bad = fixture
+            .seed_malformed_ready_ticket(job_id, "all-bad", 0)
+            .await;
+
+        let error = run_invocation(
+            &fixture,
+            WorkflowExecutorOptions::for_tests(),
+            job_id,
+            "all-bad",
+            independent_hash_plan(0),
+            mode,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.source.error_code(), ErrorCode::MalformedTicketPayload);
+        assert_eq!(fixture.ticket_state(bad.id).await, "failed");
+        match mode {
+            super::RunFailureMode::AbortJob => assert!(error.job_failed),
+            super::RunFailureMode::ContinueIndependent => {
+                assert!(!error.job_failed);
+                assert_eq!(
+                    error.disposition,
+                    WorkflowFailureDisposition::IsolatedTicket
+                );
+            }
+        }
+    }
+}
+
+/// #957: node-local tickets stay `ready` while their owner's agent works, so a
+/// full page of them used to end the pass and hide every row behind it. An
+/// undecodable media row hidden there also fails every remote acquire, which
+/// stops the agents that would drain the page. One pass must reach it.
+#[tokio::test]
+async fn held_node_local_page_cannot_hide_an_undecodable_ticket() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}-hidden", job_id.0);
+    let held = fixture
+        .seed_node_local_ready_ticket(job_id, &workflow_id, 1)
+        .await;
+    let bad = fixture
+        .seed_malformed_ready_ticket(job_id, "hidden", 0)
+        .await;
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.queue.ready_batch_size = 1;
+    let executor = fixture.executor_with_options(options);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        executor.dispatch_ready_tickets(&mut state, &invocation),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fixture.ticket_state(bad.id).await, "failed");
+    assert!(state.node_local_outstanding.contains_key(&held));
+    assert_eq!(
+        state.isolated_error.map(|error| error.error_code()),
+        Some(ErrorCode::MalformedTicketPayload)
+    );
+}
+
+/// #957 with #937: a cancellation committed before the lease-free failure is
+/// written wins. The undecodable row keeps its history exactly as found and
+/// the run stops as a user cancellation.
+#[tokio::test]
+async fn cancellation_before_undecodable_record_preserves_ticket() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let bad = fixture
+        .seed_malformed_ready_ticket(job_id, "cancel", 0)
+        .await;
+    let sync = CapacityDeferredTestSync {
+        observed: Arc::new(tokio::sync::Notify::new()),
+        resume: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.pre_lease_record_sync = Some(sync.clone());
+    let executor = fixture.executor_with_options(options);
+    let run = tokio::spawn(async move {
+        executor
+            .submit_and_run_invocation_in_job(
+                job_id,
+                "cancel",
+                independent_hash_plan(0),
+                super::RunFailureMode::AbortJob,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), sync.observed.notified())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .cancel_job(job_id, "operator cancelled workflow".to_owned(), T0)
+        .await
+        .unwrap();
+    sync.resume.notify_one();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::UserCancellation);
+    assert!(!error.job_failed);
+    assert_eq!(fixture.job_state(job_id).await, "cancelled");
+    let unchanged = fixture.cp.tickets().get(bad.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.state.as_str(), "ready");
+    assert_eq!(unchanged.attempt, 0);
+    assert_eq!(
+        ticket_event_kinds(&fixture, bad.id).await,
+        ["ticket.created", "ticket.ready"]
+    );
+}
+
+/// #957: contradictory history stays fail-loud. A ready undecodable row that a
+/// lease already concluded is storage corruption, reported by the #956 writer
+/// as a database error, and the executor fails the run with it rather than
+/// recording any retry.
+#[tokio::test]
+async fn undecodable_ready_ticket_with_concluded_lease_is_fatal() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    let worker = fixture
+        .register_worker(
+            "hash-worker",
+            OperationKind::HashFile,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+    let job_id = fixture.open_workflow_job().await;
+    let bad = fixture
+        .seed_malformed_ready_ticket(job_id, "corrupt", 0)
+        .await;
+    sqlx::query(
+        "INSERT INTO leases (ticket_id, worker_id, state, acquired_at, expires_at, \
+         last_heartbeat_at, ttl_seconds, release_reason, released_at) \
+         VALUES (?, ?, 'released', '1970-01-01T00:00:00Z', '1970-01-01T00:01:00Z', \
+                 '1970-01-01T00:00:00Z', 60, 'released', '1970-01-01T00:00:30Z')",
+    )
+    .bind(i64::try_from(bad.id.0).unwrap())
+    .bind(i64::try_from(worker.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "corrupt",
+        independent_hash_plan(0),
+        super::RunFailureMode::AbortJob,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::DbUnreachable);
+    assert_eq!(fixture.ticket_state(bad.id).await, "ready");
+}
+
+/// #957: only a row the lease-free writer contained may fail without decoding.
+/// A failed undecodable row carrying any other class is still corruption.
+#[tokio::test]
+async fn failed_undecodable_ticket_of_another_class_is_internal() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let bad = fixture
+        .seed_malformed_ready_ticket(job_id, "other", 0)
+        .await;
+    sqlx::query("UPDATE tickets SET state = 'failed' WHERE id = ?")
+        .bind(i64::try_from(bad.id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    voom_store::repo::audit::events::SqliteEventRepo::append_in_tx(
+        &fixture.cp.events(),
+        &mut tx,
+        voom_events::EventEnvelope {
+            occurred_at: T0,
+            subject_type: voom_events::SubjectType::Ticket,
+            subject_id: Some(bad.id.0),
+            trace_id: None,
+            payload: voom_events::Event::TicketFailedTerminal(
+                voom_events::payload::TicketFailedTerminalPayload {
+                    ticket_id: bad.id,
+                    attempt: 1,
+                    max_attempts: 1,
+                    reason: "seeded".to_owned(),
+                    class: FailureClass::WorkerCrash,
+                    issue_id: None,
+                },
+            ),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+
+    let error = executor
+        .first_failed_ticket_error(job_id, &format!("workflow-{}-other", job_id.0))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::Internal);
+    assert!(error.to_string().contains("payload decode"));
 }
 
 #[test]
@@ -1637,10 +2224,10 @@ fn planned_lineage_guard_rejects_incomplete_expectations() {
 #[tokio::test]
 async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
     let fixture = ExecutorFixture::without_workers(2).await;
-    let asset = fixture.cp.identity.create_file_asset(T0).await.unwrap();
+    let asset = fixture.cp.identity().create_file_asset(T0).await.unwrap();
     let planned = fixture
         .cp
-        .identity
+        .identity()
         .create_file_version(NewFileVersion {
             file_asset_id: asset.id,
             content_hash: "planned".to_owned(),
@@ -1653,10 +2240,13 @@ async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
         .unwrap();
     let job_id = fixture.open_workflow_job().await;
     // Hold the write lock so the call under test contends.
-    let mut promoter = fixture.cp.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut promoter =
+        voom_store::test_support::begin_test_immediate_tx(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
     let current = fixture
         .cp
-        .identity
+        .identity()
         .create_file_version_in_tx(
             &mut promoter,
             NewFileVersion {
@@ -1705,10 +2295,10 @@ async fn guarded_root_dispatch_waits_for_promoter_then_rejects_every_root() {
 #[tokio::test]
 async fn guarded_error_after_root_commit_reports_dispatch_started() {
     let fixture = ExecutorFixture::without_workers(1).await;
-    let asset = fixture.cp.identity.create_file_asset(T0).await.unwrap();
+    let asset = fixture.cp.identity().create_file_asset(T0).await.unwrap();
     let planned = fixture
         .cp
-        .identity
+        .identity()
         .create_file_version(NewFileVersion {
             file_asset_id: asset.id,
             content_hash: "planned".to_owned(),
@@ -1754,7 +2344,7 @@ async fn malformed_failure_event_payload_reports_event_id() {
     .bind("ticket")
     .bind(i64::try_from(ticket_id.0).unwrap())
     .bind(json!({"reason": "missing class"}).to_string())
-    .execute(&fixture.cp.pool)
+    .execute(fixture.cp.pool_for_test())
     .await
     .unwrap();
     let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
@@ -2144,6 +2734,194 @@ async fn malformed_policy_remux_payload_is_rejected_before_default_fallback() {
     assert_eq!(fixture.ticket_count().await, 0);
 }
 
+/// A hash root beside a remux whose filter keeps none of the source's audio.
+async fn no_kept_audio_fixture(remux_depends_on: &[&str]) -> (ExecutorFixture, FileVersionId) {
+    let fixture = hash_fixture().await;
+    fixture.seed_default_staging_root().await;
+    let (file_version_id, _location_id) = fixture.seed_local_source().await;
+    let snapshot_id = fixture.record_source_snapshot(file_version_id).await;
+    let remux = policy_remux_plan_with_payload(
+        TargetRef::FileVersion {
+            id: file_version_id,
+        },
+        json!({
+            "type": "remux",
+            "container": "mkv",
+            "source_media_snapshot_id": snapshot_id.0,
+            "track_actions": [{
+                "type": "keep_tracks",
+                "target": "audio",
+                "filter": {"type": "language_in", "values": ["fra"]}
+            }],
+            "track_order": ["video", "audio"],
+            "defaults": [],
+        }),
+    );
+    let mut node = remux.nodes[0].clone();
+    node.depends_on = remux_depends_on.iter().map(|&id| id.to_owned()).collect();
+    let mut fixture = fixture;
+    fixture.plan = policy_chain_plan(vec![policy_hash_node("policy-node_a", &[]), node]);
+    (fixture, file_version_id)
+}
+
+async fn assert_no_kept_audio_ticket_failed_alone(
+    fixture: &ExecutorFixture,
+    error: &crate::workflow::execution::executor::WorkflowRunError,
+) {
+    assert_eq!(error.source.error_code(), ErrorCode::PolicyValidationError);
+    assert!(
+        error
+            .source
+            .to_string()
+            .contains("no audio track survived the track filters"),
+        "{}",
+        error.source
+    );
+    assert_eq!(
+        policy_node_ticket_state(fixture, "policy-node_remux")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        fixture.first_ticket_failed_class().await,
+        "policy_validation_error"
+    );
+    assert_eq!(
+        crate::cases::terminal_failure_issues(&fixture.cp)
+            .await
+            .len(),
+        1
+    );
+}
+
+/// #1182: a file whose filters keep no audio fails its own ticket, whichever way
+/// the root tickets are created, and only `AbortJob` turns that into a failed job.
+#[tokio::test]
+async fn root_ticket_without_kept_audio_fails_alone() {
+    for guarded in [false, true] {
+        for mode in [
+            super::RunFailureMode::AbortJob,
+            super::RunFailureMode::ContinueIndependent,
+        ] {
+            let (fixture, file_version_id) = no_kept_audio_fixture(&[]).await;
+            let job_id = fixture.open_workflow_job().await;
+            let plan = fixture.plan.clone();
+            let error = if guarded {
+                let version = fixture
+                    .cp
+                    .identity()
+                    .get_file_version(file_version_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let guard = super::PlannedLineageGuard::new(
+                    1,
+                    vec![(version.file_asset_id, file_version_id)],
+                )
+                .unwrap();
+                fixture
+                    .executor_with_options(WorkflowExecutorOptions::for_tests())
+                    .submit_and_run_guarded_invocation_in_job(job_id, "audio", plan, mode, guard)
+                    .await
+                    .unwrap_err()
+            } else {
+                let options = WorkflowExecutorOptions::for_tests();
+                run_invocation(&fixture, options, job_id, "audio", plan, mode)
+                    .await
+                    .unwrap_err()
+            };
+
+            assert_no_kept_audio_ticket_failed_alone(&fixture, &error).await;
+            match mode {
+                super::RunFailureMode::AbortJob => assert!(error.job_failed),
+                super::RunFailureMode::ContinueIndependent => {
+                    assert!(!error.job_failed);
+                    assert_eq!(
+                        error.disposition,
+                        WorkflowFailureDisposition::IsolatedTicket
+                    );
+                    assert_eq!(
+                        policy_node_ticket_state(&fixture, "policy-node_a")
+                            .await
+                            .as_deref(),
+                        Some("succeeded")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// #1182: the same holds for a ticket created when its parent succeeds.
+#[tokio::test]
+async fn dependent_ticket_without_kept_audio_fails_alone() {
+    let (fixture, _) = no_kept_audio_fixture(&["policy-node_a"]).await;
+    let job_id = fixture.open_workflow_job().await;
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "audio",
+        fixture.plan.clone(),
+        super::RunFailureMode::ContinueIndependent,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(!error.job_failed);
+    assert_no_kept_audio_ticket_failed_alone(&fixture, &error).await;
+}
+
+/// #1182 with #937: a cancellation that lands before the ticket is created wins,
+/// even when a worker could take the ticket. The ticket keeps its history and the
+/// run ends as a cancellation.
+#[tokio::test]
+async fn cancelled_job_leaves_a_ticket_without_kept_audio_unfailed() {
+    for worker_registered in [false, true] {
+        let (mut fixture, _) = no_kept_audio_fixture(&[]).await;
+        fixture.plan.nodes.remove(0);
+        if worker_registered {
+            fixture
+                .register_worker_without_runtime("node-remux", OperationKind::Remux, 1)
+                .await;
+        }
+        let job_id = fixture.open_workflow_job().await;
+        fixture
+            .cp
+            .cancel_job(job_id, "operator cancelled workflow".to_owned(), T0)
+            .await
+            .unwrap();
+
+        let error = run_invocation(
+            &fixture,
+            WorkflowExecutorOptions::for_tests(),
+            job_id,
+            "audio",
+            fixture.plan.clone(),
+            super::RunFailureMode::ContinueIndependent,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.source.error_code(),
+            ErrorCode::UserCancellation,
+            "worker registered: {worker_registered}: {}",
+            error.source
+        );
+        assert_eq!(fixture.job_state(job_id).await, "cancelled");
+        let ticket = ticket_of_kind(&fixture, OperationKind::Remux).await;
+        assert_eq!(ticket.state.as_str(), "ready");
+        assert_eq!(ticket.attempt, 0);
+        assert_eq!(
+            ticket_event_kinds(&fixture, ticket.id).await,
+            ["ticket.created", "ticket.ready"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn policy_remux_without_snapshot_pin_is_rejected_before_ticket_creation() {
     let mut fixture = ExecutorFixture::without_workers(0).await;
@@ -2441,7 +3219,7 @@ async fn seed_terminally_ineligible_worker(
         TerminalWorkerIneligibility::Stale => {
             sqlx::query("UPDATE workers SET status = 'stale' WHERE id = ?")
                 .bind(i64::try_from(worker.id.0).unwrap())
-                .execute(&fixture.cp.pool)
+                .execute(fixture.cp.pool_for_test())
                 .await
                 .unwrap();
         }
@@ -2561,7 +3339,7 @@ impl ExecutorFixture {
         let pool_for_seed = pool.clone();
         let clock = Arc::new(ManualClock::new(T0));
         let cp = crate::ControlPlane::open_with_pool_and_rng(
-            pool,
+            pool.into(),
             clock.clone(),
             Arc::new(Mutex::new(FrozenRng::new(0))),
         )
@@ -2679,7 +3457,7 @@ impl ExecutorFixture {
     async fn second_control_plane(&self) -> crate::ControlPlane {
         let pool = voom_store::connect(&self.database_url).await.unwrap();
         crate::ControlPlane::open_with_pool_and_rng(
-            pool,
+            pool.into(),
             self.clock.clone(),
             Arc::new(Mutex::new(FrozenRng::new(0))),
         )
@@ -2743,7 +3521,7 @@ impl ExecutorFixture {
              WHERE kind LIKE 'synthetic.workflow.operation.%' AND state = 'ready' \
              ORDER BY id ASC LIMIT 1",
         )
-        .fetch_optional(&self.cp.pool)
+        .fetch_optional(self.cp.pool_for_test())
         .await
         .unwrap();
         self.workflow_ticket_by_id(id).await
@@ -2755,7 +3533,7 @@ impl ExecutorFixture {
              WHERE kind LIKE 'synthetic.workflow.operation.%' \
              ORDER BY id ASC LIMIT 1",
         )
-        .fetch_optional(&self.cp.pool)
+        .fetch_optional(self.cp.pool_for_test())
         .await
         .unwrap();
         self.workflow_ticket_by_id(id).await
@@ -2764,7 +3542,7 @@ impl ExecutorFixture {
     async fn workflow_ticket_by_id(&self, id: Option<i64>) -> Option<Ticket> {
         let id = id?;
         self.cp
-            .tickets
+            .tickets()
             .get(TicketId(u64::try_from(id).unwrap()))
             .await
             .unwrap()
@@ -2777,7 +3555,7 @@ impl ExecutorFixture {
         )
         .bind(i64::try_from(ticket_id.0).unwrap())
         .bind(kind)
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap()
     }
@@ -2824,7 +3602,7 @@ impl ExecutorFixture {
 
     async fn lease_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM leases")
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -2832,7 +3610,7 @@ impl ExecutorFixture {
     async fn ticket_count_for_job(&self, job_id: JobId) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -2843,7 +3621,7 @@ impl ExecutorFixture {
              WHERE subject_type = 'ticket' \
                AND kind IN ('ticket.created', 'ticket.ready')",
         )
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap()
     }
@@ -2895,14 +3673,14 @@ impl ExecutorFixture {
 
     async fn held_lease_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM leases WHERE state = 'held'")
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
 
     async fn ticket_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets")
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -2910,7 +3688,7 @@ impl ExecutorFixture {
     async fn job_state(&self, job_id: JobId) -> String {
         sqlx::query_scalar("SELECT state FROM jobs WHERE id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -2918,7 +3696,7 @@ impl ExecutorFixture {
     async fn job_state_and_epoch(&self, job_id: JobId) -> (String, i64) {
         sqlx::query_as("SELECT state, epoch FROM jobs WHERE id = ?")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -2929,7 +3707,7 @@ impl ExecutorFixture {
              WHERE job_id = ? AND state IN ('pending', 'ready', 'leased')",
         )
         .bind(i64::try_from(job_id.0).unwrap())
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap()
     }
@@ -2937,7 +3715,7 @@ impl ExecutorFixture {
     async fn leased_ticket_count(&self, job_id: JobId) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ? AND state = 'leased'")
             .bind(i64::try_from(job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -2958,7 +3736,7 @@ impl ExecutorFixture {
         let (acquired_at, last_heartbeat_at): (String, String) =
             sqlx::query_as("SELECT acquired_at, last_heartbeat_at FROM leases WHERE id = ?")
                 .bind(i64::try_from(lease_id.0).unwrap())
-                .fetch_one(&self.cp.pool)
+                .fetch_one(self.cp.pool_for_test())
                 .await
                 .unwrap();
         (
@@ -3000,7 +3778,7 @@ impl ExecutorFixture {
             rendered_payload,
             timing: EffectiveTiming::for_test(10, 1),
             source_file: None,
-            declared_artifact_access: declaration_for(operation, Some(&source)).unwrap(),
+            declared_artifact_access: declaration_for(operation, Some(&source), None).unwrap(),
         }
         .to_ticket_payload()
         .unwrap();
@@ -3023,9 +3801,16 @@ impl ExecutorFixture {
         self.other_job_id = Some(job.id);
     }
 
-    async fn seed_malformed_ready_workflow_ticket(&self, job_id: JobId) {
+    /// A ready ticket of invocation `invocation_id` whose payload keeps only the
+    /// fields that scope it to the workflow, so it never decodes.
+    async fn seed_malformed_ready_ticket(
+        &self,
+        job_id: JobId,
+        invocation_id: &str,
+        priority: i64,
+    ) -> Ticket {
         let operation = OperationKind::HashFile;
-        let workflow_id = format!("workflow-{}-malformed-ready", job_id.0);
+        let workflow_id = format!("workflow-{}-{invocation_id}", job_id.0);
         let payload = WorkflowTicketPayload::new_for_test(
             &workflow_id,
             "executor-test-0",
@@ -3047,7 +3832,7 @@ impl ExecutorFixture {
             .create_ticket(NewTicket {
                 job_id: Some(job_id),
                 kind: workflow_ticket_op(operation),
-                priority: 0,
+                priority,
                 payload,
                 max_attempts: 1,
                 created_at: T0,
@@ -3066,15 +3851,76 @@ impl ExecutorFixture {
         sqlx::query("UPDATE tickets SET payload = ? WHERE id = ?")
             .bind(malformed.to_string())
             .bind(i64::try_from(ticket.id.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
+        self.cp.tickets().get(ticket.id).await.unwrap().unwrap()
+    }
+
+    /// A ready ticket carrying the ADR 0075 `media_dispatch` envelope, which
+    /// the bundled executor hands to its storage owner's agent and never leases.
+    async fn seed_node_local_ready_ticket(
+        &self,
+        job_id: JobId,
+        workflow_id: &str,
+        priority: i64,
+    ) -> TicketId {
+        let operation = OperationKind::TranscodeVideo;
+        let mut rendered_payload = json!({
+            "operation": operation_name(operation),
+            "branch_id": "root",
+            "duration_ms": 10_u64,
+            "progress_interval_ms": 1_u64,
+            "media_dispatch": {"operation": "transcode_video"},
+        });
+        rendered_payload["source_storage_root_id"] = json!(3_u64);
+        rendered_payload["source_location_id"] = json!(7_u64);
+        rendered_payload["destination_storage_root_id"] = json!(3_u64);
+        let source = TicketStorageSource::Location {
+            storage_root_id: StorageRootId(3),
+            file_location_id: FileLocationId(7),
+        };
+        let payload = WorkflowTicketPayload {
+            workflow_id: workflow_id.to_owned(),
+            plan_id: "executor-test-0".to_owned(),
+            node_id: "transcode".to_owned(),
+            branch_id: "root".to_owned(),
+            operation,
+            rendered_payload,
+            timing: EffectiveTiming::for_test(10, 1),
+            source_file: None,
+            declared_artifact_access: declaration_for(
+                operation,
+                Some(&source),
+                Some(StorageRootId(3)),
+            )
+            .unwrap(),
+        }
+        .to_ticket_payload()
+        .unwrap();
+        let ticket = self
+            .cp
+            .create_ticket(NewTicket {
+                job_id: Some(job_id),
+                kind: workflow_ticket_op(operation),
+                priority,
+                payload,
+                max_attempts: 1,
+                created_at: T0,
+            })
+            .await
+            .unwrap();
+        self.cp
+            .mark_ready_if_unblocked(ticket.id, T0)
+            .await
+            .unwrap();
+        ticket.id
     }
 
     async fn other_job_ready_count(&self) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ? AND state = 'ready'")
             .bind(i64::try_from(self.other_job_id.unwrap().0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3085,7 +3931,7 @@ impl ExecutorFixture {
              WHERE kind = 'ticket.failed_terminal' \
              ORDER BY event_id ASC LIMIT 1",
         )
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap();
         serde_json::from_str::<Value>(&payload).unwrap()["class"]
@@ -3145,7 +3991,7 @@ impl ExecutorFixture {
         let result = sqlx::query("UPDATE file_locations SET retired_at = ? WHERE id = ?")
             .bind("1970-01-01T00:00:00Z")
             .bind(i64::try_from(source_location_id.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
         assert_eq!(result.rows_affected(), 1);
@@ -3204,7 +4050,7 @@ impl ExecutorFixture {
     async fn seed_default_staging_root(&self) {
         sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
             .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
     }
@@ -3223,7 +4069,7 @@ impl ExecutorFixture {
             .await
             .unwrap();
         let tickets = executor
-            .ready_workflow_tickets(job_id, &workflow_id)
+            .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
             .await
             .unwrap();
         assert_eq!(tickets.len(), 1);
@@ -3233,7 +4079,7 @@ impl ExecutorFixture {
     async fn event_count(&self, kind: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = ?")
             .bind(kind)
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3241,7 +4087,7 @@ impl ExecutorFixture {
     async fn ticket_state(&self, ticket_id: voom_core::TicketId) -> String {
         sqlx::query_scalar("SELECT state FROM tickets WHERE id = ?")
             .bind(i64::try_from(ticket_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap()
     }
@@ -3752,7 +4598,7 @@ async fn expand_successful_ticket_join_node_waits_for_all_parents() {
         "SELECT COUNT(*) FROM tickets WHERE json_extract(payload, '$.node_id') = ?",
     )
     .bind("policy-node_d")
-    .fetch_one(&fixture.cp.pool)
+    .fetch_one(fixture.cp.pool_for_test())
     .await
     .unwrap();
     assert_eq!(ticket_total, 1);
@@ -3815,6 +4661,7 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
     });
     rendered_payload["source_storage_root_id"] = json!(3_u64);
     rendered_payload["source_location_id"] = json!(7_u64);
+    rendered_payload["destination_storage_root_id"] = json!(3_u64);
     let source = TicketStorageSource::Location {
         storage_root_id: StorageRootId(3),
         file_location_id: FileLocationId(7),
@@ -3828,7 +4675,8 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
         rendered_payload,
         timing: EffectiveTiming::for_test(10, 1),
         source_file: None,
-        declared_artifact_access: declaration_for(operation, Some(&source)).unwrap(),
+        declared_artifact_access: declaration_for(operation, Some(&source), Some(StorageRootId(3)))
+            .unwrap(),
     }
     .to_ticket_payload()
     .unwrap();
@@ -3853,8 +4701,20 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
     let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
     let mut state = RunLoopState::new(job_id, Duration::ZERO);
     let mut accelerator_runtimes = None;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
     let outcome = executor
-        .try_spawn_dispatch(&mut state, ticket.clone(), &mut accelerator_runtimes)
+        .try_spawn_dispatch(
+            &mut state,
+            &invocation,
+            ticket.clone(),
+            &mut accelerator_runtimes,
+        )
         .await
         .unwrap();
 
@@ -3865,7 +4725,7 @@ async fn envelope_bearing_media_tickets_route_to_owner_node_execution() {
     );
     // No lease was minted and the bundled runtime was never consulted.
     assert_eq!(fixture.lease_count().await, 0);
-    let stored = fixture.cp.tickets.get(ticket.id).await.unwrap().unwrap();
+    let stored = fixture.cp.tickets().get(ticket.id).await.unwrap().unwrap();
     assert_eq!(
         stored.state,
         voom_store::repo::execution::tickets::TicketState::Ready
@@ -3972,6 +4832,271 @@ async fn owner_node_success_landing_before_the_finished_check_is_counted() {
 }
 
 #[tokio::test]
+async fn owner_node_success_landing_before_a_failure_conclusion_is_counted() {
+    // Issue #561. The failure conclusions (`fail_job`, `finish_isolated_failure`,
+    // `fail_after_drain`) report their summary without the settlement pass
+    // `conclude_run` runs (#545), so an owner-node success that lands after the
+    // loop's last settlement pass is missing from `per_operation` even though
+    // the ticket is durably succeeded. A second owner-node ticket stays held so
+    // the run cannot conclude through `conclude_run`; cancelling the job inside
+    // the window drives the cancellation exit of the externally-leased wait.
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    let (file_version_id, _location_id) = fixture.seed_local_source().await;
+    let snapshot_id = fixture.record_source_snapshot(file_version_id).await;
+    let mut plan = policy_remux_plan_for_snapshot(
+        TargetRef::FileVersion {
+            id: file_version_id,
+        },
+        snapshot_id,
+    );
+    let mut second = plan.nodes[0].clone();
+    second.id = "policy-node_remux_second".to_owned();
+    plan.nodes.push(second);
+    plan.fan_out.max_files = 2;
+    fixture.plan = plan;
+    fixture.seed_default_staging_root().await;
+    let agent_worker_id = fixture
+        .register_worker(
+            "owner-node-agent",
+            OperationKind::Remux,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.node_local_settle_sync = Some(NodeLocalSettleTestSync {
+        observed: Arc::clone(&observed),
+        resume: Arc::clone(&resume),
+        held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let executor = fixture.executor_with_options(options);
+    let job_id = fixture.open_workflow_job().await;
+    let plan = fixture.plan.clone();
+    let run = tokio::spawn(async move {
+        executor
+            .submit_and_run_invocation_in_job(
+                job_id,
+                "phase-0",
+                plan,
+                super::RunFailureMode::ContinueIndependent,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the run loop must reach its settlement hold"));
+    let ticket = fixture.first_workflow_ticket().await;
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id: ticket.id,
+            worker_id: agent_worker_id,
+            ttl: time::Duration::seconds(5),
+            now: fixture.cp.clock().now(),
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .release_lease(lease.id, json!({}), fixture.cp.clock().now())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .cancel_job(
+            job_id,
+            "operator cancelled workflow".to_owned(),
+            fixture.cp.clock().now(),
+        )
+        .await
+        .unwrap();
+    resume.notify_one();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap_or_else(|_| panic!("the cancelled run must conclude"))
+        .unwrap()
+        .err()
+        .unwrap_or_else(|| panic!("a cancelled run must fail"));
+    assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
+    assert_eq!(
+        error.summary.operation_count(OperationKind::Remux),
+        1,
+        "a success landing before a failure conclusion must reach the partial summary"
+    );
+}
+
+#[tokio::test]
+async fn owner_node_success_settled_after_a_failure_conclusion_is_counted_not_expanded() {
+    // Issue #971. The settlement pass #561 added to the failure conclusions
+    // must count an owner-node success without expanding it: the job is already
+    // terminal, so its children could never lease. The held second root keeps the
+    // run from concluding; the child depends on the first root, so expanding
+    // that succeeded ticket would create it.
+    //
+    // Issue #561. The failure conclusions (`fail_job`, `finish_isolated_failure`,
+    // `fail_after_drain`) report their summary without the settlement pass
+    // `conclude_run` runs (#545), so an owner-node success that lands after the
+    // loop's last settlement pass is missing from `per_operation` even though
+    // the ticket is durably succeeded. A second owner-node ticket stays held so
+    // the run cannot conclude through `conclude_run`; cancelling the job inside
+    // the window drives the cancellation exit of the externally-leased wait.
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    let (file_version_id, _location_id) = fixture.seed_local_source().await;
+    let snapshot_id = fixture.record_source_snapshot(file_version_id).await;
+    let mut plan = policy_remux_plan_for_snapshot(
+        TargetRef::FileVersion {
+            id: file_version_id,
+        },
+        snapshot_id,
+    );
+    let mut second = plan.nodes[0].clone();
+    second.id = "policy-node_remux_second".to_owned();
+    let mut child = plan.nodes[0].clone();
+    child.id = "policy-node_remux_child".to_owned();
+    child.depends_on = vec![plan.nodes[0].id.clone()];
+    plan.nodes.push(second);
+    plan.nodes.push(child);
+    plan.fan_out.max_files = 2;
+    fixture.plan = plan;
+    fixture.seed_default_staging_root().await;
+    let agent_worker_id = fixture
+        .register_worker(
+            "owner-node-agent",
+            OperationKind::Remux,
+            1,
+            FakeBehavior::Success,
+        )
+        .await;
+
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut options = WorkflowExecutorOptions::for_tests();
+    options.node_local_settle_sync = Some(NodeLocalSettleTestSync {
+        observed: Arc::clone(&observed),
+        resume: Arc::clone(&resume),
+        held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let executor = fixture.executor_with_options(options);
+    let job_id = fixture.open_workflow_job().await;
+    let plan = fixture.plan.clone();
+    let run = tokio::spawn(async move {
+        executor
+            .submit_and_run_invocation_in_job(
+                job_id,
+                "phase-0",
+                plan,
+                super::RunFailureMode::ContinueIndependent,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the run loop must reach its settlement hold"));
+    let ticket = fixture.first_workflow_ticket().await;
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id: ticket.id,
+            worker_id: agent_worker_id,
+            ttl: time::Duration::seconds(5),
+            now: fixture.cp.clock().now(),
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .release_lease(lease.id, json!({}), fixture.cp.clock().now())
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .cancel_job(
+            job_id,
+            "operator cancelled workflow".to_owned(),
+            fixture.cp.clock().now(),
+        )
+        .await
+        .unwrap();
+    resume.notify_one();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap_or_else(|_| panic!("the cancelled run must conclude"))
+        .unwrap()
+        .err()
+        .unwrap_or_else(|| panic!("a cancelled run must fail"));
+    assert_eq!(fixture.ticket_state(ticket.id).await, "succeeded");
+    assert_eq!(
+        error.summary.operation_count(OperationKind::Remux),
+        1,
+        "a success landing before a failure conclusion must reach the partial summary"
+    );
+    let child_tickets: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tickets WHERE json_extract(payload, '$.node_id') = ?",
+    )
+    .bind("policy-node_remux_child")
+    .fetch_one(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(
+        child_tickets, 0,
+        "a settlement after the job is terminal must not expand into it"
+    );
+}
+
+/// #1198: the owner agent clears a planned path before writing it, so two tickets
+/// that can run at once must never plan the same one.
+#[tokio::test]
+async fn same_named_policy_sources_plan_distinct_staging_paths() {
+    let mut fixture = ExecutorFixture::without_workers(0).await;
+    fixture.seed_default_staging_root().await;
+    let first_job = fixture.open_workflow_job().await;
+    let second_job = fixture.open_workflow_job().await;
+    let library = tempfile::tempdir().unwrap();
+
+    let mut locators = std::collections::BTreeSet::new();
+    for (folder, job_id, file) in [
+        ("S01", first_job, 1),
+        ("S02", first_job, 2),
+        ("S03", second_job, 1),
+    ] {
+        let (id, _) = fixture
+            .seed_local_source_at_path(
+                library.path().join(folder).join("clip.mp4"),
+                folder.as_bytes(),
+            )
+            .await;
+        let snapshot_id = fixture.record_source_snapshot(id).await;
+        fixture.plan = policy_remux_plan_for_snapshot(TargetRef::FileVersion { id }, snapshot_id);
+        let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+        let workflow_id = format!("workflow-{}-file-{file}-phase-0", job_id.0);
+        executor
+            .create_root_tickets(&fixture.plan, &workflow_id, job_id, T0)
+            .await
+            .unwrap();
+        let tickets = executor
+            .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
+            .await
+            .unwrap();
+        let payload = parse_payload(&tickets[0]).unwrap();
+        let locator =
+            payload.rendered_payload["media_dispatch"]["output"]["provider_relative_locator"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(locator.ends_with("/clip.remux.mkv"), "{locator}");
+        locators.insert(locator);
+    }
+    assert_eq!(locators.len(), 3, "{locators:?}");
+}
+
+#[tokio::test]
 async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_node() {
     // ADR 0075 flip: a policy remux root ticket whose planning inputs are all
     // durably derivable (live rooted source, snapshot, configured staging
@@ -3991,7 +5116,7 @@ async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_
     // at itself so the planned output resolves.
     sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
         .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-        .execute(&fixture.cp.pool)
+        .execute(fixture.cp.pool_for_test())
         .await
         .unwrap();
 
@@ -4005,7 +5130,7 @@ async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_
         .unwrap();
 
     let tickets = executor
-        .ready_workflow_tickets(job_id, &workflow_id)
+        .ready_workflow_tickets(job_id, &workflow_id, &HashMap::new())
         .await
         .unwrap();
     assert_eq!(tickets.len(), 1);
@@ -4032,9 +5157,16 @@ async fn envelope_backed_policy_media_tickets_render_dispatches_and_route_owner_
     }
 
     let mut accelerator_runtimes: Option<WorkerRuntimeRegistry> = None;
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
     let outcome = executor
         .try_spawn_dispatch(
             &mut RunLoopState::new(job_id, std::time::Duration::ZERO),
+            &invocation,
             tickets[0].clone(),
             &mut accelerator_runtimes,
         )
@@ -4141,4 +5273,737 @@ async fn heartbeat_cancellation_preserves_partial_frame() {
     result.unwrap();
     assert_eq!(fixture.held_lease_count().await, 0);
     assert_eq!(fixture.ticket_state(ticket_id).await, "succeeded");
+}
+
+/// Corrupt input must reach the workflow caller as `MALFORMED_MEDIA` with the
+/// worker's diagnostic, not `INTERNAL` (#935, ADR 0146).
+#[tokio::test]
+async fn malformed_media_error_frame_preserves_code_and_message() {
+    let fixture = ExecutorFixture::with_ready_tickets(0).await;
+    let (ticket_id, lease_id) = fixture
+        .create_heartbeat_test_lease(fixture.worker_id())
+        .await;
+    let frame = ProgressFrame::Error {
+        lease_id,
+        seq: 0,
+        emitted_at: T0,
+        class: FailureClass::MalformedMedia,
+        code: ErrorCode::MalformedMedia,
+        message: "Invalid data found when processing input".to_owned(),
+        payload: None,
+    };
+    let mut bytes = serde_json::to_vec(&frame).unwrap();
+    bytes.push(b'\n');
+    let (input, mut output) = tokio::io::duplex(4096);
+    output.write_all(&bytes).await.unwrap();
+    output.shutdown().await.unwrap();
+    let dispatch = DispatchStream {
+        response: OperationResponse {
+            lease_id,
+            accepted_at: T0,
+        },
+        frames: NdjsonReader::new(
+            Box::pin(input) as Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+            lease_id,
+        ),
+    };
+    let options = WorkflowExecutorOptions::for_tests();
+    let error = crate::workflow::execution::dispatch::consume_dispatch_stream(
+        &fixture.cp,
+        lease_id,
+        OperationKind::HashFile,
+        dispatch,
+        options.dispatch_options().stream_options(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code(), "MALFORMED_MEDIA");
+    assert_eq!(
+        error.to_string(),
+        "malformed media: Invalid data found when processing input"
+    );
+    assert_eq!(fixture.held_lease_count().await, 0);
+    assert_eq!(fixture.ticket_state(ticket_id).await, "failed");
+    let executor = fixture.executor_with_options(options);
+    let class = executor.ticket_failure_class(ticket_id).await.unwrap();
+    assert_eq!(class, Some(FailureClass::MalformedMedia));
+}
+
+const OTHER_NODE: i64 = 9_000_002;
+
+/// Declare a transcode worker on `node_id`, bound to an NVIDIA device or unbound.
+async fn declare_owner_worker(
+    fixture: &mut ExecutorFixture,
+    name: &str,
+    node_id: i64,
+    gpu: Option<&str>,
+) -> WorkerId {
+    let worker = fixture
+        .register_worker_without_runtime(name, OperationKind::TranscodeVideo, 1)
+        .await;
+    let (hardware, extra) = gpu.map_or_else(
+        || (json!([]), json!({})),
+        |uuid| {
+            let token = format!("nvidia:{uuid}");
+            let accelerator = json!({
+                "backend": "nvidia", "hardware_token": token, "device_uuid": uuid,
+                "device_name": "Test GPU", "driver_version": "595.80",
+                "encoders": ["hevc_nvenc"], "decoders": [], "max_sessions": 1
+            });
+            (json!([token]), json!({"accelerator": accelerator}))
+        },
+    );
+    let pool = fixture.cp.pool_for_test();
+    let id = i64::try_from(worker.0).unwrap();
+    sqlx::query("UPDATE workers SET node_id = ? WHERE id = ?")
+        .bind(node_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE worker_capabilities SET hardware = ?, extra = ? WHERE worker_id = ?")
+        .bind(hardware.to_string())
+        .bind(extra.to_string())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    worker
+}
+
+/// Give a seeded node-local ticket a profile and an output root.
+async fn set_owner_transcode(fixture: &ExecutorFixture, ticket_id: TicketId, encoder: &str) {
+    let mut profile = json!({
+        "name": "hevc", "target_codec": "hevc", "encoder": encoder, "preset": "medium"
+    });
+    profile[if encoder == "libx265" { "crf" } else { "cq" }] = json!(24);
+    sqlx::query(
+        "UPDATE tickets SET payload = json_set(payload, \
+         '$.rendered_payload.resolved_profile', json(?), \
+         '$.rendered_payload.media_dispatch.output', json(?)) WHERE id = ?",
+    )
+    .bind(profile.to_string())
+    .bind(json!({"storage_root_id": voom_store::test_support::TEST_STORAGE_ROOT_ID.0}).to_string())
+    .bind(i64::try_from(ticket_id.0).unwrap())
+    .execute(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+}
+
+/// One ready owner-node transcode whose output root belongs to the shared test node,
+/// plus a second node.
+async fn owner_transcode_fixture(encoder: &str) -> (ExecutorFixture, JobId, TicketId) {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let pool = fixture.cp.pool_for_test();
+    sqlx::query(
+        "INSERT INTO nodes (id, name, kind, status, registered_at, last_seen_at, retired_at, \
+         heartbeat_ttl_seconds, auth_token_hash, auth_token_hint, metadata, epoch) \
+         SELECT ?, 'other-owner', kind, status, registered_at, last_seen_at, retired_at, \
+         heartbeat_ttl_seconds, 'other-hash', auth_token_hint, metadata, epoch \
+         FROM nodes WHERE id = 9000001",
+    )
+    .bind(OTHER_NODE)
+    .execute(pool)
+    .await
+    .unwrap();
+    let job_id = fixture.open_workflow_job().await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let ticket_id = fixture
+        .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+        .await;
+    set_owner_transcode(&fixture, ticket_id, encoder).await;
+    (fixture, job_id, ticket_id)
+}
+
+async fn spawn_owner_transcode(
+    fixture: &ExecutorFixture,
+    job_id: JobId,
+    ticket: Ticket,
+) -> SpawnOutcome {
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+    executor
+        .try_spawn_dispatch(&mut state, &invocation, ticket, &mut None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn owner_node_transcode_fails_only_when_no_declared_worker_could_ever_run_it() {
+    const OWNER: i64 = 9_000_001;
+    // (name, encoder, workers as (node, gpu), whether the ticket is held)
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static [(i64, Option<&'static str>)],
+        bool,
+    );
+    let cases: [Case; 6] = [
+        (
+            "matching-gpu",
+            "hevc_nvenc",
+            &[(OWNER, Some("GPU-a"))],
+            true,
+        ),
+        ("nvenc-without-gpu", "hevc_nvenc", &[(OWNER, None)], false),
+        (
+            "gpu-on-another-node",
+            "hevc_nvenc",
+            &[(OWNER, None), (OTHER_NODE, Some("GPU-b"))],
+            false,
+        ),
+        ("software-worker", "libx265", &[(OWNER, None)], true),
+        (
+            "software-on-gpu-only",
+            "libx265",
+            &[(OWNER, Some("GPU-a"))],
+            false,
+        ),
+        ("no-transcode-worker", "libx265", &[], false),
+    ];
+    for (name, encoder, workers, held) in cases {
+        let (mut fixture, job_id, ticket_id) = owner_transcode_fixture(encoder).await;
+        for (index, (node, gpu)) in workers.iter().enumerate() {
+            declare_owner_worker(&mut fixture, &format!("worker-{index}"), *node, *gpu).await;
+        }
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+        if held {
+            assert!(
+                matches!(outcome, SpawnOutcome::NodeLocalDispatched),
+                "{name}"
+            );
+            assert_eq!(fixture.ticket_state(ticket_id).await, "ready", "{name}");
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    SpawnOutcome::PreLeaseTerminal(VoomError::NoEligibleWorker(_))
+                ),
+                "{name}"
+            );
+            assert_eq!(fixture.ticket_state(ticket_id).await, "failed", "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_node_transcode_waits_for_a_retired_but_suitable_worker() {
+    let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let worker = declare_owner_worker(&mut fixture, "gpu", 9_000_001, Some("GPU-a")).await;
+    sqlx::query("UPDATE workers SET status = 'retired', retired_at = ? WHERE id = ?")
+        .bind("1970-01-01T00:00:00Z")
+        .bind(i64::try_from(worker.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+    assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
+}
+
+#[tokio::test]
+async fn owner_node_transcode_that_changed_during_the_check_is_held() {
+    let (fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    // A worker took and finished the ticket after the executor read it.
+    sqlx::query("UPDATE tickets SET state = 'succeeded' WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+    assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
+    assert_eq!(fixture.ticket_state(ticket_id).await, "succeeded");
+}
+
+/// Settlement re-reads every failed media ticket, so it must not fold this one in twice
+/// and replace the cause the operator needs with a generic error.
+#[tokio::test]
+async fn unrunnable_owner_node_transcode_keeps_its_cause_through_settlement() {
+    let (fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+
+    executor
+        .dispatch_ready_tickets(&mut state, &invocation)
+        .await;
+    executor
+        .settle_node_local_completions(
+            &mut state,
+            &invocation,
+            super::spawn::SettlementMode::Expand,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.ticket_state(ticket_id).await, "failed");
+    let error = state.take_fatal_error().unwrap();
+    assert_eq!(error.error_code(), ErrorCode::NoEligibleWorker);
+    assert_eq!(state.summary.failure_count, 1);
+    let transcode = &state.summary.per_operation[&OperationKind::TranscodeVideo];
+    assert_eq!(transcode.failure_count, 1);
+}
+
+/// Lease one owner-node ticket and fail it with `reason` and `class`.
+async fn fail_owner_ticket(
+    fixture: &mut ExecutorFixture,
+    ticket_id: TicketId,
+    reason: &str,
+    class: FailureClass,
+) {
+    let name = format!("software-{ticket_id}");
+    let worker = declare_owner_worker(fixture, &name, 9_000_001, None).await;
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id,
+            worker_id: worker,
+            ttl: time::Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .fail_lease(lease.id, reason.to_owned(), class, T0)
+        .await
+        .unwrap();
+}
+
+/// The operator sees the worker's own reason and class, not a generic internal error.
+#[tokio::test]
+async fn failed_owner_node_transcode_reports_the_recorded_reason() {
+    let long = format!("artifact unavailable: {}the end", "x".repeat(5000));
+    let cases = [
+        (
+            FailureClass::MalformedWorkerResult,
+            "config invalid: hevc_vaapi requires scheduler assignment",
+            ErrorCode::MalformedWorkerResult,
+        ),
+        (
+            FailureClass::MalformedMedia,
+            "malformed media: no video stream",
+            ErrorCode::MalformedMedia,
+        ),
+        (
+            FailureClass::ArtifactUnavailable,
+            long.as_str(),
+            ErrorCode::ArtifactUnavailable,
+        ),
+    ];
+    for (class, reason, code) in cases {
+        for failure_mode in [
+            super::RunFailureMode::AbortJob,
+            super::RunFailureMode::ContinueIndependent,
+        ] {
+            let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+            fail_owner_ticket(&mut fixture, ticket_id, reason, class).await;
+            let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+            let mut state = RunLoopState::new(job_id, Duration::ZERO);
+            let workflow_id = format!("workflow-{}", job_id.0);
+            let invocation = RunInvocation {
+                job_id,
+                workflow_id: &workflow_id,
+                plan: &fixture.plan,
+                failure_mode,
+            };
+
+            // The first call settles the ticket; the loop then concludes the run.
+            let started = Instant::now();
+            let settled = executor
+                .conclude_run(&mut state, &invocation, started)
+                .await;
+            assert!(matches!(settled, Ok(None)));
+            let error = match state.take_fatal_error() {
+                Some(error) => error,
+                None => {
+                    executor
+                        .conclude_run(&mut state, &invocation, started)
+                        .await
+                        .unwrap_err()
+                        .source
+                }
+            };
+
+            assert_eq!(error.error_code(), code);
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("TranscodeVideo ticket {ticket_id} failed: ")),
+                "{message}"
+            );
+            if reason.len() > 4096 {
+                assert!(message.contains("[truncated ") && message.ends_with("the end"));
+                assert!(message.len() < 4300, "{}", message.len());
+            } else {
+                assert!(message.ends_with(reason), "{message}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_first_of_several_failed_owner_node_tickets_is_reported() {
+    let (mut fixture, job_id, first) = owner_transcode_fixture("libx265").await;
+    let workflow_id = format!("workflow-{}", job_id.0);
+    fail_owner_ticket(
+        &mut fixture,
+        first,
+        "first cause",
+        FailureClass::MalformedMedia,
+    )
+    .await;
+    for _ in 0..7 {
+        let later = fixture
+            .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+            .await;
+        fail_owner_ticket(
+            &mut fixture,
+            later,
+            "later cause",
+            FailureClass::ArtifactUnavailable,
+        )
+        .await;
+    }
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+
+    executor
+        .settle_node_local_completions(
+            &mut state,
+            &invocation,
+            super::spawn::SettlementMode::Expand,
+        )
+        .await
+        .unwrap();
+
+    let error = state.take_isolated_error().unwrap();
+    assert_eq!(error.error_code(), ErrorCode::MalformedMedia);
+    let transcode = &state.summary.per_operation[&OperationKind::TranscodeVideo];
+    assert_eq!(transcode.failure_count, 8);
+}
+
+#[tokio::test]
+async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit() {
+    for held in [false, true] {
+        let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_vaapi").await;
+        let worker = declare_owner_worker(&mut fixture, "vaapi", 9_000_001, None).await;
+        let mut accelerator = json!({
+            "backend": "vaapi", "pci_address": "0000:03:00.0", "device_name": "Test GPU",
+            "driver_version": "Mesa Gallium 26.1.5 radeonsi", "encoders": ["hevc_vaapi"],
+            "decoders": [], "max_sessions": 1
+        });
+        // A real 8-bit-only row omits the key (ADR 0158).
+        if held {
+            accelerator["encode_pixel_formats"] = json!(["nv12", "p010"]);
+        }
+        let pool = fixture.cp.pool_for_test();
+        sqlx::query("UPDATE worker_capabilities SET hardware = ?, extra = ? WHERE worker_id = ?")
+            .bind(json!(["vaapi:pci-0000:03:00.0"]).to_string())
+            .bind(json!({"accelerator": accelerator}).to_string())
+            .bind(i64::try_from(worker.0).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        let profile = json!({"name": "ten-bit", "target_codec": "hevc", "encoder": "hevc_vaapi",
+            "qp": 24, "codec_profile": "main10", "pixel_format": "p010"});
+        sqlx::query(
+            "UPDATE tickets SET payload = \
+             json_set(payload, '$.rendered_payload.resolved_profile', json(?)) WHERE id = ?",
+        )
+        .bind(profile.to_string())
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let outcome = spawn_owner_transcode(&fixture, job_id, ticket).await;
+        let state = fixture.ticket_state(ticket_id).await;
+        if held {
+            assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
+            assert_eq!(state, "ready");
+        } else {
+            assert!(matches!(
+                outcome,
+                SpawnOutcome::PreLeaseTerminal(VoomError::NoEligibleWorker(_))
+            ));
+            assert_eq!(state, "failed");
+        }
+    }
+}
+
+/// The operator needs the cause, and the durable record must name the same one.
+#[tokio::test]
+async fn aborted_job_reports_and_records_its_first_failure() {
+    let (mut fixture, job_id, _) = owner_transcode_fixture("libx265").await;
+    let workflow_id = format!("workflow-{}-several", job_id.0);
+    for (reason, class) in [
+        ("first cause", FailureClass::MalformedMedia),
+        ("later cause", FailureClass::ArtifactUnavailable),
+    ] {
+        let ticket = fixture
+            .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+            .await;
+        fail_owner_ticket(&mut fixture, ticket, reason, class).await;
+    }
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "several",
+        independent_hash_plan(0),
+        super::RunFailureMode::AbortJob,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::MalformedMedia);
+    assert!(error.source.to_string().contains("first cause"));
+    assert!(error.job_failed);
+    let recorded: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'job.failed'",
+    )
+    .fetch_one(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(recorded, error.source.to_string());
+}
+
+/// A failure already recorded outranks one met while the job is being failed.
+#[tokio::test]
+async fn failing_a_job_keeps_a_failure_recorded_earlier() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.record_fatal_error(VoomError::WorkerCrash("first cause".to_owned()));
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
+
+    let error = state
+        .fail_job(
+            &fixture.cp,
+            job_id,
+            VoomError::Internal("later cause".to_owned()),
+            Instant::now(),
+        )
+        .await;
+
+    assert_eq!(error.source.error_code(), ErrorCode::WorkerCrash);
+    assert!(error.job_failed);
+    let output = logs.text();
+    assert!(
+        output.contains("kept=worker crash: first cause"),
+        "{output}"
+    );
+    assert!(output.contains("later cause"), "{output}");
+}
+
+/// A continuing run reports one ticket failure; the operator finds the rest in the log.
+#[tokio::test]
+async fn isolated_failures_keep_the_first_and_log_the_rest() {
+    let mut state = RunLoopState::new(JobId(1), Duration::ZERO);
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
+    for reason in ["first cause", "second cause"] {
+        state.record_ticket_failure(
+            super::RunFailureMode::ContinueIndependent,
+            VoomError::WorkerCrash(reason.to_owned()),
+        );
+    }
+    super::spawn::record_terminal_dispatch_failure(
+        &mut state,
+        VoomError::WorkerCrash("third cause".to_owned()),
+        super::RunFailureMode::ContinueIndependent,
+        false,
+    );
+
+    let kept = state.take_isolated_error().unwrap().to_string();
+    assert!(kept.contains("first cause"), "{kept}");
+    let output = logs.text();
+    for reason in ["second cause", "third cause"] {
+        assert!(
+            output.contains(&format!("dropped=worker crash: {reason}")),
+            "{output}"
+        );
+    }
+}
+
+/// Failures met while draining or settling an ending run are not lost.
+#[tokio::test]
+async fn a_failed_run_logs_every_failure_it_does_not_report() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: "workflow-ended",
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let error = state
+        .fail_job(
+            &fixture.cp,
+            job_id,
+            VoomError::WorkerCrash("run cause".to_owned()),
+            Instant::now(),
+        )
+        .await;
+    state.record_fatal_error(VoomError::WorkerCrash("late fatal".to_owned()));
+    state.record_isolated_error(VoomError::WorkerCrash("late ticket".to_owned()));
+
+    let logs = crate::log_capture::LogBuffer::default();
+    let capture = logs.capture();
+    let error = executor
+        .settle_failed_run(&mut state, &invocation, error)
+        .await;
+    drop(capture);
+
+    assert_eq!(error.source.to_string(), "worker crash: run cause");
+    let output = logs.text();
+    for reason in ["late fatal", "late ticket"] {
+        assert!(
+            output.contains(&format!(
+                "kept=worker crash: run cause dropped=worker crash: {reason}"
+            )),
+            "{output}"
+        );
+    }
+}
+
+/// Settlement folds in media tickets and the join set folds in this run's own
+/// dispatches. Any other ticket finished by someone else, such as one whose lease
+/// expired, is found only when the run concludes, and must still name its cause.
+#[tokio::test]
+async fn ticket_failed_outside_the_run_reports_its_recorded_reason() {
+    for (failure_mode, job_state) in [
+        (super::RunFailureMode::AbortJob, "failed"),
+        (super::RunFailureMode::ContinueIndependent, "open"),
+    ] {
+        let fixture = ExecutorFixture::with_ready_tickets(0).await;
+        let worker_id = fixture.first_worker_id.unwrap();
+        let (ticket_id, lease_id) = fixture.create_heartbeat_test_lease(worker_id).await;
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let job_id = ticket.job_id.unwrap();
+        let reason = format!("{}source vanished", "x".repeat(5000));
+        fixture
+            .cp
+            .fail_lease(lease_id, reason, FailureClass::ArtifactUnavailable, T0)
+            .await
+            .unwrap();
+        let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+        let mut state = RunLoopState::new(job_id, Duration::ZERO);
+        let invocation = RunInvocation {
+            job_id,
+            workflow_id: "heartbeat-workflow",
+            plan: &fixture.plan,
+            failure_mode,
+        };
+
+        let error = executor
+            .conclude_run(&mut state, &invocation, Instant::now())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.source.error_code(), ErrorCode::ArtifactUnavailable);
+        let message = error.source.to_string();
+        assert!(
+            message.contains("workflow ticket hash failed: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("source vanished") && message.len() < 4300,
+            "{} {message}",
+            message.len()
+        );
+        assert_eq!(fixture.job_state(job_id).await, job_state);
+    }
+}
+
+#[tokio::test]
+async fn failed_ticket_without_a_recorded_failure_is_an_internal_error() {
+    let fixture = ExecutorFixture::with_ready_tickets(0).await;
+    let worker_id = fixture.first_worker_id.unwrap();
+    let (ticket_id, _) = fixture.create_heartbeat_test_lease(worker_id).await;
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    sqlx::query("UPDATE tickets SET state = 'failed' WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+
+    let error = executor
+        .first_failed_ticket_error(ticket.job_id.unwrap(), "heartbeat-workflow")
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(error.error_code(), ErrorCode::Internal);
+    assert!(
+        error
+            .to_string()
+            .ends_with("workflow ticket hash failed with no recorded failure"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn undecodable_ticket_failed_outside_the_run_reports_its_recorded_reason() {
+    let fixture = ExecutorFixture::with_ready_tickets(0).await;
+    let worker_id = fixture.first_worker_id.unwrap();
+    let (ticket_id, lease_id) = fixture.create_heartbeat_test_lease(worker_id).await;
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    fixture
+        .cp
+        .fail_lease(
+            lease_id,
+            "missing field node_id".to_owned(),
+            FailureClass::MalformedTicketPayload,
+            T0,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET payload = json_remove(payload, '$.node_id') WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+
+    let error = executor
+        .first_failed_ticket_error(ticket.job_id.unwrap(), "heartbeat-workflow")
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(error.error_code(), ErrorCode::MalformedTicketPayload);
+    assert!(
+        error
+            .to_string()
+            .ends_with(&format!("ticket {ticket_id} failed: missing field node_id")),
+        "{error}"
+    );
 }

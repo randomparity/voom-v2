@@ -1,5 +1,8 @@
 # Node-agent commit copy loop: 16 KiB against 1 MiB (#898)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-11-20 under the frozen [protocol](../../media-evidence-protocol.md). The
 verdict rule and the subset were fixed before any real-media cell in
 [the #898 spec](../../workflow/specs/2026-11-19-node-agent-copy-loop-898-design.md). These are
@@ -114,12 +117,14 @@ cost on the host; whether host-wide CPU changes too is unknown.
 - No production buffer change is made here. One `READ_BUFFER_BYTES` change changes this loop
   and the hash-only loops (#889) together; a change belongs to a separate implementation issue.
 
-## Reproduce
+## How the records were produced
 
 With a private manifest from the #788 `manifest` command and an empty scratch directory on the
-corpus's filesystem, outside the corpus:
+corpus's filesystem, outside the corpus.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-candidates.py prepare copy16k <scratch>/copy16k
 python3 scripts/media-evidence-candidates.py prepare copy1m <scratch>/copy1m
 python3 <scratch>/copy1m/scripts/media-evidence-copy.py run <private-dir>/local-manifest.json \
@@ -130,5 +135,5 @@ python3 scripts/media-evidence-copy.py compare <16k-record.json> <1m-record.json
 git worktree remove --force <scratch>/copy1m
 ```
 
-As-found cells drop `--evict`. Run each variant's own harness: it refuses an example built
-outside its checkout, because it reads the buffer from that checkout's source.
+As-found cells drop `--evict`. Each variant ran its own harness, which refused an example built
+outside its checkout, because it read the buffer from that checkout's source.

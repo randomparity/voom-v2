@@ -67,7 +67,7 @@ async fn control_plane_generates_token_from_injected_rng() {
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         Arc::new(SystemClock),
         Arc::new(Mutex::new(FrozenRng::new(0x0707_0707))),
     )
@@ -104,7 +104,7 @@ async fn control_plane_recovers_poisoned_rng_for_token_generation() {
         panic!("poison shared node-token rng");
     });
     assert!(poisoner.join().is_err());
-    let cp = crate::ControlPlane::open_with_pool_and_rng(pool, Arc::new(SystemClock), rng)
+    let cp = crate::ControlPlane::open_with_pool_and_rng(pool.into(), Arc::new(SystemClock), rng)
         .await
         .unwrap();
 

@@ -103,7 +103,7 @@ declaration, so it cannot carry this check.
 ## Alternatives Considered
 
 ### SQL in control-plane
-Rejected by guardrail `check-control-plane-sql-boundary`. All SQL must live in typed voom-store repository methods.
+Rejected by guardrail `check-control-plane-sql-boundary` (since replaced by `check-control-plane-sqlx-dev-only`, see ADR 0157). All SQL must live in typed voom-store repository methods.
 
 ### Accept root-keyed resolution with location id validation
 Rejected because it would still satisfy fabricated locations. The specification requires reading the `file_location_id` and verifying the row exists.
@@ -127,3 +127,11 @@ Resolution is covered by:
 ## Migration
 
 No database schema changes required. This is read-only resolution of existing tables (`library_roots`, `file_locations`, `node_incarnations`, `artifact_handles`, `artifact_locations`).
+
+## Later decision: declared destination root
+
+ADR 0147 (#484) retires constraint 1 under Context. The `write` entry of the seven
+output-producing operations now names the root the ticket writes, so resolution may read it
+as the destination. A staging or backup root owned by a different node now surfaces as
+`MixedOwner`. Constraint 3, the breadth of a root-addressed entry, is unchanged. This
+record's resolution decision is untouched.

@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::error::Error;
 
 use super::*;
@@ -24,7 +25,7 @@ fn sample_new_job() -> NewJob {
 #[tokio::test]
 async fn create_returns_job_in_open_state() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let job = repo.create(sample_new_job()).await.unwrap();
     assert!(job.id.0 > 0);
     assert_eq!(job.state, JobState::Open);
@@ -35,7 +36,7 @@ async fn create_returns_job_in_open_state() {
 #[tokio::test]
 async fn get_returns_created_row() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let job = repo.create(sample_new_job()).await.unwrap();
     let fetched = repo.get(job.id).await.unwrap().expect("present");
     assert_eq!(fetched.id, job.id);
@@ -64,7 +65,7 @@ async fn row_decode_preserves_sqlx_source() {
 #[tokio::test]
 async fn keyset_list_is_newest_first_and_pages_by_after_id() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let first = repo.create(sample_new_job()).await.unwrap();
     let second = repo.create(sample_new_job()).await.unwrap();
     let third = repo.create(sample_new_job()).await.unwrap();
@@ -95,7 +96,7 @@ async fn keyset_list_is_newest_first_and_pages_by_after_id() {
 #[tokio::test]
 async fn keyset_list_filters_by_state() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let open = repo.create(sample_new_job()).await.unwrap();
     let done = repo.create(sample_new_job()).await.unwrap();
     repo.succeed(done.id, OffsetDateTime::UNIX_EPOCH)
@@ -112,7 +113,7 @@ async fn keyset_list_filters_by_state() {
 #[tokio::test]
 async fn list_by_state_returns_open_jobs_ordered_by_priority_desc() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let _low = repo
         .create(NewJob {
             priority: 1,
@@ -142,7 +143,7 @@ async fn list_by_state_returns_open_jobs_ordered_by_priority_desc() {
 #[tokio::test]
 async fn succeed_open_job_bumps_epoch_and_transitions() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let job = repo.create(sample_new_job()).await.unwrap();
     let updated = repo
         .succeed(job.id, OffsetDateTime::UNIX_EPOCH)
@@ -155,7 +156,7 @@ async fn succeed_open_job_bumps_epoch_and_transitions() {
 #[tokio::test]
 async fn fail_open_job_bumps_epoch_and_transitions() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let job = repo.create(sample_new_job()).await.unwrap();
     let updated = repo.fail(job.id, OffsetDateTime::UNIX_EPOCH).await.unwrap();
     assert_eq!(updated.state, JobState::Failed);
@@ -164,7 +165,7 @@ async fn fail_open_job_bumps_epoch_and_transitions() {
 #[tokio::test]
 async fn cancel_open_job_bumps_epoch_and_transitions() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let job = repo.create(sample_new_job()).await.unwrap();
     let updated = repo
         .cancel(job.id, OffsetDateTime::UNIX_EPOCH)
@@ -176,7 +177,7 @@ async fn cancel_open_job_bumps_epoch_and_transitions() {
 #[tokio::test]
 async fn succeed_rejects_terminal_job() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool.clone());
+    let repo = SqliteJobRepo::new(pool.clone().into());
     let job = repo.create(sample_new_job()).await.unwrap();
     repo.succeed(job.id, OffsetDateTime::UNIX_EPOCH)
         .await
@@ -192,7 +193,7 @@ async fn succeed_rejects_terminal_job() {
 #[tokio::test]
 async fn cancel_missing_job_is_not_found() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool);
+    let repo = SqliteJobRepo::new(pool.into());
 
     let err = repo
         .cancel(JobId(999), OffsetDateTime::UNIX_EPOCH)
@@ -205,7 +206,7 @@ async fn cancel_missing_job_is_not_found() {
 #[tokio::test]
 async fn cancel_terminal_job_reports_its_state_as_conflict() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteJobRepo::new(pool);
+    let repo = SqliteJobRepo::new(pool.into());
     let job = repo.create(sample_new_job()).await.unwrap();
     repo.succeed(job.id, OffsetDateTime::UNIX_EPOCH)
         .await
@@ -220,4 +221,35 @@ async fn cancel_terminal_job_reports_its_state_as_conflict() {
         panic!("expected conflict");
     };
     assert!(message.contains("succeeded"), "got: {message}");
+}
+
+#[tokio::test]
+async fn get_in_tx_observes_state_inside_the_transaction() {
+    let (pool, _tmp) = pool().await;
+    let repo = SqliteJobRepo::new(pool.clone().into());
+    let job = repo.create(sample_new_job()).await.unwrap();
+    let mut tx = crate::tx::begin_write_first(&StorePool::wrap(&pool), "jobs_test: get_in_tx")
+        .await
+        .unwrap();
+    repo.cancel_in_tx(&mut tx, job.id, OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+
+    let seen = repo
+        .get_in_tx(&mut tx, job.id)
+        .await
+        .unwrap()
+        .expect("present");
+
+    assert_eq!(
+        seen.state,
+        JobState::Cancelled,
+        "a guard reading inside its transaction must see that transaction's writes"
+    );
+    assert!(
+        repo.get_in_tx(&mut tx, JobId(job.id.0 + 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

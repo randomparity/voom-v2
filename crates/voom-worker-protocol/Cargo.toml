@@ -20,16 +20,18 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 hex.workspace = true
+libc.workspace = true
 rand.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["serde", "parsing"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "fs"] }
 
 [dev-dependencies]
 reqwest = { workspace = true }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 trybuild.workspace = true
 

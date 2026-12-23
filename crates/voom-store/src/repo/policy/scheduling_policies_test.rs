@@ -8,7 +8,7 @@ async fn repo() -> (SqliteSchedulingPolicyRepo, voom_test_support::TempDatabase)
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteSchedulingPolicyRepo::new(pool), tmp)
+    (SqliteSchedulingPolicyRepo::new(pool.into()), tmp)
 }
 
 fn now() -> OffsetDateTime {

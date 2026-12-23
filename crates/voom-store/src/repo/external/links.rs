@@ -1,9 +1,13 @@
 //! `external_system_links` rows: external-ref ↔ internal-target correspondences
 //! a read-only sync records. The durable primitives the Sprint 20 sync loop
 //! reconciles.
+//!
+//! Unwired today: no sync loop calls these primitives yet. They are retained for
+//! the daemon (#1026) catalog sync (ADR 0029).
 
+use crate::StoreTx;
+use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{ExternalSystemId, ExternalSystemLinkId, VoomError};
 
@@ -58,7 +62,7 @@ impl SqliteExternalSystemRepo {
     /// Propagates database errors.
     pub async fn record_link_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewExternalLink,
         now: OffsetDateTime,
     ) -> Result<ExternalSystemLink, VoomError> {
@@ -79,7 +83,7 @@ impl SqliteExternalSystemRepo {
         )?)
         .bind(&input.external_ref)
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("external_system_links insert", e))?;
         Ok(ExternalSystemLink {
@@ -124,7 +128,7 @@ impl SqliteExternalSystemRepo {
     /// Propagates database and row-decode errors.
     pub async fn list_links_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         system_id: ExternalSystemId,
     ) -> Result<Vec<ExternalSystemLink>, VoomError> {
         let rows = sqlx::query(&format!(
@@ -135,7 +139,7 @@ impl SqliteExternalSystemRepo {
             system_id.0,
             concat!(module_path!(), ": ", stringify!(system_id.0)),
         )?)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("external_system_links list_in_tx", e))?;
         rows.iter().map(row_to_link).collect()
@@ -148,7 +152,7 @@ impl SqliteExternalSystemRepo {
     /// Propagates database and row-decode errors.
     pub async fn retire_link_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ExternalSystemLinkId,
         now: OffsetDateTime,
     ) -> Result<Option<ExternalSystemLink>, VoomError> {
@@ -161,7 +165,7 @@ impl SqliteExternalSystemRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("external_system_links retire", e))?
         .rows_affected();
@@ -175,7 +179,7 @@ impl SqliteExternalSystemRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("external_system_links retire get", e))?;
         row.as_ref().map(row_to_link).transpose()

@@ -2,8 +2,7 @@
 
 ## Status
 
-Open
-review-by: 2026-11-27
+> **Resolved by verifying the node token in a read-only transaction before `ControlPlane::begin_authenticated_remote_tx` opens the `BEGIN IMMEDIATE` transaction on every node-authenticated remote route** (2026-12-08)
 
 ## Concern
 

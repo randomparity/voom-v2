@@ -2,11 +2,11 @@
 //! or a fabricated owner access-plan consumption.
 
 use serde_json::{Value, json};
-use sqlx::{Sqlite, Transaction};
 use voom_core::ids::{ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
     ArtifactHandleId, FileLocationId, FileVersionId, MediaSnapshotId, NodeId, VoomError, WorkerId,
 };
+use voom_store::StoreTx;
 use voom_store::repo::execution::leases::Lease;
 use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::media::artifacts::{
@@ -18,9 +18,7 @@ use voom_store::repo::media::audio_extract_operations::{
 use voom_store::repo::media::audio_synthesis_operations::{
     AudioSynthesisOperationRecord, SqliteAudioSynthesisOperationRepo,
 };
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersion, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::{FileVersion, MediaSnapshot};
 
 use crate::ControlPlane;
 
@@ -69,40 +67,40 @@ fn validate_identity(identity: &AudioCommitIdentity) -> Result<(), VoomError> {
 
 async fn validate_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     owner: NodeId,
     identity: &AudioCommitIdentity,
     worker_result: &Value,
 ) -> Result<ValidatedCommit, VoomError> {
     validate_identity(identity)?;
     let record = cp
-        .artifacts
+        .artifacts()
         .get_commit_record_in_tx(tx, identity.commit_id)
         .await?
         .ok_or_else(missing)?;
     let verification = cp
-        .artifacts
+        .artifacts()
         .get_verification_in_tx(tx, identity.verification_id)
         .await?
         .ok_or_else(missing)?;
     let version = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, identity.version_id)
         .await?
         .ok_or_else(missing)?;
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, identity.location_id)
         .await?
         .ok_or_else(missing)?;
     let snapshot = cp
-        .identity
+        .identity()
         .get_media_snapshot_in_tx(tx, identity.snapshot_id)
         .await?
         .ok_or_else(missing)?;
     let (root_id, relative) = location.rooted_address()?;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(missing)?;
@@ -190,7 +188,7 @@ fn current_result(
 
 pub(super) async fn extraction_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     owner: NodeId,
     ticket: &Ticket,
     lease: &Lease,
@@ -230,7 +228,7 @@ pub(super) async fn extraction_in_tx(
             ));
         }
         let member = cp
-            .bundles
+            .bundles()
             .get_member_by_file_asset_in_tx(tx, committed.version.file_asset_id)
             .await?
             .ok_or_else(missing)?;
@@ -288,7 +286,7 @@ pub(super) async fn extraction_in_tx(
 
 pub(super) async fn synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     owner: NodeId,
     ticket: &Ticket,
     lease: &Lease,
@@ -314,7 +312,7 @@ pub(super) async fn synthesis_in_tx(
     let committed = validate_in_tx(cp, tx, owner, &identity, &raw).await?;
     if committed
         .original_worker_id
-        .is_some_and(|worker| worker.0 != attempt.worker_id)
+        .is_some_and(|worker| worker != attempt.worker_id)
     {
         return Err(VoomError::database(
             "committed synthesis original worker differs from its attempt".to_owned(),
@@ -357,7 +355,7 @@ pub(super) async fn synthesis_in_tx(
 
 async fn validate_original_provenance_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification: &ArtifactVerification,
     snapshot: &MediaSnapshot,
     version: &FileVersion,
@@ -370,7 +368,7 @@ async fn validate_original_provenance_in_tx(
             super::decode_report(&verification.report, "remote_completion")?;
         original.validate()?;
         let lease = cp
-            .leases
+            .leases()
             .get_in_tx(tx, original.lease_id)
             .await?
             .ok_or_else(missing)?;

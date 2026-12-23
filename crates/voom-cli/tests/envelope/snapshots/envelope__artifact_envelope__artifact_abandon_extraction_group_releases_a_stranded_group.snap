@@ -1,0 +1,84 @@
+---
+source: crates/voom-cli/tests/artifact_envelope.rs
+expression: json
+---
+[
+  {
+    "schema_version": "0",
+    "command": "artifact.abandon_extraction_group",
+    "status": "error",
+    "data": null,
+    "local": {
+      "db_url": "[db-url]",
+      "config_path": "[config-path]"
+    },
+    "warnings": [],
+    "error": {
+      "code": "NOT_FOUND",
+      "message": "not found: audio extraction operation 901"
+    }
+  },
+  {
+    "schema_version": "0",
+    "command": "artifact.abandon_extraction_group",
+    "status": "error",
+    "data": null,
+    "local": {
+      "db_url": "[db-url]",
+      "config_path": "[config-path]"
+    },
+    "warnings": [],
+    "error": {
+      "code": "CONFLICT",
+      "message": "conflict: extraction operation 900 is not a prepared or recovery_required group at generation 1"
+    }
+  },
+  {
+    "schema_version": "0",
+    "command": "artifact.abandon_extraction_group",
+    "status": "ok",
+    "data": {
+      "extraction_group": {
+        "operation_id": 900,
+        "dispatch_generation": 2,
+        "members": [
+          {
+            "commit_record_id": 1,
+            "artifact_handle_id": 1,
+            "verification_id": 1,
+            "target_path": "[artifact-dir]/member0.mp4",
+            "state": "failed"
+          },
+          {
+            "commit_record_id": 2,
+            "artifact_handle_id": 2,
+            "verification_id": 2,
+            "target_path": "[artifact-dir]/member1.mp4",
+            "state": "failed"
+          }
+        ]
+      }
+    },
+    "local": {
+      "db_url": "[db-url]",
+      "config_path": "[config-path]"
+    },
+    "warnings": [],
+    "error": null
+  },
+  {
+    "schema_version": "0",
+    "command": "artifact.abandon_extraction_group",
+    "status": "error",
+    "data": null,
+    "local": {
+      "db_url": "[db-url]",
+      "config_path": "[config-path]"
+    },
+    "warnings": [],
+    "error": {
+      "code": "CONFLICT",
+      "message": "conflict: extraction operation 900 is not a prepared or recovery_required group at generation 2"
+    }
+  }
+]

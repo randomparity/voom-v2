@@ -1,5 +1,8 @@
 # Single read: one full read per file (stage 5, #801)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 (local time) under the frozen [protocol](../../media-evidence-protocol.md),
 stage 5, "combined owner-side hash and probe in one pass". Design:
 [the #801 spec](../../workflow/specs/2026-10-29-single-read-design.md). These are measurements
@@ -40,7 +43,7 @@ skipped for budget.
 
 ### Reads per file
 
-The harness records `reads_per_file: 3` and counts `logical_bytes_read` as three whole-file
+The harness recorded `reads_per_file: 3` and counted `logical_bytes_read` as three whole-file
 reads per `observed` row (2805.9 GB per local repetition). That is the replayed sequence's
 constant, not what this variant read. Likewise `probe_observe_buffer_bytes: 16384` is read
 from the unchanged `observe.rs`, a read path this variant's probe worker no longer runs.
@@ -174,13 +177,15 @@ verification as in #797) covers the window, or whether the risk is accepted.
 - The network cell inherited client page cache from earlier activity, so its comparisons are
   not cache-equivalent.
 
-## Reproduce
+## How the records were produced
 
-Since #810, run this block from a checkout of `805f1729` to rebuild the recorded binaries.
+Since #810, the block ran from a checkout of `805f1729` to rebuild the recorded binaries.
 
-With private manifests from the #788 `manifest` command:
+With private manifests from the #788 `manifest` command.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-candidates.py prepare single-read <scratch>/single-read
 python3 <scratch>/single-read/scripts/media-evidence-baseline.py run \
   <private-dir>/local-manifest.json --max-bytes 3000000000000 --repetitions 3 --evict \

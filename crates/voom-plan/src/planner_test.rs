@@ -549,6 +549,11 @@ fn transcode_audio_untagged_language_emits_per_file_warning() {
         .collect::<Vec<_>>();
     assert_eq!(warnings.len(), 1, "{:?}", plan.diagnostics);
     assert_eq!(warnings[0].severity, PlanningDiagnosticSeverity::Warning);
+    // The filter asks for `eng`, so the untagged track did not match it (#1192).
+    assert_eq!(
+        warnings[0].message,
+        "an untagged audio track was evaluated as language und by this filter"
+    );
 }
 
 #[test]
@@ -2899,6 +2904,36 @@ fn synthesize_audio_plans_stable_companions_in_source_stream_order() {
         assert_eq!(companion["result_snapshot_stream_id"], id);
     }
     assert_eq!(payload, &second.nodes[0].operation_payload);
+}
+
+#[test]
+fn synthesize_audio_without_a_matching_source_is_a_no_op_without_an_error() {
+    let mut stereo = audio_stream(1, "eac3", "eng", Some(false));
+    stereo["channels"] = serde_json::json!(2);
+    let mut request =
+        request_with_synthesize_audio(snapshot_with_audio_streams(Some("mkv"), &[stereo]));
+    request.policy = policy(CompiledOperation::SynthesizeAudio(
+        voom_policy::compiled::CompiledSynthesizeAudioOperation {
+            target_codec: "aac".to_owned(),
+            container: "mkv".to_owned(),
+            target_channels: 2,
+            filter: Some(TrackFilter::Channels(
+                voom_policy::compiled::ChannelsTrackFilter {
+                    op: voom_policy::ComparisonOp::Gte,
+                    value: 6,
+                },
+            )),
+        },
+    ));
+
+    let plan = generate_plan(request).unwrap();
+
+    assert_eq!(plan.nodes[0].status, NodeStatus::NoOp);
+    assert_eq!(
+        plan.nodes[0].status_reason,
+        "no audio stream matches the synthesize source selector"
+    );
+    assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
 }
 
 #[test]

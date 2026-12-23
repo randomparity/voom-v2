@@ -17,7 +17,7 @@ time = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "io-util", "fs", "process"] }
 voom-control-plane = { workspace = true }
 voom-core = { workspace = true }
-voom-store = { workspace = true }
+voom-store = { workspace = true, features = ["test"] }
 voom-worker-protocol = { workspace = true }
 
 [dev-dependencies]

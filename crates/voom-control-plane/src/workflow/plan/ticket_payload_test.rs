@@ -268,3 +268,143 @@ fn a_canonical_declaration_that_is_not_the_operations_own_is_rejected_on_both_si
         );
     }
 }
+
+const REMUX_KIND: &str = "synthetic.workflow.operation.remux";
+
+/// A valid remux payload whose staging destination is root 9, distinct from its
+/// source root 3 — the two-root shape #484 exists to declare honestly.
+fn two_root_remux() -> WorkflowTicketPayload {
+    WorkflowTicketPayload::new_for_test(
+        "wf",
+        "plan",
+        "remux",
+        "file-000",
+        OperationKind::Remux,
+        serde_json::json!({"path": "/library/file-000.mkv", "destination_storage_root_id": 9}),
+    )
+}
+
+fn decode_remux(wire: serde_json::Value) -> String {
+    WorkflowTicketPayload::parse_ticket(REMUX_KIND, wire)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn decode_accepts_a_two_root_declaration_writing_the_destination() {
+    let wire = two_root_remux().to_ticket_payload().unwrap();
+    let parsed = WorkflowTicketPayload::parse_ticket(REMUX_KIND, wire).unwrap();
+
+    let entries = parsed.declared_artifact_access.unwrap().entries().to_vec();
+    assert_eq!(
+        entries,
+        vec![
+            ArtifactAccessEntry {
+                target: ArtifactAccessTarget::StorageRoot(StorageRootAccess {
+                    storage_root_id: StorageRootId(9),
+                }),
+                rights: vec![ArtifactAccessRight::Write],
+            },
+            ArtifactAccessEntry {
+                target: ArtifactAccessTarget::FileLocation(FileLocationAccess {
+                    storage_root_id: StorageRootId(3),
+                    file_location_id: FileLocationId(7),
+                }),
+                rights: vec![ArtifactAccessRight::Read],
+            },
+        ]
+    );
+}
+
+#[test]
+fn decode_rejects_an_output_payload_without_a_destination() {
+    // The shape every ticket written before #484 has: the drain exists because
+    // this row cannot be decoded and cannot be backfilled.
+    let mut wire = two_root_remux().to_ticket_payload().unwrap();
+    wire["rendered_payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("destination_storage_root_id");
+
+    let error = decode_remux(wire);
+    assert!(
+        error.contains("destination presence"),
+        "message was {error}"
+    );
+}
+
+#[test]
+fn decode_rejects_an_unreadable_destination() {
+    for value in [
+        serde_json::json!(0),
+        serde_json::json!("9"),
+        serde_json::json!(-9),
+        serde_json::Value::Null,
+    ] {
+        let mut wire = two_root_remux().to_ticket_payload().unwrap();
+        wire["rendered_payload"]["destination_storage_root_id"] = value.clone();
+
+        let error = decode_remux(wire);
+        assert!(
+            error.contains("must be a non-zero integer"),
+            "{value} produced {error}"
+        );
+    }
+}
+
+#[test]
+fn decode_rejects_a_declaration_naming_another_destination() {
+    let mut wire = two_root_remux().to_ticket_payload().unwrap();
+    wire["rendered_payload"]["destination_storage_root_id"] = serde_json::json!(11);
+
+    let error = decode_remux(wire);
+    assert!(
+        error.contains("does not match the canonical declaration"),
+        "message was {error}"
+    );
+}
+
+#[test]
+fn decode_rejects_a_destination_on_an_operation_that_writes_nothing() {
+    for (kind, operation, rendered) in [
+        (
+            "synthetic.workflow.operation.probe_file",
+            OperationKind::ProbeFile,
+            serde_json::json!({"path": "/library/file-000.mkv"}),
+        ),
+        (
+            "synthetic.workflow.operation.score_quality",
+            OperationKind::ScoreQuality,
+            serde_json::json!({"path": "/library/file-000.mkv", "profile": "default", "codec": "h264"}),
+        ),
+    ] {
+        let mut wire = WorkflowTicketPayload::new_for_test(
+            "wf", "plan", "node", "file-000", operation, rendered,
+        )
+        .to_ticket_payload()
+        .unwrap();
+        wire["rendered_payload"]["destination_storage_root_id"] = serde_json::json!(9);
+
+        let error = WorkflowTicketPayload::parse_ticket(kind, wire)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("destination"),
+            "{operation:?} message was {error}"
+        );
+    }
+}
+
+#[test]
+fn decode_rejects_a_destination_disagreeing_with_the_envelope_output() {
+    let mut wire = two_root_remux().to_ticket_payload().unwrap();
+    wire["rendered_payload"]["media_dispatch"] = serde_json::json!({
+        "output": {"storage_root_id": 3, "provider_relative_locator": "out/file-000.mkv"}
+    });
+
+    let error = decode_remux(wire);
+    assert!(
+        error.contains("does not match the media_dispatch output root"),
+        "message was {error}"
+    );
+}

@@ -256,6 +256,7 @@ fn vaapi_descriptor() -> VaapiVideoAcceleratorDescriptor {
         encoders: vec!["hevc_vaapi".to_owned()],
         decoders: vec!["h264".to_owned(), "hevc".to_owned(), "av1".to_owned()],
         max_sessions: 2,
+        encode_pixel_formats: vec!["nv12".to_owned()],
     }
 }
 
@@ -560,4 +561,68 @@ fn vaapi_supervisor_budget_outlasts_the_worker_readiness_deadline() {
         VAAPI_PREFLIGHT_BUDGET.checked_sub(VAAPI_READINESS_DEADLINE),
         Some(Duration::from_secs(VAAPI_PREFLIGHT_COORDINATION_SECONDS))
     );
+}
+
+/// ADR 0158: an 8-bit-only descriptor omits the field so builds that predate it, whose
+/// `deny_unknown_fields` rejects an extra key, still read the row.
+#[test]
+fn vaapi_eight_bit_descriptor_omits_encode_pixel_formats_on_the_wire() {
+    let value = serde_json::to_value(vaapi_descriptor()).unwrap();
+    assert!(value.get("encode_pixel_formats").is_none(), "{value}");
+}
+
+#[test]
+fn vaapi_ten_bit_descriptor_serializes_the_field_and_round_trips() {
+    let mut descriptor = vaapi_descriptor();
+    descriptor.encode_pixel_formats = vec!["nv12".to_owned(), "p010".to_owned()];
+    let value = serde_json::to_value(&descriptor).unwrap();
+    assert_eq!(
+        value["encode_pixel_formats"],
+        serde_json::json!(["nv12", "p010"])
+    );
+    assert_eq!(
+        serde_json::from_value::<VaapiVideoAcceleratorDescriptor>(value).unwrap(),
+        descriptor
+    );
+}
+
+/// A row persisted before ADR 0158 has no field and means 8-bit only.
+#[test]
+fn legacy_vaapi_descriptor_json_reads_as_eight_bit_only() {
+    let mut value = serde_json::to_value(vaapi_descriptor()).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("encode_pixel_formats");
+    let descriptor: VaapiVideoAcceleratorDescriptor = serde_json::from_value(value).unwrap();
+    assert_eq!(descriptor.encode_pixel_formats, vec!["nv12".to_owned()]);
+}
+
+#[test]
+fn vaapi_declaration_requires_the_eight_bit_baseline_format() {
+    let mut descriptor = vaapi_descriptor();
+    descriptor.encode_pixel_formats = vec!["p010".to_owned()];
+    let error = VideoAcceleratorDescriptor::from(descriptor)
+        .validate_declaration()
+        .unwrap_err();
+    assert!(error.contains("nv12"), "{error}");
+}
+
+#[test]
+fn vaapi_requirement_pixel_format_is_additive() {
+    let legacy = serde_json::json!({"backend": "vaapi", "encoder": "hevc_vaapi"});
+    let parsed: VideoHardwareRequirement = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(parsed, VideoHardwareRequirement::vaapi("hevc_vaapi", None));
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+
+    let ten_bit = serde_json::json!(
+        {"backend": "vaapi", "encoder": "hevc_vaapi", "encode_pixel_format": "p010"}
+    );
+    let parsed: VideoHardwareRequirement = serde_json::from_value(ten_bit.clone()).unwrap();
+    assert!(matches!(
+        &parsed,
+        VideoHardwareRequirement::Vaapi(requirement)
+            if requirement.encode_pixel_format.as_deref() == Some("p010")
+    ));
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), ten_bit);
 }

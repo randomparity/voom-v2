@@ -1,9 +1,11 @@
 //! `SqliteNodeRepo` — owns durable node identity rows.
 
+use crate::StorePool;
+use crate::StoreTx;
 use std::fmt;
 
 use serde_json::Value as JsonValue;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
 use voom_core::{NodeId, NodeIncarnationId, VoomError};
 pub use voom_core::{NodeKind, NodeStatus};
@@ -86,8 +88,10 @@ pub struct SqliteNodeRepo {
 
 impl SqliteNodeRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -102,7 +106,7 @@ impl SqliteNodeRepo {
     /// [`VoomError::Internal`] if the timestamp or metadata cannot be encoded.
     pub async fn register_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewNode,
     ) -> Result<Node, VoomError> {
         let ts = iso8601(input.registered_at)?;
@@ -121,7 +125,7 @@ impl SqliteNodeRepo {
         .bind(&input.auth_token_hash)
         .bind(&input.auth_token_hint)
         .bind(metadata)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("nodes insert", e))?;
         Ok(Node {
@@ -213,7 +217,7 @@ impl SqliteNodeRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn auth_record_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeId,
     ) -> Result<Option<NodeAuthRecord>, VoomError> {
         // An unrepresentable ID cannot identify a SQLite row, so preserve this
@@ -234,7 +238,7 @@ impl SqliteNodeRepo {
              WHERE n.id = ?",
         )
         .bind(id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("nodes auth record", e))?;
         row.as_ref().map(row_to_auth_record).transpose()
@@ -247,7 +251,7 @@ impl SqliteNodeRepo {
     /// Returns [`VoomError::Database`] when the node or its incarnation pointer is corrupt.
     pub async fn active_context_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeId,
     ) -> Result<Option<Node>, VoomError> {
         get_in_tx(tx, id).await
@@ -262,7 +266,7 @@ impl SqliteNodeRepo {
     /// [`VoomError::Database`] when the persisted pointer is corrupt.
     pub async fn require_active_incarnation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         incarnation_id: NodeIncarnationId,
     ) -> Result<Node, VoomError> {
@@ -289,7 +293,7 @@ impl SqliteNodeRepo {
     /// database/internal errors for storage failures or an unreadable result.
     pub async fn activate_incarnation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         expected_current: Option<NodeIncarnationId>,
         incarnation_id: NodeIncarnationId,
@@ -305,7 +309,7 @@ impl SqliteNodeRepo {
         .bind(incarnation_id.to_string())
         .bind(i64_from_u64(node_id.0, "nodes.id")?)
         .bind(expected_current.map(|id| id.to_string()))
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("nodes activate incarnation", error))?;
         if result.rows_affected() != 1 {
@@ -328,7 +332,7 @@ impl SqliteNodeRepo {
     /// database/internal errors for storage failures or an unreadable result.
     pub async fn clear_incarnation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         incarnation_id: NodeIncarnationId,
     ) -> Result<Node, VoomError> {
@@ -339,7 +343,7 @@ impl SqliteNodeRepo {
         )
         .bind(i64_from_u64(node_id.0, "nodes.id")?)
         .bind(incarnation_id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("nodes clear incarnation", error))?;
         if result.rows_affected() != 1 {
@@ -362,7 +366,7 @@ impl SqliteNodeRepo {
     /// if the updated row cannot be encoded or re-read.
     pub async fn heartbeat_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeId,
         now: OffsetDateTime,
     ) -> Result<Node, VoomError> {
@@ -385,7 +389,7 @@ impl SqliteNodeRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("nodes heartbeat", e))?;
         if res.rows_affected() == 0 {
@@ -406,7 +410,7 @@ impl SqliteNodeRepo {
     /// projection is corrupt.
     pub async fn stale_candidates_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
     ) -> Result<Vec<Node>, VoomError> {
         let rows = sqlx::query(
             "SELECT n.id, n.name, n.kind, n.status, n.registered_at, n.last_seen_at, \
@@ -422,7 +426,7 @@ impl SqliteNodeRepo {
              WHERE n.status IN ('registered','active') \
              ORDER BY n.last_seen_at ASC, n.id ASC",
         )
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("nodes stale candidates", e))?;
         rows.iter().map(row_to_node).collect()
@@ -435,7 +439,7 @@ impl SqliteNodeRepo {
     /// Returns database/internal errors from the guarded transition and reload.
     pub async fn mark_stale_candidate_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node: &Node,
         now: OffsetDateTime,
     ) -> Result<Option<Node>, VoomError> {
@@ -452,7 +456,7 @@ impl SqliteNodeRepo {
     /// Returns [`VoomError::Conflict`] when the snapshot changed, plus database/internal errors.
     pub async fn mark_stale_after_incarnation_end_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node: &Node,
         incarnation_id: NodeIncarnationId,
         now: OffsetDateTime,
@@ -476,7 +480,7 @@ impl SqliteNodeRepo {
         .bind(i64_from_u64(node.id.0, "nodes.id")?)
         .bind(i64_from_u64(node.epoch, "nodes.epoch")?)
         .bind(incarnation_id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("nodes stale ended incarnation", error))?;
         if result.rows_affected() == 0 {
@@ -497,7 +501,7 @@ impl SqliteNodeRepo {
     /// if the updated row cannot be encoded or re-read.
     pub async fn retire_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeId,
         expected_epoch: u64,
         now: OffsetDateTime,
@@ -532,7 +536,7 @@ impl SqliteNodeRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("nodes retire", e))?;
         if res.rows_affected() == 0 {
@@ -554,7 +558,7 @@ impl SqliteNodeRepo {
     /// plus database/internal errors for the guarded update and reload.
     pub async fn retire_after_incarnation_end_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: NodeId,
         expected_epoch: u64,
         incarnation_id: NodeIncarnationId,
@@ -571,7 +575,7 @@ impl SqliteNodeRepo {
         .bind(i64_from_u64(id.0, "nodes.id")?)
         .bind(i64_from_u64(expected_epoch, "nodes.epoch")?)
         .bind(incarnation_id.to_string())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("nodes retire ended incarnation", error))?;
         if result.rows_affected() != 1 {
@@ -588,7 +592,7 @@ impl SqliteNodeRepo {
 }
 
 async fn mark_stale_candidate_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     node: &Node,
     now: OffsetDateTime,
 ) -> Result<Option<Node>, VoomError> {
@@ -621,7 +625,7 @@ async fn mark_stale_candidate_in_tx(
         node.epoch,
         concat!(module_path!(), ": ", stringify!(node.epoch)),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("nodes mark stale", e))?;
     if res.rows_affected() == 0 {
@@ -636,10 +640,7 @@ async fn mark_stale_candidate_in_tx(
     })
 }
 
-async fn get_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    id: NodeId,
-) -> Result<Option<Node>, VoomError> {
+async fn get_in_tx(tx: &mut StoreTx<'_>, id: NodeId) -> Result<Option<Node>, VoomError> {
     let row = sqlx::query(
         "SELECT n.id, n.name, n.kind, n.status, n.registered_at, n.last_seen_at, \
          n.retired_at, n.heartbeat_ttl_seconds, n.auth_token_hint, n.metadata, n.epoch, \
@@ -657,7 +658,7 @@ async fn get_in_tx(
         id.0,
         concat!(module_path!(), ": ", stringify!(id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("nodes reload", e))?;
     row.as_ref().map(row_to_node).transpose()

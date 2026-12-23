@@ -42,7 +42,7 @@ fn draft_with_member_count(member_count: usize) -> voom_policy::PolicyInputSetDr
 #[tokio::test]
 async fn create_get_and_list_policy_input_set() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let draft = compliant_fixture();
 
     let created = repo.create_input_set(draft.clone()).await.unwrap();
@@ -65,7 +65,7 @@ async fn create_get_and_list_policy_input_set() {
 #[tokio::test]
 async fn list_policy_input_sets_groups_fixture_labels_for_all_sets() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let mut b = compliant_fixture();
     b.slug = "b-summary".to_owned();
     b.fixture_labels = vec!["z_label".to_owned(), "b_label".to_owned()];
@@ -88,7 +88,7 @@ async fn list_policy_input_sets_groups_fixture_labels_for_all_sets() {
 #[tokio::test]
 async fn duplicate_slug_is_rejected() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let first = compliant_fixture();
     let mut duplicate = first.clone();
     duplicate.fixture_labels = vec!["duplicate_slug_label".to_owned()];
@@ -102,7 +102,7 @@ async fn duplicate_slug_is_rejected() {
 #[tokio::test]
 async fn fixture_labels_are_globally_unique() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let first = compliant_fixture();
     let mut duplicate = load_fixture(FixtureName::SyntheticNoncompliantTranscodeNeeded).unwrap();
     duplicate.fixture_labels = first.fixture_labels.clone();
@@ -116,7 +116,7 @@ async fn fixture_labels_are_globally_unique() {
 #[tokio::test]
 async fn invalid_schema_version_is_policy_validation_error() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let mut draft = compliant_fixture();
     draft.schema_version = 0;
 
@@ -128,7 +128,7 @@ async fn invalid_schema_version_is_policy_validation_error() {
 #[tokio::test]
 async fn invalid_duplicate_synthetic_target_is_policy_validation_error() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let mut draft = compliant_fixture();
     let duplicate = draft.synthetic_targets[0].clone();
     draft.synthetic_targets.push(duplicate);
@@ -141,7 +141,7 @@ async fn invalid_duplicate_synthetic_target_is_policy_validation_error() {
 #[tokio::test]
 async fn invalid_duplicate_child_ordinal_is_policy_validation_error() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let mut draft = compliant_fixture();
     let duplicate = draft.media_snapshots[0].clone();
     draft.media_snapshots.push(duplicate);
@@ -154,7 +154,7 @@ async fn invalid_duplicate_child_ordinal_is_policy_validation_error() {
 #[tokio::test]
 async fn create_rolls_back_when_child_insert_fails() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let mut draft = compliant_fixture();
     draft.media_snapshots[0].target = TargetRef::MediaWork {
         id: voom_core::MediaWorkId(9_999),
@@ -170,12 +170,14 @@ async fn create_rolls_back_when_child_insert_fails() {
 #[tokio::test]
 async fn maximum_aggregate_commits_before_waiting_writer_times_out() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool.clone());
+    let repo = SqlitePolicyInputRepo::new(pool.clone().into());
     let input =
         ValidatedPolicyInputSetDraft::new(draft_with_member_count(POLICY_INPUT_MAX_MEMBERS))
             .unwrap();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let jobs = SqliteJobRepo::new(pool.clone());
+    let mut tx = crate::test_support::begin_test_immediate_tx(&pool)
+        .await
+        .unwrap();
+    let jobs = SqliteJobRepo::new(pool.clone().into());
     let mut waiting_writer = tokio::spawn(async move {
         jobs.create(NewJob {
             kind: "writer-budget-contender".to_owned(),
@@ -272,7 +274,7 @@ async fn raw_sql_rejects_cross_input_set_synthetic_target() {
 #[tokio::test]
 async fn sqlite_round_trip_matches_fixture_projection() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyInputRepo::new(pool);
+    let repo = SqlitePolicyInputRepo::new(pool.into());
     let draft = load_fixture(FixtureName::SyntheticNoncompliantTranscodeNeeded).unwrap();
 
     let created = repo.create_input_set(draft.clone()).await.unwrap();

@@ -2,7 +2,7 @@
 
 Issue: #667. Scope: q667-dcbee995. Lane: full-spec, M (250 lines).
 Decision: [ADR 0102](../../adr/0102-self-heal-retires-only-on-a-refused-endpoint.md).
-Plan: `docs/workflow/plans/2026-10-01-self-heal-liveness-evidence.md`.
+Plan: [2026-10-01-self-heal-liveness-evidence.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-10-01-self-heal-liveness-evidence.md).
 
 ## Problem
 
@@ -39,7 +39,7 @@ and its startup fails.
    `LIVENESS_PROBE_TIMEOUT` are not edited, so dispatch-time rejection is unchanged.
    `voom-control-plane` declares tokio's `net` feature, which it already receives through
    `voom-worker-protocol`.
-4. **Diagnostics.** `finish_shutdown` in `crates/voom-cli/tests/run_local_stdout_contract.rs`
+4. **Diagnostics.** `finish_shutdown` in `crates/voom-cli/tests/e2e/run_local_stdout_contract.rs`
    includes the captured stdout lines (the error envelope) in its nonzero-exit message.
 5. **Existing self-heal test.** `start_local_worker_self_heals_a_stale_same_name_worker`
    drops a worker (SIGKILL, not awaited) and starts another at once. It waits until the

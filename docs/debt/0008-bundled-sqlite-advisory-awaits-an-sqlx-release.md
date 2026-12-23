@@ -69,14 +69,18 @@ rg -l -i -e 'SqlitePool::connect|SqliteConnectOptions|SqlitePoolOptions' \
   -g '!crates/voom-fake*/**' -g '!crates/voom-conformance/**'
 ```
 
-Callers reach that opener through the store's public `voom_store::connect` and
-`voom_store::init`. At `818cc91a` this second predicate matches exactly three files —
-`crates/voom-control-plane/src/lib.rs`, `crates/voom-control-plane/src/health.rs`, and
-`crates/voom-cli/src/commands/system/init.rs` — each passing the configured
+At `818cc91a`, callers reached that opener through the store's public `voom_store::connect`
+and `voom_store::init`, from exactly three files: `crates/voom-control-plane/src/lib.rs`,
+`crates/voom-control-plane/src/health.rs`, and `crates/voom-cli/src/commands/system/init.rs`.
+
+Since #1163, production callers open an existing database through `StorePool::connect`; only
+`voom_store::init` creates one. At `1032a986` this second predicate matches exactly four
+files — the three above and `crates/voom-api/src/main.rs` — each passing the configured
 `database_url`; a new file in its output must be checked against the rule above:
 
 ```
-rg -l -e 'voom_store::(connect|init)\b' -e 'use voom_store::\{[^}]*\b(connect|init)\b' \
+rg -l -e 'StorePool::connect\b' -e 'voom_store::(connect|init)\b' \
+  -e 'use voom_store::\{[^}]*\b(connect|init)\b' \
   crates --type rust -g '!**/tests/**' -g '!**/*_test.rs' -g '!crates/voom-test-support/**' \
   -g '!crates/voom-fake*/**' -g '!crates/voom-conformance/**' -g '!crates/voom-store/**'
 ```

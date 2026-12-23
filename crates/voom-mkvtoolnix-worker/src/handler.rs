@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId};
+use voom_worker_protocol::container_extent::find_incomplete_container;
 use voom_worker_protocol::{
-    OperationDispatch, OperationFuture, OperationHandler, OperationKind, OperationRequest,
-    OperationResponse, ProgressFrame, ProtocolError, RemuxExpectedFacts, RemuxObservedFacts,
+    ObservedFileFacts, OperationDispatch, OperationFuture, OperationHandler, OperationKind,
+    OperationRequest, OperationResponse, ProgressFrame, ProtocolError, RemuxExpectedFacts,
     RemuxRequest, RemuxResult, RemuxStatus, RemuxStreamRef, RemuxTrackGroup,
 };
 
@@ -17,7 +18,7 @@ use crate::mkvmerge::{
     identify_output, identify_tracks, ordered_keep_streams, reject_option_like_path,
     run_mkvmerge_remux,
 };
-use crate::observe::{ObserveError, observe_file_facts};
+use crate::observe::{ObserveError, observe_error, observe_file_facts};
 use crate::preflight::{MkvmergeConfig, MkvtoolnixError};
 
 const PROVIDER: &str = "mkvtoolnix";
@@ -41,6 +42,10 @@ pub enum MkvtoolnixWorkerError {
         message: String,
         payload: serde_json::Value,
     },
+    MalformedMedia {
+        message: String,
+        payload: serde_json::Value,
+    },
     MalformedWorkerResult {
         message: String,
         payload: serde_json::Value,
@@ -57,6 +62,7 @@ impl MkvtoolnixWorkerError {
             Self::ArtifactUnavailable { .. } => FailureClass::ArtifactUnavailable,
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
             Self::ExternalSystemUnavailable { .. } => FailureClass::ExternalSystemUnavailable,
+            Self::MalformedMedia { .. } => FailureClass::MalformedMedia,
         }
     }
 
@@ -75,6 +81,7 @@ impl MkvtoolnixWorkerError {
             | Self::ArtifactUnavailable { payload, .. }
             | Self::ArtifactChecksumMismatch { payload, .. }
             | Self::ExternalSystemUnavailable { payload, .. }
+            | Self::MalformedMedia { payload, .. }
             | Self::MalformedWorkerResult { payload, .. } => payload.clone(),
         }
     }
@@ -93,6 +100,7 @@ impl Display for MkvtoolnixWorkerError {
             Self::ExternalSystemUnavailable { message, .. } => {
                 write!(f, "external system unavailable: {message}")
             }
+            Self::MalformedMedia { message, .. } => write!(f, "malformed media: {message}"),
             Self::MalformedWorkerResult { message, .. } => {
                 write!(f, "malformed worker result: {message}")
             }
@@ -174,6 +182,7 @@ pub async fn handle_remux(
         .await
         .map_err(MkvtoolnixWorkerError::from)?;
     verify_expected_facts("input_pre", &input_pre, &request.input.expected)?;
+    reject_incomplete_input(&input_path).await?;
     let input_mapping = identify_tracks(config, &input_path)
         .await
         .map_err(MkvtoolnixWorkerError::from)?;
@@ -225,6 +234,26 @@ pub async fn handle_remux(
             .map(|stream| stream.snapshot_stream_id.clone())
             .collect(),
     })
+}
+
+/// Refuse an input that is shorter than its container declares: `mkvmerge`
+/// would remux it with exit 0 and write a new, shorter duration, so no later
+/// step could see that content was missing.
+async fn reject_incomplete_input(path: &Path) -> Result<(), MkvtoolnixWorkerError> {
+    match find_incomplete_container(path)
+        .await
+        .map_err(observe_error)?
+    {
+        None => Ok(()),
+        Some(incomplete) => Err(MkvtoolnixWorkerError::MalformedMedia {
+            message: incomplete.to_string(),
+            payload: serde_json::json!({
+                "stage": "input_extent",
+                "declared_bytes": incomplete.declared_bytes,
+                "actual_bytes": incomplete.actual_bytes,
+            }),
+        }),
+    }
 }
 
 fn validate_request_contract(request: &RemuxRequest) -> Result<(), MkvtoolnixWorkerError> {
@@ -414,7 +443,7 @@ fn canonical_existing_dir_no_symlink(path: &Path) -> Result<PathBuf, MkvtoolnixW
 
 fn verify_expected_facts(
     stage: &str,
-    observed: &RemuxObservedFacts,
+    observed: &ObservedFileFacts,
     expected: &RemuxExpectedFacts,
 ) -> Result<(), MkvtoolnixWorkerError> {
     if observed.size_bytes == expected.size_bytes && observed.content_hash == expected.content_hash
@@ -441,8 +470,8 @@ fn verify_expected_facts(
 
 fn verify_observed_match(
     stage: &str,
-    before: &RemuxObservedFacts,
-    after: &RemuxObservedFacts,
+    before: &ObservedFileFacts,
+    after: &ObservedFileFacts,
 ) -> Result<(), MkvtoolnixWorkerError> {
     if before.size_bytes == after.size_bytes && before.content_hash == after.content_hash {
         Ok(())

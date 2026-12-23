@@ -12,7 +12,7 @@ use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
     process::{
         PROBE_TIMEOUT, ProbeDir, command_output, command_text, first_output_line,
-        kill_and_reap_all, parse_token, wait_child_output,
+        kill_and_reap_all, parse_token, progress_reports_frame, wait_child_output,
     },
     validate_resource_id,
 };
@@ -606,6 +606,11 @@ fn require_overlapping_first_frames(
     deadline: std::time::Instant,
 ) -> Result<(), FfmpegPreflightError> {
     while std::time::Instant::now() < deadline {
+        // Evidence first, liveness second: a session still alive after every
+        // first frame was read was running at the same time as all the others.
+        let all_started = progress_paths.iter().all(|path| {
+            std::fs::read_to_string(path).is_ok_and(|progress| progress_reports_frame(&progress))
+        });
         for index in 0..children.len() {
             let status = match children[index].try_wait() {
                 Ok(status) => status,
@@ -623,9 +628,6 @@ fn require_overlapping_first_frames(
                 )));
             }
         }
-        let all_started = progress_paths.iter().all(|path| {
-            std::fs::read_to_string(path).is_ok_and(|progress| progress_reports_frame(&progress))
-        });
         if all_started {
             return Ok(());
         }
@@ -635,14 +637,6 @@ fn require_overlapping_first_frames(
     Err(FfmpegPreflightError::Failed(format!(
         "VideoToolbox {name} capacity group did not report a first frame before deadline"
     )))
-}
-
-fn progress_reports_frame(progress: &str) -> bool {
-    progress.lines().any(|line| {
-        line.strip_prefix("frame=")
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .is_some_and(|frame| frame > 0)
-    })
 }
 
 fn redacted_command_text(

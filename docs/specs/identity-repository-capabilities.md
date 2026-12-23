@@ -1,6 +1,6 @@
 # Identity repository capability interfaces
 
-Status: draft
+Status: superseded (the capability traits were removed in #1027; `SqliteIdentityRepo` exposes these methods directly)
 Date: 2026-07-31
 Base: `refactor/2026-07-31` at `13f7d3954cd1`
 
@@ -43,7 +43,7 @@ traits. The following ownership map is exhaustive and disjoint:
   `get_file_location_in_tx`, `list_file_locations_by_version`,
   `list_live_file_locations_by_version`,
   `list_live_file_locations_by_version_in_tx`, `retire_file_location_in_tx`,
-  `replace_file_location_in_tx`, and `update_file_location_value_in_tx`.
+  and `update_file_location_value_in_tx`.
 - `IdentityEvidenceRepo`: `record_identity_evidence_in_tx`,
   `get_identity_evidence`, `get_identity_evidence_in_tx`,
   `list_identity_evidence_by_target_in_tx`,
@@ -167,7 +167,7 @@ objects can call only the persistence domains they declare.
 - `rg -n '\bIdentityRepo\b' docs/specs --glob '*.md'` finds only this decision
   record's historical explanation. The two current specs that describe active
   APIs use the new owning capability. Historical records under
-  `docs/superpowers/specs/` remain unchanged because they describe the API that
+  `docs/workflow/specs/` remain unchanged because they describe the API that
   existed when those plans were executed, not the current contract.
 - `just fmt-check`, `just check-test-layout`, `just lint`, `just test`, and
   `just doc` pass with zero failures and zero warnings. The existing inventory

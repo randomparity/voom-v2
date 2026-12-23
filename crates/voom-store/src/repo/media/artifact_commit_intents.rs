@@ -6,6 +6,8 @@
 //! at completion; the node discovers its work through
 //! [`SqliteArtifactCommitIntentRepo::list_open_for_roots_in_tx`].
 
+use crate::StorePool;
+use crate::StoreTx;
 use rand::TryRngCore;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -41,8 +43,7 @@ pub struct CommitObservedFacts {
 
 /// Wire structs for [`CommitReceipt`]. The enum is internally tagged, and
 /// serde cannot enforce `deny_unknown_fields` on the tag itself, so each
-/// variant carries a dedicated wire struct that rejects unknown fields
-/// (same pattern as `commit_safety_gate::codecs`).
+/// variant carries a dedicated wire struct that rejects unknown fields.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyingReceipt {
@@ -230,8 +231,10 @@ pub struct SqliteArtifactCommitIntentRepo {
 
 impl SqliteArtifactCommitIntentRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -413,7 +416,7 @@ fn mint_commit_fence() -> Result<Vec<u8>, VoomError> {
 impl SqliteArtifactCommitIntentRepo {
     pub async fn create_pending_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactCommitIntent,
     ) -> Result<ArtifactCommitIntent, VoomError> {
         let expected_facts = serialize_json(
@@ -462,7 +465,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(checked_id(input.owner_node_id.0, "owner_node_id")?)
         .bind(expected_facts)
         .bind(&requested_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| map_intent_insert_err(&e))?;
 
@@ -499,13 +502,13 @@ impl SqliteArtifactCommitIntentRepo {
 
     pub async fn require_intent_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
     ) -> Result<ArtifactCommitIntent, VoomError> {
         let sql = SELECT_ARTIFACT_COMMIT_INTENT_COLS.to_owned() + " WHERE i.id = ?";
         let row = sqlx::query(&sql)
             .bind(checked_id(id.0, "id")?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("artifact_commit_intents get", e))?
             .ok_or_else(|| VoomError::NotFound(format!("artifact_commit_intent {id} not found")))?;
@@ -518,7 +521,11 @@ impl SqliteArtifactCommitIntentRepo {
         &self,
         id: ArtifactCommitIntentId,
     ) -> Result<ArtifactCommitIntent, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "artifact_commit_intents: require_intent").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "artifact_commit_intents: require_intent",
+        )
+        .await?;
         self.require_intent_in_tx(&mut tx, id).await
     }
 
@@ -547,13 +554,13 @@ impl SqliteArtifactCommitIntentRepo {
 
     pub async fn get_by_commit_record_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         commit_record_id: ArtifactCommitRecordId,
     ) -> Result<Option<ArtifactCommitIntent>, VoomError> {
         let sql = SELECT_ARTIFACT_COMMIT_INTENT_COLS.to_owned() + " WHERE i.commit_record_id = ?";
         let row = sqlx::query(&sql)
             .bind(checked_id(commit_record_id.0, "commit_record_id")?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| {
                 VoomError::database_context("artifact_commit_intents get by commit record", e)
@@ -567,7 +574,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// epoch) fails with `Conflict` — the caller aborts fail-closed.
     pub async fn authorize_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
         owner_incarnation_id: NodeIncarnationId,
         now: OffsetDateTime,
@@ -593,7 +600,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(&incarnation)
         .bind(checked_id(id.0, "id")?)
         .bind(checked_id(current.intent_epoch, "intent_epoch")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_intents authorize", e))?;
         changed_intent(res.rows_affected(), id, "authorize")?;
@@ -608,7 +615,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// `applying` receipt. Ordering violations fail with `Conflict`.
     pub async fn record_receipt_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
         receipt: CommitReceipt,
     ) -> Result<ArtifactCommitIntent, VoomError> {
@@ -646,7 +653,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(encoded)
         .bind(checked_id(id.0, "id")?)
         .bind(checked_id(current.intent_epoch, "intent_epoch")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_intents receipt", e))?;
         changed_intent(res.rows_affected(), id, "receipt")?;
@@ -658,7 +665,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// receipt survives alongside it.
     pub async fn append_supplemental_receipt_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
         receipt: CommitReceipt,
     ) -> Result<ArtifactCommitIntent, VoomError> {
@@ -678,7 +685,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(encoded)
         .bind(checked_id(id.0, "id")?)
         .bind(checked_id(current.intent_epoch, "intent_epoch")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| {
             VoomError::database_context("artifact_commit_intents supplemental receipt", e)
@@ -692,7 +699,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// Recovery may complete from `recovery_required`.
     pub async fn mark_completed_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
         now: OffsetDateTime,
     ) -> Result<ArtifactCommitIntent, VoomError> {
@@ -707,7 +714,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(&terminal_at)
         .bind(checked_id(id.0, "id")?)
         .bind(checked_id(current.intent_epoch, "intent_epoch")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_intents complete", e))?;
         changed_intent(res.rows_affected(), id, "complete")?;
@@ -719,7 +726,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// receipt-bearing intent.
     pub async fn mark_recovery_required_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
         now: OffsetDateTime,
     ) -> Result<ArtifactCommitIntent, VoomError> {
@@ -733,7 +740,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(&terminal_at)
         .bind(checked_id(id.0, "id")?)
         .bind(checked_id(current.intent_epoch, "intent_epoch")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_intents recovery_required", e))?;
         changed_intent(res.rows_affected(), id, "recovery_required")?;
@@ -746,7 +753,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// material so the terminal row retains none.
     pub async fn mark_aborted_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactCommitIntentId,
         now: OffsetDateTime,
     ) -> Result<ArtifactCommitIntent, VoomError> {
@@ -762,7 +769,7 @@ impl SqliteArtifactCommitIntentRepo {
         .bind(&terminal_at)
         .bind(checked_id(id.0, "id")?)
         .bind(checked_id(current.intent_epoch, "intent_epoch")?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_commit_intents abort", e))?;
         changed_intent(res.rows_affected(), id, "abort")?;
@@ -775,7 +782,7 @@ impl SqliteArtifactCommitIntentRepo {
     /// reassigned or re-epoched stops advertising its stale intents.
     pub async fn list_open_for_roots_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
     ) -> Result<Vec<ArtifactCommitIntent>, VoomError> {
         let sql = SELECT_ARTIFACT_COMMIT_INTENT_COLS.to_owned()
@@ -785,7 +792,7 @@ impl SqliteArtifactCommitIntentRepo {
                ORDER BY i.id ASC";
         let rows = sqlx::query(&sql)
             .bind(checked_id(node_id.0, "node_id")?)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("artifact_commit_intents open listing", e))?;
         rows.iter().map(row_to_intent).collect()
@@ -795,11 +802,10 @@ impl SqliteArtifactCommitIntentRepo {
 /// Lease-scope consultation for blocking use-lease acquisition: returns a
 /// conflict reason when a non-terminal commit intent pins `scope` — its
 /// source file version, staging location, or the asset/bundle the pinned
-/// artifact handle belongs to. Mirrors `consult_pending_commit_lock_in_tx`
-/// scope coverage; the fence stays blocking through recovery, so abort and
-/// completion release it.
+/// artifact handle belongs to. The fence stays blocking through recovery, so
+/// abort and completion release it.
 pub(crate) async fn consult_artifact_intent_lock_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     scope: &LeaseScope,
 ) -> Result<Option<String>, VoomError> {
     // Column-driven query: each variant filters exactly one column. The
@@ -835,7 +841,7 @@ pub(crate) async fn consult_artifact_intent_lock_in_tx(
     };
     let row: Option<(i64, String)> = sqlx::query_as(sql)
         .bind(checked_id(bind_id, "scope id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("consult_artifact_intent_lock", e))?;
     let Some((id, state)) = row else {
@@ -848,12 +854,10 @@ pub(crate) async fn consult_artifact_intent_lock_in_tx(
 }
 /// Scan-completion retirement lock for fenced commit intents: returns the
 /// first non-terminal intent whose pinned staging location the supplied
-/// scan completion would retire (same scope predicate as
-/// `SCAN_RECONCILIATION_COMMIT_LOCK_SQL`, joined against
-/// `artifact_commit_intents.staging_location_id`). The destructive-commit
-/// counterpart protects its scope members; without this mirror a scan
-/// completing on a staging root could retire a pinned staging address out
-/// from under a live fence.
+/// scan completion would retire: a rooted, live location on the completing
+/// root, at or below the session's high watermark, that the session did not
+/// observe. Without it a scan completing on a staging root could retire a
+/// pinned staging address out from under a live fence.
 pub(crate) const SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL: &str = "WITH \
      completion_scope(storage_root_id, scan_session_id, high_watermark_id) AS \
      (VALUES (?, ?, ?)) \
@@ -877,7 +881,7 @@ pub(crate) const SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL: &str = "WITH \
 /// Consult [`SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL`] on the caller's
 /// transaction.
 pub(crate) async fn consult_scan_reconciliation_artifact_intent_lock_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     storage_root_id: StorageRootId,
     scan_session_id: voom_core::ids::ScanSessionId,
     location_high_watermark_id: Option<voom_core::FileLocationId>,
@@ -896,7 +900,7 @@ pub(crate) async fn consult_scan_reconciliation_artifact_intent_lock_in_tx(
                 .map(|id| i64_from_u64(id.0, "scan reconciliation high-water location ID"))
                 .transpose()?,
         )
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| {
             VoomError::database_context("consult scan reconciliation artifact intent lock", e)

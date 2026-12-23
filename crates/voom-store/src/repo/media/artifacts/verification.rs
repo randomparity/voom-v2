@@ -3,6 +3,8 @@ use super::{
     ArtifactVerificationStatus, ErrorCode, FailureClass, JobId, LeaseId, NewArtifactVerification,
     SqliteArtifactRepo, TicketId, VoomError, WorkerId, parse_error_code, parse_failure_class,
 };
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::Row;
 
 use super::super::common::{
@@ -18,7 +20,7 @@ pub(super) const SELECT_ARTIFACT_VERIFICATION_COLS: &str = "SELECT v.id, v.artif
 impl SqliteArtifactRepo {
     pub async fn record_verification_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactVerification,
     ) -> Result<ArtifactVerification, VoomError> {
         if input.workflow_ticket_id.is_some() != input.workflow_lease_id.is_some() {
@@ -84,7 +86,7 @@ impl SqliteArtifactRepo {
         .bind(report)
         .bind(&started_at)
         .bind(&finished_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_verifications insert", e))?;
 
@@ -115,7 +117,7 @@ impl SqliteArtifactRepo {
 
     pub async fn latest_successful_verification_for_live_staging_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         handle_id: ArtifactHandleId,
     ) -> Result<Option<ArtifactVerification>, VoomError> {
         let sql = SELECT_ARTIFACT_VERIFICATION_COLS.to_owned()
@@ -131,7 +133,7 @@ impl SqliteArtifactRepo {
                 handle_id.0,
                 concat!(module_path!(), ": ", stringify!(handle_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("artifact_verifications latest", e))?;
         row.as_ref().map(row_to_verification).transpose()
@@ -160,7 +162,9 @@ impl SqliteArtifactRepo {
         &self,
         lease_id: LeaseId,
     ) -> Result<Option<ArtifactVerification>, VoomError> {
-        let mut tx = crate::tx::begin_read_only(&self.pool, "verification workflow lease").await?;
+        let mut tx =
+            crate::tx::begin_read_only(&StorePool::wrap(&self.pool), "verification workflow lease")
+                .await?;
         let result = self
             .verification_for_workflow_lease_in_tx(&mut tx, lease_id)
             .await?;
@@ -172,7 +176,7 @@ impl SqliteArtifactRepo {
 
     pub async fn verification_for_workflow_lease_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
     ) -> Result<Option<ArtifactVerification>, VoomError> {
         let row = sqlx::query(
@@ -183,7 +187,7 @@ impl SqliteArtifactRepo {
             lease_id.0,
             "artifact_verifications.workflow_lease_id",
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact verification lease lookup", e))?;
         row.as_ref().map(row_to_verification).transpose()
@@ -191,7 +195,7 @@ impl SqliteArtifactRepo {
 
     pub async fn get_verification_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ArtifactVerificationId,
     ) -> Result<Option<ArtifactVerification>, VoomError> {
         let row = sqlx::query(
@@ -199,7 +203,7 @@ impl SqliteArtifactRepo {
                 + " FROM artifact_verifications v WHERE v.id = ?"),
         )
         .bind(i64_from_u64(id.0, "artifact_verifications.id")?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact verification lookup", e))?;
         row.as_ref().map(row_to_verification).transpose()
@@ -237,14 +241,14 @@ impl SqliteArtifactRepo {
 }
 
 async fn validate_verification_location(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewArtifactVerification,
 ) -> Result<(), VoomError> {
     let location_id = i64_from_u64(input.artifact_location_id.0, "artifact_locations.id")?;
     let owner: Option<(i64, String)> =
         sqlx::query_as("SELECT artifact_handle_id, value FROM artifact_locations WHERE id = ?")
             .bind(location_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("artifact_locations owner lookup", e))?;
     let (owner_id, location_value) = owner.ok_or_else(|| {
@@ -371,3 +375,7 @@ pub(super) fn row_to_verification(
         finished_at: parse_iso8601(&finished_at)?,
     })
 }
+
+#[cfg(test)]
+#[path = "verification_test.rs"]
+mod tests;

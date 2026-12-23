@@ -2,7 +2,11 @@
 //! the whole migration transaction while any non-terminal byte-touching media
 //! workflow ticket carries a payload without the nested `media_dispatch`
 //! envelope, and must stay silent otherwise. Migration 0044 must backfill a
-//! placement for every populated commit record (ADR 0103). Pattern follows the
+//! placement for every populated commit record (ADR 0103). Migration 0046 must
+//! preserve every extraction ledger row (ADR 0148). Migration 0047 must
+//! release only abandoned extraction targets (ADR 0150). Migration 0048 must
+//! drop the destructive commit gate's tables only while they are empty
+//! (ADR 0152). Pattern follows the
 //! migration-0037 guard tests in `init_test.rs`.
 
 use std::borrow::Cow;
@@ -143,14 +147,14 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 4);
+    assert_eq!(report.migrations_applied, 8);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 }
 
 /// Seed one commit record with its own handle, staging location, and
@@ -275,7 +279,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 2);
+    assert_eq!(report.migrations_applied, 6);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -342,7 +346,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 1);
+    assert_eq!(upgrade.migrations_applied, 5);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     let legacy: (String, String, i64) = sqlx::query_as(
@@ -384,5 +388,494 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
                 .to_string()
                 .contains("scan observation batch rows are immutable")
         );
+    }
+}
+
+/// Seed one extraction ledger row in every table of the family: a claimed
+/// prepared operation (two outputs, one dispatch attempt and path) and a
+/// committed operation whose output carries lineage.
+const EXTRACTION_LEDGER_SEED: &str = "
+INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at)
+VALUES (1, 'probe', 'synthetic', 'active', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+INSERT INTO jobs (id, kind, state, priority, created_at, updated_at)
+VALUES (1, 'audio-extract-test', 'open', 0, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+INSERT INTO tickets (id, job_id, kind, state, priority, payload, attempt, max_attempts,
+                     next_eligible_at, created_at, state_changed_at)
+VALUES (1, 1, 'audio-extract-test', 'leased', 0, '{}', 1, 3, '1970-01-01T00:00:00Z',
+        '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+INSERT INTO leases (id, ticket_id, worker_id, state, acquired_at, expires_at,
+                    last_heartbeat_at, ttl_seconds)
+VALUES (1, 1, 1, 'held', '1970-01-01T00:00:00Z', '1970-01-01T01:00:00Z',
+        '1970-01-01T00:00:00Z', 3600);
+INSERT INTO media_works (id, kind, display_title, created_at)
+VALUES (1, 'movie', 'Movie', '1970-01-01T00:00:00Z');
+INSERT INTO media_variants (id, media_work_id, label, created_at)
+VALUES (1, 1, 'main', '1970-01-01T00:00:00Z');
+INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at)
+VALUES (1, 1, 'Movie', '1970-01-01T00:00:00Z');
+INSERT INTO file_assets (id, created_at) VALUES (1, '1970-01-01T00:00:00Z');
+INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, created_at)
+VALUES (1, 1, 'blake3:source', 10, 'external_observed', '1970-01-01T00:00:00Z'),
+       (2, 1, 'blake3:result', 5, 'external_observed', '1970-01-01T00:00:00Z');
+INSERT INTO media_snapshots (id, file_version_id, probed_by, probed_at, payload)
+VALUES (1, 1, 1, '1970-01-01T00:00:00Z', '{}');
+INSERT INTO audio_extract_operations
+    (id, operation_key, operation_id, source_file_version_id, source_bundle_id,
+     source_media_snapshot_id, state, dispatch_generation, claim_lease_id, claim_token,
+     claim_expires_at, worker_result, created_at, finished_at)
+VALUES (7, 'extract:prepared', 'op-7', 1, 1, 1, 'prepared', 2, 1, 'token',
+        '1970-01-01T01:00:00Z', '{\"ok\":true}', '1970-01-01T00:00:00Z', NULL),
+       (8, 'extract:committed', NULL, 1, 1, 1, 'committed', 0, NULL, NULL,
+        NULL, NULL, '1970-01-01T00:00:00Z', '1970-01-01T00:00:09Z');
+INSERT INTO audio_extract_operations
+    (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id,
+     state, recovery_failure_class, recovery_error_code, recovery_message, created_at)
+VALUES (9, 'extract:recovery', 1, 1, 1, 'recovery_required', 'commit_failure',
+        'COMMIT_FAILURE', 'unresolved member', '1970-01-01T00:00:00Z');
+INSERT INTO audio_extract_operation_outputs
+    (id, operation_id, ordinal, output_id, source_snapshot_stream_id,
+     source_provider_stream_index, bundle_role, target_path, staging_path,
+     expected_size_bytes, expected_checksum, result_facts)
+VALUES (70, 7, 0, 'out-0', 'stream-0', 0, 'commentary_audio', '/t/a0.ogg', '/s/a0.ogg',
+        5, 'blake3:a0', '{\"codec\":\"opus\"}'),
+       (71, 7, 1, 'out-1', 'stream-1', 1, 'external_audio', '/t/a1.ogg', NULL,
+        NULL, NULL, NULL),
+       (80, 8, 0, NULL, 'stream-0', 0, 'external_audio', '/t/b0.ogg', NULL,
+        NULL, NULL, NULL);
+INSERT INTO audio_extract_dispatch_attempts
+    (id, operation_id, generation, worker_id, worker_epoch, idempotency_key,
+     attempt_directory, status, evidence_kind, evidence_at, acknowledged_by, created_at)
+VALUES (90, 7, 2, 1, 3, 'idem-90', 'operation-7/generation-2', 'terminal',
+        'terminal_response', '1970-01-01T00:00:05Z', NULL, '1970-01-01T00:00:01Z');
+INSERT INTO audio_extract_dispatch_attempt_paths (attempt_id, ordinal, path)
+VALUES (90, 0, '/s/a0.ogg');
+INSERT INTO audio_extract_output_lineage
+    (id, operation_output_id, source_file_version_id, source_media_snapshot_id,
+     source_snapshot_stream_id, source_provider_stream_index, result_file_version_id,
+     recorded_at)
+VALUES (60, 80, 1, 1, 'stream-0', 0, 2, '1970-01-01T00:00:09Z');
+";
+
+const EXTRACTION_FAMILY: [&str; 5] = [
+    "audio_extract_operations",
+    "audio_extract_operation_outputs",
+    "audio_extract_dispatch_attempts",
+    "audio_extract_dispatch_attempt_paths",
+    "audio_extract_output_lineage",
+];
+
+async fn table_sql(pool: &sqlx::SqlitePool, table: &str) -> String {
+    sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn migration_0046_preserves_extraction_ledger_and_admits_abandoned() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 8).await;
+    sqlx::raw_sql(EXTRACTION_LEDGER_SEED)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut child_sql = Vec::new();
+    for table in EXTRACTION_FAMILY {
+        sqlx::raw_sql(&format!(
+            "CREATE TABLE before_{table} AS SELECT * FROM {table}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        child_sql.push(table_sql(&pool, table).await);
+    }
+
+    // Stop at 0046: migration 0047 then rebuilds the outputs table.
+    apply_through_version(&pool, 9).await;
+
+    // Every ledger row survives byte-for-byte with its ID, and no child DDL moved.
+    for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&child_sql) {
+        let differing: i64 = sqlx::query_scalar(&format!(
+            "SELECT (SELECT COUNT(*) FROM (SELECT * FROM {table} EXCEPT SELECT * FROM before_{table})) \
+                  + (SELECT COUNT(*) FROM (SELECT * FROM before_{table} EXCEPT SELECT * FROM {table}))"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(differing, 0, "{table} rows changed across migration 0046");
+        if *table != "audio_extract_operations" {
+            assert_eq!(
+                &table_sql(&pool, table).await,
+                before_sql,
+                "{table} DDL changed"
+            );
+        }
+    }
+    let violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+    for index in [
+        "audio_extract_operations_by_source",
+        "audio_extract_operations_by_state",
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?",
+        )
+        .bind(index)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "missing index {index}");
+    }
+
+    // Abandoned is terminal: it needs finished_at and cannot hold a claim, while
+    // non-terminal states still refuse finished_at.
+    let insert = "INSERT INTO audio_extract_operations
+        (operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id,
+         state, claim_lease_id, claim_token, claim_expires_at, created_at, finished_at)
+        VALUES (?, 1, 1, 1, ?, ?, ?, ?, '1970-01-01T00:00:00Z', ?)";
+    let lease = (Some(1_i64), Some("token"), Some("1970-01-01T01:00:00Z"));
+    let none = (None, None, None);
+    for (key, state, claim, finished, accepted) in [
+        (
+            "a-ok",
+            "abandoned",
+            none,
+            Some("1970-01-01T00:00:10Z"),
+            true,
+        ),
+        ("a-open", "abandoned", none, None, false),
+        (
+            "a-claimed",
+            "abandoned",
+            lease,
+            Some("1970-01-01T00:00:10Z"),
+            false,
+        ),
+        ("planned-finished", "planned", none, Some(T0), false),
+        ("staged-finished", "staged", none, Some(T0), false),
+        ("prepared-finished", "prepared", lease, Some(T0), false),
+        ("p-ok", "planned", none, None, true),
+    ] {
+        let result = sqlx::query(insert)
+            .bind(key)
+            .bind(state)
+            .bind(claim.0)
+            .bind(claim.1)
+            .bind(claim.2)
+            .bind(finished)
+            .execute(&pool)
+            .await;
+        match (accepted, result) {
+            (true, result) => {
+                result.unwrap();
+            }
+            (false, Err(error)) => {
+                assert!(
+                    error.to_string().contains("CHECK constraint failed"),
+                    "{error}"
+                );
+            }
+            (false, Ok(_)) => panic!("{key} must violate a CHECK"),
+        }
+    }
+
+    let error = sqlx::query("UPDATE audio_extract_operations SET finished_at = ? WHERE id = 9")
+        .bind(T0)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("CHECK constraint failed"),
+        "{error}"
+    );
+
+    // The cascade still binds the rebuilt parent.
+    sqlx::query("DELETE FROM audio_extract_operations WHERE id = 7")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM audio_extract_operation_outputs WHERE operation_id = 7) \
+              + (SELECT COUNT(*) FROM audio_extract_dispatch_attempts WHERE operation_id = 7) \
+              + (SELECT COUNT(*) FROM audio_extract_dispatch_attempt_paths WHERE attempt_id = 90)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(orphaned, 0);
+}
+
+/// An abandoned operation (only representable from physical version 9) whose
+/// output 100 holds `/t/c0.ogg`.
+const ABANDONED_SEED: &str = "
+INSERT INTO audio_extract_operations
+    (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id,
+     state, dispatch_generation, created_at, finished_at)
+VALUES (10, 'extract:abandoned', 1, 1, 1, 'abandoned', 1, '1970-01-01T00:00:00Z',
+        '1970-01-01T00:00:10Z');
+INSERT INTO audio_extract_operation_outputs
+    (id, operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index,
+     bundle_role, target_path)
+VALUES (100, 10, 0, 'stream-0', 0, 'external_audio', '/t/c0.ogg');
+";
+
+#[tokio::test]
+async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 9).await;
+    for seed in [EXTRACTION_LEDGER_SEED, ABANDONED_SEED] {
+        sqlx::raw_sql(seed).execute(&pool).await.unwrap();
+    }
+    let mut table_ddl = Vec::new();
+    for table in EXTRACTION_FAMILY {
+        sqlx::raw_sql(&format!(
+            "CREATE TABLE before_{table} AS SELECT * FROM {table}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        table_ddl.push(table_sql(&pool, table).await);
+    }
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 3);
+
+    // Every pre-existing column of every row survives with its ID.
+    for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
+        let columns: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT name FROM pragma_table_info('before_{table}') ORDER BY cid"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let columns = columns.join(", ");
+        let differing: i64 = sqlx::query_scalar(&format!(
+            "SELECT (SELECT COUNT(*) FROM (SELECT {columns} FROM {table} \
+                     EXCEPT SELECT * FROM before_{table})) \
+                  + (SELECT COUNT(*) FROM (SELECT * FROM before_{table} \
+                     EXCEPT SELECT {columns} FROM {table}))"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(differing, 0, "{table} rows changed across migration 0047");
+        if *table != "audio_extract_operation_outputs" {
+            assert_eq!(
+                &table_sql(&pool, table).await,
+                before_sql,
+                "{table} DDL changed"
+            );
+        }
+    }
+    let reserved: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, target_reserved FROM audio_extract_operation_outputs ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, vec![(70, 1), (71, 1), (80, 1), (100, 0)]);
+    let violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+
+    // A released target can be reserved again by a live operation; a reserved one cannot.
+    let output = "INSERT INTO audio_extract_operation_outputs
+        (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index,
+         bundle_role, target_path, target_reserved)
+        VALUES (9, ?, 'stream-0', 0, 'external_audio', ?, ?)";
+    sqlx::query(output)
+        .bind(0)
+        .bind("/t/c0.ogg")
+        .bind(1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let duplicate = sqlx::query(output)
+        .bind(1)
+        .bind("/t/a0.ogg")
+        .bind(1)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        duplicate.to_string().contains("UNIQUE constraint failed"),
+        "{duplicate}"
+    );
+
+    // Only an abandoned operation's outputs are released, and a release is final.
+    let released = "audio extraction output target released without an abandoned operation";
+    let error = sqlx::query(output)
+        .bind(2)
+        .bind("/t/d0.ogg")
+        .bind(0)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(released), "{error}");
+    for update in [
+        "UPDATE audio_extract_operation_outputs SET target_reserved = 0 WHERE id = 70",
+        "UPDATE audio_extract_operation_outputs SET target_reserved = 1 WHERE id = 100",
+    ] {
+        let error = sqlx::query(update).execute(&pool).await.unwrap_err();
+        assert!(error.to_string().contains(released), "{update}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn migration_0048_drops_empty_destructive_commit_tables() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 10).await;
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 2);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
+         ('commit_intents', 'commit_intent_scope_members')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn migration_0048_refuses_to_drop_a_populated_commit_intents_table() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 10).await;
+    sqlx::query(
+        "INSERT INTO commit_intents (target, closure_initial, accepted_evidence_ids, state, \
+         started_at) VALUES ('{}', '{}', '[]', 'pending', ?)",
+    )
+    .bind(T0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let err = crate::init::init_on(&pool).await.unwrap_err();
+    assert!(
+        err.to_string().contains("_0048_no_commit_intent_rows"),
+        "guard must name itself: {err}"
+    );
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(applied, 10);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commit_intents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Foreign keys whose parent is `workers` or `node_incarnations`, as
+/// `(child table, child columns in key order)`, read from the live schema.
+async fn delete_target_foreign_keys(pool: &sqlx::SqlitePool) -> Vec<(String, Vec<String>)> {
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT m.name, f.id, f.\"from\" FROM sqlite_schema m, \
+         pragma_foreign_key_list(m.name) f \
+         WHERE m.type = 'table' AND f.\"table\" IN ('workers', 'node_incarnations') \
+         ORDER BY m.name, f.id, f.seq",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut keys: Vec<(String, i64, Vec<String>)> = Vec::new();
+    for (table, id, column) in rows {
+        match keys.last_mut() {
+            Some((t, i, cols)) if *t == table && *i == id => cols.push(column),
+            _ => keys.push((table, id, vec![column])),
+        }
+    }
+    keys.into_iter().map(|(t, _, c)| (t, c)).collect()
+}
+
+/// A delete on `workers` or `node_incarnations` probes each child by its key
+/// columns. Every such probe must be an index search; a SCAN means the delete
+/// walks the whole child table (issue #1035).
+#[tokio::test]
+async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 11).await;
+
+    let unindexed = |plans: Vec<(String, Vec<String>, String)>| -> Vec<String> {
+        plans
+            .into_iter()
+            .filter(|(_, _, detail)| !detail.starts_with("SEARCH"))
+            .map(|(table, cols, _)| format!("{table}({})", cols.join(", ")))
+            .collect()
+    };
+    // The phase tag keeps sqlx from reusing a statement prepared before the upgrade.
+    let probe_plans = |pool: sqlx::SqlitePool, phase: &'static str| async move {
+        let mut plans = Vec::new();
+        for (table, cols) in delete_target_foreign_keys(&pool).await {
+            let predicate = cols
+                .iter()
+                .map(|c| format!("{c} = 0"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN SELECT /* {phase} */ 1 FROM {table} WHERE {predicate}"
+            ))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("plan for {table}: {e}"));
+            let detail = rows.into_iter().next().unwrap().3;
+            plans.push((table, cols, detail));
+        }
+        plans
+    };
+
+    let before = unindexed(probe_plans(pool.clone(), "before").await);
+    assert!(
+        before.len() >= 9,
+        "pre-0050 schema should expose the unindexed set, got {before:?}"
+    );
+
+    let upgrade = crate::init::init_on(&pool).await.unwrap();
+    assert_eq!(upgrade.migrations_applied, 1);
+    let after = unindexed(probe_plans(pool.clone(), "after").await);
+    assert!(after.is_empty(), "FK probes still scan: {after:?}");
+
+    for index in [
+        "artifact_commit_intents_by_artifact_handle",
+        "artifact_commit_intents_by_verification",
+    ] {
+        let tbl: String = sqlx::query_scalar(
+            "SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?",
+        )
+        .bind(index)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tbl, "artifact_commit_intents");
     }
 }

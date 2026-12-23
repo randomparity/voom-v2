@@ -56,6 +56,30 @@ const MIGRATION_0044_SQL: &str =
 const MIGRATION_0045_SQL: &str =
     include_str!("../../../migrations/0045_scan_batch_publication.sql");
 
+/// Migration 0046 (physical version 9): terminal abandoned extraction
+/// operations (issue #958, ADR 0148). Rebuilds `audio_extract_operations` to
+/// admit `abandoned`, preserving every child row; see the file header.
+const MIGRATION_0046_SQL: &str =
+    include_str!("../../../migrations/0046_extraction_operation_abandonment.sql");
+
+/// Migration 0047 (physical version 10): abandoned extraction operations
+/// release their output target paths (issue #973, ADR 0150). Rebuilds
+/// `audio_extract_operation_outputs` with a partial unique target index;
+/// see the file header.
+const MIGRATION_0047_SQL: &str =
+    include_str!("../../../migrations/0047_abandoned_extraction_target_release.sql");
+
+/// Migration 0048 (physical version 11): drop the destructive commit gate's
+/// `commit_intents` and `commit_intent_scope_members` tables behind an
+/// empty-table guard (issue #996, ADR 0152); see the file header.
+const MIGRATION_0048_SQL: &str = include_str!("../../../migrations/0048_drop_commit_intents.sql");
+
+/// Migration 0050 (physical version 12): index foreign-key columns that
+/// `workers` and `node_incarnations` deletes probe, plus commit-intent
+/// lookups (issue #1035). Additive; see the file header.
+const MIGRATION_0050_SQL: &str =
+    include_str!("../../../migrations/0050_fk_delete_target_indexes.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -125,6 +149,34 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("scan_batch_publication"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0045_SQL),
+            false,
+        ),
+        Migration::new(
+            9,
+            Cow::Borrowed("extraction_operation_abandonment"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0046_SQL),
+            false,
+        ),
+        Migration::new(
+            10,
+            Cow::Borrowed("abandoned_extraction_target_release"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0047_SQL),
+            false,
+        ),
+        Migration::new(
+            11,
+            Cow::Borrowed("drop_commit_intents"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0048_SQL),
+            false,
+        ),
+        Migration::new(
+            12,
+            Cow::Borrowed("fk_delete_target_indexes"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0050_SQL),
             false,
         ),
     ]),

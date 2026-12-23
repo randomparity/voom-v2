@@ -1,5 +1,7 @@
 //! Durable scheduler decision logs.
 
+use crate::StorePool;
+use crate::StoreTx;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -236,8 +238,10 @@ pub struct SqliteSchedulerDecisionRepo {
 
 impl SqliteSchedulerDecisionRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -248,7 +252,9 @@ impl SqliteSchedulerDecisionRepo {
         &self,
         input: NewSchedulerDecision,
     ) -> Result<SchedulerDecision, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "scheduler_decisions: create").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "scheduler_decisions: create")
+                .await?;
         let decision = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -258,7 +264,7 @@ impl SqliteSchedulerDecisionRepo {
 
     pub async fn create_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewSchedulerDecision,
     ) -> Result<SchedulerDecision, VoomError> {
         let prepared = prepare_decision_insert(&input)?;
@@ -271,7 +277,7 @@ impl SqliteSchedulerDecisionRepo {
             prepared.explanation,
             prepared.access_evidence,
         )?
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("scheduler_decisions insert", e))?;
         row_to_decision(&row)
@@ -281,8 +287,11 @@ impl SqliteSchedulerDecisionRepo {
         &self,
         input: NewSchedulerDecision,
     ) -> Result<SchedulerDecision, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "scheduler_decisions: create_or_suppress").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "scheduler_decisions: create_or_suppress",
+        )
+        .await?;
         let decision = self.create_or_suppress_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -292,7 +301,7 @@ impl SqliteSchedulerDecisionRepo {
 
     pub async fn create_or_suppress_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewSchedulerDecision,
     ) -> Result<SchedulerDecision, VoomError> {
         let prepared = prepare_decision_insert(&input)?;
@@ -307,7 +316,7 @@ impl SqliteSchedulerDecisionRepo {
             prepared.explanation,
             prepared.access_evidence,
         )?
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("scheduler_decisions upsert", e))?;
         row.as_ref()
@@ -341,7 +350,7 @@ impl SqliteSchedulerDecisionRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn get_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: u64,
     ) -> Result<Option<SchedulerDecision>, VoomError> {
         let row = sqlx::query(&format!(
@@ -351,7 +360,7 @@ impl SqliteSchedulerDecisionRepo {
             id,
             concat!(module_path!(), ": ", stringify!(id)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("scheduler_decisions get_in_tx", e))?;
         row.as_ref().map(row_to_decision).transpose()
@@ -619,7 +628,7 @@ fn validate_suppression_key(input: &NewSchedulerDecision) -> Result<(), VoomErro
 /// the worker's node. Non-selected shapes never name a lease; that rule is
 /// enforced by `validate_decision_shape`.
 async fn validate_selected_lease_coherence_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewSchedulerDecision,
 ) -> Result<(), VoomError> {
     let Some(lease_id) = input.selected_lease_id else {
@@ -636,7 +645,7 @@ async fn validate_selected_lease_coherence_in_tx(
         lease_id.0,
         concat!(module_path!(), ": ", stringify!(lease_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("scheduler_decisions lease coherence", e))?;
 

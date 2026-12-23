@@ -33,7 +33,7 @@ bytes are pinned. See `docs/adr/0078-runtime-resolved-ffmpeg-series.md`.
 Moving the submodule to a new revision requires updating the recorded SHA in
 three places, or readiness checks fail before any test runs:
 
-- `crates/voom-cli/tests/chaos_librarian_e2e.rs`
+- `crates/voom-cli/tests/e2e/chaos_librarian_e2e.rs`
   (`chaos_librarian_submodule_is_pinned_and_ready`)
 - `scripts/chaos-e2e-local.sh` (submodule status guard)
 - `scripts/test-chaos-e2e-local.sh` (faked `git submodule status` output)

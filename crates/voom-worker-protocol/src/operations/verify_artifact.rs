@@ -1,22 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+use super::probe_file::ObservedFileFacts;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyArtifactExpectedFacts {
     pub size_bytes: u64,
     pub content_hash: String,
     pub modified_at: Option<String>,
-    pub local_file_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerifyArtifactObservedFacts {
-    pub size_bytes: u64,
-    pub content_hash: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub modified_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_file_key: Option<String>,
 }
 
@@ -44,7 +35,7 @@ pub struct VerifyArtifactResult {
     pub status: VerifyArtifactStatus,
     pub provider: String,
     pub provider_version: String,
-    pub observed: VerifyArtifactObservedFacts,
+    pub observed: ObservedFileFacts,
 }
 
 #[cfg(test)]

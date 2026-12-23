@@ -3,6 +3,8 @@
 //! of at most one bundle at a time per spec §8.3). CASCADE on
 //! `asset_bundles` deletion drops member rows transparently.
 
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{BundleId, FileAssetId, MediaVariantId, VoomError};
@@ -100,8 +102,10 @@ pub struct SqliteBundleRepo {
 
 impl SqliteBundleRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -110,7 +114,7 @@ impl Repository for SqliteBundleRepo {}
 impl SqliteBundleRepo {
     pub async fn create_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewAssetBundle,
     ) -> Result<AssetBundle, VoomError> {
         let ts = iso8601(input.created_at)?;
@@ -124,7 +128,7 @@ impl SqliteBundleRepo {
         )?)
         .bind(&input.display_name)
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_bundles insert", e))?;
         let id = BundleId(u64_from_i64(
@@ -137,7 +141,7 @@ impl SqliteBundleRepo {
     }
 
     pub async fn create(&self, input: NewAssetBundle) -> Result<AssetBundle, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "bundles: create").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "bundles: create").await?;
         let out = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -223,7 +227,7 @@ impl SqliteBundleRepo {
 
     pub async fn update_display_name_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: BundleId,
         display_name: String,
         expected_epoch: u64,
@@ -241,7 +245,7 @@ impl SqliteBundleRepo {
             expected_epoch,
             concat!(module_path!(), ": ", stringify!(expected_epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_bundles update", e))?;
         if res.rows_affected() != 1 {
@@ -256,7 +260,7 @@ impl SqliteBundleRepo {
 
     pub async fn add_member_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewBundleMember,
     ) -> Result<BundleMember, VoomError> {
         let res = sqlx::query(
@@ -272,7 +276,7 @@ impl SqliteBundleRepo {
             concat!(module_path!(), ": ", stringify!(input.file_asset_id.0)),
         )?)
         .bind(input.role.as_str())
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| {
             // The schema's UNIQUE(file_asset_id) surfaces as a SQLite
@@ -301,7 +305,7 @@ impl SqliteBundleRepo {
     }
 
     pub async fn add_member(&self, input: NewBundleMember) -> Result<BundleMember, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "bundles: add_member").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "bundles: add_member").await?;
         let out = self.add_member_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -311,7 +315,7 @@ impl SqliteBundleRepo {
 
     pub async fn get_member_by_file_asset_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_asset_id: FileAssetId,
     ) -> Result<Option<BundleMember>, VoomError> {
         let row = sqlx::query(
@@ -322,7 +326,7 @@ impl SqliteBundleRepo {
             file_asset_id.0,
             concat!(module_path!(), ": ", stringify!(file_asset_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_bundle_members get_by_asset", e))?;
         row.as_ref().map(row_to_bundle_member).transpose()
@@ -330,7 +334,7 @@ impl SqliteBundleRepo {
 
     pub async fn remove_member_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         bundle_id: BundleId,
         file_asset_id: FileAssetId,
     ) -> Result<BundleMember, VoomError> {
@@ -347,7 +351,7 @@ impl SqliteBundleRepo {
             file_asset_id.0,
             concat!(module_path!(), ": ", stringify!(file_asset_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_bundle_members delete", e))?;
         let row = row.ok_or_else(|| {
@@ -378,7 +382,7 @@ const SELECT_BUNDLE_COLS: &str = "SELECT id, media_variant_id, display_name, cre
      FROM asset_bundles WHERE id = ?";
 
 async fn get_bundle_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: BundleId,
 ) -> Result<Option<AssetBundle>, VoomError> {
     let row = sqlx::query(SELECT_BUNDLE_COLS)
@@ -386,7 +390,7 @@ async fn get_bundle_in_tx(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_bundles get_in_tx", e))?;
     row.as_ref().map(row_to_bundle).transpose()

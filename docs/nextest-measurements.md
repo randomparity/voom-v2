@@ -1,4 +1,10 @@
-# Nextest comparison: incomplete no-go (#639)
+# Nextest comparison: incomplete no-go (#639), then Linux adoption
+
+The 2026-09-30 record below is kept as measured. The repository now runs `just test` under
+nextest on the evidence in [Linux execution comparison](#linux-execution-comparison-2026-12-07)
+and [macOS execution comparison](#macos-execution-comparison-2026-12-07). Nextest's cold
+preparation overhead, a criterion that record set, remains unmeasured.
+
 
 On 2026-09-30, the [approved experiment](workflow/specs/2026-09-30-nextest-benchmark-design.md)
 stopped after its first allocated suite failed. Keep Cargo: adoption was disqualified by
@@ -130,3 +136,59 @@ Keep the existing Cargo recipes, separate serial coverage and CI unchanged. No n
 is required for repository users. Reconsideration needs separately authorized diagnosis of the
 baseline failure and a new bounded experiment; this run supplies no selected concurrency,
 complete execution comparison, repeated reliability proof or hosted-runner compatibility proof.
+
+## Linux execution comparison (2026-12-07)
+
+One Fedora host (kernel 7.3, x86_64, 32 logical CPUs, 124 GiB), Rust 1.95.0, local
+cargo-nextest 0.9.132 (setup and CI pin 0.9.152), warm target directory, prebuilt workers.
+The timed unit was the run phase of `just test`: `cargo test --workspace --all-features`
+against `cargo nextest run --workspace --all-features` plus `cargo test --doc`. Five
+interleaved pairs in random order; median wall time, MAD-based noise floor.
+
+| Revision | Runner | Median (s) | Runs (s) |
+|---|---|---|---|
+| ef4bf12e (before) | cargo test | 191.27 | 191.73 191.27 191.12 191.36 191.07 |
+| 59c7ad93 | nextest + doctests | 27.80 | 27.74 28.93 27.80 27.74 27.83 |
+
+Both arms passed every run (4392 before; 4401 after: the same cases, with two serial tests
+split into eleven), 36 ignored, 2 doctests. The executed test-name sets were identical. Before
+the switch, test-only changes on the same branch had already reduced the cargo test arm to ~122 s.
+
+A later commit added the ffprobe-sibling exclusivity from the #639 policy (eight tests in
+`commit_use_lease_gate`, `recover_commit_gate` and `staged_artifact_flow` run alone); three
+runs of that configuration took 42.45, 43.05 and 43.12 s. The durable-workflow module runs in a
+single-slot group. The #639 policy's two-slot reservation for other control-plane and CLI tests
+was not adopted: no failure on this host called for it, and CI on small runners is its test.
+
+Not measured here, and still open from #639: cold preparation overhead on either OS,
+hosted-runner reliability beyond one CI run, and repeated runs at reduced parallelism.
+macOS execution is in the next section. No CI job now runs one binary's tests concurrently
+inside one process.
+
+## macOS execution comparison (2026-12-07)
+
+One Apple M5 Max host (macOS 27.2.1, arm64, 18 CPUs, 128 GiB, internal SSD), Rust 1.95.0,
+cargo-nextest 0.9.152 installed by `just setup`, FFmpeg 9.1, MKVToolNix 104.0. Source
+`2c2c8ddf`, a fresh worktree. Same timed unit as the Linux comparison, with prebuilt
+workers: `cargo test --workspace --all-features` against `cargo nextest run --workspace
+--all-features` plus `cargo test --doc`. After one untimed `--no-run` warm-up of each runner,
+three interleaved pairs ran in random order. This configuration includes the ffprobe-sibling
+exclusivity and the durable-workflow single-slot group.
+
+| Runner | Median (s) | Runs (s) |
+|---|---|---|
+| cargo test | 170.71 | 182.60 170.71 152.11 |
+| nextest + doctests | 87.27 | 89.82 87.27 74.82 |
+
+Nextest's own summary reported 74.38, 73.41 and 62.41 s. The rest of each nextest run was
+Cargo's up-to-date build check, binary listing and the doctest pass. Every run passed:
+4372 tests, 37 ignored or skipped, and 2 doctests. There were no retries, no flaky results,
+and no test was marked SLOW. The executed test-name sets were identical between runners.
+The totals differ from Linux because of platform source guards: the Linux-only tests are
+absent, and the ignored real VideoToolbox test is extra
+(see [Coverage inventory and unrun arms](#coverage-inventory-and-unrun-arms)).
+
+From an empty target directory, the `just test` prebuild (`cargo build --workspace --all-features
+--all-targets`) took 169.76 s. That build runs before either runner, so it does not
+measure nextest's cold preparation overhead. The #639 measurement of that overhead
+(+11.93% on macOS) added each runner's `--no-run` builds to this prebuild. It was not repeated.

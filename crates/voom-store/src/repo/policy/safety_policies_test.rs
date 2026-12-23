@@ -14,7 +14,7 @@ async fn repo() -> (
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteSafetyPolicyRepo::new(pool.clone()), pool, tmp)
+    (SqliteSafetyPolicyRepo::new(pool.clone().into()), pool, tmp)
 }
 
 fn now() -> OffsetDateTime {

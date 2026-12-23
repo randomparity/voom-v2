@@ -9,6 +9,10 @@ use voom_plan::PlanOperationKind;
 use voom_policy::{FixtureName, load_fixture, load_policy_fixture};
 use voom_store::repo::execution::tickets::NewTicket;
 use voom_store::repo::execution::workers::{NewCapability, NewGrant};
+use voom_store::repo::execution::workflow_progress::{
+    FileAdmissionTier, FileProgress, FileProgressState,
+};
+use voom_store::repo::execution::workflow_summaries::FilePhaseOutcome;
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_test_support::worker::cargo_bin_or_build;
 
@@ -20,70 +24,71 @@ use crate::workflow::execution::executor::WorkflowExecutorOptions;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
-fn file_phase_view(
-    branch_id: &str,
-    phase_ordinal: u32,
-    outcome: &'static str,
-) -> super::FilePhaseSummaryView {
-    super::FilePhaseSummaryView {
-        phase_ordinal,
+fn file_progress(branch_id: &str, state: FileProgressState) -> FileProgress {
+    FileProgress {
+        job_id: voom_core::JobId(1),
         branch_id: branch_id.to_owned(),
-        outcome,
-        ticket_ids: Vec::new(),
-        produced_file_version_id: None,
-        produced_file_location_id: None,
-        artifact_handle_id: None,
-        artifact_verification_id: None,
-        reprobe_snapshot_id: None,
+        input_ordinal: 0,
+        admission_tier: FileAdmissionTier::Pending,
+        state,
+        next_phase_ordinal: 0,
+        admitted_at: None,
+        terminal_at: None,
     }
 }
 
 #[test]
-fn progress_counts_empty_is_all_zero() {
-    let counts = super::progress_counts(&[]);
-    assert_eq!(counts, super::ProgressCountsView::default());
-    assert_eq!(counts.total, 0);
-    assert_eq!(counts.remaining, 0);
-}
-
-#[test]
-fn progress_counts_buckets_latest_outcome_per_file() {
-    // Three distinct files: one committed, one blocked, one skipped. A file that
-    // advanced across phases is counted by its latest (highest-ordinal) row.
-    let file_phases = [
-        file_phase_view("a.mkv", 0, "skipped"),
-        file_phase_view("a.mkv", 1, "committed"), // latest wins for a.mkv
-        file_phase_view("b.mkv", 0, "blocked"),
-        file_phase_view("c.mkv", 0, "skipped"),
-    ];
-    let counts = super::progress_counts(&file_phases);
-    assert_eq!(counts.total, 3);
-    assert_eq!(counts.completed, 1);
-    assert_eq!(counts.failed, 1);
-    assert_eq!(counts.skipped, 1);
-    // Every file is terminal, so nothing is left outstanding.
-    assert_eq!(counts.remaining, 0);
-}
-
-#[test]
-fn progress_counts_skipped_is_not_remaining() {
-    // A skipped-because-compliant file is finished, not outstanding work.
-    let counts = super::progress_counts(&[file_phase_view("only.mkv", 0, "skipped")]);
-    assert_eq!(counts.total, 1);
-    assert_eq!(counts.skipped, 1);
-    assert_eq!(counts.remaining, 0);
-}
-#[test]
-fn compliance_execution_defaults_use_production_transcode_paths() {
-    let compliance_defaults = super::ComplianceExecutionOptions::default();
-
-    assert_eq!(
-        compliance_defaults.transcode_staging_root,
-        PathBuf::from("/tmp/voom/transcode/staging")
+fn progress_counts_of_a_finished_run_use_the_latest_outcome_per_file() {
+    let files = ["a.mkv", "b.mkv", "c.mkv"]
+        .map(|branch| file_progress(branch, FileProgressState::Terminal));
+    let counts = super::progress_counts(
+        &files,
+        [
+            ("a.mkv", 1, FilePhaseOutcome::Committed),
+            ("a.mkv", 0, FilePhaseOutcome::Skipped),
+            ("b.mkv", 0, FilePhaseOutcome::Blocked),
+            ("c.mkv", 0, FilePhaseOutcome::Skipped),
+        ],
     );
     assert_eq!(
-        compliance_defaults.transcode_target_dir,
-        PathBuf::from("/tmp/voom/transcode/output")
+        counts,
+        super::ProgressCountsView {
+            total: 3,
+            completed: 1,
+            failed: 1,
+            skipped: 1,
+            remaining: 0,
+        }
+    );
+}
+
+#[test]
+fn progress_counts_of_an_aborted_run_cover_files_that_did_not_finish() {
+    let files = [
+        file_progress("finished.mkv", FileProgressState::Terminal),
+        file_progress("committed-first-phase.mkv", FileProgressState::Active),
+        file_progress("undelivered.mkv", FileProgressState::Terminalizing),
+        file_progress("blocked.mkv", FileProgressState::Active),
+        file_progress("not-started.mkv", FileProgressState::Pending),
+    ];
+    let counts = super::progress_counts(
+        &files,
+        [
+            ("finished.mkv", 0, FilePhaseOutcome::Verified),
+            ("committed-first-phase.mkv", 0, FilePhaseOutcome::Committed),
+            ("undelivered.mkv", 0, FilePhaseOutcome::Skipped),
+            ("blocked.mkv", 0, FilePhaseOutcome::Blocked),
+        ],
+    );
+    assert_eq!(
+        counts,
+        super::ProgressCountsView {
+            total: 5,
+            completed: 1,
+            failed: 1,
+            skipped: 0,
+            remaining: 3,
+        }
     );
 }
 
@@ -104,55 +109,15 @@ fn compliance_execution_defaults_to_fifteen_minute_accelerator_recovery() {
 }
 
 #[test]
-fn compliance_execution_defaults_use_production_remux_paths() {
-    let compliance_defaults = super::ComplianceExecutionOptions::default();
-
-    assert_eq!(
-        compliance_defaults.remux_staging_root,
-        PathBuf::from("/tmp/voom/remux/staging")
-    );
-    assert_eq!(
-        compliance_defaults.remux_target_dir,
-        PathBuf::from("/tmp/voom/remux/output")
-    );
-}
-
-#[test]
-fn compliance_execution_defaults_use_production_audio_paths() {
-    let compliance_defaults = super::ComplianceExecutionOptions::default();
-
-    assert_eq!(
-        compliance_defaults.audio_staging_root,
-        PathBuf::from("/tmp/voom/audio/staging")
-    );
-    assert_eq!(
-        compliance_defaults.audio_target_dir,
-        PathBuf::from("/tmp/voom/audio/output")
-    );
-}
-
-#[test]
-fn compliance_options_convert_leaves_paths_to_the_facade_and_rest_default() {
+fn compliance_options_convert_keeps_the_accelerator_wait_and_rest_default() {
     let options = super::ComplianceExecutionOptions {
         prior_job_id: None,
         max_in_flight_files: 7,
         accelerator_unavailable_timeout: Duration::from_secs(700),
-        transcode_staging_root: PathBuf::from("/srv/transcode/staging"),
-        transcode_target_dir: PathBuf::from("/srv/transcode/out"),
-        remux_staging_root: PathBuf::from("/srv/remux/staging"),
-        remux_target_dir: PathBuf::from("/srv/remux/out"),
-        audio_staging_root: PathBuf::from("/srv/audio/staging"),
-        audio_target_dir: PathBuf::from("/srv/audio/out"),
+        output_dir: Some(PathBuf::from("/srv/out")),
         backup_root: None,
         safety_policy_slug: None,
     };
-
-    // Byte-path configuration stays on the facade (promotion reads it
-    // directly); the workflow executor no longer carries artifact roots.
-    assert_eq!(
-        options.promotion_plan().pairs[0].working_dir,
-        super::committed_working_dir(&options.transcode_staging_root, "transcode")
-    );
 
     let converted = WorkflowExecutorOptions::from(options);
     // Non-path fields still flow through; everything else stays at defaults.
@@ -169,40 +134,6 @@ fn compliance_options_convert_leaves_paths_to_the_facade_and_rest_default() {
         converted.timing.lease_ttl,
         workflow_defaults.timing.lease_ttl
     );
-}
-
-#[test]
-fn apply_staging_root_sets_every_family_without_touching_target_dirs() {
-    let mut options = super::ComplianceExecutionOptions::default();
-    let defaults = super::ComplianceExecutionOptions::default();
-    options.apply_staging_root(PathBuf::from("/srv/staging"));
-
-    assert_eq!(
-        options.transcode_staging_root,
-        PathBuf::from("/srv/staging")
-    );
-    assert_eq!(options.remux_staging_root, PathBuf::from("/srv/staging"));
-    assert_eq!(options.audio_staging_root, PathBuf::from("/srv/staging"));
-    assert_eq!(options.transcode_target_dir, defaults.transcode_target_dir);
-    assert_eq!(options.remux_target_dir, defaults.remux_target_dir);
-    assert_eq!(options.audio_target_dir, defaults.audio_target_dir);
-}
-
-#[test]
-fn apply_output_dir_sets_every_family_without_touching_staging_roots() {
-    let mut options = super::ComplianceExecutionOptions::default();
-    let defaults = super::ComplianceExecutionOptions::default();
-    options.apply_output_dir(PathBuf::from("/srv/out"));
-
-    assert_eq!(options.transcode_target_dir, PathBuf::from("/srv/out"));
-    assert_eq!(options.remux_target_dir, PathBuf::from("/srv/out"));
-    assert_eq!(options.audio_target_dir, PathBuf::from("/srv/out"));
-    assert_eq!(
-        options.transcode_staging_root,
-        defaults.transcode_staging_root
-    );
-    assert_eq!(options.remux_staging_root, defaults.remux_staging_root);
-    assert_eq!(options.audio_staging_root, defaults.audio_staging_root);
 }
 
 async fn seed_noncompliant(
@@ -1098,7 +1029,7 @@ async fn verification_source_inside_committed_working_dir_is_never_moved_or_dele
     let (cp, _tmp) = cp().await;
     let root = tempfile::tempdir().unwrap();
     let staging_root = root.path().join("stage");
-    let source_dir = super::committed_working_dir(&staging_root, "transcode").join("source");
+    let source_dir = staging_root.join(".committed/transcode/source");
     tokio::fs::create_dir_all(&source_dir).await.unwrap();
     let media_path = source_dir.join("movie.mkv");
     tokio::fs::write(&media_path, b"source bytes")
@@ -1129,8 +1060,7 @@ async fn verification_source_inside_committed_working_dir_is_never_moved_or_dele
         input.input_set_id,
         WorkerRuntimeRegistry::new(),
         super::ComplianceExecutionOptions {
-            transcode_staging_root: staging_root,
-            transcode_target_dir: root.path().join("out"),
+            output_dir: Some(root.path().join("out")),
             ..super::ComplianceExecutionOptions::default()
         },
     )
@@ -1218,6 +1148,9 @@ async fn failed_policy_verification_persists_evidence_and_gates_downstream_phase
         .unwrap();
     assert_eq!(stored.artifact_verifications.len(), 1);
     assert_eq!(stored.artifact_verifications[0].status, "failed");
+    for progress in [&partial.summary.progress, &stored.summary.progress] {
+        assert_eq!((progress.total, progress.remaining), (1, 1));
+    }
 
     let states: Vec<(String, String)> =
         sqlx::query_as("SELECT kind, state FROM tickets ORDER BY id")
@@ -1251,6 +1184,190 @@ async fn failed_policy_verification_persists_evidence_and_gates_downstream_phase
         count(&cp, EventKind::ArtifactVerificationSucceeded).await,
         0
     );
+}
+
+/// #1194: a file that needs no change but ends before its container says it does
+/// fails alone, with a reason. The file beside it is verified.
+#[tokio::test]
+async fn incomplete_file_fails_verification_alone() {
+    ensure_policy_verify_worker();
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    // A Matroska Segment that declares 200 bytes and holds 2.
+    let cut = b"\x1a\x45\xdf\xa3\x81\x00\x18\x53\x80\x67\x40\xc8\x00\x00";
+    for (name, bytes) in [("cut.mkv", &cut[..]), ("whole.mkv", b"whole")] {
+        let path = media_dir.path().join(name);
+        tokio::fs::write(&path, bytes).await.unwrap();
+        scanned_snapshot_for_existing_file(&cp, &path).await;
+    }
+    let policy = cp
+        .create_policy_document(
+            "verify-incomplete",
+            "policy \"verify incomplete\" { \
+               phase verify { verify artifact on_error: continue } \
+             }",
+        )
+        .await
+        .unwrap();
+    let input = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "verify-incomplete".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let error = cp
+        .execute_compliance_policy_with_runtime_registry_and_options_for_test(
+            policy.version.id,
+            input.input_set_id,
+            WorkerRuntimeRegistry::new(),
+            super::ComplianceExecutionOptions::default(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.source.code(), "MALFORMED_MEDIA");
+    let reason = error.source.to_string();
+    assert!(
+        reason.ends_with(
+            "media ends early: the Matroska container declares 212 bytes but the file has 14"
+        ),
+        "{reason}"
+    );
+    let partial = error.partial.unwrap();
+    let mut statuses: Vec<&str> = partial
+        .artifact_verifications
+        .iter()
+        .map(|verification| verification.status)
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, ["failed", "succeeded"]);
+}
+
+/// Scan one file whose only audio is Japanese and one whose only audio is
+/// English, returning their versions in that order.
+async fn scan_japanese_and_english_files(
+    cp: &crate::ControlPlane,
+    media_dir: &Path,
+) -> Vec<voom_core::FileVersionId> {
+    let mut versions = Vec::new();
+    for (name, language) in [("foreign.mkv", "jpn"), ("english.mkv", "eng")] {
+        let path = media_dir.join(name);
+        tokio::fs::write(&path, name).await.unwrap();
+        let (version, _) = scanned_snapshot_for_existing_file(cp, &path).await;
+        cp.record_media_snapshot(
+            version,
+            None,
+            serde_json::json!({
+                "container": { "format_name": "mkv" },
+                "streams": [
+                    {"id": "stream-0", "index": 0, "kind": "video", "codec_name": "h264"},
+                    {
+                        "id": "stream-1", "index": 1, "kind": "audio", "codec_name": "aac",
+                        "channels": 2, "language": language,
+                        "disposition": {"default": true, "forced": false, "commentary": false},
+                    },
+                ],
+            }),
+            T0,
+        )
+        .await
+        .unwrap();
+        versions.push(version);
+    }
+    versions
+}
+
+/// #1182: a file whose filters keep none of its audio is blocked alone. The
+/// file beside it finishes, and a resume carries both outcomes forward.
+#[tokio::test]
+async fn file_without_kept_audio_is_blocked_alone_across_resume() {
+    ensure_policy_verify_worker();
+    let (cp, _tmp) = cp().await;
+    sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let media_dir = tempfile::tempdir().unwrap();
+    let versions = scan_japanese_and_english_files(&cp, media_dir.path()).await;
+    let policy = cp
+        .create_policy_document(
+            "keep-english-audio",
+            "policy \"keep english audio\" { \
+               phase normalize { keep audio where language in [\"eng\"] on_error: continue } \
+               phase verify { depends_on: [normalize] verify artifact } \
+             }",
+        )
+        .await
+        .unwrap();
+    let input = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "keep-english-audio".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(input.included_count, 2);
+
+    let mut prior_job_id = None;
+    for attempt in ["execute", "resume"] {
+        let result = cp
+            .execute_compliance_policy_with_runtime_registry_and_options_for_test(
+                policy.version.id,
+                input.input_set_id,
+                WorkerRuntimeRegistry::new(),
+                super::ComplianceExecutionOptions {
+                    prior_job_id,
+                    ..super::ComplianceExecutionOptions::default()
+                },
+            )
+            .await;
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                let source = error.source.to_string();
+                error
+                    .partial
+                    .unwrap_or_else(|| panic!("{attempt} must report its files: {source}"))
+            }
+        };
+        let mut outcomes: Vec<(u32, &str)> = data
+            .file_phases
+            .iter()
+            .map(|phase| (phase.phase_ordinal, phase.outcome))
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [(0, "blocked"), (0, "skipped"), (1, "verified")],
+            "{attempt}"
+        );
+        let verified = data
+            .file_phases
+            .iter()
+            .find(|phase| phase.outcome == "verified")
+            .unwrap();
+        assert_eq!(verified.produced_file_version_id, Some(versions[1].0));
+        let job_id = voom_core::JobId(data.summary.job_id);
+        let stored = cp.read_compliance_run_report(job_id).await.unwrap();
+        for progress in [&data.summary.progress, &stored.summary.progress] {
+            let counts = (progress.total, progress.completed, progress.failed);
+            assert_eq!(counts, (2, 1, 1), "{attempt}");
+            assert_eq!((progress.skipped, progress.remaining), (0, 0), "{attempt}");
+        }
+        prior_job_id = Some(job_id);
+    }
+    assert_eq!(
+        count(&cp, EventKind::ArtifactVerificationSucceeded).await,
+        1,
+        "resume must not repeat finished work"
+    );
+    let failed_tickets: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE state = 'failed'")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+    assert_eq!(failed_tickets, 1, "resume must not retry the blocked file");
 }
 
 #[tokio::test]
@@ -2566,7 +2683,7 @@ async fn backup_evidence_for_plan_surfaces_seeded_backups() {
     );
 
     let backup = cp
-        .backups
+        .backups()
         .insert_pending(
             voom_store::repo::media::backups::NewBackup {
                 source_file_version_id: file_version_id,
@@ -2579,7 +2696,7 @@ async fn backup_evidence_for_plan_surfaces_seeded_backups() {
         )
         .await
         .unwrap();
-    cp.backups
+    cp.backups()
         .mark_verified(backup.id, 3, "blake3:source", T0)
         .await
         .unwrap();

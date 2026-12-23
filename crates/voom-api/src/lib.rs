@@ -226,13 +226,12 @@ fn voom_error_response(err: &VoomError) -> axum::response::Response {
         | ErrorCode::MissingCapability
         | ErrorCode::MalformedWorkerResult
         | ErrorCode::MalformedMedia
+        | ErrorCode::MalformedTicketPayload
         | ErrorCode::UserCancellation
         | ErrorCode::ApprovalRequired
         | ErrorCode::PriorityPolicyConflict
         // Commit-safety-gate codes — not on the connect/probe_schema path.
         | ErrorCode::BlockedByUseLease
-        | ErrorCode::BlockedByPendingCommit
-        | ErrorCode::BlockedByClosureGrew
         | ErrorCode::StaleIdentityEvidence
         | ErrorCode::ClosureResolutionIncomplete
         // Worker-protocol codes — not on the health path.

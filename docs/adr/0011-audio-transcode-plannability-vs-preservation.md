@@ -4,7 +4,7 @@
 - Date: 2026-06-05
 - Issue: #184 (follow-up to #167 / PR #183)
 - Related: ADR-0007 (phase-barrier coordinator), the Sprint 16 closeout
-  "Residual strictness" note (`docs/superpowers/specs/2026-06-05-voom-sprint-16-closeout.md`)
+  "Residual strictness" note (`docs/workflow/specs/2026-06-05-voom-sprint-16-closeout.md`)
 
 ## Context
 

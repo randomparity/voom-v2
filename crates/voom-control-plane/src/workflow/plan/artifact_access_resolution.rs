@@ -2,11 +2,11 @@
 //! methods from voom-store, enforcing single common owner and stable locator-free
 //! error evidence.
 
-use sqlx::SqliteConnection;
 use voom_core::{
     artifact_access_declaration::{ArtifactAccessDeclaration, ArtifactAccessTarget},
     ids::{ArtifactHandleId, FileLocationId, StorageRootId},
 };
+use voom_store::StoreConn;
 use voom_store::repo::execution::artifact_access_resolution::{
     AccessResolutionError as RepoAccessResolutionError, ResolvedLocation, ResolvedRoot,
     resolve_active_incarnation, resolve_file_location, resolve_storage_root,
@@ -254,7 +254,7 @@ fn fold_common_owner(
 /// - References have different owner nodes
 /// - Database errors occur during resolution
 pub async fn resolve_artifact_access(
-    executor: &mut SqliteConnection,
+    executor: &mut StoreConn<'_>,
     declaration: &ArtifactAccessDeclaration,
 ) -> Result<AccessResolution, ResolutionFailure> {
     let mut common_owner: Option<i64> = None;

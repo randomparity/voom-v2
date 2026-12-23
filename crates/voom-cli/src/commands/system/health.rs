@@ -98,13 +98,12 @@ pub fn voom_error_hint(err: &VoomError) -> Option<String> {
         | ErrorCode::MissingCapability
         | ErrorCode::MalformedWorkerResult
         | ErrorCode::MalformedMedia
+        | ErrorCode::MalformedTicketPayload
         | ErrorCode::UserCancellation
         | ErrorCode::ApprovalRequired
         | ErrorCode::PriorityPolicyConflict
         // Commit-safety-gate codes — health command never reaches these.
         | ErrorCode::BlockedByUseLease
-        | ErrorCode::BlockedByPendingCommit
-        | ErrorCode::BlockedByClosureGrew
         | ErrorCode::StaleIdentityEvidence
         | ErrorCode::ClosureResolutionIncomplete
         // Worker-protocol codes (Sprint 2) — health command never reaches these.

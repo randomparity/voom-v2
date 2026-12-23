@@ -2,18 +2,22 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::Duration,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use voom_core::VAAPI_VIDEO_DECODERS;
-use voom_worker_protocol::VAAPI_READINESS_DEADLINE;
+use voom_worker_protocol::{
+    VAAPI_READINESS_DEADLINE,
+    video_acceleration::{VAAPI_PIXEL_FORMAT_8BIT, VAAPI_PIXEL_FORMAT_10BIT},
+};
 
 use super::{
     FfmpegPreflight, FfmpegPreflightError, preflight_with_paths,
     process::{
         PROBE_TIMEOUT, ProbeDir, command_output, command_output_within, command_text,
-        kill_and_reap_all, parse_token, wait_child_output,
+        kill_and_reap_all, parse_token, progress_reports_frame,
     },
 };
 
@@ -85,6 +89,10 @@ pub struct VaapiPreflight {
     pub encoders: Vec<String>,
     pub decoders: Vec<String>,
     pub decoder_diagnostics: Vec<String>,
+    /// Surface formats `hevc_vaapi` encoded on the device; always starts with 8-bit (ADR 0158).
+    pub encode_pixel_formats: Vec<String>,
+    /// Why a non-baseline encode format was not proven; never a startup refusal.
+    pub encode_diagnostics: Vec<String>,
 }
 
 /// Binds the worker to one VAAPI device and proves what it can do (ADR 0052).
@@ -117,7 +125,11 @@ pub fn preflight_with_vaapi(
     let (device_name, driver_version) = probe_vaapi_identity(ffmpeg_path, config, &node)?;
 
     require_readiness_budget(started, config, "the `hevc_vaapi` probe encode")?;
-    run_vaapi_encode_probe(ffmpeg_path, config, &node)?;
+    run_vaapi_encode_probe(ffmpeg_path, config, &node, VAAPI_PIXEL_FORMAT_8BIT)?;
+    require_readiness_budget(started, config, "the 10-bit probe encode")?;
+    let (encode_pixel_formats, encode_diagnostics) =
+        probe_vaapi_ten_bit_encode(ffmpeg_path, config, &node);
+    require_readiness_budget(started, config, "the decoder probes")?;
     let (decoders, decoder_diagnostics) = probe_vaapi_decoders(ffmpeg_path, config, &node)?;
     require_readiness_budget(started, config, "the concurrent capacity probe")?;
     prove_vaapi_capacity(ffmpeg_path, config, &node)?;
@@ -131,6 +143,8 @@ pub fn preflight_with_vaapi(
         encoders: vec![VAAPI_HEVC_ENCODER.to_owned()],
         decoders,
         decoder_diagnostics,
+        encode_pixel_formats,
+        encode_diagnostics,
     });
     Ok(preflight)
 }
@@ -240,31 +254,76 @@ fn vaapi_device_name(driver: &str) -> String {
         .to_owned()
 }
 
-fn vaapi_encode_probe_command(ffmpeg_path: &Path, node: &Path, output: &Path) -> Command {
+/// The `hevc_vaapi` invocation shared by the single-frame probe and the capacity probe,
+/// up to and including the rate-control arguments. `input` supplies the source arguments.
+fn vaapi_hevc_encode_command(
+    ffmpeg_path: &Path,
+    node: &Path,
+    input: &[&str],
+    pixel_format: &str,
+) -> Command {
     let mut command = Command::new(ffmpeg_path);
     command.args(["-hide_banner", "-nostdin", "-vaapi_device"]);
     command.arg(node);
-    command.args([
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=256x256:rate=1",
-        "-frames:v",
-        "1",
-        "-an",
-        "-vf",
-        "format=nv12,hwupload",
-        "-c:v",
-        VAAPI_HEVC_ENCODER,
-        "-rc_mode",
-        "CQP",
-        "-qp",
-        "23",
-        "-f",
-        "hevc",
-        "-y",
-    ]);
+    command.args(input);
+    command.args(["-an", "-vf", &format!("format={pixel_format},hwupload")]);
+    if pixel_format == VAAPI_PIXEL_FORMAT_10BIT {
+        command.args(["-profile:v", "main10"]);
+    }
+    command.args(["-c:v", VAAPI_HEVC_ENCODER, "-rc_mode", "CQP", "-qp", "23"]);
+    command
+}
+
+fn vaapi_encode_probe_command(
+    ffmpeg_path: &Path,
+    node: &Path,
+    output: &Path,
+    pixel_format: &str,
+) -> Command {
+    let mut command = vaapi_hevc_encode_command(
+        ffmpeg_path,
+        node,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=256x256:rate=1",
+            "-frames:v",
+            "1",
+        ],
+        pixel_format,
+    );
+    command.args(["-f", "hevc", "-y"]);
     command.arg(output);
+    command
+}
+
+/// A capacity session: real-time input so the encoder session stays open until the probe
+/// kills it, and `-progress` so the probe can observe the first encoded frame. `hold_seconds`
+/// only bounds an orphaned child; the probe releases every session itself.
+fn vaapi_capacity_command(
+    ffmpeg_path: &Path,
+    node: &Path,
+    progress: &Path,
+    hold_seconds: u64,
+) -> Command {
+    let hold = hold_seconds.to_string();
+    let mut command = vaapi_hevc_encode_command(
+        ffmpeg_path,
+        node,
+        &[
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=256x256:rate=30",
+            "-t",
+            &hold,
+        ],
+        VAAPI_PIXEL_FORMAT_8BIT,
+    );
+    command.arg("-progress").arg(progress);
+    command.args(["-nostats", "-f", "null", "-"]);
     command
 }
 
@@ -273,27 +332,44 @@ fn run_vaapi_encode_probe(
     ffmpeg_path: &Path,
     config: &VaapiPreflightConfig,
     node: &Path,
+    pixel_format: &str,
 ) -> Result<(), FfmpegPreflightError> {
     let probe_dir = ProbeDir::new("vaapi-encode-probe")?;
     let output = probe_dir.path().join("probe.hevc");
-    let mut command = vaapi_encode_probe_command(ffmpeg_path, node, &output);
+    let mut command = vaapi_encode_probe_command(ffmpeg_path, node, &output, pixel_format);
     let result = command_text(
         "probe encode",
         command_output_within(&mut command, config.clocks.probe_timeout),
     );
     if let Err(FfmpegPreflightError::Failed(detail)) = result {
-        return Err(encode_probe_error(config, node, &detail));
+        return Err(encode_probe_error(config, node, pixel_format, &detail));
     }
     let bytes = std::fs::metadata(&output).map(|metadata| metadata.len());
     if bytes.unwrap_or(0) == 0 {
         return Err(FfmpegPreflightError::Failed(format!(
             "`{VAAPI_HEVC_ENCODER}` probe encode on `{}` (PCI address `{}`) exited cleanly but \
-             produced no output, so the codec is not proven",
+             produced no output for pixel format `{pixel_format}`, so the codec is not proven",
             node.display(),
             config.pci_address
         )));
     }
     Ok(())
+}
+
+/// ADR 0158: also try a 10-bit (`p010`, Main10) encode. A failure leaves the device
+/// usable for 8-bit and is returned as a diagnostic for stderr, never as a startup error.
+fn probe_vaapi_ten_bit_encode(
+    ffmpeg_path: &Path,
+    config: &VaapiPreflightConfig,
+    node: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let mut formats = vec![VAAPI_PIXEL_FORMAT_8BIT.to_owned()];
+    let mut diagnostics = Vec::new();
+    match run_vaapi_encode_probe(ffmpeg_path, config, node, VAAPI_PIXEL_FORMAT_10BIT) {
+        Ok(()) => formats.push(VAAPI_PIXEL_FORMAT_10BIT.to_owned()),
+        Err(error) => diagnostics.push(format!("{VAAPI_PIXEL_FORMAT_10BIT}: {error}")),
+    }
+    (formats, diagnostics)
 }
 
 /// Splits spec §6's two probe-encode rows apart.
@@ -304,8 +380,17 @@ fn run_vaapi_encode_probe(
 fn encode_probe_error(
     config: &VaapiPreflightConfig,
     node: &Path,
+    pixel_format: &str,
     detail: &str,
 ) -> FfmpegPreflightError {
+    if pixel_format != VAAPI_PIXEL_FORMAT_8BIT {
+        return FfmpegPreflightError::Failed(format!(
+            "`{VAAPI_HEVC_ENCODER}` `{pixel_format}` probe encode on `{}` (PCI address `{}`) \
+             failed, so the loaded VA driver build is not proven for that format: {detail}",
+            node.display(),
+            config.pci_address
+        ));
+    }
     if detail.contains("No usable encoding profile found") {
         return FfmpegPreflightError::Failed(format!(
             "the loaded VA driver build cannot encode `{VAAPI_HEVC_ENCODER}` on `{}` (PCI \
@@ -390,8 +475,13 @@ fn run_vaapi_decode_probe(
     .map(|_| ())
 }
 
-/// Proves the operator's declaration with that many concurrent probe encodes,
-/// bounded by ADR 0052 §7's one-minute capacity clock.
+/// Proves the operator's declaration by holding `max_sessions` encode sessions open at once,
+/// bounded by ADR 0052 §7's capacity clock.
+///
+/// Each session reports its first encoded frame through `-progress`. The probe passes only
+/// when one observation shows every session's first frame and, checked afterwards, every
+/// child still running; a running process was running at every earlier instant, so all
+/// sessions were live together. Every session is then released (killed and reaped).
 ///
 /// A failure is always reported as diagnostic uncertainty: VAAPI exposes no
 /// encoder-session enumeration, so ADR 0049 §3's external-contention/VOOM-orphan
@@ -402,33 +492,105 @@ fn prove_vaapi_capacity(
     node: &Path,
 ) -> Result<(), FfmpegPreflightError> {
     let probe_dir = ProbeDir::new("vaapi-capacity-probe")?;
-    let started = std::time::Instant::now();
-    let mut children = Vec::new();
-    for session in 0..config.max_sessions {
-        let output = probe_dir.path().join(format!("session-{session}.hevc"));
-        let mut command = vaapi_encode_probe_command(ffmpeg_path, node, &output);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match command.spawn() {
-            Ok(child) => children.push(child),
-            Err(error) => {
-                kill_and_reap_all(&mut children);
-                return Err(capacity_probe_error(config, node, &error.to_string()));
+    let deadline = Instant::now() + config.clocks.capacity_clock;
+    let mut sessions = Vec::new();
+    for index in 0..config.max_sessions {
+        match spawn_capacity_session(ffmpeg_path, config, node, &probe_dir, index) {
+            Ok(session) => sessions.push(session),
+            Err(detail) => {
+                release_sessions(&mut sessions);
+                return Err(capacity_probe_error(config, node, &detail));
             }
         }
     }
-    while let Some(child) = children.pop() {
-        let remaining = config
-            .clocks
-            .capacity_clock
-            .saturating_sub(started.elapsed());
-        let result = wait_child_output(child, remaining, "concurrent probe encode")
-            .and_then(|output| command_text("concurrent probe encode", Ok(output)));
-        if let Err(FfmpegPreflightError::Failed(detail)) = result {
-            kill_and_reap_all(&mut children);
-            return Err(capacity_probe_error(config, node, &detail));
+    let result = require_all_sessions_live(&mut sessions, deadline, config.clocks.capacity_clock);
+    release_sessions(&mut sessions);
+    result.map_err(|detail| capacity_probe_error(config, node, &detail))
+}
+
+struct CapacitySession {
+    child: Child,
+    progress: PathBuf,
+    log: PathBuf,
+}
+
+fn spawn_capacity_session(
+    ffmpeg_path: &Path,
+    config: &VaapiPreflightConfig,
+    node: &Path,
+    probe_dir: &ProbeDir,
+    index: u32,
+) -> Result<CapacitySession, String> {
+    let progress = probe_dir.path().join(format!("session-{index}.progress"));
+    let log = probe_dir.path().join(format!("session-{index}.log"));
+    let log_file = std::fs::File::create(&log)
+        .map_err(|error| format!("creating `{}`: {error}", log.display()))?;
+    let hold_seconds = config.clocks.capacity_clock.as_secs() + 1;
+    let child = vaapi_capacity_command(ffmpeg_path, node, &progress, hold_seconds)
+        .env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .map_err(|error| format!("session {} failed to start: {error}", index + 1))?;
+    Ok(CapacitySession {
+        child,
+        progress,
+        log,
+    })
+}
+
+fn release_sessions(sessions: &mut Vec<CapacitySession>) {
+    let mut children: Vec<Child> = sessions.drain(..).map(|session| session.child).collect();
+    kill_and_reap_all(&mut children);
+}
+
+/// Polls until every session has reported a first frame while every child is still running.
+fn require_all_sessions_live(
+    sessions: &mut [CapacitySession],
+    deadline: Instant,
+    clock: Duration,
+) -> Result<(), String> {
+    let total = sessions.len();
+    loop {
+        // Evidence first, liveness second: see `prove_vaapi_capacity`.
+        let not_live: Vec<usize> = sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| !session_reported_frame(session))
+            .map(|(index, _)| index + 1)
+            .collect();
+        for (index, session) in sessions.iter_mut().enumerate() {
+            let status = session
+                .child
+                .try_wait()
+                .map_err(|error| format!("polling session {}: {error}", index + 1))?;
+            if let Some(status) = status {
+                let log = std::fs::read_to_string(&session.log)
+                    .unwrap_or_else(|error| format!("(session log unreadable: {error})"));
+                return Err(format!(
+                    "session {} of {total} exited with {status} before all sessions were live: {}",
+                    index + 1,
+                    log.trim()
+                ));
+            }
         }
+        if not_live.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let names: Vec<String> = not_live.iter().map(usize::to_string).collect();
+            return Err(format!(
+                "session(s) {} of {total} never became live: capacity clock of {} ms exceeded",
+                names.join(", "),
+                clock.as_millis()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+}
+
+fn session_reported_frame(session: &CapacitySession) -> bool {
+    std::fs::read_to_string(&session.progress).is_ok_and(|text| progress_reports_frame(&text))
 }
 
 fn capacity_probe_error(

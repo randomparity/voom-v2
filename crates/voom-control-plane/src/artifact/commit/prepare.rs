@@ -6,6 +6,7 @@
 //! [`ArtifactVerification`]; the control plane never observes staged bytes.
 
 use std::path::{Path, PathBuf};
+use voom_store::StoreTx;
 
 use serde_json::json;
 use voom_core::ids::ArtifactVerificationId;
@@ -18,10 +19,10 @@ use voom_store::repo::media::artifacts::{
     ArtifactExpectedFacts, ArtifactLocationKind, ArtifactVerification, CommitPlacementIntent,
     LiveArtifactLocation, NewArtifactCommitRecord,
 };
-use voom_store::repo::media::commit_safety_gate::check_lineage_commit_leases_in_tx;
-use voom_store::repo::media::identity::{FileLocationRepo, FileVersionRepo, NewFileLocation};
+use voom_store::repo::media::identity::NewFileLocation;
+use voom_store::repo::media::lineage_commit_leases::check_lineage_commit_leases_in_tx;
 
-use voom_artifact::commit_pipeline::{
+use super::pipeline::{
     PendingCommitRecordError, append_commit_event_in_tx,
     create_pending_commit_with_started_event_in_tx,
 };
@@ -63,7 +64,7 @@ pub(super) enum PrepareCommitError {
 
 pub(super) async fn prepare_commit_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: CommitArtifactInput,
     now: time::OffsetDateTime,
 ) -> Result<PreparedCommit, PrepareCommitError> {
@@ -143,7 +144,7 @@ pub(super) async fn prepare_commit_in_tx(
 /// Pre-mutation failures before the row exists; `AfterPending` after.
 async fn create_prepared_record(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     draft: &PendingIntentDraft,
     staged_path: &Path,
     scope: &AgreedCommitScope,
@@ -175,8 +176,8 @@ async fn create_prepared_record(
         placement_intent: draft.placement_intent,
     };
     let record = create_pending_commit_with_started_event_in_tx(
-        &cp.artifacts,
-        &cp.events,
+        &cp.artifacts(),
+        &cp.events(),
         tx,
         pending_input,
         |commit_record_id| {
@@ -221,7 +222,7 @@ struct PreparedInputs {
 /// unverifiable staging, or a fail-closed gate error.
 async fn read_prepare_inputs(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &CommitArtifactInput,
     now: time::OffsetDateTime,
 ) -> Result<PreparedInputs, PrepareCommitError> {
@@ -312,7 +313,7 @@ struct PendingIntentDraft {
 /// Pre-mutation failures for unresolvable addresses or disagreeing owners.
 async fn agree_commit_scope(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     staged_path: &Path,
     context: &PreMutationContext,
     inputs_target_storage_root_id: StorageRootId,
@@ -322,7 +323,7 @@ async fn agree_commit_scope(
     let (staging_root_id, staging_locator, staging_root_owner) =
         resolve_staging_rooted_address(cp, staged_path, context).await?;
     let target_root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, inputs_target_storage_root_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -370,14 +371,14 @@ async fn agree_commit_scope(
 /// `AfterPending` storage failures once the commit record exists.
 async fn pin_staging_and_record_intent(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     draft: &PendingIntentDraft,
     record_id: voom_core::ids::ArtifactCommitRecordId,
     scope: AgreedCommitScope,
     now: time::OffsetDateTime,
 ) -> Result<PinnedStagingIntent, PrepareCommitError> {
     let staging_location = cp
-        .identity
+        .identity()
         .create_file_location_in_tx(
             tx,
             NewFileLocation {
@@ -391,7 +392,7 @@ async fn pin_staging_and_record_intent(
         .await
         .map_err(PrepareCommitError::AfterPending)?;
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .create_pending_in_tx(
             tx,
             NewArtifactCommitIntent {
@@ -414,7 +415,7 @@ async fn pin_staging_and_record_intent(
         .await
         .map_err(PrepareCommitError::AfterPending)?;
     append_commit_event_in_tx(
-        &cp.events,
+        &cp.events(),
         tx,
         draft.artifact_handle_id,
         now,
@@ -445,7 +446,7 @@ async fn pin_staging_and_record_intent(
 /// the check itself fails (fail-closed).
 async fn check_commit_safety_gate(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     source: &CommitSourceFacts,
     context: &PreMutationContext,
     now: time::OffsetDateTime,
@@ -468,14 +469,14 @@ async fn check_commit_safety_gate(
 /// commit must not proceed.
 pub(crate) async fn evaluate_commit_safety_gate(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     source_file_asset_id: FileAssetId,
     source_file_version_id: FileVersionId,
     now: time::OffsetDateTime,
 ) -> Result<Vec<voom_core::UseLeaseId>, VoomError> {
     let check = check_lineage_commit_leases_in_tx(
         tx,
-        &cp.identity,
+        &cp.identity(),
         source_file_asset_id,
         source_file_version_id,
         now,
@@ -508,12 +509,12 @@ pub(super) struct VerifiedStagingFacts {
 
 pub(super) async fn read_commit_source_facts(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     context: &PreMutationContext,
 ) -> Result<CommitSourceFacts, PrepareCommitError> {
     let handle = cp
-        .artifacts
+        .artifacts()
         .require_expected_facts_in_tx(tx, artifact_handle_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?;
@@ -526,7 +527,7 @@ pub(super) async fn read_commit_source_facts(
         ));
     };
     let Some(source) = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, source_file_version_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -551,7 +552,7 @@ pub(super) async fn read_commit_source_facts(
         )
     })?;
     let source_location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(tx, source_location_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -585,13 +586,13 @@ pub(super) async fn read_commit_source_facts(
 
 pub(super) async fn read_verified_staging_facts(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     target_path: &Path,
     context: &PreMutationContext,
 ) -> Result<VerifiedStagingFacts, PrepareCommitError> {
     let staging = cp
-        .artifacts
+        .artifacts()
         .live_location_of_kind_in_tx(tx, artifact_handle_id, ArtifactLocationKind::Staging)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -605,7 +606,7 @@ pub(super) async fn read_verified_staging_facts(
             )
         })?;
     let Some(verification) = cp
-        .artifacts
+        .artifacts()
         .latest_successful_verification_for_live_staging_in_tx(tx, artifact_handle_id)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?
@@ -771,12 +772,12 @@ fn pre_mutation(context: &PreMutationContext, err: &VoomError) -> CommitArtifact
 
 async fn append_failed_pre_mutation(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     failure: &CommitArtifactPreMutationReport,
     occurred_at: time::OffsetDateTime,
 ) -> Result<(), VoomError> {
     append_commit_event_in_tx(
-        &cp.events,
+        &cp.events(),
         tx,
         failure.artifact_handle_id,
         occurred_at,
@@ -795,7 +796,7 @@ async fn append_failed_pre_mutation(
 /// the retained path-based manual API, this never resolves paths on the CP host.
 pub(crate) async fn prepare_owner_media_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     artifact_handle_id: ArtifactHandleId,
     staging_root_id: StorageRootId,
     staging_locator: voom_core::ProviderRelativeLocator,
@@ -803,7 +804,7 @@ pub(crate) async fn prepare_owner_media_in_tx(
     now: time::OffsetDateTime,
 ) -> Result<voom_core::ids::ArtifactCommitRecordId, VoomError> {
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, staging_root_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("storage root {staging_root_id}")))?;
@@ -824,11 +825,11 @@ pub(crate) async fn prepare_owner_media_in_tx(
     };
     let result = async {
         let source = read_commit_source_facts(cp, tx, artifact_handle_id, &context).await?;
-        let source_root = cp.libraries.get_library_root_in_tx(tx, source.source_storage_root_id).await
+        let source_root = cp.libraries().get_library_root_in_tx(tx, source.source_storage_root_id).await
             .map_err(PrepareCommitError::AfterPending)?
             .ok_or_else(|| pre_mutation_error(&context, &VoomError::NotFound("media source root".to_owned())))?;
         let configured = if let Some(id) = source_root.default_staging_root_id { Some(id) } else {
-            cp.libraries.list_owned_library_roots_in_tx(tx, owner).await
+            cp.libraries().list_owned_library_roots_in_tx(tx, owner).await
                 .map_err(PrepareCommitError::AfterPending)?.iter()
                 .find_map(|naming| (naming.default_staging_root_id == Some(source_root.id))
                     .then_some(source_root.id))
@@ -847,7 +848,7 @@ pub(crate) async fn prepare_owner_media_in_tx(
         check_commit_safety_gate(cp, tx, &source, &verified.context, now).await?;
         let source_location_id = source.handle.source_file_location_id
             .ok_or_else(|| pre_mutation_error(&context, &VoomError::Config("media handle lacks source location".to_owned())))?;
-        let source_location = cp.identity.get_file_location_in_tx(tx, source_location_id).await
+        let source_location = cp.identity().get_file_location_in_tx(tx, source_location_id).await
             .map_err(PrepareCommitError::AfterPending)?
             .ok_or_else(|| pre_mutation_error(&context, &VoomError::NotFound("media source location".to_owned())))?;
         let (source_storage_root_id, source_locator) = source_location.rooted_address()

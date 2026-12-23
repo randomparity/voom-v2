@@ -1,24 +1,25 @@
 use super::*;
 
 use std::path::{Path, PathBuf};
+use voom_store::StorePool;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use voom_core::ids::{ArtifactCommitIntentId, ArtifactCommitRecordId, ArtifactVerificationId};
 use voom_core::{
-    ArtifactHandleId, ErrorCode, FailureClass, FileVersionId, NodeId, StorageRootId, VoomError,
-    rng_test_support::FrozenRng,
+    ArtifactHandleId, AudioExtractOperationId, ErrorCode, FailureClass, FileVersionId, NodeId,
+    StorageRootId, VoomError, rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitState, ArtifactLocationKind, CommitPlacementState,
     NewArtifactCommitRecord, NewArtifactLocation,
 };
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, LocationProof,
-    NewFileLocation, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, LocationProof, NewFileLocation, NewFileVersion, ProducedBy,
 };
+use voom_store::test_support::{ArtifactRepoTestExt as _, IdentityRepoTestExt as _};
 
 use crate::ControlPlane;
 use crate::artifact::verify::{
@@ -26,7 +27,7 @@ use crate::artifact::verify::{
     verify_artifact_with_dispatcher,
 };
 use voom_worker_protocol::{
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
 use secrecy::ExposeSecret;
@@ -680,11 +681,14 @@ async fn abort_commit_releases_retired_source_and_inactive_root_attempts() {
             b"source bytes"
         );
         assert!(!prepared.finalize.target_path.exists());
-        let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "abort assertion")
-            .await
-            .unwrap();
+        let mut tx = voom_store::tx::begin_read_only(
+            &StorePool::wrap(cp.pool_for_test()),
+            "abort assertion",
+        )
+        .await
+        .unwrap();
         assert!(
-            cp.artifact_commit_intents
+            cp.artifact_commit_intents()
                 .list_open_for_roots_in_tx(&mut tx, node.node_id)
                 .await
                 .unwrap()
@@ -746,11 +750,12 @@ async fn abort_commit_rejects_wrong_handle_receipts_and_stale_generation() {
         record_state(&cp, successor.commit_record_id).await,
         "pending"
     );
-    let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "abort successor")
-        .await
-        .unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_only(&StorePool::wrap(cp.pool_for_test()), "abort successor")
+            .await
+            .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, successor.commit_record_id)
         .await
         .unwrap()
@@ -880,27 +885,27 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
         let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
         let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .require_intent(prepared.intent_id)
             .await
             .unwrap();
         let (id, epoch) = prepared.finalize.staging_file_location.unwrap();
         let observed_at = intent.requested_at + time::Duration::seconds(1);
         let mut tx = voom_store::tx::begin_read_then_write(
-            cp.pool_for_test(),
+            &StorePool::wrap(cp.pool_for_test()),
             "retirement observation fixture",
         )
         .await
         .unwrap();
         if with_update {
             let location = cp
-                .identity
+                .identity()
                 .get_file_location_in_tx(&mut tx, id)
                 .await
                 .unwrap()
                 .unwrap();
             let (root, locator) = location.rooted_address().unwrap();
-            cp.identity
+            cp.identity()
                 .update_file_location_address_in_tx(
                     &mut tx,
                     id,
@@ -912,7 +917,7 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
                 .await
                 .unwrap();
         }
-        cp.identity
+        cp.identity()
             .retire_file_location_in_tx(
                 &mut tx,
                 id,
@@ -931,7 +936,7 @@ async fn abort_commit_checks_direct_retirement_observation_but_allows_an_interve
                         .unwrap(),
                 )
                 .bind(i64::try_from(id.0).unwrap())
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .unwrap();
         }
@@ -959,27 +964,31 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
         let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
         let (id, epoch) = prepared.finalize.staging_file_location.unwrap();
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .require_intent(prepared.intent_id)
             .await
             .unwrap();
-        let mut tx =
-            voom_store::tx::begin_read_then_write(cp.pool_for_test(), "live replacement fixture")
-                .await
-                .unwrap();
+        let mut tx = voom_store::tx::begin_read_then_write(
+            &StorePool::wrap(cp.pool_for_test()),
+            "live replacement fixture",
+        )
+        .await
+        .unwrap();
         let original = cp
-            .identity
+            .identity()
             .get_file_location_in_tx(&mut tx, id)
             .await
             .unwrap()
             .unwrap();
         let (root, locator) = original.rooted_address().unwrap();
+        cp.identity()
+            .retire_file_location_in_tx(&mut tx, id, cp.clock().now(), epoch)
+            .await
+            .unwrap();
         let replacement = cp
-            .identity
-            .replace_file_location_in_tx(
+            .identity()
+            .create_file_location_in_tx(
                 &mut tx,
-                id,
-                epoch,
                 NewFileLocation {
                     file_version_id: original.file_version_id,
                     storage_root_id: root,
@@ -994,10 +1003,10 @@ async fn abort_commit_rejects_a_later_live_replacement_substituted_for_its_pin()
                         intent.requested_at + time::Duration::seconds(1)
                     },
                 },
-                cp.clock().now(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .id;
         tx.commit().await.unwrap();
         // Only the foreign key is damaged. Address, version and initial epoch
         // match, but its observation or proof contradicts the prepare generation.
@@ -1032,13 +1041,13 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
         let (id, epoch) = prepared.finalize.staging_file_location.unwrap();
         let other_version = if with_occupant {
             let source = cp
-                .identity
+                .identity()
                 .get_file_version(staged.source_file_version_id)
                 .await
                 .unwrap()
                 .unwrap();
             Some(
-                cp.identity
+                cp.identity()
                     .create_file_version(NewFileVersion {
                         file_asset_id: source.file_asset_id,
                         content_hash: "other bytes".to_owned(),
@@ -1053,19 +1062,21 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
         } else {
             None
         };
-        let mut tx =
-            voom_store::tx::begin_write_first(cp.pool_for_test(), "retire staging fixture")
-                .await
-                .unwrap();
+        let mut tx = voom_store::tx::begin_write_first(
+            &StorePool::wrap(cp.pool_for_test()),
+            "retire staging fixture",
+        )
+        .await
+        .unwrap();
         let retired = cp
-            .identity
+            .identity()
             .retire_file_location_in_tx(&mut tx, id, cp.clock().now(), epoch)
             .await
             .unwrap();
         let occupant = if let Some(version) = other_version {
             let (root, locator) = retired.rooted_address().unwrap();
             Some(
-                cp.identity
+                cp.identity()
                     .create_file_location_in_tx(
                         &mut tx,
                         NewFileLocation {
@@ -1094,7 +1105,7 @@ async fn abort_commit_accepts_matching_already_retired_staging() {
             // A new version's valid address reuse must not strand the old intent
             // or retire the new occupant while releasing that intent's slots.
             let current = cp
-                .identity
+                .identity()
                 .get_file_location(occupant.id)
                 .await
                 .unwrap()
@@ -1243,7 +1254,7 @@ async fn recovery_abort_fails_closed_when_a_receipt_lands_after_classification()
     let intent_id = wait_pending_intent_id(&cp, staged.artifact_handle_id).await;
     node_authorize(&cp, &node, intent_id).await.unwrap();
     let record = cp
-        .artifacts
+        .artifacts()
         .list_commit_records(staged.artifact_handle_id)
         .await
         .unwrap()
@@ -1251,7 +1262,7 @@ async fn recovery_abort_fails_closed_when_a_receipt_lands_after_classification()
         .next()
         .unwrap();
     let classified = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent(intent_id)
         .await
         .unwrap();
@@ -1480,18 +1491,18 @@ async fn authorize_rejects_out_of_band_blocking_lease_and_aborts_intent() {
 }
 
 #[tokio::test]
-async fn authorize_rejects_wrong_node_and_aborts_intent() {
+async fn authorize_refusal_by_another_node_touches_nothing() {
     let (cp, _db, dir) = fixture().await;
     let wrong = install_second_remote_node(&cp).await;
     let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
-    let intent_id =
-        spawn_and_wait_pending_intent(&cp, staged.artifact_handle_id, dir.path().join("t.bin"))
-            .await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
 
-    let err = node_authorize(&cp, &wrong, intent_id).await.unwrap_err();
+    let err = node_authorize(&cp, &wrong, prepared.intent_id)
+        .await
+        .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::Conflict);
-    // Drift aborts the still-pending intent fail-closed.
-    assert_eq!(intent_state(&cp, intent_id).await, "aborted");
+    // A node that neither holds the pin nor owns the root cannot end the attempt.
+    assert_drift_settled(&cp, &prepared, ("pending", "pending", false)).await;
 }
 
 #[tokio::test]
@@ -1515,6 +1526,195 @@ async fn authorize_rejects_staging_location_epoch_bump_and_aborts_intent() {
     let err = node_authorize(&cp, &node, intent_id).await.unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::Conflict);
     assert_eq!(intent_state(&cp, intent_id).await, "aborted");
+    // The record is settled, but a pin at another epoch is not this intent's
+    // unchanged staging and stays live.
+    let record_id = latest_record_id(&cp, staged.artifact_handle_id).await;
+    assert_eq!(record_state(&cp, record_id).await, "failed");
+    let pin = intent_staging_location_id(&cp, intent_id).await;
+    assert!(!file_location_retired(&cp, pin).await);
+}
+
+#[tokio::test]
+async fn authorize_refusal_settles_and_releases_the_slot() {
+    for cause in ["reassigned-root", "blocking-lease", "retired-pin"] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let other = install_second_remote_node(&cp).await;
+        let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+        let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+        let undo = induce_refusal(&cp, cause, &other, &staged, &prepared).await;
+
+        let err = node_authorize(&cp, &node, prepared.intent_id)
+            .await
+            .unwrap_err();
+        let expected = if cause == "blocking-lease" {
+            ErrorCode::BlockedByUseLease
+        } else {
+            ErrorCode::Conflict
+        };
+        assert_eq!(err.error_code(), expected, "{cause}: {err}");
+        assert_drift_settled(&cp, &prepared, ("aborted", "failed", true)).await;
+
+        sqlx::raw_sql(undo)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let successor = prepare_for_abort(&cp, &staged, dir.path()).await;
+        assert_ne!(successor.record.id, prepared.record.id, "{cause}");
+        assert_eq!(intent_state(&cp, successor.intent_id).await, "pending");
+    }
+}
+
+#[tokio::test]
+async fn authorize_refusal_keeps_its_error_when_settlement_fails() {
+    for corruption in ["retirement-tripwire", "pending-epoch", "owner-probe"] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let other = install_second_remote_node(&cp).await;
+        let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+        let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+        induce_refusal(&cp, "reassigned-root", &other, &staged, &prepared).await;
+        let sql = match corruption {
+            "retirement-tripwire" => {
+                "CREATE TRIGGER fail_drift_retirement BEFORE UPDATE OF retired_at ON file_locations BEGIN SELECT RAISE(FAIL, 'drift retirement tripwire'); END"
+            }
+            "pending-epoch" => "UPDATE artifact_commit_intents SET intent_epoch = 1",
+            _ => {
+                "UPDATE artifact_verifications SET report = json_set(report, '$.owner_probe', json('{}'))"
+            }
+        };
+        sqlx::raw_sql(sql)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+
+        let err = node_authorize(&cp, &node, prepared.intent_id)
+            .await
+            .unwrap_err();
+        let expected = if corruption == "owner-probe" {
+            ErrorCode::DbUnreachable
+        } else {
+            ErrorCode::Conflict
+        };
+        assert_eq!(err.error_code(), expected, "{corruption}: {err}");
+        assert_drift_settled(&cp, &prepared, ("pending", "pending", false)).await;
+    }
+}
+
+#[tokio::test]
+async fn authorize_refusal_keeps_extraction_members_for_group_abandonment() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_extraction_member(&cp, &staged, &prepared, true).await;
+    let input = crate::artifact::commit::intent::RemoteCommitAuthorizeInput {
+        intent_id: prepared.intent_id,
+        node_id: node.node_id,
+        token: node.token.clone(),
+        incarnation_id: node.incarnation_id,
+        idempotency_key: unique_key("group-drift"),
+        request_hash: unique_key("group-drift-hash"),
+    };
+    let refusal = VoomError::Conflict("group member refused".to_owned());
+
+    // Settlement is driven directly: a genuine member carries owner evidence
+    // the authorization guard would otherwise demand first.
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: group drift",
+    )
+    .await
+    .unwrap();
+    super::intent::settle_pending_on_drift_in_tx(&cp, &mut tx, &input, cp.clock().now(), &refusal)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Extraction-group abandonment (#927) owns the record and pin.
+    assert_drift_settled(&cp, &prepared, ("aborted", "pending", false)).await;
+}
+
+#[tokio::test]
+async fn replayed_authorize_refusal_returns_the_stored_error() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let other = install_second_remote_node(&cp).await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    let undo = induce_refusal(&cp, "reassigned-root", &other, &staged, &prepared).await;
+    let authorize = || {
+        cp.remote_authorize_commit_intent(
+            crate::artifact::commit::intent::RemoteCommitAuthorizeInput {
+                intent_id: prepared.intent_id,
+                node_id: node.node_id,
+                token: node.token.clone(),
+                incarnation_id: node.incarnation_id,
+                idempotency_key: "drift-refusal-replay".to_owned(),
+                request_hash: "drift-refusal-replay-hash".to_owned(),
+            },
+        )
+    };
+
+    let first = authorize().await.unwrap_err();
+    assert_drift_settled(&cp, &prepared, ("aborted", "failed", true)).await;
+    sqlx::raw_sql(undo)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let replayed = authorize().await.unwrap_err();
+    assert_eq!(replayed.error_code(), first.error_code());
+    assert_eq!(replayed.to_string(), first.to_string());
+    assert_drift_settled(&cp, &prepared, ("aborted", "failed", true)).await;
+}
+
+/// Make the owner's authorization refuse; returns SQL that removes the cause.
+async fn induce_refusal(
+    cp: &ControlPlane,
+    cause: &str,
+    other: &SimulatedOwnerNode,
+    staged: &VerifiedStage,
+    prepared: &PreparedCommit,
+) -> &'static str {
+    let (sql, undo) = match cause {
+        "reassigned-root" => (
+            format!(
+                "UPDATE library_roots SET owner_node_id = {} WHERE id = 9000001",
+                other.node_id.0
+            ),
+            "UPDATE library_roots SET owner_node_id = (SELECT owner_node_id FROM artifact_commit_intents ORDER BY id LIMIT 1) WHERE id = 9000001",
+        ),
+        "blocking-lease" => (
+            format!(
+                "INSERT INTO asset_use_leases (kind, scope_version_id, issuer_kind, issuer_ref, blocking_mode, ttl_bound, acquired_at, expires_at, clock_source) VALUES ('playback', {}, 'user', 'out-of-band', 'blocking', 1, '1970-01-01T00:00:00Z', '9999-01-01T00:00:00Z', 'control_plane')",
+                staged.source_file_version_id.0
+            ),
+            "DELETE FROM asset_use_leases",
+        ),
+        _ => (
+            format!(
+                "UPDATE file_locations SET epoch = epoch + 1, retired_at = '1970-01-01T00:00:01Z' WHERE id = {}",
+                prepared.finalize.staging_file_location.unwrap().0.0
+            ),
+            "SELECT 1",
+        ),
+    };
+    sqlx::raw_sql(&sql)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    undo
+}
+
+/// Assert (intent state, record state, staging pin retired).
+async fn assert_drift_settled(
+    cp: &ControlPlane,
+    prepared: &PreparedCommit,
+    (intent, record, retired): (&str, &str, bool),
+) {
+    assert_eq!(intent_state(cp, prepared.intent_id).await, intent);
+    assert_eq!(record_state(cp, prepared.record.id).await, record);
+    let pin = prepared.finalize.staging_file_location.unwrap().0;
+    assert_eq!(file_location_retired(cp, pin).await, retired);
 }
 
 #[tokio::test]
@@ -2178,7 +2378,7 @@ async fn fixture() -> (
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -2241,11 +2441,14 @@ async fn successor_expected_facts(
     cp: &ControlPlane,
     record_id: ArtifactCommitRecordId,
 ) -> (u64, String) {
-    let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "test: successor facts")
-        .await
-        .unwrap();
+    let mut tx = voom_store::tx::begin_read_only(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: successor facts",
+    )
+    .await
+    .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, record_id)
         .await
         .unwrap()
@@ -2363,7 +2566,9 @@ async fn create_pending_commit_result(
 ) -> Result<voom_store::repo::media::artifacts::ArtifactCommitRecord, VoomError> {
     let target_relative_locator =
         voom_store::test_support::test_relative_locator(target_path).into_inner();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let result = cp
         .artifacts()
         .create_pending_commit_in_tx(
@@ -2493,10 +2698,12 @@ async fn mark_pending_committed(
     staged: &VerifiedStage,
     target_path: &str,
 ) {
-    let mut tx =
-        voom_store::tx::begin_read_then_write(cp.pool_for_test(), "test: mark pending committed")
-            .await
-            .unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: mark pending committed",
+    )
+    .await
+    .unwrap();
     let source = cp
         .identity()
         .get_file_version_in_tx(&mut tx, staged.source_file_version_id)
@@ -2549,7 +2756,9 @@ async fn mark_pending_committed(
 }
 
 async fn mark_pending_recovery(cp: &ControlPlane, commit_id: ArtifactCommitRecordId) {
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     cp.artifacts()
         .mark_commit_recovery_required_in_tx(
             &mut tx,
@@ -2633,7 +2842,7 @@ impl VerifyArtifactDispatcher for StaticDispatcher {
             status: VerifyArtifactStatus::Verified,
             provider: "test-dispatcher".to_owned(),
             provider_version: "test".to_owned(),
-            observed: VerifyArtifactObservedFacts {
+            observed: ObservedFileFacts {
                 size_bytes: u64::try_from(self.bytes.len()).unwrap(),
                 content_hash: blake3_checksum(&self.bytes),
                 modified_at: None,
@@ -3069,7 +3278,7 @@ async fn abort_commit_rejects_a_retired_predecessor_substituted_for_live_staging
         cp.clock().now(),
     ));
     let cp = ControlPlane::open_with_pool_and_rng(
-        cp.pool_for_test().clone(),
+        cp.pool.clone(),
         clock,
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -3079,11 +3288,12 @@ async fn abort_commit_rejects_a_retired_predecessor_substituted_for_live_staging
     let predecessor = prepare_for_abort(&cp, &staged, dir.path()).await;
     let retired_id = predecessor.finalize.staging_file_location.unwrap().0;
     let successor = cp.recover_commit(staged.artifact_handle_id).await.unwrap();
-    let mut tx = voom_store::tx::begin_read_only(cp.pool_for_test(), "successor fixture")
-        .await
-        .unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_only(&StorePool::wrap(cp.pool_for_test()), "successor fixture")
+            .await
+            .unwrap();
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .get_by_commit_record_in_tx(&mut tx, successor.commit_record_id)
         .await
         .unwrap()
@@ -3115,23 +3325,7 @@ async fn abort_commit_preserves_extraction_members_with_missing_commit_binding()
         let (cp, _db, dir) = fixture().await;
         let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
         let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
-        sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
-            INSERT INTO media_variants (id, media_work_id, label, created_at) VALUES (900, 900, 'main', '1970-01-01T00:00:00Z');
-            INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at) VALUES (900, 900, 'Group', '1970-01-01T00:00:00Z');")
-            .execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (900, ?, '1970-01-01T00:00:00Z', '{}')")
-            .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id, state, created_at) VALUES (900, 'abort-group', ?, 900, 900, 'prepared', '1970-01-01T00:00:00Z')")
-            .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) VALUES (900, 0, 'audio-0', 0, 'external_audio', ?, ?, ?, ?, ?)")
-            .bind(&prepared.record.target_path)
-            .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
-            .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
-            .bind(i64::try_from(prepared.record.verification_id.0).unwrap())
-            .bind(if clear_commit { None } else { Some(i64::try_from(prepared.record.id.0).unwrap()) })
-            .execute(cp.pool_for_test()).await.unwrap();
-        sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path) VALUES (900, 1, 'audio-1', 1, 'external_audio', '/group-sibling')")
-            .execute(cp.pool_for_test()).await.unwrap();
+        bind_extraction_member(&cp, &staged, &prepared, !clear_commit).await;
         assert!(
             sqlx::query("PRAGMA foreign_key_check")
                 .fetch_all(cp.pool_for_test())
@@ -3191,7 +3385,7 @@ async fn abort_commit_preserves_applying_fence_when_its_receipt_was_lost() {
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::DbUnreachable);
     let current = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent(prepared.intent_id)
         .await
         .unwrap();
@@ -3200,4 +3394,838 @@ async fn abort_commit_preserves_applying_fence_when_its_receipt_was_lost() {
     assert_eq!(intent_state(&cp, prepared.intent_id).await, "authorized");
     assert_eq!(record_state(&cp, prepared.record.id).await, "pending");
     assert!(!file_location_retired(&cp, prepared.finalize.staging_file_location.unwrap().0).await);
+}
+
+/// Make `prepared` an extraction-operation member with one sibling output.
+async fn bind_extraction_member(
+    cp: &ControlPlane,
+    staged: &VerifiedStage,
+    prepared: &PreparedCommit,
+    bound: bool,
+) {
+    sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
+        INSERT INTO media_variants (id, media_work_id, label, created_at) VALUES (900, 900, 'main', '1970-01-01T00:00:00Z');
+        INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at) VALUES (900, 900, 'Group', '1970-01-01T00:00:00Z');")
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (900, ?, '1970-01-01T00:00:00Z', '{}')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id, state, created_at) VALUES (900, 'abort-group', ?, 900, 900, 'prepared', '1970-01-01T00:00:00Z')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) VALUES (900, 0, 'audio-0', 0, 'external_audio', ?, ?, ?, ?, ?)")
+        .bind(&prepared.record.target_path)
+        .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
+        .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
+        .bind(i64::try_from(prepared.record.verification_id.0).unwrap())
+        .bind(bound.then(|| i64::try_from(prepared.record.id.0).unwrap()))
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path) VALUES (900, 1, 'audio-1', 1, 'external_audio', '/group-sibling')")
+        .execute(cp.pool_for_test()).await.unwrap();
+}
+
+/// Bind a staged synthesis producer, its companion and its terminal generation-0
+/// attempt to the prepared commit's verification and handle.
+async fn bind_synthesis_producer(
+    cp: &ControlPlane,
+    staged: &VerifiedStage,
+    prepared: &PreparedCommit,
+) {
+    sqlx::raw_sql("INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at) VALUES (901, 'synth', 'synthetic', 'active', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) VALUES (901, 'synth', 'open', 0, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO tickets (id, job_id, kind, state, priority, payload, attempt, max_attempts, next_eligible_at, created_at, state_changed_at) VALUES (901, 901, 'synth', 'leased', 0, '{}', 1, 3, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO leases (id, ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds) VALUES (901, 901, 901, 'held', '1970-01-01T00:00:00Z', '9999-01-01T00:00:00Z', '1970-01-01T00:00:00Z', 3600);")
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (901, ?, '1970-01-01T00:00:00Z', '{}')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap())
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO audio_synthesis_operations (id, operation_key, planned_operation_id, source_file_version_id, source_media_snapshot_id, target_codec, target_channels, container, target_path, state, dispatch_generation, claim_lease_id, claim_token, claim_expires_at, staging_path, expected_size_bytes, expected_checksum, worker_result, artifact_handle_id, artifact_location_id, verification_id, probe_worker_id, probe_payload, created_at) VALUES (901, 'abandoned-synthesis', 'node', ?, 901, 'aac', 2, 'mkv', '/abandoned-synthesis.mkv', 'staged', 0, 901, 'claim', '9999-01-01T00:00:00Z', '/g0/out.mkv', 1, 'hash', '{}', ?, ?, ?, 901, '{}', '1970-01-01T00:00:00Z')")
+        .bind(i64::try_from(staged.source_file_version_id.0).unwrap())
+        .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
+        .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
+        .bind(i64::try_from(prepared.record.verification_id.0).unwrap())
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::raw_sql("INSERT INTO audio_synthesis_companions (operation_id, ordinal, companion_id, source_snapshot_stream_id, source_provider_stream_index, result_snapshot_stream_id, result_provider_stream_index, codec, channels, disposition_default, disposition_forced, disposition_commentary, result_facts) VALUES (901, 0, 'companion', 'a-1', 1, 'companion', 2, 'aac', 2, 1, 0, 0, '{}');
+        INSERT INTO audio_synthesis_dispatch_attempts (operation_id, generation, dispatch_lease_id, worker_id, worker_epoch, idempotency_key, attempt_directory, staging_path, status, evidence_kind, evidence_at, created_at) VALUES (901, 0, 901, 901, 0, 'abandoned-synthesis-0', '/g0', '/g0/out.mkv', 'terminal', 'terminal_response', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');")
+        .execute(cp.pool_for_test()).await.unwrap();
+}
+
+/// (state, generation, any bound producer column still set, any companion result set)
+async fn synthesis_producer(cp: &ControlPlane) -> (String, i64, bool, bool) {
+    let (state, generation, bound): (String, i64, bool) = sqlx::query_as(
+        "SELECT state, dispatch_generation, COALESCE(claim_token, claim_lease_id, \
+         claim_expires_at, staging_path, expected_size_bytes, expected_checksum, worker_result, \
+         artifact_handle_id, artifact_location_id, verification_id, probe_worker_id, \
+         probe_payload) IS NOT NULL FROM audio_synthesis_operations WHERE id = 901",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    let results: bool = sqlx::query_scalar(
+        "SELECT COALESCE(result_provider_stream_index, codec, channels, language, title, \
+         disposition_default, disposition_forced, disposition_commentary, result_facts) \
+         IS NOT NULL FROM audio_synthesis_companions WHERE operation_id = 901",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    (state, generation, bound, results)
+}
+
+#[tokio::test]
+async fn abort_commit_returns_the_staged_synthesis_producer_to_a_fresh_generation() {
+    let (cp, _db, dir) = fixture().await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+
+    let report = cp
+        .abort_commit(staged.artifact_handle_id, prepared.intent_id)
+        .await
+        .unwrap();
+
+    assert_eq!(report.state, ArtifactCommitState::Failed);
+    // A retry of the same key must find a fresh, unclaimed generation with no
+    // write-once result left from the abandoned one.
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("planned".to_owned(), 1, false, false)
+    );
+    let attempt: String = sqlx::query_scalar(
+        "SELECT status FROM audio_synthesis_dispatch_attempts \
+         WHERE operation_id = 901 AND generation = 0",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(
+        attempt, "terminal",
+        "the abandoned generation stays as history"
+    );
+}
+
+#[tokio::test]
+async fn abort_commit_rolls_back_with_a_contradictory_synthesis_producer() {
+    let (cp, _db, dir) = fixture().await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+    // A staged producer whose encoder never reported terminal cannot belong to
+    // a commit that is safe to abandon.
+    sqlx::raw_sql(
+        "UPDATE audio_synthesis_dispatch_attempts \
+         SET status = 'active', evidence_kind = NULL, evidence_at = NULL",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+
+    let error = cp
+        .abort_commit(staged.artifact_handle_id, prepared.intent_id)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::DbUnreachable, "{error}");
+    assert_eq!(intent_state(&cp, prepared.intent_id).await, "pending");
+    assert_eq!(record_state(&cp, prepared.record.id).await, "pending");
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("staged".to_owned(), 0, true, true)
+    );
+}
+
+#[tokio::test]
+async fn abort_commit_keeps_an_ambiguous_synthesis_producer_staged() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    node_authorize(&cp, &node, prepared.intent_id)
+        .await
+        .unwrap();
+    node_report_applying(&cp, &node, prepared.intent_id)
+        .await
+        .unwrap();
+    // Bound after the fence: the owner-evidence guard would refuse a local
+    // verification that carries a synthesis producer.
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+
+    let error = cp
+        .abort_commit(staged.artifact_handle_id, prepared.intent_id)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::Conflict, "{error}");
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("staged".to_owned(), 0, true, true)
+    );
+}
+
+#[tokio::test]
+async fn drift_settlement_returns_the_staged_synthesis_producer_to_a_fresh_generation() {
+    let (cp, _db, dir) = fixture().await;
+    let staged = stage_and_verify_bytes(&cp, dir.path(), b"source bytes").await;
+    let prepared = prepare_for_abort(&cp, &staged, dir.path()).await;
+    bind_synthesis_producer(&cp, &staged, &prepared).await;
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: drift synthesis",
+    )
+    .await
+    .unwrap();
+    let intent = cp
+        .artifact_commit_intents()
+        .require_intent_in_tx(&mut tx, prepared.intent_id)
+        .await
+        .unwrap();
+    let scope = super::recovery::read_receiptless_scope_in_tx(&cp, &mut tx, &intent)
+        .await
+        .unwrap();
+    // The drift entry validates genuine owner evidence first, which a local
+    // verification cannot carry; it reaches the producer only through this
+    // shared settlement, the same call operator abort makes.
+    super::recovery::settle_receiptless_in_tx(
+        &cp,
+        &mut tx,
+        &intent,
+        &scope,
+        ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: "authorization refused".to_owned(),
+            finished_at: cp.clock().now(),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(intent_state(&cp, prepared.intent_id).await, "aborted");
+    assert_eq!(
+        synthesis_producer(&cp).await,
+        ("planned".to_owned(), 1, false, false)
+    );
+}
+
+struct StrandedGroup {
+    staged: Vec<VerifiedStage>,
+    prepared: Vec<PreparedCommit>,
+}
+
+/// Two prepared members of one source version. Node evidence is driven before
+/// [`bind_group`] because authorization demands owner evidence of a bound member.
+async fn stranded_group(cp: &ControlPlane, dir: &Path) -> StrandedGroup {
+    let first = stage_and_verify_bytes(cp, dir, b"member zero").await;
+    let staging = unique_path(dir, "member1.bin");
+    std::fs::write(&staging, b"member zero").unwrap();
+    let seeded = voom_test_support::staging_seed::seed_staged_artifact(
+        cp.pool_for_test(),
+        first.source_file_version_id,
+        &staging,
+    )
+    .await
+    .unwrap();
+    verify_artifact_with_dispatcher(
+        cp,
+        VerifyArtifactInput {
+            artifact_handle_id: seeded.artifact_handle_id,
+            staging_root: dir.to_owned(),
+        },
+        &StaticDispatcher::success(b"member zero".to_vec()),
+        &NoVerifyArtifactHooks,
+    )
+    .await
+    .unwrap();
+    let second = VerifiedStage {
+        artifact_handle_id: seeded.artifact_handle_id,
+        artifact_location_id: seeded.artifact_location_id,
+        source_file_version_id: seeded.source_file_version_id,
+        staging_path: seeded.staging_path,
+    };
+    let mut prepared: Vec<PreparedCommit> = Vec::new();
+    for (ordinal, staged) in [&first, &second].into_iter().enumerate() {
+        // Standalone prepare needs a unique live source location, and member 0's
+        // staging pin is a second one; hide it only while member 1 prepares.
+        let hidden = prepared.first().map(|member| {
+            i64::try_from(member.finalize.staging_file_location.unwrap().0.0).unwrap()
+        });
+        if let Some(pin) = hidden {
+            sqlx::query(
+                "UPDATE file_locations SET retired_at = '1970-01-01T00:00:00Z' WHERE id = ?",
+            )
+            .bind(pin)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        }
+        prepared.push(
+            super::prepare::prepare_commit(
+                cp,
+                CommitArtifactInput {
+                    artifact_handle_id: staged.artifact_handle_id,
+                    target_path: dir.join(format!("member-{ordinal}.bin")),
+                    placement_intent: CommitPlacementIntent::Retained,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        if let Some(pin) = hidden {
+            sqlx::query("UPDATE file_locations SET retired_at = NULL WHERE id = ?")
+                .bind(pin)
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        }
+    }
+    StrandedGroup {
+        staged: vec![first, second],
+        prepared,
+    }
+}
+
+/// Bind the members to extraction operation 900 in `state` at generation 2 under
+/// a live claim on lease 902.
+async fn bind_group(cp: &ControlPlane, group: &StrandedGroup, state: &str) {
+    let source = i64::try_from(group.staged[0].source_file_version_id.0).unwrap();
+    sqlx::raw_sql("INSERT INTO media_works (id, kind, display_title, created_at) VALUES (900, 'movie', 'Group', '1970-01-01T00:00:00Z');
+        INSERT INTO media_variants (id, media_work_id, label, created_at) VALUES (900, 900, 'main', '1970-01-01T00:00:00Z');
+        INSERT INTO asset_bundles (id, media_variant_id, display_name, created_at) VALUES (900, 900, 'Group', '1970-01-01T00:00:00Z');
+        INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at) VALUES (902, 'extract', 'synthetic', 'active', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) VALUES (902, 'extract', 'open', 0, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO tickets (id, job_id, kind, state, priority, payload, attempt, max_attempts, next_eligible_at, created_at, state_changed_at) VALUES (902, 902, 'extract', 'leased', 0, '{}', 1, 3, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO leases (id, ticket_id, worker_id, state, acquired_at, expires_at, last_heartbeat_at, ttl_seconds) VALUES (902, 902, 902, 'held', '1970-01-01T00:00:00Z', '9999-01-01T00:00:00Z', '1970-01-01T00:00:00Z', 3600);")
+        .execute(cp.pool_for_test()).await.unwrap();
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (900, ?, '1970-01-01T00:00:00Z', '{}')")
+        .bind(source).execute(cp.pool_for_test()).await.unwrap();
+    let recovery = (state == "recovery_required").then_some("commit_failure");
+    sqlx::query("INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, source_bundle_id, source_media_snapshot_id, state, dispatch_generation, claim_lease_id, claim_token, claim_expires_at, recovery_failure_class, recovery_error_code, recovery_message, created_at) VALUES (900, 'abandon-group', ?, 900, 900, ?, 2, 902, 'group-claim', '9999-01-01T00:00:00Z', ?, ?, ?, '1970-01-01T00:00:00Z')")
+        .bind(source).bind(state).bind(recovery).bind(recovery).bind(recovery)
+        .execute(cp.pool_for_test()).await.unwrap();
+    for (ordinal, (staged, member)) in group.staged.iter().zip(&group.prepared).enumerate() {
+        sqlx::query("INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, artifact_handle_id, artifact_location_id, verification_id, commit_record_id) VALUES (900, ?, 'audio-' || ?, ?, 'external_audio', ?, ?, ?, ?, ?)")
+            .bind(i64::try_from(ordinal).unwrap())
+            .bind(i64::try_from(ordinal).unwrap())
+            .bind(i64::try_from(ordinal).unwrap())
+            .bind(&member.record.target_path)
+            .bind(i64::try_from(staged.artifact_handle_id.0).unwrap())
+            .bind(i64::try_from(staged.artifact_location_id.0).unwrap())
+            .bind(i64::try_from(member.record.verification_id.0).unwrap())
+            .bind(i64::try_from(member.record.id.0).unwrap())
+            .execute(cp.pool_for_test()).await.unwrap();
+    }
+}
+
+/// (state, claim lease) of extraction operation 900.
+async fn operation_state(cp: &ControlPlane) -> (String, Option<i64>) {
+    sqlx::query_as("SELECT state, claim_lease_id FROM audio_extract_operations WHERE id = 900")
+        .fetch_one(cp.pool_for_test())
+        .await
+        .unwrap()
+}
+
+/// (intent state, record state, pin retired) for every member, in ordinal order.
+async fn member_states(cp: &ControlPlane, group: &StrandedGroup) -> Vec<(String, String, bool)> {
+    let mut states = Vec::new();
+    for member in &group.prepared {
+        states.push((
+            intent_state(cp, member.intent_id).await,
+            record_state(cp, member.record.id).await,
+            file_location_retired(cp, member.finalize.staging_file_location.unwrap().0).await,
+        ));
+    }
+    states
+}
+
+async fn set_receipt(cp: &ControlPlane, intent: ArtifactCommitIntentId, column: &str, json: &str) {
+    sqlx::query(&format!(
+        "UPDATE artifact_commit_intents SET {column} = ?, intent_epoch = intent_epoch + 1 WHERE id = ?"
+    ))
+    .bind(json)
+    .bind(i64::try_from(intent.0).unwrap())
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+}
+
+/// Move both authorized members and the operation into receiptless group recovery,
+/// as `recover_extraction_group` does for an unresolved member.
+async fn mark_group_recovery_required(cp: &ControlPlane, group: &StrandedGroup) {
+    let mut tx = voom_store::tx::begin_write_first(
+        &StorePool::wrap(cp.pool_for_test()),
+        "test: group recovery",
+    )
+    .await
+    .unwrap();
+    for member in &group.prepared {
+        cp.artifact_commit_intents()
+            .mark_recovery_required_in_tx(&mut tx, member.intent_id, OffsetDateTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+        cp.artifacts()
+            .mark_commit_recovery_required_in_tx(
+                &mut tx,
+                member.record.id,
+                ArtifactCommitFailure {
+                    failure_class: FailureClass::CommitFailure,
+                    error_code: ErrorCode::Conflict,
+                    message: "unresolved member".to_owned(),
+                    finished_at: OffsetDateTime::UNIX_EPOCH,
+                },
+                "unresolved member".to_owned(),
+            )
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn abandon_extraction_group_releases_every_member_and_the_claim() {
+    for state in ["prepared", "recovery_required"] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let group = stranded_group(&cp, dir.path()).await;
+        let authorized = if state == "prepared" { 1 } else { 2 };
+        for member in &group.prepared[..authorized] {
+            node_authorize(&cp, &node, member.intent_id).await.unwrap();
+        }
+        if state == "recovery_required" {
+            mark_group_recovery_required(&cp, &group).await;
+        }
+        bind_group(&cp, &group, state).await;
+        // A retired source strands the group: recovery cannot release it.
+        sqlx::query("UPDATE file_versions SET retired_at = '2026-11-27T00:00:00Z' WHERE id = ?")
+            .bind(i64::try_from(group.staged[0].source_file_version_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert!(
+            cp.recover_commit(group.staged[0].artifact_handle_id)
+                .await
+                .is_err()
+        );
+
+        let report = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (report.operation_id, report.dispatch_generation),
+            (AudioExtractOperationId(900), 2)
+        );
+        let records: Vec<_> = report.members.iter().map(|m| m.commit_record_id).collect();
+        assert_eq!(
+            records,
+            vec![group.prepared[0].record.id, group.prepared[1].record.id]
+        );
+        assert!(
+            report
+                .members
+                .iter()
+                .all(|member| member.state == ArtifactCommitState::Failed)
+        );
+        let terminal = ("aborted".to_owned(), "failed".to_owned(), true);
+        assert_eq!(
+            member_states(&cp, &group).await,
+            vec![terminal.clone(), terminal],
+            "{state}"
+        );
+        assert_eq!(operation_state(&cp).await, ("abandoned".to_owned(), None));
+        // The abandoned generation fences the node and leaves nothing to recover.
+        assert_eq!(
+            node_report_applying(&cp, &node, group.prepared[0].intent_id)
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            cp.recover_commit(group.staged[1].artifact_handle_id)
+                .await
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::Conflict
+        );
+    }
+}
+
+/// A node that stopped mid-promotion leaves member 1 with an `applying` receipt; the
+/// owner's re-observation then finds neither member's target nor a temp sibling, which
+/// is positive evidence that no target bytes exist (ADR 0151).
+#[tokio::test]
+async fn abandon_extraction_group_admits_target_absent_member() {
+    let (cp, _db, dir) = fixture().await;
+    let node = simulated_node(&cp).await;
+    let group = stranded_group(&cp, dir.path()).await;
+    for member in &group.prepared {
+        node_authorize(&cp, &node, member.intent_id).await.unwrap();
+    }
+    node_report_applying(&cp, &node, group.prepared[1].intent_id)
+        .await
+        .unwrap();
+    mark_group_recovery_required(&cp, &group).await;
+    let target_absent = || {
+        CommitOutcomeEvidence::OutcomeUnknown(OutcomeUnknownEvidence {
+            reason: RESOLVED_NOT_APPLIED_REASON.to_owned(),
+        })
+    };
+    for member in &group.prepared {
+        node_report_outcome(&cp, &node, member.intent_id, target_absent())
+            .await
+            .unwrap();
+    }
+    bind_group(&cp, &group, "recovery_required").await;
+
+    let report = cp
+        .abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap();
+
+    assert!(
+        report
+            .members
+            .iter()
+            .all(|member| member.state == ArtifactCommitState::Failed)
+    );
+    let terminal = ("aborted".to_owned(), "failed".to_owned(), true);
+    assert_eq!(
+        member_states(&cp, &group).await,
+        vec![terminal.clone(), terminal]
+    );
+    assert_eq!(operation_state(&cp).await, ("abandoned".to_owned(), None));
+    let reserved: Vec<i64> = sqlx::query_scalar(
+        "SELECT target_reserved FROM audio_extract_operation_outputs \
+         WHERE operation_id = 900 ORDER BY ordinal",
+    )
+    .fetch_all(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(
+        reserved,
+        vec![0, 0],
+        "released targets admit a re-plan (ADR 0150)"
+    );
+    // A late re-observation reaches an aborted intent and is refused.
+    let late = node_report_outcome(&cp, &node, group.prepared[1].intent_id, target_absent())
+        .await
+        .unwrap_err();
+    assert_eq!(late.error_code(), ErrorCode::Conflict);
+}
+
+/// The group refusals that send the operator to `abandon-extraction-group` name the
+/// exact `--operation-id` and `--dispatch-generation` to pass. The full recovery path
+/// needs a complete owner-verification fixture that no control-plane test builds, so
+/// this pins the shared message builder both refusals call.
+#[test]
+fn extraction_group_refusal_names_operation_and_generation() {
+    use voom_store::repo::media::audio_extract_operations::{
+        AudioExtractOperation, AudioExtractOperationState,
+    };
+    let operation = AudioExtractOperation {
+        id: AudioExtractOperationId(900),
+        operation_key: "key".to_owned(),
+        operation_id: None,
+        source_file_version_id: voom_core::FileVersionId(1),
+        source_bundle_id: voom_core::BundleId(1),
+        source_media_snapshot_id: voom_core::MediaSnapshotId(1),
+        state: AudioExtractOperationState::Prepared,
+        dispatch_generation: 2,
+        worker_result: None,
+    };
+    let error = recovery::extraction_group_conflict(
+        "extraction recovery has an unresolved member; no outputs published",
+        &operation,
+    );
+    assert_eq!(error.error_code(), ErrorCode::Conflict);
+    assert_eq!(
+        error.to_string(),
+        "conflict: extraction recovery has an unresolved member; no outputs published \
+         (operation 900, generation 2)"
+    );
+}
+
+#[tokio::test]
+async fn abandon_extraction_group_refuses_stale_generation_repeat_and_unknown_group() {
+    let (cp, _db, dir) = fixture().await;
+    let group = stranded_group(&cp, dir.path()).await;
+    bind_group(&cp, &group, "prepared").await;
+    let open = ("pending".to_owned(), "pending".to_owned(), false);
+    for (operation, generation, code) in [
+        (900, 1, ErrorCode::Conflict),
+        (900, 3, ErrorCode::Conflict),
+        (901, 2, ErrorCode::NotFound),
+        (u64::MAX, 2, ErrorCode::NotFound),
+    ] {
+        let error = cp
+            .abandon_extraction_group(AudioExtractOperationId(operation), generation)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            code,
+            "{operation}@{generation}: {error}"
+        );
+        assert_eq!(
+            member_states(&cp, &group).await,
+            vec![open.clone(), open.clone()]
+        );
+        assert_eq!(
+            operation_state(&cp).await,
+            ("prepared".to_owned(), Some(902))
+        );
+    }
+    cp.abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap();
+    let repeated = cp
+        .abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap_err();
+    assert_eq!(repeated.error_code(), ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn abandon_extraction_group_refuses_receipt_bearing_or_drifted_member() {
+    let reobserved = [
+        "supplemental_applied",
+        "supplemental_mismatched",
+        "temp_sibling",
+    ];
+    for receipt in [
+        "applying",
+        "applied",
+        "staging_drift",
+        "supplemental_applied",
+        "supplemental_mismatched",
+        "temp_sibling",
+    ] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let group = stranded_group(&cp, dir.path()).await;
+        let member = group.prepared[1].intent_id;
+        node_authorize(&cp, &node, member).await.unwrap();
+        match receipt {
+            // A journaled `applying` with no re-observation may still have touched bytes.
+            "applying" => node_report_applying(&cp, &node, member).await.unwrap(),
+            "applied" => set_receipt(&cp, member, "receipt",
+                r#"{"kind":"applied","observed":{"size_bytes":10,"content_hash":"hash"},"reported_at":"1970-01-01T00:00:00Z"}"#).await,
+            "staging_drift" => {
+                sqlx::query("UPDATE file_locations SET epoch = epoch + 1 WHERE id = ?")
+                    .bind(i64::try_from(group.prepared[1].finalize.staging_file_location.unwrap().0.0).unwrap())
+                    .execute(cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                // The node stopped after `applying`; recovery marked the intent and the
+                // owner's latest re-observation found the target occupied or a temp sibling.
+                node_report_applying(&cp, &node, member).await.unwrap();
+                let mut tx = voom_store::tx::begin_write_first(&StorePool::wrap(cp.pool_for_test()), "test: rr")
+                    .await
+                    .unwrap();
+                cp.artifact_commit_intents()
+                    .mark_recovery_required_in_tx(&mut tx, member, OffsetDateTime::UNIX_EPOCH)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                let evidence = match receipt {
+                    "supplemental_applied" => CommitOutcomeEvidence::Applied(AppliedEvidence {
+                        observed: voom_test_support::commit_node::observed_facts(b"member zero"),
+                    }),
+                    "supplemental_mismatched" => {
+                        CommitOutcomeEvidence::Mismatched(MismatchedEvidence {
+                            reason: "target exists with different bytes".to_owned(),
+                            observed: None,
+                        })
+                    }
+                    _ => CommitOutcomeEvidence::OutcomeUnknown(OutcomeUnknownEvidence {
+                        reason: format!(
+                            "{RESOLVED_NOT_APPLIED_REASON}_variant_target_absent_with_temp_sibling"
+                        ),
+                    }),
+                };
+                node_report_outcome(&cp, &node, member, evidence).await.unwrap();
+            }
+        }
+        bind_group(&cp, &group, "prepared").await;
+        let Err(error) = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+        else {
+            panic!("{receipt}: a member that may hold target bytes was abandoned");
+        };
+        assert_eq!(
+            error.error_code(),
+            ErrorCode::Conflict,
+            "{receipt}: {error}"
+        );
+        // The eligible sibling is not released on its own.
+        assert_eq!(
+            member_states(&cp, &group).await,
+            vec![
+                ("pending".to_owned(), "pending".to_owned(), false),
+                (
+                    if reobserved.contains(&receipt) {
+                        "recovery_required"
+                    } else {
+                        "authorized"
+                    }
+                    .to_owned(),
+                    "pending".to_owned(),
+                    false
+                ),
+            ],
+            "{receipt}"
+        );
+        assert_eq!(
+            operation_state(&cp).await,
+            ("prepared".to_owned(), Some(902))
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandon_extraction_group_reports_contradiction_before_receipt_refusal() {
+    for contradiction in ["unadvanced_retirement", "lost_receipt_epoch"] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let group = stranded_group(&cp, dir.path()).await;
+        node_authorize(&cp, &node, group.prepared[0].intent_id)
+            .await
+            .unwrap();
+        node_report_applying(&cp, &node, group.prepared[0].intent_id)
+            .await
+            .unwrap();
+        let member = &group.prepared[1];
+        if contradiction == "unadvanced_retirement" {
+            sqlx::query(
+                "UPDATE file_locations SET retired_at = '1970-01-01T00:00:01Z' WHERE id = ?",
+            )
+            .bind(i64::try_from(member.finalize.staging_file_location.unwrap().0.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        } else {
+            node_authorize(&cp, &node, member.intent_id).await.unwrap();
+            sqlx::query("UPDATE artifact_commit_intents SET intent_epoch = 2 WHERE id = ?")
+                .bind(i64::try_from(member.intent_id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        }
+        bind_group(&cp, &group, "prepared").await;
+        let error = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            ErrorCode::DbUnreachable,
+            "{contradiction}: {error}"
+        );
+        assert_eq!(
+            operation_state(&cp).await,
+            ("prepared".to_owned(), Some(902))
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandon_extraction_group_rejects_corrupt_membership() {
+    for corruption in [
+        "unbound_output",
+        "no_outputs",
+        "foreign_source",
+        "lost_receipt_epoch",
+    ] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let group = stranded_group(&cp, dir.path()).await;
+        let member = &group.prepared[1];
+        if corruption == "lost_receipt_epoch" {
+            // An acknowledged `applying` journal cannot become proof of not-started.
+            node_authorize(&cp, &node, member.intent_id).await.unwrap();
+            node_report_applying(&cp, &node, member.intent_id)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE artifact_commit_intents SET receipt = NULL WHERE id = ?")
+                .bind(i64::try_from(member.intent_id.0).unwrap())
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+        }
+        bind_group(&cp, &group, "prepared").await;
+        if corruption == "foreign_source" {
+            let other = seed_source(&cp, &unique_path(dir.path(), "other.bin"), b"other").await;
+            sqlx::query(
+                "UPDATE audio_extract_operations SET source_file_version_id = ? WHERE id = 900",
+            )
+            .bind(i64::try_from(other.file_version_id.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        }
+        let corrupting_sql = match corruption {
+            "no_outputs" => "DELETE FROM audio_extract_operation_outputs WHERE operation_id = 900",
+            "unbound_output" => {
+                "UPDATE audio_extract_operation_outputs SET commit_record_id = NULL WHERE operation_id = 900 AND ordinal = 1"
+            }
+            _ => "SELECT 1",
+        };
+        sqlx::raw_sql(corrupting_sql)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let error = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            ErrorCode::DbUnreachable,
+            "{corruption}: {error}"
+        );
+        assert_eq!(
+            intent_state(&cp, group.prepared[0].intent_id).await,
+            "pending"
+        );
+        assert_eq!(
+            record_state(&cp, group.prepared[0].record.id).await,
+            "pending"
+        );
+        assert_eq!(
+            operation_state(&cp).await,
+            ("prepared".to_owned(), Some(902))
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandon_extraction_group_rolls_back_when_a_later_member_fails() {
+    let (cp, _db, dir) = fixture().await;
+    let group = stranded_group(&cp, dir.path()).await;
+    bind_group(&cp, &group, "prepared").await;
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_second_member BEFORE UPDATE OF state ON artifact_commit_records \
+         WHEN OLD.id = {} BEGIN SELECT RAISE(FAIL, 'second member tripwire'); END",
+        group.prepared[1].record.id.0
+    ))
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    let error = cp
+        .abandon_extraction_group(AudioExtractOperationId(900), 2)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("second member tripwire"),
+        "{error}"
+    );
+    let open = ("pending".to_owned(), "pending".to_owned(), false);
+    assert_eq!(member_states(&cp, &group).await, vec![open.clone(), open]);
+    assert_eq!(
+        operation_state(&cp).await,
+        ("prepared".to_owned(), Some(902))
+    );
 }

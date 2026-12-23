@@ -1,5 +1,8 @@
 # Lazy full-hash lifecycle prototype (#797)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 under the frozen [protocol](../../media-evidence-protocol.md), stage 4
 (deferred full evidence) and oracle cases O13–O15. The design is
 [the #797 spec](../../workflow/specs/2026-10-29-lazy-hash-lifecycle-design.md). These are
@@ -9,7 +12,7 @@ from them.
 
 ## What ran
 
-`scripts/media-evidence-lazy.py` keeps one record per file in a scratch state file, replaced
+`scripts/media-evidence-lazy.py` kept one record per file in a scratch state file, replaced
 atomically after each transition:
 
 | State | Entered when |
@@ -37,7 +40,7 @@ process's `read_bytes` locally and the host CIFS `Bytes read` delta on the netwo
 
 Fixtures are 4 MiB synthetic files in a scratch directory the run removes. An oracle knows the
 true content; its reads are not counted. Every case matched its stated expectation
-([record](2026-10-29-lazy-matrix.json)).
+(record removed in #1004; see git history at `13a5d0d5`).
 
 | Case | Construction | State | Oracle | Plan / output | Wasted bytes |
 |---|---|---|---|---|---:|
@@ -140,7 +143,9 @@ What the numbers mean:
 
 ## Commands
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-lazy.py matrix \
   --output docs/media-evidence-baseline/lazy/2026-10-29-lazy-matrix.json
 python3 scripts/media-evidence-lazy.py run <private-dir>/local-manifest.json \
@@ -158,8 +163,8 @@ python3 scripts/media-evidence-lazy.py compare \
 ```
 
 The private manifests are #788's. Before the runs, a fresh listing of both corpora matched
-them file for file, so manifest ids compare. `just media-evidence-lazy-selftest` validates
-every record here and runs the matrix on any CI host.
+them file for file, so manifest ids compare. The removed `media-evidence-lazy` selftest validated
+every record here and ran the matrix on any CI host.
 
 ## Disclosures
 

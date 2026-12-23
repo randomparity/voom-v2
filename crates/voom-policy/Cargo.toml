@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test-only fixture loaders; enable on [dev-dependencies] arms only.
+test = []
+
 [dependencies]
 blake3 = { workspace = true }
 serde = { workspace = true }

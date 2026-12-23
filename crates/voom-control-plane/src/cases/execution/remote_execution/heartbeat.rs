@@ -1,8 +1,8 @@
 //! Remote node and lease heartbeat refresh.
 
-use sqlx::{Sqlite, Transaction};
 use time::Duration;
 use voom_core::VoomError;
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 
 use crate::ControlPlane;
@@ -12,7 +12,6 @@ use crate::cases::execution::remote_execution::{
     RemoteNodeHeartbeatOutcome, RemoteWorkerReadinessInput, RemoteWorkerReadinessOutcome,
     ReplayRoute, decode_replay, is_remote_replayable_error,
 };
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Record a remote node heartbeat.
@@ -25,7 +24,13 @@ impl ControlPlane {
     ) -> Result<RemoteNodeHeartbeatOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_node_heartbeat(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "heartbeat: remote_node_heartbeat").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "heartbeat: remote_node_heartbeat",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -39,7 +44,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -81,7 +86,7 @@ impl ControlPlane {
         let node = self
             .heartbeat_node_in_tx(&mut tx, input.node_id, now)
             .await?;
-        self.node_incarnations
+        self.node_incarnations()
             .heartbeat_in_tx(&mut tx, input.incarnation_id, now)
             .await?;
         let outcome = RemoteNodeHeartbeatOutcome {
@@ -117,8 +122,13 @@ impl ControlPlane {
         input: RemoteWorkerReadinessInput,
     ) -> Result<RemoteWorkerReadinessOutcome, VoomError> {
         let now = self.clock().now();
-        let mut tx =
-            begin_read_then_write(&self.pool, "heartbeat: remote_worker_readiness").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "heartbeat: remote_worker_readiness",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -130,7 +140,7 @@ impl ControlPlane {
             .await?;
         super::recover::validate_remote_node_live(&auth, input.node_id, now, true)?;
         let worker = self
-            .workers
+            .workers()
             .set_remote_readiness_in_tx(
                 &mut tx,
                 input.worker_id,
@@ -159,7 +169,13 @@ impl ControlPlane {
     ) -> Result<RemoteLeaseHeartbeatOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_lease_heartbeat(input.lease_id);
-        let mut tx = begin_read_then_write(&self.pool, "heartbeat: remote_lease_heartbeat").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "heartbeat: remote_lease_heartbeat",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -173,7 +189,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -253,16 +269,16 @@ impl ControlPlane {
 
     async fn remote_lease_heartbeat_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteLeaseHeartbeatInput,
     ) -> Result<(), VoomError> {
         super::recover::require_positive_ttl(input.lease_ttl_seconds)?;
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases
+        self.leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         Ok(())
@@ -270,7 +286,7 @@ impl ControlPlane {
 
     async fn remote_lease_heartbeat_mutation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteLeaseHeartbeatInput,
         now: time::OffsetDateTime,
     ) -> Result<RemoteLeaseHeartbeatOutcome, VoomError> {

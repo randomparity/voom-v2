@@ -15,6 +15,7 @@
 pub mod compliance;
 pub mod diagnostic;
 pub mod eligibility;
+#[cfg(any(test, feature = "test"))]
 pub mod fixtures;
 pub mod hash;
 pub mod model;
@@ -32,6 +33,7 @@ pub use compliance::{
 };
 pub use diagnostic::{PlanningDiagnostic, PlanningDiagnosticCode, PlanningDiagnosticSeverity};
 pub use eligibility::{policy_uses_stream_conditions, stream_condition_eligibility_diagnostics};
+#[cfg(any(test, feature = "test"))]
 pub use fixtures::{GoldenPlanFixtureError, load_golden_compliance_report, load_golden_plan};
 pub use hash::{edge_id, node_id, plan_hash, plan_id};
 pub use model::{

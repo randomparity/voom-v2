@@ -1,8 +1,9 @@
 //! `external_systems` rows: registration and health status.
 
+use crate::StoreTx;
 use serde_json::Value as JsonValue;
+use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{ExternalSystemId, VoomError};
 
@@ -93,7 +94,7 @@ impl SqliteExternalSystemRepo {
     /// Propagates JSON-encode and database errors.
     pub async fn register_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewExternalSystem,
         now: OffsetDateTime,
     ) -> Result<ExternalSystem, VoomError> {
@@ -112,7 +113,7 @@ impl SqliteExternalSystemRepo {
         .bind(&input.auth_ref)
         .bind(&rate)
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("external_systems insert", e))?;
         Ok(ExternalSystem {
@@ -154,7 +155,7 @@ impl SqliteExternalSystemRepo {
     /// Propagates database and row-decode errors.
     pub async fn get_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ExternalSystemId,
     ) -> Result<Option<ExternalSystem>, VoomError> {
         let row = sqlx::query(&format!("SELECT {COLS} FROM external_systems WHERE id = ?"))
@@ -162,7 +163,7 @@ impl SqliteExternalSystemRepo {
                 id.0,
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("external_systems get_in_tx", e))?;
         row.as_ref().map(row_to_system).transpose()
@@ -190,7 +191,7 @@ impl SqliteExternalSystemRepo {
     /// Propagates database and row-decode errors.
     pub async fn set_health_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: ExternalSystemId,
         health: ExternalSystemHealth,
     ) -> Result<Option<ExternalSystem>, VoomError> {
@@ -202,7 +203,7 @@ impl SqliteExternalSystemRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("external_systems set_health", e))?
         .rows_affected();

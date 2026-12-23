@@ -71,7 +71,7 @@ async fn fixture() -> Fixture {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    let repo = SqliteArtifactAccessPlanRepo::new(pool.clone());
+    let repo = SqliteArtifactAccessPlanRepo::new(pool.clone().into());
 
     let node_id = NodeId(
         sqlx::query(
@@ -411,7 +411,9 @@ async fn lease_lookup_in_tx_sees_uncommitted_plan_and_rollback_hides_it() {
     let fixture = fixture().await;
     let now = OffsetDateTime::UNIX_EPOCH;
 
-    let mut tx = fixture.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.pool)
+        .await
+        .unwrap();
     let created = fixture
         .repo
         .create_selected_in_tx(&mut tx, fixture.selected_input(now))

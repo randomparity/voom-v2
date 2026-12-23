@@ -583,6 +583,16 @@ SELECT 1
 An empty result aborts the acquire with `no eligible worker` (capacity
 exhausted) and the scheduler tries the next candidate.
 
+A remote node also has one limit on its active leases across all its workers,
+checked in the same acquire transaction. The operator sets it as
+`max_parallel_jobs` in the node agent's configuration. The agent sends it in
+the activation request, and activation stores it in the transaction that
+registers the workers, so the latest start decides. It defaults to 1; an
+activation request that omits it means 1. A policy's artifact verification is
+leased by the control plane instead of requested by the agent: the limit does
+not hold it back, and its lease counts toward a node's active leases only when
+one of that node's workers holds it.
+
 Original-file write access is never implicit. Default execution produces staged
 artifacts. The host verifies and commits.
 
@@ -787,6 +797,30 @@ evaluate against a stream's language tag with these rules (ADR 0021):
   same operation proceed. `keep subtitle` that matches zero is allowed — a
   subtitle-less file is a valid outcome.
 
+#### Incomplete source files
+
+A media file can stop before the end its own container declares, for example
+after an interrupted copy. FFmpeg and mkvmerge both read such a file to its early
+end and exit 0, so voom checks for itself:
+
+- **An incomplete file is a per-file failure.** The video, audio, extraction and
+  remux steps check their input before they run the tool, and `verify artifact`
+  checks the file it verifies. The step fails with the permanent `MALFORMED_MEDIA`
+  class (ADR 0024) and a reason that gives the declared and actual sizes. Nothing
+  derived from the file is delivered. Other files follow the phase's `on_error`
+  setting.
+- **Sizes in bytes are compared, not durations.** The declared end is the end of
+  the Matroska/WebM Segment, of an MP4/QuickTime `mdat`, `moov` or `moof` box, or
+  of an AVI RIFF chunk. Tracks of different lengths therefore never matter.
+- **A file that declares no usable length passes.** This covers MPEG-TS and other
+  formats that record no total length, a Matroska file of unknown size, and
+  a file whose structure cannot be parsed. An AVI over 1 GiB or a fragmented MP4
+  that is cut exactly between two chunks also passes, because each remaining chunk
+  is complete. Bytes after the declared end are accepted.
+- **Scan does not check.** A file that fails its probe is left out of planning
+  without its reason, so the check belongs to the steps that record one. A policy
+  with no media step and no `verify artifact` for a file does not check it.
+
 Named video profiles are policy references to durable quality/encode settings,
 not free-form FFmpeg argument strings. A V1 profile can select encoder family,
 CRF, preset, tune, profile, level, pixel format, max width, max height, and
@@ -901,10 +935,14 @@ synthesize audio from <track-filter> { codec aac|opus|eac3|ac3|flac|alac  channe
   block body sets the companion's target `codec` and `channels`. For the common
   "5.1 + stereo" layout, `synthesize audio from codec in ["eac3"]
   { codec aac  channels 2 }` adds a stereo AAC companion beside the existing
-  E-AC-3 5.1 track. One companion is added per selected source stream.
+  E-AC-3 5.1 track. One companion is added per selected source stream. When no
+  audio stream matches, there is nothing to add: the operation is a no-op for
+  that file, without an error, and later phases still run. Facts that are missing
+  or malformed, so that the match cannot be decided, still block the file.
 - Unlike `transcode audio` (which **replaces** matched streams), `synthesize`
   **adds** a stream: the source track is preserved and the downmixed companion
-  is appended. `channels` is a positive integer (typically `2` for stereo, `1`
+  is placed directly after the last source audio track. Other streams keep their
+  order, with attachments last. `channels` is a positive integer (typically `2` for stereo, `1`
   for mono); it must be **fewer** than the source stream's channel count (a
   downmix), else the file is blocked at plan time.
 - The compiler validates only the *shape* (codec ∈ {aac, opus, eac3, ac3, flac, alac}, positive
@@ -914,7 +952,7 @@ synthesize audio from <track-filter> { codec aac|opus|eac3|ac3|flac|alac  channe
 - This rides the existing `transcode_audio` operation kind end-to-end via an
   add-track mode on the plan payload and worker request; no new
   `OperationKind` and no worker-capability vocabulary change. The ffmpeg worker
-  emits `-ac <number>` for the appended stream and its verifier allows the
+  emits `-ac <number>` for the added stream and its verifier allows the
   target channel count for synthesized streams while still enforcing channel
   preservation for `transcode audio`. The synthesized stream is registered as a
   new snapshot audio stream whose lineage parent is the source stream. See

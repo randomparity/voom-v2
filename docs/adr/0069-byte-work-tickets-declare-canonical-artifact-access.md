@@ -446,3 +446,13 @@ remains one this record accepts, not an alternative it declined. Only the
 description of how the destination would resolve is amended. This record's own
 decision, that byte-work tickets declare canonical artifact access, is untouched.
 Issue #615 carries the analysis.
+
+## Later decision: declared destination root
+
+ADR 0147 (#484) closes the limitation in the first Consequences bullet above and in the
+Later decision on fail-closed resolution. An output-producing operation now declares
+`write` on the root it writes, staging or backup, resolved once per ticket and carried
+in `rendered_payload.destination_storage_root_id`. The read entry is unchanged. The bullet's
+remark that closing #484 "adds an entry rather than a shape" understated the cost: the
+write entry moves and the payload gains a required key, so in-flight rows must be drained.
+This record's own decision is untouched.

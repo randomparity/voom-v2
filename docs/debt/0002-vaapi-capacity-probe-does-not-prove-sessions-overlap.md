@@ -2,7 +2,7 @@
 
 ## Status
 
-Open, review-by: 2026-10-31
+> **Resolved by the VAAPI all-live capacity probe (#1033)** (2026-12-07)
 
 ## Concern
 

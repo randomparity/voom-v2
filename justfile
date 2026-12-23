@@ -11,36 +11,34 @@ setup:
     @echo "==> Installing cargo tools (idempotent)"
     # prek is pinned to the last release whose MSRV (1.95) fits rust-toolchain.toml;
     # 0.5.x requires rustc 1.96. Raise the pin together with the toolchain channel.
-    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep
+    cargo install --locked cargo-audit cargo-deny prek@0.4.14 cargo-llvm-cov ast-grep \
+        cargo-nextest@0.9.152
     @echo "==> Verifying uv + Python 3.13"
     @command -v uv >/dev/null || { echo "Install uv: https://docs.astral.sh/uv/"; exit 1; }
     uv python install 3.13
     just setup-workflow-tools
     @echo "==> Installing git hooks"
-    prek install
-    prek auto-update --cooldown-days 7
+    # Call the pinned prek cargo just installed: a newer prek earlier on PATH
+    # (e.g. Homebrew's) lacks `auto-update` and would also be baked into the hook.
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/prek" install
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/prek" auto-update --cooldown-days 7
     @echo "==> Warming cargo cache"
     cargo fetch
     @echo "==> Setup complete. Try: just ci"
 
 # Run the exact set of checks GitHub Actions runs
-ci: source-checks platform-checks
+ci: source-checks portable-checks platform-checks
     @echo "==> All CI checks passed"
 
 # Source guards retain both GNU and BSD coverage in CI
 source-checks: check-host-paths check-host-paths-selftest check-workflows check-workflows-selftest check-test-layout \
-    check-paused-time-db check-paused-time-db-selftest \
-    check-control-plane-sql-boundary check-control-plane-sql-boundary-selftest \
+    check-test-layout-selftest check-paused-time-db check-paused-time-db-selftest \
+    check-control-plane-sqlx-dev-only check-control-plane-sqlx-dev-only-selftest \
     check-check-constraint-bypass check-check-constraint-bypass-selftest \
     check-payload-deny-unknown check-payload-deny-unknown-selftest \
     check-transaction-openers check-transaction-openers-selftest \
     check-adr-index check-adr-index-selftest acceptance-bootstrap-selftest \
-    media-inventory-selftest media-evidence-baseline-selftest \
-    media-evidence-fingerprint-selftest check-media-evidence-fingerprint-guard \
-    check-media-evidence-fingerprint-guard-selftest container-unit-check \
-    media-evidence-lazy-selftest media-evidence-candidates-selftest \
-    media-evidence-reuse-selftest media-evidence-rollout-selftest \
-    media-evidence-observe-selftest media-evidence-copy-selftest
+    container-unit-check audit-index-selftest
 
 # Tracked root/docs Markdown must contain portable paths, without host identifiers.
 check-host-paths:
@@ -49,56 +47,16 @@ check-host-paths:
 check-host-paths-selftest:
     ./scripts/check-host-paths-selftest.sh
 
-# Filename/path diversity must affect real canary recommendation membership.
-media-inventory-selftest:
-    python3 scripts/issue-339-media-inventory-selftest.py
-
-# Media evidence baselines must stay redacted and record every required measurement.
-media-evidence-baseline-selftest:
-    python3 scripts/media-evidence-baseline-selftest.py
-
-# The #794 rollout instrument must time real publication and commit nothing private.
-media-evidence-rollout-selftest:
-    python3 scripts/media-evidence-rollout-selftest.py
-
-# The #796 fingerprint experiment must measure what it claims and commit nothing private.
-media-evidence-fingerprint-selftest:
-    python3 scripts/media-evidence-fingerprint-selftest.py
-
-# Fingerprint experiment code and records must stay out of production identity evidence.
-check-media-evidence-fingerprint-guard:
-    ./scripts/check-media-evidence-fingerprint-guard.sh
-
-check-media-evidence-fingerprint-guard-selftest:
-    ./scripts/check-media-evidence-fingerprint-guard-selftest.sh
-
-# The lazy full-hash lifecycle prototype must meet its recovery matrix and stay redacted.
-media-evidence-lazy-selftest:
-    python3 scripts/media-evidence-lazy-selftest.py
-
-# Benchmark variants must apply exactly and be judged by the frozen protocol thresholds.
-media-evidence-candidates-selftest:
-    python3 scripts/media-evidence-candidates-selftest.py
-
-# The #838 observe-path buffer harness must account, redact and judge as its spec states.
-media-evidence-observe-selftest:
-    python3 scripts/media-evidence-observe-selftest.py
-
-# The #898 commit copy-loop harness must copy, clean up, redact and judge as its spec states.
-media-evidence-copy-selftest:
-    python3 scripts/media-evidence-copy-selftest.py
-
-# The #798 change-time and random-sampling measurements must hold and stay redacted.
-media-evidence-reuse-selftest:
-    python3 scripts/media-evidence-reuse-selftest.py
-
 # Acceptance setup must fail closed and retain no registration bearer.
 acceptance-bootstrap-selftest:
     python3 scripts/acceptance-bootstrap-selftest.py
 
+# Checks whose result cannot depend on the host OS; CI runs them on Linux only
+portable-checks: fmt-check test-wiring doc deny audit
+
 # Keep platform verification on both supported CI runners
-platform-checks: fmt-check lint select-ffmpeg-asset-selftest \
-    run-constrained-selftest constrained-recipes-selftest test doc deny audit
+platform-checks: lint select-ffmpeg-asset-selftest \
+    run-constrained-selftest constrained-recipes-selftest test
 
 # Pin the same workflow analyzers locally and in source CI jobs
 setup-workflow-tools:
@@ -126,43 +84,68 @@ test:
     # here keeps those calls no-ops so a worker binary is never relinked while a
     # concurrently-running test execs it (ETXTBSY). Same feature set as the test run.
     cargo build --workspace --all-features --all-targets
-    # Guard test-target wiring without the workspace's --all-features override.
-    # Compile-only: the all-features run below executes these same tests.
+    # nextest runs tests from every binary at once, one process per test
+    # (`.config/nextest.toml`); it does not run doctests, so cargo test does.
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
+    cargo test --doc --workspace --all-features
+
+# Compile-check control-plane test wiring under default features (`just test` runs all-features)
+test-wiring:
     cargo check -p voom-control-plane --tests
-    VOOM_TEST_PREBUILT_WORKERS=1 cargo test --workspace --all-features
 
 # Light per-commit test run (default features). Prebuilds every binary so test
 # helpers never relink a worker another test is executing (ETXTBSY, #586).
 test-hook:
     cargo build --workspace --all-targets
-    VOOM_TEST_PREBUILT_WORKERS=1 cargo test --workspace --quiet
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --cargo-quiet \
+        --status-level fail --final-status-level fail
+    cargo test --doc --workspace --quiet
 
 # Small authenticated real-media regression; requires a new retained workdir.
 check-owner-publication WORKDIR MODE='chain' APPLY_DELAY='0':
     cargo build --workspace --all-features --bins
-    python3 scripts/issue-733-owner-publication-regression.py --workdir {{quote(WORKDIR)}} --mode {{quote(MODE)}} --apply-delay-seconds {{quote(APPLY_DELAY)}}
+    python3 scripts/owner-publication-regression.py --workdir {{quote(WORKDIR)}} --mode {{quote(MODE)}} --apply-delay-seconds {{quote(APPLY_DELAY)}}
 
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc \
         --workspace --all-features --no-deps --document-private-items
 
 audit:
-    cargo audit --deny warnings
+    env -u GIT_INDEX_FILE cargo audit --deny warnings
+
+audit-index-selftest:
+    ./scripts/audit-index-selftest.sh
 
 deny:
     cargo deny check
 
 # Generate workspace coverage in lcov format (consumed by SonarCloud and other readers)
-coverage:
-    cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info -- --test-threads=1
+coverage: (_coverage "--lcov" "--output-path" "lcov.info")
 
 # Generate workspace coverage as a browsable HTML report
-coverage-html:
-    cargo llvm-cov --workspace --all-features --html -- --test-threads=1
+coverage-html: (_coverage "--html")
+
+# Run the tests the way `just test` does (prebuild, then parallel nextest with the
+# prebuilt workers) but instrumented, then write the report given in REPORT.
+# Instrumented artifacts stay in their own target dir: cargo does not fingerprint
+# the coverage wrapper, so sharing target/ would hand `just test` instrumented binaries.
+_coverage +REPORT:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR=target/llvm-cov-target
+    source <(cargo llvm-cov show-env --sh)
+    cargo llvm-cov clean --workspace
+    cargo build --workspace --all-features --all-targets
+    VOOM_TEST_PREBUILT_WORKERS=1 cargo nextest run --workspace --all-features
+    cargo llvm-cov report {{REPORT}}
 
 # Enforce the sibling-test layout: no inline tests in src/, every *_test.rs is linked
 check-test-layout:
     ./scripts/check-test-layout.sh
+
+# Self-test for the test-layout guard (keeps its ast-grep rules honest)
+check-test-layout-selftest:
+    ./scripts/check-test-layout-selftest.sh
 
 # Guard: no test pairs tokio paused time with a real SqlitePool
 check-paused-time-db:
@@ -172,13 +155,14 @@ check-paused-time-db:
 check-paused-time-db-selftest:
     ./scripts/check-paused-time-db-selftest.sh
 
-# Guard: production control-plane code delegates every SQL operation to voom-store
-check-control-plane-sql-boundary:
-    ./scripts/check-control-plane-sql-boundary.sh
+# Guard: sqlx is a dev-dependency of voom-control-plane, never a normal or build dependency
+check-control-plane-sqlx-dev-only:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo metadata --format-version 1 --no-deps --locked | ./scripts/check-control-plane-sqlx-dev-only.sh
 
-# Self-test for the control-plane SQL boundary guard
-check-control-plane-sql-boundary-selftest:
-    ./scripts/check-control-plane-sql-boundary-selftest.sh
+check-control-plane-sqlx-dev-only-selftest:
+    ./scripts/check-control-plane-sqlx-dev-only-selftest.sh
 
 # Guard: check-constraint bypasses use the shared pinned-connection helper
 check-check-constraint-bypass:
@@ -211,6 +195,21 @@ check-adr-index:
 # Self-test for the ADR index guard
 check-adr-index-selftest:
     ./scripts/check-adr-index-selftest.sh
+
+# List working specs past the retention window (ADR 0156); informational, never fails
+stale-specs DAYS='60':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Needs full git history: a shallow clone makes `git log --follow` print nothing,
+    # so every file is silently skipped.
+    cutoff=$(( $(date +%s) - {{DAYS}} * 86400 ))
+    git ls-files -z docs/workflow/specs | while IFS= read -r -d '' f; do
+        # Renames are excluded so a move does not reset a spec's age.
+        ts=$(git log -1 --follow --diff-filter=AM --format=%ct -- "$f")
+        if [ -n "$ts" ] && [ "$ts" -lt "$cutoff" ]; then
+            printf '%s %s\n' "$(date -d "@$ts" +%F 2>/dev/null || date -r "$ts" +%F)" "$f"
+        fi
+    done | sort
 
 # Self-test for the ffmpeg asset selector (keeps its pattern, floor and ordering honest)
 select-ffmpeg-asset-selftest:
@@ -248,13 +247,13 @@ test-repeat PKG FILTER COUNT='25':
 # reproduced on purpose. Each end has found races the other missed, so try both
 # before concluding a test is not flaky.
 
-# Run the suite serialized, as the coverage job does
+# Run the suite serialized, as the serial-tests CI job does
 test-serial *ARGS:
     cargo test --workspace --all-features {{ ARGS }} -- --test-threads=1
 
 # Run the suite at this host's default parallelism, as the test job does
 test-parallel *ARGS:
-    cargo test --workspace --all-features {{ ARGS }}
+    cargo nextest run --workspace --all-features {{ ARGS }}
 
 # Reach for `test-repeat` first: constraints did not separate the cells for the
 # one race measured so far, and this is for what repetition cannot reach
@@ -270,7 +269,7 @@ stress-constrained *LIMITS:
 
 # Run both ignored 100,000-location scan diagnostics
 scan-session-scale:
-    cargo test -p voom-control-plane --test scan_session_scale -- --ignored --nocapture
+    cargo test -p voom-control-plane --test flows scan_session_scale:: -- --ignored --nocapture
 
 # Run the scan diagnostics under explicit resource limits
 scan-session-scale-constrained *LIMITS:
@@ -344,7 +343,7 @@ chaos-e2e-ci:
 _chaos-e2e-ci:
     cd third_party/chaos-librarian && uv sync --locked
     cargo build -p voom-cli -p voom-api -p voom-node-agent -p voom-scan-worker -p voom-hash-worker -p voom-ffprobe-worker -p voom-verify-artifact-worker -p voom-ffmpeg-worker -p voom-mkvtoolnix-worker
-    cargo test -p voom-cli --test chaos_librarian_e2e -- --ignored --nocapture
+    cargo test -p voom-cli --test e2e chaos_librarian_e2e:: -- --ignored --nocapture
 
 # Run a short local-only Chaos Librarian wall-clock churn scenario.
 chaos-e2e-local:
@@ -411,7 +410,7 @@ container-worker-check ENGINE IMAGE:
 # Required authenticated copied-packet preservation and native rejection proof.
 copied-audio-check ENGINE IMAGE DESKTOP='':
     cargo build --workspace --all-features --bins
-    python3 scripts/issue-786-copied-audio-regression.py --engine {{quote(ENGINE)}} --image {{quote(IMAGE)}} --desktop {{quote(DESKTOP)}}
+    python3 scripts/copied-audio-regression.py --engine {{quote(ENGINE)}} --image {{quote(IMAGE)}} --desktop {{quote(DESKTOP)}}
 
 # Required generated audio CLI/control-plane/owner-node acceptance; no optional skips.
 audio-acceptance ENGINE IMAGE WORKDIR='' DESKTOP='':

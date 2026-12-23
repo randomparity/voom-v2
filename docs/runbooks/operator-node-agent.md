@@ -37,6 +37,7 @@ poll_interval_ms = 250
 lease_ttl_seconds = 30
 progress_idle_timeout_seconds = 120
 shutdown_grace_seconds = 10
+max_parallel_jobs = 2
 node_token = { source = "file", path = "/etc/voom/node-token" }
 
 [[workers]]
@@ -50,6 +51,28 @@ max_parallel = 2
 [workers.dependencies]
 ffprobe_bin = "/usr/bin/ffprobe"
 ```
+
+`max_parallel_jobs` is how many jobs the node runs at once, across all its workers. It accepts
+`1..=256` and defaults to 1, so without it a node runs one job at a time whatever its workers'
+`max_parallel` values are. Raise it so that short jobs such as a remux do not wait behind an
+encode, or so that a node with two GPUs uses both. Each worker's `max_parallel` and each
+accelerator's `max_sessions` still apply below it. The number counts every kind of job alike:
+with `max_parallel_jobs = 4` and a software video worker at `max_parallel = 2`, two encodes can
+share the CPU, so keep that worker's own limit at what the host can carry.
+
+The limit does not hold back a policy's `verify artifact` step: the control plane starts that
+step and runs it with its own bundled worker. The step's lease can still be recorded against a
+node's `verify_artifact` worker. It then counts toward that node's limit while it runs, so the
+agent may wait for it before taking more work.
+
+The agent sends the value when it starts, and each start replaces the previous one. Restart the
+agent to apply a change; removing the setting returns the node to one job. Upgrade the control
+plane before raising the value: a control plane that predates the setting refuses the agent's
+activation.
+
+Before downgrading either side, set the value to 1 and restart the agent, then remove the
+line. An older agent refuses to start with the unknown setting, and an older control plane
+keeps using the last value it stored.
 
 An accelerator-bound `transcode_video` worker adds explicit media-tool dependency paths and
 one tagged descriptor beneath that worker. The descriptor pins the exact startup-probe result
@@ -367,6 +390,72 @@ After any stop that reports the tail bound:
 The agent has no log output and the backstop error names no artifact, so this search is the
 whole detection path. Keep the candidate set small by not stopping an agent during a large
 commit when that is avoidable.
+
+**An extraction group that can never finish is released as a whole, never member by member.**
+The outputs of one audio extraction share one commit group. `recover-commit` on a member only
+ever finishes the entire group, and `--abort-intent` refuses group members. When `recover-commit`
+on a member keeps returning `CONFLICT` with `extraction recovery requires the entire live
+prepared operation` or `extraction recovery has an unresolved member; no outputs published` —
+for example because the source was retired, its root went inactive or the extraction's claim
+expired, or because the agent stopped while promoting the group's members — the group holds its
+members' commit slots until it is abandoned. After that refusal, leave the node agent that owns the
+group's root running for at least one poll interval: it re-observes every `recovery_required`
+member and records whether its target is present. Then stop that agent, confirm no older agent
+process for that node is still alive and that the group's library root is mounted (an empty
+mount point reads as an absent target), and abandon promptly:
+
+1. Read the group's operation id and dispatch generation from the `recover-commit` refusal,
+   which ends `(operation <id>, generation <n>)`. To re-check a group's current state, or when
+   the refusal was recorded before the message named them, look it up from any member's
+   artifact handle with a read-only query:
+
+   ```sh
+   sqlite3 -readonly /var/lib/voom/voom.db \
+     "SELECT o.id, o.dispatch_generation, o.state FROM audio_extract_operations o
+      JOIN audio_extract_operation_outputs x ON x.operation_id = o.id
+      WHERE x.artifact_handle_id = <handle>;"
+   ```
+
+2. `voom artifact abandon-extraction-group --operation-id <id> --dispatch-generation <generation>`.
+   On success it aborts every member intent, fails every member commit, retires live staging
+   pins and marks the operation `abandoned`, in one transaction, and lists every member as
+   `failed`. The abandoned operation releases its output target paths, so a later re-plan of
+   the same extraction is admitted as a new operation under a fresh key
+   ([ADR 0150](../adr/0150-reextract-after-abandoned-extraction.md)).
+
+Every refusal changes nothing:
+
+| Error | Meaning | Next step |
+|---|---|---|
+| `NOT_FOUND` naming the operation | no such operation id | re-run the lookup |
+| `CONFLICT` "… is not a prepared or recovery_required group at generation N" | the generation is not current, or the group is not `prepared`/`recovery_required` | re-run the lookup: `abandoned` means it is already done, `committed` means it finished; otherwise retry with the current generation |
+| `CONFLICT` "extraction member intent N is not abandonable … (state T, receipt R, supplemental S)" | a member is already terminal, or carries a node receipt and its owner's latest re-observation did not find its target absent with no temp sibling | by supplemental `S`: `None` — restart the owning agent, wait one poll interval and retry; `applied` or `mismatched` — the target holds bytes, see the manual procedure below; `outcome_unknown` — a `.voom-tmp.` sibling sits beside the target, so a copy may still be in flight; `recover-commit` cannot resolve any of these |
+| `CONFLICT` "… staging location epoch changed" | a member's staging file changed since prepare | investigate the staging file; not abandonable as is |
+| `DB_UNREACHABLE` | the catalog contradicts itself (for example an output with no commit) | stop and investigate the named rows; do not edit them to force abandonment |
+
+A member whose node receipt is `applying` with no further result is admitted once its owner has
+re-observed the target as absent with no temp sibling, the same evidence on which standalone
+`recover-commit` re-drives a commit
+([ADR 0151](../adr/0151-abandon-group-on-target-absent-evidence.md)).
+
+No command abandons a group while a member's target holds bytes. Two shapes need a manual step
+first, and both end in the procedure above:
+
+- **A member's target holds different bytes (`mismatched`).** Those bytes did not come from this
+  extraction. Inspect the file at the member's target path. If it must be kept, the group cannot
+  be abandoned; leave it stranded and keep the file. Otherwise move the file out of the library
+  root (keep a copy; do not delete it), restart the owning agent, wait one poll interval so the
+  re-observation finds the target absent, then stop the agent and abandon the group.
+- **One member already applied while another is unresolved (`applied`).** The applied member's
+  bytes sit at its target path, but the group never published them, so the catalog does not
+  track them. No command publishes the applied member alone. Move that file out of the library
+  root (keep a copy), restart the owning agent, wait one poll interval, then stop the agent and
+  abandon the group. Re-extraction writes the output again.
+
+Do not copy staged bytes onto a target by hand, and do not edit catalog rows. A `.voom-tmp.`
+sibling beside a target means an earlier copy may still be running. Confirm no older agent
+process for that node is alive, then remove the sibling, restart the owning agent, wait one poll
+interval, stop the agent and abandon the group.
 
 A signal that arrives while the agent is still retrying activation against an unreachable
 control plane stops it immediately and exits successfully. No child has started at that

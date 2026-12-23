@@ -8,9 +8,9 @@
 //! location retirement.
 
 use std::path::Path;
+use voom_store::StoreTx;
 
 use serde_json::Value;
-use sqlx::Sqlite;
 use time::OffsetDateTime;
 use voom_core::{
     BundleId, FileAssetId, FileLocationId, FileVersionId, ProviderRelativeLocator,
@@ -22,10 +22,7 @@ use voom_events::payload::{
 };
 use voom_events::{Event, SubjectType};
 use voom_store::repo::media::bundles::{BundleMemberRole, NewBundleMember};
-use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IdentityEvidenceRepo, IngestOutcome,
-    IngestRepo, NewMediaSnapshot,
-};
+use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome, NewMediaSnapshot};
 use voom_store::repo::media::scan_facts::{
     find_live_hardlink_location_in_tx, find_live_scanned_address_in_tx, record_scan_fact_in_tx,
 };
@@ -47,7 +44,7 @@ pub(super) struct PublicationSummary {
 /// from retirement but publish nothing here.
 pub(super) async fn publish_session_evidence_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     scan_session_id: ScanSessionId,
     storage_root_id: StorageRootId,
     now: OffsetDateTime,
@@ -103,7 +100,7 @@ impl PublishedFacts {
 /// Publish one observation. Returns whether it attached as a hardlink.
 async fn publish_one(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     observation: &ScanObservation,
     evidence: &ScanObservationEvidence,
     storage_root_id: StorageRootId,
@@ -218,7 +215,7 @@ struct PublishedSidecar {
 
 async fn persist_bundle_sidecars(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_version_id: FileVersionId,
     display_path: &Path,
     storage_root_id: StorageRootId,
@@ -239,7 +236,7 @@ async fn persist_bundle_sidecars(
 }
 
 async fn resolve_same_address(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     candidate: &PublishedFacts,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
@@ -269,7 +266,7 @@ async fn resolve_same_address(
 /// mismatched bytes onto a stale version.
 async fn resolve_hardlink(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     candidate: &PublishedFacts,
     storage_root_id: StorageRootId,
     provider_relative_locator: &ProviderRelativeLocator,
@@ -289,7 +286,7 @@ async fn resolve_hardlink(
         return Ok(None);
     }
     let new_location_id = control_plane
-        .identity
+        .identity()
         .attach_local_hardlink_location_in_tx(
             tx,
             matched.file_version_id,
@@ -300,7 +297,7 @@ async fn resolve_hardlink(
         .await?;
     record_inode_fact(tx, new_location_id, candidate, now).await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::FileLocation,
         Some(new_location_id.0),
@@ -321,7 +318,7 @@ async fn resolve_hardlink(
 
 async fn ingest_new_scanned_file(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: NewScanIdentity<'_>,
 ) -> Result<ResolvedIdentity, VoomError> {
     let NewScanIdentity {
@@ -331,7 +328,7 @@ async fn ingest_new_scanned_file(
         now,
     } = input;
     let outcome = control_plane
-        .identity
+        .identity()
         .record_discovered_file_in_tx(
             tx,
             DiscoveredFile {
@@ -366,7 +363,7 @@ struct NewScanIdentity<'a> {
 }
 
 async fn record_inode_fact(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_location_id: FileLocationId,
     candidate: &PublishedFacts,
     now: OffsetDateTime,
@@ -388,7 +385,7 @@ async fn record_inode_fact(
 /// Ensure every published sidecar is a member of its primary's bundle.
 async fn persist_sidecar(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     bundle_id: BundleId,
     storage_root_id: StorageRootId,
     sidecar: PublishedSidecar,
@@ -417,7 +414,7 @@ async fn persist_sidecar(
         .await;
     }
     let outcome = control_plane
-        .identity
+        .identity()
         .record_discovered_file_in_tx(
             tx,
             DiscoveredFile {
@@ -445,7 +442,7 @@ async fn persist_sidecar(
 
 async fn require_sidecar_membership(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     bundle_id: BundleId,
     sidecar: &PublishedSidecar,
     file_asset_id: FileAssetId,
@@ -453,7 +450,7 @@ async fn require_sidecar_membership(
 ) -> Result<(), VoomError> {
     let role = sidecar.role;
     if let Some(member) = control_plane
-        .bundles
+        .bundles()
         .get_member_by_file_asset_in_tx(tx, file_asset_id)
         .await?
     {
@@ -467,7 +464,7 @@ async fn require_sidecar_membership(
     }
 
     control_plane
-        .bundles
+        .bundles()
         .add_member_in_tx(
             tx,
             NewBundleMember {
@@ -478,7 +475,7 @@ async fn require_sidecar_membership(
         )
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::AssetBundle,
         Some(bundle_id.0),
@@ -498,7 +495,7 @@ async fn require_sidecar_membership(
 )]
 async fn emit_ingest_events(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     outcome: &IngestOutcome,
     observed_at: OffsetDateTime,
 ) -> Result<IngestedIds, VoomError> {
@@ -511,7 +508,7 @@ async fn emit_ingest_events(
             path_rule_evidence,
         } => {
             append_event(
-                &control_plane.events,
+                &control_plane.events(),
                 tx,
                 SubjectType::FileAsset,
                 Some(file_asset_id.0),
@@ -522,7 +519,7 @@ async fn emit_ingest_events(
             )
             .await?;
             let version = control_plane
-                .identity
+                .identity()
                 .get_file_version_in_tx(tx, *file_version_id)
                 .await?
                 .ok_or_else(|| {
@@ -531,7 +528,7 @@ async fn emit_ingest_events(
                     ))
                 })?;
             append_event(
-                &control_plane.events,
+                &control_plane.events(),
                 tx,
                 SubjectType::FileVersion,
                 Some(version.id.0),
@@ -547,7 +544,7 @@ async fn emit_ingest_events(
             )
             .await?;
             let location = control_plane
-                .identity
+                .identity()
                 .get_file_location_in_tx(tx, *file_location_id)
                 .await?
                 .ok_or_else(|| {
@@ -557,7 +554,7 @@ async fn emit_ingest_events(
                 })?;
             let (storage_root_id, provider_relative_locator) = location.rooted_address()?;
             append_event(
-                &control_plane.events,
+                &control_plane.events(),
                 tx,
                 SubjectType::FileLocation,
                 Some(location.id.0),
@@ -575,14 +572,14 @@ async fn emit_ingest_events(
                 .flatten()
             {
                 let evidence = control_plane
-                    .identity
+                    .identity()
                     .get_identity_evidence_in_tx(tx, *ev_id)
                     .await?
                     .ok_or_else(|| {
                         VoomError::Internal(format!("scan publication: evidence {ev_id} vanished"))
                     })?;
                 append_event(
-                    &control_plane.events,
+                    &control_plane.events(),
                     tx,
                     SubjectType::IdentityEvidence,
                     Some(evidence.id.0),
@@ -611,7 +608,7 @@ async fn emit_ingest_events(
             new_file_location_id,
         } => {
             let location = control_plane
-                .identity
+                .identity()
                 .get_file_location_in_tx(tx, *new_file_location_id)
                 .await?
                 .ok_or_else(|| {
@@ -621,7 +618,7 @@ async fn emit_ingest_events(
                 })?;
             let (storage_root_id, provider_relative_locator) = location.rooted_address()?;
             append_event(
-                &control_plane.events,
+                &control_plane.events(),
                 tx,
                 SubjectType::FileLocation,
                 Some(location.id.0),
@@ -635,7 +632,7 @@ async fn emit_ingest_events(
             )
             .await?;
             let version = control_plane
-                .identity
+                .identity()
                 .get_file_version_in_tx(tx, *file_version_id)
                 .await?
                 .ok_or_else(|| {

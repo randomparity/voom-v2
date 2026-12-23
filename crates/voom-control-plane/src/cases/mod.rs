@@ -1,5 +1,5 @@
 //! Request-scoped `ControlPlane` use cases. Each audited mutation composes a
-//! repository `_in_tx` write with `EventRepo::append_in_tx` inside one
+//! repository `_in_tx` write with `SqliteEventRepo::append_in_tx` inside one
 //! transaction so the state transition and its event remain atomic.
 //!
 //! `commit_tx` and `append_event` are the shared transaction-and-event
@@ -12,11 +12,11 @@
 //! `begin_tx` here: a single opener shared by read-then-write and write-first
 //! callers is exactly the information loss that hid the ADR 0083 violations.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::VoomError;
 use voom_events::{Event, EventEnvelope, SubjectType};
-use voom_store::repo::audit::events::{EventRepo, SqliteEventRepo};
+use voom_store::StoreTx;
+use voom_store::repo::audit::events::SqliteEventRepo;
 
 pub(crate) mod config;
 pub(crate) mod execution;
@@ -39,7 +39,7 @@ pub(crate) use tests::{
     transcodable_input,
 };
 
-pub(crate) async fn commit_tx(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+pub(crate) async fn commit_tx(tx: StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))
@@ -60,7 +60,7 @@ pub(crate) fn require_audit_field(name: &str, value: &str) -> Result<(), VoomErr
 
 pub(crate) async fn append_event(
     events: &SqliteEventRepo,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     subject_type: SubjectType,
     subject_id: Option<u64>,
     occurred_at: OffsetDateTime,

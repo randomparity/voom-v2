@@ -20,11 +20,6 @@
 //! bytes on disk, real no-replace promotion. Only the child media process is
 //! synthetic — exactly the surface the deleted bundled pipeline used to own.
 
-#![allow(
-    dead_code,
-    reason = "this module is #[path]-included by several e2e binaries; not \
-              every one of them needs the readiness helper"
-)]
 #![expect(
     clippy::unwrap_used,
     reason = "background emulator threads cannot propagate Results; a failed \
@@ -199,13 +194,15 @@ pub async fn wait_for_owner_tooling(url: &str) -> std::io::Result<()> {
 /// ends.
 async fn run_media_settlement(url: String) {
     let pool = voom_store::connect(&url).await.unwrap();
-    let cp =
-        ControlPlane::open_with_pool(pool.clone(), std::sync::Arc::new(voom_core::SystemClock))
-            .await
-            .unwrap()
-            .with_local_node_id(Some(voom_core::NodeId(
-                voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
-            )));
+    let cp = ControlPlane::open_with_pool(
+        pool.clone().into(),
+        std::sync::Arc::new(voom_core::SystemClock),
+    )
+    .await
+    .unwrap()
+    .with_local_node_id(Some(voom_core::NodeId(
+        voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
+    )));
     ensure_emulator_worker(&cp, &pool).await.unwrap();
 
     let mut tick = tokio::time::interval(POLL_INTERVAL);
@@ -294,6 +291,7 @@ async fn activate_owner_media_workers(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots,
+            max_parallel_jobs: 1,
             node_id: node.node_id,
             token: node.token.clone(),
             idempotency_key: "activate-owner-media-workers".to_owned(),
@@ -531,12 +529,12 @@ impl StagedOutputSettlement<'_> {
         let checksum = format!("blake3:{}", blake3::hash(&bytes).to_hex());
 
         let now = time::OffsetDateTime::now_utc();
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|error| db(&error))?;
-        let artifacts = SqliteArtifactRepo::new(self.pool.clone());
+        let mut tx = voom_store::tx::begin_read_then_write(
+            &voom_store::StorePool::wrap(self.pool),
+            "owner_node fixture transaction",
+        )
+        .await?;
+        let artifacts = SqliteArtifactRepo::new(self.pool.clone().into());
         let handle = artifacts
             .create_handle_in_tx(
                 &mut tx,
@@ -572,7 +570,7 @@ impl StagedOutputSettlement<'_> {
                 },
             )
             .await?;
-        tx.commit().await.map_err(|error| db(&error))?;
+        tx.commit().await.map_err(|error| db(error.as_raw()))?;
 
         let verification = self
             .cp

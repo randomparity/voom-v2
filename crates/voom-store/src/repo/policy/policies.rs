@@ -1,3 +1,5 @@
+use crate::StorePool;
+use crate::StoreTx;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -62,8 +64,10 @@ pub struct SqlitePolicyRepo {
 
 impl SqlitePolicyRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -84,15 +88,18 @@ impl SqlitePolicyRepo {
             .display_name
             .unwrap_or_else(|| compiled.policy.policy_name.clone());
 
-        let mut tx =
-            begin_write_first(&self.pool, "policies: create_document_with_version").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "policies: create_document_with_version",
+        )
+        .await?;
         let document_res = sqlx::query(
             "INSERT INTO policy_documents (slug, display_name, created_at) VALUES (?, ?, ?)",
         )
         .bind(&draft.slug)
         .bind(&display_name)
         .bind(&created_at)
-        .execute(&mut *tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| {
             if is_unique_violation(&e) {
@@ -171,7 +178,8 @@ impl SqlitePolicyRepo {
         let compiled_json_text = serialize_json(&compiled_json, "policy_versions.compiled_json")?;
         let created_at = iso8601(created_at)?;
 
-        let mut tx = begin_read_then_write(&self.pool, "policies: add_version").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "policies: add_version").await?;
         if let Some(existing) =
             get_version_by_document_and_hash_in_tx(&mut tx, document_id, &source_hash).await?
         {
@@ -334,7 +342,7 @@ struct NewVersionRow<'a> {
 }
 
 async fn insert_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     row: NewVersionRow<'_>,
 ) -> Result<sqlx::sqlite::SqliteQueryResult, VoomError> {
     sqlx::query(
@@ -355,7 +363,7 @@ async fn insert_version(
     .bind(i64::from(row.schema_version))
     .bind(row.compiled_json_text)
     .bind(row.created_at)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| {
         if is_unique_violation(&e) {
@@ -367,7 +375,7 @@ async fn insert_version(
 }
 
 async fn advance_current_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     document_id: PolicyDocumentId,
     version_id: PolicyVersionId,
 ) -> Result<(), VoomError> {
@@ -384,7 +392,7 @@ async fn advance_current_version(
         document_id.0,
         concat!(module_path!(), ": ", stringify!(document_id.0)),
     )?)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("policy_documents advance current version", e))?;
     if result.rows_affected() == 0 {
@@ -396,7 +404,7 @@ async fn advance_current_version(
 }
 
 async fn next_version_number(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     document_id: PolicyDocumentId,
 ) -> Result<u64, VoomError> {
     let next: Option<i64> = sqlx::query_scalar(
@@ -406,7 +414,7 @@ async fn next_version_number(
         document_id.0,
         concat!(module_path!(), ": ", stringify!(document_id.0)),
     )?)
-    .fetch_one(&mut **tx)
+    .fetch_one(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("policy_versions next version", e))?;
     let next = next
@@ -415,7 +423,7 @@ async fn next_version_number(
 }
 
 async fn get_version_by_document_and_hash_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     document_id: PolicyDocumentId,
     source_hash: &str,
 ) -> Result<Option<PolicyVersion>, VoomError> {
@@ -425,7 +433,7 @@ async fn get_version_by_document_and_hash_in_tx(
             concat!(module_path!(), ": ", stringify!(document_id.0)),
         )?)
         .bind(source_hash)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("policy_versions get by hash", e))?;
     row.as_ref().map(row_to_version).transpose()

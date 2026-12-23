@@ -60,6 +60,7 @@ pub struct RemoteNodeSessionConfig {
     pub node_id: NodeId,
     pub token: SecretString,
     pub workers: Vec<RemoteWorkerConfig>,
+    pub max_parallel_jobs: u32,
     pub max_polls: u32,
     pub idle_timeout: Duration,
     pub poll_interval: Duration,
@@ -261,7 +262,12 @@ impl RemoteNodeSession {
             .map_err(|error| RemoteRunnerError::Protocol(error.to_string()))?;
         let mut keys = IdempotencyKeys::new(&new_run_id());
         let active_workers = controller
-            .activate_workers(incarnation_id, &self.config.workers, keys.next())
+            .activate_workers(
+                incarnation_id,
+                &self.config.workers,
+                self.config.max_parallel_jobs,
+                keys.next(),
+            )
             .await?;
         for (worker_config, active_worker) in self
             .config
@@ -660,6 +666,7 @@ impl RemoteSyntheticRunner {
                     artifact_access: self.config.artifact_access.clone(),
                     max_parallel: self.config.max_parallel,
                 }],
+                1,
                 idempotency_key,
             )
             .await?;
@@ -675,6 +682,7 @@ impl RemoteSyntheticRunner {
         &self,
         incarnation_id: NodeIncarnationId,
         workers: &[RemoteWorkerConfig],
+        max_parallel_jobs: u32,
         idempotency_key: String,
     ) -> Result<Vec<ActiveWorker>, RemoteRunnerError> {
         let outcome: RemoteActivateData = self
@@ -682,6 +690,7 @@ impl RemoteSyntheticRunner {
                 &format!("/v1/execution/node/{}/activate", self.config.node_id.0),
                 &idempotency_key,
                 serde_json::json!({
+                    "max_parallel_jobs": max_parallel_jobs,
                     "incarnation_id": incarnation_id,
                     "workers": workers.iter().map(|worker| serde_json::json!({
                         "logical_name": worker.logical_name,

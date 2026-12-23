@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const COPY_BUFFER_BYTES: usize = 64 * 1024;
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Successful backup facts: the byte length copied and the `blake3:` checksum
 /// of the source contents (which, on success, equal the destination).

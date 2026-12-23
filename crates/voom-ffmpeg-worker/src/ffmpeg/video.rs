@@ -1,0 +1,439 @@
+use std::ffi::OsString;
+use std::path::Path;
+use tokio::process::Command;
+use voom_core::{VideoEncoderBackend, nvidia_decoder_for_video_codec};
+use voom_worker_protocol::{TranscodeVideoProfile, TranscodeVideoRequest};
+
+use super::args::{container_args, scale_args, software_scale_filter, video_codec_args};
+use super::cover_art;
+use super::probe::probe_output;
+use super::process::run_ffmpeg_command;
+use super::{FfmpegConfig, FfmpegError, OutputProbe, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
+
+pub async fn run_ffmpeg_transcode(
+    config: &FfmpegConfig,
+    request: &TranscodeVideoRequest,
+    source: VideoTranscodeInput<'_>,
+) -> Result<OutputProbe, FfmpegError> {
+    let input = Path::new(&request.input.path);
+    let output = Path::new(&request.output.path);
+    let profile = &request.profile;
+    let container = &request.output.container;
+    let codec = &request.output.video_codec;
+
+    cover_art::validate(source.cover_art, container, source.attachment_count)?;
+    let prepared = if source.cover_art.is_empty() {
+        None
+    } else {
+        Some(
+            cover_art::PreparedCovers::prepare(
+                config,
+                input,
+                Path::new(&request.output.staging_root),
+                source.cover_art,
+            )
+            .await?,
+        )
+    };
+    let scope_primary = container == "mp4" && !source.cover_art.is_empty();
+    let mut command = Command::new(&config.ffmpeg_path);
+    command.arg("-hide_banner").arg("-nostdin").arg("-n");
+    append_hardware_input_args(
+        &mut command,
+        config,
+        profile,
+        source.codec,
+        request.copy_video,
+    )?;
+    command
+        .arg("-i")
+        .arg(input)
+        .arg("-map")
+        .arg("0:V:0")
+        .arg("-map")
+        .arg("0:a?")
+        .arg("-map")
+        .arg("0:s?")
+        .arg("-map")
+        .arg("0:t?");
+
+    append_primary_options(
+        &mut command,
+        video_codec_args(profile, request.copy_video)?,
+        scope_primary,
+    );
+    append_primary_options(
+        &mut command,
+        video_filter_args(profile, source.width, source.height, request.copy_video)?,
+        scope_primary,
+    );
+    command
+        .arg("-c:a")
+        .arg("copy")
+        .arg("-c:s")
+        .arg("copy")
+        .arg("-c:t")
+        .arg("copy")
+        .arg("-map_metadata")
+        .arg("0");
+    for ordinal in source.forced_subtitle_ordinals {
+        command
+            .arg(format!("-disposition:s:{ordinal}"))
+            .arg("+forced");
+    }
+    append_primary_options(
+        &mut command,
+        container_args(container, codec)?,
+        scope_primary,
+    );
+    if let Some(prepared) = &prepared {
+        prepared.append(
+            &mut command,
+            source.cover_art,
+            container,
+            source.attachment_count,
+        );
+    }
+    command.arg(output).kill_on_drop(true);
+
+    run_ffmpeg_command(config, command).await?;
+
+    let result = probe_output(config, output, container, codec, profile).await?;
+    if let Some(prepared) = prepared {
+        prepared
+            .verify(config, output, source.cover_art, container)
+            .await?;
+        prepared.close()?;
+    }
+    Ok(result)
+}
+
+fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bool) {
+    for (index, arg) in args.into_iter().enumerate() {
+        if scoped && index % 2 == 0 && arg != "-f" {
+            let option = arg.to_string_lossy();
+            let option = match option.as_ref() {
+                "-vf" => "-filter:v:0".to_owned(),
+                "-c:v" | "-b:v" | "-profile:v" | "-tag:v" => format!("{option}:0"),
+                _ => format!("{option}:v:0"),
+            };
+            command.arg(option);
+        } else {
+            command.arg(arg);
+        }
+    }
+}
+
+/// Pre-input arguments that bind the command to a device. A `copy_video` request
+/// emits `-c:v copy` and touches no encoder, so it needs no device at all.
+fn append_hardware_input_args(
+    command: &mut Command,
+    config: &FfmpegConfig,
+    profile: &TranscodeVideoProfile,
+    source_codec: &str,
+    copy_video: bool,
+) -> Result<(), FfmpegError> {
+    if copy_video {
+        return Ok(());
+    }
+    // Dispatch on the encoder's declared backend, never on its name: a name match
+    // needs a wildcard the compiler cannot check, and a new hardware encoder falling
+    // into it would silently get no device arguments at all.
+    let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
+        FfmpegError::OutputFactsMismatch(format!("unknown video encoder `{}`", profile.encoder))
+    })?;
+    match descriptor.backend {
+        VideoEncoderBackend::Software => Ok(()),
+        VideoEncoderBackend::Nvidia => {
+            append_nvidia_input_args(command, config, profile, source_codec)
+        }
+        VideoEncoderBackend::Vaapi => {
+            append_vaapi_input_args(command, config, profile, source_codec)
+        }
+        VideoEncoderBackend::VideoToolbox => {
+            append_videotoolbox_input_args(command, config, profile)
+        }
+    }
+}
+
+/// VAAPI pre-input arguments (spec §7).
+///
+/// The bound render node is named at open time either way — that naming, not the
+/// PCI readback, is where VAAPI binding strength comes from (ADR 0052 §1). A
+/// software-decoded source only needs the device (`-vaapi_device`); a VAAPI-decoded
+/// one additionally pins the decode hardware and demands hardware output frames,
+/// which makes `FFmpeg` error rather than silently decode in software (spec §2.2).
+/// Unlike `CUVID` there is no per-codec decoder name to select: `-hwaccel vaapi`
+/// plus the codec's own decoder is the whole selection (spec §3).
+fn append_vaapi_input_args(
+    command: &mut Command,
+    config: &FfmpegConfig,
+    profile: &TranscodeVideoProfile,
+    source_codec: &str,
+) -> Result<(), FfmpegError> {
+    let Some(binding) = config.vaapi() else {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "`{VAAPI_HEVC_ENCODER}` request reached an ffmpeg worker with no bound VAAPI device"
+        )));
+    };
+    if !profile.decode.is_vaapi() {
+        command.arg("-vaapi_device").arg(&binding.render_node);
+        return Ok(());
+    }
+    // Through the shared helper, not a raw membership test: it folds the `h265`
+    // alias onto `hevc` and compares case-insensitively, which is what the planner
+    // and the scheduler already do for the same source codec.
+    if voom_core::vaapi_video_decode_codec(source_codec).is_none() {
+        return Err(FfmpegError::UnsupportedInput(format!(
+            "VAAPI decode does not support source codec `{source_codec}`"
+        )));
+    }
+    command
+        .arg("-hwaccel:V:0")
+        .arg("vaapi")
+        .arg("-hwaccel_device:V:0")
+        .arg(&binding.render_node)
+        .arg("-hwaccel_output_format:V:0")
+        .arg("vaapi");
+    Ok(())
+}
+
+fn append_nvidia_input_args(
+    command: &mut Command,
+    config: &FfmpegConfig,
+    profile: &TranscodeVideoProfile,
+    source_codec: &str,
+) -> Result<(), FfmpegError> {
+    let Some(accelerator) = config.nvidia() else {
+        return Err(FfmpegError::OutputFactsMismatch(
+            "hevc_nvenc request reached an unbound ffmpeg worker".to_owned(),
+        ));
+    };
+    command.env("CUDA_VISIBLE_DEVICES", &accelerator.device_uuid);
+    if profile.decode.is_software() {
+        return Ok(());
+    }
+    let decoder = nvidia_decoder_for_video_codec(source_codec).ok_or_else(|| {
+        FfmpegError::UnsupportedInput(format!(
+            "NVIDIA decode does not support source codec `{source_codec}`"
+        ))
+    })?;
+    command
+        .arg("-hwaccel:V:0")
+        .arg("cuda")
+        .arg("-hwaccel_device:V:0")
+        .arg("0")
+        .arg("-hwaccel_output_format:V:0")
+        .arg("cuda")
+        .arg("-c:V:0")
+        .arg(decoder);
+    Ok(())
+}
+
+fn append_videotoolbox_input_args(
+    command: &mut Command,
+    config: &FfmpegConfig,
+    profile: &TranscodeVideoProfile,
+) -> Result<(), FfmpegError> {
+    if config.videotoolbox().is_none() {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "{} request reached an unbound ffmpeg worker",
+            profile.encoder
+        )));
+    }
+    if profile.decode.is_video_toolbox() {
+        command
+            .arg("-hwaccel:V:0")
+            .arg("videotoolbox")
+            .arg("-hwaccel_output_format:V:0")
+            .arg("videotoolbox_vld");
+    }
+    Ok(())
+}
+
+fn video_filter_args(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+    copy_video: bool,
+) -> Result<Vec<OsString>, FfmpegError> {
+    if copy_video {
+        return Ok(Vec::new());
+    }
+    let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
+        FfmpegError::OutputFactsMismatch(format!("unknown video encoder `{}`", profile.encoder))
+    })?;
+    match descriptor.backend {
+        VideoEncoderBackend::Software => Ok(scale_args(profile, src_width, src_height)),
+        VideoEncoderBackend::Nvidia => nvenc_filter_args(profile, src_width, src_height),
+        VideoEncoderBackend::Vaapi => vaapi_filter_args(profile, src_width, src_height),
+        VideoEncoderBackend::VideoToolbox => {
+            videotoolbox_filter_args(profile, src_width, src_height)
+        }
+    }
+}
+
+/// VAAPI frame transfers are explicit in both directions (spec §7).
+///
+/// A software-decoded source uploads with `format=<surface>,hwupload`. A
+/// VAAPI-decoded source is already in hardware frames and takes **no** filter:
+/// inserting one would download and re-upload every frame, and restating the
+/// surface format the decoder chose is not this layer's call.
+fn vaapi_filter_args(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+) -> Result<Vec<OsString>, FfmpegError> {
+    let surface_format = vaapi_surface_format(profile)?;
+    if exceeds_dimension_caps(profile, src_width, src_height) {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "profile `{}` caps output at {}x{} but the source is {src_width}x{src_height}, and \
+             `{VAAPI_HEVC_ENCODER}` has no verified scale filter in this slice",
+            profile.name,
+            profile.max_width.unwrap_or(u32::MAX),
+            profile.max_height.unwrap_or(u32::MAX),
+        )));
+    }
+    if profile.decode.is_vaapi() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        OsString::from("-vf"),
+        OsString::from(format!("format={surface_format},hwupload")),
+    ])
+}
+
+/// A VAAPI `pixel_format` names a hardware **surface** format, not the software
+/// format the other encoders take. `nv12` and `p010` are the two the `HEVC_VAAPI`
+/// descriptor allows and the two spec §2.2 verified end to end.
+fn vaapi_surface_format(profile: &TranscodeVideoProfile) -> Result<&str, FfmpegError> {
+    match profile.pixel_format.as_deref() {
+        None | Some("nv12") => Ok("nv12"),
+        Some("p010") => Ok("p010"),
+        Some(other) => Err(FfmpegError::OutputFactsMismatch(format!(
+            "unsupported VAAPI surface format `{other}` (nv12 or p010)"
+        ))),
+    }
+}
+
+fn nvenc_filter_args(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+) -> Result<Vec<OsString>, FfmpegError> {
+    let pixel_format = match profile.pixel_format.as_deref() {
+        None | Some("yuv420p") => "nv12",
+        Some("yuv420p10le") => "p010le",
+        Some(other) => {
+            return Err(FfmpegError::OutputFactsMismatch(format!(
+                "unsupported NVENC pixel format `{other}`"
+            )));
+        }
+    };
+    let scaling = scale_filter(profile, src_width, src_height);
+    let filter = if profile.decode.is_nvidia() {
+        scaling.map_or_else(
+            || format!("scale_cuda=format={pixel_format}"),
+            |scale| format!("{scale}:format={pixel_format}"),
+        )
+    } else {
+        let upload = format!("format={pixel_format},hwupload_cuda=device=0");
+        scaling.map_or(upload.clone(), |scale| {
+            format!("{upload},{scale}:format={pixel_format}")
+        })
+    };
+    Ok(vec![OsString::from("-vf"), OsString::from(filter)])
+}
+
+/// True when the source exceeds either dimension cap the profile sets. A missing
+/// cap is unbounded, so a single-dimension cap is honored independently — matching
+/// `scale_args` and the planner.
+fn exceeds_dimension_caps(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+) -> bool {
+    src_width > profile.max_width.unwrap_or(u32::MAX)
+        || src_height > profile.max_height.unwrap_or(u32::MAX)
+}
+
+fn videotoolbox_filter_args(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+) -> Result<Vec<OsString>, FfmpegError> {
+    if profile.decode.is_video_toolbox() {
+        let Some((width, height)) = downscale_dimensions(profile, src_width, src_height) else {
+            return Ok(Vec::new());
+        };
+        return Ok(vec![
+            OsString::from("-vf"),
+            OsString::from(format!("scale_vt=w={width}:h={height}")),
+        ]);
+    }
+    let format = match profile.pixel_format.as_deref() {
+        Some("yuv420p") => "nv12",
+        Some("yuv420p10le") => "p010le",
+        Some(other) => {
+            return Err(FfmpegError::OutputFactsMismatch(format!(
+                "unsupported VideoToolbox pixel format `{other}`"
+            )));
+        }
+        None => {
+            return Err(FfmpegError::OutputFactsMismatch(
+                "VideoToolbox profile omitted pixel format".to_owned(),
+            ));
+        }
+    };
+    let filter = software_scale_filter(profile, src_width, src_height).map_or_else(
+        || format!("format={format}"),
+        |scale| format!("{scale},format={format}"),
+    );
+    Ok(vec![OsString::from("-vf"), OsString::from(filter)])
+}
+
+fn downscale_dimensions(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+) -> Option<(u32, u32)> {
+    let cap_width = profile.max_width.unwrap_or(u32::MAX);
+    let cap_height = profile.max_height.unwrap_or(u32::MAX);
+    if src_width <= cap_width && src_height <= cap_height {
+        return None;
+    }
+    let width_limited = u64::from(cap_width) * u64::from(src_height)
+        <= u64::from(cap_height) * u64::from(src_width);
+    let (width, height) = if width_limited {
+        let height = u64::from(src_height) * u64::from(cap_width) / u64::from(src_width);
+        (cap_width, u32::try_from(height).unwrap_or(cap_height))
+    } else {
+        let width = u64::from(src_width) * u64::from(cap_height) / u64::from(src_height);
+        (u32::try_from(width).unwrap_or(cap_width), cap_height)
+    };
+    Some((even_dimension(width), even_dimension(height)))
+}
+
+fn even_dimension(value: u32) -> u32 {
+    (value & !1).max(2)
+}
+
+fn scale_filter(
+    profile: &TranscodeVideoProfile,
+    src_width: u32,
+    src_height: u32,
+) -> Option<String> {
+    let cap_width = profile.max_width.unwrap_or(u32::MAX);
+    let cap_height = profile.max_height.unwrap_or(u32::MAX);
+    if !exceeds_dimension_caps(profile, src_width, src_height) {
+        return None;
+    }
+    Some(format!(
+        "scale_cuda=w='min({cap_width},iw)':h='min({cap_height},ih)':\
+         force_original_aspect_ratio=decrease"
+    ))
+}
+
+#[cfg(test)]
+#[path = "video_test.rs"]
+mod tests;

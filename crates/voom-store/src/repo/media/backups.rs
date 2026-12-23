@@ -8,8 +8,10 @@
 //! existing copy instead of writing a duplicate. Shape and rationale:
 //! `docs/adr/0025-backup-worker-and-backup-before-mutation-gate.md`.
 
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{BackupId, FileVersionId, JobId, TicketId, VoomError};
 
@@ -93,8 +95,10 @@ pub struct SqliteBackupRepo {
 
 impl SqliteBackupRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -107,7 +111,7 @@ const BACKUP_COLS: &str = "id, source_file_version_id, job_id, ticket_id, provid
 impl SqliteBackupRepo {
     pub async fn insert_pending_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewBackup,
         now: OffsetDateTime,
     ) -> Result<Backup, VoomError> {
@@ -138,7 +142,7 @@ impl SqliteBackupRepo {
         .bind(&input.destination_path)
         .bind(&started)
         .bind(&started)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("backups insert_pending", e))?;
         Ok(Backup {
@@ -168,7 +172,8 @@ impl SqliteBackupRepo {
         input: NewBackup,
         now: OffsetDateTime,
     ) -> Result<Backup, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "backups: insert_pending").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "backups: insert_pending").await?;
         let out = self.insert_pending_in_tx(&mut tx, input, now).await?;
         commit(tx).await?;
         Ok(out)
@@ -176,7 +181,7 @@ impl SqliteBackupRepo {
 
     pub async fn mark_verified_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: BackupId,
         size_bytes: u64,
         checksum: &str,
@@ -198,7 +203,7 @@ impl SqliteBackupRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("backups mark_verified", e))?;
         if res.rows_affected() == 0 {
@@ -216,7 +221,8 @@ impl SqliteBackupRepo {
         checksum: &str,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_write_first(&self.pool, "backups: mark_verified").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "backups: mark_verified").await?;
         self.mark_verified_in_tx(&mut tx, id, size_bytes, checksum, now)
             .await?;
         commit(tx).await
@@ -224,7 +230,7 @@ impl SqliteBackupRepo {
 
     pub async fn mark_failed_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: BackupId,
         detail: &BackupFailureDetail,
         now: OffsetDateTime,
@@ -244,7 +250,7 @@ impl SqliteBackupRepo {
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("backups mark_failed", e))?;
         if res.rows_affected() == 0 {
@@ -261,7 +267,8 @@ impl SqliteBackupRepo {
         detail: &BackupFailureDetail,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_write_first(&self.pool, "backups: mark_failed").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "backups: mark_failed").await?;
         self.mark_failed_in_tx(&mut tx, id, detail, now).await?;
         commit(tx).await
     }
@@ -400,7 +407,7 @@ impl SqliteBackupRepo {
     }
 }
 
-async fn commit(tx: Transaction<'_, Sqlite>) -> Result<(), VoomError> {
+async fn commit(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))

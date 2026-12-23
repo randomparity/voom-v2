@@ -2,7 +2,6 @@
 
 use secrecy::SecretString;
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     ArtifactAccessMode, ErrorCode, FailureClass, LeaseId, NodeId, NodeIncarnationEndReason,
@@ -11,6 +10,7 @@ use voom_core::{
 };
 use voom_events::payload::ScanSessionLifecyclePayload;
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::scan::sessions::ScanSession;
 
@@ -40,6 +40,8 @@ pub(crate) use recover::{validate_remote_node_freshness, validate_remote_node_li
 #[derive(Debug, Clone)]
 pub struct RemoteActivateInput {
     pub storage_roots: Vec<RemoteStorageRootProof>,
+    /// How many leases the node may hold at once, across all its workers.
+    pub max_parallel_jobs: u32,
     pub node_id: NodeId,
     pub token: SecretString,
     pub idempotency_key: String,
@@ -377,13 +379,13 @@ pub struct RemoteRecoverReport {
 
 async fn append_scan_stale_events_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     sessions: &[ScanSession],
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
     for session in sessions {
         append_event(
-            &control_plane.events,
+            &control_plane.events(),
             tx,
             SubjectType::ScanSession,
             Some(session.id.0),
@@ -409,7 +411,7 @@ impl ControlPlane {
     /// replays return a deterministic error instead of re-failing decode.
     pub(crate) async fn finish_replay_in_tx<T, F>(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         slot: ReplaySlot,
         replay: RemoteMutationReplay,
         decode: F,
@@ -440,7 +442,7 @@ impl ControlPlane {
                         error = %err,
                         "idempotency replay result is unreadable; repointing row to a terminal error"
                     );
-                    self.remote_idempotency
+                    self.remote_idempotency()
                         .repoint_completed_replay_in_tx(
                             &mut tx,
                             slot.node_id,

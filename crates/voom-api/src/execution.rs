@@ -55,8 +55,15 @@ struct NodeHeartbeatRequest {
 struct ActivateRequest {
     #[serde(default)]
     storage_roots: Vec<RemoteStorageRootProof>,
+    /// Omitted by agents that predate the setting or leave it at one job.
+    #[serde(default = "one_job")]
+    max_parallel_jobs: u32,
     incarnation_id: NodeIncarnationId,
     workers: Vec<RemoteWorkerDeclaration>,
+}
+
+const fn one_job() -> u32 {
+    1
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -159,6 +166,7 @@ async fn activate(
     match control_plane
         .remote_activate(RemoteActivateInput {
             storage_roots: request.storage_roots,
+            max_parallel_jobs: request.max_parallel_jobs,
             node_id: NodeId(node_id),
             token,
             idempotency_key,

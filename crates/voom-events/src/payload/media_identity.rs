@@ -74,29 +74,11 @@ pub struct FileVersionCreatedPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileLocationRecordedPayload {
-    pub file_location_id: FileLocationId,
-    pub file_version_id: FileVersionId,
-    pub kind: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FileLocationRootedRecordedPayload {
     pub file_location_id: FileLocationId,
     pub file_version_id: FileVersionId,
     pub storage_root_id: StorageRootId,
     pub provider_relative_locator: ProviderRelativeLocator,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileLocationAliasedPayload {
-    pub file_location_id: FileLocationId,
-    pub file_version_id: FileVersionId,
-    pub kind: String,
-    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,18 +97,6 @@ pub struct FileLocationRetiredByMovePayload {
     pub file_version_id: FileVersionId,
     #[serde(with = "time::serde::iso8601")]
     pub retired_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileLocationRecordedByMovePayload {
-    pub retired_file_location_id: FileLocationId,
-    pub new_file_location_id: FileLocationId,
-    pub file_version_id: FileVersionId,
-    pub kind: String,
-    pub value: String,
-    #[serde(with = "time::serde::iso8601")]
-    pub observed_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

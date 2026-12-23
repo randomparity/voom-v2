@@ -1,5 +1,8 @@
 # Change-time and seeded-random candidates (#798)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-10-29 under the frozen [protocol](../../media-evidence-protocol.md), as
 operator-directed additions to stage 3 made **after** the protocol froze and after #796's
 results were known. No protocol number changed, and no threshold comparison is claimed. The
@@ -32,7 +35,7 @@ an `rnd64` miss is a **constructed miss with seed knowledge**. In corpus runs ea
 one secret seed per cell, held across that cell's repetitions so stability compares like with
 like.
 
-`scripts/media-evidence-reuse.py` adds two measurements:
+`scripts/media-evidence-reuse.py` added two measurements:
 
 - `probability`: 1000 trials per candidate on 8 MiB and 64 MiB tmpfs fixtures. Each trial
   flips one uniformly chosen interior byte with the mtime restored, then checks under a fresh
@@ -55,7 +58,9 @@ otherwise leave ctime unchanged) and makes reuse records hash their own script; 
 capture's exactly. The corpus `run` path did not change, so the corpus records were not
 re-captured; they carry the fingerprint script hash at `db8b90bd`.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-baseline.py manifest <local-root> \
   --label local-corpus --output <private-dir>/local-manifest.json
 python3 scripts/media-evidence-baseline.py manifest <network-root> \
@@ -83,7 +88,7 @@ python3 scripts/media-evidence-reuse.py ctime-probe \
 
 Fresh listings matched #788's manifests file for file (34 local, 121 network), so ids
 compare. The network subset is #788's three files, 24.7 GB.
-`just media-evidence-reuse-selftest` validates every record here.
+The removed `media-evidence-reuse` selftest validated every record here.
 
 ## Mutation oracle (constructed cases)
 
@@ -257,7 +262,9 @@ above describe. The client mounts it SMB 3.0 with `nounix,mapposix` and a 1 s at
 The probe removed its own directory and the run removed the parent directory it had created; a
 listing afterwards showed no residue.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 python3 scripts/media-evidence-fingerprint.py oracle --candidates meta,meta-ctime \
   --tick-wait 0.02 --scratch-parent <ext4-mount> \
   --output docs/media-evidence-baseline/reuse/2026-11-17-reuse-oracle-ext4.json

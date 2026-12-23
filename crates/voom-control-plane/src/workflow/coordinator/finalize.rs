@@ -20,9 +20,7 @@ use voom_store::repo::execution::workflow_summaries::{
 use voom_store::repo::media::artifacts::{
     ArtifactCommitState, ArtifactVerificationStatus, CommittedTicketEvidence,
 };
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::MediaSnapshot;
 use voom_worker_protocol::{MediaDispatch, decode_media_dispatch};
 
 use crate::ControlPlane;
@@ -437,7 +435,7 @@ pub(super) fn phase_ordinal(index: usize) -> Result<u32, VoomError> {
     u32::try_from(index).map_err(|e| VoomError::Internal(format!("phase ordinal overflow: {e}")))
 }
 
-fn phase_workflow_scope(job_id: JobId, phase_ordinal: u32) -> (String, String) {
+pub(super) fn phase_workflow_scope(job_id: JobId, phase_ordinal: u32) -> (String, String) {
     (
         format!("workflow-{}-phase-{phase_ordinal}", job_id.0),
         format!("workflow-{}-file-*-phase-{phase_ordinal}", job_id.0),
@@ -485,7 +483,7 @@ async fn validate_carried_ticket_scope(
             )
         })?;
     let durable_branch = control_plane
-        .workflow_progress
+        .workflow_progress()
         .branch_for_input_ordinal(ticket_job_id, input_ordinal)
         .await?;
     if durable_branch.as_deref() != Some(row.branch_id.as_str()) {
@@ -520,7 +518,7 @@ impl ControlPlane {
         let now = self.clock().now();
         self.succeed_job(job_id, now).await?;
         let summary = self
-            .workflow_summaries
+            .workflow_summaries()
             .insert_summary(job_grain_summary(job_id, last_run), now)
             .await?;
         Ok(CoordinatorOutcome {
@@ -532,13 +530,13 @@ impl ControlPlane {
     }
 
     /// Scoped live local-path chain-tip file locations, paired with their owning
-    /// asset. The caller filters to those under a working dir after canonicalizing
-    /// both sides so symlinked staging roots still match.
+    /// asset. The caller keeps those still staged, judged by the canonical path and the
+    /// commit record.
     pub(super) async fn working_dir_artifacts(
         &self,
         location_ids: &[FileLocationId],
     ) -> Result<Vec<WorkingDirArtifact>, VoomError> {
-        self.identity
+        self.identity()
             .live_local_chain_tips(location_ids)
             .await
             .map(|locations| {
@@ -741,7 +739,7 @@ impl ControlPlane {
         produced: Option<ProducedRefs>,
     ) -> Result<FilePhaseSummary, VoomError> {
         let produced = produced.unwrap_or_default();
-        self.workflow_progress
+        self.workflow_progress()
             .upsert_file_phase_summary_and_advance(
                 NewFilePhaseSummary {
                     job_id,
@@ -772,7 +770,7 @@ impl ControlPlane {
         }
         let mut results = Vec::new();
         for ticket_id in ticket_ids {
-            let Some(ticket) = self.tickets.get(*ticket_id).await? else {
+            let Some(ticket) = self.tickets().get(*ticket_id).await? else {
                 continue;
             };
             if ticket.state == TicketState::Succeeded
@@ -824,7 +822,7 @@ impl ControlPlane {
         for evidence in rows {
             let ticket_id = evidence.ticket_id;
             let Some(result) = CommittedResultFields::decode(ticket_id, &evidence.result)? else {
-                let ticket = self.tickets.get(ticket_id).await?.ok_or_else(|| {
+                let ticket = self.tickets().get(ticket_id).await?.ok_or_else(|| {
                     VoomError::database(format!("committed evidence ticket {ticket_id} is missing"))
                 })?;
                 if let Some(encoded) = ticket
@@ -876,7 +874,7 @@ impl ControlPlane {
         &self,
         ticket_ids: &[TicketId],
     ) -> Result<Vec<CommittedTicketEvidence>, VoomError> {
-        self.artifacts.committed_ticket_evidence(ticket_ids).await
+        self.artifacts().committed_ticket_evidence(ticket_ids).await
     }
 
     pub(super) async fn validated_committed_location_ids_for_rows(
@@ -953,7 +951,7 @@ impl ControlPlane {
     }
 
     async fn file_run_asset_id(&self, row: &FilePhaseSummary) -> Result<FileAssetId, VoomError> {
-        self.workflow_summaries
+        self.workflow_summaries()
             .file_run_asset_id(row.job_id, &row.branch_id)
             .await?
             .ok_or_else(|| {
@@ -979,7 +977,7 @@ impl ControlPlane {
                     "file version lineage contains a cycle at {tip_id}"
                 )));
             }
-            let Some(version) = self.identity.get_file_version(tip_id).await? else {
+            let Some(version) = self.identity().get_file_version(tip_id).await? else {
                 return Ok(false);
             };
             let Some(parent_id) = version.produced_from_version_id else {
@@ -1020,7 +1018,7 @@ impl ControlPlane {
             VoomError::Internal("validated same-lineage commit lost its snapshot id".to_owned())
         })?;
         let snapshot = self
-            .identity
+            .identity()
             .get_media_snapshot(snapshot_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("media_snapshot {snapshot_id}")))?;
@@ -1051,7 +1049,7 @@ impl ControlPlane {
             "finalize: require_selected_version_still_active",
         )
         .await?;
-        self.identity
+        self.identity()
             .require_active_file_versions_in_tx(&mut tx, &[(file.asset_id, file.version_id)])
             .await?;
         crate::cases::commit_tx(tx).await
@@ -1070,7 +1068,7 @@ impl ControlPlane {
             file_workflow_pattern: &workflow_pattern,
         };
         let ticket_ids = self
-            .tickets
+            .tickets()
             .succeeded_ticket_ids_for_workflow_phase_file_and_operation(
                 &scope,
                 file.version_id,
@@ -1097,7 +1095,7 @@ impl ControlPlane {
             )));
         }
         let evidence = self
-            .artifacts
+            .artifacts()
             .verified_ticket_evidence(
                 ticket_id,
                 result.artifact_verification_id,
@@ -1160,30 +1158,13 @@ impl ControlPlane {
         phase_ordinal: u32,
     ) -> Result<Vec<TicketId>, VoomError> {
         let (workflow_id, workflow_pattern) = phase_workflow_scope(job_id, phase_ordinal);
-        self.tickets
+        self.tickets()
             .ticket_ids_for_workflow_phase(&WorkflowPhaseScope {
                 job_id,
                 exact_workflow_id: &workflow_id,
                 file_workflow_pattern: &workflow_pattern,
             })
             .await
-    }
-
-    /// Ticket ids whose invocation and payload `node_id` match a phase node.
-    pub(super) async fn ticket_ids_for_phase_node(
-        &self,
-        job_id: JobId,
-        phase_ordinal: u32,
-        workflow_node_id: &str,
-        file_version_id: FileVersionId,
-    ) -> Result<Vec<TicketId>, VoomError> {
-        self.ticket_ids_for_phase_scope(
-            job_id,
-            phase_ordinal,
-            workflow_node_id,
-            Some(file_version_id),
-        )
-        .await
     }
 
     async fn ticket_ids_for_phase_file(
@@ -1193,34 +1174,13 @@ impl ControlPlane {
         file_version_id: FileVersionId,
     ) -> Result<Vec<TicketId>, VoomError> {
         let (workflow_id, workflow_pattern) = phase_workflow_scope(job_id, phase_ordinal);
-        self.tickets
+        self.tickets()
             .ticket_ids_for_workflow_phase_file(
                 &WorkflowPhaseScope {
                     job_id,
                     exact_workflow_id: &workflow_id,
                     file_workflow_pattern: &workflow_pattern,
                 },
-                file_version_id,
-            )
-            .await
-    }
-
-    pub(super) async fn ticket_ids_for_phase_scope(
-        &self,
-        job_id: JobId,
-        phase_ordinal: u32,
-        workflow_node_id: &str,
-        file_version_id: Option<FileVersionId>,
-    ) -> Result<Vec<TicketId>, VoomError> {
-        let (workflow_id, workflow_pattern) = phase_workflow_scope(job_id, phase_ordinal);
-        self.tickets
-            .ticket_ids_for_workflow_phase_scope(
-                &WorkflowPhaseScope {
-                    job_id,
-                    exact_workflow_id: &workflow_id,
-                    file_workflow_pattern: &workflow_pattern,
-                },
-                workflow_node_id,
                 file_version_id,
             )
             .await
@@ -1236,7 +1196,7 @@ impl ControlPlane {
         let now = self.clock().now();
         self.succeed_job(job_id, now).await?;
         let summary = self
-            .workflow_summaries
+            .workflow_summaries()
             .insert_summary(zero_phase_summary(job_id), now)
             .await?;
         Ok(CoordinatorOutcome {

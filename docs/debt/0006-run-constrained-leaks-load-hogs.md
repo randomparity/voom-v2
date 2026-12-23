@@ -2,8 +2,7 @@
 
 ## Status
 
-Open
-review-by: 2026-11-27
+> **Resolved by issue #1010: `run-constrained.sh` now runs the command without `exec` when `--load` is active and reaps its loops on normal, failing, and INT/TERM/HUP/QUIT exits (SIGKILL of the wrapper still orphans them); `run-constrained-selftest.sh` asserts it** (2026-12-07)
 
 ## Concern
 
@@ -45,7 +44,7 @@ The fix is also not a one-liner. Dropping `exec` would keep the shell alive to
 run the trap, but it changes the process tree the scope wraps and the exit-status
 path that `systemd-run --scope` currently propagates directly, both of which the
 acceptance protocol in
-`docs/workflow/plans/2026-08-27-cancelled-begin-immediate-lock-leak.md` depends
+[2026-08-27-cancelled-begin-immediate-lock-leak.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-08-27-cancelled-begin-immediate-lock-leak.md) depends
 on. Whatever replaces it needs a selftest case that exercises `--load`, which
 `--print-plan` currently short-circuits.
 

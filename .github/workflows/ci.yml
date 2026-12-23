@@ -31,7 +31,7 @@ jobs:
         with:
           just-version: '1.58.0'
       - name: Install ast-grep
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2.90.3
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814  # v2.90.14
         with:
           tool: ast-grep
       - name: Install workflow analyzers
@@ -61,7 +61,13 @@ jobs:
           just-version: '1.58.0'
 
       - name: Install cargo-deny + cargo-audit
+        if: runner.os == 'Linux'
         run: cargo install --locked cargo-deny cargo-audit
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814  # v2.90.14
+        with:
+          tool: cargo-nextest@0.9.152
 
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
@@ -73,8 +79,40 @@ jobs:
         if: runner.os == 'macOS'
         run: brew list ffmpeg mkvtoolnix >/dev/null 2>&1 || brew install ffmpeg mkvtoolnix
 
+      # OS-independent results; running them on macOS too only adds macOS queue time.
+      - name: Portable checks
+        if: runner.os == 'Linux'
+        run: just portable-checks
+
       - name: Platform checks
         run: just platform-checks
+
+  # The minimum-parallelism end of the range the test job's nextest run covers;
+  # each end has caught races the other missed (see `just test-serial`).
+  serial-tests:
+    name: serial tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
+        with:
+          just-version: '1.58.0'
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg mkvtoolnix
+
+      - name: Serial tests
+        run: just test-serial
 
   coverage:
     name: coverage
@@ -91,10 +129,15 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2.90.3
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
         with:
-          tool: cargo-llvm-cov
+          just-version: '1.58.0'
+
+      - name: Install cargo-llvm-cov + cargo-nextest
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814  # v2.90.14
+        with:
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152
 
       - name: Install ffmpeg
         run: |
@@ -102,14 +145,14 @@ jobs:
           sudo apt-get install -y ffmpeg mkvtoolnix
 
       - name: Generate lcov
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info -- --test-threads=1
+        run: just coverage
 
       - name: SonarCloud scan
         # Dependabot PRs cannot read repository secrets; keep lcov generation but skip upload.
         if: >-
           github.event_name != 'pull_request' ||
           github.event.pull_request.user.login != 'dependabot[bot]'
-        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4  # v8.5.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16  # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
@@ -138,32 +181,59 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg mkvtoolnix
       - name: Provision acceptance Python
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: '3.13'
           activate-environment: true
           no-project: true
       - name: Verify acceptance Python
         run: python3 -c 'import sys; assert sys.version_info >= (3, 13), sys.version'
+      # Trust boundary: a built-image hit skips the source digest and signature checks
+      # below. Only push-to-main runs save this entry (after every check passed on a
+      # fresh build); PR runs restore only, and a miss takes the verified build path.
+      - name: Restore built PCM image
+        id: pcm-image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pcm-image
+          key: pcm-image-${{ hashFiles('containers/ffmpeg/Dockerfile', 'containers/ffmpeg/pcm-wavex.patch', 'containers/ffmpeg/source-sha256', 'containers/ffmpeg/.dockerignore', 'containers/ffmpeg/build.sh') }}
+      # A hit that fails to load falls back to the verified build below; main cannot
+      # re-save an existing key, so a persistent load failure needs a key bump.
+      - name: Load built PCM image
+        id: pcm-load
+        if: steps.pcm-image.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: |
+          fail() { echo "::warning::$1; building instead (bump the pcm-image cache key)"; exit 1; }
+          image=$(cat "$RUNNER_TEMP/pcm-image/image-id") || fail "Cached image id unreadable"
+          [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Malformed cached image id"
+          docker load --input "$RUNNER_TEMP/pcm-image/image.tar" || fail "docker load failed"
+          docker image inspect "$image" >/dev/null || fail "Cached image $image did not load"
+          printf 'PCM_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
       # The cache and every mirror are untrusted transport: container-sources keeps only
       # files matching source-sha256, and the builder re-verifies digests and signature.
       - name: Restore pinned FFmpeg sources
+        if: steps.pcm-load.outcome != 'success'
         id: ffmpeg-sources
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/ffmpeg-sources
           key: ffmpeg-sources-${{ hashFiles('containers/ffmpeg/source-sha256') }}
       - name: Fetch or verify pinned FFmpeg sources
+        if: steps.pcm-load.outcome != 'success'
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg-sources"
           just container-sources "$RUNNER_TEMP/ffmpeg-sources"
       - name: Save pinned FFmpeg sources
-        if: steps.ffmpeg-sources.outputs.cache-hit != 'true'
+        if: >-
+          steps.pcm-load.outcome != 'success' &&
+          steps.ffmpeg-sources.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/ffmpeg-sources
           key: ffmpeg-sources-${{ hashFiles('containers/ffmpeg/source-sha256') }}
       - name: Build pinned native image
+        if: steps.pcm-load.outcome != 'success'
         run: |
           image=$(just container-build docker "$RUNNER_TEMP/ffmpeg-sources")
           printf 'PCM_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
@@ -177,3 +247,15 @@ jobs:
         run: just copied-audio-check docker "$PCM_IMAGE"
       - name: Exercise required generated audio owner CLI acceptance
         run: just audio-acceptance docker "$PCM_IMAGE"
+      - name: Export built PCM image
+        if: github.event_name == 'push' && steps.pcm-image.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pcm-image"
+          docker save --output "$RUNNER_TEMP/pcm-image/image.tar" "$PCM_IMAGE"
+          printf '%s\n' "$PCM_IMAGE" > "$RUNNER_TEMP/pcm-image/image-id"
+      - name: Save built PCM image
+        if: github.event_name == 'push' && steps.pcm-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pcm-image
+          key: pcm-image-${{ hashFiles('containers/ffmpeg/Dockerfile', 'containers/ffmpeg/pcm-wavex.patch', 'containers/ffmpeg/source-sha256', 'containers/ffmpeg/.dockerignore', 'containers/ffmpeg/build.sh') }}

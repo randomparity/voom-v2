@@ -4,19 +4,23 @@
 //! forms (`_in_tx` primitive + bare wrapper); event emission belongs
 //! at the `ControlPlane` layer (`crates/voom-control-plane/src/cases/use_leases.rs`).
 //!
-//! `acquire_in_tx` rejects scopes covered by in-flight commit intents by
-//! consulting the commit-safety-gate pending-lock helper inside the same
-//! transaction as the lease insert. Reanchor-on-move deliberately does not
-//! consult that lock; it preserves existing lease scope as file locations move.
+//! `acquire_in_tx` rejects blocking scopes pinned by a non-terminal artifact
+//! commit intent (ADR 0074) by consulting the artifact-intent lock inside the
+//! same transaction as the lease insert. Reanchor-on-move deliberately does
+//! not consult that lock; it preserves existing lease scope as file locations
+//! move.
 
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
 use voom_core::{BundleId, FileAssetId, FileLocationId, FileVersionId, UseLeaseId, VoomError};
 
 use super::Repository;
 use super::artifact_commit_intents::consult_artifact_intent_lock_in_tx;
-use super::commit_safety_gate::consult_pending_commit_lock_in_tx;
-use super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
+use super::common::{
+    checked_expiry, i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64,
+};
 use crate::tx::{begin_read_then_write, begin_write_first};
 
 // ============================================================================
@@ -261,8 +265,10 @@ pub struct SqliteUseLeaseRepo {
 
 impl SqliteUseLeaseRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -270,7 +276,7 @@ impl Repository for SqliteUseLeaseRepo {}
 
 // ----- shared helpers -------------------------------------------------------
 
-async fn commit_tx(tx: sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), VoomError> {
+async fn commit_tx(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit", e))
@@ -280,17 +286,14 @@ async fn commit_tx(tx: sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), VoomEr
 /// one tiny existence probe (`SELECT 1 FROM asset_use_leases WHERE id = ?`)
 /// to pick between `NotFound` and `Conflict(already terminal)`. Only
 /// the error path pays this round-trip — the happy path stays single-RT.
-async fn diagnose_use_lease_miss(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    lease_id: UseLeaseId,
-) -> VoomError {
+async fn diagnose_use_lease_miss(tx: &mut StoreTx<'_>, lease_id: UseLeaseId) -> VoomError {
     let lease_id_i64 = match i64_from_u64(lease_id.0, "asset_use_leases.id") {
         Ok(lease_id) => lease_id,
         Err(error) => return error,
     };
     match sqlx::query_scalar::<_, i64>("SELECT 1 FROM asset_use_leases WHERE id = ?")
         .bind(lease_id_i64)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
     {
         Ok(Some(_)) => VoomError::Conflict(format!("use_lease {lease_id} already terminal")),
@@ -466,7 +469,7 @@ fn scope_bind_columns(scope: LeaseScope) -> Result<ScopeBindColumns, VoomError> 
 /// alone is liveness, so the bundle arm maps `Some(_)` to
 /// `Some(None)` to keep the outer match exhaustive.
 async fn probe_scope_liveness(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     scope: LeaseScope,
 ) -> Result<Option<Option<String>>, VoomError> {
     let err = |e: sqlx::Error| VoomError::database_context("use_lease acquire liveness check", e);
@@ -481,7 +484,7 @@ async fn probe_scope_liveness(
         LeaseScope::Bundle(_) => {
             return sqlx::query_scalar::<_, i64>("SELECT 1 FROM asset_bundles WHERE id = ?")
                 .bind(id_arg)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.raw_conn())
                 .await
                 .map_err(err)
                 .map(|opt| opt.map(|_| None));
@@ -489,7 +492,7 @@ async fn probe_scope_liveness(
     };
     sqlx::query_scalar::<_, Option<String>>(sql)
         .bind(id_arg)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(err)
 }
@@ -566,7 +569,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn acquire_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewUseLease,
     ) -> Result<UseLease, VoomError> {
         validate_acquire_input(&input)?;
@@ -590,25 +593,6 @@ impl SqliteUseLeaseRepo {
             }
         }
 
-        // Pending-commit lock (sprint-1 design §9.2, M3 Phase 2 commit 5):
-        // reject if any in-flight `commit_intents` row (state IN
-        // ('pending','authorized')) covers `input.scope`. Helper lives in
-        // `commit_safety_gate` as the single source of truth so the
-        // `AliasAttached` retrofit and the gate itself read against the
-        // same column-driven query (M3 sequencing doc §5.1).
-        if let Some((commit_id, offending_scope)) =
-            consult_pending_commit_lock_in_tx(tx, &input.scope).await?
-        {
-            return Err(VoomError::Conflict(format!(
-                "use_lease scope {} {} blocked by in-flight commit {} on offending scope {} {}",
-                input.scope.type_str(),
-                input.scope.id_u64(),
-                commit_id,
-                offending_scope.type_str(),
-                offending_scope.id_u64(),
-            )));
-        }
-
         // Fenced artifact commit intents (ADR 0074): refuse blocking
         // use leases while a non-terminal intent pins the requested
         // scope — the fence stays blocking through recovery.
@@ -625,7 +609,8 @@ impl SqliteUseLeaseRepo {
     }
 
     pub async fn acquire(&self, input: NewUseLease) -> Result<UseLease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "use_leases: acquire").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "use_leases: acquire").await?;
         let out = self.acquire_in_tx(&mut tx, input).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -633,7 +618,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn heartbeat_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
@@ -650,7 +635,7 @@ impl SqliteUseLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases heartbeat read", e))?
         .ok_or_else(|| VoomError::NotFound(format!("use_lease {lease_id} not found")))?;
@@ -679,7 +664,7 @@ impl SqliteUseLeaseRepo {
         })?;
         let anchor = existing.last_heartbeat_at.unwrap_or(existing.acquired_at);
         let ttl = original_expires - anchor;
-        let new_expires = now + ttl;
+        let new_expires = checked_expiry(now, ttl, "use-lease heartbeat")?;
 
         let new_expires_iso = iso8601(new_expires)?;
         let now_iso = iso8601(now)?;
@@ -699,7 +684,7 @@ impl SqliteUseLeaseRepo {
             existing.epoch,
             concat!(module_path!(), ": ", stringify!(existing.epoch)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases heartbeat update", e))?;
         if res.rows_affected() == 0 {
@@ -721,7 +706,8 @@ impl SqliteUseLeaseRepo {
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "use_leases: heartbeat").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "use_leases: heartbeat").await?;
         let out = self.heartbeat_in_tx(&mut tx, lease_id, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -729,7 +715,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn release_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: UseLeaseId,
         reason: UseLeaseReleaseReason,
         now: OffsetDateTime,
@@ -758,7 +744,7 @@ impl SqliteUseLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases release", e))?;
         match row.as_ref().map(row_to_use_lease).transpose()? {
@@ -773,7 +759,7 @@ impl SqliteUseLeaseRepo {
         reason: UseLeaseReleaseReason,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: release").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "use_leases: release").await?;
         let out = self.release_in_tx(&mut tx, lease_id, reason, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -781,7 +767,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn force_release_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
@@ -797,7 +783,7 @@ impl SqliteUseLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases force_release", e))?;
         match row.as_ref().map(row_to_use_lease).transpose()? {
@@ -811,7 +797,8 @@ impl SqliteUseLeaseRepo {
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: force_release").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "use_leases: force_release").await?;
         let out = self.force_release_in_tx(&mut tx, lease_id, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -819,7 +806,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn expire_due_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         now: OffsetDateTime,
     ) -> Result<ExpireReport, VoomError> {
         let now_iso = iso8601(now)?;
@@ -843,7 +830,7 @@ impl SqliteUseLeaseRepo {
         .bind(&now_iso)
         .bind(&now_iso)
         .bind(USE_LEASE_BATCH_LIMIT)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases expire update", e))?;
         let expired: Vec<UseLeaseId> = rows
@@ -862,7 +849,8 @@ impl SqliteUseLeaseRepo {
     }
 
     pub async fn expire_due(&self, now: OffsetDateTime) -> Result<ExpireReport, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: expire_due").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "use_leases: expire_due").await?;
         let out = self.expire_due_in_tx(&mut tx, now).await?;
         commit_tx(tx).await?;
         Ok(out)
@@ -870,7 +858,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn recover_stale_issuer_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
@@ -890,7 +878,7 @@ impl SqliteUseLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases recover update", e))?;
         if let Some(lease) = row.as_ref().map(row_to_use_lease).transpose()? {
@@ -903,7 +891,7 @@ impl SqliteUseLeaseRepo {
                     lease_id.0,
                     concat!(module_path!(), ": ", stringify!(lease_id.0)),
                 )?)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.raw_conn())
                 .await
                 .map_err(|e| VoomError::database_context("asset_use_leases recover probe", e))?;
         let Some(probe) = probe else {
@@ -939,7 +927,11 @@ impl SqliteUseLeaseRepo {
         lease_id: UseLeaseId,
         now: OffsetDateTime,
     ) -> Result<UseLease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: recover_stale_issuer").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "use_leases: recover_stale_issuer",
+        )
+        .await?;
         let out = self
             .recover_stale_issuer_in_tx(&mut tx, lease_id, now)
             .await?;
@@ -949,7 +941,7 @@ impl SqliteUseLeaseRepo {
 
     pub async fn reanchor_on_move_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         retired: FileLocationId,
         new: FileLocationId,
         _now: OffsetDateTime,
@@ -988,7 +980,7 @@ impl SqliteUseLeaseRepo {
             concat!(module_path!(), ": ", stringify!(retired.0)),
         )?)
         .bind(USE_LEASE_BATCH_LIMIT)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("asset_use_leases reanchor update", e))?;
         let reanchored: Vec<UseLeaseId> = rows
@@ -1012,7 +1004,8 @@ impl SqliteUseLeaseRepo {
         new: FileLocationId,
         now: OffsetDateTime,
     ) -> Result<ReanchorReport, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "use_leases: reanchor_on_move").await?;
+        let mut tx =
+            begin_write_first(&StorePool::wrap(&self.pool), "use_leases: reanchor_on_move").await?;
         let out = self
             .reanchor_on_move_in_tx(&mut tx, retired, new, now)
             .await?;
@@ -1039,16 +1032,17 @@ fn validate_acquire_input(input: &NewUseLease) -> Result<(), VoomError> {
 }
 
 async fn insert_use_lease_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: NewUseLease,
 ) -> Result<UseLease, VoomError> {
     let is_manual = matches!(input.kind, UseLeaseKind::ManualLock);
     let (sa, sb, sv, sl) = scope_bind_columns(input.scope)?;
     let acquired_iso = iso8601(input.acquired_at)?;
-    let expires_iso = input
+    let expires_at = input
         .ttl
-        .map(|ttl| iso8601(input.acquired_at + ttl))
+        .map(|ttl| checked_expiry(input.acquired_at, ttl, "use-lease acquire"))
         .transpose()?;
+    let expires_iso = expires_at.map(iso8601).transpose()?;
     let ttl_bound_int: i64 = i64::from(!is_manual);
     let res = sqlx::query(
         "INSERT INTO asset_use_leases ( \
@@ -1068,7 +1062,7 @@ async fn insert_use_lease_in_tx(
     .bind(ttl_bound_int)
     .bind(&acquired_iso)
     .bind(&expires_iso)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("asset_use_leases insert", e))?;
     Ok(UseLease {
@@ -1083,7 +1077,7 @@ async fn insert_use_lease_in_tx(
         blocking_mode: input.blocking_mode,
         ttl_bound: !is_manual,
         acquired_at: input.acquired_at,
-        expires_at: input.ttl.map(|ttl| input.acquired_at + ttl),
+        expires_at,
         last_heartbeat_at: None,
         release_reason: None,
         released_at: None,

@@ -3,9 +3,9 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{FileVersionId, MediaSnapshotId, ProviderRelativeLocator, VoomError};
+use voom_store::StoreTx;
 use voom_store::repo::execution::leases::Lease;
 use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::media::audio_extract_operations::{
@@ -17,13 +17,13 @@ use voom_store::repo::media::audio_synthesis_operations::{
     NewAudioSynthesisDispatchAttempt, NewAudioSynthesisOperation,
     SqliteAudioSynthesisOperationRepo,
 };
-use voom_store::repo::media::identity::{FileVersionRepo, MediaSnapshotRepo};
 use voom_worker_protocol::{MediaDispatch, MediaPlannedOutput, decode_media_dispatch};
 
 use crate::ControlPlane;
 use crate::audio::selection::{
     extract_selection_from_payload_and_snapshot, transcode_selection_from_payload_and_snapshot,
 };
+use crate::workflow::plan::binding::media_dispatch::job_independent_output_name;
 
 #[cfg(test)]
 #[path = "audio_test.rs"]
@@ -36,7 +36,7 @@ pub(crate) enum AudioAdmission {
 
 pub(crate) async fn admit_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     ticket: &Ticket,
     lease: &Lease,
     now: OffsetDateTime,
@@ -71,7 +71,7 @@ pub(crate) async fn admit_in_tx(
     let source_id = FileVersionId(super::required_id(rendered, "source_file_version_id")?);
     let snapshot_id = MediaSnapshotId(super::required_id(audio, "source_media_snapshot_id")?);
     let snapshot = cp
-        .identity
+        .identity()
         .get_media_snapshot_in_tx(tx, snapshot_id)
         .await?
         .ok_or_else(|| VoomError::database("audio admission source snapshot missing".to_owned()))?;
@@ -80,7 +80,7 @@ pub(crate) async fn admit_in_tx(
             "audio admission source snapshot/version disagree".to_owned(),
         ));
     }
-    let worker = cp.workers.require_live_in_tx(tx, lease.worker_id).await?;
+    let worker = cp.workers().require_live_in_tx(tx, lease.worker_id).await?;
     let epoch = u32::try_from(worker.epoch)
         .map_err(|error| VoomError::database_context("audio admission worker epoch", error))?;
     let admission = AdmissionInput {
@@ -144,7 +144,7 @@ enum AdmissionDecision {
 
 async fn admit_extraction_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &mut voom_worker_protocol::MediaExtractAudioDispatch,
@@ -227,7 +227,7 @@ async fn admit_extraction_in_tx(
 
 async fn admit_synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &mut voom_worker_protocol::MediaTranscodeAudioDispatch,
@@ -300,7 +300,7 @@ async fn admit_synthesis_in_tx(
         &claim,
         &NewAudioSynthesisDispatchAttempt {
             dispatch_lease_id: lease.id,
-            worker_id: worker.id.0,
+            worker_id: worker.id,
             worker_epoch: epoch,
             idempotency_key: dispatch_key(admission)?,
             attempt_directory: std::path::Path::new(root.provider_locator.as_str())
@@ -359,7 +359,7 @@ pub(super) enum AdmittedAudio {
 }
 
 pub(super) async fn guard_binding_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &super::RemoteMediaCompletionContext,
     verification: &voom_store::repo::media::artifacts::ArtifactVerification,
     now: OffsetDateTime,
@@ -418,7 +418,7 @@ pub(super) async fn guard_binding_in_tx(
             || record.operation.verification_id != Some(verification.id)
             || record.operation.artifact_handle_id != Some(verification.artifact_handle_id)
             || record.operation.artifact_location_id != Some(verification.artifact_location_id)
-            || attempt.staging_path != verification.path || attempt.worker_id != context.worker_id.0
+            || attempt.staging_path != verification.path || attempt.worker_id != context.worker_id
             || attempt.dispatch_lease_id != context.lease_id
             || attempt.status != voom_store::repo::media::audio_synthesis_operations::AudioSynthesisDispatchAttemptStatus::Terminal
             || record.operation.state != AudioSynthesisOperationState::Staged || claim.expires_at <= now {
@@ -659,7 +659,7 @@ pub(super) struct AudioStage {
 }
 
 pub(super) async fn bind_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admitted: &AdmittedAudio,
     raw: &Value,
     stages: &[AudioStage],
@@ -679,7 +679,7 @@ pub(super) async fn bind_in_tx(
 /// operation and attempt rows, rather than trusting completion-supplied paths.
 pub(super) async fn resolve_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     dispatch: &mut MediaDispatch,
     context: &super::RemoteMediaCompletionContext,
 ) -> Result<Option<AdmittedAudio>, VoomError> {
@@ -734,14 +734,12 @@ pub(super) async fn resolve_in_tx(
             Ok(Some(AdmittedAudio::Extraction(record, claim)))
         }
         MediaDispatch::TranscodeAudio(dispatch) if dispatch.settings.add_track => {
-            let (record, claim) =
+            let Some((record, claim)) =
                 SqliteAudioSynthesisOperationRepo::claimed_for_lease_in_tx(tx, context.lease_id)
                     .await?
-                    .ok_or_else(|| {
-                        VoomError::database(
-                            "synthesis completion has no admitted operation".to_owned(),
-                        )
-                    })?;
+            else {
+                return Err(unclaimed_synthesis_completion(tx, context.lease_id).await);
+            };
             let attempt = SqliteAudioSynthesisOperationRepo::get_dispatch_attempt_in_tx(
                 tx,
                 record.operation.id,
@@ -753,7 +751,7 @@ pub(super) async fn resolve_in_tx(
             })?;
             super::validate_dispatch_key(&attempt.idempotency_key, context)?;
             if record.operation.source_file_version_id != context.source_file_version_id
-                || attempt.worker_id != context.worker_id.0
+                || attempt.worker_id != context.worker_id
                 || attempt.dispatch_lease_id != context.lease_id
                 || claim.expires_at <= cp.clock().now()
             {
@@ -774,14 +772,32 @@ pub(super) async fn resolve_in_tx(
     }
 }
 
+/// The refusal for a synthesis completion whose lease claims no producer: a
+/// conflict when abandonment superseded its generation (#936), else corruption.
+async fn unclaimed_synthesis_completion(
+    tx: &mut StoreTx<'_>,
+    lease_id: voom_core::LeaseId,
+) -> VoomError {
+    match SqliteAudioSynthesisOperationRepo::lease_attempt_superseded_in_tx(tx, lease_id).await {
+        Ok(true) => VoomError::Conflict(
+            "synthesis completion's generation was abandoned; a retry admits a fresh generation"
+                .to_owned(),
+        ),
+        Ok(false) => {
+            VoomError::database("synthesis completion has no admitted operation".to_owned())
+        }
+        Err(error) => error,
+    }
+}
+
 pub(super) async fn rooted_path_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     root_id: voom_core::StorageRootId,
     path: &str,
 ) -> Result<ProviderRelativeLocator, VoomError> {
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(|| VoomError::database("admitted audio root missing".to_owned()))?;
@@ -796,7 +812,7 @@ pub(super) async fn rooted_path_in_tx(
 
 pub(super) async fn finish_synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     context: &super::RemoteMediaCompletionContext,
     commit: &voom_store::repo::media::artifacts::ArtifactCommitRecord,
     identity: &super::PublishedMediaIdentity,
@@ -823,7 +839,7 @@ pub(super) async fn finish_synthesis_in_tx(
         ));
     }
     let version = cp
-        .identity
+        .identity()
         .get_file_version_in_tx(tx, version_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis committed version missing".to_owned()))?;
@@ -914,7 +930,7 @@ pub(super) fn synthesis_reports(
 
 async fn plan_extraction_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &voom_worker_protocol::MediaExtractAudioDispatch,
@@ -941,7 +957,7 @@ async fn plan_extraction_in_tx(
     }
     let root_id = dispatch.outputs[0].output.storage_root_id;
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, root_id)
         .await?
         .ok_or_else(|| VoomError::database("extraction staging root missing".to_owned()))?;
@@ -1002,9 +1018,11 @@ fn extraction_descriptors(
                 "extraction descriptor/dispatch correlation failed".to_owned(),
             ));
         }
+        // The operation key hashes this path, so it must not name the job: a later
+        // job has to find the operation an earlier one started or committed.
         let target = ProviderRelativeLocator::new(format!(
             ".committed/audio/{}",
-            output.output.provider_relative_locator.as_str()
+            job_independent_output_name(&output.output.provider_relative_locator)
         ))?;
         descriptors.push(NewAudioExtractOutput {
             output_id: selected.output_id.clone(),
@@ -1026,7 +1044,7 @@ fn extraction_descriptors(
 
 async fn plan_synthesis_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     admission: &AdmissionInput<'_>,
     audio: &Value,
     dispatch: &voom_worker_protocol::MediaTranscodeAudioDispatch,
@@ -1047,7 +1065,7 @@ async fn plan_synthesis_in_tx(
     let key = format!("synthesize:{}:{operation_id}", source_id.0);
     let token = blake3::hash(key.as_bytes()).to_hex();
     let root = cp
-        .libraries
+        .libraries()
         .get_library_root_in_tx(tx, dispatch.output.storage_root_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis staging root missing".to_owned()))?;
@@ -1105,7 +1123,7 @@ async fn plan_synthesis_in_tx(
 }
 
 async fn bind_extraction_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     record: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationRecord,
     claim: &NewAudioExtractClaim,
     raw: &Value,
@@ -1181,7 +1199,7 @@ async fn bind_extraction_in_tx(
 }
 
 async fn bind_synthesis_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     record: &voom_store::repo::media::audio_synthesis_operations::AudioSynthesisOperationRecord,
     claim: &NewAudioSynthesisClaim,
     raw: &Value,

@@ -179,6 +179,191 @@ device_case 'non-block override is rejected' '' '' 2 '' --device /dev/missing
 MOCK_LOOKUP_FAIL=1 device_case 'failed parent probe is rejected' /dev/fixture-part '' 2 ''
 MOCK_SOURCE_FAIL=1 device_case 'failed source probe is rejected' /dev/fixture-disk '' 2 ''
 
+# --load must reap its busy loops on every exit path (docs/debt/0006). The
+# platform probes stay doubled, but taskset and systemd-run run the real
+# command so the loops genuinely spin; taskset records each pid it starts
+# (it execs, so the pid is the process the script tracks) and the case then
+# probes those exact pids rather than matching command lines host-wide, which
+# would trip over a concurrent run.
+cat > "$fixtures/load-environment" <<'MOCKS' || exit 1
+uname() { echo Linux; }
+stat() { echo cgroup2fs; }
+cat() { echo 'memory io'; }
+systemd-run() {
+	while [ "$1" != -- ]; do shift; done
+	shift
+	"$@"
+}
+taskset() {
+	shift 2
+	exec sh -c 'echo "$$ $*" >> "$MOCK_PIDS"; exec "$@"' sh "$@"
+}
+MOCKS
+
+# The script reaps its loops as soon as the command returns, and a loop only
+# records its pid once the scheduler runs it. A command that returns at once
+# would race that record, so the fast cases run through this wrapper: it waits
+# (bounded) for N loop records, then runs the real command. A loop that never
+# starts still fails the assertion that follows, just without the race.
+cat > "$fixtures/await-loops" <<'AWAIT' || exit 1
+#!/bin/sh
+want=$1
+shift
+tries=0
+while [ "$(grep -c -- 'while :' "$MOCK_PIDS")" -lt "$want" ] && [ "$tries" -lt 100 ]; do
+	sleep 0.1
+	tries=$((tries + 1))
+done
+exec "$@"
+AWAIT
+chmod +x "$fixtures/await-loops" || exit 1
+
+alive_hogs() {
+	local pid cmd count=0
+	while read -r pid cmd; do
+		case $cmd in
+		*'while :'*) kill -0 "$pid" 2>/dev/null && count=$((count + 1)) ;;
+		esac
+	done < "$fixtures/pids"
+	echo "$count"
+}
+
+recorded() { grep -c -- "$1" "$fixtures/pids"; }
+
+load_case() {
+	local label=$1 want_status=$2
+	shift 2
+	: > "$fixtures/pids" || exit 1
+	BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
+		bounded "$script" --cpus 0-1 --load 1 -- "$fixtures/await-loops" 2 "$@" >/dev/null 2>&1
+	local status=$?
+	[ "$status" -eq "$want_status" ] || fail "$label: expected exit $want_status, got $status"
+	[ "$(recorded 'while :')" -eq 2 ] || fail "$label: expected 2 competing loops to start"
+	[ "$(alive_hogs)" -eq 0 ] || fail "$label: competing loops survived the command"
+}
+
+load_case 'load loops are reaped after success' 0 true
+load_case 'load loops are reaped after failure' 7 sh -c 'exit 7'
+
+# In POSIX mode a second `wait` for a finished job fails with 127.
+printf '%s\n' ". $(printf %q "$fixtures/load-environment")" 'set -o posix' \
+	> "$fixtures/posix-environment" || exit 1
+: > "$fixtures/pids" || exit 1
+BASH_ENV="$fixtures/posix-environment" MOCK_PIDS="$fixtures/pids" \
+	bounded "$script" --cpus 0 --load 1 -- "$fixtures/await-loops" 1 sh -c 'exit 7' >/dev/null 2>&1
+status=$?
+[ "$status" -eq 7 ] || fail "POSIX mode: expected exit 7, got $status"
+
+# The command keeps its stdin when the script stays resident.
+: > "$fixtures/pids" || exit 1
+got=$(echo piped | BASH_ENV="$fixtures/load-environment" MOCK_PIDS="$fixtures/pids" \
+	bounded "$script" --cpus 0 --load 1 -- "$fixtures/await-loops" 1 cat 2>/dev/null)
+[ "$got" = piped ] || fail "stdin did not reach the command under --load: '$got'"
+[ "$(recorded 'while :')" -eq 1 ] || fail "stdin case: expected 1 competing loop to start"
+[ "$(alive_hogs)" -eq 0 ] || fail "stdin case: competing loops survived"
+
+# An interrupted run must stop the command and still reap the loops. Job
+# control keeps the background launch from inheriting an ignored SIGINT, which
+# the script could not trap.
+signal_case() {
+	local signal=$1 want_status=$2 environment=${3:-load-environment} pid status tries=0
+	: > "$fixtures/pids" || exit 1
+	set -m
+	env BASH_ENV="$fixtures/$environment" MOCK_PIDS="$fixtures/pids" \
+		FIXTURE_LOAD_ENVIRONMENT="$fixtures/load-environment" \
+		"$script" --cpus 0-1 --load 1 -- sleep 30 >/dev/null 2>&1 &
+	pid=$!
+	set +m
+	while { [ "$(recorded 'sleep 30')" -lt 1 ] || [ "$(recorded 'while :')" -lt 2 ]; } &&
+		[ "$tries" -lt 100 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ "$(recorded 'while :')" -eq 2 ] || fail "$signal: expected 2 competing loops to start"
+	[ "$(recorded 'sleep 30')" -ge 1 ] || fail "$signal: wrapped command never started"
+	kill "-$signal" "$pid"
+	wait "$pid"
+	status=$?
+	[ "$status" -eq "$want_status" ] || fail "$signal: expected exit $want_status, got $status"
+	[ "$(alive_hogs)" -eq 0 ] || fail "$signal: competing loops survived the interrupt"
+	local sleeper
+	sleeper=$(grep -- 'sleep 30' "$fixtures/pids" | cut -d' ' -f1)
+	! kill -0 "$sleeper" 2>/dev/null || fail "$signal: wrapped command survived the interrupt"
+}
+
+signal_case TERM 143
+signal_case INT 143
+signal_case HUP 143
+signal_case QUIT 143
+
+# The command may be gone before the script checks for it. Holding the trap
+# until the forwarded TERM has ended the command forces that order, in which the
+# script once returned the interrupted `wait` status (HUP: 129) instead.
+cat > "$fixtures/slow-trap-environment" <<'MOCKS' || exit 1
+. "$FIXTURE_LOAD_ENVIRONMENT"
+kill() {
+	builtin kill "$@" || return
+	[ "$1" != -TERM ] || while builtin kill -0 "$2" 2>/dev/null; do sleep 0.1; done
+}
+MOCKS
+signal_case INT 143 slow-trap-environment
+signal_case HUP 143 slow-trap-environment
+signal_case QUIT 143 slow-trap-environment
+
+# A signal after the loops start but before the forwarding trap exists must
+# still reap them. Without the early trap the outcome depends on the bash
+# version: QUIT is ignored or skips the EXIT trap, and INT and HUP exit 130 and
+# 129. Handlers run only between the shell's own commands, so the `[ -b ]`
+# device check is doubled to spin in-shell until released, which holds the
+# script inside the window. The findmnt and lsblk substitutions are not covered.
+cat > "$fixtures/discovery-environment" <<'MOCKS' || exit 1
+. "$FIXTURE_LOAD_ENVIRONMENT"
+[() {
+	if [[ ${1:-} == -b ]]; then
+		: > "$MOCK_DISCOVERY"
+		until builtin [ -e "$MOCK_DISCOVERY.release" ] || builtin [ "$SECONDS" -gt 20 ]; do :; done
+	else
+		builtin [ "$@"
+	fi
+}
+MOCKS
+
+early_signal_case() {
+	local signal=$1 pid status tries=0
+	: > "$fixtures/pids" || exit 1
+	rm -f "$fixtures/discovery" "$fixtures/discovery.release"
+	set -m
+	env BASH_ENV="$fixtures/discovery-environment" MOCK_PIDS="$fixtures/pids" \
+		FIXTURE_LOAD_ENVIRONMENT="$fixtures/load-environment" \
+		MOCK_DISCOVERY="$fixtures/discovery" \
+		"$script" --cpus 0-1 --load 1 --write-bps 40M --device /dev/null \
+		-- sleep 30 >/dev/null 2>&1 &
+	pid=$!
+	set +m
+	while [ ! -e "$fixtures/discovery" ] && [ "$tries" -lt 100 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ -e "$fixtures/discovery" ] || fail "early $signal: script never reached the device check"
+	tries=0
+	while [ "$(recorded 'while :')" -lt 2 ] && [ "$tries" -lt 100 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ "$(recorded 'while :')" -eq 2 ] || fail "early $signal: expected 2 competing loops"
+	kill "-$signal" "$pid"
+	: > "$fixtures/discovery.release"
+	wait "$pid"
+	status=$?
+	[ "$status" -eq 143 ] || fail "early $signal: expected exit 143, got $status"
+	[ "$(alive_hogs)" -eq 0 ] || fail "early $signal: competing loops survived"
+}
+
+early_signal_case TERM
+early_signal_case INT
+early_signal_case HUP
+early_signal_case QUIT
+
 # A failed allocator must stop before constructing fixture paths. The double
 # supplies a contained path even on failure, so this probe remains safe if the
 # guard is removed during mutation testing.

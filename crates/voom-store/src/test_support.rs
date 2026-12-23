@@ -1,6 +1,5 @@
-//! Test-only helpers shared across the workspace. This module is available
-//! only when the `test` feature is enabled; production targets must not enable
-//! that feature.
+//! Test-only helpers shared by the store's unit tests and builds with the
+//! `test` feature enabled. Production targets leave the feature disabled.
 //!
 //! ### Why no centralized lint preamble
 //!
@@ -37,6 +36,53 @@ use crate::repo::execution::tickets::{NewTicket, SqliteTicketRepo, Ticket};
 use crate::repo::execution::workers::{
     NewCapability, NewGrant, NewWorker, SqliteWorkerRepo, Worker, WorkerKind,
 };
+
+mod artifacts;
+mod identity;
+
+pub use artifacts::ArtifactRepoTestExt;
+pub use identity::IdentityRepoTestExt;
+
+async fn commit_fixture_write<T>(tx: crate::StoreTx<'_>, result: T) -> Result<T, VoomError> {
+    tx.commit()
+        .await
+        .map_err(|error| VoomError::database_context("commit", error))?;
+    Ok(result)
+}
+
+/// Open a deferred transaction for tests that pass it to `*_in_tx` repository methods.
+///
+/// # Errors
+/// Propagates the opener's database error.
+pub async fn begin_test_tx(pool: &SqlitePool) -> Result<crate::StoreTx<'static>, VoomError> {
+    crate::tx::begin_write_first(&crate::StorePool::wrap(pool), "test transaction").await
+}
+
+/// Open a `BEGIN IMMEDIATE` transaction for tests that hold the write lock while contending.
+///
+/// # Errors
+/// Propagates the opener's database error.
+pub async fn begin_test_immediate_tx(
+    pool: &SqlitePool,
+) -> Result<crate::StoreTx<'static>, VoomError> {
+    crate::tx::begin_read_then_write(&crate::StorePool::wrap(pool), "test transaction").await
+}
+
+/// Open a deferred transaction on a caller-chosen connection, for tests whose subject depends
+/// on per-connection state such as `PRAGMA foreign_keys`.
+///
+/// # Errors
+/// Propagates the driver's database error.
+pub async fn begin_test_tx_on(
+    connection: &mut SqliteConnection,
+) -> Result<crate::StoreTx<'_>, VoomError> {
+    use sqlx::Connection as _;
+    connection
+        .begin()
+        .await
+        .map(crate::StoreTx::from_raw)
+        .map_err(|error| VoomError::database_context("test transaction", error))
+}
 
 /// Shared default timestamp for builder fixtures and tests. Keyed on
 /// `OffsetDateTime::UNIX_EPOCH` so snapshot diffs are stable across runs.
@@ -556,50 +602,5 @@ impl WorkerBuilder {
             node_id: None,
         })
         .await
-    }
-}
-
-// -- FailingAliasResolver --------------------------------------------------
-//
-// Test-only `AliasResolver` that returns `Unreachable` for a configured
-// set of `FileVersionId`s and `Ok(empty)` for every other version.
-// Used by Phase A / B integration tests (commits 4 / 6 / 10) to drive
-// the `BlockedByClosureIncomplete` path deterministically without an
-// actual filesystem-offline condition.
-
-use std::collections::BTreeSet;
-
-use crate::repo::media::commit_safety_gate::{AliasResolutionError, AliasResolver};
-
-#[derive(Debug, Clone)]
-pub struct FailingAliasResolver {
-    failing: BTreeSet<FileVersionId>,
-}
-
-impl FailingAliasResolver {
-    /// Construct from any iterable of `FileVersionId`. An empty
-    /// iterable produces a resolver that never fails — useful as a
-    /// silent stub for callers that just need an `AliasResolver`
-    /// implementor.
-    #[must_use]
-    pub fn new(failing: impl IntoIterator<Item = FileVersionId>) -> Self {
-        Self {
-            failing: failing.into_iter().collect(),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl AliasResolver for FailingAliasResolver {
-    async fn aliases_for_version(
-        &self,
-        file_version_id: FileVersionId,
-    ) -> Result<Vec<FileLocationId>, AliasResolutionError> {
-        if self.failing.contains(&file_version_id) {
-            return Err(AliasResolutionError::Unreachable {
-                message: format!("FailingAliasResolver: configured to fail for {file_version_id}"),
-            });
-        }
-        Ok(Vec::new())
     }
 }

@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::error::Error;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -13,7 +14,7 @@ async fn repo() -> (SqliteLibraryRepo, voom_test_support::TempDatabase) {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteLibraryRepo::new(pool), tmp)
+    (SqliteLibraryRepo::new(pool.into()), tmp)
 }
 
 fn at(seconds: i64) -> OffsetDateTime {
@@ -325,10 +326,12 @@ async fn activation_requires_active_owner_and_fences_changed_identity() {
         .create_library_root(new_root(library_id, owner, "/media"), at(1))
         .await
         .unwrap();
-    let mut validation_tx =
-        crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-            .await
-            .unwrap();
+    let mut validation_tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     for invalid in [String::new(), "x".repeat(4097), "nul\0identity".to_owned()] {
         let error = repo
             .activate_library_root_in_tx(&mut validation_tx, root.id, invalid, at(2))
@@ -338,9 +341,12 @@ async fn activation_requires_active_owner_and_fences_changed_identity() {
     }
     drop(validation_tx);
 
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     let inactive = repo
         .activate_library_root_in_tx(&mut tx, root.id, "device:1".to_owned(), at(2))
         .await
@@ -353,9 +359,12 @@ async fn activation_requires_active_owner_and_fences_changed_identity() {
         .execute(&repo.pool)
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     let active = repo
         .activate_library_root_in_tx(&mut tx, root.id, "device:1".to_owned(), at(3))
         .await
@@ -366,9 +375,12 @@ async fn activation_requires_active_owner_and_fences_changed_identity() {
         (StorageRootState::Active, 1)
     );
 
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     repo.mark_library_root_unavailable_in_tx(&mut tx, root.id, at(4))
         .await
         .unwrap();
@@ -379,9 +391,12 @@ async fn activation_requires_active_owner_and_fences_changed_identity() {
     commit(tx).await.unwrap();
     assert_eq!(unchanged.root_epoch, 1);
 
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     repo.mark_library_root_unavailable_in_tx(&mut tx, root.id, at(6))
         .await
         .unwrap();
@@ -404,9 +419,12 @@ async fn effective_availability_fails_closed_at_each_gate() {
         .unwrap();
     assert_reason(&repo, root.id, RootAvailabilityReason::RootNotActive).await;
 
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     repo.activate_library_root_in_tx(&mut tx, root.id, "device:1".to_owned(), at(2))
         .await
         .unwrap();
@@ -619,9 +637,12 @@ async fn set_root_enabled_distinguishes_missing_from_retired() {
         .create_library_root(new_root(library_id, owner, "/media"), at(2))
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     repo.retire_library_root_in_tx(&mut tx, root.id, at(3))
         .await
         .unwrap();
@@ -656,9 +677,12 @@ async fn retire_is_terminal_and_library_delete_is_restricted() {
         .create_library_root(new_root(library_id, owner, "/media"), at(1))
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     let retired = repo
         .retire_library_root_in_tx(&mut tx, root.id, at(2))
         .await
@@ -667,9 +691,12 @@ async fn retire_is_terminal_and_library_delete_is_restricted() {
     assert_eq!(retired.state, StorageRootState::Retired);
     assert!(!retired.enabled);
 
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     let error = repo
         .retire_library_root_in_tx(&mut tx, root.id, at(3))
         .await
@@ -688,7 +715,7 @@ async fn retire(
     id: StorageRootId,
     now: OffsetDateTime,
 ) -> Result<LibraryRoot, VoomError> {
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: retire")
+    let mut tx = crate::tx::begin_read_then_write(&StorePool::wrap(&repo.pool), "test: retire")
         .await
         .unwrap();
     let result = repo.retire_library_root_in_tx(&mut tx, id, now).await;
@@ -715,6 +742,365 @@ async fn set_defaults(
     repo.update_library_root(id, update, now).await.unwrap();
 }
 
+/// The update that sets `[staging, output, backup]`, leaving `None` columns untouched.
+fn naming([staging, output, backup]: [Option<StorageRootId>; 3]) -> LibraryRootUpdate {
+    LibraryRootUpdate {
+        default_staging_root_id: staging.map(Some),
+        default_output_root_id: output.map(Some),
+        default_backup_root_id: backup.map(Some),
+        ..LibraryRootUpdate::default()
+    }
+}
+
+async fn assign_owner(
+    repo: &SqliteLibraryRepo,
+    id: StorageRootId,
+    owner: NodeId,
+) -> Result<LibraryRoot, VoomError> {
+    let mut tx = crate::tx::begin_read_then_write(&StorePool::wrap(&repo.pool), "test: assign")
+        .await
+        .unwrap();
+    let result = repo
+        .assign_library_root_owner_in_tx(&mut tx, id, owner, at(60))
+        .await;
+    match &result {
+        Ok(_) => commit(tx).await.unwrap(),
+        Err(_) => rollback(tx).await.unwrap(),
+    }
+    result
+}
+
+/// Return a root to the ownerless state ADR 0055 gave migrated roots.
+async fn clear_owner(repo: &SqliteLibraryRepo, id: StorageRootId) {
+    sqlx::query("UPDATE library_roots SET owner_node_id = NULL, state = 'unassigned' WHERE id = ?")
+        .bind(i64::try_from(id.0).unwrap())
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_conflict<T: std::fmt::Debug>(result: Result<T, VoomError>, needles: &[&str]) {
+    match result {
+        Err(VoomError::Conflict(message)) => {
+            for needle in needles {
+                assert!(message.contains(needle), "missing {needle:?}: {message}");
+            }
+        }
+        other => panic!("expected conflict: {other:?}"),
+    }
+}
+
+struct Pairing {
+    repo: SqliteLibraryRepo,
+    _tmp: voom_test_support::TempDatabase,
+    library: LibraryId,
+    node_a: NodeId,
+    node_b: NodeId,
+    output: LibraryRoot,
+    staging: LibraryRoot,
+    /// Same library, other owner node, with an output default of its own.
+    foreign: LibraryRoot,
+}
+
+/// Unrelated sibling folders: a staging root with an output default on node A, and a
+/// root that is its own output default on node B.
+async fn pairing() -> Pairing {
+    let (repo, tmp) = repo().await;
+    let library = library(&repo, "films", true).await;
+    let node_a = node(&repo, "node-a", NodeStatus::Active).await;
+    let node_b = node(&repo, "node-b", NodeStatus::Active).await;
+    let output = repo
+        .create_library_root(new_root(library, node_a, "/srv/output"), at(1))
+        .await
+        .unwrap();
+    let staging = NewLibraryRoot {
+        default_output_root_id: Some(output.id),
+        ..new_root(library, node_a, "/scratch/staging")
+    };
+    let staging = repo.create_library_root(staging, at(2)).await.unwrap();
+    let foreign = repo
+        .create_library_root(new_root(library, node_b, "/foreign"), at(3))
+        .await
+        .unwrap();
+    let own = Some(foreign.id);
+    set_defaults(&repo, foreign.id, [None, own, None], at(4)).await;
+    Pairing {
+        repo,
+        _tmp: tmp,
+        library,
+        node_a,
+        node_b,
+        output,
+        staging,
+        foreign,
+    }
+}
+
+impl Pairing {
+    async fn root(&self, id: StorageRootId) -> LibraryRoot {
+        self.repo.get_library_root(id).await.unwrap().unwrap()
+    }
+
+    async fn create(
+        &self,
+        locator: &str,
+        [staging, output, backup]: [Option<StorageRootId>; 3],
+    ) -> Result<LibraryRoot, VoomError> {
+        let input = NewLibraryRoot {
+            default_staging_root_id: staging,
+            default_output_root_id: output,
+            default_backup_root_id: backup,
+            ..new_root(self.library, self.node_a, locator)
+        };
+        self.repo.create_library_root(input, at(10)).await
+    }
+}
+
+// ADR 0097 forbids a path-nesting rule between staging and output: unrelated folders on
+// one node are a correct pairing.
+#[tokio::test]
+async fn defaults_in_unrelated_folders_are_accepted() {
+    let p = pairing().await;
+    let defaults = [Some(p.staging.id), Some(p.output.id), Some(p.output.id)];
+    let media = p.create("/media", defaults).await.unwrap();
+    assert_eq!(media.default_staging_root_id, Some(p.staging.id));
+
+    let other = p.create("/other", [None; 3]).await.unwrap();
+    let updated = p
+        .repo
+        .update_library_root(other.id, naming(defaults), at(50))
+        .await
+        .unwrap();
+    assert_eq!(updated.default_staging_root_id, Some(p.staging.id));
+    assert_eq!(updated.default_output_root_id, Some(p.output.id));
+}
+
+#[tokio::test]
+async fn create_and_update_refuse_a_default_on_another_owner_node() {
+    let p = pairing().await;
+    let media = p.create("/media", [None; 3]).await.unwrap();
+    let foreign = Some(p.foreign.id);
+    for column in 0..3 {
+        let mut defaults = [None; 3];
+        defaults[column] = foreign;
+        let needles = [
+            format!("default root {}", p.foreign.id),
+            format!("node {}", p.node_b),
+        ];
+        let needles = needles.each_ref().map(String::as_str);
+        let created = p.create("/refused", defaults).await;
+        assert_conflict(created, &[needles[0], needles[1], "the new storage root"]);
+        let updated = p
+            .repo
+            .update_library_root(media.id, naming(defaults), at(50));
+        assert_conflict(updated.await, &needles);
+        assert_eq!(p.root(media.id).await, media, "a refusal stores nothing");
+    }
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM library_roots WHERE provider_locator = '/refused'",
+    )
+    .fetch_one(&p.repo.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+}
+
+#[tokio::test]
+async fn create_and_update_refuse_a_staging_default_without_an_output_default() {
+    let p = pairing().await;
+    let media = p.create("/media", [None; 3]).await.unwrap();
+    let bare = Some(p.output.id);
+    let fix = format!(
+        "voom library root update --root-id {} --output-root <id>",
+        p.output.id
+    );
+    assert_conflict(p.create("/refused", [bare, None, None]).await, &[&fix]);
+    let update = naming([bare, None, None]);
+    let updated = p.repo.update_library_root(media.id, update, at(50)).await;
+    assert_conflict(updated, &[&fix]);
+    assert_eq!(p.root(media.id).await, media);
+}
+
+#[tokio::test]
+async fn a_root_used_for_staging_keeps_its_output_default() {
+    let p = pairing().await;
+    let media = p
+        .create("/media", [Some(p.staging.id), None, None])
+        .await
+        .unwrap();
+    let clear_output = LibraryRootUpdate {
+        default_output_root_id: Some(None),
+        ..LibraryRootUpdate::default()
+    };
+    let refused = p
+        .repo
+        .update_library_root(p.staging.id, clear_output.clone(), at(50))
+        .await;
+    assert_conflict(refused, &[&format!("while root {} uses it", media.id)]);
+    assert_eq!(p.root(p.staging.id).await, p.staging);
+
+    set_defaults(&p.repo, media.id, [None; 3], at(20)).await;
+    let cleared = p
+        .repo
+        .update_library_root(p.staging.id, clear_output, at(50))
+        .await
+        .unwrap();
+    assert_eq!(cleared.default_output_root_id, None);
+}
+
+// A pairing with an absent owner cannot be judged; assigning the owner decides it, on
+// whichever side of the pairing the assigned root is.
+#[tokio::test]
+async fn owner_assignment_refuses_a_pairing_across_nodes_in_both_directions() {
+    let p = pairing().await;
+    let media = p
+        .create("/media", [Some(p.staging.id), None, None])
+        .await
+        .unwrap();
+
+    // The output root names no default of its own, so only the roots naming it can refuse.
+    for id in [media.id, p.staging.id, p.output.id] {
+        clear_owner(&p.repo, id).await;
+        let refused = assign_owner(&p.repo, id, p.node_b).await;
+        assert_conflict(refused, &["must share one owner node"]);
+        assert_eq!(p.root(id).await.owner_node_id, None);
+        let assigned = assign_owner(&p.repo, id, p.node_a).await.unwrap();
+        assert_eq!(assigned.owner_node_id, Some(p.node_a));
+    }
+}
+
+// Rows stored before these rules are left alone until the next update of that root,
+// including an update that does not name the default columns.
+#[tokio::test]
+async fn an_invalid_stored_pairing_is_refused_at_the_next_update() {
+    let p = pairing().await;
+    let media = p.create("/media", [None; 3]).await.unwrap();
+    sqlx::query("UPDATE library_roots SET default_staging_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(p.foreign.id.0).unwrap())
+        .bind(i64::try_from(media.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+
+    let untouched = p
+        .repo
+        .update_library_root(media.id, LibraryRootUpdate::default(), at(50))
+        .await;
+    assert_conflict(untouched, &["must share one owner node"]);
+    let repaired = p
+        .repo
+        .update_library_root(media.id, naming([Some(p.staging.id), None, None]), at(50))
+        .await
+        .unwrap();
+    assert_eq!(repaired.default_staging_root_id, Some(p.staging.id));
+}
+
+// Databases written before retirement checked its references can hold a retired default.
+#[tokio::test]
+async fn a_stored_retired_default_is_refused_at_the_next_update() {
+    let p = pairing().await;
+    let defaults = [Some(p.staging.id), Some(p.output.id), None];
+    let media = p.create("/media", defaults).await.unwrap();
+    let stager = p.create("/other", [Some(p.staging.id), None, None]);
+    let stager = stager.await.unwrap();
+    sqlx::query("UPDATE library_roots SET state = 'retired', enabled = 0 WHERE id = ?")
+        .bind(i64::try_from(p.output.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+    let retired = format!("default storage root {} is missing, retired", p.output.id);
+
+    // Named directly by one root, and reached through the staging root by the other.
+    for id in [media.id, stager.id] {
+        let untouched = LibraryRootUpdate::default();
+        let refused = p.repo.update_library_root(id, untouched, at(50)).await;
+        assert_conflict(refused, &[&retired]);
+    }
+    let absent = naming([None, Some(StorageRootId(9_999)), None]);
+    let refused = p.repo.update_library_root(p.foreign.id, absent, at(50));
+    assert_conflict(refused.await, &["default storage root 9999 is missing"]);
+    let clear = LibraryRootUpdate {
+        default_staging_root_id: Some(None),
+        ..LibraryRootUpdate::default()
+    };
+    p.repo
+        .update_library_root(stager.id, clear, at(50))
+        .await
+        .unwrap();
+}
+
+// The invalid row is the one that stages here, so this root stays editable.
+#[tokio::test]
+async fn a_staging_root_stored_without_an_output_default_accepts_other_updates() {
+    let p = pairing().await;
+    let media = p.create("/media", [None; 3]).await.unwrap();
+    sqlx::query("UPDATE library_roots SET default_staging_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(p.output.id.0).unwrap())
+        .bind(i64::try_from(media.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+    let update = LibraryRootUpdate {
+        stability_seconds: Some(9),
+        ..LibraryRootUpdate::default()
+    };
+    let updated = p
+        .repo
+        .update_library_root(p.output.id, update, at(50))
+        .await
+        .unwrap();
+    assert_eq!(updated.stability_seconds, 9);
+}
+
+#[tokio::test]
+async fn a_staging_root_stored_with_a_foreign_output_default_is_refused() {
+    let p = pairing().await;
+    sqlx::query("UPDATE library_roots SET default_output_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(p.foreign.id.0).unwrap())
+        .bind(i64::try_from(p.staging.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+    let refused = p.create("/media", [Some(p.staging.id), None, None]).await;
+    let staging = format!("storage root {} (node {})", p.staging.id, p.node_a);
+    assert_conflict(
+        refused,
+        &[&staging, &format!("default root {}", p.foreign.id)],
+    );
+}
+
+// Only a live root that names this one decides whether its owner may change.
+#[tokio::test]
+async fn owner_assignment_checks_backup_users_and_ignores_retired_ones() {
+    let p = pairing().await;
+    let backup = p.create("/backup", [None; 3]).await.unwrap();
+    let media = p
+        .create("/media", [None, None, Some(backup.id)])
+        .await
+        .unwrap();
+    clear_owner(&p.repo, backup.id).await;
+    let refused = assign_owner(&p.repo, backup.id, p.node_b).await;
+    assert_conflict(refused, &["must share one owner node"]);
+
+    retire(&p.repo, media.id, at(40)).await.unwrap();
+    let assigned = assign_owner(&p.repo, backup.id, p.node_b).await.unwrap();
+    assert_eq!(assigned.owner_node_id, Some(p.node_b));
+}
+
+#[tokio::test]
+async fn a_root_used_only_for_output_or_backup_can_clear_its_output_default() {
+    let p = pairing().await;
+    let target = Some(p.staging.id);
+    p.create("/media", [None, target, target]).await.unwrap();
+    let clear = LibraryRootUpdate {
+        default_output_root_id: Some(None),
+        ..LibraryRootUpdate::default()
+    };
+    let cleared = p.repo.update_library_root(p.staging.id, clear, at(50));
+    assert_eq!(cleared.await.unwrap().default_output_root_id, None);
+}
+
 // ADR 0097: a staging default contains pre-promotion artifacts, so retiring it while a
 // live root still resolves to it would strand them (#626).
 #[tokio::test]
@@ -730,11 +1116,13 @@ async fn retire_refuses_a_root_other_live_roots_name_as_a_default() {
     let output_user = create("/other", 3).await.unwrap();
     let retired_user = create("/old", 4).await.unwrap();
     let t = Some(target.id);
+    // A root used for staging needs an output default of its own (ADR 0097).
+    set_defaults(&repo, target.id, [None, t, None], at(4)).await;
     set_defaults(&repo, staging_user.id, [t, None, None], at(5)).await;
     set_defaults(&repo, output_user.id, [None, t, t], at(6)).await;
     set_defaults(&repo, retired_user.id, [None, t, None], at(7)).await;
     retire(&repo, retired_user.id, at(8)).await.unwrap();
-    set_defaults(&repo, target.id, [t, None, None], at(9)).await;
+    set_defaults(&repo, target.id, [t, t, None], at(9)).await;
 
     let error = retire(&repo, target.id, at(10)).await.unwrap_err();
     let expected = format!(
@@ -753,7 +1141,7 @@ async fn retire_refuses_a_root_other_live_roots_name_as_a_default() {
     assert!(unchanged.enabled);
 
     let own = Some(staging_user.id);
-    set_defaults(&repo, staging_user.id, [own, None, None], at(11)).await;
+    set_defaults(&repo, staging_user.id, [own, own, None], at(11)).await;
     set_defaults(&repo, output_user.id, [None, None, None], at(12)).await;
     let retired = retire(&repo, target.id, at(13)).await.unwrap();
     assert_eq!(retired.state, StorageRootState::Retired);
@@ -770,6 +1158,7 @@ async fn mark_unavailable_is_not_refused_for_a_referenced_default() {
         .create_library_root(new_root(library_id, owner, "/staging"), at(1))
         .await
         .unwrap();
+    set_defaults(&repo, target.id, [None, Some(target.id), None], at(1)).await;
     let user = repo
         .create_library_root(
             NewLibraryRoot {
@@ -780,9 +1169,10 @@ async fn mark_unavailable_is_not_refused_for_a_referenced_default() {
         )
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: mark unavailable")
-        .await
-        .unwrap();
+    let mut tx =
+        crate::tx::begin_read_then_write(&StorePool::wrap(&repo.pool), "test: mark unavailable")
+            .await
+            .unwrap();
     repo.activate_library_root_in_tx(&mut tx, target.id, "volume-identity".to_owned(), at(3))
         .await
         .unwrap();
@@ -887,9 +1277,12 @@ async fn corrupt_persisted_root_lifecycle_is_a_database_error_before_classificat
         .create_library_root(new_root(library_id, owner, "/media"), at(1))
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_then_write(&repo.pool, "test: activate_library_root")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_then_write(
+        &StorePool::wrap(&repo.pool),
+        "test: activate_library_root",
+    )
+    .await
+    .unwrap();
     repo.activate_library_root_in_tx(&mut tx, root.id, "device:media".to_owned(), at(2))
         .await
         .unwrap();
@@ -980,7 +1373,7 @@ async fn two_roots(repo: &SqliteLibraryRepo) -> (LibraryRoot, LibraryRoot) {
 async fn retire_refuses_a_root_holding_staged_or_retained_results() {
     let (repo, _tmp) = repo().await;
     let (old, new) = two_roots(&repo).await;
-    set_defaults(&repo, new.id, [Some(new.id), None, None], at(3)).await;
+    set_defaults(&repo, new.id, [Some(new.id), Some(new.id), None], at(3)).await;
     seed_committed_result(&repo, 1, old.id, "staged", false).await;
     seed_committed_result(&repo, 2, old.id, "retained", false).await;
     seed_committed_result(&repo, 3, new.id, "staged", false).await;
@@ -1051,7 +1444,7 @@ async fn root_activation_owned_enumeration_is_ordered_and_does_not_hide_corrupt_
     repo.create_library_root(new_root(library_id, other, "/manifest/foreign"), at(0))
         .await
         .unwrap();
-    let mut tx = crate::tx::begin_read_only(&repo.pool, "test owned enumeration")
+    let mut tx = crate::tx::begin_read_only(&StorePool::wrap(&repo.pool), "test owned enumeration")
         .await
         .unwrap();
     let roots = repo
@@ -1074,9 +1467,12 @@ async fn root_activation_owned_enumeration_is_ordered_and_does_not_hide_corrupt_
     })
     .await
     .unwrap();
-    let mut tx = crate::tx::begin_read_only(&repo.pool, "test corrupt owned enumeration")
-        .await
-        .unwrap();
+    let mut tx = crate::tx::begin_read_only(
+        &StorePool::wrap(&repo.pool),
+        "test corrupt owned enumeration",
+    )
+    .await
+    .unwrap();
     let error = repo
         .list_owned_library_roots_in_tx(&mut tx, owner)
         .await

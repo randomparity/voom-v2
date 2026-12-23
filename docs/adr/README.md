@@ -126,4 +126,16 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0132](0132-per-file-scan-publication.md) | Publish agreed scan evidence at batch acceptance | Proposed |
 | [0137](0137-per-worker-media-launcher-deadlines.md) | Per-worker media launcher deadlines | Accepted |
 | [0139](0139-operator-abort-receiptless-commit.md) | Operator abort of a named receiptless commit intent | Accepted |
+| [0143](0143-interrupted-promotion-recovery.md) | Recover interrupted terminal-artifact promotion |
 | [0144](0144-batch-time-scan-publication.md) | Publish verified scan evidence when its batch is accepted | Accepted |
+| [0146](0146-malformed-media-control-plane-error.md) | Carry malformed media as a control-plane error value | Accepted |
+| [0147](0147-declared-write-root-is-the-resolved-destination.md) | Byte-work declarations write to the resolved destination root | Accepted |
+| [0148](0148-terminal-abandoned-extraction-operation.md) | Terminal abandoned state for extraction operations | Accepted |
+| [0149](0149-lease-free-undecodable-ticket-failure.md) | Fail an undecodable ready workflow ticket without a lease | Accepted |
+| [0150](0150-reextract-after-abandoned-extraction.md) | Re-extract outputs after an abandoned extraction operation | Accepted |
+| [0151](0151-abandon-group-on-target-absent-evidence.md) | Abandon an extraction group on target-absent evidence | Accepted |
+| [0152](0152-delete-destructive-commit-gate.md) | Delete the destructive commit gate and its persisted state | Accepted |
+| [0156](0156-working-spec-retention.md) | Retain working specs for about 60 days under docs/workflow/specs | Accepted |
+| [0157](0157-store-pool-and-tx-boundary-types.md) | Opaque StorePool and StoreTx boundary types in voom-store | Accepted |
+| [0158](0158-vaapi-ten-bit-encode-proof.md) | VAAPI 10-bit encode is probe-proven and recorded additively | Accepted |
+| [0159](0159-owner-node-hardware-assignment.md) | Assign accelerators when an owner node acquires a transcode | Accepted |

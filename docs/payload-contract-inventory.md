@@ -24,18 +24,15 @@ inventory and that scope file.
 
 | Durable column | Read boundary | Typed root and closure | Current contract |
 |---|---|---|---|
-| `events.payload` | `voom-store/src/repo/audit/events.rs` | `Event` and the content structs in all eleven `voom-events/src/payload/*.rs` families | Event content structs reject unknown fields. The tagged `Event` enum uses newtype variants. |
-| `commit_intents.target` | `commit_safety_gate/codecs.rs::decode_target` | `CommitTargetWire`, its three variant content structs, and `FileLocationProposalWire` | Wire kinds are `delete_file_location`, `replace_file_location`, and `move_file_location`; every content struct is strict. |
-| `commit_intents.closure_initial`, `commit_intents.closure_authorized` | `commit_safety_gate/codecs.rs::decode_closure` | `AffectedScopeClosureWire`, `ClosureWarningWire` | The complete commit-gate closure rejects unknown fields. |
-| `commit_intents.override_token` | `commit_safety_gate/codecs.rs::decode_force_path_token` | `ForcePathToken` | The token is strict; `BypassKind` is a unit enum with no field-drop surface. |
+| `events.payload` | `voom-store/src/repo/audit/events.rs` | `Event` and the content structs in all ten `voom-events/src/payload/*.rs` families | Event content structs reject unknown fields. The tagged `Event` enum uses newtype variants. |
 | `artifact_commit_records.report` at `$.rooted_target` | `voom-store/src/repo/media/artifacts/commits.rs::pending_commit_target` and `voom-control-plane/src/artifact/commit/mod.rs::rooted_target_from_commit_report` | Both `PersistedRootedTarget` read-boundary structs | The persisted storage-root ID and provider-relative locator reject unknown fields at both commit finalization and recovery boundaries. Other report keys remain passthrough. |
 | `artifact_verifications.report` at `$.remote_completion` and `$.owner_probe` | `artifact/publication/mod.rs::read_owner_verification_in_tx` and `artifact/publication/reuse.rs` | `RemoteMediaCompletionContext`, `SourceLocationFence`, `OwnerProbeEvidence`, `ProbeFileResult`, `ObservedFileFacts`, plus the `OwnerObservedEvidence` and operation-specific worker-result closure inside the original result | Both new evidence objects reject unknown fields. Original result observations and worker results are narrowed before publication or reuse; missing or corrupt owner evidence is never a manual-artifact fallback for an associated audio operation. Snapshot maps retain provider extensions while their required container, stream identity and media facts are validated (ADR0109). `ProbeFileResult.hash_source` is never written here: output probes send no reuse guard (ADR 0120). |
-| `worker_capabilities.extra` at `$.accelerator` | `video_hardware.rs` | `VideoAcceleratorDescriptor` and the NVIDIA, VAAPI, and VideoToolbox descriptor closure | Every stored descriptor is `backend` tagged and every descriptor struct is strict. Other keys in `extra` remain passthrough. |
+| `worker_capabilities.extra` at `$.accelerator` | `video_hardware.rs` | `VideoAcceleratorDescriptor` and the NVIDIA, VAAPI, and VideoToolbox descriptor closure | Every stored descriptor is `backend` tagged and every descriptor struct is strict. The VAAPI descriptor's `encode_pixel_formats` is additive: absent means `["nv12"]` and it is omitted when it equals that, so only a device that proved `p010` writes the key (ADR 0158). Other keys in `extra` remain passthrough. |
 | `tickets.payload` | `ticket_payload.rs::parse_ticket` | `WorkflowTicketPayload`, `EffectiveTiming`, `ArtifactAccessDeclaration` and its target content structs (`StorageRootAccess`, `FileLocationAccess`, `ExistingArtifactAccess`, `PlannedArtifactAccess`, `ArtifactAccessEntry`) | The workflow envelope, timing fields, and the artifact-access declaration are strict. `rendered_payload` and `source_file` remain intentionally opaque inside that envelope. `ArtifactAccessDeclaration` routes its `Deserialize` through the same validating constructor as construction, so entry order, rights order, and multiplicity are wire contract too (ADR 0069). |
 | `tickets.result` | compliance and workflow ticket-result decoders; `plan/expansion.rs::scanner_files` | `ExecuteExtractAudioOutputReport`, `ComplianceLegacyAudioExtractResult`, `PolicyVerificationTicketResult` | Published and historical typed result forms reject unknown fields. Recovery-only subpayloads remain opaque. A scan result's `files[]` is narrowed on the read side (ADR 0069): each entry must be an object carrying a non-zero `file_location_id`, and the former bare-string form is rejected, because a string names no location for a byte-touching child to declare. No production row is affected — no shipped plan carries a `ScanLibrary` node — but the accepted shape changed, so it is recorded here. |
 | `audio_extract_operations.worker_result` | staged extraction recovery in `audio/mod.rs` | `ExtractAudioResult` and its output, stream, and observed-facts closure | Stored worker results use the worker-protocol wire contract and reject unknown fields throughout the closure. Optional observed sample rate/format/precision preserve old rows (ADR 0114). |
 | `audio_synthesis_operations.worker_result` | staged synthesis validation and recovery in `audio/mod.rs` | `TranscodeAudioResult` and its stream, disposition, and observed-facts closure | Stored worker results use the worker-protocol wire contract and reject unknown fields throughout the closure. Optional observed sample rate/format/precision preserve old rows (ADR 0114). |
-| `audio_extract_operation_outputs.result_facts` | `audio/mod.rs::recovery_output_input` | `AudioObservedFacts` | Recovery facts reject unknown fields before they can drive a resumed commit. |
+| `audio_extract_operation_outputs.result_facts` | `audio/mod.rs::recovery_output_input` | `ObservedFileFacts` | Recovery facts reject unknown fields before they can drive a resumed commit. |
 | `policy_versions.compiled_json` | `plans.rs::deserialize_stored_compiled_policy` | `CompiledPolicy` and its compiled operation, filter, condition, value, profile, diagnostic, span, and provenance closure | Tagged variants use strict content structs, including the additive `ensure_audio_compatibility` and `place_audio_compatibility` operations (ADR 0111). Intentionally opaque metadata and provenance maps remain `JsonValue`. |
 | `tickets.payload` at `$.rendered_payload.media_dispatch.settings.compatibility` and persisted rendered plans | Audio dispatch binding and `artifact/publication/mod.rs::stored_compatibility_settings` | `AudioCompatibilitySettings`, protocol `CompatibilityStreamIdentity`, and planner `AudioCompatibilityDescriptor` / `CompatibilityStreamIdentity` | Optional compatibility mode is additive and strict throughout its retained-stream inventory. Corrupt persisted settings are database errors. Existing absent-field dispatches retain their serialization. The additive remux `audio_head_stream` uses the existing strict `RemuxStreamRef`; result `channel_layout` is optional for existing synthesis evidence. |
 | `remote_idempotency_keys.response_json` | `remote_idempotency.rs::reserve_or_replay_in_tx` / `lookup_replay_in_tx`, then route-specific replay decoders | `RemoteMutationReplay`, `RemoteAcquireOutcome`, execution heartbeat/complete/fail outcomes, scan start/batch/failure outcomes, `RemoteLeaseDispatch`, `RemoteArtifactAccessPlan`, and `CommitGroupCompleteOutcome` / `CommitGroupResult` | Envelope status values are `ok` and `error`; acquire outcomes are `idle`, `no_candidate`, and `leased`. Mutation routes decode stored `data` into their route-specific strict outcome. Strict wire structs preserve the public domain enums while rejecting unknown fields. |
@@ -53,7 +50,6 @@ therefore protect the audit log at both the emission taxonomy and historical-rea
 The enforced families are:
 
 - artifact lifecycle;
-- commit lifecycle;
 - execution lifecycle;
 - external systems;
 - media identity;
@@ -75,8 +71,6 @@ durable entity. The serde-transparent IDs preserve the historical JSON number re
 - execution events use `JobId`, `TicketId`, `LeaseId`, and `WorkerId`;
 - worker events use `NodeId`, `NodeIncarnationId`, and `WorkerId`; incarnation lifecycle
   status and reason fields use their closed `voom-core` vocabularies;
-- commit events use `CommitId`, `EvidenceId`, and `UseLeaseId`, including typed
-  `fresh_lease_ids` vectors on post-mutation and recovery-required events;
 - media-identity events use the matching work, variant, bundle, file, evidence, snapshot, and
   worker IDs;
 - artifact events use the matching execution, file, snapshot, bundle, handle, location,
@@ -99,15 +93,6 @@ The following event fields intentionally remain primitive:
 
 These source-level type changes require no historical-data migration: canonical serialization is
 unchanged, and the strict content structs continue to reject unknown fields.
-
-### Commit-gate payloads
-
-The commit gate persists the proposed target, affected-scope closure, authorization closure,
-override token, target epochs, and accepted evidence IDs. The target, closure, and override are
-strict typed roots. Target epochs and evidence IDs are safe by construction and are listed below.
-
-The target wire names and the `BypassKind` values are durable vocabulary. Renaming one is a
-coordinated wire change, not a source-only refactor.
 
 ### Workflow and remote-execution payloads
 
@@ -154,10 +139,7 @@ treating it as zero capacity would hide a broken worker configuration.
 
 These typed JSON values contain no reachable named-field struct and therefore need no guard entry:
 
-- `commit_intents.target_row_epochs` → `Vec<TargetRowEpochTriple>`, where the element is a tuple
-  newtype;
-- `commit_intents.accepted_evidence_ids` → `Vec<EvidenceId>`, where the element is an ID newtype;
-- `OperationKind` and `BypassKind` values → unit enums;
+- `OperationKind` values → unit enum;
 - string and integer arrays in worker capabilities, worker grants, workflow summaries, and policy
   inputs → `Vec<String>` or `Vec<u64>`;
 - `library_roots.include_globs`, `library_roots.exclude_globs`, and
@@ -169,9 +151,8 @@ These typed JSON values contain no reachable named-field struct and therefore ne
 
 The scope file groups defining sources for these enforced closures:
 
-- all eleven event payload families and their `Event` root, including scan-session and
+- all ten event payload families and their `Event` root, including scan-session and
   storage-root lifecycle facts;
-- commit-gate target, closure, and override wire types;
 - artifact-commit rooted targets at the store and control-plane read boundaries;
 - workflow ticket payloads, timing, and ticket results;
 - remote idempotency envelopes and route-specific replay outcomes;

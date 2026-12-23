@@ -2,9 +2,9 @@
 //! node ids, ticket existence, ready tickets, finished check) that drive the
 //! run loop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use voom_core::{JobId, TicketId, VoomError};
+use voom_core::{JobId, OperationKind, TicketId, VoomError};
 use voom_store::repo::execution::tickets::Ticket;
 
 use crate::cases::commit_tx;
@@ -18,7 +18,6 @@ use crate::workflow::plan::expansion::{
 };
 use crate::workflow::plan::model::WorkflowPlan;
 use crate::workflow::plan::policy_bridge::is_policy_workflow_node_id;
-use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 use voom_store::tx::begin_read_only;
 
 impl WorkflowExecutor {
@@ -31,7 +30,7 @@ impl WorkflowExecutor {
     ) -> Result<(), VoomError> {
         let ticket = self
             .control_plane
-            .tickets
+            .tickets()
             .get(ticket_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("ticket {ticket_id}")))?;
@@ -113,7 +112,7 @@ impl WorkflowExecutor {
     ) -> Result<HashSet<String>, VoomError> {
         Ok(self
             .control_plane
-            .tickets
+            .tickets()
             .succeeded_workflow_node_ids(job_id, workflow_id)
             .await?
             .into_iter()
@@ -133,46 +132,37 @@ impl WorkflowExecutor {
             begin_read_only(&self.control_plane.pool, "expansion: node_ticket_exists").await?;
         let exists = self
             .control_plane
-            .tickets
+            .tickets()
             .workflow_ticket_exists_in_tx(&mut tx, job_id, workflow_id, "root", node_id)
             .await?;
         commit_tx(tx).await?;
         Ok(exists)
     }
 
+    /// Read the next page of eligible ready tickets, skipping the ones in
+    /// `held`: tickets handed to their storage owner (ADR 0075) stay `ready`
+    /// while the agent works, and a page full of them would otherwise hide
+    /// every row behind it (#957).
     pub(super) async fn ready_workflow_tickets(
         &self,
         job_id: JobId,
         workflow_id: &str,
+        held: &HashMap<TicketId, OperationKind>,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let tickets = self
+        let page = self.options.queue.ready_batch_size;
+        let held_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+        let mut tickets = self
             .control_plane
-            .tickets
+            .tickets()
             .ready_workflow_tickets(
                 job_id,
                 workflow_id,
                 self.control_plane.clock().now(),
-                self.options.queue.ready_batch_size,
+                page.saturating_add(held_count),
             )
             .await?;
-        // Raising here aborts the run rather than the ticket, which the #475 spec
-        // (section 6a) argued should instead skip the undecodable ticket and let its
-        // siblings dispatch. That containment cannot stand alone: an undecodable
-        // ticket never leases, so it never reaches a terminal state and stays
-        // `ready` forever. Skipping it alone livelocks the run loop; raising once a
-        // poll batch holds no decodable ticket aborts while siblings are still in
-        // flight and forfeits their expansion children. #486 owns the lease-free
-        // terminal transition that removes the row from `ready`, which is what makes
-        // skipping correct, and carries the skip with it.
-        for ticket in &tickets {
-            WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
-                .map_err(|e| {
-                    VoomError::Internal(format!(
-                        "workflow ready tickets for {job_id}: ticket {} payload decode: {e}",
-                        ticket.id
-                    ))
-                })?;
-        }
+        tickets.retain(|ticket| !held.contains_key(&ticket.id));
+        tickets.truncate(usize::try_from(page).unwrap_or(usize::MAX));
         Ok(tickets)
     }
 
@@ -183,7 +173,7 @@ impl WorkflowExecutor {
     ) -> Result<bool, VoomError> {
         let facts = self
             .control_plane
-            .tickets
+            .tickets()
             .workflow_ticket_facts(job_id, workflow_id)
             .await?;
         Ok(facts.unfinished == 0)
@@ -196,7 +186,7 @@ impl WorkflowExecutor {
     ) -> Result<WorkflowIdleState, VoomError> {
         let facts = self
             .control_plane
-            .tickets
+            .tickets()
             .workflow_ticket_facts(job_id, workflow_id)
             .await?;
         if facts.unfinished == 0 {

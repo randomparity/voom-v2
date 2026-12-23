@@ -32,14 +32,14 @@ The procedure was frozen in the [reviewed design](workflow/specs/2026-11-29-scan
 before capture. Precompile separately with the default debug/test profile:
 
 ```sh
-cargo test -p voom-control-plane --test scan_session_scale --no-run
+cargo test -p voom-control-plane --test flows --no-run
 ```
 
 Run three rounds, sequentially, empty case then maximal-ledger case, each in a separate process:
 
 ```sh
-cargo test -p voom-control-plane --test scan_session_scale empty_scan_reconciles_100k -- --ignored --exact --nocapture --test-threads=1
-cargo test -p voom-control-plane --test scan_session_scale max_ledger_reconciles_100k -- --ignored --exact --nocapture --test-threads=1
+cargo test -p voom-control-plane --test flows scan_session_scale::empty_scan_reconciles_100k -- --ignored --exact --nocapture --test-threads=1
+cargo test -p voom-control-plane --test flows scan_session_scale::max_ledger_reconciles_100k -- --ignored --exact --nocapture --test-threads=1
 ```
 
 Cargo applies `.cargo/config.toml`'s forced repository-local `.test-tmp` root. Each test owns a

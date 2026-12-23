@@ -3,7 +3,6 @@
 # Add a line here when a new durable column is typed into a struct whose
 # defining file is not already listed.
 crates/voom-events/src/payload/artifact.rs
-crates/voom-events/src/payload/commit.rs
 crates/voom-events/src/payload/execution.rs
 crates/voom-events/src/payload/external_system.rs
 crates/voom-events/src/payload/media_identity.rs
@@ -14,8 +13,6 @@ crates/voom-events/src/payload/system.rs
 crates/voom-events/src/payload/use_leases.rs
 crates/voom-events/src/payload/workers.rs
 crates/voom-events/src/payload/mod.rs
-crates/voom-store/src/repo/media/commit_safety_gate/codecs.rs
-crates/voom-store/src/repo/media/commit_safety_gate.rs
 crates/voom-store/src/repo/media/artifacts/commits.rs
 crates/voom-store/src/repo/execution/remote_idempotency.rs
 crates/voom-control-plane/src/artifact/commit/mod.rs

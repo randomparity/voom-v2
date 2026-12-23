@@ -35,7 +35,7 @@ else.
 ## Decision
 
 1. Add a focused integration test
-   (`crates/voom-cli/tests/run_local_stdout_contract.rs`) that isolates the
+   (`crates/voom-cli/tests/e2e/run_local_stdout_contract.rs`) that isolates the
    stdout protocol from the compliance pipeline:
    - `voom init` a fresh on-disk SQLite DB.
    - Spawn one `voom worker run-local --kind ffmpeg` child with piped

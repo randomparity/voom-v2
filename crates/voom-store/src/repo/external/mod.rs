@@ -8,6 +8,7 @@
 //! exactly by `str_enum!`-generated `as_str`/`parse`, so an out-of-vocabulary
 //! value is unrepresentable on write and fail-loud on read.
 
+use crate::StorePool;
 use sqlx::SqlitePool;
 
 use super::Repository;
@@ -51,8 +52,10 @@ pub struct SqliteExternalSystemRepo {
 
 impl SqliteExternalSystemRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

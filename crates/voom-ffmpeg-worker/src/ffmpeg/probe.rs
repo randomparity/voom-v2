@@ -1,0 +1,256 @@
+use serde_json::Value;
+use std::path::Path;
+use tokio::process::Command;
+use tokio::time::timeout;
+use voom_worker_protocol::TranscodeVideoProfile;
+
+use super::audio_probe::disposition_bool;
+use super::cover_art;
+use super::process::{classify_process_failure, output_retrying_etxtbsy};
+use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe};
+
+fn is_primary_video(stream: &Value) -> bool {
+    stream.get("codec_type").and_then(Value::as_str) == Some("video")
+        && disposition_bool(stream, "attached_pic") != Some(true)
+}
+
+/// Probes the input file and returns key video stream facts needed for
+/// downscale and copy-video revalidation.
+pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProbe, FfmpegError> {
+    let json = probe_json(config, path).await?;
+    let video_stream = json
+        .get("streams")
+        .and_then(Value::as_array)
+        .and_then(|streams| streams.iter().find(|stream| is_primary_video(stream)))
+        .ok_or_else(|| FfmpegError::FfprobeFailed("no video stream in input".to_owned()))?;
+
+    let width = video_stream
+        .get("width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let height = video_stream
+        .get("height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let codec = video_stream
+        .get("codec_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let pixel_format = video_stream
+        .get("pix_fmt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let codec_profile = video_stream
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let codec_level = video_stream
+        .get("level")
+        .and_then(Value::as_u64)
+        .map(|level_int| {
+            // ffprobe reports level as integer * 10 (e.g., 40 = 4.0)
+            format!("{}.{}", level_int / 10, level_int % 10)
+        });
+
+    let video_stream_count = json
+        .get("streams")
+        .and_then(Value::as_array)
+        .map(|streams| {
+            streams
+                .iter()
+                .filter(|stream| is_primary_video(stream))
+                .count()
+        })
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let forced_subtitle_ordinals = json
+        .get("streams")
+        .and_then(Value::as_array)
+        .map(|streams| {
+            streams
+                .iter()
+                .filter(|stream| {
+                    stream.get("codec_type").and_then(Value::as_str) == Some("subtitle")
+                })
+                .enumerate()
+                .filter_map(|(ordinal, stream)| {
+                    (disposition_bool(stream, "forced") == Some(true)).then_some(ordinal)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(InputProbe {
+        width,
+        height,
+        codec,
+        pixel_format,
+        codec_profile,
+        codec_level,
+        video_stream_count,
+        cover_art: cover_art::from_probe(&json)?,
+        attachment_count: json["streams"].as_array().map_or(0, |streams| {
+            streams
+                .iter()
+                .filter(|stream| stream["codec_type"] == "attachment")
+                .count()
+        }),
+        forced_subtitle_ordinals,
+    })
+}
+
+/// The pixel format `ffprobe` must report for an output conforming to `profile`.
+///
+/// Delegates to the encoder descriptor, which is where the measured surface-to-file
+/// pairings live. The mapping is deliberately not duplicated here: the control plane
+/// verifies the same fact about the same result, and two tables would let the worker and
+/// the control plane disagree about whether an encode conformed.
+fn expected_output_pixel_format(
+    profile: &TranscodeVideoProfile,
+) -> Result<Option<&str>, FfmpegError> {
+    voom_core::expected_output_pixel_format(profile).map_err(FfmpegError::OutputFactsMismatch)
+}
+
+pub(super) async fn probe_output(
+    config: &FfmpegConfig,
+    path: &Path,
+    expected_container: &str,
+    expected_codec: &str,
+    profile: &TranscodeVideoProfile,
+) -> Result<OutputProbe, FfmpegError> {
+    let json = probe_json(config, path).await?;
+    let container = json
+        .pointer("/format/format_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let video_stream = json
+        .get("streams")
+        .and_then(Value::as_array)
+        .and_then(|streams| streams.iter().find(|stream| is_primary_video(stream)));
+
+    let actual_codec = video_stream
+        .and_then(|s| s.get("codec_name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let width = video_stream
+        .and_then(|s| s.get("width"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let height = video_stream
+        .and_then(|s| s.get("height"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let pixel_format = video_stream
+        .and_then(|s| s.get("pix_fmt"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let probe_container = match expected_container {
+        "mkv" => "matroska",
+        "mp4" => "mp4",
+        other => other,
+    };
+    if !container.split(',').any(|name| name == probe_container) {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "expected {expected_container} output, got container={container}"
+        )));
+    }
+    // Map ffprobe codec names to canonical forms for comparison
+    let canonical_actual = canonical_output_codec(actual_codec);
+    if canonical_actual != expected_codec {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "expected {expected_codec} codec, got {actual_codec}"
+        )));
+    }
+    // Validate dimension caps when set
+    if let Some(max_w) = profile.max_width
+        && width > max_w
+    {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "output width {width} exceeds cap {max_w}"
+        )));
+    }
+    if let Some(max_h) = profile.max_height
+        && height > max_h
+    {
+        return Err(FfmpegError::OutputFactsMismatch(format!(
+            "output height {height} exceeds cap {max_h}"
+        )));
+    }
+    // Validate pixel format when constrained. An unknown (empty) output
+    // pixel_format under a constraint is non-conforming — fail fast, matching
+    // validate_copy_video_preconditions.
+    if let Some(expected_pf) = expected_output_pixel_format(profile)? {
+        if pixel_format.is_empty() {
+            return Err(FfmpegError::OutputFactsMismatch(format!(
+                "expected pixel_format {expected_pf}, but output pixel_format is unknown"
+            )));
+        }
+        if pixel_format != expected_pf {
+            return Err(FfmpegError::OutputFactsMismatch(format!(
+                "expected pixel_format {expected_pf}, got {pixel_format}"
+            )));
+        }
+    }
+
+    Ok(OutputProbe {
+        container: expected_container.to_owned(),
+        video_codec: expected_codec.to_owned(),
+        width,
+        height,
+        pixel_format,
+    })
+}
+
+/// Maps ffprobe codec names to canonical voom-worker-protocol forms.
+fn canonical_output_codec(codec: &str) -> &str {
+    match codec {
+        "hevc" | "h265" => "hevc",
+        "av1" => "av1",
+        other => other,
+    }
+}
+
+pub(super) async fn probe_json(config: &FfmpegConfig, path: &Path) -> Result<Value, FfmpegError> {
+    let mut command = Command::new(&config.ffprobe_path);
+    command
+        .arg("-v")
+        .arg("error")
+        .arg("-print_format")
+        .arg("json")
+        .arg("-show_format")
+        .arg("-show_streams")
+        .arg(path)
+        .kill_on_drop(true);
+    let output = timeout(
+        config.process_timeout,
+        output_retrying_etxtbsy(&mut command),
+    )
+    .await
+    .map_err(|_| FfmpegError::FfprobeFailed("ffprobe timed out".to_owned()))?
+    .map_err(|err| FfmpegError::FfprobeFailed(err.to_string()))?;
+    if !output.status.success() {
+        return Err(classify_process_failure(
+            &output,
+            FfmpegError::FfprobeFailed,
+        ));
+    }
+    if !output.stderr.is_empty() {
+        return Err(FfmpegError::FfprobeFailed(
+            "ffprobe reported errors; check media integrity and configured ffprobe".to_owned(),
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|err| FfmpegError::FfprobeFailed(format!("invalid ffprobe JSON: {err}")))
+}
+
+#[cfg(test)]
+#[path = "probe_test.rs"]
+mod tests;

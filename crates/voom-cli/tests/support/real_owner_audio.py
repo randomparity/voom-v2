@@ -46,6 +46,11 @@ def probe(ffprobe, path, stage):
     ], stage))
 
 
+# The companion follows the source's last audio stream, so it takes the index the
+# trailing subtitle has in the source and moves that subtitle back by one.
+COMPANION_INDEX = 3
+
+
 def integer_wave(path, bits, channels=6, frames=48000, mask=None):
     mask = mask or {1: 4, 2: 3, 6: 0x3F, 8: 0x63F}[channels]
     limit = 1 << (bits - 1)
@@ -124,7 +129,7 @@ def packets(probe_result, index, timing=False):
 def check_lossy_signal(ffmpeg, source, output, stage, downmix):
     channels = 2 if downmix else 6
     witnesses = []
-    for path, index in ((source, 1), (output, 4 if downmix else 1)):
+    for path, index in ((source, 1), (output, COMPANION_INDEX if downmix else 1)):
         decoded = run([ffmpeg, "-v", "error", "-i", path, "-map", f"0:{index}",
                        "-ac", channels, "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"], stage)
         witnesses.append(array.array("f", decoded))
@@ -167,7 +172,7 @@ def check_preservation(before, after, codec, downmix, timing_differences):
     source, result = before["streams"], after["streams"]
     assert len(result) == len(source) + int(downmix), "unexpected stream set"
     assert after["format"]["tags"]["title"] == before["format"]["tags"]["title"]
-    target = result[-1] if downmix else result[1]
+    target = result[COMPANION_INDEX if downmix else 1]
     assert target["codec_name"] == codec, target
     assert target["sample_rate"] == "48000", target
     assert target["channels"] == (2 if downmix else 6), target
@@ -188,15 +193,16 @@ def check_preservation(before, after, codec, downmix, timing_differences):
         assert actual_bits == expected_bits, (expected_bits, target)
     copied = range(len(source)) if downmix else (0, 2, 3)
     for index in copied:
-        assert result[index]["codec_name"] == source[index]["codec_name"]
-        assert tags(result[index]) == tags(source[index]), f"copied stream {index} user metadata"
-        assert result[index]["disposition"] == source[index]["disposition"]
+        moved = index + int(downmix and index >= COMPANION_INDEX)
+        assert result[moved]["codec_name"] == source[index]["codec_name"]
+        assert tags(result[moved]) == tags(source[index]), f"copied stream {index} user metadata"
+        assert result[moved]["disposition"] == source[index]["disposition"]
         assert packets(before, index), f"copied stream {index} has no packets"
-        assert packets(before, index) == packets(after, index), (
+        assert packets(before, index) == packets(after, moved), (
             f"copied stream {index} payload changed")
-        assert result[index]["time_base"] == source[index]["time_base"], "copied time base changed"
+        assert result[moved]["time_base"] == source[index]["time_base"], "copied time base changed"
         expected = packets(before, index, True)
-        actual = packets(after, index, True)
+        actual = packets(after, moved, True)
         if expected != actual:
             timing_differences.append({"codec": codec, "downmix": downmix, "stream": index,
                                        "expected": expected, "actual": actual})
@@ -242,7 +248,7 @@ def check_lineage(stack, execution, codec, source_version):
         ).fetchall()
     assert len(rows) == 1, rows
     row = rows[0]
-    assert row[:5] == (1, 4, codec, 2, 0), row
+    assert row[:5] == (1, COMPANION_INDEX, codec, 2, 0), row
     assert row[5:] == (source_version, phase["produced_file_version_id"]), row
 
 
@@ -250,7 +256,7 @@ def check_archival_samples(ffmpeg, source, output, stage, codec, downmix, source
     reference_bits = 16 if codec == "pcm_s16le" else source_bits
     expected = decode(ffmpeg, source, 1, stage, 2 if downmix else None,
                       reference_bits if downmix else 32)
-    actual = decode(ffmpeg, output, 4 if downmix else 1, stage, 2 if downmix else None)
+    actual = decode(ffmpeg, output, COMPANION_INDEX if downmix else 1, stage, 2 if downmix else None)
     assert expected == actual, "canonical decoded integer samples differ"
     if downmix:
         assert decode(ffmpeg, source, 1, stage) == decode(ffmpeg, output, 1, stage)
@@ -268,8 +274,7 @@ def execute_case(stack, source, codec, mode, tools, stage, output, timing_differ
     assert plan["summary"]["executable_node_count"] == 1
     assert plan["summary"]["blocked_node_count"] == 0
     previous = set(output.rglob("*.mkv"))
-    execution = stack.voom("compliance", "execute", *select, "--staging-root", stage,
-                           "--output-dir", output)["data"]
+    execution = stack.voom("compliance", "execute", *select, "--output-dir", output)["data"]
     assert execution["summary"]["failure_count"] == 0, execution
     assert execution["summary"]["per_operation"]["transcode_audio"]["success_count"] == 1
     assert len(execution["file_phases"]) == 1
@@ -320,7 +325,7 @@ def execute_negative(stack, source, codec, version, diagnostic, stage, output, n
     existing = set(stage.rglob("*")) | set(output.rglob("*"))
     try:
         stack.voom(
-            "compliance", "execute", *select, "--staging-root", stage, "--output-dir", output)
+            "compliance", "execute", *select, "--output-dir", output)
     except RuntimeError as error:
         assert "exit 2" in str(error), error
         evidence = json.loads((stack.evidence / f"cli-{stack.counter:04}.json").read_text())

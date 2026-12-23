@@ -1,11 +1,11 @@
 //! Couple failed canonical routing tickets to their active scan sessions.
 
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     NodeId, OperationKind, ScanSessionId, ScanSessionStatus, ScanTerminalReason, StorageRootId,
     VoomError,
 };
+use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::tx::begin_read_then_write;
 
@@ -17,7 +17,7 @@ use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 impl ControlPlane {
     pub(crate) async fn fail_scan_for_failed_ticket_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket: &Ticket,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
@@ -54,7 +54,7 @@ impl ControlPlane {
             )));
         }
         let session = self
-            .scan_sessions
+            .scan_session_repo()
             .get_in_tx(tx, session_id)
             .await?
             .ok_or_else(|| {
@@ -70,7 +70,7 @@ impl ControlPlane {
             ScanSessionStatus::Requested | ScanSessionStatus::Running
         ) {
             let failed = self
-                .scan_sessions
+                .scan_session_repo()
                 .terminalize_in_tx(
                     tx,
                     session_id,
@@ -91,7 +91,7 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "scan: recover failed routing tickets").await?;
         let candidates = self
-            .tickets
+            .tickets()
             .failed_scan_run_candidates_in_tx(&mut tx)
             .await?;
         for ticket in &candidates {

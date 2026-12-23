@@ -42,10 +42,9 @@ just stress-constrained --write-bps 40M --print-plan
 ```
 
 The CPU-load cell deliberately omits `--load` from its preflight. Debt record
-[`0006`](../debt/0006-run-constrained-leaks-load-hogs.md) documents that load generators outlive
-the wrapped command. Fresh, isolated runners contain that leak, and the real test starts the load
-only once. Do not run concurrent load-bearing wrapper invocations on one local host until the debt
-is resolved.
+[`0006`](../debt/0006-run-constrained-leaks-load-hogs.md) (resolved) documents that load generators
+used to outlive the wrapped command; the wrapper now reaps them on normal, failing, and interrupted
+exits. Fresh, isolated runners remain the scheduled-run design.
 
 ## Failure reporting
 
