@@ -995,6 +995,63 @@ async fn an_invalid_stored_pairing_is_refused_at_the_next_update() {
     assert_eq!(repaired.default_staging_root_id, Some(p.staging.id));
 }
 
+// Databases written before retirement checked its references can hold a retired default.
+#[tokio::test]
+async fn a_stored_retired_default_is_refused_at_the_next_update() {
+    let p = pairing().await;
+    let defaults = [Some(p.staging.id), Some(p.output.id), None];
+    let media = p.create("/media", defaults).await.unwrap();
+    let stager = p.create("/other", [Some(p.staging.id), None, None]);
+    let stager = stager.await.unwrap();
+    sqlx::query("UPDATE library_roots SET state = 'retired', enabled = 0 WHERE id = ?")
+        .bind(i64::try_from(p.output.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+    let retired = format!("default storage root {} is missing, retired", p.output.id);
+
+    // Named directly by one root, and reached through the staging root by the other.
+    for id in [media.id, stager.id] {
+        let untouched = LibraryRootUpdate::default();
+        let refused = p.repo.update_library_root(id, untouched, at(50)).await;
+        assert_conflict(refused, &[&retired]);
+    }
+    let absent = naming([None, Some(StorageRootId(9_999)), None]);
+    let refused = p.repo.update_library_root(p.foreign.id, absent, at(50));
+    assert_conflict(refused.await, &["default storage root 9999 is missing"]);
+    let clear = LibraryRootUpdate {
+        default_staging_root_id: Some(None),
+        ..LibraryRootUpdate::default()
+    };
+    p.repo
+        .update_library_root(stager.id, clear, at(50))
+        .await
+        .unwrap();
+}
+
+// The invalid row is the one that stages here, so this root stays editable.
+#[tokio::test]
+async fn a_staging_root_stored_without_an_output_default_accepts_other_updates() {
+    let p = pairing().await;
+    let media = p.create("/media", [None; 3]).await.unwrap();
+    sqlx::query("UPDATE library_roots SET default_staging_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(p.output.id.0).unwrap())
+        .bind(i64::try_from(media.id.0).unwrap())
+        .execute(&p.repo.pool)
+        .await
+        .unwrap();
+    let update = LibraryRootUpdate {
+        stability_seconds: Some(9),
+        ..LibraryRootUpdate::default()
+    };
+    let updated = p
+        .repo
+        .update_library_root(p.output.id, update, at(50))
+        .await
+        .unwrap();
+    assert_eq!(updated.stability_seconds, 9);
+}
+
 // ADR 0097: a staging default contains pre-promotion artifacts, so retiring it while a
 // live root still resolves to it would strand them (#626).
 #[tokio::test]
