@@ -208,11 +208,11 @@ trap 'signalled=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null' INT TERM 
 child=$!
 [ -z "$signalled" ] || kill -TERM "$child" 2>/dev/null
 # A trapped signal interrupts `wait` with status >128 while the child is still
-# alive, so wait again until the child is gone to read its real exit status.
+# alive, so wait until the child is gone. The last `wait` then reads its real
+# exit status, which bash keeps, even when the child ended before the check.
 wait "$child"
-status=$?
 while kill -0 "$child" 2>/dev/null; do
 	wait "$child"
-	status=$?
 done
-exit "$status"
+wait "$child"
+exit "$?"
