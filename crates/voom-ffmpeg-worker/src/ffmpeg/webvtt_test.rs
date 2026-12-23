@@ -42,6 +42,16 @@ fn text_is_kept_apart_from_webvtt_markup() {
         ("<i.loud>Hi</i> <v Ann>there</v>", "<i>Hi</i> there"),
         ("<c.yellow>a</c><00:00:01.000>b <lang en>c</lang>", "ab c"),
         ("5 < 6 and 7 > 3, a <b", "5 < 6 and 7 > 3, a <b"),
+        ("5<6 and 7>3", "5<6 and 7>3"),
+        ("I <3 you -> bye", "I <3 you -> bye"),
+        ("a <b and c> d", "a <b and c> d"),
+        ("<<sighs>> <i>ok</i>", "<<sighs>> <i>ok</i>"),
+        ("one\0 two\0", "one two"),
+        (
+            "00:00:05,000 --&gt; 00:00:06,000\na --> b",
+            "00:00:05,000 --\u{2060}> 00:00:06,000\na --> b",
+        ),
+        ("a & b&nbsp;c", "a & b\u{a0}c"),
         ("&amp;&lt;&gt;&quot;&apos;", "&<>\"'"),
         ("10&nbsp;000 &#169; &#xA9;", "10\u{a0}000 \u{a9} \u{a9}"),
         ("&amp;lt; Q&A; &#10; &#xD800;", "&lt; Q&A; &#10; &#xD800;"),
@@ -49,6 +59,17 @@ fn text_is_kept_apart_from_webvtt_markup() {
         ("<v Ann></v>", ""),
     ] {
         assert_eq!(srt_text(cue), expected, "{cue}");
+    }
+}
+
+#[test]
+fn a_large_cue_of_unfinished_markup_is_read_in_linear_time() {
+    for mark in ["<", "&"] {
+        let cue = mark.repeat(4_000_000);
+        let started = std::time::Instant::now();
+        assert_eq!(srt_text(&cue), cue);
+        // Searching the rest of the cue at each mark would take minutes.
+        assert!(started.elapsed().as_secs() < 30, "{mark}");
     }
 }
 

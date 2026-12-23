@@ -252,10 +252,12 @@ fn srt_document(probe: &Value) -> Result<String, FfmpegError> {
 }
 
 /// Cue text for SRT: italic, bold and underline tags stay, other `WebVTT` tags go, and
-/// character references become characters. Blank lines go because they would end the cue.
+/// character references become characters. Blank lines go because they would end the cue,
+/// and NUL characters because `FFmpeg` stops reading an SRT file at one.
 fn srt_text(cue: &str) -> String {
+    let cue = cue.replace('\0', "");
     let mut text = String::with_capacity(cue.len());
-    let mut rest = cue;
+    let mut rest = cue.as_str();
     while let Some(at) = rest.find(['<', '&']) {
         let (before, special) = rest.split_at(at);
         text.push_str(before);
@@ -271,32 +273,56 @@ fn srt_text(cue: &str) -> String {
     text.push_str(rest);
     text.split(['\n', '\r'])
         .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            // `FFmpeg` would read such a line as the timing of a new cue. The invisible
+            // word joiner prevents that.
+            if line
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit() || "+-".contains(c))
+            {
+                line.replace("-->", "--\u{2060}>")
+            } else {
+                line.to_owned()
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// The SRT form of the tag that starts `text`, and the tag's length. `None` when `<` starts
-/// no tag, as in `5 < 6`.
+/// no `WebVTT` tag, as in `5<6 and 7>3`.
 fn tag(text: &str) -> Option<(String, usize)> {
-    let end = text.find('>')?;
-    let body = &text[1..end];
-    if !body.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/') {
+    let end = 1 + text[1..].find(['<', '>'])?;
+    if !text[end..].starts_with('>') {
         return None;
     }
-    let name = body.split(['.', ' ', '\t', '\n']).next().unwrap_or(body);
-    let kept = matches!(name, "i" | "/i" | "b" | "/b" | "u" | "/u");
-    let replacement = if kept {
-        format!("<{name}>")
-    } else {
-        String::new()
+    let body = &text[1..end];
+    let (name, annotation) = body.split_once([' ', '\t', '\n']).unwrap_or((body, ""));
+    let name = name.split('.').next().unwrap_or(name);
+    let replacement = match name.strip_prefix('/').unwrap_or(name) {
+        "i" | "b" | "u" if annotation.trim().is_empty() => format!("<{name}>"),
+        "c" | "ruby" | "rt" if annotation.trim().is_empty() => String::new(),
+        "v" | "lang" => String::new(),
+        _ if is_timestamp(body) => String::new(),
+        _ => return None,
     };
     Some((replacement, end + 1))
+}
+
+/// Whether a tag body is a time inside the cue, as in `<00:01.000>`.
+fn is_timestamp(body: &str) -> bool {
+    body.contains(':')
+        && body.contains('.')
+        && body.chars().all(|c| c.is_ascii_digit() || ":.".contains(c))
 }
 
 /// The character that the reference at the start of `text` stands for, and the reference's
 /// length. `None` leaves an unknown reference as it is.
 fn character_reference(text: &str) -> Option<(String, usize)> {
-    let end = text.find(';')?;
+    let end = 1 + text[1..].find([';', '&'])?;
+    if !text[end..].starts_with(';') {
+        return None;
+    }
     let name = &text[1..end];
     let character = match name {
         "amp" => '&',
