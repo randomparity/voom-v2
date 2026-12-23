@@ -1799,6 +1799,7 @@ operator action that, once taken, makes a fresh attempt viable.
 | `policy_validation_error`      | `non_retriable`     |
 | `missing_capability`           | `non_retriable`     |
 | `malformed_worker_result`      | `non_retriable`     |
+| `worker_config_invalid`        | `non_retriable`     |
 | `user_cancellation`            | `non_retriable`     |
 | `stale_identity_evidence`      | `operator_required` |
 | `closure_resolution_incomplete`| `operator_required` |

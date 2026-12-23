@@ -199,7 +199,7 @@ async fn transcode_audio_existing_output_path_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -253,7 +253,7 @@ async fn transcode_audio_rejects_unsupported_codec_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -269,7 +269,7 @@ async fn transcode_audio_rejects_unknown_profile_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -286,7 +286,7 @@ async fn synthesize_audio_without_target_channels_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -305,7 +305,7 @@ async fn extract_audio_output_path_outside_staging_root_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -458,7 +458,7 @@ async fn extract_audio_rejects_plural_path_collision_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(!marker.exists());
 }
 
@@ -509,7 +509,7 @@ async fn missing_audio_encoder_fails_before_input_access() {
         );
         let config = config(dir.path()).with_available_audio_encoders(Vec::new());
         let error = handle_transcode_audio(&request, &config).await.unwrap_err();
-        assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+        assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
         assert!(
             error.to_string().contains(&format!("encoder `{encoder}`")),
             "{error}"
@@ -533,7 +533,7 @@ async fn missing_audio_encoder_for_extraction_fails_before_input_access() {
     );
     let config = config(dir.path()).with_available_audio_encoders(Vec::new());
     let error = handle_extract_audio(&request, &config).await.unwrap_err();
-    assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(error.to_string().contains("encoder `libopus`"), "{error}");
     assert!(!Path::new(&request.output.path).exists());
 }
@@ -554,7 +554,7 @@ async fn lossless_settings_on_lossy_target_fail_before_mutation() {
     let error = handle_transcode_audio(&request, &config(dir.path()))
         .await
         .unwrap_err();
-    assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         error.to_string().contains("lossless audio settings"),
         "{error}"
@@ -581,7 +581,7 @@ async fn missing_pcm_mux_capability_fails_before_input_access() {
         let error = handle_transcode_audio(&request, &config(dir.path()))
             .await
             .unwrap_err();
-        assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+        assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
         assert!(error.to_string().contains("pcm_wavex"), "{error}");
         assert!(!Path::new(&request.output.path).exists());
     }
@@ -607,7 +607,7 @@ async fn pcm_precision_conflict_precedes_encoder_and_input_access() {
         });
         let config = config(dir.path()).with_available_audio_encoders(Vec::new());
         let error = handle_transcode_audio(&request, &config).await.unwrap_err();
-        assert_eq!(error.error_code(), ErrorCode::ConfigInvalid);
+        assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
         assert!(
             error.to_string().contains("PCM precision settings"),
             "{error}"

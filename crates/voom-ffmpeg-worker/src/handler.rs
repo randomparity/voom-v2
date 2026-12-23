@@ -72,9 +72,8 @@ impl TranscodeVideoError {
     #[must_use]
     pub const fn failure_class(&self) -> FailureClass {
         match self {
-            Self::ConfigInvalid { .. } | Self::MalformedWorkerResult { .. } => {
-                FailureClass::MalformedWorkerResult
-            }
+            Self::ConfigInvalid { .. } => FailureClass::WorkerConfigInvalid,
+            Self::MalformedWorkerResult { .. } => FailureClass::MalformedWorkerResult,
             Self::ArtifactUnavailable { .. } => FailureClass::ArtifactUnavailable,
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
             Self::ExternalSystemUnavailable { .. } => FailureClass::ExternalSystemUnavailable,
@@ -84,10 +83,7 @@ impl TranscodeVideoError {
 
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
-        match self {
-            Self::ConfigInvalid { .. } => ErrorCode::ConfigInvalid,
-            _ => self.failure_class().into_error_code(),
-        }
+        self.failure_class().into_error_code()
     }
 
     #[must_use]

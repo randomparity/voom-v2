@@ -67,7 +67,7 @@ async fn handler_rejects_existing_output() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("output path already exists"));
 }
 
@@ -89,7 +89,7 @@ async fn handler_rejects_dangling_output_symlink() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("output path already exists"));
     assert!(!target.exists());
 }
@@ -122,7 +122,7 @@ async fn handler_rejects_output_path_escape() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("escapes staging root"));
 }
 
@@ -135,7 +135,7 @@ async fn handler_rejects_non_canonical_staging_root() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("staging root must be canonical"));
 }
 
@@ -156,7 +156,7 @@ async fn handler_rejects_no_video_selection() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("at least one video stream"));
 }
 
@@ -170,7 +170,7 @@ async fn handler_rejects_dropping_source_video_tracks_before_provider_run() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string()
             .contains("must keep all source video streams")
@@ -188,7 +188,7 @@ async fn handler_rejects_dropping_final_source_audio_before_provider_run() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string().contains("at least one source audio"),
         "{err}"
@@ -273,7 +273,7 @@ async fn handler_rejects_attachment_in_track_flag_selection() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string()
             .contains("default_streams cannot contain attachments"),
@@ -290,7 +290,7 @@ async fn handler_rejects_default_streams_outside_keep_streams() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("default_streams must be a subset"));
 }
 
@@ -302,7 +302,7 @@ async fn handler_rejects_clear_default_streams_outside_keep_streams() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string()
             .contains("clear_default_streams must be a subset")
@@ -317,7 +317,7 @@ async fn handler_rejects_duplicate_head_refs_before_provider_run() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("duplicate snapshot_stream_id"));
     assert!(!tokio::fs::try_exists(&request.output.path).await.unwrap());
 }
@@ -330,7 +330,7 @@ async fn handler_rejects_head_streams_outside_keep_streams_before_provider_run()
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("head_streams must be a subset"));
     assert!(!tokio::fs::try_exists(&request.output.path).await.unwrap());
 }
@@ -348,7 +348,7 @@ async fn handler_rejects_attachment_head_before_remux_run() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string()
             .contains("head_streams cannot contain attachments")
@@ -735,7 +735,7 @@ async fn handler_rejects_overwrite_true() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("overwrite must be false"));
 }
 
@@ -747,7 +747,7 @@ async fn handler_rejects_unsupported_output_container() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("container must be mkv"));
 }
 
@@ -759,7 +759,7 @@ async fn handler_rejects_duplicate_keep_snapshot_stream_id() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("duplicate snapshot_stream_id"));
 }
 
@@ -771,7 +771,7 @@ async fn handler_rejects_duplicate_keep_provider_index() {
 
     let err = handle_remux(&request, &fixture.config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("duplicate provider_stream_index"));
 }
 
@@ -1620,8 +1620,8 @@ async fn option_like_remux_paths_are_rejected_before_file_access_or_identify() {
             request.output.path = "-clip.mkv".to_owned();
         }
         let err = handle_remux(&request, &config).await.unwrap_err();
-        assert_eq!(err.failure_class(), FailureClass::MalformedWorkerResult);
-        assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+        assert_eq!(err.failure_class(), FailureClass::WorkerConfigInvalid);
+        assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
         assert!(err.to_string().contains(field), "{err}");
         assert!(err.to_string().contains("must not begin with '-'"), "{err}");
     }

@@ -325,6 +325,7 @@ pub(super) fn voom_error_for_failure_class(class: FailureClass, message: String)
         C::UserCancellation => VoomError::UserCancellation(message),
         C::MalformedMedia => VoomError::MalformedMedia(message),
         C::MalformedTicketPayload => VoomError::MalformedTicketPayload(message),
+        C::WorkerConfigInvalid => VoomError::WorkerConfigInvalid(message),
         C::StaleIdentityEvidence => VoomError::StaleIdentityEvidence(message),
         C::ClosureResolutionIncomplete => VoomError::ClosureResolutionIncomplete(message),
         C::BlockedByActiveUseLease => VoomError::BlockedByUseLease(message),

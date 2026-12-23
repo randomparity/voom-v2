@@ -457,8 +457,8 @@ async fn option_like_probe_path_is_rejected_before_spawn() {
         let err = run_ffprobe_json(Path::new(path), &config)
             .await
             .expect_err("option-like path must be rejected without spawning the missing binary");
-        assert_eq!(err.failure_class(), FailureClass::MalformedWorkerResult);
-        assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+        assert_eq!(err.failure_class(), FailureClass::WorkerConfigInvalid);
+        assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
         assert_eq!(err.payload()["stage"], "input_path");
     }
 }

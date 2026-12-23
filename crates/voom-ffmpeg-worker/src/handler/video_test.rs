@@ -65,7 +65,7 @@ async fn output_path_escape_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[tokio::test]
@@ -84,7 +84,7 @@ async fn dash_leading_input_path_is_config_invalid_not_unavailable() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
 }
 
 #[cfg(unix)]
@@ -101,7 +101,7 @@ async fn existing_video_output_symlink_is_config_invalid() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("already exists"));
 }
 
@@ -118,7 +118,7 @@ async fn unsupported_output_contract_is_rejected_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(!tokio::fs::try_exists(&request.output.path).await.unwrap());
 }
 
@@ -135,7 +135,7 @@ async fn unsupported_profile_contract_is_rejected_before_ffmpeg() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     let message = err.to_string();
     assert!(
         message.contains("default-hevc") && message.contains("unknown encoder `libx264`"),
@@ -174,7 +174,7 @@ async fn unavailable_encoder_is_config_invalid_before_ffmpeg() {
 
     let err = handle_transcode_video(&request, &config).await.unwrap_err();
 
-    assert_eq!(err.error_code(), ErrorCode::ConfigInvalid);
+    assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(
         err.to_string().contains("libaom-av1") && err.to_string().contains("not available"),
         "unexpected error: {err}"

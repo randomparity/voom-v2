@@ -209,8 +209,7 @@ fn canonical_existing_dir_no_symlink(path: &Path) -> Result<PathBuf, VerifyArtif
 }
 
 /// A path that fails containment is a malformed request from the trusted
-/// control plane, so it maps to the terminal `MalformedWorkerResult` class
-/// (the same failure class the ffmpeg worker's `ConfigInvalid` produces).
+/// control plane, so it maps to the terminal `MalformedWorkerResult` class.
 fn containment_error(message: String) -> VerifyArtifactError {
     VerifyArtifactError::MalformedWorkerResult {
         payload: serde_json::json!({ "stage": "validate_staging_root", "message": message }),
