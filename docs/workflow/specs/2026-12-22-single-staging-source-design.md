@@ -17,9 +17,12 @@ differed, a run succeeded but left its results in staging and never reclaimed in
   `<staging root>/.committed/<family>/<rest>`, where the family is `transcode`, `remux` or
   `audio`. The working directory is read from that path, so results from roots with different
   staging defaults are each delivered correctly in one run.
-- A recorded path without that shape is not a staged result and is left alone.
-- Without `--output-dir` nothing is delivered or reclaimed, and each staged result is reported in
-  a warning. This is unchanged.
+- A recorded path without that shape is not a staged result and is left alone. Neither is a
+  result whose commit record says it was already placed: an output folder may have such a name too.
+- Delivery still reads the output root from the root the staged file is on, so every staging root
+  needs a default output root that contains `--output-dir`.
+- Without `--output-dir` nothing is delivered or reclaimed, and each final result left in staging
+  is logged as a warning. The command result does not list them.
 - The coordinator still moves files itself; this change gives it no new filesystem access.
 
 Moving delivery to the owner node and validating root defaults (#616) are not part of this change.
@@ -35,8 +38,8 @@ Moving delivery to the owner node and validating root defaults (#616) are not pa
 
 - **Actors and deployments:** a local operator, scripts and CI running the CLI on a host that can
   reach both the staging and output directories.
-- **Invariants:** source files are never moved or deleted; delivery never overwrites; only paths
-  inside a `.committed/<family>` folder are delivered or reclaimed.
+- **Invariants:** source files are never moved or deleted; delivery never overwrites; only results
+  inside a `.committed/<family>` folder that are not already placed are delivered or reclaimed.
 - **Accepted:** a script still passing `--staging-root` fails with `BAD_ARGS` before any work
   starts. The product is pre-release and every in-repository caller is updated here.
 - **Covered elsewhere:** containment of staged paths in their registered root (ADR 0097); unusable
@@ -45,6 +48,7 @@ Moving delivery to the owner node and validating root defaults (#616) are not pa
 ## Validation
 
 - Unit: the working directory is found for each family and refused for other paths; two results in
-  different staging roots are both delivered; no output directory leaves results staged with a
+  different staging roots are both delivered with one sidecar layout; a placed result under an
+  output folder named `.committed/<family>` is neither moved nor reclaimed; no output directory leaves results staged with a
   warning.
 - End to end: the two-phase, operator-execution and published-grammar flows run without the option.

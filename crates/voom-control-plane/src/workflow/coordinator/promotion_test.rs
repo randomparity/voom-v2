@@ -52,7 +52,7 @@ fn promotion_layout_uses_input_root_for_primary_assets() {
         Some(Path::new("/library/show/S01")),
         Path::new("/library"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio"),
+        Path::new(""),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -65,7 +65,7 @@ fn promotion_layout_flattens_a_single_sidecar_operation_dir() {
         Some(Path::new("/stage/.committed/audio/v8")),
         Path::new("/library/show/S01"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio/v8"),
+        Path::new("v8"),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -78,7 +78,7 @@ fn promotion_layout_scopes_sidecar_to_branch_source_subtree() {
         Some(Path::new("/stage/.committed/audio/v8")),
         Path::new("/library"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio/v8"),
+        Path::new("v8"),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -91,7 +91,7 @@ fn promotion_layout_preserves_multiple_sidecar_operation_dirs() {
         Some(Path::new("/stage/.committed/audio/v8")),
         Path::new("/library/show/S01"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio"),
+        Path::new(""),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -1034,6 +1034,10 @@ fn working_dir_is_the_committed_family_folder_of_a_path() {
             Some("/s/.committed/audio"),
         ),
         ("/.committed/transcode/a.mkv", Some("/.committed/transcode")),
+        (
+            "/x/.committed/remux/stage/.committed/audio/a.ogg",
+            Some("/x/.committed/remux/stage/.committed/audio"),
+        ),
         ("/s/.committed/remux", None),
         ("/s/.committed/other/a.mkv", None),
         ("/s/committed/remux/a.mkv", None),
@@ -1065,6 +1069,57 @@ async fn promotion_follows_each_result_to_its_own_staging_root() {
             Some(CommitPlacementState::Placed)
         );
     }
+}
+
+#[tokio::test]
+async fn sidecars_from_two_staging_roots_share_one_layout() {
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output");
+    let mut locations = Vec::new();
+    for (staging, operation) in [("staging-a", "operation-0"), ("staging-b", "operation-1")] {
+        let dir = tmp
+            .path()
+            .join(staging)
+            .join(".committed/audio")
+            .join(operation);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("track.ogg");
+        let sidecar = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+        locations.push(sidecar.location_id);
+    }
+    cp.promote_terminal_artifacts(Some(&output), &locations, tmp.path(), None)
+        .await
+        .unwrap();
+    for operation in ["operation-0", "operation-1"] {
+        assert!(output.join(operation).join("track.ogg").exists());
+    }
+    assert!(!output.join("staging-a").exists());
+}
+
+// An operator's output folder may itself be called `.committed/remux`. A delivered file
+// there must be neither delivered again nor reclaimed.
+#[tokio::test]
+async fn delivered_results_are_left_alone_whatever_their_folder_is_called() {
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output/.committed/remux");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
+    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+    let scope = [artifact.location_id];
+    for _ in 0..2 {
+        cp.promote_terminal_artifacts(Some(&output), &scope, tmp.path(), None)
+            .await
+            .unwrap();
+        assert!(output.join("out.mkv").exists());
+        assert_eq!(
+            placement_of(&cp, artifact.location_id).await,
+            Some(CommitPlacementState::Placed)
+        );
+    }
+    let delivered = output.join("out.mkv");
+    let staged = cp.staged_working_dir(artifact.location_id, &delivered);
+    assert_eq!(staged.await.unwrap(), None);
 }
 
 #[tokio::test]

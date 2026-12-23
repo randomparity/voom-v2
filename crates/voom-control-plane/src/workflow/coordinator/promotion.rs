@@ -23,14 +23,16 @@ use crate::cases::commit_tx;
 use crate::workflow::coordinator::finalize::WorkingDirArtifact;
 use voom_store::tx::begin_write_first;
 
-/// The `<staging root>/.committed/<family>` directory holding a committed artifact
-/// that has not been promoted, or `None` for a path outside one.
+/// The `<staging root>/.committed/<family>` directory a result was committed into, or
+/// `None` for a path outside one.
 ///
-/// Read from the artifact's own address: the owner node commits into the root that
-/// `default_staging_root_id` named at the time, so no setting has to repeat it.
+/// Read from the result's own address: the owner node commits into the root that
+/// `default_staging_root_id` named at the time, so no setting has to repeat it. An
+/// operator's own folders can have these names too, so the path alone does not show
+/// that a result is still staged; see `staged_working_dir`.
 fn working_dir(path: &Path) -> Option<PathBuf> {
     let parts = path.components().collect::<Vec<_>>();
-    let end = parts.windows(2).position(|pair| {
+    let end = parts.windows(2).rposition(|pair| {
         pair[0].as_os_str() == ".committed"
             && ["transcode", "remux", "audio"]
                 .iter()
@@ -67,6 +69,8 @@ fn promotion_common_root(source_root: &Path, source_dirs: &[PathBuf]) -> PathBuf
     }
 }
 
+/// Where a result goes below the output directory. `auxiliary_root` is the folder shared
+/// by the batch's sidecars, relative to the working directory each was committed into.
 fn promotion_relative_dir(
     source_dir: Option<&Path>,
     source_root: &Path,
@@ -81,9 +85,8 @@ fn promotion_relative_dir(
     let Some(source_dir) = source_dir else {
         return branch_relative;
     };
-    if source_dir.starts_with(working_root)
-        && !auxiliary_root.as_os_str().is_empty()
-        && let Ok(relative) = source_dir.strip_prefix(auxiliary_root)
+    if let Ok(inside_working) = source_dir.strip_prefix(working_root)
+        && let Ok(relative) = inside_working.strip_prefix(auxiliary_root)
     {
         return branch_relative.join(relative);
     }
@@ -742,10 +745,7 @@ impl ControlPlane {
         let Some(output_dir) = output_dir else {
             return Ok(());
         };
-        if !tips
-            .iter()
-            .any(|(_, current)| working_dir(current).is_some())
-        {
+        if tips.iter().all(|(_, _, working)| working.is_none()) {
             return Ok(());
         }
         // Pass 1: collect terminal artifacts and their original source dirs.
@@ -755,8 +755,7 @@ impl ControlPlane {
         let mut candidates = Vec::new();
         let mut source_dirs = Vec::new();
         let mut auxiliary_dirs = Vec::new();
-        for (artifact, current) in tips {
-            let working = working_dir(&current);
+        for (artifact, current, working) in tips {
             let source_dir = self
                 .scoped_promotion_source_path(
                     &artifact,
@@ -767,12 +766,10 @@ impl ControlPlane {
                 .and_then(|path| path.parent().map(Path::to_path_buf));
             if let Some(dir) = &source_dir {
                 source_dirs.push(dir.clone());
-                if self
-                    .is_auxiliary_promotion_source(artifact.location_id, dir, working.as_deref())
-                    .await?
-                {
-                    auxiliary_dirs.push(dir.clone());
-                }
+                auxiliary_dirs.extend(
+                    self.auxiliary_source_dir(artifact.location_id, dir, working.as_deref())
+                        .await?,
+                );
             }
             if let Some(working) = working {
                 candidates.push((artifact, current, working, source_dir));
@@ -790,10 +787,8 @@ impl ControlPlane {
         let legacy_auxiliary_dirs = candidates
             .iter()
             .filter_map(|(_, _, working, source_dir)| {
-                source_dir
-                    .as_ref()
-                    .filter(|dir| dir.starts_with(working))
-                    .cloned()
+                let inside_working = source_dir.as_ref()?.strip_prefix(working).ok()?;
+                Some(inside_working.to_path_buf())
             })
             .collect::<Vec<_>>();
         let legacy_auxiliary_root = longest_common_dir(&legacy_auxiliary_dirs);
@@ -884,7 +879,8 @@ impl ControlPlane {
                 &location,
             )
             .await?;
-            if working_dir(&canonical).is_none() {
+            let staged = self.staged_working_dir(location_id, &canonical).await?;
+            if staged.is_none() {
                 continue;
             }
             self.reclaim_intermediate_location(&location, &canonical)
@@ -946,7 +942,7 @@ impl ControlPlane {
         &self,
         location_ids: &[FileLocationId],
         output_dir: Option<&Path>,
-    ) -> Result<Vec<(WorkingDirArtifact, PathBuf)>, VoomError> {
+    ) -> Result<Vec<(WorkingDirArtifact, PathBuf, Option<PathBuf>)>, VoomError> {
         let mut tips = Vec::new();
         for artifact in self.working_dir_artifacts(location_ids).await? {
             let mut current = crate::operation_source::resolve_root_relative_promotion_path(
@@ -956,7 +952,14 @@ impl ControlPlane {
                 &artifact.provider_relative_locator,
             )
             .await?;
-            if output_dir.is_none() || working_dir(&current).is_none() {
+            let working = match output_dir {
+                Some(_) => {
+                    self.staged_working_dir(artifact.location_id, &current)
+                        .await?
+                }
+                None => None,
+            };
+            if working.is_none() {
                 current = crate::operation_source::resolve_root_relative_existing_path(
                     self,
                     "workflow promotion",
@@ -967,33 +970,54 @@ impl ControlPlane {
                 self.warn_if_staged_tip_is_skipped(&artifact, &current)
                     .await;
             }
-            tips.push((artifact, current));
+            tips.push((artifact, current, working));
         }
         Ok(tips)
     }
 
-    /// A placed tip no longer matches its operation directory. Its own immutable
-    /// terminal target restores that association without borrowing another
-    /// artifact's working directory when computing auxiliary layout.
-    async fn is_auxiliary_promotion_source(
+    /// The working directory of a result that still awaits delivery. A delivered result
+    /// is never moved again or reclaimed, whatever its output folders are called.
+    async fn staged_working_dir(
+        &self,
+        location_id: FileLocationId,
+        path: &Path,
+    ) -> Result<Option<PathBuf>, VoomError> {
+        let Some(working) = working_dir(path) else {
+            return Ok(None);
+        };
+        let record = self
+            .artifacts()
+            .get_commit_record_by_result_location(location_id)
+            .await?;
+        let placed = record
+            .is_some_and(|record| record.placement_state == Some(CommitPlacementState::Placed));
+        Ok((!placed).then_some(working))
+    }
+
+    /// A sidecar's source directory relative to the working directory it was committed
+    /// into, or `None` when the result is not a sidecar. A placed tip no longer matches
+    /// its operation directory, so its own immutable terminal target restores that
+    /// association without borrowing another artifact's working directory.
+    async fn auxiliary_source_dir(
         &self,
         location_id: FileLocationId,
         source_dir: &Path,
         current_working: Option<&Path>,
-    ) -> Result<bool, VoomError> {
+    ) -> Result<Option<PathBuf>, VoomError> {
+        let inside = |working: &Path| Some(source_dir.strip_prefix(working).ok()?.to_path_buf());
         if let Some(working) = current_working {
-            return Ok(source_dir.starts_with(working));
+            return Ok(inside(working));
         }
         let Some(record) = self
             .artifacts()
             .get_commit_record_by_result_location(location_id)
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let original =
             crate::operation_source::resolve_original_promotion_path(self, &record).await?;
-        Ok(working_dir(&original).is_some_and(|working| source_dir.starts_with(working)))
+        Ok(working_dir(&original).and_then(|working| inside(&working)))
     }
 
     /// Ordinary workflow inputs use the first version's current live rooted

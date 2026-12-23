@@ -577,8 +577,16 @@ voom library root update --root-id <root_id> \
   --staging-root <staging_root_id> --output-root <output_root_id>
 ```
 
-Without `--output-dir`, finished files stay in staging and the result lists a
-warning for each one.
+The staging root needs its own default output root too, and `--output-dir` must be
+inside it. Delivery reads that default from the root the staged file is on:
+
+```
+voom library root update --root-id <staging_root_id> --output-root <output_root_id>
+```
+
+Without `--output-dir`, all results stay in staging, including intermediates. The
+command logs a warning on stderr for each final result left there; the JSON result
+does not list them.
 
 ## Output, re-runs, and partial failure
 
