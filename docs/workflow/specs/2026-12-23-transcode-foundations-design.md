@@ -1,0 +1,265 @@
+# Transcode foundations
+
+Status: proposed. Nothing here is built until the operator approves it.
+
+This is step 1 of the plan the operator chose on 2026-12-23. Step 2 (quality targets measured
+per file, goal profiles) and step 3 (safe replacement of originals) build on it and get their
+own designs. Surveyed at commit `a193f5b8`; tool behaviour was tested with FFmpeg 8.1.3 and
+mkvmerge 99.
+
+## Problem
+
+1. **No history.** VOOM does not store the commands it runs, how long they took, or why a policy
+   did or did not act on a file. A skipped file leaves no reason at all.
+2. **Few facts.** A policy can test container, codec, size, duration and total bitrate.
+   `video.hdr` exists but is never filled in. Interlacing, bit depth, colour and the bitrate of
+   the video stream alone are not available.
+3. **Few encoder settings.** A policy cannot set lookahead, adaptive quantisation, B-frames or a
+   bitrate ceiling, and cannot deinterlace.
+4. **Two defects found while preparing this design:**
+   - With NVENC, and with VAAPI after software decoding, a policy that sets no `pixel_format`
+     turns a 10-bit source into 8-bit without a warning. An HDR source keeps its HDR label, so
+     the result is 8-bit video marked as HDR. Reproduced with VOOM's NVENC filter arguments; the
+     VAAPI case was found by reading the code.
+   - A profile with `codec_level` never counts a file as done. FFprobe reports level 5.1 as
+     `153`, and VOOM compares that text with `5.1`.
+
+## Scope
+
+Eight pieces, each its own issue and pull request:
+
+| # | Piece | Needs |
+|---|---|---|
+| 1 | Bit depth, HDR and codec level fixes | 4 |
+| 2 | Record of every tool run | – |
+| 3 | Record of every decision, and `voom file explain` | 2 |
+| 4 | More facts about each file | – |
+| 5 | Language rule: remove other audio only if a preferred track exists | – |
+| 6 | Deinterlacing | 4 |
+| 7 | More named encoder settings | – |
+| 8 | `encoder_options` | 2, 7 |
+
+Build order: 4, 1, 5, 2, 3, 6, 7, 8. Fixes for wrong output come first. History comes before
+the new settings, so every new setting can be checked in it.
+
+Not in this step: quality targets, sample encodes, goal profiles, replacing originals, denoise,
+film grain, HDR scoring, a web view of the history.
+
+## 1. Bit depth, HDR and codec level
+
+- With no `pixel_format`, the output keeps the bit depth of the source, on every encoder. A
+  10-bit source gives 10-bit output. An explicit `pixel_format` is still obeyed.
+- Bit depth comes from the pixel format, which existing scans already hold. A 10-bit file scanned
+  before this change has no HDR fact; it is blocked with "rescan this file" and never guessed to
+  be SDR. 8-bit files need no rescan for this.
+- **HDR files keep their original video.** The step is skipped with the reason "HDR video is not
+  converted yet"; later phases still run. This holds until step 4 can score HDR quality.
+- Codec levels are compared by meaning: `153` and `5.1` are equal for HEVC, with the matching
+  rule for H.264 and AV1.
+
+## 2. Record of every tool run
+
+A new table, `tool_runs`, holds one row for each FFmpeg, FFprobe or mkvmerge process:
+
+| Field | Content |
+|---|---|
+| Links | ticket, lease, node, worker, position within the job; or the scan session |
+| Purpose | for example `encode`, `probe_output`, `extract_cover`, `settings_check` |
+| Tool | name and version |
+| Command | the exact argument list, plus `CUDA_VISIBLE_DEVICES` when set |
+| Result | start, duration, exit code or signal, last 4 KiB of the log |
+
+- **Two reports per run.** The worker reports the command when it starts the tool and the result
+  when the tool ends. If a machine loses power during an encode, the command is still there and
+  shows "no result received".
+- **The node agent forwards both** to the control plane as they happen. It keeps what it could
+  not send and sends it before it reports the job as complete.
+- **No record, no change.** A step that produced a file is not committed unless the record of the
+  run that made it is stored. This adds no new dependency: completing a job already needs the
+  same connection.
+- A report for a lease that has expired is stored and marked late. It never changes a job.
+- Other environment variables are never recorded, because workers receive a secret that way.
+- Recording a command must not change it: the worker builds one argument list, runs it, and
+  reports that same list.
+
+FFprobe runs during a scan are included. Checks a worker makes at startup, before it connects,
+stay in the worker's log as today.
+
+**Paths.** Commands contain full local paths. ADR 0161 allows those in records only the operator
+can read; a new ADR extends that to successful runs. No network route returns them.
+
+**Size.** I expect a row to take 1–2 KB plus its log tail. Rows are kept until deleted
+explicitly; no command to delete them is part of this step.
+
+**Upgrade.** The new reports change the worker protocol. Control plane, agents and workers must
+be upgraded together, after running jobs have finished.
+
+## 3. Record of every decision, and `voom file explain`
+
+**Decisions.** Planning stores one row per file, phase and policy statement, including files
+that are skipped or blocked:
+
+- the policy version, and the exact scan facts used;
+- each condition with the value it saw and the result: matched, not matched, or unknown;
+- the outcome (run, skipped, blocked, already compliant) and the reason;
+- for video, all settings after profile and defaults are applied.
+
+Rows are written when the decision is made. Today's report is rebuilt from the file as it is
+after the run, so it cannot show this. Each job also stores its policy version from the start;
+today that link is written only when a run finishes.
+
+The planner returns this trace beside the plan. Plan contents and plan hashes do not change.
+
+**Lookup.**
+
+```text
+voom file explain "<path>"
+voom file explain --record <id>
+```
+
+It prints, newest first: each change to the file, the decision and facts behind it, and every
+command that was run, also as one line that can be pasted into a shell. Failed attempts and
+skipped runs are included. It follows a converted file back to its original.
+
+- The path can be a library file or a delivered output, including one that was since replaced.
+- If two nodes have the same path, the command lists them and asks for `--root`.
+- Output is JSON, like every other `voom` command.
+- Work done before the upgrade shows what exists and says that the command was not recorded.
+
+**Tag in each converted file.** Four entries: `VOOM_VERSION`, `VOOM_POLICY` (name and version),
+`VOOM_ENCODER` (encoder and settings) and `VOOM_RECORD` (the ID for `--record`). No paths or
+host names.
+
+- The tag is written during the conversion, because the file is hashed right after it.
+- MP4 needs an extra FFmpeg flag; without it FFmpeg drops the entries (tested).
+- mkvmerge currently drops them as well, so the remux step must write them again.
+- A later step replaces `VOOM_RECORD`. `VOOM_ENCODER` stays until the video is encoded again.
+
+## 4. More facts about each file
+
+| New fact | Source | In a policy |
+|---|---|---|
+| Bit depth | pixel format | `video.bit_depth >= 10` |
+| HDR type: `none`, `hdr10`, `hlg`, `dolby_vision` | colour transfer and stream data | `video.hdr == "hdr10"` |
+| Interlaced | field order | `video.interlaced == true` |
+| Frame rate | average frame rate | `video.frame_rate > 30` |
+| Bitrate of the video stream | stream value, or Matroska statistics tag | `video.stream_bitrate > 8000000` |
+| Bits per pixel | calculated from the above | `video.bits_per_pixel < 0.05` |
+
+- `video.bitrate` keeps its present meaning, the bitrate of the whole file. ADR 0044 forbids
+  giving an existing policy a new meaning.
+- Policies gain decimal numbers, which bits per pixel needs. They are compared exactly.
+- HDR10+ is reported as `hdr10`; telling them apart needs decoding.
+- A fact the file does not state stays unknown. It is never guessed.
+
+**One rescan is needed.** Files scanned earlier do not have the new facts (ADR 0131). A rule that
+uses a missing fact blocks that file, as today, and the reason will now name the fact and say to
+rescan. A policy can also test for presence: `when video.stream_bitrate { ... }`.
+
+## 5. Language rule
+
+`exists` and `count` accept the same filter that `keep` and `remove` already use:
+
+```text
+when exists audio where language in ["eng"] {
+  keep audio where language in ["eng"]
+}
+```
+
+A file with an English track keeps only its English audio. A file without one keeps all its
+audio, and the rest of the policy still applies. No new operation is needed.
+
+A track with no language is `und` and does not match `eng`. If a file has English and unlabelled
+tracks, the unlabelled ones are removed; add `"und"` to the `keep` list to retain them.
+
+## 6. Deinterlacing
+
+New video setting `deinterlace: auto | off`. If it is absent, nothing changes from today.
+
+- `auto` applies FFmpeg's `bwdif` filter when the file is marked interlaced, before scaling. It
+  processes only frames that are themselves marked interlaced and keeps the frame rate.
+- An interlaced file does not count as done, even if its codec already matches.
+- After the encode, the output must be marked progressive, or the step fails.
+- The filter runs on the CPU. With VAAPI or VideoToolbox hardware decoding, `auto` is rejected
+  when the policy is uploaded, with the advice to use `decode: software`.
+- A worker reports at startup whether its FFmpeg has the filter.
+
+In a sample of 327 non-HEVC library files, 35 were marked interlaced.
+
+**Limits.** The mark can be wrong: an interlaced file marked progressive is not treated. Film
+transferred to 29.97 frames per second needs a different method (inverse telecine); `auto` gives
+watchable but less smooth results on it. Finding such files needs decoding and fits step 2,
+where samples are decoded anyway.
+
+## 7. More named encoder settings
+
+These have the same meaning on every encoder that supports them:
+
+| Setting | libx265 | SVT-AV1 | NVENC | libaom | VAAPI, VideoToolbox |
+|---|---|---|---|---|---|
+| `lookahead_frames` | yes | yes | yes | yes | no |
+| `b_frames` | yes | no | yes | no | no |
+| `keyframe_seconds` | yes | yes | yes | yes | yes |
+| `maxrate_kbps` with `bufsize_kbps` | yes | yes | yes | no | no |
+| `adaptive_quantization: off, spatial, temporal, both` | off, spatial | no | all | no | no |
+| `adaptive_quantization_strength` | yes | no | yes | no | no |
+
+- A setting the chosen encoder does not support is rejected when the policy is uploaded.
+- They work in a policy and in stored profiles. The six existing profiles do not change.
+- Every cell marked "yes" is tested with a real encode before it is offered. The table is the
+  target; a cell that fails its test becomes "no".
+
+## 8. `encoder_options`
+
+For settings that only one encoder has:
+
+```text
+transcode video to hevc {
+  encoder: libx265
+  crf: 20
+  preset: slow
+  encoder_options { "psy-rd": "2.0"  "rskip": "1" }
+}
+```
+
+- **Known options only.** VOOM has a list per encoder with the type and range of each option.
+  The policy is rejected on upload for an unknown name, a value of the wrong type or range, an
+  option that reads or writes files, or one that a named setting already controls.
+- **A short test encode** runs on the worker before the first use of a set of options, and is
+  recorded as `settings_check`. The exit code is not enough: libx265 and SVT-AV1 ignore an
+  unknown option, and libx265 also ignores an unreadable value, print a warning, and exit
+  normally (tested). So those warnings also count as failure.
+- If the test fails, each file that needs those options fails with the encoder's own message. No
+  file is encoded with an ignored option.
+
+This keeps the rule that a policy is not a free-form FFmpeg command. A new ADR records the
+extension of the typed settings in ADR 0049.
+
+As today, changing encoder settings does not convert files again that already meet the target.
+
+## Failure model
+
+- **Who runs it:** one operator with one control plane and one or more own nodes.
+- **What must not break:** originals are never changed; no output is committed without its
+  record; existing policies keep their meaning; secrets never enter a record.
+- **Accepted:** the history grows until deleted; wrong marks in a file lead to wrong decisions,
+  which the history then shows; the tag can be removed by other programs, and the database
+  remains the main record.
+- **Covered elsewhere:** replacing originals (step 3); measured quality (step 2).
+
+## Success
+
+1. For each file changed in a trial, `voom file explain` shows the command that made it. Running
+   that command by hand on the same input, with the temporary paths replaced, gives a file with
+   the same video settings.
+2. A killed worker, a failed encode and a skipped file each show their command or reason.
+3. A 10-bit SDR source stays 10-bit on libx265 and NVENC, and on VAAPI on the AMD test machine.
+4. An HDR file keeps its original video, with the reason shown.
+5. A real interlaced file comes out progressive, with the same duration and number of frames.
+6. A file with no preferred-language track keeps all its audio and is still converted.
+7. A misspelled or invalid encoder option never leads to a converted file.
+8. An existing policy gives the same plan as before, except for the defects listed above and
+   the HDR rule.
+
+Each piece is tested with real FFmpeg and with a real control plane, agent and workers. After
+piece 8, the trial files are run once more as a whole.
