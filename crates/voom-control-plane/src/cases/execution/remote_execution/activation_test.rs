@@ -21,37 +21,10 @@ use voom_store::repo::library::library_roots::{
 use voom_worker_protocol::{VaapiVideoAcceleratorDescriptor, VideoAcceleratorDescriptor};
 
 use crate::cases::workers::nodes::RegisterNodeInput;
+use crate::log_capture::LogBuffer;
 use crate::scan::RemoteScanStartInput;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
-
-#[derive(Clone, Default)]
-struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-struct LogWriter(LogBuffer);
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogBuffer {
-    type Writer = LogWriter;
-
-    fn make_writer(&'writer self) -> Self::Writer {
-        LogWriter(self.clone())
-    }
-}
 
 #[tokio::test]
 async fn worker_readiness_is_fenced_authenticated_and_reversible() {
@@ -345,46 +318,6 @@ async fn activation_persists_accelerator_only_on_the_transcode_capability() {
     );
     let transcode_extra = serde_json::from_str::<serde_json::Value>(&rows[1].2).unwrap();
     assert_eq!(transcode_extra["accelerator"]["backend"], "vaapi");
-}
-
-/// Keeps a thread-scoped log capture alive together with the dispatcher that protects it.
-struct LogCapture {
-    _default: tracing::subscriber::DefaultGuard,
-    _interest_peer: tracing::Dispatch,
-}
-
-impl LogBuffer {
-    /// Installs this buffer as the current thread's subscriber.
-    ///
-    /// tracing-core caches each callsite's interest process-wide. While exactly one dispatcher
-    /// is registered, it computes that interest from the default subscriber of whichever thread
-    /// first reaches the callsite, so a parallel test without a subscriber can cache the quota
-    /// warning as never-enabled and starve this capture (#609). A second live dispatcher makes
-    /// registration consult every registered dispatcher, so the capture's interest counts. One
-    /// tracing-core window remains: a callsite's very first registration that started before
-    /// this capture existed can still finish by storing its single-dispatcher interest.
-    fn capture(&self) -> LogCapture {
-        let interest_peer = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(self.clone())
-            .finish();
-        LogCapture {
-            _default: tracing::subscriber::set_default(subscriber),
-            _interest_peer: interest_peer,
-        }
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        )
-        .unwrap()
-    }
 }
 
 #[test]
