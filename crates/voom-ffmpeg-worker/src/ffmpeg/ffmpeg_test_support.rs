@@ -117,7 +117,7 @@ pub(super) fn synthesize_audio_request(root: &Path) -> TranscodeAudioRequest {
 
 /// ffprobe stub for synthesis: a 5.1 source (index 1) plus the stereo companion
 /// (index 4) tagged with the new snapshot id, so the output probe resolves the
-/// appended downmixed stream.
+/// new downmixed stream.
 pub(super) fn ffprobe_synthesize_stub(dir: &Path) -> PathBuf {
     let source = serde_json::json!({"format":{"format_name":"matroska"},"streams":[
         {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,
