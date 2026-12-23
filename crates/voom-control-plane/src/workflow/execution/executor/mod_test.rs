@@ -1856,7 +1856,7 @@ async fn run_invocation(
     let run = executor.submit_and_run_invocation_in_job(job_id, invocation_id, plan, mode);
     match tokio::time::timeout(Duration::from_secs(10), run).await {
         Ok(result) => result,
-        Err(elapsed) => panic!("a run holding an undecodable ticket must terminate: {elapsed}"),
+        Err(elapsed) => panic!("the run must end on its own: {elapsed}"),
     }
 }
 
@@ -5881,10 +5881,10 @@ async fn ticket_that_ended_before_its_join_is_left_to_the_join() {
     );
 }
 
-/// A dispatch can fail and leave its lease open, so the ticket ends only when the
-/// lease expires. That end must still abort the job, and count once (#1174).
+/// #1235: an error that ends a dispatch early must end its lease too. The clock stands
+/// still here, so a lease left open would never expire and the run would not finish.
 #[tokio::test]
-async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
+async fn dispatch_error_ends_its_lease_and_is_the_error_of_the_run() {
     let mut fixture = ExecutorFixture::without_workers(0).await;
     fixture
         .register_worker(
@@ -5922,16 +5922,7 @@ async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
         .await
         .unwrap();
     let mut options = WorkflowExecutorOptions::for_tests();
-    options.timing.lease_ttl = Duration::from_secs(1);
     options.queue.capacity_retry_interval = Duration::from_millis(5);
-    let clock = fixture.clock.clone();
-    let ticker = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            clock.advance(time::Duration::seconds(1));
-        }
-    });
-
     let error = run_invocation(
         &fixture,
         options,
@@ -5942,13 +5933,21 @@ async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
     )
     .await
     .unwrap_err();
-    ticker.abort();
 
-    assert!(
-        error.source.to_string().contains("lease expired"),
-        "{}",
-        error.source
-    );
+    let recorded: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'ticket.failed_terminal'",
+    )
+    .fetch_one(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    for message in [error.source.to_string(), recorded] {
+        assert!(message.contains("not found"), "{message}");
+    }
+    let lease_state: String = sqlx::query_scalar("SELECT state FROM leases")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(lease_state, "released");
     let verify = &error.summary.per_operation[&OperationKind::VerifyArtifact];
     assert_eq!(verify.dispatch_count, 1);
     assert_eq!(verify.failure_count, 1);
@@ -5995,6 +5994,75 @@ async fn settlement_records_a_counted_ticket_without_counting_it_again() {
             .map_or(0, |operation| operation.failure_count);
         assert_eq!(recorded, failures);
     }
+}
+
+/// A dispatch whose lease could not be ended leaves its ticket leased, and the ticket
+/// ends only when the lease expires. That end must still abort the job, and the attempt
+/// counts once (#1174).
+#[tokio::test]
+async fn ticket_that_ends_after_its_join_aborts_the_job_and_is_counted_once() {
+    let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+    let worker_id = declare_owner_worker(&mut fixture, "software", 9_000_001, None).await;
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id,
+            worker_id,
+            ttl: time::Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let workflow_id = format!("workflow-{}", job_id.0);
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: &workflow_id,
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::AbortJob,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    let operation = OperationKind::TranscodeVideo;
+    let handle = state.active.spawn(async move {
+        DispatchOutcome {
+            ticket_id,
+            worker_id,
+            operation,
+            terminal: DispatchTerminal::Failure {
+                source: VoomError::Conflict("lease not ended".to_owned()),
+            },
+        }
+    });
+    state.active_identities.insert(
+        handle.id(),
+        DispatchIdentity {
+            ticket_id,
+            worker_id,
+            lease_id: lease.id,
+            operation,
+        },
+    );
+    state.wait_for_one(&executor, &invocation).await;
+    assert_eq!(fixture.ticket_state(ticket_id).await, "leased");
+    assert!(!state.has_fatal_error());
+
+    fixture
+        .cp
+        .expire_due(T0 + time::Duration::seconds(61))
+        .await
+        .unwrap();
+    let settled = executor
+        .settle_node_local_completions(
+            &mut state,
+            &invocation,
+            super::spawn::SettlementMode::CountOnly,
+        )
+        .await
+        .unwrap();
+
+    assert!(settled);
+    assert!(state.has_fatal_error());
+    assert_eq!(state.summary.per_operation[&operation].failure_count, 1);
 }
 
 /// A retry is a new attempt, so its result must be counted again (#1174).

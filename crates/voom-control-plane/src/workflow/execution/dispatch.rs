@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::time::Instant;
 use voom_core::{FailureClass, LeaseId, TicketId, VoomError, WorkerId};
+use voom_store::repo::execution::leases::LeaseState;
 use voom_store::repo::execution::tickets::Ticket;
 use voom_worker_protocol::{
     DispatchStream, NdjsonOutcome, OperationKind, OperationRequest, ProgressFrame, ProtocolError,
@@ -14,8 +15,9 @@ use voom_worker_protocol::{
 use super::executor::WorkflowChaosOptions;
 use super::executor::{WorkflowDispatchOptions, WorkflowStreamOptions, WorkflowTimingOptions};
 use super::leases::{
-    fail_if_watchdog_elapsed, fail_lease_and_return, failure_class_for_error,
-    heartbeat_workflow_lease, next_watchdog_deadline, release_lease_with_retry,
+    fail_if_watchdog_elapsed, fail_lease_and_return, fail_lease_with_retry,
+    failure_class_for_error, heartbeat_workflow_lease, next_watchdog_deadline,
+    release_lease_with_retry,
 };
 use super::operation_adapters::{TicketDispatchContext, dispatch_control_plane_ticket};
 use super::runtime::WorkerRuntime;
@@ -58,13 +60,38 @@ pub(super) async fn dispatch_ticket(
     .await
     {
         Ok(()) => DispatchTerminal::Success,
-        Err(source) => DispatchTerminal::Failure { source },
+        Err(source) => {
+            end_held_lease(&control, lease_id, &source).await;
+            DispatchTerminal::Failure { source }
+        }
     };
     DispatchOutcome {
         ticket_id: ticket.id,
         worker_id,
         operation,
         terminal,
+    }
+}
+
+/// Fail the lease with the error that ended its dispatch, unless it already ended.
+/// Left held, it would run out later and be reported as a worker crash.
+async fn end_held_lease(control: &ControlPlane, lease_id: LeaseId, source: &VoomError) {
+    let ended = async {
+        let lease = control.leases().get(lease_id).await?;
+        if lease.is_some_and(|lease| lease.state == LeaseState::Held) {
+            fail_lease_with_retry(
+                control,
+                lease_id,
+                source.to_string(),
+                failure_class_for_error(source),
+            )
+            .await?;
+        }
+        Ok::<(), VoomError>(())
+    }
+    .await;
+    if let Err(error) = ended {
+        tracing::warn!(%lease_id, %error, %source, "failed to end the lease of a failed dispatch");
     }
 }
 
