@@ -12,7 +12,8 @@ use super::audio_probe::{
     selected_source_streams, stream_tag,
 };
 use super::audio_verify::{
-    verify_extract_audio_probe, verify_synthesize_audio_probe, verify_transcode_audio_probe,
+    same_language, verify_extract_audio_probe, verify_synthesize_audio_probe,
+    verify_transcode_audio_probe,
 };
 use super::copied_audio;
 use super::probe::probe_json;
@@ -520,7 +521,13 @@ fn verify_compatibility_identities(
                 return Err(invalid());
             }
         }
-        for key in ["language", "title", "filename", "mimetype"] {
+        if !same_language(
+            stream_tag(source, "language").as_deref(),
+            stream_tag(observed, "language").as_deref(),
+        ) {
+            return Err(invalid());
+        }
+        for key in ["title", "filename", "mimetype"] {
             if stream_tag(source, key) != stream_tag(observed, key) {
                 return Err(invalid());
             }

@@ -6,7 +6,8 @@ use crate::ffmpeg::audio_probe::{
     audio_facts_from_probe, audio_output_stream_fact, probe_audio_output, probe_audio_streams,
 };
 use crate::ffmpeg::ffmpeg_test_support::{
-    ffprobe_synthesize_stub, flac_source_json, synthesize_audio_request, transcode_audio_request,
+    extract_audio_request, ffprobe_synthesize_stub, flac_source_json, synthesize_audio_request,
+    transcode_audio_request,
 };
 use crate::ffmpeg::{AudioOutputProbe, DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, FfmpegError};
 
@@ -191,4 +192,72 @@ fn eac3_postcheck_preserves_title_and_channel_contract() {
         matches!(verify_preserved_audio_metadata(&sources[0], &wrong_channels),
         Err(FfmpegError::OutputFactsMismatch(message)) if message == "selected audio channel count mismatch")
     );
+}
+
+#[test]
+fn und_and_a_missing_language_are_the_same_in_every_audio_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = |codec: &str, language: Option<&str>| {
+        let mut stream = serde_json::json!({
+            "index": 1, "codec_type": "audio", "codec_name": codec, "channels": 2,
+            "channel_layout": "stereo", "tags": {}, "disposition": {"default": 0}
+        });
+        if let Some(language) = language {
+            stream["tags"]["language"] = serde_json::json!(language);
+        }
+        stream
+    };
+    for (source, output, same) in [
+        (Some("und"), None, true),
+        (None, Some("und"), true),
+        (Some("und"), Some("und"), true),
+        (None, None, true),
+        (Some("eng"), Some("eng"), true),
+        (Some("eng"), Some("jpn"), false),
+        (Some("eng"), None, false),
+        (Some("eng"), Some("und"), false),
+        (None, Some("eng"), false),
+        (Some("und"), Some("eng"), false),
+    ] {
+        let sources =
+            audio_facts_from_probe(&serde_json::json!({"streams": [audio("flac", source)]}))
+                .unwrap();
+        let probe = |codec: &str, container: &str| AudioOutputProbe {
+            container: container.to_owned(),
+            audio_codecs: vec![codec.to_owned()],
+            selected_output_streams: vec![
+                audio_output_stream_fact(&audio(codec, output), "stream-1".to_owned(), Some(codec))
+                    .unwrap()
+                    .unwrap(),
+            ],
+            output_language: None,
+            output_title: None,
+        };
+        let request = transcode_audio_request(dir.path(), &[1], "aac");
+        let transcode = verify_transcode_audio_probe(
+            &sources,
+            &request.selection.selected_streams,
+            &request,
+            &probe("aac", "mkv"),
+        );
+        let synthesis = verify_synthesize_audio_probe(&sources, &request, 2, &probe("aac", "mkv"));
+        let extract = verify_extract_audio_probe(
+            &sources[0],
+            &extract_audio_request(dir.path(), 1),
+            &probe("opus", "ogg"),
+        );
+        // Extraction accepts a language that `FFmpeg` takes from the file's own tags.
+        let extract_same = same || source.is_none();
+        for (check, result, same) in [
+            ("transcode", transcode, same),
+            ("synthesis", synthesis, same),
+            ("extract", extract, extract_same),
+        ] {
+            assert_eq!(
+                result.is_ok(),
+                same,
+                "{check}: {source:?} -> {output:?}: {result:?}"
+            );
+        }
+    }
 }
