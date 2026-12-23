@@ -566,9 +566,29 @@ voom compliance execute \
   --policy-version-id <version_id> \
   --input-set-id <input_set_id> \
   --max-in-flight-files 4 \
-  --staging-root /path/to/staging \
   --output-dir /path/to/output
 ```
+
+There is no staging option here. Each library root's saved staging root decides
+where its results are staged. The bootstrap helper sets it; to change it:
+
+```
+voom library root update --root-id <root_id> \
+  --staging-root <staging_root_id> --output-root <output_root_id>
+```
+
+The staging root needs its own default output root too, and `--output-dir` must be
+inside it. Delivery reads that default from the root the staged file is on:
+
+```
+voom library root update --root-id <staging_root_id> --output-root <output_root_id>
+```
+
+Without `--output-dir`, all results stay in staging, including intermediates. The
+command logs a warning on stderr for the final result of each file that finished
+without a blocked or failed phase; the JSON result does not list them. Results of
+blocked or failed files stay in staging with or without `--output-dir`, and are not
+logged.
 
 ## Output, re-runs, and partial failure
 
@@ -576,7 +596,7 @@ voom compliance execute \
   through its phases independently. Its terminal chain tip is promoted as soon
   as that file finishes, then superseded intermediates are removed from staging
   before the slot is refilled.
-- **The file window bounds staging residency.** `--max-in-flight-files` defaults
+- **With `--output-dir`, the file window bounds staging residency.** `--max-in-flight-files` defaults
   to 4. Worker capacity still controls operation concurrency; this option limits
   how many file pipelines may retain staged artifacts at once.
 - **Add-only.** Promotion never overwrites. Source files are never modified. If a
@@ -586,7 +606,7 @@ voom compliance execute \
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, staging/output roots, and safety/backup options.
+  version, input set, file window, output directory, and safety/backup options.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
@@ -606,9 +626,9 @@ voom compliance execute \
   outcome and produced IDs to confirm what committed.
 - **Empty / all-non-video scan:** the input set is empty and `execute` is a no-op
   reporting zero planned / zero committed.
-- **Scale:** size staging for intermediate and terminal artifacts across at most
+- **Scale:** with `--output-dir`, size staging for intermediate and terminal artifacts across at most
   `--max-in-flight-files` active pipelines, plus temporary worker output.
-  Transcodes are long-running.
+  Without it, size staging for every result of the run. Transcodes are long-running.
 
 For example, resume the latest stopped attempt with its original settings:
 
@@ -618,7 +638,6 @@ voom compliance execute \
   --input-set-id <input_set_id> \
   --resume-job-id <prior_job_id> \
   --max-in-flight-files 4 \
-  --staging-root <original_staging_root> \
   --output-dir <original_output_root>
 ```
 
@@ -648,11 +667,13 @@ read-only while the run is in flight — reads never block the running writer.
   "progress": { "total": 12, "completed": 9, "failed": 1, "skipped": 2, "remaining": 0 }
   ```
 
-  counted per file by its latest phase outcome: `completed` = committed,
-  `failed` = blocked, `skipped` = no work needed / deferred (a distinct bucket,
-  not outstanding work), and `remaining` = files not yet in a terminal bucket
-  (`0` for a fully-recorded successful run). The same `progress` object is in the
-  `execute` command's own output.
+  `total` is every input file. A file that finished the whole policy counts as
+  `completed` or, when its last phase had nothing to do, `skipped`. A file whose
+  latest phase was blocked counts as `failed`. `remaining` is every other file: not
+  started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  When a failure stops the whole run (the default), the file that failed also
+  counts as `remaining`: it did not finish, and a resumed run tries it again.
+  The same `progress` object is in the `execute` command's own output.
 
   This is a **recorded-run breakdown, not a live ticker**: the workflow summary
   and per-file-phase rows are written once, when the run finalizes (or when a

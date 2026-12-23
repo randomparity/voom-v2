@@ -6046,3 +6046,118 @@ async fn dispatching_a_counted_ticket_again_makes_its_next_result_count() {
     assert!(matches!(outcome, SpawnOutcome::Spawned(_)));
     assert!(!state.attempt_counted.contains(&ticket_id));
 }
+
+/// Settlement folds in media tickets and the join set folds in this run's own
+/// dispatches. Any other ticket finished by someone else, such as one whose lease
+/// expired, is found only when the run concludes, and must still name its cause.
+#[tokio::test]
+async fn ticket_failed_outside_the_run_reports_its_recorded_reason() {
+    for (failure_mode, job_state) in [
+        (super::RunFailureMode::AbortJob, "failed"),
+        (super::RunFailureMode::ContinueIndependent, "open"),
+    ] {
+        let fixture = ExecutorFixture::with_ready_tickets(0).await;
+        let worker_id = fixture.first_worker_id.unwrap();
+        let (ticket_id, lease_id) = fixture.create_heartbeat_test_lease(worker_id).await;
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let job_id = ticket.job_id.unwrap();
+        let reason = format!("{}source vanished", "x".repeat(5000));
+        fixture
+            .cp
+            .fail_lease(lease_id, reason, FailureClass::ArtifactUnavailable, T0)
+            .await
+            .unwrap();
+        let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+        let mut state = RunLoopState::new(job_id, Duration::ZERO);
+        let invocation = RunInvocation {
+            job_id,
+            workflow_id: "heartbeat-workflow",
+            plan: &fixture.plan,
+            failure_mode,
+        };
+
+        let error = executor
+            .conclude_run(&mut state, &invocation, Instant::now())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.source.error_code(), ErrorCode::ArtifactUnavailable);
+        let message = error.source.to_string();
+        assert!(
+            message.contains("workflow ticket hash failed: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("source vanished") && message.len() < 4300,
+            "{} {message}",
+            message.len()
+        );
+        assert_eq!(fixture.job_state(job_id).await, job_state);
+    }
+}
+
+#[tokio::test]
+async fn failed_ticket_without_a_recorded_failure_is_an_internal_error() {
+    let fixture = ExecutorFixture::with_ready_tickets(0).await;
+    let worker_id = fixture.first_worker_id.unwrap();
+    let (ticket_id, _) = fixture.create_heartbeat_test_lease(worker_id).await;
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    sqlx::query("UPDATE tickets SET state = 'failed' WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+
+    let error = executor
+        .first_failed_ticket_error(ticket.job_id.unwrap(), "heartbeat-workflow")
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(error.error_code(), ErrorCode::Internal);
+    assert!(
+        error
+            .to_string()
+            .ends_with("workflow ticket hash failed with no recorded failure"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn undecodable_ticket_failed_outside_the_run_reports_its_recorded_reason() {
+    let fixture = ExecutorFixture::with_ready_tickets(0).await;
+    let worker_id = fixture.first_worker_id.unwrap();
+    let (ticket_id, lease_id) = fixture.create_heartbeat_test_lease(worker_id).await;
+    let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+    fixture
+        .cp
+        .fail_lease(
+            lease_id,
+            "missing field node_id".to_owned(),
+            FailureClass::MalformedTicketPayload,
+            T0,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tickets SET payload = json_remove(payload, '$.node_id') WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+
+    let error = executor
+        .first_failed_ticket_error(ticket.job_id.unwrap(), "heartbeat-workflow")
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(error.error_code(), ErrorCode::MalformedTicketPayload);
+    assert!(
+        error
+            .to_string()
+            .ends_with(&format!("ticket {ticket_id} failed: missing field node_id")),
+        "{error}"
+    );
+}

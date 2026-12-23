@@ -131,6 +131,8 @@ Production crate responsibilities:
 - `voom-api`: axum router, application-state wiring, and bounded TLS server binary.
 - `voom-node-agent`: authenticated pull execution and node-local worker supervision.
 - `voom-cli`: agent-facing commands, JSON envelopes, initialization, and presentation.
+- `voom-scan-worker`: library walks that discover media files and their sidecars.
+- `voom-hash-worker`: local content hashing.
 - `voom-ffprobe-worker`: local media probing through ffprobe.
 - `voom-ffmpeg-worker`: local video and audio transforms through ffmpeg.
 - `voom-mkvtoolnix-worker`: local remux operations through mkvtoolnix.
@@ -154,11 +156,11 @@ voom-store               → voom-core, voom-events, voom-policy
 voom-control-plane       → voom-core, voom-events, voom-plan, voom-policy,
                            voom-store, voom-worker-protocol
 
-voom-api                 → voom-control-plane, voom-core
+voom-api                 → voom-control-plane, voom-core, voom-store
 voom-node-agent          → voom-core, voom-worker-protocol
 voom-cli                 → voom-control-plane, voom-core, voom-events,
                            voom-plan, voom-policy, voom-store
-real media/backup workers → voom-core, voom-worker-protocol
+voom-*-worker            → voom-core, voom-worker-protocol
 ```
 
 The direct lower-crate edges from `voom-cli` are intentional. The CLI presents
@@ -171,7 +173,7 @@ Support crates are workspace members but are not production layers:
 - `voom-conformance` owns the black-box protocol harness and echo worker. Its normal
   edges are to `voom-core` and `voom-worker-protocol`.
 - `voom-test-support` owns shared integration-test fixtures. Its normal edges are to
-  `voom-control-plane`, `voom-core`, and `voom-store`.
+  `voom-control-plane`, `voom-core`, `voom-store`, and `voom-worker-protocol`.
 - `voom-fake-support` owns the fake-provider runtime. Its normal edges are to
   `voom-core` and `voom-worker-protocol`.
 - `voom-fakes` owns fake, chaos, and benchmark worker binaries. Its normal edges are

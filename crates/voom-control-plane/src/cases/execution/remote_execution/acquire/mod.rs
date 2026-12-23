@@ -11,8 +11,8 @@ use crate::cases::execution::remote_execution::{
 };
 use crate::scheduler::{SchedulerCandidate, SchedulerScorer, ScoreDecision, ScoreOutcome};
 use crate::video_hardware::{
-    CandidateCompatibility, assign_owner_node_hardware, compatible_assignment,
-    owner_node_requirement,
+    CandidateCompatibility, assign_owner_node_hardware, candidate_accelerator_descriptor,
+    compatible_assignment, device_assignment, owner_node_requirement, requires_accelerator,
 };
 use crate::workflow::plan::artifact_access_resolution::AccessResolution;
 use time::Duration;
@@ -442,6 +442,34 @@ impl ControlPlane {
             locality_by_ticket,
             assignment_by_ticket,
         })
+    }
+
+    /// The assignment the holder of an owner-node ticket was sent, derived from the
+    /// leasing worker's own device because the ticket never stores it. `None` when
+    /// none was sent.
+    ///
+    /// # Errors
+    /// Returns a database error when the worker's device can no longer be read.
+    pub(super) async fn dispatched_assignment_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        worker_id: WorkerId,
+        kind: &TicketOperation,
+        payload: &serde_json::Value,
+    ) -> Result<Option<VideoHardwareAssignment>, VoomError> {
+        if !requires_accelerator(owner_node_requirement(kind, payload).as_ref()) {
+            return Ok(None);
+        }
+        let device = self.transcode_device_in_tx(tx, worker_id).await?;
+        candidate_accelerator_descriptor(&device)
+            .ok()
+            .flatten()
+            .map(|descriptor| Some(device_assignment(&descriptor)))
+            .ok_or_else(|| {
+                VoomError::database(format!(
+                    "leasing worker {worker_id} declares no readable device"
+                ))
+            })
     }
 
     /// The transcode device one worker declares, in the shape the matcher reads.
