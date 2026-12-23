@@ -124,8 +124,8 @@ scripts/accept-nvidia-video-acceleration.sh \
 ```
 
 The script runs the worker's identity/capability preflight and executes both
-supported graphs on each UUID: software decode plus `hwupload_cuda`, and H.264
-CUVID decode plus `scale_cuda`, each ending in HEVC NVENC. AV1 NVENC is not part
+supported decode modes on each UUID, software and H.264 CUVID, each ending in HEVC
+NVENC. The source's colour tags change partway through. AV1 NVENC is not part
 of this slice; the worker may advertise AV1 CUVID decode only when that exact
 device passes its startup probe.
 

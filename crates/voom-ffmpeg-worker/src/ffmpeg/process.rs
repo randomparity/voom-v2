@@ -97,12 +97,37 @@ fn command_error(output: &std::process::Output) -> String {
             .status
             .code()
             .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
-        bounded_error_diagnostic(&format!(
+        bounded_error_diagnostic(&shorten_long_lines(&format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        ))
+        )))
     )
+}
+
+/// Cut each long line to its start, so `FFmpeg`'s multi-kilobyte pixel-format lists do not
+/// push the lines naming the cause out of the bounded diagnostic. A carriage return also
+/// ends a line: `FFmpeg` ends progress updates with one and may write an error straight after.
+fn shorten_long_lines(diagnostic: &str) -> String {
+    const MAX_LINE_BYTES: usize = 300;
+    let mut shortened = String::with_capacity(diagnostic.len());
+    for line in diagnostic.split_inclusive(['\n', '\r']) {
+        let text = line.trim_end_matches(['\n', '\r']);
+        if text.len() <= MAX_LINE_BYTES {
+            shortened.push_str(line);
+            continue;
+        }
+        let mut end = MAX_LINE_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        shortened.extend([
+            &text[..end],
+            &format!(" [{} bytes omitted]", text.len() - end),
+            &line[text.len()..],
+        ]);
+    }
+    shortened
 }
 
 #[cfg(test)]
