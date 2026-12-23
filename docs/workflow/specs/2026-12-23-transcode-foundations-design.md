@@ -1,6 +1,6 @@
 # Transcode foundations
 
-Status: proposed. Nothing here is built until the operator approves it.
+Status: accepted by the operator on 2026-12-23.
 
 This is step 1 of the plan the operator chose on 2026-12-23. Step 2 (quality targets measured
 per file, goal profiles) and step 3 (safe replacement of originals) build on it and get their
