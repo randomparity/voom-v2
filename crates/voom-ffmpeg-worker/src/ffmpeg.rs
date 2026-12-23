@@ -8,6 +8,7 @@ pub(crate) mod cover_art;
 mod probe;
 mod process;
 mod video;
+mod webvtt;
 
 #[cfg(test)]
 mod ffmpeg_test_support;
@@ -286,6 +287,7 @@ pub struct InputProbe {
     pub cover_art: Vec<CoverArt>,
     pub attachment_count: usize,
     pub forced_subtitle_ordinals: Vec<usize>,
+    pub has_unnamed_subtitles: bool,
 }
 
 /// Input facts needed to build a device-correct transcode command.
@@ -295,6 +297,7 @@ pub struct VideoTranscodeInput<'a> {
     pub height: u32,
     pub codec: &'a str,
     pub forced_subtitle_ordinals: &'a [usize],
+    pub has_unnamed_subtitles: bool,
     pub cover_art: &'a [CoverArt],
     pub attachment_count: usize,
 }

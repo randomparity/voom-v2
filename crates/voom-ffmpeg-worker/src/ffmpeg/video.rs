@@ -8,6 +8,7 @@ use super::args::{container_args, scale_args, software_scale_filter, video_codec
 use super::cover_art;
 use super::probe::probe_output;
 use super::process::run_ffmpeg_command;
+use super::webvtt::PreparedSubtitles;
 use super::{FfmpegConfig, FfmpegError, OutputProbe, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
 
 pub async fn run_ffmpeg_transcode(
@@ -35,6 +36,12 @@ pub async fn run_ffmpeg_transcode(
             .await?,
         )
     };
+    let subtitles = if source.has_unnamed_subtitles && container == "mkv" {
+        let staging = Path::new(&request.output.staging_root);
+        Some(PreparedSubtitles::prepare(config, input, staging).await?)
+    } else {
+        None
+    };
     let scope_primary = container == "mp4" && !source.cover_art.is_empty();
     let mut command = Command::new(&config.ffmpeg_path);
     command.arg("-hide_banner").arg("-nostdin").arg("-n");
@@ -45,17 +52,18 @@ pub async fn run_ffmpeg_transcode(
         source.codec,
         request.copy_video,
     )?;
-    command
-        .arg("-i")
-        .arg(input)
-        .arg("-map")
-        .arg("0:V:0")
-        .arg("-map")
-        .arg("0:a?")
-        .arg("-map")
-        .arg("0:s?")
-        .arg("-map")
-        .arg("0:t?");
+    command.arg("-i").arg(input);
+    if let Some(subtitles) = &subtitles {
+        subtitles.append_inputs(&mut command);
+    }
+    command.args(["-map", "0:V:0", "-map", "0:a?"]);
+    match &subtitles {
+        Some(subtitles) => subtitles.append_maps(&mut command),
+        None => {
+            command.args(["-map", "0:s?"]);
+        }
+    }
+    command.args(["-map", "0:t?"]);
 
     append_primary_options(
         &mut command,
@@ -67,19 +75,15 @@ pub async fn run_ffmpeg_transcode(
         video_filter_args(profile, source.width, source.height, request.copy_video)?,
         scope_primary,
     );
-    command
-        .arg("-c:a")
-        .arg("copy")
-        .arg("-c:s")
-        .arg("copy")
-        .arg("-c:t")
-        .arg("copy")
-        .arg("-map_metadata")
-        .arg("0");
+    command.args(["-c:a", "copy", "-c:s", "copy", "-c:t", "copy"]);
+    command.args(["-map_metadata", "0"]);
     for ordinal in source.forced_subtitle_ordinals {
         command
             .arg(format!("-disposition:s:{ordinal}"))
             .arg("+forced");
+    }
+    if let Some(subtitles) = &subtitles {
+        subtitles.append_options(&mut command);
     }
     append_primary_options(
         &mut command,
@@ -97,6 +101,9 @@ pub async fn run_ffmpeg_transcode(
     command.arg(output).kill_on_drop(true);
 
     run_ffmpeg_command(config, command).await?;
+    if let Some(subtitles) = subtitles {
+        subtitles.close()?;
+    }
 
     let result = probe_output(config, output, container, codec, profile).await?;
     if let Some(prepared) = prepared {

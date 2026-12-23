@@ -3018,3 +3018,130 @@ async fn eac3_real_worker_blocks_unsupported_layouts() {
         assert_eq!(audio_expected(&input).await, request.input.expected);
     }
 }
+
+/// Matroska with a `WebVTT` track between two SRT tracks, and a start time other than zero.
+/// The last SRT track holds the same cues, so it shows the timing `FFmpeg` gives a copied track.
+async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &Path) -> PathBuf {
+    let video = dir.join("video.mkv");
+    generate_h264_fixture(&preflight.ffmpeg_path, &video);
+    std::fs::write(
+        dir.join("cues.vtt"),
+        "WEBVTT\n\nSTYLE\n::cue { color: red }\n\nfirst\n\
+         00:00:00.900 --> 00:00:01.400 line:0 position:20%\nCaf\u{e9} &amp; tea\nsecond line\n\n\
+         00:00:01.600 --> 00:00:01.900\n<v Ann>Goodbye\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cues.srt"),
+        "1\n00:00:00,900 --> 00:00:01,400\nCaf\u{e9} & tea\nsecond line\n\n\
+         2\n00:00:01,600 --> 00:00:01,900\nGoodbye\n",
+    )
+    .unwrap();
+    let input = dir.join("webvtt.mkv");
+    flac_command(
+        tokio::process::Command::new("mkvmerge")
+            .arg("-q")
+            .arg("-o")
+            .arg(&input)
+            .args(["--sync", "0:300"])
+            .arg(&video)
+            .args(["--default-track-flag", "0:0", "--language", "0:de"])
+            .arg(dir.join("cues.srt"))
+            .args([
+                "--default-track-flag",
+                "0:1",
+                "--forced-display-flag",
+                "0:1",
+            ])
+            .args(["--hearing-impaired-flag", "0:1"])
+            .args(["--language", "0:fr", "--track-name", "0:Signs = Songs"])
+            .arg(dir.join("cues.vtt"))
+            .args(["--default-track-flag", "0:0", "--language", "0:en"])
+            .arg(dir.join("cues.srt")),
+    )
+    .await;
+    input
+}
+
+/// Issue #1225: `FFmpeg` can neither copy nor decode a Matroska `WebVTT` track.
+#[tokio::test]
+async fn webvtt_subtitles_become_srt_with_their_cues_and_flags() {
+    let preflight = preflight_from_process_env().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let input = webvtt_fixture(&preflight, dir.path()).await;
+    let output = dir.path().join("output.mkv");
+    let request = with_real_expected(
+        basic_request(
+            &input,
+            &output,
+            dir.path(),
+            "mkv",
+            "hevc",
+            TranscodeVideoProfile::default_hevc(),
+        ),
+        &input,
+    )
+    .await;
+
+    handle_transcode_video(&request, &ffmpeg_config(&preflight))
+        .await
+        .unwrap();
+
+    let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+    assert_ne!(before["format"]["start_time"], "0.000000");
+    let after = flac_physical_probe(&preflight.ffprobe_path, &output).await;
+    let subtitles = |probe: &serde_json::Value| -> Vec<serde_json::Value> {
+        probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|stream| stream["codec_type"] == "subtitle")
+            .cloned()
+            .collect()
+    };
+    let (sources, results) = (subtitles(&before), subtitles(&after));
+    assert_eq!(results.len(), 3);
+    for (source, result) in sources.iter().zip(&results) {
+        assert_eq!(result["codec_name"], "subrip");
+        assert_eq!(result["disposition"], source["disposition"]);
+        for tag in ["language", "title"] {
+            assert_eq!(result["tags"][tag], source["tags"][tag]);
+        }
+    }
+    assert_eq!(results[1]["disposition"]["default"], 1);
+    assert_eq!(results[1]["disposition"]["forced"], 1);
+    assert_eq!(results[1]["disposition"]["hearing_impaired"], 1);
+    assert_eq!(results[1]["tags"]["title"], "Signs = Songs");
+
+    let mut texts = Vec::new();
+    for ordinal in [1, 2] {
+        let srt = dir.path().join(format!("{ordinal}.srt"));
+        flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-i"])
+                .arg(&output)
+                .args(["-map", &format!("0:s:{ordinal}"), "-c", "copy"])
+                .arg(&srt),
+        )
+        .await;
+        texts.push(std::fs::read_to_string(srt).unwrap().replace('\r', ""));
+    }
+    assert!(
+        texts[0].contains("Caf\u{e9} & tea\nsecond line"),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[0].contains("Goodbye"), "{}", texts[0]);
+    assert_eq!(
+        texts[0], texts[1],
+        "timing or text differs from a copied track"
+    );
+    assert!(
+        !std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("voom-")),
+        "temporary subtitle files must be removed"
+    );
+}

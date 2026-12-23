@@ -88,6 +88,7 @@ fn video_source(
         height,
         codec: "hevc",
         forced_subtitle_ordinals,
+        has_unnamed_subtitles: false,
         cover_art: &[],
         attachment_count: 0,
     }
@@ -328,6 +329,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         height: 1080,
         codec: "h264",
         forced_subtitle_ordinals: &[],
+        has_unnamed_subtitles: false,
         cover_art: &[],
         attachment_count: 0,
     };
@@ -1063,6 +1065,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         height: 1080,
         codec: "vp9",
         forced_subtitle_ordinals: &[],
+        has_unnamed_subtitles: false,
         cover_art: &[],
         attachment_count: 0,
     };
