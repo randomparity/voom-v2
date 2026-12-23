@@ -4516,6 +4516,110 @@ async fn owner_node_software_transcode_carries_no_assignment() {
     assert_eq!(dispatched_assignment(leased_dispatch(&outcome)), None);
 }
 
+/// ADR 0049 §7: completion repeats the assignment that was dispatched. The node agent
+/// turns the conflict into a `MalformedWorkerResult` failure of the ticket.
+#[tokio::test]
+async fn owner_node_transcode_completes_only_with_the_assignment_it_was_sent() {
+    let nvidia = || {
+        (
+            Some(nvidia_accelerator(GPU_A, &[])),
+            nvenc_profile("software"),
+        )
+    };
+    let vaapi = || {
+        (
+            Some(vaapi_accelerator(PCI_8BIT, &["nv12"], &[])),
+            vaapi_profile("nv12", "software"),
+        )
+    };
+    let software = || (None, software_profile());
+    // (name, device with its profile, reported assignment, whether it is accepted)
+    for (name, (device, profile), reported, accepted) in [
+        (
+            "nvidia-match",
+            nvidia(),
+            Some(nvidia_assignment(GPU_A)),
+            true,
+        ),
+        (
+            "nvidia-other",
+            nvidia(),
+            Some(nvidia_assignment(GPU_B)),
+            false,
+        ),
+        ("nvidia-missing", nvidia(), None, false),
+        ("nvidia-unreadable", nvidia(), Some(json!("gpu")), false),
+        (
+            "vaapi-match",
+            vaapi(),
+            Some(vaapi_assignment(PCI_8BIT)),
+            true,
+        ),
+        (
+            "vaapi-other",
+            vaapi(),
+            Some(vaapi_assignment(PCI_10BIT)),
+            false,
+        ),
+        ("software-match", software(), None, true),
+        (
+            "software-null",
+            software(),
+            Some(serde_json::Value::Null),
+            true,
+        ),
+        (
+            "software-on-gpu",
+            software(),
+            Some(nvidia_assignment(GPU_A)),
+            false,
+        ),
+    ] {
+        let (fixture, root, location) = transcode_fixture(device).await;
+        ready_transcode_ticket(&fixture, root, location, 0, profile).await;
+        let outcome = fixture
+            .cp
+            .remote_acquire(fixture.acquire_input(name, name))
+            .await
+            .unwrap();
+        let dispatch = leased_dispatch(&outcome);
+        let plan = &dispatch.artifact_access_plan;
+        let mut input = fixture.complete_input(dispatch.lease_id, name, name);
+        input.result = json!({"artifact_access": {
+            "validated": true,
+            "owner_node_id": plan.owner_node_id,
+            "access_evidence": plan.access_evidence,
+        }});
+        if let Some(reported) = reported {
+            input.result["hardware_assignment"] = reported;
+        }
+        let mut tx = voom_store::test_support::begin_test_tx(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+        let checked = fixture
+            .cp
+            .remote_complete_preflight_in_tx(&mut tx, &input)
+            .await
+            .map(|_| ());
+        drop(tx);
+        if accepted {
+            checked.unwrap_or_else(|error| panic!("{name}: {error}"));
+            continue;
+        }
+        let error = fixture.cp.remote_complete(input).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Conflict, "{name}: {error}");
+        assert!(
+            error.to_string().contains("hardware assignment"),
+            "{name}: {error}"
+        );
+        assert_eq!(
+            count(&fixture.cp, EventKind::TicketSucceeded).await,
+            0,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn owner_node_transcode_with_an_underivable_requirement_reaches_the_worker() {
     // NVIDIA decode of a codec no decoder exists for: skipping it would leave the

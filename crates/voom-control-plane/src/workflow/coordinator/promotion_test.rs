@@ -52,7 +52,7 @@ fn promotion_layout_uses_input_root_for_primary_assets() {
         Some(Path::new("/library/show/S01")),
         Path::new("/library"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio"),
+        Path::new(""),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -65,7 +65,7 @@ fn promotion_layout_flattens_a_single_sidecar_operation_dir() {
         Some(Path::new("/stage/.committed/audio/v8")),
         Path::new("/library/show/S01"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio/v8"),
+        Path::new("v8"),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -78,7 +78,7 @@ fn promotion_layout_scopes_sidecar_to_branch_source_subtree() {
         Some(Path::new("/stage/.committed/audio/v8")),
         Path::new("/library"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio/v8"),
+        Path::new("v8"),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -91,7 +91,7 @@ fn promotion_layout_preserves_multiple_sidecar_operation_dirs() {
         Some(Path::new("/stage/.committed/audio/v8")),
         Path::new("/library/show/S01"),
         Some(Path::new("/library/show/S01")),
-        Path::new("/stage/.committed/audio"),
+        Path::new(""),
         Path::new("/stage/.committed/audio"),
     );
 
@@ -751,7 +751,7 @@ async fn placement_fixture() -> (
         .await
         .unwrap();
     let tmp = tempfile::TempDir::new().unwrap();
-    tokio::fs::create_dir_all(tmp.path().join("working"))
+    tokio::fs::create_dir_all(tmp.path().join(".committed/transcode"))
         .await
         .unwrap();
     (cp, db, tmp)
@@ -782,7 +782,7 @@ async fn locator_of(cp: &ControlPlane, location: FileLocationId) -> String {
 async fn promotion_marks_a_staged_result_placed() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let dest_dir = tmp.path().join("output");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
 
@@ -801,7 +801,7 @@ async fn promotion_marks_a_staged_result_placed() {
 async fn promotion_refuses_a_retained_result_before_moving_bytes() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let dest_dir = tmp.path().join("output/not-created/nested");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Retained).await;
     let before = locator_of(&cp, artifact.location_id).await;
@@ -870,7 +870,7 @@ async fn recordless_result(cp: &ControlPlane, path: &Path) -> WorkingDirArtifact
 #[tokio::test]
 async fn promotion_of_a_result_without_a_commit_record_writes_no_placement() {
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let dest_dir = tmp.path().join("output");
     let artifact = recordless_result(&cp, &path).await;
 
@@ -892,7 +892,7 @@ async fn promotion_of_a_result_without_a_commit_record_writes_no_placement() {
 async fn placement_failure_rolls_back_the_address_repoint() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let dest_dir = tmp.path().join("output");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     let before = locator_of(&cp, artifact.location_id).await;
@@ -953,26 +953,136 @@ async fn placement_failure_rolls_back_the_address_repoint() {
     );
 }
 
-/// Run `promote_terminal_artifacts` over `artifact` with one working dir
-/// (`<tmp>/working`) paired to `<tmp>/output`, returning the warnings logged.
+/// Run `promote_terminal_artifacts` over `artifact` with
+/// `<tmp>/output` as the output directory, returning the warnings logged.
 async fn promote_scoped(
     cp: &ControlPlane,
     tmp: &Path,
     artifact: &WorkingDirArtifact,
 ) -> (Result<(), VoomError>, String) {
-    use crate::cases::policy::compliance::PromotionPair;
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: tmp.join("working"),
-            output_dir: tmp.join("output"),
-        }],
-    };
+    let output_dir = Some(tmp.join("output"));
     let logs = crate::log_capture::LogBuffer::default();
     let _capture = logs.capture();
     let result = cp
-        .promote_terminal_artifacts(&plan, &[artifact.location_id], tmp, None)
+        .promote_terminal_artifacts(output_dir.as_deref(), &[artifact.location_id], tmp, None)
         .await;
     (result, logs.text())
+}
+
+#[test]
+fn working_dir_is_the_committed_family_folder_of_a_path() {
+    for (path, expected) in [
+        ("/s/.committed/remux/t1-a.mkv", Some("/s/.committed/remux")),
+        (
+            "/s/.committed/audio/root/a.ogg",
+            Some("/s/.committed/audio"),
+        ),
+        ("/.committed/transcode/a.mkv", Some("/.committed/transcode")),
+        (
+            "/x/.committed/remux/stage/.committed/audio/a.ogg",
+            Some("/x/.committed/remux/stage/.committed/audio"),
+        ),
+        ("/s/.committed/remux", None),
+        ("/s/.committed/other/a.mkv", None),
+        ("/s/committed/remux/a.mkv", None),
+        ("/library/a.mkv", None),
+    ] {
+        assert_eq!(
+            working_dir(Path::new(path)).as_deref(),
+            expected.map(Path::new)
+        );
+    }
+}
+
+// The staging default can change between two phases of one run. Each result is found
+// in the root it was committed to; no setting has to name either.
+#[tokio::test]
+async fn promotion_follows_each_result_to_its_own_staging_root() {
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output");
+    for staging in ["staging-a", "staging-b"] {
+        let dir = tmp.path().join(staging).join(".committed/remux");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join(format!("{staging}.mkv"));
+        let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+        promote_scoped(&cp, tmp.path(), &artifact).await.0.unwrap();
+        assert!(output.join(format!("{staging}.mkv")).exists());
+        assert_eq!(
+            placement_of(&cp, artifact.location_id).await,
+            Some(CommitPlacementState::Placed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn sidecars_from_two_staging_roots_share_one_layout() {
+    use voom_store::repo::media::artifacts::CommitPlacementIntent;
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output");
+    let mut locations = Vec::new();
+    for (staging, operation) in [("staging-a", "operation-0"), ("staging-b", "operation-1")] {
+        let dir = tmp
+            .path()
+            .join(staging)
+            .join(".committed/audio")
+            .join(operation);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("track.ogg");
+        let sidecar = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+        locations.push(sidecar.location_id);
+    }
+    cp.promote_terminal_artifacts(Some(&output), &locations, tmp.path(), None)
+        .await
+        .unwrap();
+    for operation in ["operation-0", "operation-1"] {
+        assert!(output.join(operation).join("track.ogg").exists());
+    }
+    assert!(!output.join("staging-a").exists());
+}
+
+// An operator's output folder may itself be called `.committed/remux`. A delivered file
+// there must be neither delivered again nor reclaimed.
+#[tokio::test]
+async fn delivered_results_are_left_alone_whatever_their_folder_is_called() {
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output/.committed/remux");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
+    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+    let scope = [artifact.location_id];
+    for _ in 0..2 {
+        cp.promote_terminal_artifacts(Some(&output), &scope, tmp.path(), None)
+            .await
+            .unwrap();
+        assert!(output.join("out.mkv").exists());
+        assert_eq!(
+            placement_of(&cp, artifact.location_id).await,
+            Some(CommitPlacementState::Placed)
+        );
+    }
+    let delivered = output.join("out.mkv");
+    let staged = cp.staged_working_dir(artifact.location_id, &delivered);
+    assert_eq!(staged.await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn without_an_output_dir_results_stay_staged_with_a_warning() {
+    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
+    let (cp, _db, tmp) = placement_fixture().await;
+    let path = tmp.path().join(".committed/transcode/out.mkv");
+    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+    let logs = crate::log_capture::LogBuffer::default();
+    let _capture = logs.capture();
+    cp.promote_terminal_artifacts(None, &[artifact.location_id], tmp.path(), None)
+        .await
+        .unwrap();
+    assert!(path.exists());
+    assert_eq!(
+        placement_of(&cp, artifact.location_id).await,
+        Some(CommitPlacementState::Staged)
+    );
+    assert_eq!(logs.text().matches("WARN").count(), 1, "{}", logs.text());
 }
 
 async fn unmatched_tip(
@@ -1046,7 +1156,7 @@ async fn unmatched_tip_without_a_commit_record_is_silent() {
 async fn resumed_promotion_of_a_placed_tip_is_silent() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
 
     let (first, first_logs) = promote_scoped(&cp, tmp.path(), &artifact).await;
@@ -1073,7 +1183,7 @@ async fn historical_promotion_proves_destination_before_repointing() {
     ] {
         let matches = foreign.is_none();
         let (cp, _db, tmp) = placement_fixture().await;
-        let path = tmp.path().join("working/out.mkv");
+        let path = tmp.path().join(".committed/transcode/out.mkv");
         let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
         let before = locator_of(&cp, artifact.location_id).await;
         let dest = tmp.path().join("output/out.mkv");
@@ -1126,11 +1236,10 @@ async fn historical_promotion_proves_destination_before_repointing() {
 
 #[tokio::test]
 async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
-    use crate::cases::policy::compliance::PromotionPair;
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     for historical in [false, true] {
         let (cp, _db, tmp) = placement_fixture().await;
-        let working = tmp.path().join("working");
+        let working = tmp.path().join(".committed/transcode");
         tokio::fs::create_dir_all(working.join("one"))
             .await
             .unwrap();
@@ -1144,14 +1253,9 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
         sqlx::query(&format!("CREATE TRIGGER test_refuse_second BEFORE UPDATE OF placement_state ON artifact_commit_records WHEN NEW.placement_state = 'placed' AND NEW.result_file_location_id = {} BEGIN SELECT RAISE(ABORT, 'test refuses second'); END", second.location_id.0))
             .execute(cp.pool_for_test()).await.unwrap();
         let output = tmp.path().join("output");
-        let plan = PromotionPlan {
-            pairs: vec![PromotionPair {
-                working_dir: working,
-                output_dir: output.clone(),
-            }],
-        };
+        let output_dir = Some(output.clone());
         let ids = [first.location_id, second.location_id];
-        cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
+        cp.promote_terminal_artifacts(output_dir.as_deref(), &ids, tmp.path(), None)
             .await
             .unwrap_err();
         assert!(output.join("one/a.mka").exists());
@@ -1165,7 +1269,7 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
             .execute(cp.pool_for_test())
             .await
             .unwrap();
-        cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
+        cp.promote_terminal_artifacts(output_dir.as_deref(), &ids, tmp.path(), None)
             .await
             .unwrap();
         assert!(
@@ -1189,7 +1293,7 @@ async fn partial_sidecar_promotion_preserves_original_layout_on_retry() {
 async fn promotion_refuses_same_source_and_destination() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     cp.promote_artifact(&artifact, &path, path.parent().unwrap(), None)
         .await
@@ -1206,7 +1310,7 @@ async fn promotion_refuses_same_source_and_destination() {
 async fn promotion_rejects_raw_output_directory_symlink_before_creating_children() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     let outside = tempfile::tempdir().unwrap();
     let alias = tmp.path().join("alias");
@@ -1257,7 +1361,7 @@ async fn promotion_source_io_failure_is_not_absence() {
 async fn promotion_rejects_corrupt_original_sidecar_path() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     sqlx::query("UPDATE artifact_commit_records SET target_path = '../corrupt' WHERE result_file_location_id = ?")
         .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
@@ -1274,7 +1378,7 @@ async fn promotion_rejects_corrupt_original_sidecar_path() {
 async fn promotion_classifies_a_missing_original_commit_root_as_corruption() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let source = tmp.path().join("working/out.mkv");
+    let source = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
     sqlx::query("UPDATE artifact_commit_records SET report = json_set(report, '$.rooted_target.storage_root_id', 42) WHERE result_file_location_id = ?")
         .bind(i64::try_from(artifact.location_id.0).unwrap()).execute(cp.pool_for_test()).await.unwrap();
@@ -1295,7 +1399,7 @@ async fn historical_promotion_rejects_nonregular_destinations() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     for symlink in [false, true] {
         let (cp, _db, tmp) = placement_fixture().await;
-        let path = tmp.path().join("working/out.mkv");
+        let path = tmp.path().join(".committed/transcode/out.mkv");
         let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
         let before = locator_of(&cp, artifact.location_id).await;
         let dest = tmp.path().join("output/out.mkv");
@@ -1332,11 +1436,10 @@ async fn historical_promotion_rejects_nonregular_destinations() {
 
 #[tokio::test]
 async fn historical_promotion_checks_legacy_layout_and_refuses_ambiguous_proof() {
-    use crate::cases::policy::compliance::PromotionPair;
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     for ambiguous in [false, true] {
         let (cp, _db, tmp) = placement_fixture().await;
-        let working = tmp.path().join("working");
+        let working = tmp.path().join(".committed/transcode");
         for dir in ["one", "two"] {
             tokio::fs::create_dir_all(working.join(dir)).await.unwrap();
         }
@@ -1359,15 +1462,10 @@ async fn historical_promotion_checks_legacy_layout_and_refuses_ambiguous_proof()
                 .unwrap();
             tokio::fs::copy(&legacy, &stable).await.unwrap();
         }
-        let plan = PromotionPlan {
-            pairs: vec![PromotionPair {
-                working_dir: working,
-                output_dir: output.clone(),
-            }],
-        };
+        let output_dir = Some(output.clone());
         let result = cp
             .promote_terminal_artifacts(
-                &plan,
+                output_dir.as_deref(),
                 &[first.location_id, second.location_id],
                 tmp.path(),
                 None,
@@ -1402,32 +1500,10 @@ async fn historical_promotion_checks_legacy_layout_and_refuses_ambiguous_proof()
 }
 
 #[tokio::test]
-async fn promotion_directory_io_failure_is_not_a_successful_empty_plan() {
-    use crate::cases::policy::compliance::PromotionPair;
-    use voom_store::repo::media::artifacts::CommitPlacementIntent;
-    let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
-    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
-    let non_directory = tmp.path().join("not-dir");
-    write(&non_directory, b"not a directory").await;
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: non_directory.join("child"),
-            output_dir: tmp.path().join("output"),
-        }],
-    };
-    cp.promote_terminal_artifacts(&plan, &[artifact.location_id], tmp.path(), None)
-        .await
-        .unwrap_err();
-    assert!(path.exists());
-    assert!(!tmp.path().join("output").exists());
-}
-
-#[tokio::test]
 async fn historical_promotion_preserves_an_unassociated_partial() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     let dest = tmp.path().join("output/out.mkv");
     tokio::fs::create_dir_all(dest.parent().unwrap())
@@ -1457,7 +1533,7 @@ async fn historical_promotion_preserves_an_unassociated_partial() {
 async fn historical_recovery_does_not_unlink_a_reused_source_path() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     let dest = tmp.path().join("output/out.mkv");
     tokio::fs::create_dir_all(dest.parent().unwrap())
@@ -1497,12 +1573,12 @@ async fn historical_recovery_does_not_unlink_a_reused_source_path() {
 async fn promotion_rejects_same_parent_identity_across_distinct_path_spellings() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let path = tmp.path().join("working/out.mkv");
+    let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
     // A controlled alias at this internal boundary exercises the parent-identity
     // guard without privileged bind mounts. Public canonicalization erases `..`
     // aliases, but cannot erase the equivalent two-spelling bind-mount case.
-    let alias = tmp.path().join("working/../working/out.mkv");
+    let alias = tmp.path().join(".committed/transcode/../transcode/out.mkv");
     cp.promote_artifact(&artifact, &alias, path.parent().unwrap(), None)
         .await
         .unwrap_err();
@@ -1515,56 +1591,43 @@ async fn promotion_rejects_same_parent_identity_across_distinct_path_spellings()
 
 #[tokio::test]
 async fn promotion_recovers_a_used_missing_working_directory() {
-    use crate::cases::policy::compliance::PromotionPair;
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
-    for another_present in [false, true] {
-        let (cp, _db, tmp) = placement_fixture().await;
-        let working = tmp.path().join("working");
-        let path = working.join("out.mkv");
-        let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
-        let output = tmp.path().join("output");
-        tokio::fs::create_dir(&output).await.unwrap();
-        let dest = output.join("out.mkv");
-        tokio::fs::rename(&path, &dest).await.unwrap();
-        // This unrelated input is fixture-only; real sidecar sources live outside
-        // the operation directory that the operator removes after publication.
-        tokio::fs::remove_file(path.with_extension("source"))
-            .await
-            .unwrap();
-        tokio::fs::remove_dir(&working).await.unwrap();
-        let other = tmp.path().join("unused");
-        if another_present {
-            tokio::fs::create_dir(&other).await.unwrap();
-        }
-        let plan = PromotionPlan {
-            pairs: vec![
-                PromotionPair {
-                    working_dir: working.clone(),
-                    output_dir: output.clone(),
-                },
-                PromotionPair {
-                    working_dir: other,
-                    output_dir: output,
-                },
-            ],
-        };
-        cp.promote_terminal_artifacts(&plan, &[artifact.location_id], tmp.path(), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            placement_of(&cp, artifact.location_id).await,
-            Some(CommitPlacementState::Placed)
-        );
-        assert_eq!(
-            locator_of(&cp, artifact.location_id).await,
-            voom_store::test_support::test_relative_locator(&dest.display().to_string()).as_str()
-        );
-        assert_eq!(tokio::fs::read(dest).await.unwrap(), b"terminal bytes");
-        assert!(
-            !working.exists(),
-            "historical recovery must not recreate the working directory"
-        );
-    }
+    let (cp, _db, tmp) = placement_fixture().await;
+    let working = tmp.path().join(".committed/transcode");
+    let path = working.join("out.mkv");
+    let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
+    let output = tmp.path().join("output");
+    tokio::fs::create_dir(&output).await.unwrap();
+    let dest = output.join("out.mkv");
+    tokio::fs::rename(&path, &dest).await.unwrap();
+    // This unrelated input is fixture-only; real sidecar sources live outside
+    // the operation directory that the operator removes after publication.
+    tokio::fs::remove_file(path.with_extension("source"))
+        .await
+        .unwrap();
+    tokio::fs::remove_dir(&working).await.unwrap();
+    let output_dir = Some(output);
+    cp.promote_terminal_artifacts(
+        output_dir.as_deref(),
+        &[artifact.location_id],
+        tmp.path(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        placement_of(&cp, artifact.location_id).await,
+        Some(CommitPlacementState::Placed)
+    );
+    assert_eq!(
+        locator_of(&cp, artifact.location_id).await,
+        voom_store::test_support::test_relative_locator(&dest.display().to_string()).as_str()
+    );
+    assert_eq!(tokio::fs::read(dest).await.unwrap(), b"terminal bytes");
+    assert!(
+        !working.exists(),
+        "historical recovery must not recreate the working directory"
+    );
 }
 
 #[cfg(unix)]
@@ -1573,7 +1636,7 @@ async fn promotion_handles_a_legal_basename_with_an_unrepresentable_temp_name() 
     for historical in [true, false] {
         let (cp, _db, tmp) = placement_fixture().await;
         let name = format!("{}.mkv", "x".repeat(236));
-        let source = tmp.path().join("working").join(&name);
+        let source = tmp.path().join(".committed/transcode").join(&name);
         let artifact = recordless_result(&cp, &source).await;
         let output = tmp.path().join("output");
         tokio::fs::create_dir(&output).await.unwrap();
@@ -1594,7 +1657,6 @@ async fn promotion_handles_a_legal_basename_with_an_unrepresentable_temp_name() 
 #[cfg(unix)]
 #[tokio::test]
 async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_root() {
-    use crate::cases::policy::compliance::PromotionPair;
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     use voom_store::test_support::TEST_STORAGE_ROOT_ID;
     for dot_parent in [false, true] {
@@ -1608,7 +1670,7 @@ async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_ro
             .execute(cp.pool_for_test())
             .await
             .unwrap();
-        let working = tmp.path().join("working");
+        let working = tmp.path().join(".committed/transcode");
         let output = tmp.path().join("output");
         let mut ids = Vec::new();
         for (operation, name) in [("one", "a.mka"), ("two", "b.mka")] {
@@ -1628,13 +1690,8 @@ async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_ro
             tokio::fs::rename(&source, &dest).await.unwrap();
             ids.push(artifact.location_id);
         }
-        let plan = PromotionPlan {
-            pairs: vec![PromotionPair {
-                working_dir: working,
-                output_dir: output.clone(),
-            }],
-        };
-        cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
+        let output_dir = Some(output.clone());
+        cp.promote_terminal_artifacts(output_dir.as_deref(), &ids, tmp.path(), None)
             .await
             .unwrap();
         for (operation, name) in [("one", "a.mka"), ("two", "b.mka")] {
@@ -1650,10 +1707,9 @@ async fn historical_promotion_layout_anchors_producer_paths_at_the_registered_ro
 
 #[tokio::test]
 async fn promotion_refuses_a_missing_already_placed_scoped_sibling() {
-    use crate::cases::policy::compliance::PromotionPair;
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let first_path = working.join("a.mka");
     let first = committed_result(&cp, &first_path, CommitPlacementIntent::Staged).await;
     let second = committed_result(&cp, &working.join("b.mka"), CommitPlacementIntent::Staged).await;
@@ -1662,15 +1718,10 @@ async fn promotion_refuses_a_missing_already_placed_scoped_sibling() {
         .await
         .unwrap();
     tokio::fs::remove_file(output.join("a.mka")).await.unwrap();
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: working,
-            output_dir: output,
-        }],
-    };
+    let output_dir = Some(output);
     let error = cp
         .promote_terminal_artifacts(
-            &plan,
+            output_dir.as_deref(),
             &[first.location_id, second.location_id],
             tmp.path(),
             None,
@@ -1693,7 +1744,7 @@ async fn promotion_refuses_a_missing_already_placed_scoped_sibling() {
 async fn historical_promotion_preserves_a_busy_associated_partial() {
     use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
     let (cp, _db, tmp) = placement_fixture().await;
-    let source = tmp.path().join("working/out.mkv");
+    let source = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
     let output = tmp.path().join("output");
     tokio::fs::create_dir(&output).await.unwrap();
@@ -1794,7 +1845,7 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     use voom_store::test_support::TEST_STORAGE_ROOT_ID;
     let (cp, _db, tmp) = placement_fixture().await;
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let staging = cp
         .create_library_root(NewLibraryRoot {
             library_id: LibraryId(9_000_001),
@@ -1849,26 +1900,21 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
         Some(output.join("out.mka")),
         "a placed sidecar must remain selectable after its former staging root retires"
     );
-    let resumed = PromotionPlan {
-        pairs: vec![crate::cases::policy::compliance::PromotionPair {
-            working_dir: working.clone(),
-            output_dir: output.clone(),
-        }],
-    };
-    cp.promote_terminal_artifacts(&resumed, &[artifact.location_id], tmp.path(), None)
-        .await
-        .unwrap();
-    let next_working = tmp.path().join("next-working");
-    tokio::fs::create_dir(&next_working).await.unwrap();
+    let resumed_dir = Some(output.clone());
+    cp.promote_terminal_artifacts(
+        resumed_dir.as_deref(),
+        &[artifact.location_id],
+        tmp.path(),
+        None,
+    )
+    .await
+    .unwrap();
+    let next_working = tmp.path().join("next/.committed/transcode");
+    tokio::fs::create_dir_all(&next_working).await.unwrap();
     let next = derived_result(&cp, &artifact, &next_working.join("next.mka")).await;
     let next_output = tmp.path().join("next-output");
-    let plan = PromotionPlan {
-        pairs: vec![crate::cases::policy::compliance::PromotionPair {
-            working_dir: next_working,
-            output_dir: next_output.clone(),
-        }],
-    };
-    cp.promote_terminal_artifacts(&plan, &[next.location_id], &output, None)
+    let output_dir = Some(next_output.clone());
+    cp.promote_terminal_artifacts(output_dir.as_deref(), &[next.location_id], &output, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1881,9 +1927,9 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
 #[tokio::test]
 async fn ordinary_promotion_layout_refuses_a_missing_scanned_original_with_a_live_derived_tip() {
     let (cp, _db, tmp) = placement_fixture().await;
-    let original_path = tmp.path().join("working/original.mkv");
+    let original_path = tmp.path().join(".committed/transcode/original.mkv");
     let original = recordless_result(&cp, &original_path).await;
-    let path = tmp.path().join("working/derived.mkv");
+    let path = tmp.path().join(".committed/transcode/derived.mkv");
     let artifact = derived_result(&cp, &original, &path).await;
     tokio::fs::remove_file(&original_path).await.unwrap();
     cp.asset_source_path(original.asset_id).await.unwrap_err();
@@ -1900,7 +1946,6 @@ async fn ordinary_promotion_layout_refuses_a_missing_scanned_original_with_a_liv
 
 #[tokio::test]
 async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candidate_agreement() {
-    use crate::cases::policy::compliance::PromotionPair;
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     for historical in [false, true] {
         let (cp, _db, tmp) = placement_fixture().await;
@@ -1932,24 +1977,9 @@ async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candida
             // full-scope layout drifts, it becomes a false ambiguity instead.
             write(&unrelated, b"terminal bytes").await;
         }
-        let plan = PromotionPlan {
-            pairs: vec![
-                PromotionPair {
-                    working_dir: transcode.clone(),
-                    output_dir: output.clone(),
-                },
-                PromotionPair {
-                    working_dir: remux,
-                    output_dir: output.clone(),
-                },
-                PromotionPair {
-                    working_dir: audio,
-                    output_dir: output.clone(),
-                },
-            ],
-        };
+        let output_dir = Some(output.clone());
         cp.promote_terminal_artifacts(
-            &plan,
+            output_dir.as_deref(),
             &[primary.location_id, sidecar.location_id],
             &transcode,
             Some(&transcode),
@@ -1985,74 +2015,20 @@ async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candida
 }
 
 #[tokio::test]
-async fn promotion_skips_an_unused_unresolved_notfound_directory_beside_a_valid_operation() {
-    use crate::cases::policy::compliance::PromotionPair;
-    use voom_store::repo::media::artifacts::{CommitPlacementIntent, CommitPlacementState};
-    for empty_scope in [true, false] {
-        let (cp, _db, tmp) = placement_fixture().await;
-        let source = tmp.path().join("working/out.mkv");
-        let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
-        let output = tmp.path().join("output");
-        let plan = PromotionPlan {
-            pairs: vec![
-                PromotionPair {
-                    working_dir: tmp.path().join("gone/../unused/.committed/audio"),
-                    output_dir: output.clone(),
-                },
-                PromotionPair {
-                    working_dir: tmp.path().join("working"),
-                    output_dir: output.clone(),
-                },
-            ],
-        };
-        let ids = if empty_scope {
-            Vec::new()
-        } else {
-            vec![artifact.location_id]
-        };
-        cp.promote_terminal_artifacts(&plan, &ids, tmp.path(), None)
-            .await
-            .unwrap();
-        assert!(!tmp.path().join("gone").exists());
-        assert!(
-            !tmp.path().join("unused").exists(),
-            "unused discovery must never create a directory"
-        );
-        if empty_scope {
-            assert!(source.exists());
-            assert_eq!(
-                placement_of(&cp, artifact.location_id).await,
-                Some(CommitPlacementState::Staged)
-            );
-        } else {
-            assert_eq!(
-                tokio::fs::read(output.join("out.mkv")).await.unwrap(),
-                b"terminal bytes"
-            );
-            assert_eq!(
-                placement_of(&cp, artifact.location_id).await,
-                Some(CommitPlacementState::Placed)
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn promotion_checks_current_tips_when_unused_notfound_pairs_leave_no_resolved_directory() {
-    use crate::cases::policy::compliance::PromotionPair;
+async fn promotion_reports_a_missing_staged_tip() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let source = tmp.path().join("working/out.mkv");
+    let source = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &source, CommitPlacementIntent::Staged).await;
     tokio::fs::remove_file(&source).await.unwrap();
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: tmp.path().join("gone/../unused/.committed/audio"),
-            output_dir: tmp.path().join("output"),
-        }],
-    };
+    let output_dir = Some(tmp.path().join("output"));
     let error = cp
-        .promote_terminal_artifacts(&plan, &[artifact.location_id], tmp.path(), None)
+        .promote_terminal_artifacts(
+            output_dir.as_deref(),
+            &[artifact.location_id],
+            tmp.path(),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -2105,7 +2081,7 @@ async fn existing_promotion_temp_open_never_creates_a_missing_partial() {
 async fn scoped_promotion_preserves_source_io_error_classification() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     let (cp, _db, tmp) = placement_fixture().await;
-    let parent = tmp.path().join("working/nested");
+    let parent = tmp.path().join(".committed/transcode/nested");
     let path = parent.join("out.mkv");
     tokio::fs::create_dir_all(&parent).await.unwrap();
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;

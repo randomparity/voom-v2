@@ -74,20 +74,6 @@ fn progress_counts_skipped_is_not_remaining() {
     assert_eq!(counts.remaining, 0);
 }
 #[test]
-fn compliance_execution_defaults_use_production_transcode_paths() {
-    let compliance_defaults = super::ComplianceExecutionOptions::default();
-
-    assert_eq!(
-        compliance_defaults.transcode_staging_root,
-        PathBuf::from("/tmp/voom/transcode/staging")
-    );
-    assert_eq!(
-        compliance_defaults.transcode_target_dir,
-        PathBuf::from("/tmp/voom/transcode/output")
-    );
-}
-
-#[test]
 fn compliance_execution_defaults_to_four_in_flight_files() {
     assert_eq!(
         super::ComplianceExecutionOptions::default().max_in_flight_files,
@@ -104,55 +90,15 @@ fn compliance_execution_defaults_to_fifteen_minute_accelerator_recovery() {
 }
 
 #[test]
-fn compliance_execution_defaults_use_production_remux_paths() {
-    let compliance_defaults = super::ComplianceExecutionOptions::default();
-
-    assert_eq!(
-        compliance_defaults.remux_staging_root,
-        PathBuf::from("/tmp/voom/remux/staging")
-    );
-    assert_eq!(
-        compliance_defaults.remux_target_dir,
-        PathBuf::from("/tmp/voom/remux/output")
-    );
-}
-
-#[test]
-fn compliance_execution_defaults_use_production_audio_paths() {
-    let compliance_defaults = super::ComplianceExecutionOptions::default();
-
-    assert_eq!(
-        compliance_defaults.audio_staging_root,
-        PathBuf::from("/tmp/voom/audio/staging")
-    );
-    assert_eq!(
-        compliance_defaults.audio_target_dir,
-        PathBuf::from("/tmp/voom/audio/output")
-    );
-}
-
-#[test]
-fn compliance_options_convert_leaves_paths_to_the_facade_and_rest_default() {
+fn compliance_options_convert_keeps_the_accelerator_wait_and_rest_default() {
     let options = super::ComplianceExecutionOptions {
         prior_job_id: None,
         max_in_flight_files: 7,
         accelerator_unavailable_timeout: Duration::from_secs(700),
-        transcode_staging_root: PathBuf::from("/srv/transcode/staging"),
-        transcode_target_dir: PathBuf::from("/srv/transcode/out"),
-        remux_staging_root: PathBuf::from("/srv/remux/staging"),
-        remux_target_dir: PathBuf::from("/srv/remux/out"),
-        audio_staging_root: PathBuf::from("/srv/audio/staging"),
-        audio_target_dir: PathBuf::from("/srv/audio/out"),
+        output_dir: Some(PathBuf::from("/srv/out")),
         backup_root: None,
         safety_policy_slug: None,
     };
-
-    // Byte-path configuration stays on the facade (promotion reads it
-    // directly); the workflow executor no longer carries artifact roots.
-    assert_eq!(
-        options.promotion_plan().pairs[0].working_dir,
-        super::committed_working_dir(&options.transcode_staging_root, "transcode")
-    );
 
     let converted = WorkflowExecutorOptions::from(options);
     // Non-path fields still flow through; everything else stays at defaults.
@@ -169,40 +115,6 @@ fn compliance_options_convert_leaves_paths_to_the_facade_and_rest_default() {
         converted.timing.lease_ttl,
         workflow_defaults.timing.lease_ttl
     );
-}
-
-#[test]
-fn apply_staging_root_sets_every_family_without_touching_target_dirs() {
-    let mut options = super::ComplianceExecutionOptions::default();
-    let defaults = super::ComplianceExecutionOptions::default();
-    options.apply_staging_root(PathBuf::from("/srv/staging"));
-
-    assert_eq!(
-        options.transcode_staging_root,
-        PathBuf::from("/srv/staging")
-    );
-    assert_eq!(options.remux_staging_root, PathBuf::from("/srv/staging"));
-    assert_eq!(options.audio_staging_root, PathBuf::from("/srv/staging"));
-    assert_eq!(options.transcode_target_dir, defaults.transcode_target_dir);
-    assert_eq!(options.remux_target_dir, defaults.remux_target_dir);
-    assert_eq!(options.audio_target_dir, defaults.audio_target_dir);
-}
-
-#[test]
-fn apply_output_dir_sets_every_family_without_touching_staging_roots() {
-    let mut options = super::ComplianceExecutionOptions::default();
-    let defaults = super::ComplianceExecutionOptions::default();
-    options.apply_output_dir(PathBuf::from("/srv/out"));
-
-    assert_eq!(options.transcode_target_dir, PathBuf::from("/srv/out"));
-    assert_eq!(options.remux_target_dir, PathBuf::from("/srv/out"));
-    assert_eq!(options.audio_target_dir, PathBuf::from("/srv/out"));
-    assert_eq!(
-        options.transcode_staging_root,
-        defaults.transcode_staging_root
-    );
-    assert_eq!(options.remux_staging_root, defaults.remux_staging_root);
-    assert_eq!(options.audio_staging_root, defaults.audio_staging_root);
 }
 
 async fn seed_noncompliant(
@@ -1098,7 +1010,7 @@ async fn verification_source_inside_committed_working_dir_is_never_moved_or_dele
     let (cp, _tmp) = cp().await;
     let root = tempfile::tempdir().unwrap();
     let staging_root = root.path().join("stage");
-    let source_dir = super::committed_working_dir(&staging_root, "transcode").join("source");
+    let source_dir = staging_root.join(".committed/transcode/source");
     tokio::fs::create_dir_all(&source_dir).await.unwrap();
     let media_path = source_dir.join("movie.mkv");
     tokio::fs::write(&media_path, b"source bytes")
@@ -1129,8 +1041,7 @@ async fn verification_source_inside_committed_working_dir_is_never_moved_or_dele
         input.input_set_id,
         WorkerRuntimeRegistry::new(),
         super::ComplianceExecutionOptions {
-            transcode_staging_root: staging_root,
-            transcode_target_dir: root.path().join("out"),
+            output_dir: Some(root.path().join("out")),
             ..super::ComplianceExecutionOptions::default()
         },
     )

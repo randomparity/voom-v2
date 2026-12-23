@@ -108,8 +108,7 @@ def positive(stack, source, codec, synthesis, tools, stage, output, root):
     planned = stack.voom("plan", "show", *select)["data"]["plan"]["summary"]
     assert planned["executable_node_count"] == 1 and planned["blocked_node_count"] == 0, planned
     previous = set(output.rglob("*.mkv"))
-    result = stack.voom("compliance", "execute", *select, "--staging-root", stage,
-                        "--output-dir", output)["data"]
+    result = stack.voom("compliance", "execute", *select, "--output-dir", output)["data"]
     assert result["summary"]["failure_count"] == 0, result
     phase = result["file_phases"][0]
     assert phase["outcome"] == "committed" and phase["produced_file_version_id"] > 0, result
@@ -142,8 +141,7 @@ def negative(stack, source, stage, output, root, ffmpeg, ffprobe):
     assert source_packet[-1] == 15 and copied_packet[-1] == 14, (source_packet, copied_packet)
     select = selection(stack, source, "alac", False, root)
     try:
-        stack.voom("compliance", "execute", *select, "--staging-root", stage,
-                   "--output-dir", output)
+        stack.voom("compliance", "execute", *select, "--output-dir", output)
     except RuntimeError as error:
         assert "exit 2" in str(error), error
         envelope = json.loads((stack.evidence / f"cli-{stack.counter:04}.json").read_text())

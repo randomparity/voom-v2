@@ -328,7 +328,7 @@ fn with_untagged_language_warning(
     plan.with_diagnostic(
         PlanningDiagnostic::warning(
             PlanningDiagnosticCode::UntaggedTrackLanguageDefaulted,
-            "an untagged audio track was matched as language und by this filter",
+            "an untagged audio track was evaluated as language und by this filter",
         )
         .with_phase(phase_name)
         .with_operation_kind(operation_kind.as_str())
