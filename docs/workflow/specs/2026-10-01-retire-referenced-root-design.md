@@ -1,7 +1,7 @@
 # Refuse retiring a storage root another root names as a default
 
 Issue: #626. Scope: q626-3e47932d. Lane: full-spec, S (100 lines).
-Plan: `docs/workflow/plans/2026-10-01-retire-referenced-root.md`.
+Plan: [2026-10-01-retire-referenced-root.md](https://github.com/randomparity/voom-v2/blob/ebdbe3dbe149016f3911bf8e078f54e4203aff52/docs/workflow/plans/2026-10-01-retire-referenced-root.md).
 
 ## Problem
 

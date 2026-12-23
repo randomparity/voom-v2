@@ -1,6 +1,4 @@
-use super::super::identity::{
-    DiscoveredFile, FileLocationRepo, IngestOutcome, IngestRepo, SqliteIdentityRepo,
-};
+use super::super::identity::{DiscoveredFile, IngestOutcome, SqliteIdentityRepo};
 use super::*;
 use crate::test_support::{T0, fresh_initialized_pool_at};
 use sqlx::SqlitePool;
@@ -13,7 +11,7 @@ async fn fresh() -> (
 ) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    (SqliteIdentityRepo::new(pool.clone()), pool, tmp)
+    (SqliteIdentityRepo::new(pool.clone().into()), pool, tmp)
 }
 
 /// Ingest a fresh local file and return its (version, location) ids.
@@ -24,7 +22,7 @@ async fn ingest(
     content_hash: &str,
     size_bytes: u64,
 ) -> (FileVersionId, FileLocationId) {
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let outcome = repo
         .record_discovered_file_in_tx(
             &mut tx,
@@ -57,7 +55,7 @@ async fn record_and_find_hardlink_by_dev_ino() {
     let (repo, pool, _tmp) = fresh().await;
     let (version_id, location_id) = ingest(&repo, &pool, "/srv/a.mkv", "hash-1", 1024).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     record_scan_fact_in_tx(&mut tx, location_id, 42, 7, 2, T0)
         .await
         .unwrap();
@@ -99,7 +97,7 @@ async fn no_match_for_unknown_dev_ino_or_copy_on_different_inode() {
     let (repo, pool, _tmp) = fresh().await;
     let (_v, location_id) = ingest(&repo, &pool, "/srv/a.mkv", "hash-1", 1024).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     record_scan_fact_in_tx(&mut tx, location_id, 42, 7, 1, T0)
         .await
         .unwrap();
@@ -137,7 +135,7 @@ async fn attach_hardlink_adds_second_live_location_to_same_version() {
     let (repo, pool, _tmp) = fresh().await;
     let (version_id, first_location) = ingest(&repo, &pool, "/srv/a.mkv", "hash-1", 1024).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     record_scan_fact_in_tx(&mut tx, first_location, 42, 7, 2, T0)
         .await
         .unwrap();
@@ -165,7 +163,7 @@ async fn attach_hardlink_adds_second_live_location_to_same_version() {
         .unwrap();
     assert_eq!(locations.len(), 2);
     // The lookup returns the earliest live location for the shared inode.
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let found = find_live_hardlink_location_in_tx(
         &mut tx,
         42,

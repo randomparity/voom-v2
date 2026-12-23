@@ -13,13 +13,13 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioExecutor;
 use rand::rngs::OsRng;
 use secrecy::ExposeSecret;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::transport::{ClientHandle, DispatchStream};
 use crate::{
-    HandshakeRequest, HandshakeResponse, NdjsonReader, OperationRequest, OperationResponse,
-    ProtocolError, WorkerCredentials, WorkerIdentityRequest, WorkerIdentityResponse,
-    generate_identity_challenge, verify_identity_response,
+    HandshakeRequest, HandshakeResponse, MAX_FRAME_BYTES, NdjsonReader, OperationRequest,
+    OperationResponse, ProtocolError, WorkerCredentials, WorkerIdentityRequest,
+    WorkerIdentityResponse, generate_identity_challenge, verify_identity_response,
 };
 
 use super::{
@@ -275,7 +275,7 @@ impl ClientHandle for HttpClient {
                     });
                 return Err(perr);
             }
-            let mut reader = IncomingAsyncRead::new(resp.into_body());
+            let mut reader = BufReader::new(IncomingAsyncRead::new(resp.into_body()));
             let resp_line = read_response_line(&mut reader).await?;
             let response: OperationResponse =
                 serde_json::from_slice(&resp_line).map_err(|e| ProtocolError::MalformedFrame {
@@ -300,27 +300,38 @@ impl ClientHandle for HttpClient {
     }
 }
 
-async fn read_response_line<R: AsyncRead + Unpin>(
+/// Read the first response line through `reader`'s buffer, consuming only up to
+/// the newline so later NDJSON frames stay buffered for the next reader.
+/// A newline-free run past `MAX_FRAME_BYTES` fails with `FrameTooLarge`.
+async fn read_response_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<Vec<u8>, ProtocolError> {
     let mut line = Vec::new();
-    let mut byte = [0_u8; 1];
     loop {
-        let n = reader
-            .read(&mut byte)
+        let chunk = reader
+            .fill_buf()
             .await
             .map_err(|e| ProtocolError::MalformedFrame {
                 detail: format!("response read: {e}"),
             })?;
-        if n == 0 {
+        if chunk.is_empty() {
             return Err(ProtocolError::MalformedFrame {
                 detail: "missing response/body separator".to_owned(),
             });
         }
-        if byte[0] == b'\n' {
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.unwrap_or(chunk.len());
+        line.extend_from_slice(&chunk[..take]);
+        reader.consume(newline.map_or(take, |nl| nl + 1));
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                bytes: line.len() as u64,
+                max: MAX_FRAME_BYTES as u64,
+            });
+        }
+        if newline.is_some() {
             return Ok(line);
         }
-        line.push(byte[0]);
     }
 }
 

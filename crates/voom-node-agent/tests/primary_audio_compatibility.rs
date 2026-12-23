@@ -8,6 +8,7 @@ mod media;
 
 use std::path::PathBuf;
 use std::time::Duration;
+use voom_store::StorePool;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -23,7 +24,6 @@ use voom_node_agent::config::{
     AgentConfig, LoadedAgentConfig, StorageRootBinding, TokenSource, WorkerConfig,
 };
 use voom_node_agent::runtime::AgentRuntime;
-use voom_store::repo::media::identity::{FileLocationRepo, MediaSnapshotRepo};
 use voom_test_support::TempDatabase;
 
 const HANG_GUARD: Duration = Duration::from_mins(2);
@@ -100,6 +100,7 @@ fn owner_config(
                 provider_locator: root.to_path_buf(),
             }],
             probe_hash_reuse: false,
+            max_parallel_jobs: 1,
             workers,
         },
         node_token: SecretString::from(token.to_owned()),
@@ -262,13 +263,7 @@ impl CompatibilityFixture {
     }
 
     async fn execute_version(&self, version: voom_core::PolicyVersionId) -> ComplianceExecuteData {
-        let options = ComplianceExecutionOptions {
-            audio_staging_root: self.root.join("audio-stage"),
-            audio_target_dir: self.root.join("audio-out"),
-            remux_staging_root: self.root.join("remux-stage"),
-            remux_target_dir: self.root.join("remux-out"),
-            ..ComplianceExecutionOptions::default()
-        };
+        let options = ComplianceExecutionOptions::default();
         tokio::time::timeout(
             HANG_GUARD,
             self.cp
@@ -509,26 +504,61 @@ async fn primary_audio_compatibility_executes_on_owner() {
     fixture.shutdown().await;
 }
 
+// Each group starts its own fixtures (database, API server and owner agent),
+// so libtest runs the groups in parallel on separate threads and runtimes.
+
 #[tokio::test]
-async fn compatibility_generated_target_matrix() {
-    for (channels, layout, expected_layout) in [
-        (1, "mono", "mono"),
-        (2, "stereo", "stereo"),
+async fn compatibility_generated_target_mono_and_stereo() {
+    verify_generated_targets(&[(1, "mono", "mono"), (2, "stereo", "stereo")]).await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_three_channel() {
+    verify_generated_targets(&[
         (3, "2.1", "2.1"),
         (3, "3.0", "3.0"),
         (3, "3.0(back)", "3.0(back)"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_four_channel() {
+    verify_generated_targets(&[
         (4, "3.1", "3.1"),
         (4, "4.0", "4.0"),
-        (4, "quad", "quad(side)"),
-        (4, "quad(side)", "quad(side)"),
         (4, "4 channels (FL+FR+LFE+BC)", "4 channels (FL+FR+LFE+BC)"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_quad() {
+    verify_generated_targets(&[(4, "quad", "quad(side)"), (4, "quad(side)", "quad(side)")]).await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_five_channel() {
+    verify_generated_targets(&[
         (5, "4.1", "4.1"),
         (5, "5.0", "5.0(side)"),
         (5, "5.0(side)", "5.0(side)"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn compatibility_generated_target_six_and_eight_channel() {
+    verify_generated_targets(&[
         (6, "5.1", "5.1(side)"),
         (6, "5.1(side)", "5.1(side)"),
         (8, "7.1", "5.1(side)"),
-    ] {
+    ])
+    .await;
+}
+
+async fn verify_generated_targets(cases: &[(u32, &str, &str)]) {
+    for &(channels, layout, expected_layout) in cases {
         let tracks = [media::AudioFixtureTrack {
             title: "Source",
             language: None,
@@ -575,9 +605,9 @@ async fn compatibility_generated_target_matrix() {
         }
         fixture.shutdown().await;
     }
-    compatible_originals_do_not_encode().await;
 }
 
+#[tokio::test]
 async fn compatible_originals_do_not_encode() {
     for (codec, channels, layout) in [
         ("aac", 1, "mono"),
@@ -753,7 +783,8 @@ async fn compatibility_retry_reuses_committed_result() {
         .await;
     let first_path = fixture.final_path(&first).await;
     let before = synthesis_state(&fixture).await;
-    let tickets = voom_store::repo::execution::tickets::SqliteTicketRepo::new(fixture.pool.clone());
+    let tickets =
+        voom_store::repo::execution::tickets::SqliteTicketRepo::new(fixture.pool.clone().into());
     let first_ticket = first
         .file_phases
         .iter()
@@ -915,13 +946,15 @@ async fn assert_exact_generation(fixture: &CompatibilityFixture) {
         .unwrap();
     let repo =
         voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo::new(
-            fixture.pool.clone(),
+            fixture.pool.clone().into(),
         );
     let record = repo.get_by_key(&key).await.unwrap().unwrap();
-    let mut transaction =
-        voom_store::tx::begin_read_only(&fixture.pool, "test: exact compatibility generation")
-            .await
-            .unwrap();
+    let mut transaction = voom_store::tx::begin_read_only(
+        &StorePool::wrap(&fixture.pool),
+        "test: exact compatibility generation",
+    )
+    .await
+    .unwrap();
     let canonical = voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo::require_committed_lineage_in_tx(&mut transaction, &record).await.unwrap();
     let mut stale = record.clone();
     stale.operation.dispatch_generation += 1;

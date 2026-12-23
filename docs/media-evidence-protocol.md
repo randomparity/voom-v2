@@ -10,6 +10,8 @@ affects. An amendment made after seeing candidate results voids the comparison i
 inconclusive or no-go result is a valid outcome. Baseline results are in
 [media-evidence-baseline/README.md](media-evidence-baseline/README.md); the design is
 [the #788 spec](workflow/specs/2026-10-29-media-evidence-baseline-design.md).
+The harness scripts and raw JSON records these experiments used were removed in #1004 and
+remain in git history at `13a5d0d5`.
 
 ## Boundary with #471
 
@@ -134,7 +136,7 @@ An `unavailable` physical-read measurement leaves this physical budget unverifie
 logical-read scheduling limits do not establish physical-budget compliance.
 
 A cell is one candidate configuration × one corpus × one cache state. A run that would exceed
-a budget is not started: the harness stops scheduling files past `--max-bytes`, and the
+a budget is not started: the harness stopped scheduling files past `--max-bytes`, and the
 operator splits or schedules the work instead.
 
 ## Comparison thresholds
@@ -157,8 +159,8 @@ of variation (sample standard deviation divided by mean) over its repetitions.
   into a speed comparison or a rate.
 
 Primary metrics, in priority order: first durable observation, complete library, total
-logical and physical bytes, then CPU and memory. The #788 replay harness cannot measure
-first durable observation, because it does not publish. A candidate owner comparing that
+logical and physical bytes, then CPU and memory. The #788 replay harness could not measure
+first durable observation, because it did not publish. A candidate owner comparing that
 metric first captures a stage-0 cell with the same instrument it will use for candidates,
 before any candidate run. Without that cell, the metric is reported inconclusive.
 
@@ -218,11 +220,13 @@ Exclusions recorded at freeze:
 - Stage 3 and 4 cells never run on the network corpus at full scale. They use its bounded
   subset only.
 
-## Reproducing a capture
+## How a capture was made
 
-Build the workers at the commit under test, then run:
+The capture ran as follows, with the workers built at the commit under test.
 
-```sh
+The commands below are a record of what produced these results, not runnable instructions. The harness scripts they invoke were removed in #1004 and remain in git history at `13a5d0d5`.
+
+```text
 cargo build --release --locked -p voom-hash-worker -p voom-ffprobe-worker
 python3 scripts/media-evidence-baseline.py manifest <corpus-root> \
   --label local-corpus --output <private-dir>/local-manifest.json
@@ -234,14 +238,14 @@ python3 scripts/media-evidence-baseline.py run <private-dir>/network-manifest.js
   --output docs/media-evidence-baseline/<date>-network-corpus-as-found.json
 ```
 
-`<private-dir>` should be outside the checkout. The harness refuses a private manifest inside
-a Git worktree unless Git ignores that path. `just media-evidence-baseline-selftest`
-validates every committed record.
+`<private-dir>` should be outside the checkout. The harness refused a private manifest inside
+a Git worktree unless Git ignored that path. Its selftest validated every committed record
+before the harness was removed.
 
 ## Record format
 
 Schema `media-evidence-baseline-run/1`, one JSON object per run, with the fields below.
-`validate_run` in the harness enforces the schema, every section, the identity and
+`validate_run` in the removed harness enforced the schema, every section, the identity and
 parameter keys, every metric, row outcomes and failures, and the absence of host paths.
 
 - `corpus`: `label`, `filesystem_type`, `storage_class` (`local` or `network` from

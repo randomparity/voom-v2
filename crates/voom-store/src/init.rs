@@ -1,4 +1,4 @@
-use sqlx::Connection;
+use crate::StorePool;
 use sqlx::SqlitePool;
 use sqlx::migrate::Migrate;
 use time::OffsetDateTime;
@@ -8,7 +8,7 @@ use voom_events::{EventKind, SubjectType, payload::SchemaInitializedPayload};
 use crate::migrator::MIGRATOR;
 use crate::pool::connect_or_create;
 use crate::repo::common::iso8601;
-use crate::schema::{SchemaState, probe_schema};
+use crate::schema::{SchemaState, probe_schema_raw};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitReport {
@@ -44,39 +44,34 @@ pub async fn init_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
 /// zero migrations applied — the race is closed structurally, not
 /// out-waited, and no post-failure recovery probe is needed for it.
 async fn run_migrations_on(pool: &SqlitePool) -> Result<InitReport, VoomError> {
-    let before = probe_schema(pool).await?;
+    let before = probe_schema_raw(pool).await?;
     reject_unmigratable_schema(&before)?;
 
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|e| VoomError::database_context("acquire connection for migration", e))?;
-    let mut tx = conn
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| VoomError::database_context("acquire migration write lock", e))?;
-    tx.ensure_migrations_table()
+    let mut tx =
+        crate::tx::begin_read_then_write(&StorePool::wrap(pool), "acquire migration write lock")
+            .await?;
+    tx.raw_conn()
+        .ensure_migrations_table()
         .await
         .map_err(|e| VoomError::database_context("ensure migrations table under lock", e))?;
     let locked_applied = tx
+        .raw_conn()
         .list_applied_migrations()
         .await
         .map_err(|e| VoomError::database_context("read applied migrations under lock", e))?;
     let locked_before_count = u32::try_from(locked_applied.len()).unwrap_or(u32::MAX);
 
-    if let Err(e) = MIGRATOR.run_direct(&mut *tx).await {
-        drop(tx); // rolls back, releasing the write lock
-        drop(conn); // return the connection before probing the pool
-        let after = probe_schema(pool).await?;
+    if let Err(e) = MIGRATOR.run_direct(tx.raw_conn()).await {
+        drop(tx); // rolls back, releasing the write lock and returning the connection
+        let after = probe_schema_raw(pool).await?;
         return Err(classify_migration_failure(&after, &e));
     }
 
     tx.commit()
         .await
         .map_err(|e| VoomError::database_context("commit migration transaction", e))?;
-    drop(conn); // return the connection before probing the pool
 
-    let after = probe_schema(pool).await?;
+    let after = probe_schema_raw(pool).await?;
     let SchemaState::Current {
         migration_count,
         schema_init_at,

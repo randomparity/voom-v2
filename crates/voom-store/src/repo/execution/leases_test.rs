@@ -44,9 +44,9 @@ async fn setup() -> (
 ) {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let trepo = SqliteTicketRepo::new(pool.clone());
-    let wrepo = SqliteWorkerRepo::new(pool.clone());
-    let lrepo = SqliteLeaseRepo::new(pool.clone());
+    let trepo = SqliteTicketRepo::new(pool.clone().into());
+    let wrepo = SqliteWorkerRepo::new(pool.clone().into());
+    let lrepo = SqliteLeaseRepo::new(pool.clone().into());
     let (tid, wid) = seed_ticket_and_worker(&trepo, &wrepo).await;
     (pool, trepo, wrepo, lrepo, tid, wid, tmp)
 }
@@ -108,6 +108,139 @@ async fn make_worker_eligible(
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn offset_eligibility_acquisition_uses_exact_fractional_deadlines() {
+    for (stored, deadline) in [
+        ("1970-01-01T05:00.33+05:00", "1970-01-01T00:00:19.8Z"),
+        ("1970-01-01T05,0055+05:00", "1970-01-01T00:00:19.8Z"),
+        (
+            "1970-01-01T00:00:00.0000000004Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ),
+        (
+            "1970-01-01T00:00.00000000001Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ),
+        ("2016-12-31T23:59:60.25Z", "2016-12-31T23:59:59.999999999Z"),
+        (
+            "9999-12-31T23:59.999999999999+01:00",
+            "9999-12-31T23:00:00Z",
+        ),
+        ("9999-12-31T22:59.999999999999Z", "9999-12-31T23:00:00Z"),
+        (
+            "9999-12-31T23:59.999999999999-01:00",
+            "9999-12-31T23:00:00-02:00",
+        ),
+        (
+            "9999-12-31T23:59.999999999999-24:00",
+            "9999-12-31T23:00:00-25:00",
+        ),
+        ("9999-12-31T23:00:00-25:00", "9999-12-31T23:00:00-25:00"),
+    ] {
+        let (pool, tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(stored)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let deadline = parse_iso8601(deadline).unwrap();
+        let before = tickets.get(ticket_id).await.unwrap().unwrap();
+        let early = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: deadline - Duration::nanoseconds(1),
+            })
+            .await;
+        assert!(
+            matches!(early, Err(VoomError::Conflict(_))),
+            "early: {stored}: {early:?}"
+        );
+        assert_eq!(
+            tickets.get(ticket_id).await.unwrap().unwrap().epoch,
+            before.epoch
+        );
+        let lease = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: deadline,
+            })
+            .await
+            .unwrap();
+        assert_eq!(lease.ticket_id, ticket_id);
+    }
+}
+
+#[tokio::test]
+async fn offset_eligibility_future_ticket_preserves_invalid_clock_error() {
+    let (pool, _tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+    sqlx::query("UPDATE tickets SET next_eligible_at = '1970-01-01T01:00:00Z' WHERE id = ?")
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = T0.to_offset(time::UtcOffset::from_hms(0, 0, 1).unwrap());
+    let error = leases
+        .acquire(NewLease {
+            ticket_id,
+            worker_id,
+            ttl: Duration::seconds(60),
+            now,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VoomError::Internal(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn offset_eligibility_acquisition_preserves_exact_instant_boundaries() {
+    for (timestamp, due) in [
+        ("1970-01-01T04:00:00+05:00", true),
+        ("1970-01-01T05:00:00+05:00", true),
+        ("1970-01-01T00:00:00Z", true),
+        ("1969-12-31T21:00:00-03:00", true),
+        ("1970-01-01T00:00:00.000000001Z", false),
+        ("1969-12-31T21:00:00.000000001-03:00", false),
+    ] {
+        let (pool, tickets, _workers, leases, ticket_id, worker_id, _tmp) = setup().await;
+        sqlx::query("UPDATE tickets SET next_eligible_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(i64::try_from(ticket_id.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = tickets.get(ticket_id).await.unwrap().unwrap();
+        let result = leases
+            .acquire(NewLease {
+                ticket_id,
+                worker_id,
+                ttl: Duration::seconds(60),
+                now: T0,
+            })
+            .await;
+        assert_eq!(result.is_ok(), due, "{timestamp}: {result:?}");
+        let after = tickets.get(ticket_id).await.unwrap().unwrap();
+        if due {
+            assert_eq!(after.state, TicketState::Leased);
+            assert_eq!(after.attempt, 1);
+        } else {
+            assert!(matches!(result, Err(VoomError::Conflict(_))));
+            assert_eq!(after.state, TicketState::Ready);
+            assert_eq!(after.attempt, before.attempt);
+            assert_eq!(after.epoch, before.epoch);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -455,7 +588,7 @@ async fn acquire_rejects_ineffective_worker_without_partial_durable_state() {
         let (pool, trepo, wrepo, lrepo, ticket_id, worker_id, _tmp) = setup().await;
         make_worker_ineligible(&pool, &wrepo, worker_id, state).await;
         let before = trepo.get(ticket_id).await.unwrap().unwrap();
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
         let err = lrepo
             .acquire_in_tx(
@@ -1208,9 +1341,9 @@ async fn zero_busy_timeout_pool(path: &std::path::Path) -> sqlx::SqlitePool {
 async fn expire_due_asks_for_the_write_lock_at_its_opener() {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = zero_busy_timeout_pool(tmp.path()).await;
-    let trepo = SqliteTicketRepo::new(pool.clone());
-    let wrepo = SqliteWorkerRepo::new(pool.clone());
-    let lrepo = SqliteLeaseRepo::new(pool.clone());
+    let trepo = SqliteTicketRepo::new(pool.clone().into());
+    let wrepo = SqliteWorkerRepo::new(pool.clone().into());
+    let lrepo = SqliteLeaseRepo::new(pool.clone().into());
     let (tid, wid) = seed_ticket_and_worker(&trepo, &wrepo).await;
     let lease = lrepo
         .acquire(NewLease {
@@ -1321,9 +1454,9 @@ async fn force_release_with_requeue_rejects_when_attempts_exhausted() {
     // terminal force-release.
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let trepo = SqliteTicketRepo::new(pool.clone());
-    let wrepo = SqliteWorkerRepo::new(pool.clone());
-    let lrepo = SqliteLeaseRepo::new(pool.clone());
+    let trepo = SqliteTicketRepo::new(pool.clone().into());
+    let wrepo = SqliteWorkerRepo::new(pool.clone().into());
+    let lrepo = SqliteLeaseRepo::new(pool.clone().into());
     let t = trepo
         .create(NewTicket {
             job_id: None,
@@ -1387,9 +1520,9 @@ async fn force_release_with_requeue_marks_ready_when_attempts_remain() {
     // succeeds, ticket returns to ready for the next attempt.
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let trepo = SqliteTicketRepo::new(pool.clone());
-    let wrepo = SqliteWorkerRepo::new(pool.clone());
-    let lrepo = SqliteLeaseRepo::new(pool.clone());
+    let trepo = SqliteTicketRepo::new(pool.clone().into());
+    let wrepo = SqliteWorkerRepo::new(pool.clone().into());
+    let lrepo = SqliteLeaseRepo::new(pool.clone().into());
     let t = trepo
         .create(NewTicket {
             job_id: None,
@@ -1702,9 +1835,9 @@ async fn force_release_returns_conflict_when_ticket_no_longer_leased() {
 async fn expire_due_caps_at_lease_batch_limit_and_drains_remainder() {
     let tmp = voom_test_support::TempDatabase::new().unwrap();
     let pool = fresh_initialized_pool_at(tmp.path()).await.unwrap();
-    let trepo = SqliteTicketRepo::new(pool.clone());
-    let wrepo = SqliteWorkerRepo::new(pool.clone());
-    let lrepo = SqliteLeaseRepo::new(pool.clone());
+    let trepo = SqliteTicketRepo::new(pool.clone().into());
+    let wrepo = SqliteWorkerRepo::new(pool.clone().into());
+    let lrepo = SqliteLeaseRepo::new(pool.clone().into());
     let w = wrepo
         .register(NewWorker {
             name: "w-cap".to_owned(),
@@ -1801,7 +1934,7 @@ async fn held_lease_probe_only_matches_the_requested_ticket() {
         })
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     assert!(
         lrepo
@@ -1831,8 +1964,8 @@ async fn held_lease_probe_only_matches_the_requested_ticket() {
 #[tokio::test]
 async fn active_count_for_node_counts_only_held_leases_for_that_node() {
     let (pool, _trepo, _wrepo, lrepo, ticket_id, worker_id, _tmp) = setup().await;
-    let nodes = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let nodes = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let node = nodes
         .register_in_tx(
             &mut tx,
@@ -1851,7 +1984,7 @@ async fn active_count_for_node_counts_only_held_leases_for_that_node() {
     sqlx::query("UPDATE workers SET node_id = ? WHERE id = ?")
         .bind(i64::try_from(node.id.0).unwrap())
         .bind(i64::try_from(worker_id.0).unwrap())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .unwrap();
     let lease = lrepo
@@ -1898,7 +2031,7 @@ async fn active_count_for_node_counts_only_held_leases_for_that_node() {
 #[tokio::test]
 async fn timeline_for_job_returns_held_and_released_worker_intervals_in_order() {
     let (pool, trepo, wrepo, lrepo, first_ticket_id, first_worker_id, _tmp) = setup().await;
-    let job = SqliteJobRepo::new(pool.clone())
+    let job = SqliteJobRepo::new(pool.clone().into())
         .create(NewJob {
             kind: "workflow".to_owned(),
             priority: 0,
@@ -1993,7 +2126,7 @@ async fn try_acquire_reports_a_not_ready_ticket_as_a_structured_outcome() {
         .unwrap();
     let leased = trepo.get(tid).await.unwrap().unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let outcome = lrepo
         .try_acquire_in_tx(
             &mut tx,
@@ -2057,7 +2190,7 @@ async fn try_acquire_maps_every_ineligible_worker_state_to_a_structured_reason()
         let (pool, trepo, wrepo, lrepo, tid, wid, _tmp) = setup().await;
         make_worker_ineligible(&pool, &wrepo, wid, state).await;
         let before = trepo.get(tid).await.unwrap().unwrap();
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         let outcome = lrepo
             .try_acquire_in_tx(
                 &mut tx,
@@ -2135,7 +2268,7 @@ async fn try_acquire_preserves_the_capacity_full_outcome() {
         .unwrap();
     trepo.mark_ready_if_unblocked(second.id, T0).await.unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let outcome = lrepo
         .try_acquire_in_tx(
             &mut tx,
@@ -2232,4 +2365,169 @@ fn into_lease_result_preserves_the_legacy_error_classification_for_changed_gates
         matches!(capacity, VoomError::NoEligibleWorker(_)),
         "expected NoEligibleWorker, got {capacity:?}"
     );
+}
+
+/// Latest instant the timestamp type can represent.
+fn latest_instant() -> OffsetDateTime {
+    time::PrimitiveDateTime::MAX.assume_utc()
+}
+
+#[tokio::test]
+async fn acquire_with_unrepresentable_expiry_errors_without_writing() {
+    let (pool, trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let before = trepo.get(tid).await.unwrap().unwrap();
+
+    let error = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: latest_instant() - T0 + Duration::nanoseconds(1),
+            now: T0,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    let after = trepo.get(tid).await.unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.attempt, before.attempt);
+    assert_eq!(after.epoch, before.epoch);
+}
+
+#[tokio::test]
+async fn acquire_with_expiry_at_latest_instant_succeeds() {
+    let (_pool, trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: latest_instant() - T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(lease.expires_at, latest_instant());
+    assert_eq!(trepo.get(tid).await.unwrap().unwrap().attempt, 1);
+}
+
+#[tokio::test]
+async fn heartbeat_with_unrepresentable_expiry_errors_without_writing() {
+    let (_pool, _trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    let error = lrepo
+        .heartbeat(
+            lease.id,
+            latest_instant() - T0 + Duration::nanoseconds(1),
+            T0,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, VoomError::Config(_)), "got {error:?}");
+    let persisted = lrepo.get(lease.id).await.unwrap().unwrap();
+    assert_eq!(persisted.expires_at, lease.expires_at);
+    assert_eq!(persisted.last_heartbeat_at, lease.last_heartbeat_at);
+    assert_eq!(persisted.epoch, lease.epoch);
+}
+
+#[tokio::test]
+async fn heartbeat_with_expiry_at_latest_instant_succeeds() {
+    let (_pool, _trepo, _wrepo, lrepo, tid, wid, _tmp) = setup().await;
+    let lease = lrepo
+        .acquire(NewLease {
+            ticket_id: tid,
+            worker_id: wid,
+            ttl: Duration::seconds(60),
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+    let beat = lrepo
+        .heartbeat(lease.id, latest_instant() - T0, T0)
+        .await
+        .unwrap();
+
+    assert_eq!(beat.expires_at, latest_instant());
+}
+
+async fn insert_released_lease(
+    pool: &sqlx::SqlitePool,
+    ticket_id: TicketId,
+    worker_id: WorkerId,
+    state: &str,
+    reason: &str,
+) -> LeaseId {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO leases (ticket_id, worker_id, state, acquired_at, expires_at, \
+         last_heartbeat_at, ttl_seconds, release_reason, released_at) \
+         VALUES (?, ?, ?, '1970-01-01T00:00:00Z', '1970-01-01T00:01:00Z', \
+                 '1970-01-01T00:00:00Z', 60, ?, '1970-01-01T00:00:30Z') RETURNING id",
+    )
+    .bind(i64::try_from(ticket_id.0).unwrap())
+    .bind(i64::try_from(worker_id.0).unwrap())
+    .bind(state)
+    .bind(reason)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    LeaseId(u64::try_from(id).unwrap())
+}
+
+/// A ready ticket can legitimately carry retry, expiry and force-release
+/// history; only a success or terminal lease contradicts it (#956), so the
+/// read must report exactly those and ignore the rest.
+#[tokio::test]
+async fn concluded_lease_reports_success_or_terminal_history_only() {
+    let (pool, _tickets, _workers, lrepo, ticket_id, worker_id, _tmp) = setup().await;
+    insert_released_lease(&pool, ticket_id, worker_id, "released", "failed_retriable").await;
+    insert_released_lease(&pool, ticket_id, worker_id, "expired", "issuer_lost").await;
+    insert_released_lease(
+        &pool,
+        ticket_id,
+        worker_id,
+        "force_released",
+        "force_released",
+    )
+    .await;
+
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+    let none = lrepo
+        .concluded_lease_for_ticket_in_tx(&mut tx, ticket_id)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(none, None);
+
+    let terminal =
+        insert_released_lease(&pool, ticket_id, worker_id, "released", "failed_terminal").await;
+    insert_released_lease(&pool, ticket_id, worker_id, "released", "released").await;
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+    let found = lrepo
+        .concluded_lease_for_ticket_in_tx(&mut tx, ticket_id)
+        .await
+        .unwrap();
+    let other = lrepo
+        .concluded_lease_for_ticket_in_tx(&mut tx, TicketId(ticket_id.0 + 1))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(found, Some((terminal, ReleaseReason::FailedTerminal)));
+    assert_eq!(other, None);
 }

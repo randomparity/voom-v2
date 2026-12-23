@@ -1,7 +1,11 @@
 //! `SqliteTicketRepo` — owns tickets + `ticket_dependencies`.
 
+use crate::StorePool;
+use crate::StoreTx;
 use rand::RngCore;
 use serde_json::Value as JsonValue;
+use std::collections::HashMap;
+
 use sqlx::{QueryBuilder, Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
 use voom_core::{FileVersionId, JobId, TicketId, TicketOperation, VoomError};
@@ -12,9 +16,22 @@ use super::common::{
 };
 use crate::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
+// Keep the established indexed dispatch order; eligibility is compared as an instant.
+const WORKFLOW_READY_SCOPE_SQL: &str = "FROM tickets WHERE job_id = ? AND state = 'ready' \
+       AND json_extract(payload, '$.workflow_id') = ? \
+     ORDER BY priority DESC, next_eligible_at ASC, id ASC";
+
 /// Default backoff window: capped exponential with full jitter.
 const DEFAULT_BACKOFF_BASE_SECS: u64 = 5;
 const DEFAULT_BACKOFF_CAP_SECS: u64 = 300;
+
+/// One ticket of a workflow phase and the node/version it was rendered for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseTicketRef {
+    pub ticket_id: TicketId,
+    pub node_id: Option<String>,
+    pub source_file_version_id: Option<FileVersionId>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
@@ -131,8 +148,10 @@ pub struct SqliteTicketRepo {
 
 impl SqliteTicketRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Default backoff window after a retriable failure: capped
@@ -171,7 +190,7 @@ impl SqliteTicketRepo {
     /// or the inserted row cannot be re-read.
     pub async fn create_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewTicket,
     ) -> Result<Ticket, VoomError> {
         let ts = iso8601(input.created_at)?;
@@ -195,7 +214,7 @@ impl SqliteTicketRepo {
         .bind(&ts)
         .bind(&ts)
         .bind(&ts)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("tickets insert", e))?;
         let id = TicketId(u64_from_i64(
@@ -215,7 +234,7 @@ impl SqliteTicketRepo {
     /// Returns the errors documented by [`Self::create_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn create(&self, input: NewTicket) -> Result<Ticket, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "tickets: create").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "tickets: create").await?;
         let out = self.create_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -315,34 +334,96 @@ impl SqliteTicketRepo {
         decode_ticket_ids(rows, "workflow phase file ticket id")
     }
 
-    pub async fn ticket_ids_for_workflow_phase_scope(
+    /// Every ticket of one workflow phase with the planning node and source
+    /// version it was rendered for, in ticket-id order. Tickets lacking either
+    /// payload field carry `None`.
+    ///
+    /// # Errors
+    /// Returns Database for query failures or malformed persisted ids.
+    pub async fn ticket_refs_for_workflow_phase(
         &self,
         scope: &WorkflowPhaseScope<'_>,
-        workflow_node_id: &str,
-        file_version_id: Option<FileVersionId>,
-    ) -> Result<Vec<TicketId>, VoomError> {
-        let file_version_id = file_version_id
-            .map(|id| workflow_sqlite_id(id.0, "workflow phase source version id"))
-            .transpose()?;
-        let rows: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM tickets WHERE job_id = ? \
+    ) -> Result<Vec<PhaseTicketRef>, VoomError> {
+        let rows = sqlx::query(
+            "SELECT id, \
+                    CASE WHEN json_type(payload, '$.node_id') = 'text' \
+                         THEN json_extract(payload, '$.node_id') END AS node_id, \
+                    CASE WHEN json_type(payload, '$.rendered_payload.source_file_version_id') \
+                              = 'integer' \
+                         THEN json_extract(payload, '$.rendered_payload.source_file_version_id') \
+                    END AS source_file_version_id \
+             FROM tickets WHERE job_id = ? \
              AND (json_extract(payload, '$.workflow_id') = ? \
-                  OR json_extract(payload, '$.workflow_id') GLOB ?) \
-             AND json_extract(payload, '$.node_id') = ? \
-             AND (? IS NULL OR \
-                  json_extract(payload, '$.rendered_payload.source_file_version_id') = ?) \
-             ORDER BY id ASC",
+                  OR json_extract(payload, '$.workflow_id') GLOB ?) ORDER BY id ASC",
         )
         .bind(workflow_sqlite_id(scope.job_id.0, "workflow phase job id")?)
         .bind(scope.exact_workflow_id)
         .bind(scope.file_workflow_pattern)
-        .bind(workflow_node_id)
-        .bind(file_version_id)
-        .bind(file_version_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| VoomError::database_context("workflow phase scope ticket ids", error))?;
-        decode_ticket_ids(rows, "workflow phase scope ticket id")
+        .map_err(|error| VoomError::database_context("workflow phase ticket refs", error))?;
+        rows.iter()
+            .map(|row| {
+                let id: i64 = row
+                    .try_get("id")
+                    .map_err(|error| map_row_err("workflow phase ticket ref id", error))?;
+                let node_id: Option<String> = row
+                    .try_get("node_id")
+                    .map_err(|error| map_row_err("workflow phase ticket ref node", error))?;
+                let version: Option<i64> = row
+                    .try_get("source_file_version_id")
+                    .map_err(|error| map_row_err("workflow phase ticket ref version", error))?;
+                Ok(PhaseTicketRef {
+                    ticket_id: TicketId(u64_from_i64(
+                        id,
+                        concat!(module_path!(), ": ", stringify!(id)),
+                    )?),
+                    node_id,
+                    source_file_version_id: version
+                        .map(|v| {
+                            u64_from_i64(v, concat!(module_path!(), ": ", stringify!(v)))
+                                .map(FileVersionId)
+                        })
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Current state of each existing ticket in `ticket_ids`. Missing ids are
+    /// absent from the result.
+    ///
+    /// # Errors
+    /// Returns Database for query failures or malformed persisted rows.
+    pub async fn ticket_states(
+        &self,
+        ticket_ids: &[TicketId],
+    ) -> Result<HashMap<TicketId, TicketState>, VoomError> {
+        if ticket_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = ticket_ids
+            .iter()
+            .map(|id| i64_from_u64(id.0, concat!(module_path!(), ": ", stringify!(id.0))))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, state FROM tickets WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serialize_json(&ids, "ticket state ids")?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| VoomError::database_context("ticket states", error))?;
+        rows.into_iter()
+            .map(|(id, state)| {
+                Ok((
+                    TicketId(u64_from_i64(
+                        id,
+                        concat!(module_path!(), ": ", stringify!(id)),
+                    )?),
+                    TicketState::parse(&state)?,
+                ))
+            })
+            .collect()
     }
 
     pub async fn succeeded_ticket_ids_for_workflow_phase_file_and_operation(
@@ -384,7 +465,7 @@ impl SqliteTicketRepo {
     /// [`VoomError::Database`] for query or constraint failures.
     pub async fn add_dependency_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         depends_on: TicketId,
     ) -> Result<(), VoomError> {
@@ -404,7 +485,7 @@ impl SqliteTicketRepo {
                 ticket_id.0,
                 concat!(module_path!(), ": ", stringify!(ticket_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("ticket state probe", e))?;
         let Some((state,)) = row else {
@@ -435,7 +516,7 @@ impl SqliteTicketRepo {
             ticket_id.0,
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("cycle check", e))?;
         if cyclic.is_some() {
@@ -455,7 +536,7 @@ impl SqliteTicketRepo {
             depends_on.0,
             concat!(module_path!(), ": ", stringify!(depends_on.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("ticket_dependencies insert", e))?;
         Ok(())
@@ -472,7 +553,8 @@ impl SqliteTicketRepo {
         ticket_id: TicketId,
         depends_on: TicketId,
     ) -> Result<(), VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "tickets: add_dependency").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "tickets: add_dependency").await?;
         self.add_dependency_in_tx(&mut tx, ticket_id, depends_on)
             .await?;
         tx.commit()
@@ -488,7 +570,7 @@ impl SqliteTicketRepo {
     /// Returns [`VoomError::Database`] if the existence query fails.
     pub async fn dependency_exists_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         depends_on: TicketId,
     ) -> Result<bool, VoomError> {
@@ -505,7 +587,7 @@ impl SqliteTicketRepo {
             depends_on.0,
             concat!(module_path!(), ": ", stringify!(depends_on.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("workflow dependency lookup", e))?;
         Ok(exists.is_some())
@@ -521,7 +603,7 @@ impl SqliteTicketRepo {
     /// [`VoomError::Internal`] if the timestamp cannot be encoded.
     pub async fn mark_ready_if_unblocked_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         now: OffsetDateTime,
     ) -> Result<Vec<Ticket>, VoomError> {
@@ -534,7 +616,7 @@ impl SqliteTicketRepo {
                 ticket_id.0,
                 concat!(module_path!(), ": ", stringify!(ticket_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("tickets state probe", e))?;
         match state.as_deref() {
@@ -552,7 +634,7 @@ impl SqliteTicketRepo {
             ticket_id.0,
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),
         )?)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("dependency count", e))?;
         if unsucceeded.0 > 0 {
@@ -569,7 +651,7 @@ impl SqliteTicketRepo {
             ticket_id.0,
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("tickets update", e))?;
         let promoted = row
@@ -595,7 +677,11 @@ impl SqliteTicketRepo {
         ticket_id: TicketId,
         now: OffsetDateTime,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "tickets: mark_ready_if_unblocked").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "tickets: mark_ready_if_unblocked",
+        )
+        .await?;
         let out = self
             .mark_ready_if_unblocked_in_tx(&mut tx, ticket_id, now)
             .await?;
@@ -629,7 +715,7 @@ impl SqliteTicketRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn get_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: TicketId,
     ) -> Result<Option<Ticket>, VoomError> {
         get_in_tx_inner(tx, id).await
@@ -670,7 +756,7 @@ impl SqliteTicketRepo {
     /// Returns [`VoomError::Database`] if the existence query fails.
     pub async fn workflow_ticket_exists_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         job_id: JobId,
         workflow_id: &str,
         branch_id: &str,
@@ -691,7 +777,7 @@ impl SqliteTicketRepo {
         .bind(workflow_id)
         .bind(branch_id)
         .bind(node_id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("workflow ticket existence", e))?;
         Ok(exists.is_some())
@@ -710,26 +796,31 @@ impl SqliteTicketRepo {
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<Ticket>, VoomError> {
-        let rows = sqlx::query(&format!(
-            "SELECT {TICKET_RETURNING_COLS} FROM tickets \
-             WHERE job_id = ? \
-               AND state = 'ready' \
-               AND next_eligible_at <= ? \
-               AND json_extract(payload, '$.workflow_id') = ? \
-             ORDER BY priority DESC, next_eligible_at ASC, id ASC \
-             LIMIT ?"
-        ))
-        .bind(i64_from_u64(
-            job_id.0,
-            concat!(module_path!(), ": ", stringify!(job_id.0)),
-        )?)
-        .bind(iso8601(now)?)
-        .bind(workflow_id)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("workflow ready tickets", e))?;
-        rows.iter().map(row_to_ticket).collect()
+        let job_id = i64_from_u64(job_id.0, "workflow ready job id")?;
+        let _ = iso8601(now)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = usize::try_from(limit)
+            .map_err(|error| VoomError::database_context("workflow ready limit", error))?;
+        let query = format!("SELECT {TICKET_RETURNING_COLS} {WORKFLOW_READY_SCOPE_SQL}");
+        let mut rows = sqlx::query(&query)
+            .bind(job_id)
+            .bind(workflow_id)
+            .fetch(&self.pool);
+        let mut tickets = Vec::new();
+        while let Some(row) = std::future::poll_fn(|context| rows.as_mut().poll_next(context)).await
+        {
+            let row =
+                row.map_err(|error| VoomError::database_context("workflow ready tickets", error))?;
+            if eligibility_from_row(&row)? <= now {
+                tickets.push(row_to_ticket(&row)?);
+                if tickets.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(tickets)
     }
 
     /// Return execution-state counts for one workflow.
@@ -830,7 +921,7 @@ impl SqliteTicketRepo {
     /// Returns [`VoomError::Database`] on query or ticket decoding failure.
     pub async fn failed_scan_run_candidates_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
     ) -> Result<Vec<Ticket>, VoomError> {
         let rows = sqlx::query(&format!(
             "SELECT {TICKET_RETURNING_COLS} FROM tickets \
@@ -853,7 +944,7 @@ impl SqliteTicketRepo {
              ORDER BY id ASC LIMIT ?"
         ))
         .bind(super::leases::LEASE_BATCH_LIMIT)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("failed scan routing candidates", error))?;
         rows.iter().map(row_to_ticket).collect()
@@ -899,23 +990,25 @@ impl SqliteTicketRepo {
         workflow_id: &str,
         now: OffsetDateTime,
     ) -> Result<Option<OffsetDateTime>, VoomError> {
-        let eligible_at: Option<String> = sqlx::query_scalar(
-            "SELECT MIN(next_eligible_at) FROM tickets \
-             WHERE job_id = ? \
-               AND state = 'ready' \
-               AND next_eligible_at > ? \
-               AND json_extract(payload, '$.workflow_id') = ?",
-        )
-        .bind(i64_from_u64(
-            job_id.0,
-            concat!(module_path!(), ": ", stringify!(job_id.0)),
-        )?)
-        .bind(iso8601(now)?)
-        .bind(workflow_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("workflow retry eligibility", e))?;
-        eligible_at.as_deref().map(parse_iso8601).transpose()
+        let job_id = i64_from_u64(job_id.0, "workflow retry job id")?;
+        let _ = iso8601(now)?;
+        let query = format!("SELECT next_eligible_at {WORKFLOW_READY_SCOPE_SQL}");
+        let mut rows = sqlx::query_scalar::<_, String>(&query)
+            .bind(job_id)
+            .bind(workflow_id)
+            .fetch(&self.pool);
+        let mut next = None;
+        while let Some(row) = std::future::poll_fn(|context| rows.as_mut().poll_next(context)).await
+        {
+            let row = row.map_err(|error| {
+                VoomError::database_context("workflow retry eligibility", error)
+            })?;
+            let at = parse_eligibility(&row)?;
+            if at > now && next.is_none_or(|existing| at < existing) {
+                next = Some(at);
+            }
+        }
+        Ok(next)
     }
 
     /// Find the unique ticket for one durable workflow phase identity.
@@ -926,7 +1019,7 @@ impl SqliteTicketRepo {
     /// [`VoomError::Database`] if the projection cannot be queried or decoded.
     pub async fn find_workflow_ticket_id_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         identity: WorkflowTicketIdentity<'_>,
     ) -> Result<Option<TicketId>, VoomError> {
         let source_file_version_id = identity
@@ -962,7 +1055,7 @@ impl SqliteTicketRepo {
         .bind(identity.node_id)
         .bind(source_file_version_id)
         .bind(source_file_version_id)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("workflow ticket identity lookup", e))?;
         match rows.as_slice() {
@@ -988,13 +1081,14 @@ impl SqliteTicketRepo {
     /// [`VoomError::Internal`] when the mutation cannot be completed or decoded.
     pub async fn transition_ready_before_lease_failure_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         previous_attempt: u32,
         next_attempt: u32,
         transition: PreLeaseFailureTransition,
         now: OffsetDateTime,
     ) -> Result<Ticket, VoomError> {
+        let now_instant = now;
         let now = iso8601(now)?;
         let (state, next_eligible_at) = match transition {
             PreLeaseFailureTransition::Terminal => (TicketState::Failed.as_str(), None),
@@ -1002,10 +1096,23 @@ impl SqliteTicketRepo {
                 (TicketState::Ready.as_str(), Some(iso8601(at)?))
             }
         };
+        let current = self.get_in_tx(tx, ticket_id).await?.ok_or_else(|| {
+            VoomError::Conflict(format!(
+                "pre-lease failure rejected: ticket {ticket_id} changed concurrently"
+            ))
+        })?;
+        if current.state != TicketState::Ready
+            || current.attempt != previous_attempt
+            || current.next_eligible_at > now_instant
+        {
+            return Err(VoomError::Conflict(format!(
+                "pre-lease failure rejected: ticket {ticket_id} changed concurrently"
+            )));
+        }
         let row = sqlx::query(&format!(
             "UPDATE tickets SET state = ?, state_changed_at = ?, attempt = ?, \
              next_eligible_at = COALESCE(?, next_eligible_at), epoch = epoch + 1 \
-             WHERE id = ? AND state = 'ready' AND attempt = ? AND next_eligible_at <= ? \
+             WHERE id = ? AND state = 'ready' AND attempt = ? \
              RETURNING {TICKET_RETURNING_COLS}"
         ))
         .bind(state)
@@ -1017,8 +1124,7 @@ impl SqliteTicketRepo {
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),
         )?)
         .bind(i64::from(previous_attempt))
-        .bind(&now)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("pre-lease ticket transition", e))?;
         row.as_ref().map(row_to_ticket).transpose()?.ok_or_else(|| {
@@ -1114,7 +1220,7 @@ impl SqliteTicketRepo {
     /// [`VoomError::Internal`] if the supplied timestamp cannot be encoded.
     pub async fn next_ready_for_operations_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         operations: &[TicketOperation],
         now: OffsetDateTime,
     ) -> Result<Option<Ticket>, VoomError> {
@@ -1133,7 +1239,7 @@ impl SqliteTicketRepo {
     /// [`VoomError::Internal`] if the supplied timestamp cannot be encoded.
     pub async fn ready_for_operations_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         operations: &[TicketOperation],
         now: OffsetDateTime,
     ) -> Result<Vec<Ticket>, VoomError> {
@@ -1145,17 +1251,13 @@ impl SqliteTicketRepo {
             return Ok(Vec::new());
         }
 
-        let ts = iso8601(now)?;
+        let _ = iso8601(now)?;
         let mut query = QueryBuilder::new(
             "SELECT id, job_id, kind, state, priority, payload, result, attempt, \
                     max_attempts, next_eligible_at, created_at, state_changed_at, epoch \
              FROM tickets \
              WHERE state = 'ready' \
-               AND next_eligible_at <= ",
-        );
-        query.push_bind(ts);
-        query.push(
-            " AND attempt < max_attempts \
+               AND attempt < max_attempts \
                AND (job_id IS NULL OR EXISTS ( \
                    SELECT 1 FROM jobs \
                    WHERE jobs.id = tickets.job_id AND jobs.state = 'open' \
@@ -1169,12 +1271,19 @@ impl SqliteTicketRepo {
         separated.push_unseparated(") ");
         query.push("ORDER BY priority DESC, next_eligible_at ASC, id ASC");
 
-        let rows = query
-            .build()
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| VoomError::database_context("tickets next_ready_for_operations", e))?;
-        rows.iter().map(row_to_ticket).collect()
+        let mut rows = query.build().fetch(tx.raw_conn());
+        let mut tickets = Vec::new();
+        while let Some(row) = std::future::poll_fn(|context| rows.as_mut().poll_next(context)).await
+        {
+            let row = row.map_err(|error| {
+                VoomError::database_context("tickets next_ready_for_operations", error)
+            })?;
+            // Decode other fields only for due rows, as the old query did.
+            if eligibility_from_row(&row)? <= now {
+                tickets.push(row_to_ticket(&row)?);
+            }
+        }
+        Ok(tickets)
     }
 
     /// Return the highest-priority eligible ticket for the requested operations.
@@ -1188,7 +1297,11 @@ impl SqliteTicketRepo {
         operations: &[TicketOperation],
         now: OffsetDateTime,
     ) -> Result<Option<Ticket>, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "tickets: next_ready_for_operations").await?;
+        let mut tx = begin_read_only(
+            &StorePool::wrap(&self.pool),
+            "tickets: next_ready_for_operations",
+        )
+        .await?;
         let out = self
             .next_ready_for_operations_in_tx(&mut tx, operations, now)
             .await?;
@@ -1222,7 +1335,7 @@ impl SqliteTicketRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn list_dependents_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         depends_on: TicketId,
     ) -> Result<Vec<Ticket>, VoomError> {
         let rows = sqlx::query(SELECT_DEPENDENTS_OF)
@@ -1230,7 +1343,7 @@ impl SqliteTicketRepo {
                 depends_on.0,
                 concat!(module_path!(), ": ", stringify!(depends_on.0)),
             )?)
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("tickets list_dependents_in_tx", e))?;
         rows.iter().map(row_to_ticket).collect()
@@ -1257,19 +1370,82 @@ const SELECT_DEPENDENTS_OF: &str = concat!(
     "ORDER BY t.id ASC",
 );
 
-async fn get_in_tx_inner(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    id: TicketId,
-) -> Result<Option<Ticket>, VoomError> {
+async fn get_in_tx_inner(tx: &mut StoreTx<'_>, id: TicketId) -> Result<Option<Ticket>, VoomError> {
     let row = sqlx::query(SELECT_TICKET_BY_ID)
         .bind(i64_from_u64(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("tickets get_in_tx", e))?;
     row.as_ref().map(row_to_ticket).transpose()
+}
+
+fn eligibility_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<OffsetDateTime, VoomError> {
+    let stored: &str = row
+        .try_get("next_eligible_at")
+        .map_err(|error| map_row_err("tickets", error))?;
+    parse_eligibility(stored)
+}
+
+/// Keep the ISO validator, but avoid its floating-point fraction conversion for deadlines.
+fn parse_eligibility(stored: &str) -> Result<OffsetDateTime, VoomError> {
+    let parsed = parse_iso8601(stored)?;
+    let Some((_, clock)) = stored.split_once('T') else {
+        return Ok(parsed);
+    };
+    let Some(decimal) = clock.find(['.', ',']) else {
+        return Ok(parsed);
+    };
+    let whole = &clock[..decimal];
+    let digits = whole.bytes().filter(u8::is_ascii_digit).count();
+    if digits == 6 && whole.ends_with("60") {
+        // Preserve time's validated leap-second normalization.
+        return Ok(parsed);
+    }
+    let (unit, minute, second) = match digits {
+        2 => (3_600_000_000_000_i64, 0, 0),
+        4 => (60_000_000_000_i64, parsed.minute(), 0),
+        6 => (1_000_000_000_i64, parsed.minute(), parsed.second()),
+        _ => return Ok(parsed),
+    };
+    let fraction = &clock[decimal + 1..];
+    let end = fraction
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(fraction.len());
+    let mut nanos = 0;
+    let mut round_up = false;
+    // Reverse decimal scaling needs no large power or unbounded integer. Each
+    // accumulator stays below the unit; retain a remainder to ceil exactly.
+    for digit in fraction[..end].bytes().rev() {
+        let scaled = i64::from(digit - b'0') * unit + nanos;
+        round_up |= scaled % 10 != 0;
+        nanos = scaled / 10;
+    }
+    let delta = Duration::nanoseconds(nanos + i64::from(round_up));
+    let time = time::Time::from_hms(parsed.hour(), minute, second)
+        .map_err(|error| VoomError::database_context("ticket eligibility time", error))?;
+    let base = parsed.replace_time(time);
+    if let Some(deadline) = base.checked_add(delta) {
+        return Ok(deadline);
+    }
+    // Calendar overflow in the stored offset need not be an instant overflow.
+    // Pinned time supports offsets through -25:59:59. Prefer a whole-minute
+    // representation, then use the full range for nonnegative addition.
+    for seconds in [0, -59] {
+        let offset = time::UtcOffset::from_hms(-25, -59, seconds)
+            .map_err(|error| VoomError::database_context("ticket eligibility offset", error))?;
+        if let Some(deadline) = base
+            .checked_to_offset(offset)
+            .and_then(|base| base.checked_add(delta))
+        {
+            return Ok(deadline);
+        }
+    }
+    Err(VoomError::database(
+        "ticket eligibility deadline is out of range".to_owned(),
+    ))
 }
 
 fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
@@ -1329,7 +1505,7 @@ fn row_to_ticket(row: &sqlx::sqlite::SqliteRow) -> Result<Ticket, VoomError> {
         result: result_v,
         attempt: u32_from_i64(attempt)?,
         max_attempts: u32_from_i64(max_attempts)?,
-        next_eligible_at: parse_iso8601(&next_eligible)?,
+        next_eligible_at: parse_eligibility(&next_eligible)?,
         created_at: parse_iso8601(&created)?,
         state_changed_at: parse_iso8601(&state_changed)?,
         epoch: u64_from_i64(epoch, concat!(module_path!(), ": ", stringify!(epoch)))?,

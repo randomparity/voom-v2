@@ -1,3 +1,4 @@
+use crate::StorePool;
 use std::error::Error;
 
 use time::OffsetDateTime;
@@ -28,7 +29,7 @@ async fn fixture() -> Fixture {
     let (source_file_version_id, source_media_snapshot_id) = insert_source(&pool, worker_id).await;
     Fixture {
         pool: pool.clone(),
-        repo: SqliteAudioSynthesisOperationRepo::new(pool),
+        repo: SqliteAudioSynthesisOperationRepo::new(pool.into()),
         source_file_version_id,
         source_media_snapshot_id,
         lease_id,
@@ -301,7 +302,7 @@ async fn claim_and_generation_fence_dispatch_paths() {
             &first_claim,
             &NewAudioSynthesisDispatchAttempt {
                 dispatch_lease_id: fixture.lease_id,
-                worker_id: fixture.worker_id,
+                worker_id: WorkerId(fixture.worker_id),
                 worker_epoch: 7,
                 idempotency_key: "synthesis:key:0".to_owned(),
                 attempt_directory: "/staging/op/g0".to_owned(),
@@ -334,7 +335,7 @@ async fn claim_and_generation_fence_dispatch_paths() {
             &second_claim,
             &NewAudioSynthesisDispatchAttempt {
                 dispatch_lease_id: fixture.lease_id,
-                worker_id: fixture.worker_id,
+                worker_id: WorkerId(fixture.worker_id),
                 worker_epoch: 8,
                 idempotency_key: "synthesis:key:1".to_owned(),
                 attempt_directory: "/staging/op/g1".to_owned(),
@@ -357,7 +358,7 @@ async fn claim_and_generation_fence_dispatch_paths() {
     );
     let quarantined: String =
         sqlx::query_scalar("SELECT status FROM audio_synthesis_dispatch_attempts WHERE id = ?")
-            .bind(i64::try_from(attempt.id).unwrap())
+            .bind(i64::try_from(attempt.id.0).unwrap())
             .fetch_one(&fixture.pool)
             .await
             .unwrap();
@@ -487,7 +488,7 @@ async fn audio_synthesis_dispatch_attempt_status_round_trips_durable_vocabulary(
             &claim,
             &NewAudioSynthesisDispatchAttempt {
                 dispatch_lease_id: fixture.lease_id,
-                worker_id: fixture.worker_id,
+                worker_id: WorkerId(fixture.worker_id),
                 worker_epoch: 7,
                 idempotency_key: "synthesis:status:0".to_owned(),
                 attempt_directory: "/staging/op/g0".to_owned(),
@@ -528,7 +529,7 @@ async fn audio_synthesis_dispatch_attempt_status_round_trips_durable_vocabulary(
         .bind(evidence_kind)
         .bind(evidence_at)
         .bind(acknowledged_by)
-        .bind(i64::try_from(attempt.id).unwrap())
+        .bind(i64::try_from(attempt.id.0).unwrap())
         .execute(&fixture.pool)
         .await
         .unwrap();
@@ -567,7 +568,7 @@ async fn audio_synthesis_dispatch_attempt_status_rejects_unknown_durable_value()
             &claim,
             &NewAudioSynthesisDispatchAttempt {
                 dispatch_lease_id: fixture.lease_id,
-                worker_id: fixture.worker_id,
+                worker_id: WorkerId(fixture.worker_id),
                 worker_epoch: 7,
                 idempotency_key: "synthesis:invalid-status:0".to_owned(),
                 attempt_directory: "/staging/op/g0".to_owned(),
@@ -577,7 +578,7 @@ async fn audio_synthesis_dispatch_attempt_status_rejects_unknown_durable_value()
         )
         .await
         .unwrap();
-    let attempt_id = i64::try_from(attempt.id).unwrap();
+    let attempt_id = i64::try_from(attempt.id.0).unwrap();
     with_check_constraints_disabled(&fixture.pool, move |connection| {
         Box::pin(async move {
             sqlx::query("UPDATE audio_synthesis_dispatch_attempts SET status = ? WHERE id = ?")
@@ -643,5 +644,107 @@ async fn compatibility_reuse_rejects_corrupt_canonical_lineage() {
     assert_eq!(
         operations, 1,
         "corrupt canonical evidence cannot create another operation"
+    );
+}
+
+#[tokio::test]
+async fn reset_abandoned_ignores_an_unbound_verification() {
+    let fixture = fixture().await;
+    let mut tx =
+        crate::tx::begin_read_then_write(&StorePool::wrap(&fixture.pool), "test: reset unbound")
+            .await
+            .unwrap();
+    SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
+        &mut tx,
+        ArtifactVerificationId(1),
+        ArtifactHandleId(1),
+        fixture.source_file_version_id,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audio_synthesis_operations")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        operations, 0,
+        "a commit with no synthesis producer has nothing to reconcile"
+    );
+}
+
+#[tokio::test]
+async fn typed_worker_identity_round_trips_and_rejects_unrepresentable_values() {
+    let fixture = fixture().await;
+    let now = OffsetDateTime::UNIX_EPOCH;
+    fixture
+        .repo
+        .create_planned(fixture.operation(), &companions(), now)
+        .await
+        .unwrap();
+    let claim = fixture.claim(0, "typed-worker");
+    fixture.repo.acquire_claim(&claim, now).await.unwrap();
+    let mut input = NewAudioSynthesisDispatchAttempt {
+        dispatch_lease_id: fixture.lease_id,
+        worker_id: WorkerId(u64::MAX),
+        worker_epoch: 7,
+        idempotency_key: "synthesis:typed-worker:0".to_owned(),
+        attempt_directory: "/staging/op/g0".to_owned(),
+        staging_path: "/staging/op/g0/result.mkv".to_owned(),
+    };
+    let error = fixture
+        .repo
+        .record_dispatch_attempt(&claim, &input, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VoomError::Database { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("attempt.worker_id: i64 conv from 18446744073709551615")
+    );
+
+    input.worker_id = WorkerId(fixture.worker_id);
+    let attempt = fixture
+        .repo
+        .record_dispatch_attempt(&claim, &input, now)
+        .await
+        .unwrap();
+    let worker: WorkerId = attempt.worker_id;
+    assert_eq!(worker, input.worker_id);
+    let stored = fixture
+        .repo
+        .get_dispatch_attempt(attempt.operation_id, attempt.generation)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_worker: WorkerId = stored.worker_id;
+    assert_eq!(stored_worker, worker);
+
+    // A referenced worker can exist with a corrupt negative ID in SQLite.
+    sqlx::query(
+        "INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at) \
+         VALUES (-1, 'corrupt-worker', 'synthetic', 'active', ?, ?)",
+    )
+    .bind(NOW)
+    .bind(NOW)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE audio_synthesis_dispatch_attempts SET worker_id = -1 WHERE id = ?")
+        .bind(i64::try_from(attempt.id.0).unwrap())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let error = fixture
+        .repo
+        .get_dispatch_attempt(attempt.operation_id, attempt.generation)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VoomError::Database { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("audio_synthesis_dispatch_attempts.worker_id: u64 conv from -1")
     );
 }

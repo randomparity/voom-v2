@@ -374,7 +374,7 @@ fn audio_expected_facts_reject_unknown_fields() {
 
 #[test]
 fn audio_observed_facts_reject_unknown_fields() {
-    let err = serde_json::from_value::<AudioObservedFacts>(serde_json::json!({
+    let err = serde_json::from_value::<ObservedFileFacts>(serde_json::json!({
         "size_bytes": 1234,
         "content_hash": "blake3:abc",
         "unexpected": true
@@ -964,8 +964,8 @@ fn lossless_codec_or_unsupported_profile_has_no_target_bitrate() {
     assert_eq!(audio_target_bitrate_kbps_per_channel("aac", ""), None);
 }
 
-fn observed_facts(content_hash: &str) -> AudioObservedFacts {
-    AudioObservedFacts {
+fn observed_facts(content_hash: &str) -> ObservedFileFacts {
+    ObservedFileFacts {
         size_bytes: 1234,
         content_hash: content_hash.to_owned(),
         modified_at: None,

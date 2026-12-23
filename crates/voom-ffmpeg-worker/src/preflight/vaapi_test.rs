@@ -229,10 +229,21 @@ fn vaapi_resolution_accepts_a_node_whose_readback_matches() {
 /// modes on a host whose real driver succeeds.
 #[cfg(unix)]
 fn vaapi_ffmpeg_stub(dir: &Path, encode_arm: &str, decode_arm: &str) -> PathBuf {
+    vaapi_ffmpeg_stub_with_p010(dir, encode_arm, encode_arm, decode_arm)
+}
+
+/// As [`vaapi_ffmpeg_stub`], with a separate arm for the 10-bit (`format=p010`) encode.
+#[cfg(unix)]
+fn vaapi_ffmpeg_stub_with_p010(
+    dir: &Path,
+    encode_arm: &str,
+    p010_arm: &str,
+    decode_arm: &str,
+) -> PathBuf {
     let encoders = format!("{ALL_ENCODERS} V..... hevc_vaapi H.265/HEVC (VAAPI)\n");
     let body = format!(
         "#!/bin/sh\n\
-         for a in \"$@\"; do last=\"$a\"; done\n\
+         for a in \"$@\"; do [ \"$prev\" = -progress ] && progress=\"$a\"; prev=\"$a\"; last=\"$a\"; done\n\
          case \"$*\" in\n\
          \x20 *-version*) echo 'ffmpeg version 8.1.2' ;;\n\
          \x20 *-encoders*) cat <<'EOF'\n{encoders}EOF\n    ;;\n\
@@ -247,6 +258,7 @@ for AMD Radeon 8060S Graphics (radeonsi, strix_halo, ACO, DRM 3.64).' >&2 ;;\n\
          esac ;;\n\
          \x20 *hevc_vaapi*) case \"$*\" in \
            *'-vaapi_device /dev/null'*'-vf format=nv12,hwupload'*) {encode_arm} ;; \
+           *'-vaapi_device /dev/null'*'-vf format=p010,hwupload -profile:v main10'*) {p010_arm} ;; \
            *) echo 'VAAPI encode was not exact-device hwupload' >&2; exit 64 ;; \
          esac ;;\n\
          \x20 *) exit 2 ;;\n\
@@ -256,7 +268,8 @@ for AMD Radeon 8060S Graphics (radeonsi, strix_halo, ACO, DRM 3.64).' >&2 ;;\n\
 }
 
 #[cfg(unix)]
-const ENCODE_OK: &str = "printf 'hevcbits' > \"$last\"";
+const ENCODE_OK: &str = "if [ -n \"$progress\" ]; then echo frame=1 > \"$progress\"; exec sleep 30; fi; \
+     printf 'hevcbits' > \"$last\"";
 
 /// Builds a fake device tree whose readback matches, so any failure the test then
 /// observes comes from the probe rather than from identity.
@@ -403,6 +416,10 @@ fn vaapi_preflight_rejects_a_probe_encode_that_produced_no_output() {
         error.contains("produced no output"),
         "an empty output must fail the probe: {error}"
     );
+    assert!(
+        error.contains("nv12"),
+        "the attempted format must be named: {error}"
+    );
 }
 
 /// Diagnostic 8: VAAPI has no encoder-session enumeration (ADR 0052 §6), so the
@@ -450,6 +467,86 @@ fn vaapi_capacity_probe_failure_reports_diagnostic_uncertainty() {
     );
 }
 
+/// The capacity probe holds every session open and proves they were live together, so a
+/// declaration the (scripted) device sustains passes. Children block until released.
+#[cfg(unix)]
+#[test]
+fn vaapi_capacity_probe_passes_when_every_session_is_live_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.max_sessions = 3;
+    let ffmpeg = vaapi_ffmpeg_stub(temp.path(), ENCODE_OK, "exit 0");
+    let ffprobe = fake_ffprobe(temp.path());
+
+    preflight_with_vaapi(&ffmpeg, &ffprobe, &config).unwrap();
+}
+
+/// A session that was live but exited before the last one became live proves only
+/// sequential encodes. Session 2 reports its frame only after session 1's process is
+/// gone (reaped by the probe), so no instant has both live; the outcome is decided by
+/// process state, never by timing. The 10 s clock is a backstop that only a broken
+/// probe reaches.
+#[cfg(unix)]
+#[test]
+fn vaapi_capacity_probe_rejects_a_session_that_exits_before_the_last_is_live() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.max_sessions = 2;
+    config.clocks.capacity_clock = Duration::from_secs(10);
+    let ffmpeg = vaapi_ffmpeg_stub(
+        temp.path(),
+        "if [ -z \"$progress\" ]; then printf hevcbits > \"$last\"; exit 0; fi; \
+         pidfile=\"${progress%/*}/first.pid\"; \
+         case \"$progress\" in \
+         *session-0.progress) echo $$ > \"$pidfile\"; echo frame=1 > \"$progress\"; exit 0 ;; \
+         *) until [ -s \"$pidfile\" ]; do sleep 0.01; done; \
+            while kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; do sleep 0.01; done; \
+            echo frame=1 > \"$progress\"; exec sleep 30 ;; \
+         esac",
+        "exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("session 1 of 2 exited with"),
+        "the early exit must name the session that left: {error}"
+    );
+    assert!(
+        error.contains("VAAPI capacity probe for 2 concurrent")
+            && error.contains("cannot be attributed"),
+        "the diagnostic-uncertainty wording must survive: {error}"
+    );
+}
+
+/// A session that never reports a first frame before the capacity clock is named.
+#[cfg(unix)]
+#[test]
+fn vaapi_capacity_probe_names_a_session_that_never_becomes_live() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.max_sessions = 2;
+    config.clocks.capacity_clock = Duration::from_millis(300);
+    let ffmpeg = vaapi_ffmpeg_stub(
+        temp.path(),
+        &format!("case \"$progress\" in *session-1.progress) exec sleep 30 ;; esac; {ENCODE_OK}"),
+        "exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("2 of 2 never became live") && error.contains("exceeded"),
+        "the session without a first frame must be named: {error}"
+    );
+}
+
 /// Diagnostic 9a: a hung probe encode expires the per-probe clock and names the
 /// codec, so a wedged driver fails startup instead of leaving the worker pending
 /// (ADR 0052 §7).
@@ -494,7 +591,7 @@ fn vaapi_capacity_clock_expiry_names_the_declaration() {
         temp.path(),
         &format!(
             "counter=\"${{0%/*}}/encode-count\"; printf x >> \"$counter\"; \
-             if [ \"$(wc -c < \"$counter\")\" -gt 1 ]; then sleep 30; fi; \
+             if [ \"$(wc -c < \"$counter\")\" -gt 1 ]; then exec sleep 30; fi; \
              {ENCODE_OK}"
         ),
         "exit 0",
@@ -539,6 +636,34 @@ fn vaapi_readiness_deadline_expiry_names_the_stage() {
         error.contains("hevc_vaapi"),
         "expiry must name the stage that did not prove: {error}"
     );
+}
+
+/// A slow optional encode must not let decoder probes start after startup's deadline.
+#[cfg(unix)]
+#[test]
+fn vaapi_readiness_deadline_before_decoders_prevents_their_invocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, mut config) = proven_device(temp.path());
+    config.clocks.readiness_deadline = Duration::from_secs(5);
+    config.clocks.probe_timeout = Duration::from_secs(10);
+    let ffmpeg = vaapi_ffmpeg_stub_with_p010(
+        temp.path(),
+        ENCODE_OK,
+        "sleep 6; printf 'hevcbits' > \"$last\"",
+        ": > \"${0%/*}/decoder-started\"; exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let error = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        !temp.path().join("decoder-started").exists(),
+        "expired readiness must prevent decoder subprocesses from starting"
+    );
+    assert!(error.contains("VAAPI readiness deadline"), "{error}");
+    assert!(error.contains("the decoder probes"), "{error}");
 }
 
 /// The declaration bound is ADR 0049 §3's, adopted unchanged: it stops startup
@@ -611,4 +736,52 @@ fn stub_bin(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     voom_test_support::executable::write_executable(&path, body).unwrap();
     path
+}
+
+/// ADR 0158: a device that encodes `p010` advertises it beside the 8-bit baseline.
+#[cfg(unix)]
+#[test]
+fn vaapi_preflight_proves_ten_bit_encode_when_it_encodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, config) = proven_device(temp.path());
+    let ffmpeg = vaapi_ffmpeg_stub(temp.path(), ENCODE_OK, "exit 0");
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let vaapi = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap()
+        .vaapi
+        .unwrap();
+
+    assert_eq!(vaapi.encode_pixel_formats, vec!["nv12", "p010"]);
+    assert!(vaapi.encode_diagnostics.is_empty());
+}
+
+/// A 10-bit failure is never a startup refusal: the device keeps its 8-bit proof and the
+/// reason is retained for stderr (ADR 0158).
+#[cfg(unix)]
+#[test]
+fn vaapi_preflight_keeps_eight_bit_when_ten_bit_encode_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_fake, config) = proven_device(temp.path());
+    let ffmpeg = vaapi_ffmpeg_stub_with_p010(
+        temp.path(),
+        ENCODE_OK,
+        "echo 'No usable encoding profile found' >&2; exit 1",
+        "exit 0",
+    );
+    let ffprobe = fake_ffprobe(temp.path());
+
+    let vaapi = preflight_with_vaapi(&ffmpeg, &ffprobe, &config)
+        .unwrap()
+        .vaapi
+        .unwrap();
+
+    assert_eq!(vaapi.encoders, vec!["hevc_vaapi".to_owned()]);
+    assert_eq!(vaapi.encode_pixel_formats, vec!["nv12"]);
+    assert_eq!(vaapi.encode_diagnostics.len(), 1);
+    assert!(
+        vaapi.encode_diagnostics[0].starts_with("p010:"),
+        "{:?}",
+        vaapi.encode_diagnostics
+    );
 }

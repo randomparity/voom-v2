@@ -1,5 +1,7 @@
 //! Durable exclusive ownership of a local accelerator device.
 
+use crate::StorePool;
+use crate::StoreTx;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{VoomError, WorkerId};
@@ -39,8 +41,10 @@ pub struct SqliteAcceleratorClaimRepo {
 
 impl SqliteAcceleratorClaimRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Exclusively claims one stable hardware token inside the caller's
@@ -51,7 +55,7 @@ impl SqliteAcceleratorClaimRepo {
     /// error for malformed input and storage failures.
     pub async fn claim_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewAcceleratorClaim,
     ) -> Result<AcceleratorClaim, VoomError> {
         let claimed_at = iso8601(input.claimed_at)?;
@@ -73,7 +77,7 @@ impl SqliteAcceleratorClaimRepo {
         .bind(i64::from(input.process_group_id))
         .bind(i64::from(input.capacity))
         .bind(claimed_at)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await;
         if let Err(error) = result {
             if self.get_in_tx(tx, &input.hardware_token).await?.is_some() {
@@ -115,7 +119,7 @@ impl SqliteAcceleratorClaimRepo {
 
     async fn get_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         hardware_token: &str,
     ) -> Result<Option<AcceleratorClaim>, VoomError> {
         let row = sqlx::query(
@@ -124,7 +128,7 @@ impl SqliteAcceleratorClaimRepo {
              FROM accelerator_claims WHERE hardware_token = ?",
         )
         .bind(hardware_token)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("accelerator_claims get", error))?;
         row.as_ref().map(row_to_claim).transpose()

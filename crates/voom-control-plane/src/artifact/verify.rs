@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use voom_store::StoreTx;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -193,7 +194,7 @@ pub(crate) async fn verify_policy_artifact_with_dispatcher(
     hooks: &dyn VerifyArtifactHooks,
 ) -> Result<VerifyArtifactReport, VoomError> {
     if let Some(existing) = cp
-        .artifacts
+        .artifacts()
         .verification_for_workflow_lease(input.lease_id)
         .await?
     {
@@ -303,14 +304,14 @@ async fn load_expected_artifact_facts(
     cp: &ControlPlane,
     handle_id: ArtifactHandleId,
 ) -> Result<ArtifactExpectedFacts, VoomError> {
-    cp.artifacts.require_expected_facts(handle_id).await
+    cp.artifacts().require_expected_facts(handle_id).await
 }
 
 async fn select_live_staging_location(
     cp: &ControlPlane,
     handle_id: ArtifactHandleId,
 ) -> Result<ArtifactLocation, VoomError> {
-    let locations = cp.artifacts.list_locations_for_handle(handle_id).await?;
+    let locations = cp.artifacts().list_locations_for_handle(handle_id).await?;
     let staging = locations
         .into_iter()
         .filter(|location| location.kind == ArtifactLocationKind::Staging)
@@ -352,7 +353,7 @@ async fn record_verification_started_for_worker(
 
 async fn append_verification_started_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     handle_id: ArtifactHandleId,
     location_id: ArtifactLocationId,
     path: &str,
@@ -360,7 +361,7 @@ async fn append_verification_started_event(
 ) -> Result<(), VoomError> {
     let now = cp.clock().now();
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::ArtifactHandle,
         Some(handle_id.0),
@@ -386,7 +387,7 @@ async fn persist_verification_outcome(
     let now = cp.clock().now();
     let outcome = validate_success_facts(&expected, outcome);
     let outcome = match revalidate_selected_live_location(
-        &cp.artifacts,
+        &cp.artifacts(),
         &mut tx,
         context.artifact_handle_id,
         context.artifact_location_id,
@@ -408,7 +409,7 @@ async fn persist_verification_outcome(
     };
     let input = new_verification_input(context, &expected, &outcome, now);
     let verification = cp
-        .artifacts
+        .artifacts()
         .record_verification_in_tx(&mut tx, input)
         .await?;
     hooks.before_terminal_event(context).await?;
@@ -420,7 +421,7 @@ async fn persist_verification_outcome(
 
 async fn revalidate_selected_live_location(
     artifacts: &SqliteArtifactRepo,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     handle_id: ArtifactHandleId,
     location_id: ArtifactLocationId,
     path: &str,
@@ -533,7 +534,7 @@ fn new_verification_input(
 
 async fn append_terminal_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     verification: &voom_store::repo::media::artifacts::ArtifactVerification,
     outcome: &VerifyOutcome,
     occurred_at: time::OffsetDateTime,
@@ -561,7 +562,7 @@ async fn append_terminal_event(
         }
     };
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::ArtifactHandle,
         Some(context.artifact_handle_id.0),

@@ -103,6 +103,29 @@ async fn hash_mismatch_emits_terminal_checksum_mismatch_error() {
     );
 }
 
+/// A Matroska file whose Segment declares 200 bytes and holds 5.
+const CUT_MATROSKA: [u8; 17] = [
+    0x1a, 0x45, 0xdf, 0xa3, 0x81, 0, // EBML header
+    0x18, 0x53, 0x80, 0x67, 0x40, 200, // Segment
+    0, 0, 0, 0, 0,
+];
+
+#[tokio::test]
+async fn incomplete_artifact_emits_terminal_malformed_media_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("artifact.mkv");
+    tokio::fs::write(&path, CUT_MATROSKA).await.unwrap();
+    let request = verify_request(&path).await;
+
+    let frames = dispatch_frames(handle_operation(request).await.unwrap());
+
+    assert_terminal_error(
+        frames.last().unwrap(),
+        FailureClass::MalformedMedia,
+        ErrorCode::MalformedMedia,
+    );
+}
+
 #[tokio::test]
 async fn malformed_request_payload_is_accepted_then_terminal_malformed_worker_result() {
     let request = OperationRequest {

@@ -15,11 +15,11 @@ const SECOND_ID: &str = "1123456789abcdef0123456789abcdef";
 async fn incarnation_lifecycle_round_trips_in_newest_first_order() {
     let (pool, _tmp) = fresh_pool().await;
     let node = seed_node(&pool, "node-a").await;
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
     let first_id = incarnation(FIRST_ID);
     let second_id = incarnation(SECOND_ID);
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.insert_in_tx(
         &mut tx,
         NewNodeIncarnation {
@@ -71,8 +71,8 @@ async fn incarnation_lifecycle_round_trips_in_newest_first_order() {
 async fn schema_enforces_one_active_incarnation_and_exact_terminal_pairs() {
     let (pool, _tmp) = fresh_pool().await;
     let node = seed_node(&pool, "node-a").await;
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.insert_in_tx(
         &mut tx,
         NewNodeIncarnation {
@@ -118,7 +118,7 @@ async fn history_rejects_malformed_ids_and_invalid_status_reason_pairs() {
     let (pool, _tmp) = fresh_pool().await;
     let node = seed_node(&pool, "node-a").await;
     let node_id = i64::try_from(node.id.0).unwrap();
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
     with_check_constraints_disabled(&pool, move |connection| {
         Box::pin(async move {
             sqlx::query(
@@ -201,8 +201,8 @@ async fn activation_count_is_inclusive_and_scoped_to_one_node() {
         .await
         .unwrap();
     }
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let count = repo
         .count_started_at_or_after_in_tx(&mut tx, first.id, lower_bound, u32::MAX)
@@ -238,8 +238,8 @@ async fn activation_count_includes_alternate_iso_date_representations() {
         .await
         .unwrap();
     }
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let count = repo
         .count_started_at_or_after_in_tx(&mut tx, node.id, lower_bound, 5)
@@ -262,8 +262,8 @@ async fn activation_count_rejects_malformed_qualifying_evidence() {
     .execute(&pool)
     .await
     .unwrap();
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let error = repo
         .count_started_at_or_after_in_tx(&mut tx, node.id, T0, 5)
@@ -290,8 +290,8 @@ async fn activation_count_rejects_empty_persisted_incarnation_id() {
     .execute(&pool)
     .await
     .unwrap();
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let error = repo
         .count_started_at_or_after_in_tx(&mut tx, node.id, T0, 5)
@@ -353,8 +353,8 @@ async fn activation_count_compares_offset_timestamps_as_instants_and_honors_limi
         .await
         .unwrap();
     }
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let count = repo
         .count_started_at_or_after_in_tx(&mut tx, node.id, lower_bound, 5)
@@ -454,8 +454,8 @@ async fn prune_candidates_are_terminal_strict_old_scoped_and_exact() {
         .await
         .unwrap();
     }
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let candidates = repo
         .terminal_before_in_tx(&mut tx, first.id, cutoff, cutoff)
@@ -538,8 +538,8 @@ async fn prune_cutoff_compares_offset_timestamps_as_instants() {
         .await
         .unwrap();
     }
-    let repo = SqliteNodeIncarnationRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let candidates = repo
         .terminal_before_in_tx(&mut tx, node.id, cutoff, cutoff)
@@ -570,8 +570,8 @@ async fn fresh_pool() -> (sqlx::SqlitePool, voom_test_support::TempDatabase) {
 }
 
 async fn seed_node(pool: &sqlx::SqlitePool, name: &str) -> crate::repo::execution::nodes::Node {
-    let repo = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let node = repo
         .register_in_tx(
             &mut tx,

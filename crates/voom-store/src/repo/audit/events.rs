@@ -1,9 +1,10 @@
-//! `EventRepo` — the single write path into the `events` table.
+//! `SqliteEventRepo` — the single write path into the `events` table.
 //! Read methods (`list`, `tail`, `get`) serve the M3 inspection CLI.
 
+use crate::StorePool;
+use crate::StoreTx;
 use std::fmt::Write as _;
 
-use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -42,19 +43,6 @@ pub struct EventPage {
     pub next_cursor: Option<u64>,
 }
 
-#[async_trait]
-pub trait EventRepo: Repository {
-    async fn append_in_tx<'tx>(
-        &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
-        envelope: EventEnvelope,
-    ) -> Result<EventId, VoomError>;
-
-    async fn list(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError>;
-    async fn tail(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError>;
-    async fn get(&self, event_id: EventId) -> Result<Option<EventRow>, VoomError>;
-}
-
 #[derive(Debug, Clone)]
 pub struct SqliteEventRepo {
     pool: SqlitePool,
@@ -62,8 +50,10 @@ pub struct SqliteEventRepo {
 
 impl SqliteEventRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 
     /// Return the latest typed terminal or retriable failure event for a ticket.
@@ -76,46 +66,66 @@ impl SqliteEventRepo {
         &self,
         ticket_id: TicketId,
     ) -> Result<Option<EventEnvelope>, VoomError> {
-        let row = sqlx::query(
-            "SELECT event_id, occurred_at, kind, subject_type, subject_id, trace_id, payload \
+        latest_ticket_failure_with(&self.pool, ticket_id).await
+    }
+
+    /// [`Self::latest_ticket_failure`] read in the caller's transaction, so it
+    /// sees that transaction's own writes and holds until it ends.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::latest_ticket_failure`].
+    pub async fn latest_ticket_failure_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket_id: TicketId,
+    ) -> Result<Option<EventEnvelope>, VoomError> {
+        latest_ticket_failure_with(tx.raw_conn(), ticket_id).await
+    }
+}
+
+async fn latest_ticket_failure_with<'e, E: sqlx::SqliteExecutor<'e>>(
+    executor: E,
+    ticket_id: TicketId,
+) -> Result<Option<EventEnvelope>, VoomError> {
+    let row = sqlx::query(
+        "SELECT event_id, occurred_at, kind, subject_type, subject_id, trace_id, payload \
              FROM events \
              WHERE kind IN ('ticket.failed_terminal', 'ticket.failed_retriable') \
                AND subject_type = 'ticket' \
                AND subject_id = ? \
              ORDER BY event_id DESC LIMIT 1",
-        )
-        .bind(i64_from_u64(
-            ticket_id.0,
-            concat!(module_path!(), ": ", stringify!(ticket_id.0)),
-        )?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| VoomError::database_context("latest ticket failure event", e))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let event_id = event_row_id(&row)?;
-        let payload: String = row.try_get("payload").map_err(|error| {
-            VoomError::Internal(format!(
-                "workflow failure event {event_id} payload: {error}"
-            ))
-        })?;
-        let event = row_to_event(&row).map_err(|error| {
-            VoomError::Internal(format!(
-                "workflow failure event {event_id}: {error}; payload: {payload}"
-            ))
-        })?;
-        Ok(event.map(|event| event.envelope))
-    }
+    )
+    .bind(i64_from_u64(
+        ticket_id.0,
+        concat!(module_path!(), ": ", stringify!(ticket_id.0)),
+    )?)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| VoomError::database_context("latest ticket failure event", e))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let event_id = event_row_id(&row)?;
+    let payload: String = row.try_get("payload").map_err(|error| {
+        VoomError::Internal(format!(
+            "workflow failure event {event_id} payload: {error}"
+        ))
+    })?;
+    let event = row_to_event(&row).map_err(|error| {
+        VoomError::Internal(format!(
+            "workflow failure event {event_id}: {error}; payload: {payload}"
+        ))
+    })?;
+    Ok(event.map(|event| event.envelope))
 }
 
 impl Repository for SqliteEventRepo {}
 
-#[async_trait]
-impl EventRepo for SqliteEventRepo {
-    async fn append_in_tx<'tx>(
+impl SqliteEventRepo {
+    pub async fn append_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'tx, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         env: EventEnvelope,
     ) -> Result<EventId, VoomError> {
         // The on-disk payload is the typed `Event`'s JSON. We strip the
@@ -143,7 +153,7 @@ impl EventRepo for SqliteEventRepo {
         )
         .bind(env.trace_id.as_ref().map(|t| t.0.clone()))
         .bind(payload_json)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("events append", e))?;
         Ok(EventId(u64_from_i64(
@@ -152,15 +162,15 @@ impl EventRepo for SqliteEventRepo {
         )?))
     }
 
-    async fn list(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
+    pub async fn list(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
         page_query(&self.pool, filter, page, /* tail = */ false).await
     }
 
-    async fn tail(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
+    pub async fn tail(&self, filter: EventFilter, page: Page) -> Result<EventPage, VoomError> {
         page_query(&self.pool, filter, page, /* tail = */ true).await
     }
 
-    async fn get(&self, event_id: EventId) -> Result<Option<EventRow>, VoomError> {
+    pub async fn get(&self, event_id: EventId) -> Result<Option<EventRow>, VoomError> {
         let row = sqlx::query(
             "SELECT event_id, occurred_at, kind, subject_type, subject_id, trace_id, payload \
              FROM events WHERE event_id = ?",

@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use voom_core::{LeaseId, WorkerId};
 
 use super::*;
+use crate::MAX_FRAME_BYTES;
 use crate::NdjsonOutcome;
 use crate::{OperationKind, ProgressFrame};
 
@@ -821,6 +822,86 @@ async fn identity_times_out_when_worker_never_responds() {
         matches!(result, Err(ProtocolError::Timeout { .. })),
         "expected Timeout, got {result:?}"
     );
+    server.abort();
+}
+
+async fn raw_dispatch_server(first_chunk: Vec<u8>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let mut reply =
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n"
+                .to_vec();
+        reply.extend_from_slice(&first_chunk);
+        stream.write_all(&reply).await.unwrap();
+        stream.flush().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    (addr, server)
+}
+
+#[tokio::test]
+async fn dispatch_rejects_oversized_response_line_without_newline() {
+    let (addr, server) = raw_dispatch_server(vec![b'x'; MAX_FRAME_BYTES * 4]).await;
+    let client = HttpClient::new(addr);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.dispatch(
+            &creds(),
+            "oversized-1",
+            request(LeaseId(1), serde_json::json!({})),
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(result, Err(ProtocolError::FrameTooLarge { max, .. }) if max == MAX_FRAME_BYTES as u64),
+        "expected FrameTooLarge, got {:?}",
+        result.as_ref().map(|_| "Ok(stream)")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn dispatch_keeps_frames_read_in_the_same_chunk_as_response_line() {
+    let response = OperationResponse {
+        lease_id: LeaseId(1),
+        accepted_at: fixed_time(),
+    };
+    let mut chunk = serde_json::to_vec(&response).unwrap();
+    chunk.push(b'\n');
+    chunk.extend_from_slice(&ndjson_bytes(&[
+        progress(LeaseId(1), 0),
+        result_frame(LeaseId(1), 1),
+    ]));
+    let (addr, server) = raw_dispatch_server(chunk).await;
+    let client = HttpClient::new(addr);
+
+    let mut dispatch = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.dispatch(
+            &creds(),
+            "same-chunk-1",
+            request(LeaseId(1), serde_json::json!({})),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(matches!(
+        dispatch.frames.next_frame().await.unwrap(),
+        NdjsonOutcome::Frame(_)
+    ));
+    assert!(matches!(
+        dispatch.frames.next_frame().await.unwrap(),
+        NdjsonOutcome::Terminated(_)
+    ));
     server.abort();
 }
 

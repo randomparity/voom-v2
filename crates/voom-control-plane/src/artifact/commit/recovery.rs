@@ -13,14 +13,15 @@
 //!    operator-required `Conflict`; the record stays `recovery_required`.
 
 use time::OffsetDateTime;
-use voom_core::{ErrorCode, FailureClass, VoomError};
+use voom_core::{AudioExtractOperationId, ErrorCode, FailureClass, VoomError};
+use voom_store::StoreTx;
 use voom_store::repo::media::artifact_commit_intents::{
     ArtifactCommitIntent, ArtifactCommitIntentState, CommitReceipt,
 };
 use voom_store::repo::media::artifacts::{
     ArtifactCommitFailure, ArtifactCommitRecord, ArtifactCommitState,
 };
-use voom_store::repo::media::identity::FileLocationRepo;
+use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
 
 use crate::ControlPlane;
 use crate::artifact::commit::intent::{RESOLVED_NOT_APPLIED_REASON, guard_intent_scope_in_tx};
@@ -28,7 +29,6 @@ use crate::artifact::commit::prepare::{
     PrepareCommitError, evaluate_commit_safety_gate, prepare_commit_in_tx,
 };
 use crate::artifact::commit::{CommitArtifactInput, CommitArtifactReport};
-use crate::cases::commit_tx;
 use voom_store::tx::{begin_read_only, begin_read_then_write, begin_write_first};
 
 pub(super) async fn abort_commit(
@@ -40,31 +40,13 @@ pub(super) async fn abort_commit(
     // generation is never replaced with whichever intent currently owns the handle.
     let mut tx = begin_read_then_write(&cp.pool, "recovery: abort_commit").await?;
     let intent = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(&mut tx, intent_id)
         .await?;
-    let record = cp
-        .artifacts
-        .get_commit_record_in_tx(&mut tx, intent.commit_record_id)
-        .await?
-        .ok_or_else(|| VoomError::database("abort commit record missing".to_owned()))?;
-    let location = cp
-        .identity
-        .get_file_location_in_tx(&mut tx, intent.staging_location_id)
-        .await?
-        .ok_or_else(|| VoomError::database("abort staging location missing".to_owned()))?;
-    let prepared_address = validate_abort_staging(&record, &intent, &location)?;
-    if record.artifact_handle_id != intent.artifact_handle_id
-        || record.source_file_version_id != intent.source_file_version_id
-        || record.verification_id != intent.verification_id
-    {
-        return Err(VoomError::database(
-            "abort commit record differs from its intent".to_owned(),
-        ));
-    }
-    let group = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(&mut tx, record.id, record.artifact_handle_id, record.verification_id).await?;
+    let scope = read_receiptless_scope_in_tx(cp, &mut tx, &intent).await?;
+    let (record, location) = (&scope.record, &scope.location);
     if intent.artifact_handle_id != artifact_handle_id
-        || group
+        || scope.extraction_member
         || !matches!(
             record.state,
             ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
@@ -95,24 +77,25 @@ pub(super) async fn abort_commit(
         )));
     }
     if location.retired_at.is_some() {
-        guard_retired_staging_in_tx(&mut tx, &intent, &prepared_address).await?;
+        guard_retired_staging_in_tx(&mut tx, &intent, &scope.prepared_address).await?;
     }
     let now = cp.clock().now();
-    cp.artifact_commit_intents
-        .mark_aborted_in_tx(&mut tx, intent_id, now)
-        .await?;
-    let failed = cp.artifacts.mark_commit_failed_in_tx(&mut tx, record.id, ArtifactCommitFailure {
-        failure_class: FailureClass::CommitFailure,
-        error_code: ErrorCode::CommitFailure,
-        message: format!("operator abandoned receiptless commit intent {intent_id}; no successor prepared"),
-        finished_at: now,
-    }).await?;
-    if location.retired_at.is_none() {
-        cp.identity
-            .retire_file_location_in_tx(&mut tx, location.id, now, intent.staging_location_epoch)
-            .await?;
-    }
-    commit_tx(tx).await?;
+    let failed = settle_receiptless_in_tx(
+        cp,
+        &mut tx,
+        &intent,
+        &scope,
+        ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: format!(
+                "operator abandoned receiptless commit intent {intent_id}; no successor prepared"
+            ),
+            finished_at: now,
+        },
+    )
+    .await?;
+    cp.commit_and_wake(tx).await?;
     Ok(super::finalize::report_from_record(
         &failed,
         std::path::Path::new(&failed.target_path),
@@ -120,26 +103,275 @@ pub(super) async fn abort_commit(
     ))
 }
 
-fn validate_abort_staging(
-    record: &ArtifactCommitRecord,
+/// Abandon one stranded extraction group (#959): fence the operation, read and
+/// contradiction-check every member, refuse any ineligible member, then abandon
+/// the operation and settle every member in this one transaction.
+pub(super) async fn abandon_extraction_group(
+    cp: &ControlPlane,
+    operation_id: AudioExtractOperationId,
+    expected_generation: u32,
+) -> Result<super::ExtractionGroupAbandonment, VoomError> {
+    use voom_store::repo::media::audio_extract_operations::{
+        AudioExtractOperationState, SqliteAudioExtractOperationRepo,
+    };
+    let mut tx = begin_read_then_write(&cp.pool, "recovery: abandon_extraction_group").await?;
+    let operation = SqliteAudioExtractOperationRepo::get_by_id_in_tx(&mut tx, operation_id)
+        .await?
+        .ok_or_else(|| VoomError::NotFound(format!("audio extraction operation {operation_id}")))?;
+    if operation.operation.dispatch_generation != expected_generation
+        || !matches!(
+            operation.operation.state,
+            AudioExtractOperationState::Prepared | AudioExtractOperationState::RecoveryRequired
+        )
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction operation {operation_id} is not a prepared or recovery_required group \
+             at generation {expected_generation}"
+        )));
+    }
+    if operation.outputs.is_empty() {
+        return Err(VoomError::database(format!(
+            "prepared extraction operation {operation_id} has no outputs"
+        )));
+    }
+    let mut members = Vec::with_capacity(operation.outputs.len());
+    for output in &operation.outputs {
+        let record_id = output.commit_record_id.ok_or_else(|| {
+            VoomError::database(format!("extraction output {} has no commit", output.id))
+        })?;
+        let intent = cp
+            .artifact_commit_intents()
+            .get_by_commit_record_in_tx(&mut tx, record_id)
+            .await?
+            .ok_or_else(|| {
+                VoomError::database(format!("extraction commit {record_id} has no intent"))
+            })?;
+        let scope = read_receiptless_scope_in_tx(cp, &mut tx, &intent).await?;
+        if scope.record.source_file_version_id != operation.operation.source_file_version_id {
+            return Err(VoomError::database(format!(
+                "extraction commit {record_id} source differs from its operation"
+            )));
+        }
+        if scope.location.retired_at.is_some() {
+            guard_retired_staging_in_tx(&mut tx, &intent, &scope.prepared_address).await?;
+        }
+        require_pre_journal_epoch(&intent)?;
+        members.push((intent, scope));
+    }
+    for (intent, scope) in &members {
+        require_abandonable_member(intent, scope)?;
+    }
+    let now = cp.clock().now();
+    SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
+        &mut tx,
+        operation_id,
+        expected_generation,
+        now,
+    )
+    .await?;
+    let mut reports = Vec::with_capacity(members.len());
+    for (intent, scope) in &members {
+        let failure = ArtifactCommitFailure {
+            failure_class: FailureClass::CommitFailure,
+            error_code: ErrorCode::CommitFailure,
+            message: format!(
+                "operator abandoned extraction group {operation_id} at generation \
+                 {expected_generation}; intent {} aborted",
+                intent.id
+            ),
+            finished_at: now,
+        };
+        let failed = settle_receiptless_in_tx(cp, &mut tx, intent, scope, failure).await?;
+        reports.push(super::finalize::report_from_record(
+            &failed,
+            std::path::Path::new(&failed.target_path),
+            None,
+        ));
+    }
+    cp.commit_and_wake(tx).await?;
+    Ok(super::ExtractionGroupAbandonment {
+        operation_id,
+        dispatch_generation: expected_generation,
+        members: reports,
+    })
+}
+
+/// A receiptless live intent sits at its pre-journal epoch: authorize and group
+/// recovery marking each bump it once. A later epoch contradicts a lost receipt.
+fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomError> {
+    let expected = match intent.state {
+        ArtifactCommitIntentState::Pending => 0,
+        ArtifactCommitIntentState::Authorized => 1,
+        ArtifactCommitIntentState::RecoveryRequired => 2,
+        ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted => return Ok(()),
+    };
+    if intent.receipt.is_none()
+        && intent.supplemental_receipt.is_none()
+        && intent.intent_epoch != expected
+    {
+        return Err(VoomError::database(format!(
+            "receiptless extraction intent {} has epoch {} instead of {expected}",
+            intent.id, intent.intent_epoch
+        )));
+    }
+    Ok(())
+}
+
+/// ADR 0139 eligibility for one group member, widened by ADR 0151. Group recovery
+/// marks a receiptless authorized member `recovery_required`, so that state is eligible.
+/// A receipt-bearing member is eligible only while its owner's latest re-observation
+/// (the supplemental slot, written only on a `recovery_required` intent) found its
+/// target absent with no temp sibling.
+fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
-    location: &voom_store::repo::media::identity::FileLocation,
+    scope: &ReceiptlessScope,
+) -> Result<(), VoomError> {
+    let receipt_evidence_allows = match (&intent.receipt, &intent.supplemental_receipt) {
+        (None, None) => true,
+        (_, Some(CommitReceipt::OutcomeUnknown(unknown))) => {
+            unknown.reason == RESOLVED_NOT_APPLIED_REASON
+        }
+        _ => false,
+    };
+    if !matches!(
+        scope.record.state,
+        ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
+    ) || !matches!(
+        intent.state,
+        ArtifactCommitIntentState::Pending
+            | ArtifactCommitIntentState::Authorized
+            | ArtifactCommitIntentState::RecoveryRequired
+    ) || !receipt_evidence_allows
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction member intent {} is not abandonable: it must be a pending, authorized \
+             or recovery_required commit that is receiptless or whose latest re-observation \
+             found its target absent with no temp sibling (state {}, receipt {:?}, \
+             supplemental {:?})",
+            intent.id,
+            intent.state.as_str(),
+            intent.receipt.as_ref().map(CommitReceipt::kind_str),
+            intent
+                .supplemental_receipt
+                .as_ref()
+                .map(CommitReceipt::kind_str),
+        )));
+    }
+    if scope.location.retired_at.is_none() && scope.location.epoch != intent.staging_location_epoch
+    {
+        return Err(VoomError::Conflict(format!(
+            "extraction member intent {} staging location epoch changed",
+            intent.id
+        )));
+    }
+    Ok(())
+}
+
+/// The durable rows ADR 0139 validates for one receiptless standalone attempt.
+pub(super) struct ReceiptlessScope {
+    pub(super) record: ArtifactCommitRecord,
+    pub(super) location: voom_store::repo::media::identity::FileLocation,
+    pub(super) prepared_address: (voom_core::StorageRootId, voom_core::ProviderRelativeLocator),
+    pub(super) extraction_member: bool,
+}
+
+/// Read and validate the commit record, staging pin and extraction membership of
+/// `intent` (ADR 0139). Missing rows and contradictions are database errors.
+pub(super) async fn read_receiptless_scope_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    intent: &ArtifactCommitIntent,
+) -> Result<ReceiptlessScope, VoomError> {
+    let record = cp
+        .artifacts()
+        .get_commit_record_in_tx(tx, intent.commit_record_id)
+        .await?
+        .ok_or_else(|| VoomError::database("abort commit record missing".to_owned()))?;
+    let location = cp
+        .identity()
+        .get_file_location_in_tx(tx, intent.staging_location_id)
+        .await?
+        .ok_or_else(|| VoomError::database("abort staging location missing".to_owned()))?;
+    let prepared_address = validate_abort_staging(&record, intent, &location)?;
+    if record.artifact_handle_id != intent.artifact_handle_id
+        || record.source_file_version_id != intent.source_file_version_id
+        || record.verification_id != intent.verification_id
+    {
+        return Err(VoomError::database(
+            "abort commit record differs from its intent".to_owned(),
+        ));
+    }
+    let extraction_member = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::has_extraction_binding_for_abort_in_tx(tx, record.id, record.artifact_handle_id, record.verification_id).await?;
+    Ok(ReceiptlessScope {
+        record,
+        location,
+        prepared_address,
+        extraction_member,
+    })
+}
+
+/// Abort `intent`, fail its record, return a bound synthesis producer to a fresh
+/// dispatch generation (#936) and retire its staging pin when that pin is still
+/// live at the intent's pinned epoch, in the caller's transaction.
+pub(super) async fn settle_receiptless_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    intent: &ArtifactCommitIntent,
+    scope: &ReceiptlessScope,
+    failure: ArtifactCommitFailure,
+) -> Result<ArtifactCommitRecord, VoomError> {
+    let now = failure.finished_at;
+    cp.artifact_commit_intents()
+        .mark_aborted_in_tx(tx, intent.id, now)
+        .await?;
+    let failed = cp
+        .artifacts()
+        .mark_commit_failed_in_tx(tx, scope.record.id, failure)
+        .await?;
+    SqliteAudioSynthesisOperationRepo::reset_abandoned_in_tx(
+        tx,
+        scope.record.verification_id,
+        scope.record.artifact_handle_id,
+        scope.record.source_file_version_id,
+    )
+    .await?;
+    if scope.location.retired_at.is_none() && scope.location.epoch == intent.staging_location_epoch
+    {
+        cp.identity()
+            .retire_file_location_in_tx(tx, scope.location.id, now, intent.staging_location_epoch)
+            .await?;
+    }
+    Ok(failed)
+}
+
+/// The staging rooted address written into the commit report at prepare.
+pub(crate) fn prepared_staging_address(
+    record: &ArtifactCommitRecord,
 ) -> Result<(voom_core::StorageRootId, voom_core::ProviderRelativeLocator), VoomError> {
     let address = &record.report["staging_rooted_address"];
     let root = address["storage_root_id"]
         .as_u64()
         .filter(|id| *id > 0 && i64::try_from(*id).is_ok())
-        .ok_or_else(|| VoomError::database("abort prepared staging root invalid".to_owned()))?;
+        .ok_or_else(|| VoomError::database("prepared staging root invalid".to_owned()))?;
     let locator = address["provider_relative_locator"]
         .as_str()
-        .ok_or_else(|| VoomError::database("abort prepared staging locator missing".to_owned()))?;
+        .ok_or_else(|| VoomError::database("prepared staging locator missing".to_owned()))?;
     let locator = voom_core::ProviderRelativeLocator::new(locator.to_owned())
-        .map_err(|error| VoomError::database_context("abort prepared staging locator", error))?;
+        .map_err(|error| VoomError::database_context("prepared staging locator", error))?;
+    Ok((voom_core::StorageRootId(root), locator))
+}
+
+fn validate_abort_staging(
+    record: &ArtifactCommitRecord,
+    intent: &ArtifactCommitIntent,
+    location: &voom_store::repo::media::identity::FileLocation,
+) -> Result<(voom_core::StorageRootId, voom_core::ProviderRelativeLocator), VoomError> {
+    let (root, locator) = prepared_staging_address(record)?;
     let (actual_root, actual_locator) = location
         .rooted_address()
         .map_err(|error| VoomError::database_context("abort staging address", error))?;
     if location.file_version_id != intent.source_file_version_id
-        || actual_root != voom_core::StorageRootId(root)
+        || actual_root != root
         || actual_locator != &locator
     {
         return Err(VoomError::database(
@@ -171,11 +403,11 @@ fn validate_abort_staging(
             intent.id
         )));
     }
-    Ok((voom_core::StorageRootId(root), locator))
+    Ok((root, locator))
 }
 
-async fn guard_retired_staging_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+pub(super) async fn guard_retired_staging_in_tx(
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     prepared_address: &(voom_core::StorageRootId, voom_core::ProviderRelativeLocator),
 ) -> Result<(), VoomError> {
@@ -199,7 +431,10 @@ pub(super) async fn recover_commit(
     cp: &ControlPlane,
     artifact_handle_id: voom_core::ArtifactHandleId,
 ) -> Result<CommitArtifactReport, VoomError> {
-    let records = cp.artifacts.list_commit_records(artifact_handle_id).await?;
+    let records = cp
+        .artifacts()
+        .list_commit_records(artifact_handle_id)
+        .await?;
     let record = records
         .iter()
         .find(|record| {
@@ -217,7 +452,7 @@ pub(super) async fn recover_commit(
     let (intent, extraction_group) = {
         let mut tx = begin_read_only(&cp.pool, "recovery: recover_commit").await?;
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .get_by_commit_record_in_tx(&mut tx, record.id)
             .await?
             .ok_or_else(|| {
@@ -227,7 +462,7 @@ pub(super) async fn recover_commit(
                 ))
             })?;
         let extraction_group = voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(&mut tx, record.id).await?.is_some();
-        commit_tx(tx).await?;
+        cp.commit_and_wake(tx).await?;
         (intent, extraction_group)
     };
 
@@ -250,10 +485,10 @@ pub(super) async fn recover_commit(
             // before classification (never silently on a timer).
             let mut tx = begin_write_first(&cp.pool, "recovery: recover_commit").await?;
             let now = cp.clock().now();
-            cp.artifact_commit_intents
+            cp.artifact_commit_intents()
                 .mark_recovery_required_in_tx(&mut tx, intent.id, now)
                 .await?;
-            commit_tx(tx).await?;
+            cp.commit_and_wake(tx).await?;
             classify_recovery_required(cp, record, intent).await
         }
         ArtifactCommitIntentState::RecoveryRequired => {
@@ -299,15 +534,17 @@ async fn recover_extraction_group(
         )
         || claim.expires_at <= now
     {
-        return Err(VoomError::Conflict(
-            "extraction recovery requires the entire live prepared operation".to_owned(),
+        return Err(extraction_group_conflict(
+            "extraction recovery requires the entire live prepared operation",
+            &operation.operation,
         ));
     }
     let unresolved =
         classify_extraction_members_in_tx(cp, &mut tx, &operation, &members, now).await?;
     if unresolved {
-        let error = VoomError::Conflict(
-            "extraction recovery has an unresolved member; no outputs published".to_owned(),
+        let error = extraction_group_conflict(
+            "extraction recovery has an unresolved member; no outputs published",
+            &operation.operation,
         );
         mark_extraction_recovery_in_tx(
             cp,
@@ -319,7 +556,7 @@ async fn recover_extraction_group(
             now,
         )
         .await?;
-        commit_tx(tx).await?;
+        cp.commit_and_wake(tx).await?;
         return Err(error);
     }
     let outcome = crate::artifact::publication::finish_extraction_group_in_tx(
@@ -344,14 +581,26 @@ async fn recover_extraction_group(
         result_file_location_id: Some(result.result_file_location_id),
         recovery_required: None,
     };
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(report)
+}
+
+/// A group refusal that names the `--operation-id` and `--dispatch-generation`
+/// `voom artifact abandon-extraction-group` takes, so the operator needs no catalog query.
+pub(super) fn extraction_group_conflict(
+    reason: &str,
+    operation: &voom_store::repo::media::audio_extract_operations::AudioExtractOperation,
+) -> VoomError {
+    VoomError::Conflict(format!(
+        "{reason} (operation {}, generation {})",
+        operation.id, operation.dispatch_generation
+    ))
 }
 
 async fn mark_extraction_recovery_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    operation_id: u64,
+    tx: &mut StoreTx<'_>,
+    operation_id: AudioExtractOperationId,
     claim: &voom_store::repo::media::audio_extract_operations::NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
     error: &VoomError,
@@ -359,11 +608,11 @@ async fn mark_extraction_recovery_in_tx(
 ) -> Result<(), VoomError> {
     for (intent, record) in members {
         if intent.state == ArtifactCommitIntentState::Authorized {
-            cp.artifact_commit_intents
+            cp.artifact_commit_intents()
                 .mark_recovery_required_in_tx(tx, intent.id, now)
                 .await?;
         }
-        cp.artifacts
+        cp.artifacts()
             .mark_commit_recovery_required_in_tx(
                 tx,
                 record.id,
@@ -384,7 +633,7 @@ async fn mark_extraction_recovery_in_tx(
 
 async fn read_extraction_members_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationRecord,
 ) -> Result<Vec<(ArtifactCommitIntent, ArtifactCommitRecord)>, VoomError> {
     let mut members = Vec::with_capacity(operation.outputs.len());
@@ -393,12 +642,12 @@ async fn read_extraction_members_in_tx(
             VoomError::database("prepared extraction output has no commit".to_owned())
         })?;
         let record = cp
-            .artifacts
+            .artifacts()
             .get_commit_record_in_tx(tx, record_id)
             .await?
             .ok_or_else(|| VoomError::database("extraction recovery commit missing".to_owned()))?;
         let intent = cp
-            .artifact_commit_intents
+            .artifact_commit_intents()
             .get_by_commit_record_in_tx(tx, record_id)
             .await?
             .ok_or_else(|| VoomError::database("extraction recovery intent missing".to_owned()))?;
@@ -479,7 +728,7 @@ async fn finalize_recovered(
         gate_evaluated_lease_ids,
     )
     .await?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(CommitArtifactReport {
         commit_record_id: outcome.commit_record_id,
         artifact_handle_id: record.artifact_handle_id,
@@ -510,7 +759,7 @@ pub(super) async fn abort_and_reprepare_report(
     let now: OffsetDateTime = cp.clock().now();
     let mut tx = begin_read_then_write(&cp.pool, "recovery: abort_and_reprepare_report").await?;
     let current = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .require_intent_in_tx(&mut tx, intent.id)
         .await?;
     if current.intent_epoch != classified_intent_epoch {
@@ -523,10 +772,10 @@ pub(super) async fn abort_and_reprepare_report(
             classified_intent_epoch
         )));
     }
-    cp.artifact_commit_intents
+    cp.artifact_commit_intents()
         .mark_aborted_in_tx(&mut tx, intent.id, now)
         .await?;
-    cp.artifacts
+    cp.artifacts()
         .mark_commit_failed_in_tx(
             &mut tx,
             record.id,
@@ -544,12 +793,12 @@ pub(super) async fn abort_and_reprepare_report(
     // Abort releases the staged bytes' rooted address (spec step 1: retired at
     // finalize or abort).
     let location = cp
-        .identity
+        .identity()
         .get_file_location_in_tx(&mut tx, intent.staging_location_id)
         .await?
         .filter(|location| location.retired_at.is_none());
     if let Some(location) = location {
-        cp.identity
+        cp.identity()
             .retire_file_location_in_tx(&mut tx, intent.staging_location_id, now, location.epoch)
             .await?;
     }
@@ -571,7 +820,7 @@ pub(super) async fn abort_and_reprepare_report(
         PrepareCommitError::PreMutation(report) => VoomError::CommitFailure(report.message),
         PrepareCommitError::AfterPending(error) => VoomError::CommitFailure(error.to_string()),
     })?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(CommitArtifactReport {
         commit_record_id: prepared.record.id,
         artifact_handle_id: prepared.record.artifact_handle_id,
@@ -614,10 +863,10 @@ pub(super) async fn abort_prepared_after_hook_failure(
     let now = cp.clock().now();
     let mut tx = begin_write_first(&cp.pool, "recovery: abort_prepared_after_hook_failure").await?;
     let _ = cp
-        .artifact_commit_intents
+        .artifact_commit_intents()
         .mark_aborted_in_tx(&mut tx, prepared.intent_id, now)
         .await;
-    cp.artifacts
+    cp.artifacts()
         .mark_commit_failed_in_tx(
             &mut tx,
             prepared.record.id,
@@ -629,7 +878,7 @@ pub(super) async fn abort_prepared_after_hook_failure(
             },
         )
         .await?;
-    commit_tx(tx).await?;
+    cp.commit_and_wake(tx).await?;
     Ok(durable_report(cp, prepared.record.id).await?)
 }
 
@@ -639,7 +888,7 @@ pub(super) async fn durable_report(
     record_id: voom_core::ids::ArtifactCommitRecordId,
 ) -> Result<CommitArtifactReport, VoomError> {
     let record = cp
-        .artifacts
+        .artifacts()
         .get_commit_record(record_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("artifact_commit_records {record_id}")))?;
@@ -673,7 +922,7 @@ pub(super) fn durable_recovery_report(
 
 async fn classify_extraction_members_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationRecord,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
     now: OffsetDateTime,

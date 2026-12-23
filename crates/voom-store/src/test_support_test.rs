@@ -97,3 +97,56 @@ async fn reset_failure_discards_the_tainted_connection() {
     ));
     assert_invalid_value_is_rejected(&pool).await;
 }
+
+#[tokio::test]
+async fn pool_reads_keep_oversized_id_context() {
+    use voom_core::{ArtifactHandleId, EvidenceId};
+
+    use crate::repo::media::artifacts::SqliteArtifactRepo;
+    use crate::repo::media::identity::{IdentityEvidenceTarget, SqliteIdentityRepo};
+
+    let pool = create_uninitialized_pool("sqlite::memory:").await.unwrap();
+    let identity = SqliteIdentityRepo::new(crate::StorePool::wrap(&pool));
+    let artifacts = SqliteArtifactRepo::new(pool.into());
+    let id = u64::MAX;
+    let target = IdentityEvidenceTarget::FileAsset;
+    let errors = [
+        (
+            identity
+                .get_identity_evidence(EvidenceId(id))
+                .await
+                .unwrap_err(),
+            "voom_store::repo::media::identity::evidence: id.0",
+        ),
+        (
+            identity
+                .list_identity_evidence_by_target(target, id)
+                .await
+                .unwrap_err(),
+            "voom_store::repo::media::identity::evidence: target_id",
+        ),
+        (
+            identity
+                .list_live_identity_evidence_by_target(target, id)
+                .await
+                .unwrap_err(),
+            "voom_store::repo::media::identity::evidence: target_id",
+        ),
+        (
+            artifacts
+                .get_handle(ArtifactHandleId(id))
+                .await
+                .unwrap_err(),
+            "voom_store::repo::media::artifacts::handles: id.0",
+        ),
+    ];
+    for (error, field) in errors {
+        assert!(matches!(error, VoomError::Database { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{field}: i64 conv from {id}")),
+            "{error}"
+        );
+    }
+}

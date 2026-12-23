@@ -2,7 +2,7 @@
 
 ## Problem and authority
 
-Issue #912 reports cancellation coverage failing when READY_EXIT exits before its readiness read wins a select. The accepted [subprocess design](2026-08-29-real-subprocess-crash-recovery-design.md#child-supervisor) already orders a bounded frame read before waiting and requires retained exactly-once status. The supervisor violates that contract by concurrently selecting the initial read and exit. The helper's 25 ms sleep hides that race.
+Issue #912 reports cancellation coverage failing when READY_EXIT exits before its readiness read wins a select. The accepted [subprocess design](https://github.com/randomparity/voom-v2/blob/2858a8254422aa21ca971123b890d0b5e96de106/docs/workflow/specs/2026-08-29-real-subprocess-crash-recovery-design.md#child-supervisor) already orders a bounded frame read before waiting and requires retained exactly-once status. The supervisor violates that contract by concurrently selecting the initial read and exit. The helper's 25 ms sleep hides that race.
 
 ## Scope and design
 

@@ -1,7 +1,7 @@
 //! Remote lease failure: failure-status mapping and lease-failure transitions.
 
-use sqlx::{Sqlite, Transaction};
 use voom_core::VoomError;
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 use voom_store::repo::media::artifact_access_plans::ArtifactAccessPlanStatus;
 
@@ -10,7 +10,6 @@ use crate::cases::commit_tx;
 use crate::cases::execution::remote_execution::{
     RemoteFailInput, RemoteFailOutcome, ReplayRoute, decode_replay, is_remote_replayable_error,
 };
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Fail a held remote lease and update its selected artifact plan.
@@ -24,7 +23,9 @@ impl ControlPlane {
     ) -> Result<RemoteFailOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = super::route_lease_fail(input.lease_id);
-        let mut tx = begin_read_then_write(&self.pool, "fail: remote_fail").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx("fail: remote_fail", input.node_id, &input.token)
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -38,7 +39,7 @@ impl ControlPlane {
             super::incarnation_replay_key(input.incarnation_id, &input.idempotency_key);
 
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(
                 &mut tx,
                 RemoteIdempotencyInput {
@@ -106,19 +107,19 @@ impl ControlPlane {
 
     async fn remote_fail_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteFailInput,
     ) -> Result<RemoteFailPrepared, VoomError> {
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases
+        self.leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         let plan = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .get_by_lease_in_tx(tx, input.lease_id)
             .await?
             .ok_or_else(|| {
@@ -135,14 +136,14 @@ impl ControlPlane {
 
     async fn remote_fail_mutation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteFailInput,
         route_key: &str,
         prepared: RemoteFailPrepared,
         now: time::OffsetDateTime,
     ) -> Result<RemoteFailOutcome, VoomError> {
         let marked = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .mark_status_in_tx(
                 tx,
                 prepared.plan_id,

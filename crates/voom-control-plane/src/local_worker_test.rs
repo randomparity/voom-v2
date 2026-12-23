@@ -1,7 +1,7 @@
 //! Unit coverage for the pure [`LocalWorkerKind`] mappings. The full
 //! register -> spawn -> record -> retire lifecycle (which needs the bundled
 //! worker binary built as a sibling) lives in
-//! `tests/local_worker_lifecycle.rs`.
+//! `tests/flows/local_worker_lifecycle.rs`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -76,14 +76,14 @@ async fn bundled_kinds_record_exact_operation_capabilities_and_grants() {
             "SELECT operation FROM worker_capabilities WHERE worker_id = ? ORDER BY id",
         )
         .bind(i64::try_from(worker.id.0).unwrap())
-        .fetch_all(&cp.pool)
+        .fetch_all(cp.pool_for_test())
         .await
         .unwrap();
         let (can_execute, max_parallel): (String, String) = sqlx::query_as(
             "SELECT can_execute, max_parallel FROM worker_grants WHERE worker_id = ?",
         )
         .bind(i64::try_from(worker.id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
         let can_execute: serde_json::Value = serde_json::from_str(&can_execute).unwrap();
@@ -244,6 +244,7 @@ fn vaapi_descriptor() -> VaapiVideoAcceleratorDescriptor {
         encoders: vec!["hevc_vaapi".to_owned()],
         decoders: vec!["h264".to_owned(), "hevc".to_owned(), "av1".to_owned()],
         max_sessions: 2,
+        encode_pixel_formats: vec!["nv12".to_owned()],
     }
 }
 
@@ -327,7 +328,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     .unwrap();
 
     let capabilities = cp
-        .workers
+        .workers()
         .operation_capability_history(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -356,7 +357,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     );
     for operation in ["transcode_audio", "extract_audio"] {
         let capabilities = cp
-            .workers
+            .workers()
             .operation_capability_history(&TicketOperation::new(operation).unwrap())
             .await
             .unwrap();
@@ -371,7 +372,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     let granted: String =
         sqlx::query_scalar("SELECT max_parallel FROM worker_grants WHERE worker_id = ?")
             .bind(i64::try_from(worker.id.0).unwrap())
-            .fetch_one(&cp.pool)
+            .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
     let granted: serde_json::Value = serde_json::from_str(&granted).unwrap();
@@ -380,7 +381,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
     assert_eq!(granted["extract_audio"], 1);
 
     let candidates = cp
-        .workers
+        .workers()
         .operation_candidates(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -423,7 +424,7 @@ async fn vaapi_capability_records_the_tagged_descriptor_token_and_capacity() {
     .unwrap();
 
     let capabilities = cp
-        .workers
+        .workers()
         .operation_capability_history(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -445,7 +446,7 @@ async fn vaapi_capability_records_the_tagged_descriptor_token_and_capacity() {
     );
 
     let candidates = cp
-        .workers
+        .workers()
         .operation_candidates(&TicketOperation::new("transcode_video").unwrap())
         .await
         .unwrap();
@@ -861,4 +862,35 @@ async fn invalid_local_media_profile_precedes_self_heal_and_registration() {
         String::from_utf8(output.stdout).unwrap(),
         "container\nnative\n"
     );
+}
+
+#[test]
+fn only_a_vanished_process_counts_as_exited() {
+    for (code, exited) in [
+        (libc::ENOENT, true),
+        (libc::ESRCH, true),
+        (libc::EACCES, false),
+        (libc::EIO, false),
+    ] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert_eq!(super::process_exited(&error), exited, "{error}");
+    }
+}
+
+/// This is the race a scan can lose: the process exits between open and read.
+#[cfg(target_os = "linux")]
+#[test]
+fn reading_an_exited_process_through_an_open_handle_counts_as_exited() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let error = std::io::Read::read_to_string(&mut stat, &mut String::new()).unwrap_err();
+
+    assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+    assert!(super::process_exited(&error));
 }

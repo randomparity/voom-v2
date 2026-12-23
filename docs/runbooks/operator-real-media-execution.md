@@ -3,7 +3,7 @@
 Run the real-media pipeline through an authenticated storage-owner node agent:
 scan a library, author a policy, and execute remux-to-MKV + transcode-to-HEVC.
 This is the operator procedure behind the Sprint 17 slice
-(`docs/superpowers/specs/2026-06-05-voom-sprint-17-slice-operator-execution-design.md`).
+(`docs/workflow/specs/2026-06-05-voom-sprint-17-slice-operator-execution-design.md`).
 
 ## Prerequisites
 
@@ -109,6 +109,11 @@ can resume them. Capacity saturation uses the shorter one-minute capacity wait.
 If the 15-minute device-recovery window expires, the job fails with the hardware
 token in the error while unrelated in-flight work is drained.
 
+These windows apply to workers the control plane dispatches to itself. Work that runs
+through a storage owner's node agent waits for that agent with no time limit. If its GPU
+has been removed for good, cancel the job. A transcode that no worker declared by the
+owner node could ever run fails with `NO_ELIGIBLE_WORKER` instead of waiting.
+
 To repeat the repository's real-device acceptance on every installed NVIDIA
 accelerator:
 
@@ -123,6 +128,25 @@ supported graphs on each UUID: software decode plus `hwupload_cuda`, and H.264
 CUVID decode plus `scale_cuda`, each ending in HEVC NVENC. AV1 NVENC is not part
 of this slice; the worker may advertise AV1 CUVID decode only when that exact
 device passes its startup probe.
+
+That script runs the worker directly. To check NVENC through a storage owner's node
+agent, including that the job is assigned the right GPU, run:
+
+```
+scripts/accept-nvidia-owner-node.sh \
+  GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee \
+  GPU-ffffffff-1111-2222-3333-444444444444
+```
+
+It transcodes generated media on each GPU with software and NVIDIA decode, and keeps its
+evidence directory.
+
+An NVIDIA worker still binds when a CUVID decode probe fails; it prints one line on
+stderr before `BOUND` and does not advertise that decoder:
+
+| Diagnostic | What to do |
+|---|---|
+| `NVIDIA decode probe on UUID ... did not prove <decoder>: <reason>` | That decoder was not proven on this device and driver, so sources in that codec will not be hardware-decoded; they still transcode with software decode. Read the quoted FFmpeg reason and check the driver version after a driver update. |
 
 #### AMD VAAPI HEVC encoding
 
@@ -147,14 +171,14 @@ ls -l /dev/dri/by-path/pci-0000:f4:00.0-render
 
 The declared session count is per physical device and must be in `1..=16`
 (default 1). Startup binds the node, probes an HEVC encode and one decode per
-candidate codec on that node, and runs the declared number of encodes on it
-before the worker becomes ready. Read that last step precisely: it spawns every
-session before reaping any and fails startup if any of them fails, but each probe
-encodes a single frame, so it does not *prove* that two sessions were ever open
-at the same instant. A device that cannot sustain the declared count can
-therefore still pass startup and degrade later under load — declare a count the
-device is known to support rather than treating readiness as a guarantee of it
-(`docs/debt/0002-vaapi-capacity-probe-does-not-prove-sessions-overlap.md`).
+candidate codec on that node, and then holds the declared number of real-time
+encode sessions open on it at once. Startup fails unless one observation shows
+every session has produced its first frame while all of them are still running,
+and the failure names the session that exited or never became live. VAAPI exposes
+no session enumeration, so a failure cannot be attributed to a cause: lower the
+declared count or retry when the device is known idle. The proof covers first
+frames, not sustained throughput, so a device can still degrade under later load.
+Real-hardware confirmation of this probe is a maintainer step on a VAAPI host.
 
 A VAAPI-bound worker advertises only VAAPI video work; it does not replace the
 unbound worker needed by software profiles, audio transcoding, and extraction.
@@ -193,14 +217,15 @@ encoder list. That is why the worker proves each codec with a real encode at
 startup and never caches the result across restarts: a host driver change can
 move capability with no voom configuration change.
 
-##### Main10 is proven by acceptance, not by the startup probe
+##### Main10 is probed at startup, and still accepted end-to-end
 
-The startup probe encodes 8-bit (`nv12`) only. The descriptor has nowhere to
-record "Main10 proven", so probing 10-bit could only be a hard startup
-requirement, which would refuse an otherwise usable 8-bit device. A worker that
-became ready therefore guarantees `hevc_vaapi` 8-bit on that device and **does
-not** guarantee Main10. Main10 is verified end-to-end by
-`scripts/accept-vaapi-video-acceleration.sh` (below); run it before relying on a
+After the 8-bit (`nv12`) probe, the worker also tries one 10-bit (`p010`,
+Main10) encode. If it succeeds the descriptor records `p010` in
+`encode_pixel_formats` (ADR 0158). If it fails the device stays usable for 8-bit
+and the worker prints `VAAPI encode probe on PCI address ... did not prove p010`
+on stderr; that is not a startup failure. Scheduler exclusion of a `p010`
+profile from a device that did not prove it is not in place yet, so run
+`scripts/accept-vaapi-video-acceleration.sh` (below) before relying on a
 `p010` profile on a host whose driver build you have not previously exercised.
 
 ##### A VAAPI profile cannot downscale
@@ -290,6 +315,9 @@ start precisely because a driver swap moves capability with no VOOM configuratio
 change, and a codec that stops proving otherwise shows up only as candidates
 disappearing.
 
+VideoToolbox and NVIDIA workers print the same line through the same reporter, naming
+their own device identity (see the NVIDIA and VideoToolbox sections).
+
 ##### Real-device acceptance
 
 ```
@@ -349,6 +377,13 @@ incompatible FFmpeg/FFprobe binary, a failed encoder/decoder/format pipeline,
 an unprovable declared capacity, a supervisor/worker resource mismatch, or an
 existing claim whose prior owner cannot be proven absent. Each fails before
 readiness.
+
+One VideoToolbox startup diagnostic is **not** a failure: the worker still binds and
+prints this line on stderr before `BOUND`.
+
+| Diagnostic | What to do |
+|---|---|
+| `VideoToolbox decode probe on resource ... did not prove <codec>: <reason>` | That codec path was not proven on this macOS build, so it is not advertised and sources in it will not be hardware-decoded. Read the quoted FFmpeg reason and re-check after a macOS update. |
 
 The owner agent starts scan, hash, probe, transform and verification workers as
 out-of-process children. Wait for its ready workers and effectively available roots
@@ -433,7 +468,7 @@ re-run, either `voom policy list` to find the existing document id and
 The two-phase policy above is the minimal example. A set of committed samples in
 `crates/voom-control-plane/tests/fixtures/policies/` exercises the full V1(+V1.1)
 vocabulary; each has a planner-oracle test in
-`crates/voom-control-plane/tests/sample_policies_plan.rs` pinning what it plans:
+`crates/voom-control-plane/tests/policy/sample_policies_plan.rs` pinning what it plans:
 
 | Sample | What it does |
 |--------|--------------|
@@ -469,6 +504,18 @@ library (ADR 0021):
   filters`) — surfaced as a `terminal_failure` issue for that file while the rest
   of the library proceeds. voom never emits an audio-less artifact.
 
+**A file that ends early fails per file.** If a source is shorter than its own container
+says, for example after an interrupted copy, the first media step or `verify artifact`
+fails that file with `MALFORMED_MEDIA` and this reason:
+
+```text
+media ends early: the Matroska container declares 4996863467 bytes but the file has 2106824423
+```
+
+Nothing is delivered for that file, and retrying it cannot help. Replace the source with a
+complete copy and scan again. MPEG-TS files record no total length, so a cut one is not
+detected. Neither is an AVI over 1 GiB or a fragmented MP4 cut exactly between two chunks.
+
 Ordinary `transcode audio to eac3` preserves source channels and metadata. Planning blocks
 selected unsupported layouts, including 7.1/8 and 6.0/6, because FFmpeg would otherwise reduce
 their channel counts. Missing channel/layout facts also block an encode; refresh the media
@@ -488,6 +535,9 @@ This adds a non-default six-channel EAC3 companion and retains the original mult
 track. It does not make a later unconditional EAC3 transcode of that original valid; keep
 selection and final-policy requirements explicit. ADR [0130](../adr/0130-eac3-preserved-audio-contract.md)
 records the preservation rule.
+
+A file with no audio stream matching the `from` filter is skipped by this step and continues
+to later phases.
 
 ### 5. Build an input set for the activated root
 
@@ -516,9 +566,29 @@ voom compliance execute \
   --policy-version-id <version_id> \
   --input-set-id <input_set_id> \
   --max-in-flight-files 4 \
-  --staging-root /path/to/staging \
   --output-dir /path/to/output
 ```
+
+There is no staging option here. Each library root's saved staging root decides
+where its results are staged. The bootstrap helper sets it; to change it:
+
+```
+voom library root update --root-id <root_id> \
+  --staging-root <staging_root_id> --output-root <output_root_id>
+```
+
+The staging root needs its own default output root too, and `--output-dir` must be
+inside it. Delivery reads that default from the root the staged file is on:
+
+```
+voom library root update --root-id <staging_root_id> --output-root <output_root_id>
+```
+
+Without `--output-dir`, all results stay in staging, including intermediates. The
+command logs a warning on stderr for the final result of each file that finished
+without a blocked or failed phase; the JSON result does not list them. Results of
+blocked or failed files stay in staging with or without `--output-dir`, and are not
+logged.
 
 ## Output, re-runs, and partial failure
 
@@ -526,7 +596,7 @@ voom compliance execute \
   through its phases independently. Its terminal chain tip is promoted as soon
   as that file finishes, then superseded intermediates are removed from staging
   before the slot is refilled.
-- **The file window bounds staging residency.** `--max-in-flight-files` defaults
+- **With `--output-dir`, the file window bounds staging residency.** `--max-in-flight-files` defaults
   to 4. Worker capacity still controls operation concurrency; this option limits
   how many file pipelines may retain staged artifacts at once.
 - **Add-only.** Promotion never overwrites. Source files are never modified. If a
@@ -536,7 +606,7 @@ voom compliance execute \
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, staging/output roots, and safety/backup options.
+  version, input set, file window, output directory, and safety/backup options.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
@@ -556,9 +626,9 @@ voom compliance execute \
   outcome and produced IDs to confirm what committed.
 - **Empty / all-non-video scan:** the input set is empty and `execute` is a no-op
   reporting zero planned / zero committed.
-- **Scale:** size staging for intermediate and terminal artifacts across at most
+- **Scale:** with `--output-dir`, size staging for intermediate and terminal artifacts across at most
   `--max-in-flight-files` active pipelines, plus temporary worker output.
-  Transcodes are long-running.
+  Without it, size staging for every result of the run. Transcodes are long-running.
 
 For example, resume the latest stopped attempt with its original settings:
 
@@ -568,7 +638,6 @@ voom compliance execute \
   --input-set-id <input_set_id> \
   --resume-job-id <prior_job_id> \
   --max-in-flight-files 4 \
-  --staging-root <original_staging_root> \
   --output-dir <original_output_root>
 ```
 
@@ -585,7 +654,7 @@ read-only while the run is in flight — reads never block the running writer.
 - **Live signals (while `execute` is running):**
   - `voom worker list` — the workers currently registered and leased for the run.
     This concurrent read against the live database is exercised by the operator
-    execution e2e test (`crates/voom-cli/tests/operator_execution_e2e.rs`), which
+    execution e2e test (`crates/voom-cli/tests/e2e/operator_execution_e2e.rs`), which
     runs `worker list` against the same database while `compliance execute` runs.
   - The run's tickets and append-only events reflect in-flight per-file progress
     as work is leased and completed.
@@ -598,11 +667,13 @@ read-only while the run is in flight — reads never block the running writer.
   "progress": { "total": 12, "completed": 9, "failed": 1, "skipped": 2, "remaining": 0 }
   ```
 
-  counted per file by its latest phase outcome: `completed` = committed,
-  `failed` = blocked, `skipped` = no work needed / deferred (a distinct bucket,
-  not outstanding work), and `remaining` = files not yet in a terminal bucket
-  (`0` for a fully-recorded successful run). The same `progress` object is in the
-  `execute` command's own output.
+  `total` is every input file. A file that finished the whole policy counts as
+  `completed` or, when its last phase had nothing to do, `skipped`. A file whose
+  latest phase was blocked counts as `failed`. `remaining` is every other file: not
+  started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  When a failure stops the whole run (the default), the file that failed also
+  counts as `remaining`: it did not finish, and a resumed run tries it again.
+  The same `progress` object is in the `execute` command's own output.
 
   This is a **recorded-run breakdown, not a live ticker**: the workflow summary
   and per-file-phase rows are written once, when the run finalizes (or when a
@@ -635,6 +706,26 @@ Cancellation does not preempt work that already has a held lease, and there is
 no scheduler-lease force-release or worker-abort CLI. A held operation may
 finish after the parent job is cancelled. Stop the owning node agent separately when the worker process itself must stop; do not treat
 the cancellation envelope as proof that it stopped.
+
+### Work left behind by a failed run
+
+When a run stops on a fatal error, its job becomes `failed` and the same rules
+apply as after a cancellation:
+
+- **Pending and ready tickets stay in the database.** They record what was
+  planned. A pending ticket may still become ready when running work it depends
+  on finishes, but none of them can start: a ticket whose job is no longer open
+  cannot acquire a lease. No cleanup is needed.
+- **Work that is already running may finish.** An encode can keep a machine busy
+  for a while after its run has failed. To stop it, stop the owning node agent.
+
+A resume opens a new job with its own tickets. The failed job's leftover tickets
+stay under that job.
+
+A run that was interrupted or crashed may leave its job `open` instead, and its
+ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`.
+If the job is still open and nothing is running it, cancel it with
+`voom job cancel --job-id <JOB_ID> --reason <REASON>`.
 
 ## Output layout
 
@@ -715,7 +806,7 @@ and with nothing else interleaved (all logs go to stderr):
 
 A consumer can therefore read stdout as: one readiness line, then exactly one
 terminating envelope. This contract is enforced end-to-end by
-`crates/voom-cli/tests/run_local_stdout_contract.rs` and specified in
+`crates/voom-cli/tests/e2e/run_local_stdout_contract.rs` and specified in
 `docs/specs/run-local-stdout-contract.md`.
 
 For opt-in PCM16/24 in Matroska, build and configure the paired

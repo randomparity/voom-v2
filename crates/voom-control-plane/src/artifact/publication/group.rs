@@ -2,11 +2,11 @@
 //! applied receipt has passed the final transaction's guards.
 
 use serde_json::json;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::VoomError;
 use voom_events::payload::{ArtifactCommitCompletedPayload, AssetBundleMemberAddedPayload};
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::media::artifact_commit_intents::ArtifactCommitIntent;
 use voom_store::repo::media::artifacts::{ArtifactCommitRecord, NewSidecarArtifactCommit};
 use voom_store::repo::media::audio_extract_operations::{
@@ -14,7 +14,7 @@ use voom_store::repo::media::audio_extract_operations::{
     SqliteAudioExtractOperationRepo,
 };
 use voom_store::repo::media::bundles::{BundleMemberRole, NewBundleMember};
-use voom_store::repo::media::identity::{FileLocationRepo, NewMediaSnapshot};
+use voom_store::repo::media::identity::NewMediaSnapshot;
 use voom_worker_protocol::{CommitGroupCompleteOutcome, CommitGroupResult, OwnerProbeEvidence};
 
 use crate::ControlPlane;
@@ -22,7 +22,7 @@ use crate::cases::append_event;
 
 pub(crate) async fn finish_extraction_group_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioExtractOperationRecord,
     claim: &NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
@@ -53,7 +53,7 @@ pub(crate) async fn finish_extraction_group_in_tx(
             bind_member_lineage_in_tx(cp, tx, operation, output, &committed, snapshot.id, now)
                 .await?;
         append_event(
-            &cp.events,
+            &cp.events(),
             tx,
             SubjectType::ArtifactHandle,
             Some(intent.artifact_handle_id.0),
@@ -68,7 +68,7 @@ pub(crate) async fn finish_extraction_group_in_tx(
             }),
         )
         .await?;
-        cp.artifact_commit_intents
+        cp.artifact_commit_intents()
             .mark_completed_in_tx(tx, intent.id, now)
             .await?;
         results.push(CommitGroupResult {
@@ -122,7 +122,7 @@ type MemberEvidence = (
 
 async fn read_member_evidence_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioExtractOperationRecord,
     claim: &NewAudioExtractClaim,
     members: &[(ArtifactCommitIntent, ArtifactCommitRecord)],
@@ -138,7 +138,7 @@ async fn read_member_evidence_in_tx(
             ));
         }
         let verification = cp
-            .artifacts
+            .artifacts()
             .get_verification_in_tx(tx, record.verification_id)
             .await?
             .ok_or_else(|| VoomError::database("group verification missing".to_owned()))?;
@@ -162,7 +162,7 @@ async fn read_member_evidence_in_tx(
 
 async fn create_member_catalog_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
     record: &ArtifactCommitRecord,
     probe: &OwnerProbeEvidence,
@@ -180,7 +180,7 @@ async fn create_member_catalog_in_tx(
         &intent.target_provider_relative_locator,
     )?;
     let committed = cp
-        .artifacts
+        .artifacts()
         .record_verified_sidecar_commit_rows_in_tx(
             tx,
             NewSidecarArtifactCommit {
@@ -195,10 +195,10 @@ async fn create_member_catalog_in_tx(
             },
         )
         .await?;
-    cp.artifacts
+    cp.artifacts()
         .retire_location_in_tx(tx, verification.artifact_location_id, now)
         .await?;
-    cp.identity
+    cp.identity()
         .retire_file_location_in_tx(
             tx,
             intent.staging_location_id,
@@ -242,7 +242,7 @@ fn completion_result(
 
 async fn bind_member_lineage_in_tx(
     cp: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     operation: &AudioExtractOperationRecord,
     output: &voom_store::repo::media::audio_extract_operations::AudioExtractOperationOutput,
     committed: &voom_store::repo::media::artifacts::SidecarArtifactCommit,
@@ -259,7 +259,7 @@ async fn bind_member_lineage_in_tx(
         }
     };
     let member = cp
-        .bundles
+        .bundles()
         .add_member_in_tx(
             tx,
             NewBundleMember {
@@ -270,7 +270,7 @@ async fn bind_member_lineage_in_tx(
         )
         .await?;
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::AssetBundle,
         Some(member.bundle_id.0),

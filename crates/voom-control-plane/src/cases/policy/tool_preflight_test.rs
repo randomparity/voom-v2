@@ -129,6 +129,7 @@ async fn a_declared_remote_worker_is_not_ready_until_child_startup_is_persisted(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: registered.token.clone(),
             idempotency_key: "activate-starting-media-node".to_owned(),
@@ -294,6 +295,7 @@ async fn activation_descriptors_satisfy_owner_preflight_for_every_video_backend(
                 encoders: vec!["hevc_vaapi".to_owned()],
                 decoders: vec!["hevc".to_owned()],
                 max_sessions: 2,
+                encode_pixel_formats: vec!["nv12".to_owned()],
             }),
             vaapi_policy(" decode: vaapi"),
         ),
@@ -1223,6 +1225,129 @@ async fn a_vaapi_transcode_requires_a_proven_hevc_vaapi_descriptor() {
         .unwrap();
 }
 
+/// A legacy declaration proves only 8-bit; 10-bit proof must belong to the live owner.
+#[tokio::test]
+async fn vaapi_ten_bit_preflight_requires_owner_encode_format_proof() {
+    let (cp, _tmp) = cp().await;
+    let owner = activate_owner_node(
+        &cp,
+        "vaapi-format-owner",
+        &[("ffmpeg", &[OperationKind::TranscodeVideo])],
+    )
+    .await;
+    let file_version_id = owned_root_with_file(&cp, owner.node_id).await;
+    let mut legacy = vaapi_accelerator_extra(&["hevc_vaapi"], &["hevc"]);
+    cp.record_capability(NewCapability {
+        worker_id: owner.workers[0].worker_id,
+        operation: TicketOperation::from(OperationKind::TranscodeVideo),
+        codecs: Vec::new(),
+        hardware: vec!["vaapi:pci-0000:f4:00.0".to_owned()],
+        artifact_access: vec![ArtifactAccessMode::SharedMount.as_str().to_owned()],
+        extra: legacy.clone(),
+    })
+    .await
+    .unwrap();
+    for settings in ["", " pixel_format: nv12 codec_profile: main"] {
+        cp.preflight_policy_tools(&mut vaapi_policy(settings), &one_target(file_version_id))
+            .await
+            .unwrap();
+    }
+    let ten_bit = " pixel_format: p010 codec_profile: main10";
+    let mut ten_bit_policy = vaapi_policy(ten_bit);
+    crate::cases::policy::plans::resolve_profiles_in_policy(&cp, &mut ten_bit_policy)
+        .await
+        .unwrap();
+    let error = cp
+        .preflight_policy_tools(&mut ten_bit_policy, &one_target(file_version_id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "POLICY_EXECUTION_ERROR");
+    assert!(error.to_string().contains("VAAPI-bound"), "{error}");
+    assert!(error.to_string().contains("p010"), "{error}");
+    let mut mixed = ten_bit_policy.clone();
+    mixed.phases.extend(vaapi_policy("").phases);
+    assert!(
+        cp.preflight_policy_tools(&mut mixed, &one_target(file_version_id))
+            .await
+            .is_err()
+    );
+
+    legacy["accelerator"]["encode_pixel_formats"] = json!(["nv12", "p010"]);
+    // A proven candidate outside the owner's live set must not clear the finding.
+    let _other = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-other-proven-vaapi",
+        &TicketOperation::from(OperationKind::TranscodeVideo),
+        vec!["vaapi:pci-0000:f4:00.0".to_owned()],
+        legacy.clone(),
+        2,
+    )
+    .await;
+    assert!(
+        cp.preflight_policy_tools(&mut ten_bit_policy, &one_target(file_version_id))
+            .await
+            .is_err()
+    );
+    let proven_file = activate_accelerated_owner_with_file(
+        &cp,
+        "vaapi-proven-owner",
+        serde_json::from_value(legacy["accelerator"].clone()).unwrap(),
+    )
+    .await;
+    for mut policy in [ten_bit_policy, mixed] {
+        cp.preflight_policy_tools(&mut policy, &one_target(proven_file))
+            .await
+            .unwrap();
+    }
+}
+
+/// Separate profiles may use different devices, but one profile's proof cannot be split.
+#[tokio::test]
+async fn vaapi_preflight_keeps_decode_and_encode_format_proof_paired() {
+    let (cp, _tmp) = cp().await;
+    let operation = TicketOperation::from(OperationKind::TranscodeVideo);
+    let eight_bit = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-vaapi-eight-bit",
+        &operation,
+        vec!["vaapi:pci-0000:f4:00.0".to_owned()],
+        vaapi_accelerator_extra(&["hevc_vaapi"], &["hevc"]),
+        2,
+    )
+    .await;
+    let mut extra = vaapi_accelerator_extra(&["hevc_vaapi"], &[]);
+    extra["accelerator"]["pci_address"] = json!("0000:f5:00.0");
+    extra["accelerator"]["encode_pixel_formats"] = json!(["nv12", "p010"]);
+    let ten_bit = register_transcode_worker(
+        &cp,
+        "local-ffmpeg-vaapi-ten-bit",
+        &operation,
+        vec!["vaapi:pci-0000:f5:00.0".to_owned()],
+        extra,
+        2,
+    )
+    .await;
+    let workers = [&eight_bit, &ten_bit];
+    let mut mixed = vaapi_policy(" decode: vaapi");
+    mixed
+        .phases
+        .extend(vaapi_policy(" pixel_format: p010 codec_profile: main10").phases);
+    preflight_video_hardware_for_test(&cp, &mixed, &workers)
+        .await
+        .unwrap();
+    mixed.phases.reverse();
+    preflight_video_hardware_for_test(&cp, &mixed, &workers)
+        .await
+        .unwrap();
+
+    let combined = vaapi_policy(" pixel_format: p010 codec_profile: main10 decode: vaapi");
+    let error = preflight_video_hardware_for_test(&cp, &combined, &workers)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("p010"), "{error}");
+    assert!(error.to_string().contains("VAAPI decoder"), "{error}");
+}
+
 /// A `vaapi`-decode profile needs the device to have probed a decoder as well as the
 /// encoder. Exact source-codec compatibility stays per-file; preflight only refuses a
 /// device that proved no decoder at all.
@@ -1546,6 +1671,7 @@ async fn activate_owner_node(
     let outcome = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: token.clone(),
             idempotency_key: format!("activate-{slug}-{call}"),
@@ -1593,6 +1719,7 @@ async fn activate_accelerated_owner_with_file(
     let activation = cp
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: token.clone(),
             idempotency_key: format!("activate-{slug}-{call}"),
@@ -1769,4 +1896,102 @@ fn policy_requiring(tools: &[&str]) -> CompiledPolicy {
     ))
     .unwrap()
     .policy
+}
+
+#[tokio::test]
+async fn unavailable_targets_are_reported_in_target_order_before_tool_observation() {
+    let (cp, _tmp) = cp().await;
+    let owner = activate_owner_node(
+        &cp,
+        "ordered-owner",
+        &[("scanner", &[OperationKind::ScanLibrary])],
+    )
+    .await;
+    let owned = owned_root_with_file(&cp, owner.node_id).await;
+    let target = |ordinal, file_version_id| PolicyToolTarget {
+        ordinal,
+        file_version_id,
+    };
+
+    let error = cp
+        .preflight_policy_tools(
+            &mut policy_requiring(&["ffmpeg"]),
+            &[
+                target(7, FileVersionId(424_242)),
+                target(5, owned),
+                target(3, FileVersionId(424_243)),
+            ],
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "POLICY_EXECUTION_ERROR");
+    let message = error.to_string();
+    let seven = message.find("target 7").unwrap();
+    let three = message.find("target 3").unwrap();
+    let tools = message.find("ffmpeg on node \"ordered-owner\"").unwrap();
+    assert!(seven < three && three < tools, "{message}");
+    assert!(!message.contains("target 5"), "{message}");
+}
+
+/// Owner resolution costs the same number of statements for 2 targets as for 8
+/// (#1037).
+#[tokio::test]
+async fn target_owner_resolution_does_not_grow_with_target_count() {
+    let mut counts = Vec::new();
+    for targets in [2_usize, 8] {
+        let (cp, _tmp, gate) = crate::query_counter::cp_with_statement_events().await;
+        let owner = activate_owner_node(
+            &cp,
+            "counted-owner",
+            &[("scanner", &[OperationKind::ScanLibrary])],
+        )
+        .await;
+        let mut stored = Vec::new();
+        for ordinal in 0..targets {
+            stored.push(PolicyToolTarget {
+                ordinal: u32::try_from(ordinal).unwrap(),
+                file_version_id: owned_root_with_file(&cp, owner.node_id).await,
+            });
+        }
+        let (owners, count) =
+            crate::query_counter::count_statements(&gate, cp.resolve_target_owners(&stored)).await;
+        let owners = owners.unwrap();
+        assert!(
+            owners
+                .iter()
+                .all(|o| matches!(o, super::TargetOwner::Owned(id) if *id == owner.node_id))
+        );
+        assert_eq!(owners.len(), targets);
+        counts.push(count);
+    }
+    assert_eq!(counts[0], counts[1]);
+    assert_eq!(counts[0], 2, "one location read and one root resolution");
+}
+
+#[tokio::test]
+async fn targets_sharing_one_file_version_resolve_to_the_same_owner() {
+    let (cp, _tmp) = cp().await;
+    let owner = activate_owner_node(
+        &cp,
+        "shared-version-owner",
+        &[("scanner", &[OperationKind::ScanLibrary])],
+    )
+    .await;
+    let file = owned_root_with_file(&cp, owner.node_id).await;
+    let targets: Vec<_> = (0..2)
+        .map(|ordinal| PolicyToolTarget {
+            ordinal,
+            file_version_id: file,
+        })
+        .collect();
+
+    let owners = cp.resolve_target_owners(&targets).await.unwrap();
+
+    assert!(
+        owners
+            .iter()
+            .all(|o| matches!(o, super::TargetOwner::Owned(id) if *id == owner.node_id))
+    );
+    assert_eq!(owners.len(), 2);
 }

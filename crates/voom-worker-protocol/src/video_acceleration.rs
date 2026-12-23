@@ -34,6 +34,11 @@ pub const VAAPI_PREFLIGHT_COORDINATION_SECONDS: u64 = 30;
 pub const VAAPI_PREFLIGHT_BUDGET: Duration =
     Duration::from_secs(VAAPI_READINESS_DEADLINE.as_secs() + VAAPI_PREFLIGHT_COORDINATION_SECONDS);
 
+/// VAAPI surface format of an 8-bit encode; the legacy, always-probed baseline (ADR 0158).
+pub const VAAPI_PIXEL_FORMAT_8BIT: &str = "nv12";
+/// VAAPI surface format of a 10-bit (Main10) encode (ADR 0158).
+pub const VAAPI_PIXEL_FORMAT_10BIT: &str = "p010";
+
 /// Maximum UTF-8 byte length of one public accelerator descriptor string.
 pub const MAX_ACCELERATOR_DESCRIPTOR_STRING_BYTES: usize = 256;
 /// Maximum entries in any one accelerator descriptor collection.
@@ -59,7 +64,9 @@ pub struct NvidiaVideoAcceleratorDescriptor {
 /// Identity is the PCI address, never a render-node path or ordinal: node
 /// numbers are assigned by enumeration order and can renumber, while the
 /// address behind them cannot (ADR 0052 §2). `encoders` and `decoders` list only
-/// codecs proven by a probe on the bound device.
+/// codecs proven by a probe on the bound device. `encode_pixel_formats` lists the
+/// surface formats the encoder proved; it is omitted from the wire when it equals the
+/// legacy 8-bit-only meaning so older readers still parse such rows (ADR 0158).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaapiVideoAcceleratorDescriptor {
@@ -69,6 +76,19 @@ pub struct VaapiVideoAcceleratorDescriptor {
     pub encoders: Vec<String>,
     pub decoders: Vec<String>,
     pub max_sessions: u32,
+    #[serde(
+        default = "legacy_vaapi_encode_pixel_formats",
+        skip_serializing_if = "is_legacy_vaapi_encode_pixel_formats"
+    )]
+    pub encode_pixel_formats: Vec<String>,
+}
+
+fn legacy_vaapi_encode_pixel_formats() -> Vec<String> {
+    vec![VAAPI_PIXEL_FORMAT_8BIT.to_owned()]
+}
+
+fn is_legacy_vaapi_encode_pixel_formats(formats: &[String]) -> bool {
+    formats == [VAAPI_PIXEL_FORMAT_8BIT]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +222,17 @@ fn validate_vaapi_descriptor(vaapi: &VaapiVideoAcceleratorDescriptor) -> Result<
     }
     validate_string_collection("VAAPI encoders", &vaapi.encoders)?;
     validate_string_collection("VAAPI decoders", &vaapi.decoders)?;
+    validate_string_collection("VAAPI encode_pixel_formats", &vaapi.encode_pixel_formats)?;
+    if !vaapi
+        .encode_pixel_formats
+        .iter()
+        .any(|format| format == VAAPI_PIXEL_FORMAT_8BIT)
+    {
+        return Err(format!(
+            "VAAPI encode_pixel_formats must include `{VAAPI_PIXEL_FORMAT_8BIT}`, which startup \
+             always proves"
+        ));
+    }
     if !is_pci_address(&vaapi.pci_address) {
         return Err(
             "VAAPI pci_address must be lowercase `dddd:bb:dd.f`, not a render-node path or ordinal"
@@ -368,6 +399,9 @@ pub struct VaapiVideoHardwareRequirement {
     pub encoder: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder: Option<String>,
+    /// Encode surface format the profile needs; absent means the 8-bit baseline (ADR 0158).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_pixel_format: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +447,7 @@ impl VideoHardwareRequirement {
         Self::Vaapi(VaapiVideoHardwareRequirement {
             encoder: encoder.into(),
             decoder,
+            encode_pixel_format: None,
         })
     }
 

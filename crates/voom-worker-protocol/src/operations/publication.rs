@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use voom_core::ids::{ArtifactCommitIntentId, ArtifactCommitRecordId};
-use voom_core::{FileLocationId, FileVersionId, LeaseId, ProviderRelativeLocator, WorkerId};
+use voom_core::{
+    AudioExtractOperationId, FileLocationId, FileVersionId, LeaseId, ProviderRelativeLocator,
+    WorkerId,
+};
 
 use super::probe_file::{ObservedFileFacts, ProbeFileResult};
 
@@ -50,7 +53,7 @@ pub struct OwnerObservedOutput {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitGroupIdentity {
-    pub operation_id: u64,
+    pub operation_id: AudioExtractOperationId,
     pub generation: u32,
     pub claim_lease_id: LeaseId,
     pub claim_token: String,
@@ -114,7 +117,7 @@ pub struct CommitGroupResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitGroupCompleteOutcome {
-    pub operation_id: u64,
+    pub operation_id: AudioExtractOperationId,
     pub results: Vec<CommitGroupResult>,
 }
 

@@ -276,7 +276,7 @@ pub(super) fn plan_synthesize(
     ) {
         AudioPlanShape::NoOp => (
             NodeStatus::NoOp,
-            "synthesize audio adds a companion track and produced no change".to_owned(),
+            "no audio stream matches the synthesize source selector".to_owned(),
             None,
             None,
         ),
@@ -328,7 +328,7 @@ fn with_untagged_language_warning(
     plan.with_diagnostic(
         PlanningDiagnostic::warning(
             PlanningDiagnosticCode::UntaggedTrackLanguageDefaulted,
-            "an untagged audio track was matched as language und by this filter",
+            "an untagged audio track was evaluated as language und by this filter",
         )
         .with_phase(phase_name)
         .with_operation_kind(operation_kind.as_str())

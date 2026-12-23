@@ -9,8 +9,8 @@ use crate::error::ErrorCode;
 use crate::issue::{IssuePriority, IssueSeverity};
 
 /// Failure categories defined by the architectural spec's Failure
-/// taxonomy: ten retriable, six non-retriable, five operator-required
-/// (twenty-three in total, plus the two supervisor-introduced classes
+/// taxonomy: ten retriable, seven non-retriable, five operator-required
+/// (twenty-four in total, plus the two supervisor-introduced classes
 /// noted below). The retriability partition is enforced by
 /// `retry_class` below; any new variant requires extending all five
 /// methods or the compiler flags the missing arm.
@@ -42,6 +42,9 @@ pub enum FailureClass {
     // from `MalformedWorkerResult`, which means the worker's *own
     // result* was malformed, not the source. (#248.)
     MalformedMedia,
+    // A stored ticket payload the control plane cannot decode, so the
+    // ticket can never lease. Retrying the same row cannot succeed. (#956.)
+    MalformedTicketPayload,
     // Operator-required — execution cannot proceed until an operator
     // takes some action (re-evaluate evidence, resolve a closure,
     // approve a privileged step, etc.).
@@ -87,6 +90,7 @@ impl FailureClass {
         Self::MalformedWorkerResult,
         Self::UserCancellation,
         Self::MalformedMedia,
+        Self::MalformedTicketPayload,
         Self::StaleIdentityEvidence,
         Self::ClosureResolutionIncomplete,
         Self::BlockedByActiveUseLease,
@@ -116,6 +120,7 @@ impl FailureClass {
             Self::MalformedWorkerResult => "malformed_worker_result",
             Self::UserCancellation => "user_cancellation",
             Self::MalformedMedia => "malformed_media",
+            Self::MalformedTicketPayload => "malformed_ticket_payload",
             Self::StaleIdentityEvidence => "stale_identity_evidence",
             Self::ClosureResolutionIncomplete => "closure_resolution_incomplete",
             Self::BlockedByActiveUseLease => "blocked_by_active_use_lease",
@@ -157,7 +162,8 @@ impl FailureClass {
             | Self::MissingCapability
             | Self::MalformedWorkerResult
             | Self::UserCancellation
-            | Self::MalformedMedia => FailureRetryClass::NonRetriable,
+            | Self::MalformedMedia
+            | Self::MalformedTicketPayload => FailureRetryClass::NonRetriable,
             Self::StaleIdentityEvidence
             | Self::ClosureResolutionIncomplete
             | Self::BlockedByActiveUseLease
@@ -229,6 +235,7 @@ impl FailureClass {
             Self::MalformedWorkerResult => ErrorCode::MalformedWorkerResult,
             Self::UserCancellation => ErrorCode::UserCancellation,
             Self::MalformedMedia => ErrorCode::MalformedMedia,
+            Self::MalformedTicketPayload => ErrorCode::MalformedTicketPayload,
             // Operator-required classes each carry their own ErrorCode.
             // Names diverge where the FailureClass predates the code:
             // `BlockedByActiveUseLease` maps to `ErrorCode::BlockedByUseLease`.
@@ -260,6 +267,7 @@ impl FailureClass {
             ErrorCode::MalformedWorkerResult => Some(Self::MalformedWorkerResult),
             ErrorCode::UserCancellation => Some(Self::UserCancellation),
             ErrorCode::MalformedMedia => Some(Self::MalformedMedia),
+            ErrorCode::MalformedTicketPayload => Some(Self::MalformedTicketPayload),
             ErrorCode::StaleIdentityEvidence => Some(Self::StaleIdentityEvidence),
             ErrorCode::ClosureResolutionIncomplete => Some(Self::ClosureResolutionIncomplete),
             ErrorCode::BlockedByUseLease => Some(Self::BlockedByActiveUseLease),

@@ -1,14 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use voom_core::{FileVersionId, MediaSnapshotId, PolicyInputSetId, StorageRootId, VoomError};
 use voom_policy::{
     MediaSnapshotInput, PolicyInputSetDraft, PolicyInputSourceKind, TargetRef,
     ValidatedPolicyInputSetDraft,
 };
+use voom_store::StoreTx;
 use voom_store::repo::{
-    media::identity::{
-        FileLocationAddress, FileLocationRepo, FileVersionRepo, MediaSnapshotFileVersionQuery,
-        MediaSnapshotRepo,
-    },
+    media::identity::{FileLocationAddress, FileVersion, MediaSnapshotFileVersionQuery},
     policy::policy_inputs::{PolicyInputSet, PolicyInputSetSummary},
 };
 
@@ -99,14 +97,14 @@ impl ControlPlane {
         let mut tx =
             begin_read_then_write(&self.pool, "policy_inputs: persist_policy_input_set").await?;
         let snapshot_versions: HashMap<MediaSnapshotId, FileVersionId> = self
-            .identity
+            .identity()
             .get_media_snapshot_file_versions_in_tx(&mut tx, &query)
             .await?
             .into_iter()
             .collect();
         validate_snapshot_links(input.as_draft(), &snapshot_versions)?;
         let out = self
-            .policy_inputs
+            .policy_inputs()
             .create_input_set_in_tx(&mut tx, input)
             .await?;
         commit_tx(tx).await?;
@@ -143,7 +141,7 @@ impl ControlPlane {
         )
         .await?;
         let file_version = self
-            .identity
+            .identity()
             .get_file_version_in_tx(&mut tx, input.file_version_id)
             .await?
             .ok_or_else(|| {
@@ -156,7 +154,7 @@ impl ControlPlane {
             )));
         }
         let snapshot = self
-            .identity
+            .identity()
             .get_media_snapshot_in_tx(&mut tx, input.media_snapshot_id)
             .await?
             .ok_or_else(|| {
@@ -217,7 +215,7 @@ impl ControlPlane {
         let draft = ValidatedPolicyInputSetDraft::new(draft)
             .map_err(|error| VoomError::PolicyValidationError(error.message()))?;
         let created = self
-            .policy_inputs
+            .policy_inputs()
             .create_input_set_in_tx(&mut tx, draft)
             .await?;
         commit_tx(tx).await?;
@@ -245,33 +243,20 @@ impl ControlPlane {
         &self,
         input: WholeScanInput,
     ) -> Result<WholeScanInputResult, VoomError> {
-        let versions = self.identity.list_live_file_versions().await?;
+        let versions = self.identity().list_live_file_versions().await?;
+        let roots = self.live_roots_by_version(&versions).await?;
         let mut root_availability = HashMap::new();
-        let mut media_snapshots: Vec<MediaSnapshotInput> = Vec::new();
-        let mut included_count: u32 = 0;
-        let mut skipped_count: u32 = 0;
-        for version in versions {
-            if !self
-                .file_version_has_available_root(version.id, &mut root_availability)
+        let mut eligible = HashSet::new();
+        for version in &versions {
+            if self
+                .any_root_available(version.id, &roots[&version.id], &mut root_availability)
                 .await?
             {
-                skipped_count += 1;
-                continue;
+                eligible.insert(version.id);
             }
-            let latest = self
-                .identity
-                .list_media_snapshots_by_version(version.id)
-                .await?
-                .into_iter()
-                .next_back();
-            let Some(snapshot) = latest.filter(|s| snapshot_has_video_stream(&s.payload)) else {
-                skipped_count += 1;
-                continue;
-            };
-            included_count += 1;
-            let member = crate::media_snapshot::planning_input(included_count, &snapshot);
-            media_snapshots.push(member);
         }
+        let (media_snapshots, included_count, skipped_count) =
+            self.video_scan_members(&versions, &eligible).await?;
 
         let draft = PolicyInputSetDraft {
             slug: input.slug.clone(),
@@ -327,32 +312,15 @@ impl ControlPlane {
             )));
         }
 
-        let versions = self.identity.list_live_file_versions().await?;
-        let mut media_snapshots: Vec<MediaSnapshotInput> = Vec::new();
-        let mut included_count: u32 = 0;
-        let mut skipped_count: u32 = 0;
-        for version in versions {
-            if !self
-                .file_version_is_under_root(version.id, input.library_root_id)
-                .await?
-            {
-                skipped_count += 1;
-                continue;
-            }
-            let latest = self
-                .identity
-                .list_media_snapshots_by_version(version.id)
-                .await?
-                .into_iter()
-                .next_back();
-            let Some(snapshot) = latest.filter(|s| snapshot_has_video_stream(&s.payload)) else {
-                skipped_count += 1;
-                continue;
-            };
-            included_count += 1;
-            let member = crate::media_snapshot::planning_input(included_count, &snapshot);
-            media_snapshots.push(member);
-        }
+        let versions = self.identity().list_live_file_versions().await?;
+        let roots = self.live_roots_by_version(&versions).await?;
+        let eligible: HashSet<FileVersionId> = versions
+            .iter()
+            .filter(|version| roots[&version.id].contains(&input.library_root_id))
+            .map(|version| version.id)
+            .collect();
+        let (media_snapshots, included_count, skipped_count) =
+            self.video_scan_members(&versions, &eligible).await?;
 
         let draft = PolicyInputSetDraft {
             slug: input.slug.clone(),
@@ -379,43 +347,69 @@ impl ControlPlane {
         })
     }
 
-    /// True when a file-version has a live location in the selected root.
-    async fn file_version_is_under_root(
+    /// Storage roots of each version's live rooted locations, in location-id
+    /// order, with one entry for every version in `versions`.
+    async fn live_roots_by_version(
         &self,
-        file_version_id: FileVersionId,
-        storage_root_id: StorageRootId,
-    ) -> Result<bool, VoomError> {
-        let locations = self
-            .identity
-            .list_live_file_locations_by_version(file_version_id)
-            .await?;
-        Ok(locations.iter().any(|location| {
-            matches!(
-                location.address,
-                FileLocationAddress::Rooted {
-                    storage_root_id: id,
-                    ..
-                } if id == storage_root_id
-            )
-        }))
+        versions: &[FileVersion],
+    ) -> Result<HashMap<FileVersionId, Vec<StorageRootId>>, VoomError> {
+        let ids: Vec<FileVersionId> = versions.iter().map(|version| version.id).collect();
+        let mut roots: HashMap<FileVersionId, Vec<StorageRootId>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        for location in self
+            .policy_inputs()
+            .list_live_rooted_locations_for_versions(&ids)
+            .await?
+        {
+            roots
+                .entry(location.file_version_id)
+                .or_default()
+                .push(location.storage_root_id);
+        }
+        Ok(roots)
     }
 
-    async fn file_version_has_available_root(
+    /// Build one planning member per eligible version whose latest snapshot has
+    /// a video stream, in version order; every other version counts as skipped.
+    async fn video_scan_members(
         &self,
-        file_version_id: FileVersionId,
-        root_availability: &mut HashMap<StorageRootId, bool>,
-    ) -> Result<bool, VoomError> {
-        let locations = self
-            .identity
-            .list_live_file_locations_by_version(file_version_id)
+        versions: &[FileVersion],
+        eligible: &HashSet<FileVersionId>,
+    ) -> Result<(Vec<MediaSnapshotInput>, u32, u32), VoomError> {
+        let eligible_ids: Vec<FileVersionId> = versions
+            .iter()
+            .map(|version| version.id)
+            .filter(|id| eligible.contains(id))
+            .collect();
+        let mut snapshots = self
+            .policy_inputs()
+            .latest_media_snapshots_for_versions(&eligible_ids)
             .await?;
-        for location in locations {
-            let FileLocationAddress::Rooted {
-                storage_root_id, ..
-            } = location.address
-            else {
+        let mut media_snapshots: Vec<MediaSnapshotInput> = Vec::new();
+        let mut included_count: u32 = 0;
+        let mut skipped_count: u32 = 0;
+        for version in versions {
+            let latest = snapshots.remove(&version.id);
+            let Some(snapshot) = latest.filter(|s| snapshot_has_video_stream(&s.payload)) else {
+                skipped_count += 1;
                 continue;
             };
+            included_count += 1;
+            media_snapshots.push(crate::media_snapshot::planning_input(
+                included_count,
+                &snapshot,
+            ));
+        }
+        Ok((media_snapshots, included_count, skipped_count))
+    }
+
+    async fn any_root_available(
+        &self,
+        file_version_id: FileVersionId,
+        storage_roots: &[StorageRootId],
+        root_availability: &mut HashMap<StorageRootId, bool>,
+    ) -> Result<bool, VoomError> {
+        for &storage_root_id in storage_roots {
             let available = if let Some(available) = root_availability.get(&storage_root_id) {
                 *available
             } else {
@@ -440,16 +434,16 @@ impl ControlPlane {
 
     async fn file_version_has_available_root_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
     ) -> Result<bool, VoomError> {
         let location_ids = self
-            .identity
+            .identity()
             .list_live_file_locations_by_version_in_tx(tx, file_version_id)
             .await?;
         for location_id in location_ids {
             let location = self
-                .identity
+                .identity()
                 .get_file_location_in_tx(tx, location_id)
                 .await?
                 .ok_or_else(|| {
@@ -465,7 +459,7 @@ impl ControlPlane {
                 continue;
             };
             let effective = self
-                .libraries
+                .libraries()
                 .effective_library_root_in_tx(tx, storage_root_id)
                 .await?
                 .ok_or_else(|| {
@@ -489,7 +483,7 @@ impl ControlPlane {
         &self,
         id: PolicyInputSetId,
     ) -> Result<Option<PolicyInputSet>, VoomError> {
-        self.policy_inputs.get_input_set(id).await
+        self.policy_inputs().get_input_set(id).await
     }
 
     /// List policy input set summaries in repository order.
@@ -497,7 +491,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates repository errors.
     pub async fn list_policy_input_sets(&self) -> Result<Vec<PolicyInputSetSummary>, VoomError> {
-        self.policy_inputs.list_input_sets().await
+        self.policy_inputs().list_input_sets().await
     }
 }
 

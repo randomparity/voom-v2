@@ -15,8 +15,7 @@ use voom_store::repo::media::artifacts::{
     NewSidecarArtifactCommit,
 };
 use voom_store::repo::media::identity::{
-    DiscoveredFile, FileLocationRepo, FileVersionRepo, IngestOutcome, MediaSnapshotRepo,
-    NewFileLocation, NewFileVersion, ProducedBy,
+    DiscoveredFile, IngestOutcome, NewFileLocation, NewFileVersion, ProducedBy,
 };
 
 use super::*;
@@ -203,7 +202,7 @@ async fn finalization_attributes_exact_job_commit_when_unrelated_tip_is_newer() 
 async fn finalization_uses_latest_exact_commit_from_multi_operation_phase() {
     let (cp, _tmp) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let output = tmp.path().join("output");
     tokio::fs::create_dir_all(&working).await.unwrap();
     let source = seed_version(&cp, "/library/multi-operation.mkv", "source").await;
@@ -247,17 +246,9 @@ async fn finalization_uses_latest_exact_commit_from_multi_operation_phase() {
     assert_eq!(files[0].version_id, terminal.version_id);
     assert_eq!(active_version_id(&cp, source).await, unrelated);
 
-    cp.reclaim_superseded_intermediates(
-        &crate::cases::policy::compliance::PromotionPlan {
-            pairs: vec![crate::cases::policy::compliance::PromotionPair {
-                working_dir: working,
-                output_dir: output,
-            }],
-        },
-        &rows,
-    )
-    .await
-    .unwrap();
+    cp.reclaim_superseded_intermediates(Some(&output), &rows)
+        .await
+        .unwrap();
 
     assert!(
         !first_path.exists(),
@@ -323,7 +314,7 @@ async fn repointed_fixture_scopes_a_root_alias_before_source_resolution() {
 async fn repeated_terminalization_cleanup_uses_carried_ticket_provenance() {
     let (cp, _tmp) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let output = tmp.path().join("output");
     tokio::fs::create_dir_all(&working).await.unwrap();
     let source = seed_version(&cp, "/library/repeated-resume.mkv", "source").await;
@@ -360,17 +351,9 @@ async fn repeated_terminalization_cleanup_uses_carried_ticket_provenance() {
         phase_summary(first_job.id, 1, &terminal),
     ];
 
-    cp.reclaim_superseded_intermediates(
-        &crate::cases::policy::compliance::PromotionPlan {
-            pairs: vec![crate::cases::policy::compliance::PromotionPair {
-                working_dir: working,
-                output_dir: output,
-            }],
-        },
-        &phases,
-    )
-    .await
-    .unwrap();
+    cp.reclaim_superseded_intermediates(Some(&output), &phases)
+        .await
+        .unwrap();
 
     assert!(
         !first_path.exists(),
@@ -397,7 +380,7 @@ async fn ordered_sidecar_outputs_accept_missing_snapshots() {
     let fixture = seed_ordered_sidecar_ticket(&cp).await;
     let result: String = sqlx::query_scalar("SELECT result FROM tickets WHERE id = ?")
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let mut result: Value = serde_json::from_str(&result).unwrap();
@@ -414,7 +397,7 @@ async fn ordered_sidecar_outputs_accept_missing_snapshots() {
     sqlx::query("UPDATE tickets SET result = ? WHERE id = ?")
         .bind(serde_json::to_string(&result).unwrap())
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -432,7 +415,7 @@ async fn ordered_sidecar_output_rejects_foreign_snapshot() {
     let fixture = seed_ordered_sidecar_ticket(&cp).await;
     let result: String = sqlx::query_scalar("SELECT result FROM tickets WHERE id = ?")
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let mut result: Value = serde_json::from_str(&result).unwrap();
@@ -441,7 +424,7 @@ async fn ordered_sidecar_output_rejects_foreign_snapshot() {
     sqlx::query("UPDATE tickets SET result = ? WHERE id = ?")
         .bind(serde_json::to_string(&result).unwrap())
         .bind(i64::try_from(fixture.ticket_id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -463,7 +446,7 @@ async fn finalization_rejects_snapshotless_same_lineage_commit() {
     let evidence = seed_committed_ticket_evidence(&cp, job.id, source, "snapshotless").await;
     let result: String = sqlx::query_scalar("SELECT result FROM tickets WHERE id = ?")
         .bind(i64::try_from(evidence.ticket_id.0).unwrap())
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let mut result: Value = serde_json::from_str(&result).unwrap();
@@ -474,7 +457,7 @@ async fn finalization_rejects_snapshotless_same_lineage_commit() {
     sqlx::query("UPDATE tickets SET result = ? WHERE id = ?")
         .bind(serde_json::to_string(&result).unwrap())
         .bind(i64::try_from(evidence.ticket_id.0).unwrap())
-        .execute(&cp.pool)
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
 
@@ -604,7 +587,7 @@ async fn seed_ordered_sidecar_ticket(cp: &crate::ControlPlane) -> OrderedSidecar
 async fn cleanup_rejects_foreign_carried_ticket_provenance() {
     let (cp, _tmp) = crate::cases::cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let working = tmp.path().join("working");
+    let working = tmp.path().join(".committed/transcode");
     let output = tmp.path().join("output");
     tokio::fs::create_dir_all(&working).await.unwrap();
     let source = seed_version(&cp, "/library/owned.mkv", "owned-source").await;
@@ -626,15 +609,7 @@ async fn cleanup_rejects_foreign_carried_ticket_provenance() {
     phases[0].ticket_ids = vec![foreign.ticket_id];
 
     let error = cp
-        .reclaim_superseded_intermediates(
-            &crate::cases::policy::compliance::PromotionPlan {
-                pairs: vec![crate::cases::policy::compliance::PromotionPair {
-                    working_dir: working,
-                    output_dir: output,
-                }],
-            },
-            &phases,
-        )
+        .reclaim_superseded_intermediates(Some(&output), &phases)
         .await
         .unwrap_err();
 
@@ -675,7 +650,7 @@ async fn finalization_rejects_unrelated_tip_when_job_has_no_commit_evidence() {
 
     assert!(matches!(error, VoomError::StaleIdentityEvidence(_)));
     assert!(
-        cp.workflow_summaries
+        cp.workflow_summaries()
             .file_phases_for_job(job.id)
             .await
             .unwrap()
@@ -707,7 +682,7 @@ async fn finalization_rejects_every_mismatched_result_provenance_field() {
         sqlx::query("UPDATE tickets SET result = json_set(result, ?, 999999) WHERE id = ?")
             .bind(format!("$.{field}"))
             .bind(i64::try_from(evidence.ticket_id.0).unwrap())
-            .execute(&cp.pool)
+            .execute(cp.pool_for_test())
             .await
             .unwrap();
 
@@ -725,7 +700,7 @@ async fn finalization_rejects_every_mismatched_result_provenance_field() {
 
         assert!(matches!(error, VoomError::Conflict(_)), "{field}: {error}");
         assert!(
-            cp.workflow_summaries
+            cp.workflow_summaries()
                 .file_phases_for_job(job.id)
                 .await
                 .unwrap()
@@ -791,13 +766,13 @@ async fn failed_phase_reports_only_exact_job_commit_evidence() {
         Some(evidence.artifact_handle_id)
     );
     let durable = cp
-        .workflow_summaries
+        .workflow_summaries()
         .file_phases_for_job(job.id)
         .await
         .unwrap();
     assert_eq!(durable, file_phases);
     assert_eq!(
-        cp.workflow_progress
+        cp.workflow_progress()
             .file_progress(job.id, "produced")
             .await
             .unwrap()
@@ -898,7 +873,7 @@ async fn activate_file_progress(
     job_id: voom_core::JobId,
     file: &PhaseFile,
 ) {
-    cp.workflow_summaries
+    cp.workflow_summaries()
         .insert_file_run_starts(
             job_id,
             vec![NewFileRunStart {
@@ -909,7 +884,7 @@ async fn activate_file_progress(
         )
         .await
         .unwrap();
-    cp.workflow_progress
+    cp.workflow_progress()
         .insert_file_window(
             job_id,
             1,
@@ -923,7 +898,7 @@ async fn activate_file_progress(
         )
         .await
         .unwrap();
-    cp.workflow_progress
+    cp.workflow_progress()
         .admit_next_file(job_id, T0)
         .await
         .unwrap()
@@ -1262,7 +1237,7 @@ async fn eligible_worker(
     operation: &TicketOperation,
 ) -> voom_store::repo::execution::workers::Worker {
     let ordinal: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workers")
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap();
     let worker = cp
@@ -1434,7 +1409,7 @@ fn snapshot_payload(marker: &str) -> Value {
 async fn event_count(cp: &crate::ControlPlane, kind: &str) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = ?")
         .bind(kind)
-        .fetch_one(&cp.pool)
+        .fetch_one(cp.pool_for_test())
         .await
         .unwrap()
 }
@@ -1455,7 +1430,7 @@ async fn required_mutation_without_publication_fails() {
         "profile":voom_worker_protocol::TranscodeVideoProfile::default_hevc()});
     sqlx::query("UPDATE tickets SET payload = json_set(payload, '$.rendered_payload.media_dispatch', json(?)) WHERE job_id = ?")
         .bind(serde_json::to_string(&envelope).unwrap()).bind(i64::try_from(job.id.0).unwrap())
-        .execute(&cp.pool).await.unwrap();
+        .execute(cp.pool_for_test()).await.unwrap();
     let error = cp
         .finalize_phase(
             job.id,

@@ -20,6 +20,8 @@
 # Linux + systemd + cgroup v2 only. See docs/adr/0079-deterministic-test-temp-root.md.
 
 set -uo pipefail
+# POSIX mode forgets a finished job's status after the first `wait` for it.
+set +o posix
 
 CPUS=0-3
 MEMORY=16G
@@ -141,13 +143,18 @@ case " $delegated " in
 esac
 
 hogs=()
+# shellcheck disable=SC2329 # invoked by the EXIT trap below
 cleanup() {
 	[ ${#hogs[@]} -gt 0 ] || return 0
 	kill "${hogs[@]}" 2>/dev/null
 	wait "${hogs[@]}" 2>/dev/null
 	return 0
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Until the forwarding trap below replaces it, a signal during setup (loop
+# start, device discovery) must exit through the EXIT trap so the loops are
+# reaped. Untrapped, QUIT does not reliably run it.
+trap 'exit 143' INT TERM HUP QUIT
 
 if [ "$LOAD" -gt 0 ]; then
 	while read -r cpu; do
@@ -181,4 +188,33 @@ if [ -n "$WRITE_BPS" ]; then
 fi
 
 echo "run-constrained: cpus=$CPUS memory=$MEMORY write-bps=${WRITE_BPS:-unthrottled} load=$LOAD" >&2
-exec systemd-run --user --scope --quiet --collect "${properties[@]}" -- taskset -c "$CPUS" "$@"
+run=(systemd-run --user --scope --quiet --collect "${properties[@]}" -- taskset -c "$CPUS" "$@")
+
+# Without competing loops there is nothing to reap, so keep the direct exec.
+if [ ${#hogs[@]} -eq 0 ]; then
+	exec "${run[@]}"
+fi
+
+# `exec` would replace this shell and skip the EXIT trap, orphaning every hog
+# (docs/debt/0006). Stay resident instead: run the command in the background,
+# forward INT/TERM to it, and let the EXIT trap reap the hogs on every path.
+# An async command would otherwise get /dev/null for stdin and an ignored
+# SIGINT; <&0 keeps stdin, and the forwarded TERM replaces the ignored INT
+# (so an interrupt exits 143, not 130). HUP and QUIT are trapped too: untrapped,
+# QUIT kills this shell without running the EXIT trap. SIGKILL cannot be trapped
+# and still orphans the command and the loops.
+child=
+signalled=
+trap 'signalled=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null' INT TERM HUP QUIT
+"${run[@]}" <&0 &
+child=$!
+[ -z "$signalled" ] || kill -TERM "$child" 2>/dev/null
+# A trapped signal interrupts `wait` with status >128 while the child is still
+# alive, so wait until the child is gone. The last `wait` then reads its real
+# exit status, which bash keeps, even when the child ended before the check.
+wait "$child"
+while kill -0 "$child" 2>/dev/null; do
+	wait "$child"
+done
+wait "$child"
+exit "$?"

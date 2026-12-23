@@ -1,5 +1,7 @@
 # Spec: Wire the commit safety gate into the production commit path (#270)
 
+> The destructive commit gate was deleted by [ADR 0152](../adr/0152-delete-destructive-commit-gate.md) (#996); the lineage check now lives in `crates/voom-store/src/repo/media/lineage_commit_leases.rs`.
+
 Status: Draft
 Issue: [#270](https://github.com/randomparity/voom-v2/issues/270) (part of epic #269, Workstream A)
 Related ADR: `docs/adr/0019-commit-gate-lineage-commit-check.md`

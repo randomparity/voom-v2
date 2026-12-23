@@ -12,7 +12,7 @@ async fn repo() -> (SqliteSchedulerDecisionRepo, voom_test_support::TempDatabase
         .await
         .unwrap();
     seed_scheduler_refs(&pool).await;
-    (SqliteSchedulerDecisionRepo::new(pool), tmp)
+    (SqliteSchedulerDecisionRepo::new(pool.into()), tmp)
 }
 
 async fn seed_scheduler_refs(pool: &sqlx::SqlitePool) {

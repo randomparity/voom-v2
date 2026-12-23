@@ -1,0 +1,65 @@
+# ADR 0144 — Publish verified scan evidence when its batch is accepted
+
+## Status
+
+Accepted
+
+## Context
+
+A single-file plan can use verified facts as soon as they are durable. A missing file can only be
+inferred after traversal of its root succeeds. ADR 0132 measured the difference on one corpus
+and proposed moving publication. This decision adopts that proposal with an explicit rollback
+floor and distinguishes file-local decisions from claims about traversal.
+
+## Decision
+
+The target production contract publishes an accepted batch's agreed hash and probe evidence in
+the same transaction as its observations, publication mark, events and replay outcome. A rejected
+batch leaves no accepted-batch or publication facts. Existing replayable errors keep their stored
+responses. An exact replay returns the stored outcome. Same-address
+ingest, hardlinks, sidecars and snapshot refresh retain their existing identity rules.
+An evidence-less observation records presence for reconciliation and supplies no policy-ready identity.
+
+This amends ADR 0067's clauses on provisional batches and unsuccessful scans, ADR 0077's
+completion-only identity publication (also cited in ADR 0120's probe-and-plan row), and
+ADR 0131's completion-only snapshot refresh. Failed,
+cancelled and stale scans preserve evidence their committed batches published. Cancellation reports
+that retention. Observations attest to facts at observation time. Only successful completion of the
+relevant root can authorize retirement of its unobserved pre-start locations or advance its scan
+pointer. A conclusion depending on several complete traversals needs successful completion for
+each relevant root.
+
+File-local plans and operations can use published evidence before completion. Preserve their
+version and snapshot pins, source revalidation, owner and incarnation checks, and ticket and
+lease authority. Existing catalog selectors such as `--all` and `--root` select available facts.
+Events record facts. This decision adds neither a scheduling signal nor an operator mode switch.
+
+Land the change in order. The completion-only precursor (#944) adds logical migration 0045,
+physical version 8. Immutable batches carry `published_at_acceptance`, integer 0 or 1 at
+insert time. The default 0 covers existing rows and precursor writes. The publication candidate
+(#945) inserts 1 for the entire accepted batch, including a batch with no publishable evidence.
+At success it processes evidence in unmarked batches in order before absence reconciliation.
+The mark describes what happened at acceptance and remains fixed even after completion.
+Owner submission cadence and small-file measurement follow in #946.
+
+## Consequences
+
+A partial scan can refresh part of a root. A completion conflict can delay absence reconciliation
+after earlier batches have committed. To roll the candidate back on the same catalog, stop writers
+and use the retained, tested precursor sharing the exact migration set. Its completion path
+processes marked and unmarked batches alike. A matching location retains its identity and can
+gain another snapshot. A pre-0045 binary rejects physical version 8 with `DB_SCHEMA_TOO_NEW`.
+Preserve the database, its evidence and the historical pins throughout the binary switch.
+
+## Considered & rejected
+
+- **Keep completion-only publication in production.** Verified: ADR 0132 records first durable
+  observation at 678.1 s with completion-only publication and 10.7 s with immediate submissions and
+  batch publication on its local 34-file corpus. The operator approved the permanent change.
+- **Update the ledger after publication.** Verified: the `scan_observation_batches_no_update`
+  trigger in migration 0001 aborts updates. The transaction can commit an insert-time mark with
+  the evidence it describes.
+- **Downgrade to the untouched older binary.** Verified: `probe_schema` in
+  `crates/voom-store/src/schema.rs` classifies an unrecognized physical version as too new.
+- **Remove partial evidence or introduce a setting.** Judgment: deleting verified observations
+  would invalidate historical pins. A setting would make the meaning of acceptance vary by deployment.

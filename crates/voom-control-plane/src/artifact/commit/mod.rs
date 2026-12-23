@@ -12,8 +12,8 @@ use voom_core::ids::{
     ArtifactCommitIntentId, ArtifactCommitRecordId, ArtifactLocationId, ArtifactVerificationId,
 };
 use voom_core::{
-    ArtifactHandleId, ErrorCode, FileLocationId, FileVersionId, ProviderRelativeLocator,
-    StorageRootId, VoomError,
+    ArtifactHandleId, AudioExtractOperationId, ErrorCode, FileLocationId, FileVersionId,
+    ProviderRelativeLocator, StorageRootId, VoomError,
 };
 use voom_store::repo::media::artifacts::{
     ArtifactCommitRecord, ArtifactCommitState, CommitPlacementIntent,
@@ -23,6 +23,7 @@ use crate::ControlPlane;
 
 pub(crate) mod finalize;
 pub(crate) mod intent;
+mod pipeline;
 
 #[cfg(test)]
 pub(crate) mod commit_test_support;
@@ -33,6 +34,7 @@ pub use voom_worker_protocol::{
     CommitGroupCompleteOutcome, CommitGroupProof, OpenCommitGroupMember,
 };
 mod recovery;
+pub(crate) use recovery::prepared_staging_address;
 
 /// Upper bound on how long [`ControlPlane::commit_artifact`] waits after the
 /// durable prepare for the fenced intent to reach a terminal state. Must
@@ -84,6 +86,15 @@ pub struct CommitRecoveryReport {
     pub staging_exists: bool,
     pub result_file_version_id: Option<FileVersionId>,
     pub result_file_location_id: Option<FileLocationId>,
+}
+
+/// Result of abandoning one stranded extraction group (#959).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractionGroupAbandonment {
+    pub operation_id: AudioExtractOperationId,
+    pub dispatch_generation: u32,
+    /// One failed-record report per member, in output ordinal order.
+    pub members: Vec<CommitArtifactReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +224,21 @@ impl ControlPlane {
     ) -> Result<CommitArtifactReport, VoomError> {
         recovery::abort_commit(self, artifact_handle_id, intent_id).await
     }
+
+    /// Abandon a whole stranded extraction group at `expected_generation`
+    /// (ADR 0139 per member, ADR 0148 for the operation) in one transaction.
+    ///
+    /// # Errors
+    /// `NotFound` for an unknown operation; `Conflict` for another generation or
+    /// state, a receipt-bearing or otherwise ineligible member, or staging drift;
+    /// a database error for contradictory durable state.
+    pub async fn abandon_extraction_group(
+        &self,
+        operation_id: AudioExtractOperationId,
+        expected_generation: u32,
+    ) -> Result<ExtractionGroupAbandonment, VoomError> {
+        recovery::abandon_extraction_group(self, operation_id, expected_generation).await
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -274,7 +300,7 @@ async fn wait_for_commit_convergence(
     let deadline = tokio::time::Instant::now() + COMMIT_CONVERGENCE_TIMEOUT;
     loop {
         let record = cp
-            .artifacts
+            .artifacts()
             .list_commit_records(artifact_handle_id)
             .await
             .map_err(CommitArtifactCommandError::from)?

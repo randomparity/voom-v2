@@ -1,8 +1,10 @@
 //! `SqliteLeaseRepo` — worker-execution lease lifecycle.
 
+use crate::StorePool;
+use crate::StoreTx;
 use rand::RngCore;
 use serde_json::Value as JsonValue;
-use sqlx::{Acquire, Row, SqlitePool};
+use sqlx::{Row, SqlitePool};
 use time::{Duration, OffsetDateTime};
 use voom_core::{
     FailureClass, JobId, LeaseId, NodeId, NormalizedTicketOperation, TicketId, TicketOperation,
@@ -11,7 +13,8 @@ use voom_core::{
 
 use super::Repository;
 use super::common::{
-    i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u32_from_i64, u64_from_i64,
+    checked_expiry, i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json,
+    u32_from_i64, u64_from_i64,
 };
 use super::tickets::SqliteTicketRepo;
 use super::workers::{SqliteWorkerRepo, WorkerKind, WorkerOperationEligibility, WorkerStatus};
@@ -312,8 +315,10 @@ pub struct SqliteLeaseRepo {
 
 impl SqliteLeaseRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -327,14 +332,15 @@ impl SqliteLeaseRepo {
     ///
     /// # Errors
     ///
-    /// Returns [`VoomError::Config`] for a non-positive TTL,
+    /// Returns [`VoomError::Config`] for a non-positive TTL or an expiry past
+    /// the representable timestamp range,
     /// [`VoomError::NotFound`] when the ticket or worker is missing,
     /// [`VoomError::Conflict`] when ticket state or worker eligibility rejects
     /// acquisition, [`VoomError::Database`] for storage failures, and
     /// [`VoomError::Internal`] when required state cannot be encoded or re-read.
     pub async fn try_acquire_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLease,
     ) -> Result<LeaseAcquireOutcome, VoomError> {
         let ttl_secs = input.ttl.whole_seconds();
@@ -343,12 +349,15 @@ impl SqliteLeaseRepo {
                 "ttl must be positive, got {ttl_secs}s"
             )));
         }
+        let expires_at = checked_expiry(input.now, input.ttl, "lease acquire")?;
 
         let mut savepoint = tx
-            .begin()
+            .savepoint()
             .await
             .map_err(|e| VoomError::database_context("lease acquire savepoint begin", e))?;
-        let result = self.acquire_guarded(&mut savepoint, &input, ttl_secs).await;
+        let result = self
+            .acquire_guarded(&mut savepoint, &input, ttl_secs, expires_at)
+            .await;
         match result {
             Ok(outcome @ LeaseAcquireOutcome::Acquired(_)) => {
                 savepoint.commit().await.map_err(|e| {
@@ -385,7 +394,7 @@ impl SqliteLeaseRepo {
     /// [`VoomError::NoEligibleWorker`] when the worker is at capacity.
     pub async fn acquire_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLease,
     ) -> Result<Lease, VoomError> {
         self.try_acquire_in_tx(tx, input).await?.into_lease_result()
@@ -393,11 +402,12 @@ impl SqliteLeaseRepo {
 
     async fn acquire_guarded(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &NewLease,
         ttl_secs: i64,
+        expires_at: OffsetDateTime,
     ) -> Result<LeaseAcquireOutcome, VoomError> {
-        let ticket = SqliteTicketRepo::new(self.pool.clone())
+        let ticket = SqliteTicketRepo::new(StorePool::wrap(&self.pool))
             .get_in_tx(tx, input.ticket_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("ticket {}", input.ticket_id)))?;
@@ -413,11 +423,18 @@ impl SqliteLeaseRepo {
         }
         let operation = normalized.matching_token();
         let now_str = iso8601(input.now)?;
+        // The ticket was decoded inside this transaction; compare the instant
+        // here rather than comparing its persisted offset text in the update.
+        if ticket.next_eligible_at > input.now {
+            return Ok(LeaseAcquireOutcome::TicketNotReady {
+                ticket_id: input.ticket_id,
+            });
+        }
         let res = sqlx::query(
             "UPDATE tickets \
              SET state = 'leased', state_changed_at = ?, attempt = attempt + 1, \
                  epoch = epoch + 1 \
-             WHERE id = ? AND state = 'ready' AND next_eligible_at <= ? \
+             WHERE id = ? AND state = 'ready' \
                    AND attempt < max_attempts \
                    AND (job_id IS NULL OR EXISTS ( \
                        SELECT 1 FROM jobs \
@@ -429,8 +446,7 @@ impl SqliteLeaseRepo {
             input.ticket_id.0,
             concat!(module_path!(), ": ", stringify!(input.ticket_id.0)),
         )?)
-        .bind(&now_str)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("tickets transition to leased", e))?;
         if res.rows_affected() == 0 {
@@ -438,7 +454,7 @@ impl SqliteLeaseRepo {
                 ticket_id: input.ticket_id,
             });
         }
-        let workers = SqliteWorkerRepo::new(self.pool.clone());
+        let workers = SqliteWorkerRepo::new(StorePool::wrap(&self.pool));
         let eligibility = workers
             .operation_eligibility_in_tx(tx, input.worker_id, &operation)
             .await?;
@@ -463,8 +479,7 @@ impl SqliteLeaseRepo {
             ));
         }
 
-        let expires = input.now + input.ttl;
-        let expires_str = iso8601(expires)?;
+        let expires_str = iso8601(expires_at)?;
         let res2 = sqlx::query(
             "INSERT INTO leases \
              (ticket_id, worker_id, state, acquired_at, expires_at, \
@@ -483,7 +498,7 @@ impl SqliteLeaseRepo {
         .bind(&expires_str)
         .bind(&now_str)
         .bind(ttl_secs)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("leases insert", e))?;
         let lease = get_lease_in_tx(
@@ -505,7 +520,7 @@ impl SqliteLeaseRepo {
     /// Returns the errors documented by [`Self::acquire_in_tx`], or
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn acquire(&self, input: NewLease) -> Result<Lease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "leases: acquire").await?;
+        let mut tx = begin_read_then_write(&StorePool::wrap(&self.pool), "leases: acquire").await?;
         let out = self.acquire_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -517,19 +532,21 @@ impl SqliteLeaseRepo {
     ///
     /// # Errors
     ///
-    /// Returns [`VoomError::Conflict`] when the lease is missing or not held,
+    /// Returns [`VoomError::Config`] when `now + ttl` is not representable,
+    /// [`VoomError::Conflict`] when the lease is missing or not held,
     /// [`VoomError::Database`] for query or row-decoding failures, and
     /// [`VoomError::Internal`] if timestamps cannot be encoded or the updated
     /// row cannot be re-read.
     pub async fn heartbeat_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
+        let expires_at = checked_expiry(now, ttl, "lease heartbeat")?;
         let now_str = iso8601(now)?;
-        let expires_str = iso8601(now + ttl)?;
+        let expires_str = iso8601(expires_at)?;
         // Clamp the deadline forward only. A heartbeat carrying a shorter TTL
         // than the lease's current deadline must never move expires_at
         // backwards — a shortened deadline could let expire_due reap a lease
@@ -549,7 +566,7 @@ impl SqliteLeaseRepo {
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
         .bind(&now_str)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("leases heartbeat", e))?;
         if res.rows_affected() == 0 {
@@ -591,7 +608,7 @@ impl SqliteLeaseRepo {
         ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "leases: heartbeat").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "leases: heartbeat").await?;
         let out = self.heartbeat_in_tx(&mut tx, lease_id, ttl, now).await?;
         tx.commit()
             .await
@@ -615,7 +632,7 @@ impl SqliteLeaseRepo {
     /// be encoded.
     pub async fn release_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         result: JsonValue,
         now: OffsetDateTime,
@@ -634,7 +651,7 @@ impl SqliteLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("leases release", e))?;
         let Some(lease) = lease_row.as_ref().map(row_to_lease).transpose()? else {
@@ -654,7 +671,7 @@ impl SqliteLeaseRepo {
             lease.ticket_id.0,
             concat!(module_path!(), ": ", stringify!(lease.ticket_id.0)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("tickets release", e))?;
         if ticket_res.rows_affected() != 1 {
@@ -683,7 +700,7 @@ impl SqliteLeaseRepo {
         result: JsonValue,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "leases: release").await?;
+        let mut tx = begin_write_first(&StorePool::wrap(&self.pool), "leases: release").await?;
         let out = self.release_in_tx(&mut tx, lease_id, result, now).await?;
         tx.commit()
             .await
@@ -706,7 +723,7 @@ impl SqliteLeaseRepo {
     /// and [`VoomError::Internal`] if timestamps cannot be encoded.
     pub async fn fail_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         class: FailureClass,
         now: OffsetDateTime,
@@ -724,7 +741,7 @@ impl SqliteLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("fail probe", e))?;
         let Some((ticket_id_i, attempt, max_attempts)) = probe else {
@@ -760,7 +777,7 @@ impl SqliteLeaseRepo {
             .bind(&now_str)
             .bind(iso8601(next_eligible)?)
             .bind(ticket_id_i)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("tickets requeue", e))?;
             if ticket_res.rows_affected() != 1 {
@@ -780,7 +797,7 @@ impl SqliteLeaseRepo {
             )
             .bind(&now_str)
             .bind(ticket_id_i)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("tickets fail terminal", e))?;
             if ticket_res.rows_affected() != 1 {
@@ -810,7 +827,7 @@ impl SqliteLeaseRepo {
         now: OffsetDateTime,
         rng: &mut (dyn RngCore + Send),
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "leases: fail").await?;
+        let mut tx = begin_read_then_write(&StorePool::wrap(&self.pool), "leases: fail").await?;
         let out = self.fail_in_tx(&mut tx, lease_id, class, now, rng).await?;
         tx.commit()
             .await
@@ -827,7 +844,7 @@ impl SqliteLeaseRepo {
     /// [`VoomError::Internal`] if the timestamp cannot be encoded.
     pub async fn expire_due_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         now: OffsetDateTime,
     ) -> Result<ExpireReport, VoomError> {
         let now_str = iso8601(now)?;
@@ -842,7 +859,7 @@ impl SqliteLeaseRepo {
         )
         .bind(&now_str)
         .bind(LEASE_BATCH_LIMIT)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("expire_due scan", e))?;
         let mut report = ExpireReport {
@@ -872,7 +889,8 @@ impl SqliteLeaseRepo {
     /// [`VoomError::Database`] if the transaction cannot begin or commit.
     pub async fn expire_due(&self, now: OffsetDateTime) -> Result<ExpireReport, VoomError> {
         // `expire_due_in_tx` scans candidates before it updates them.
-        let mut tx = begin_read_then_write(&self.pool, "leases: expire_due").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "leases: expire_due").await?;
         let out = self.expire_due_in_tx(&mut tx, now).await?;
         tx.commit()
             .await
@@ -890,7 +908,7 @@ impl SqliteLeaseRepo {
     /// [`VoomError::Internal`] if the timestamp cannot be encoded.
     pub async fn force_release_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         also_requeue: bool,
         now: OffsetDateTime,
@@ -907,7 +925,7 @@ impl SqliteLeaseRepo {
             lease_id.0,
             concat!(module_path!(), ": ", stringify!(lease_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("force_release probe", e))?;
         let Some((ticket_id_i, attempt, max_attempts)) = probe else {
@@ -950,7 +968,7 @@ impl SqliteLeaseRepo {
             .bind(&now_str)
             .bind(&now_str)
             .bind(ticket_id_i)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("tickets force_release", e))?
         } else {
@@ -960,7 +978,7 @@ impl SqliteLeaseRepo {
             )
             .bind(&now_str)
             .bind(ticket_id_i)
-            .execute(&mut **tx)
+            .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("tickets force_release", e))?
         };
@@ -994,7 +1012,8 @@ impl SqliteLeaseRepo {
         also_requeue: bool,
         now: OffsetDateTime,
     ) -> Result<ForceReleaseOutcome, VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "leases: force_release").await?;
+        let mut tx =
+            begin_read_then_write(&StorePool::wrap(&self.pool), "leases: force_release").await?;
         let out = self
             .force_release_in_tx(&mut tx, lease_id, also_requeue, now)
             .await?;
@@ -1013,7 +1032,7 @@ impl SqliteLeaseRepo {
     /// and [`VoomError::Database`] if the row cannot be queried or decoded.
     pub async fn get_held_for_worker_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         worker_id: WorkerId,
     ) -> Result<Lease, VoomError> {
@@ -1046,7 +1065,8 @@ impl SqliteLeaseRepo {
         lease_id: LeaseId,
         worker_id: WorkerId,
     ) -> Result<Lease, VoomError> {
-        let mut tx = begin_read_only(&self.pool, "leases: get_held_for_worker").await?;
+        let mut tx =
+            begin_read_only(&StorePool::wrap(&self.pool), "leases: get_held_for_worker").await?;
         let out = self
             .get_held_for_worker_in_tx(&mut tx, lease_id, worker_id)
             .await?;
@@ -1063,7 +1083,7 @@ impl SqliteLeaseRepo {
     /// Returns [`VoomError::Database`] if the lease state cannot be queried.
     pub async fn has_held_for_ticket_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
     ) -> Result<bool, VoomError> {
         let held: Option<i64> = sqlx::query_scalar(
@@ -1073,10 +1093,44 @@ impl SqliteLeaseRepo {
             ticket_id.0,
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("held lease for ticket", e))?;
         Ok(held.is_some())
+    }
+
+    /// Return the lowest-id lease of a ticket that concluded it: a success
+    /// (`released`) or a terminal failure (`failed_terminal`). Retry, expiry
+    /// and force-release history is ignored, because it legitimately precedes
+    /// a ticket returning to `ready`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::Database`] if the lease history cannot be queried
+    /// or decoded.
+    pub async fn concluded_lease_for_ticket_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket_id: TicketId,
+    ) -> Result<Option<(LeaseId, ReleaseReason)>, VoomError> {
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, release_reason FROM leases WHERE ticket_id = ? \
+             AND release_reason IN ('released', 'failed_terminal') ORDER BY id LIMIT 1",
+        )
+        .bind(i64_from_u64(
+            ticket_id.0,
+            concat!(module_path!(), ": ", stringify!(ticket_id.0)),
+        )?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("concluded lease for ticket", e))?;
+        row.map(|(id, reason)| {
+            Ok((
+                LeaseId(u64_from_i64(id, concat!(module_path!(), ": leases.id"))?),
+                ReleaseReason::parse(&reason)?,
+            ))
+        })
+        .transpose()
     }
 
     /// Count held leases whose workers belong to one node.
@@ -1086,7 +1140,7 @@ impl SqliteLeaseRepo {
     /// Returns [`VoomError::Database`] if the count cannot be queried or decoded.
     pub async fn active_count_for_node_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
     ) -> Result<u32, VoomError> {
         let count = sqlx::query_scalar::<_, i64>(
@@ -1098,7 +1152,7 @@ impl SqliteLeaseRepo {
             node_id.0,
             concat!(module_path!(), ": ", stringify!(node_id.0)),
         )?)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("node active lease count", e))?;
         u32_from_i64(count)
@@ -1132,7 +1186,7 @@ impl SqliteLeaseRepo {
     /// Returns [`VoomError::Database`] if the query or row decoding fails.
     pub async fn get_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: LeaseId,
     ) -> Result<Option<Lease>, VoomError> {
         let row = sqlx::query(SELECT_LEASE_COLS)
@@ -1140,7 +1194,7 @@ impl SqliteLeaseRepo {
                 id.0,
                 concat!(module_path!(), ": ", stringify!(id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("leases get_in_tx", e))?;
         row.as_ref().map(row_to_lease).transpose()
@@ -1251,7 +1305,7 @@ impl SqliteLeaseRepo {
 }
 
 async fn release_lease_for_failure_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     lease_id: LeaseId,
     release_reason: ReleaseReason,
     now_str: &str,
@@ -1269,7 +1323,7 @@ async fn release_lease_for_failure_in_tx(
         lease_id.0,
         concat!(module_path!(), ": ", stringify!(lease_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("leases release on fail", e))?;
     let Some(lease) = lease_row.as_ref().map(row_to_lease).transpose()? else {
@@ -1282,7 +1336,7 @@ async fn release_lease_for_failure_in_tx(
 }
 
 async fn force_release_lease_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     lease_id: LeaseId,
     now_str: &str,
 ) -> Result<Lease, VoomError> {
@@ -1299,7 +1353,7 @@ async fn force_release_lease_in_tx(
         lease_id.0,
         concat!(module_path!(), ": ", stringify!(lease_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("lease force_release", e))?;
     let Some(lease) = lease_row.as_ref().map(row_to_lease).transpose()? else {
@@ -1355,7 +1409,7 @@ pub const LEASE_BATCH_LIMIT: i64 = 1000;
 /// variable limit even on restart backlogs that exceed the historical
 /// 999-variable floor.
 async fn fetch_ticket_attempts<I>(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     ticket_ids: I,
 ) -> Result<std::collections::HashMap<i64, (i64, i64)>, VoomError>
 where
@@ -1375,7 +1429,7 @@ where
             q = q.bind(id);
         }
         let rows = q
-            .fetch_all(&mut **tx)
+            .fetch_all(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("ticket attempts batch", e))?;
         for row in &rows {
@@ -1398,7 +1452,7 @@ where
 /// `ticket_attempts` map must already contain an entry for the
 /// row's `ticket_id` (populated by `fetch_ticket_attempts`).
 async fn process_expired_lease(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     row: &sqlx::sqlite::SqliteRow,
     ticket_attempts: &std::collections::HashMap<i64, (i64, i64)>,
     now_str: &str,
@@ -1413,7 +1467,7 @@ async fn process_expired_lease(
     .bind(ReleaseReason::IssuerLost.as_str())
     .bind(now_str)
     .bind(lease_id_i)
-    .execute(&mut **tx)
+    .execute(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("lease expire", e))?;
     if lease_res.rows_affected() != 1 {
@@ -1442,7 +1496,7 @@ async fn process_expired_lease(
         .bind(now_str)
         .bind(now_str)
         .bind(ticket_id_i)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("ticket requeue", e))?;
         if ticket_res.rows_affected() != 1 {
@@ -1463,7 +1517,7 @@ async fn process_expired_lease(
         )
         .bind(now_str)
         .bind(ticket_id_i)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("ticket fail", e))?;
         if ticket_res.rows_affected() != 1 {
@@ -1544,16 +1598,13 @@ fn ineligibility_reason(
     None
 }
 
-async fn get_lease_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    id: LeaseId,
-) -> Result<Option<Lease>, VoomError> {
+async fn get_lease_in_tx(tx: &mut StoreTx<'_>, id: LeaseId) -> Result<Option<Lease>, VoomError> {
     let row = sqlx::query(SELECT_LEASE_COLS)
         .bind(i64_from_u64(
             id.0,
             concat!(module_path!(), ": ", stringify!(id.0)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("leases get_in_tx", e))?;
     row.as_ref().map(row_to_lease).transpose()

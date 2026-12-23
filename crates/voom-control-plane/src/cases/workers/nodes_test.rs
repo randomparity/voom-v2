@@ -6,7 +6,7 @@ use sqlx::Row;
 use time::{Duration, OffsetDateTime};
 use voom_core::{ErrorCode, NodeId, clock_test_support::FrozenClock};
 use voom_events::{Event, EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::nodes::{Node, NodeKind, NodeStatus};
 
 use crate::node_auth::hash_node_token;
@@ -228,7 +228,7 @@ async fn cp_at(now: OffsetDateTime) -> (crate::ControlPlane, voom_test_support::
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(FrozenClock::new(now)),
         std::sync::Arc::new(std::sync::Mutex::new(
             voom_core::rng_test_support::FrozenRng::new(0x0707_0707),

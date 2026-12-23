@@ -28,7 +28,7 @@ pub(crate) use config::{
     WorkflowTimingOptions,
 };
 pub(crate) use errors::{WorkflowFailureDisposition, WorkflowRunError};
-use spawn::SpawnOutcome;
+use spawn::{SettlementMode, SpawnOutcome};
 
 #[derive(Debug, Clone)]
 pub struct WorkflowExecutor {
@@ -89,6 +89,10 @@ pub struct WorkflowExecutorOptions {
     pub(crate) capacity_deferred_sync: Option<CapacityDeferredTestSync>,
     #[cfg(test)]
     pub(crate) node_local_settle_sync: Option<NodeLocalSettleTestSync>,
+    /// Holds `try_spawn_dispatch` between a selection failure and its record
+    /// call, so a test can commit a job cancellation in that window (#937).
+    #[cfg(test)]
+    pub(crate) pre_lease_record_sync: Option<CapacityDeferredTestSync>,
 }
 
 #[cfg(test)]
@@ -137,6 +141,7 @@ impl WorkflowExecutorOptions {
             chaos: WorkflowChaosOptions::default(),
             capacity_deferred_sync: None,
             node_local_settle_sync: None,
+            pre_lease_record_sync: None,
         }
     }
 }
@@ -250,6 +255,7 @@ struct DispatchReadyOutcome {
     capacity_deferred: bool,
     accelerator_unavailable: HashSet<String>,
     recovered_accelerators: HashSet<String>,
+    job_cancelled: bool,
 }
 
 fn no_dispatchable_work(job_id: JobId) -> VoomError {
@@ -298,18 +304,43 @@ impl RunLoopState {
         self.active.len() < max_in_flight
     }
 
+    /// Keep the first fatal error: it is normally the cause of the ones after it.
     fn record_fatal_error(&mut self, source: VoomError) {
-        self.fatal_error = Some(source);
+        let first = self.first_fatal_error(source);
+        self.fatal_error = Some(first);
+    }
+
+    /// Take the fatal error already recorded, or `source` when there is none.
+    fn first_fatal_error(&mut self, source: VoomError) -> VoomError {
+        match self.take_fatal_error() {
+            Some(first) => {
+                log_dropped_failure(&first, &source);
+                first
+            }
+            None => source,
+        }
     }
 
     fn record_ticket_failure(&mut self, mode: RunFailureMode, source: VoomError) {
         match mode {
             RunFailureMode::AbortJob => self.record_fatal_error(source),
-            RunFailureMode::ContinueIndependent => {
-                if self.isolated_error.is_none() {
-                    self.isolated_error = Some(source);
-                }
-            }
+            RunFailureMode::ContinueIndependent => self.record_isolated_error(source),
+        }
+    }
+
+    /// Keep the first isolated ticket failure, as for fatal errors.
+    fn record_isolated_error(&mut self, source: VoomError) {
+        match &self.isolated_error {
+            Some(first) => log_dropped_failure(first, &source),
+            None => self.isolated_error = Some(source),
+        }
+    }
+
+    /// Log failures still recorded when the run reports `reported` instead.
+    fn log_leftover_failures(&mut self, reported: &VoomError) {
+        let leftovers = [self.take_fatal_error(), self.take_isolated_error()];
+        for dropped in leftovers.iter().flatten() {
+            log_dropped_failure(reported, dropped);
         }
     }
 
@@ -368,7 +399,12 @@ impl RunLoopState {
         started: Instant,
     ) -> Result<(), VoomError> {
         self.summary
-            .refresh_counts(&control.tickets, &control.leases, job_id, started.elapsed())
+            .refresh_counts(
+                &control.tickets(),
+                &control.leases(),
+                job_id,
+                started.elapsed(),
+            )
             .await
     }
 
@@ -389,6 +425,7 @@ impl RunLoopState {
         source: VoomError,
         started: Instant,
     ) -> WorkflowRunError {
+        let source = self.first_fatal_error(source);
         let transition_error = control
             .fail_job(job_id, source.to_string(), control.clock().now())
             .await
@@ -443,9 +480,49 @@ impl RunLoopState {
             ..*invocation
         };
         self.drain_active(executor, &drain_invocation).await;
-        let source = self.take_fatal_error().unwrap_or(source);
+        // A failure of the drain itself outranks the ticket failure that started it.
+        let source = match self.take_fatal_error() {
+            Some(drain_error) => {
+                log_dropped_failure(&drain_error, &source);
+                drain_error
+            }
+            None => source,
+        };
         self.fail_job(&executor.control_plane, invocation.job_id, source, started)
             .await
+    }
+
+    /// End a run whose job was cancelled before a pre-lease ticket failure was
+    /// recorded (#937, #957). In-flight dispatches are drained rather than
+    /// dropped so they finish and settle their own leases; the job is already
+    /// cancelled, so it is not failed. A fatal error the drain records is
+    /// reported instead of the cancellation.
+    async fn finish_cancelled_after_drain(
+        &mut self,
+        executor: &WorkflowExecutor,
+        invocation: &RunInvocation<'_>,
+        started: Instant,
+    ) -> WorkflowRunError {
+        let drain_invocation = RunInvocation {
+            failure_mode: RunFailureMode::ContinueIndependent,
+            ..*invocation
+        };
+        self.drain_active(executor, &drain_invocation).await;
+        let fatal = self.take_fatal_error();
+        let drain_failed = fatal.is_some();
+        let source = fatal.unwrap_or_else(|| {
+            VoomError::UserCancellation(format!(
+                "workflow {} cancelled before a pre-lease ticket failure was recorded",
+                invocation.job_id
+            ))
+        });
+        let mut error = self
+            .finish_isolated_failure(&executor.control_plane, invocation.job_id, source, started)
+            .await;
+        if drain_failed {
+            error.disposition = WorkflowFailureDisposition::Fatal;
+        }
+        error
     }
 
     async fn process_completed_dispatches(
@@ -496,6 +573,19 @@ impl RunLoopState {
             )
             .await;
     }
+}
+
+/// Keep the first failure in `slot` and log `source` when it is not the first.
+pub(in crate::workflow) fn keep_first_failure(slot: &mut Option<VoomError>, source: VoomError) {
+    match slot {
+        Some(first) => log_dropped_failure(first, &source),
+        None => *slot = Some(source),
+    }
+}
+
+/// A run reports one error; the others stay visible in the log.
+fn log_dropped_failure(kept: &VoomError, dropped: &VoomError) {
+    tracing::warn!(%kept, %dropped, "workflow run dropped a failure in favour of another");
 }
 
 fn joined_task_id(joined: &Result<(Id, DispatchOutcome), tokio::task::JoinError>) -> Id {
@@ -574,6 +664,26 @@ fn workflow_failure_diagnostic(
     }
 }
 
+fn settlement_failure_source(
+    job_id: JobId,
+    source: VoomError,
+    settle_error: &VoomError,
+) -> VoomError {
+    let diagnostic = format!(
+        "{source}; settling owner-node completions for job {job_id} also failed: {settle_error}"
+    );
+    match source {
+        VoomError::Database {
+            source: database_source,
+            ..
+        } => VoomError::Database {
+            message: diagnostic,
+            source: database_source,
+        },
+        _ => VoomError::Internal(diagnostic),
+    }
+}
+
 impl WorkflowExecutor {
     async fn dispatch_ready_tickets(
         &self,
@@ -585,7 +695,11 @@ impl WorkflowExecutor {
         let max_in_flight = invocation.plan.concurrency.max_in_flight_dispatches;
         while state.has_dispatch_capacity(max_in_flight) {
             let tickets = match self
-                .ready_workflow_tickets(invocation.job_id, invocation.workflow_id)
+                .ready_workflow_tickets(
+                    invocation.job_id,
+                    invocation.workflow_id,
+                    &state.node_local_outstanding,
+                )
                 .await
             {
                 Ok(tickets) if tickets.is_empty() => break,
@@ -597,12 +711,13 @@ impl WorkflowExecutor {
                 }
             };
             let mut batch_made_progress = false;
+            let mut batch_held_new_work = false;
             for ticket in tickets {
                 if !state.has_dispatch_capacity(max_in_flight) {
                     break;
                 }
                 match self
-                    .try_spawn_dispatch(state, ticket, &mut accelerator_runtimes)
+                    .try_spawn_dispatch(state, invocation, ticket, &mut accelerator_runtimes)
                     .await
                 {
                     Ok(SpawnOutcome::PreLeaseTerminal(source)) => {
@@ -633,6 +748,10 @@ impl WorkflowExecutor {
                     Ok(SpawnOutcome::AcceleratorUnavailable(hardware_tokens)) => {
                         outcome.accelerator_unavailable.extend(hardware_tokens);
                     }
+                    Ok(SpawnOutcome::JobCancelled) => {
+                        outcome.job_cancelled = true;
+                        return outcome;
+                    }
                     Ok(SpawnOutcome::NodeLocalDispatched) => {
                         // Externally owned execution (ADR 0075): the ticket
                         // stays `ready` until its storage owner's agent takes
@@ -640,11 +759,14 @@ impl WorkflowExecutor {
                         // counting it would hot-spin the ready query. The run
                         // loop settles the ticket through
                         // `settle_node_local_completions`; `try_spawn_dispatch`
-                        // has already recorded it as outstanding.
+                        // has already recorded it as outstanding. A page that
+                        // only holds work still pages on, because the next
+                        // read skips it (#957).
+                        batch_held_new_work = true;
                     }
                 }
             }
-            if state.has_fatal_error() || !batch_made_progress {
+            if state.has_fatal_error() || !(batch_made_progress || batch_held_new_work) {
                 break;
             }
         }
@@ -660,7 +782,10 @@ impl WorkflowExecutor {
         invocation: &RunInvocation<'_>,
         started: Instant,
     ) -> Result<bool, WorkflowRunError> {
-        match self.settle_node_local_completions(state, invocation).await {
+        match self
+            .settle_node_local_completions(state, invocation, SettlementMode::Expand)
+            .await
+        {
             Ok(settled) => Ok(settled),
             Err(source) => Err(state
                 .fail_job(&self.control_plane, invocation.job_id, source, started)
@@ -737,7 +862,7 @@ impl WorkflowExecutor {
     ) -> Result<CapacityWaitOutcome, VoomError> {
         let job = self
             .control_plane
-            .jobs
+            .jobs()
             .get(job_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("job {job_id}")))?;
@@ -793,7 +918,7 @@ impl WorkflowExecutor {
         job_id: JobId,
         started: Instant,
     ) -> Result<(), WorkflowRunError> {
-        let job = match self.control_plane.jobs.get(job_id).await {
+        let job = match self.control_plane.jobs().get(job_id).await {
             Ok(Some(job)) => job,
             Ok(None) => {
                 let source = VoomError::NotFound(format!("job {job_id}"));
@@ -887,7 +1012,7 @@ impl WorkflowExecutor {
         job_id: JobId,
         started: Instant,
     ) -> Result<(), WorkflowRunError> {
-        let job = match self.control_plane.jobs.get(job_id).await {
+        let job = match self.control_plane.jobs().get(job_id).await {
             Ok(Some(job)) => job,
             Ok(None) => {
                 return Err(state
@@ -1159,23 +1284,77 @@ impl WorkflowExecutor {
         failure_mode: RunFailureMode,
         lineage_guard: Option<PlannedLineageGuard>,
     ) -> Result<WorkflowRunSummary, WorkflowRunError> {
-        let now = self.control_plane.clock().now();
         let mut state = RunLoopState::new(job_id, started.elapsed());
-        let control = &self.control_plane;
         let invocation = RunInvocation {
             job_id,
             workflow_id,
             plan: &plan,
             failure_mode,
         };
+        match self
+            .drive_run(&mut state, &invocation, started, lineage_guard)
+            .await
+        {
+            Ok(summary) => Ok(summary),
+            Err(error) => Err(self.settle_failed_run(&mut state, &invocation, error).await),
+        }
+    }
+
+    /// Settle ADR 0075 owner-node completions once more before a failed run
+    /// reports its summary (issue #561), as `conclude_run` does on success.
+    ///
+    /// A storage owner's agent can finish a ticket after the loop's last
+    /// settlement pass and before the run concludes; `per_operation` counters
+    /// are in-memory, so without this the partial summary contradicts the
+    /// durable ticket. Settlement here only counts: the job is already
+    /// terminal, so expansion children could never lease (issue #971).
+    ///
+    /// The run is already failing, so a settlement error cannot replace the
+    /// primary failure: it is attached to its source and the failure becomes
+    /// fatal, since the summary can no longer be trusted.
+    async fn settle_failed_run(
+        &self,
+        state: &mut RunLoopState,
+        invocation: &RunInvocation<'_>,
+        mut error: WorkflowRunError,
+    ) -> WorkflowRunError {
+        if state.dispatch_started {
+            match self
+                .settle_node_local_completions(state, invocation, SettlementMode::CountOnly)
+                .await
+            {
+                Ok(_) => error.summary = state.summary.clone(),
+                Err(settle_error) => {
+                    error.source =
+                        settlement_failure_source(invocation.job_id, error.source, &settle_error);
+                    error.disposition = WorkflowFailureDisposition::Fatal;
+                }
+            }
+        }
+        state.log_leftover_failures(&error.source);
+        error
+    }
+
+    async fn drive_run(
+        &self,
+        state: &mut RunLoopState,
+        invocation: &RunInvocation<'_>,
+        started: Instant,
+        lineage_guard: Option<PlannedLineageGuard>,
+    ) -> Result<WorkflowRunSummary, WorkflowRunError> {
+        let now = self.control_plane.clock().now();
+        let control = &self.control_plane;
+        let job_id = invocation.job_id;
+        let workflow_id = invocation.workflow_id;
+        let plan = invocation.plan;
 
         let root_result = match lineage_guard {
             Some(guard) => {
-                self.create_guarded_root_tickets(&plan, workflow_id, job_id, now, &guard)
+                self.create_guarded_root_tickets(plan, workflow_id, job_id, now, &guard)
                     .await
             }
             None => {
-                self.create_root_tickets(&plan, workflow_id, job_id, now)
+                self.create_root_tickets(plan, workflow_id, job_id, now)
                     .await
             }
         };
@@ -1185,8 +1364,8 @@ impl WorkflowExecutor {
         state.dispatch_started = true;
 
         loop {
-            state.process_completed_dispatches(self, &invocation).await;
-            self.settle_node_local_step(&mut state, &invocation, started)
+            state.process_completed_dispatches(self, invocation).await;
+            self.settle_node_local_step(state, invocation, started)
                 .await?;
             #[cfg(test)]
             self.hold_after_node_local_settle().await;
@@ -1196,7 +1375,7 @@ impl WorkflowExecutor {
             }
             if let Some(source) = state.take_fatal_error() {
                 return Err(state
-                    .fail_after_drain(self, &invocation, source, started)
+                    .fail_after_drain(self, invocation, source, started)
                     .await);
             }
             let finished = match self.workflow_finished(job_id, workflow_id).await {
@@ -1207,12 +1386,17 @@ impl WorkflowExecutor {
             };
             if state.active_is_empty()
                 && finished
-                && let Some(summary) = self.conclude_run(&mut state, &invocation, started).await?
+                && let Some(summary) = self.conclude_run(state, invocation, started).await?
             {
                 return Ok(summary);
             }
 
-            let dispatch = self.dispatch_ready_tickets(&mut state, &invocation).await;
+            let dispatch = self.dispatch_ready_tickets(state, invocation).await;
+            if dispatch.job_cancelled {
+                return Err(state
+                    .finish_cancelled_after_drain(self, invocation, started)
+                    .await);
+            }
             state.update_accelerator_waits(&dispatch);
             if let Some(hardware_token) = state
                 .timed_out_accelerator(self.options.queue.accelerator_unavailable_timeout)
@@ -1223,7 +1407,7 @@ impl WorkflowExecutor {
                     self.options.queue.accelerator_unavailable_timeout
                 ));
                 return Err(state
-                    .fail_after_drain(self, &invocation, source, started)
+                    .fail_after_drain(self, invocation, source, started)
                     .await);
             }
             if dispatch.made_progress {
@@ -1232,17 +1416,17 @@ impl WorkflowExecutor {
             }
 
             if state.active_is_empty() {
-                self.wait_or_fail_idle(&mut state, &invocation, dispatch, started)
+                self.wait_or_fail_idle(state, invocation, dispatch, started)
                     .await?;
                 continue;
             }
             state.reset_capacity_wait();
             if !state.accelerator_wait_started.is_empty() {
-                self.wait_for_accelerator_recovery(&mut state, job_id, started)
+                self.wait_for_accelerator_recovery(state, job_id, started)
                     .await?;
                 continue;
             }
-            state.wait_for_one(self, &invocation).await;
+            state.wait_for_one(self, invocation).await;
         }
     }
 }

@@ -1,7 +1,6 @@
-use sqlx::SqlitePool;
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, VoomError};
-use voom_store::{SchemaState, connect, probe_schema};
+use voom_store::{SchemaState, StorePool, probe_schema};
 
 use crate::ControlPlane;
 
@@ -23,7 +22,7 @@ impl ControlPlane {
 /// use cases — so a non-Current database cannot be mutated through it.
 #[derive(Clone)]
 pub struct HealthPlane {
-    pool: SqlitePool,
+    pool: StorePool,
 }
 
 impl std::fmt::Debug for HealthPlane {
@@ -42,8 +41,16 @@ impl HealthPlane {
     /// # Errors
     /// Propagates `connect` errors.
     pub async fn open(database_url: &str) -> Result<Self, VoomError> {
-        let pool = connect(database_url).await?;
-        Ok(Self { pool })
+        let pool = StorePool::connect(database_url).await?;
+        Ok(Self::from_pool(pool))
+    }
+
+    /// Diagnose through an already-connected pool, so a process that also
+    /// builds a [`ControlPlane`] can share one pool. The schema is probed on
+    /// every `health()` call, so changes made after construction are reported.
+    #[must_use]
+    pub const fn from_pool(pool: StorePool) -> Self {
+        Self { pool }
     }
 
     /// Read-only health snapshot.
@@ -55,7 +62,7 @@ impl HealthPlane {
     }
 }
 
-async fn health_from_pool(pool: &SqlitePool) -> Result<HealthSnapshot, VoomError> {
+async fn health_from_pool(pool: &StorePool) -> Result<HealthSnapshot, VoomError> {
     let schema = probe_schema(pool).await?;
     Ok(match schema {
         SchemaState::Uninitialized => HealthSnapshot::Uninitialized,

@@ -1,8 +1,8 @@
 //! Remote lease completion: success path and complete-evidence validation.
 
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
-use voom_core::{FailureClass, NodeId, VoomError, WorkerId};
+use voom_core::{FailureClass, NodeId, TicketId, VoomError, WorkerId};
+use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
@@ -16,7 +16,6 @@ use crate::cases::execution::remote_execution::{
     RemoteCompleteInput, RemoteCompleteOutcome, ReplayRoute, ValidatedArtifactAccess,
     decode_replay, is_remote_replayable_error, remote_error_message, route_lease_complete,
 };
-use voom_store::tx::begin_read_then_write;
 
 impl ControlPlane {
     /// Complete a held remote lease successfully.
@@ -30,7 +29,9 @@ impl ControlPlane {
     ) -> Result<RemoteCompleteOutcome, VoomError> {
         let now = self.clock().now();
         let route_key = route_lease_complete(input.lease_id);
-        let mut tx = begin_read_then_write(&self.pool, "complete: remote_complete").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx("complete: remote_complete", input.node_id, &input.token)
+            .await?;
         let auth = self
             .require_remote_incarnation_fence_in_tx(
                 &mut tx,
@@ -52,7 +53,7 @@ impl ControlPlane {
             created_at: now,
         };
         if let Some(replay) = self
-            .remote_idempotency
+            .remote_idempotency()
             .lookup_replay_in_tx(&mut tx, &replay_input)
             .await?
         {
@@ -66,7 +67,7 @@ impl ControlPlane {
         if let Err(err) =
             super::recover::validate_remote_node_live(&auth, input.node_id, now, false)
         {
-            self.remote_idempotency
+            self.remote_idempotency()
                 .reserve_or_replay_in_tx(&mut tx, replay_input.clone())
                 .await?;
             self.complete_remote_error_in_tx(
@@ -88,7 +89,7 @@ impl ControlPlane {
                 if !is_remote_replayable_error(&err) {
                     return Err(err);
                 }
-                self.remote_idempotency
+                self.remote_idempotency()
                     .reserve_or_replay_in_tx(&mut tx, replay_input.clone())
                     .await?;
                 self.complete_remote_error_in_tx(
@@ -111,7 +112,7 @@ impl ControlPlane {
 
     async fn remote_complete_after_preflight(
         &self,
-        mut tx: Transaction<'_, Sqlite>,
+        mut tx: StoreTx<'_>,
         input: RemoteCompleteInput,
         prepared: RemoteCompletePrepared,
         replay_input: RemoteIdempotencyInput,
@@ -119,11 +120,11 @@ impl ControlPlane {
     ) -> Result<RemoteCompleteOutcome, VoomError> {
         let route_key = replay_input.route_key.clone();
         let lease = self
-            .leases
+            .leases()
             .get_held_for_worker_in_tx(&mut tx, input.lease_id, input.worker_id)
             .await?;
         let ticket = self
-            .tickets
+            .tickets()
             .get_in_tx(&mut tx, lease.ticket_id)
             .await?
             .ok_or_else(|| VoomError::database("held completion ticket disappeared".to_owned()))?;
@@ -134,7 +135,7 @@ impl ControlPlane {
             return pending.wait(self).await;
         }
         match self
-            .remote_idempotency
+            .remote_idempotency()
             .reserve_or_replay_in_tx(&mut tx, replay_input)
             .await?
         {
@@ -152,21 +153,22 @@ impl ControlPlane {
         Ok(outcome)
     }
 
-    async fn remote_complete_preflight_in_tx(
+    pub(super) async fn remote_complete_preflight_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteCompleteInput,
     ) -> Result<RemoteCompletePrepared, VoomError> {
         let worker = self
-            .workers
+            .workers()
             .node_owned_worker_in_tx(tx, input.worker_id, input.node_id)
             .await?;
         super::recover::require_remote_worker(&worker)?;
-        self.leases
+        let lease = self
+            .leases()
             .get_held_for_worker_in_tx(tx, input.lease_id, input.worker_id)
             .await?;
         let plan = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .get_by_lease_in_tx(tx, input.lease_id)
             .await?
             .ok_or_else(|| {
@@ -176,22 +178,53 @@ impl ControlPlane {
                 ))
             })?;
         let evidence = validated_artifact_complete_evidence(&input.result, &plan)?;
+        self.require_dispatched_assignment_in_tx(tx, input, lease.ticket_id)
+            .await?;
         Ok(RemoteCompletePrepared {
             plan_id: plan.id,
             evidence,
         })
     }
 
+    /// The result must repeat the hardware assignment that was dispatched, or none
+    /// when none was (ADR 0049 §7).
+    async fn require_dispatched_assignment_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        input: &RemoteCompleteInput,
+        ticket_id: TicketId,
+    ) -> Result<(), VoomError> {
+        let ticket = self
+            .tickets()
+            .get_in_tx(tx, ticket_id)
+            .await?
+            .ok_or_else(|| VoomError::database("held completion ticket disappeared".to_owned()))?;
+        let sent = self
+            .dispatched_assignment_in_tx(tx, input.worker_id, &ticket.kind, &ticket.payload)
+            .await?;
+        let sent = serde_json::to_value(sent).map_err(|error| {
+            VoomError::Internal(format!("serialize hardware assignment: {error}"))
+        })?;
+        let reported = &input.result["hardware_assignment"];
+        if *reported != sent {
+            return Err(VoomError::Conflict(format!(
+                "remote complete rejected: reported hardware assignment {reported} does not \
+                 match the dispatched {sent}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn remote_complete_mutation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteCompleteInput,
         route_key: &str,
         prepared: RemoteCompletePrepared,
         now: time::OffsetDateTime,
     ) -> Result<RemoteCompleteOutcome, VoomError> {
         let consumed = self
-            .artifact_access_plans
+            .artifact_access_plans()
             .mark_status_in_tx(
                 tx,
                 prepared.plan_id,
@@ -224,7 +257,7 @@ impl ControlPlane {
 
     pub(crate) async fn complete_remote_ok_in_tx<T>(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         route_key: &str,
         worker_id: Option<WorkerId>,
@@ -234,7 +267,7 @@ impl ControlPlane {
     where
         T: serde::Serialize,
     {
-        self.remote_idempotency
+        self.remote_idempotency()
             .complete_in_tx(
                 tx,
                 node_id,
@@ -252,14 +285,14 @@ impl ControlPlane {
 
     pub(crate) async fn complete_remote_error_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: NodeId,
         route_key: &str,
         worker_id: Option<WorkerId>,
         idempotency_key: &str,
         err: &VoomError,
     ) -> Result<(), VoomError> {
-        self.remote_idempotency
+        self.remote_idempotency()
             .complete_in_tx(
                 tx,
                 node_id,
@@ -275,7 +308,7 @@ impl ControlPlane {
     }
 }
 
-struct RemoteCompletePrepared {
+pub(super) struct RemoteCompletePrepared {
     plan_id: u64,
     evidence: JsonValue,
 }

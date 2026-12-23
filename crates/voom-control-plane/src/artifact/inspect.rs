@@ -154,7 +154,7 @@ impl ControlPlane {
         // from the result, but the cursor advances by the scan window so paging
         // stays bounded and never re-scans (ADR 0031).
         let handle_ids = self
-            .artifacts
+            .artifacts()
             .list_handle_ids(input.after_id, Some(input.limit))
             .await?;
         let scanned = handle_ids.len();
@@ -206,18 +206,18 @@ async fn build_artifact_detail(
 ) -> Result<ArtifactDetail, VoomError> {
     let facts = read_handle_facts(cp, handle_id).await?;
     let locations = cp
-        .artifacts
+        .artifacts()
         .list_locations_for_handle(facts.handle.id)
         .await?;
     let live_staging = one_live_staging_location(&locations);
     let verifications = cp
-        .artifacts
+        .artifacts()
         .list_verifications(facts.handle.id)
         .await?
         .into_iter()
         .map(VerificationSummary::from)
         .collect::<Vec<_>>();
-    let raw_commits = cp.artifacts.list_commit_records(facts.handle.id).await?;
+    let raw_commits = cp.artifacts().list_commit_records(facts.handle.id).await?;
     let state = derive_state(live_staging, &verifications, &raw_commits);
     let staging_path = live_staging.map(|location| PathBuf::from(&location.value));
     let latest_verification = verifications.last().cloned();
@@ -399,7 +399,7 @@ async fn read_handle_facts(
     cp: &ControlPlane,
     handle_id: ArtifactHandleId,
 ) -> Result<ArtifactHandleFacts, VoomError> {
-    cp.artifacts.handle_facts(handle_id).await
+    cp.artifacts().handle_facts(handle_id).await
 }
 
 #[cfg(test)]

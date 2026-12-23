@@ -11,7 +11,7 @@ async fn repo() -> (SqliteExternalSystemRepo, voom_test_support::TempDatabase) {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (SqliteExternalSystemRepo::new(pool), tmp)
+    (SqliteExternalSystemRepo::new(pool.into()), tmp)
 }
 
 fn now() -> OffsetDateTime {
@@ -19,7 +19,9 @@ fn now() -> OffsetDateTime {
 }
 
 async fn system(repo: &SqliteExternalSystemRepo) -> ExternalSystemId {
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let created = repo
         .register_in_tx(
             &mut tx,
@@ -51,7 +53,9 @@ fn link(system_id: ExternalSystemId, external_ref: &str) -> NewExternalLink {
 async fn record_then_list_returns_active_links() {
     let (repo, _tmp) = repo().await;
     let sid = system(&repo).await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let a = repo
         .record_link_in_tx(&mut tx, link(sid, "plex://1"), now())
         .await
@@ -75,7 +79,9 @@ async fn record_then_list_returns_active_links() {
 async fn retire_removes_link_from_active_list_and_is_once() {
     let (repo, _tmp) = repo().await;
     let sid = system(&repo).await;
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
     let a = repo
         .record_link_in_tx(&mut tx, link(sid, "plex://1"), now())
         .await

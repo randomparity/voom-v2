@@ -2,7 +2,7 @@
 
 ## Status
 
-Open, review-by: 2026-10-31
+> **Resolved by one shared `report_unproven_decoders` stderr reporter in `crates/voom-ffmpeg-worker/src/main.rs` covering NVIDIA, VideoToolbox and VAAPI (#1032)** (2026-12-07)
 
 ## Concern
 

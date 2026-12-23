@@ -1,9 +1,9 @@
 //! Atomic remote-node incarnation activation and deactivation.
 
 use std::collections::BTreeSet;
+use voom_store::StoreTx;
 
 use serde_json::json;
-use sqlx::{Sqlite, Transaction};
 use time::OffsetDateTime;
 use voom_core::{
     NodeIncarnationEndReason, NodeIncarnationStatus, OperationKind, ScanTerminalReason,
@@ -47,8 +47,15 @@ impl ControlPlane {
     ) -> Result<RemoteActivateOutcome, VoomError> {
         validate_manifest(&input.workers)?;
         validate_root_proofs(&input.storage_roots)?;
+        validate_max_parallel_jobs(input.max_parallel_jobs)?;
         let route_key = super::route_node_activate(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "activation: remote_activate").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "activation: remote_activate",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         let now = self.clock().now();
         let auth = self
             .verify_remote_node_token_in_tx(&mut tx, input.node_id, &input.token)
@@ -73,7 +80,7 @@ impl ControlPlane {
             }
         }
         if self
-            .node_incarnations
+            .node_incarnations()
             .get_in_tx(&mut tx, input.incarnation_id)
             .await?
             .is_some()
@@ -84,7 +91,7 @@ impl ControlPlane {
             )));
         }
         let activation_count = self
-            .node_incarnations
+            .node_incarnations()
             .count_started_at_or_after_in_tx(
                 &mut tx,
                 input.node_id,
@@ -122,6 +129,9 @@ impl ControlPlane {
             .await?;
         self.activate_declared_roots_in_tx(&mut tx, &input, now)
             .await?;
+        self.scheduler_node_limits()
+            .set_node_limit_in_tx(&mut tx, input.node_id, input.max_parallel_jobs, now)
+            .await?;
         self.complete_remote_ok_in_tx(
             &mut tx,
             input.node_id,
@@ -146,7 +156,13 @@ impl ControlPlane {
         let status = deactivation_status(input.reason)?;
         let now = self.clock().now();
         let route_key = super::route_node_deactivate(input.node_id);
-        let mut tx = begin_read_then_write(&self.pool, "activation: remote_deactivate").await?;
+        let mut tx = self
+            .begin_authenticated_remote_tx(
+                "activation: remote_deactivate",
+                input.node_id,
+                &input.token,
+            )
+            .await?;
         self.verify_remote_node_token_in_tx(&mut tx, input.node_id, &input.token)
             .await?;
         match self
@@ -162,7 +178,7 @@ impl ControlPlane {
                     .await;
             }
         }
-        self.nodes
+        self.nodes()
             .require_active_incarnation_in_tx(&mut tx, input.node_id, input.incarnation_id)
             .await?;
         let retired_worker_ids = self
@@ -176,7 +192,7 @@ impl ControlPlane {
             )
             .await?;
         let node = self
-            .nodes
+            .nodes()
             .clear_incarnation_in_tx(&mut tx, input.node_id, input.incarnation_id)
             .await?;
         let outcome = RemoteDeactivateOutcome {
@@ -209,7 +225,7 @@ impl ControlPlane {
         node_id: voom_core::NodeId,
         limit: u32,
     ) -> Result<Vec<NodeIncarnation>, VoomError> {
-        self.node_incarnations.list_for_node(node_id, limit).await
+        self.node_incarnations().list_for_node(node_id, limit).await
     }
 
     /// Prune eligible terminal activation history for one logical node.
@@ -230,14 +246,14 @@ impl ControlPlane {
         let quota_floor = self.clock().now() - ACTIVATION_WINDOW;
         let effective_cutoff = cutoff.min(quota_floor);
         let candidates = self
-            .node_incarnations
+            .node_incarnations()
             .terminal_before_in_tx(&mut tx, node_id, effective_cutoff, quota_floor)
             .await?;
         for candidate in candidates {
-            self.workers
+            self.workers()
                 .prune_retired_for_incarnation_in_tx(&mut tx, candidate.id)
                 .await?;
-            self.node_incarnations
+            self.node_incarnations()
                 .delete_terminal_if_empty_in_tx(
                     &mut tx,
                     node_id,
@@ -252,13 +268,13 @@ impl ControlPlane {
 
     async fn activate_declared_roots_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         for proof in &input.storage_roots {
             let root = self
-                .libraries
+                .libraries()
                 .effective_library_root_in_tx(tx, proof.storage_root_id)
                 .await?
                 .ok_or_else(|| {
@@ -283,7 +299,7 @@ impl ControlPlane {
             .map(|proof| proof.storage_root_id)
             .collect();
         for root in self
-            .libraries
+            .libraries()
             .list_owned_library_roots_in_tx(tx, input.node_id)
             .await?
         {
@@ -302,12 +318,12 @@ impl ControlPlane {
 
     async fn activate_manifest_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         previous: Option<voom_core::NodeIncarnationId>,
         now: OffsetDateTime,
     ) -> Result<RemoteActivateOutcome, VoomError> {
-        self.node_incarnations
+        self.node_incarnations()
             .insert_in_tx(
                 tx,
                 NewNodeIncarnation {
@@ -318,7 +334,7 @@ impl ControlPlane {
             )
             .await?;
         let node = self
-            .nodes
+            .nodes()
             .activate_incarnation_in_tx(tx, input.node_id, previous, input.incarnation_id, now)
             .await?;
         let mut workers = Vec::with_capacity(input.workers.len());
@@ -329,7 +345,7 @@ impl ControlPlane {
             );
         }
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Node,
             Some(node.id.0),
@@ -353,13 +369,13 @@ impl ControlPlane {
 
     async fn register_declared_worker_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         declaration: &RemoteWorkerDeclaration,
         now: OffsetDateTime,
     ) -> Result<ActivatedWorker, VoomError> {
         let worker = self
-            .workers
+            .workers()
             .register_in_tx(
                 tx,
                 NewWorker {
@@ -374,7 +390,7 @@ impl ControlPlane {
             )
             .await?;
         let worker = self
-            .workers
+            .workers()
             .bind_incarnation_in_tx(tx, worker.id, input.node_id, input.incarnation_id)
             .await?;
         self.append_worker_registration_events(tx, &worker, now)
@@ -394,12 +410,12 @@ impl ControlPlane {
 
     async fn append_worker_registration_events(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker: &voom_store::repo::execution::workers::Worker,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -412,7 +428,7 @@ impl ControlPlane {
         )
         .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker.id.0),
@@ -429,7 +445,7 @@ impl ControlPlane {
 
     async fn record_declared_capability_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         declaration: &RemoteWorkerDeclaration,
         operation: voom_core::OperationKind,
@@ -454,7 +470,7 @@ impl ControlPlane {
             None => (Vec::new(), json!({})),
         };
         let capability = self
-            .workers
+            .workers()
             .record_capability_in_tx(
                 tx,
                 NewCapability {
@@ -472,7 +488,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker_id.0),
@@ -488,13 +504,13 @@ impl ControlPlane {
 
     async fn record_declared_grant_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
         declaration: &RemoteWorkerDeclaration,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         let grant = self
-            .workers
+            .workers()
             .record_grant_in_tx(
                 tx,
                 NewGrant {
@@ -513,7 +529,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Worker,
             Some(worker_id.0),
@@ -528,7 +544,7 @@ impl ControlPlane {
 
     pub(crate) async fn end_incarnation_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         node_id: voom_core::NodeId,
         incarnation_id: voom_core::NodeIncarnationId,
         status: NodeIncarnationStatus,
@@ -538,12 +554,12 @@ impl ControlPlane {
         let stale_reason =
             ScanTerminalReason::new(format!("owner incarnation ended: {}", reason.as_str()))?;
         let retired = self
-            .workers
+            .workers()
             .retire_live_for_incarnation_in_tx(tx, incarnation_id, now)
             .await?;
         for worker in &retired {
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Worker,
                 Some(worker.id.0),
@@ -555,17 +571,17 @@ impl ControlPlane {
             .await?;
         }
         let stale_sessions = self
-            .scan_sessions
+            .scan_session_repo()
             .stale_running_for_incarnation_in_tx(tx, incarnation_id, stale_reason, now)
             .await?;
         append_scan_stale_events_in_tx(self, tx, &stale_sessions, now).await?;
         let ended = self
-            .node_incarnations
+            .node_incarnations()
             .end_in_tx(tx, incarnation_id, status, reason, now)
             .await?;
         let retired_worker_ids: Vec<WorkerId> = retired.iter().map(|worker| worker.id).collect();
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Node,
             Some(node_id.0),
@@ -584,12 +600,12 @@ impl ControlPlane {
 
     async fn reserve_activation_replay(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteActivateInput,
         route_key: &str,
         now: OffsetDateTime,
     ) -> Result<IdempotencyOutcome, VoomError> {
-        self.remote_idempotency
+        self.remote_idempotency()
             .reserve_or_replay_in_tx(
                 tx,
                 RemoteIdempotencyInput {
@@ -606,12 +622,12 @@ impl ControlPlane {
 
     async fn reserve_deactivation_replay(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: &RemoteDeactivateInput,
         route_key: &str,
         now: OffsetDateTime,
     ) -> Result<IdempotencyOutcome, VoomError> {
-        self.remote_idempotency
+        self.remote_idempotency()
             .reserve_or_replay_in_tx(
                 tx,
                 RemoteIdempotencyInput {
@@ -649,6 +665,15 @@ fn validate_root_proofs(proofs: &[super::RemoteStorageRootProof]) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn validate_max_parallel_jobs(max_parallel_jobs: u32) -> Result<(), VoomError> {
+    if (1..=MAX_PARALLEL).contains(&max_parallel_jobs) {
+        return Ok(());
+    }
+    Err(VoomError::Config(format!(
+        "activation max_parallel_jobs must be 1..={MAX_PARALLEL}; got {max_parallel_jobs}"
+    )))
 }
 
 fn validate_manifest(workers: &[RemoteWorkerDeclaration]) -> Result<(), VoomError> {

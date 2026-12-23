@@ -1,5 +1,5 @@
 use voom_events::EventKind;
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 
 pub(crate) async fn count(cp: &crate::ControlPlane, kind: EventKind) -> usize {
     cp.events()
@@ -25,7 +25,7 @@ pub(crate) async fn cp() -> (crate::ControlPlane, voom_test_support::TempDatabas
     let _ = voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(
             voom_core::rng_test_support::FrozenRng::new(u32::MAX),

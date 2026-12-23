@@ -2,7 +2,6 @@
 //! call with one or more event-append calls inside the same transaction.
 
 use serde_json::Value as JsonValue;
-use sqlx::{Sqlite, Transaction};
 use time::{Duration, OffsetDateTime};
 use voom_core::{FailureClass, LeaseId, TicketId, VoomError};
 use voom_events::payload::TicketReadyPayload;
@@ -13,6 +12,7 @@ use voom_events::payload::{
     TicketSucceededPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::execution::leases::{
     ExpireReport, ForceReleaseOutcome, Lease, LeaseAcquireOutcome, NewLease,
 };
@@ -64,7 +64,7 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub(crate) async fn acquire_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLease,
     ) -> Result<Lease, VoomError> {
         self.try_acquire_lease_in_tx(tx, input)
@@ -74,16 +74,16 @@ impl ControlPlane {
 
     pub(crate) async fn try_acquire_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewLease,
     ) -> Result<LeaseAcquireOutcome, VoomError> {
         let now = input.now;
-        let outcome = self.leases.try_acquire_in_tx(tx, input).await?;
+        let outcome = self.leases().try_acquire_in_tx(tx, input).await?;
         let LeaseAcquireOutcome::Acquired(lease) = &outcome else {
             return Ok(outcome);
         };
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Lease,
             Some(lease.id.0),
@@ -98,14 +98,14 @@ impl ControlPlane {
         )
         .await?;
         let ticket = self
-            .tickets
+            .tickets()
             .get_in_tx(tx, lease.ticket_id)
             .await?
             .ok_or_else(|| {
                 VoomError::Internal("acquire_lease: ticket vanished mid-tx".to_owned())
             })?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Ticket,
             Some(ticket.id.0),
@@ -170,12 +170,15 @@ impl ControlPlane {
     /// Propagates `SqliteLeaseRepo::heartbeat_in_tx` errors.
     pub(crate) async fn heartbeat_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         ttl: Duration,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
-        let lease = self.leases.heartbeat_in_tx(tx, lease_id, ttl, now).await?;
+        let lease = self
+            .leases()
+            .heartbeat_in_tx(tx, lease_id, ttl, now)
+            .await?;
         SqliteAudioExtractOperationRepo::renew_claims_for_lease_in_tx(
             tx,
             lease_id,
@@ -224,14 +227,17 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub(crate) async fn release_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         result: JsonValue,
         now: OffsetDateTime,
     ) -> Result<Lease, VoomError> {
-        let lease = self.leases.release_in_tx(tx, lease_id, result, now).await?;
+        let lease = self
+            .leases()
+            .release_in_tx(tx, lease_id, result, now)
+            .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Lease,
             Some(lease.id.0),
@@ -247,7 +253,7 @@ impl ControlPlane {
         )
         .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Ticket,
             Some(lease.ticket_id.0),
@@ -259,17 +265,17 @@ impl ControlPlane {
         )
         .await?;
         let dependents = self
-            .tickets
+            .tickets()
             .list_dependents_in_tx(tx, lease.ticket_id)
             .await?;
         for dep in dependents {
             let promoted = self
-                .tickets
+                .tickets()
                 .mark_ready_if_unblocked_in_tx(tx, dep.id, now)
                 .await?;
             for t in &promoted {
                 append_event(
-                    &self.events,
+                    &self.events(),
                     tx,
                     SubjectType::Ticket,
                     Some(t.id.0),
@@ -310,7 +316,7 @@ impl ControlPlane {
     /// Propagates repo and event-append errors.
     pub(crate) async fn fail_lease_in_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         reason: String,
         class: FailureClass,
@@ -323,11 +329,11 @@ impl ControlPlane {
         // a single jitter value per call so the snapshot is safe.
         let mut shot = self.snapshot_rng();
         let lease = self
-            .leases
+            .leases()
             .fail_in_tx(tx, lease_id, class, now, &mut shot)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Lease,
             Some(lease.id.0),
@@ -343,14 +349,14 @@ impl ControlPlane {
         )
         .await?;
         let ticket = self
-            .tickets
+            .tickets()
             .get_in_tx(tx, lease.ticket_id)
             .await?
             .ok_or_else(|| VoomError::Internal("fail_lease: ticket vanished mid-tx".to_owned()))?;
         match ticket.state {
             TicketState::Ready => {
                 append_event(
-                    &self.events,
+                    &self.events(),
                     tx,
                     SubjectType::Ticket,
                     Some(ticket.id.0),
@@ -378,7 +384,7 @@ impl ControlPlane {
                     )
                     .await?;
                 append_event(
-                    &self.events,
+                    &self.events(),
                     tx,
                     SubjectType::Ticket,
                     Some(ticket.id.0),
@@ -421,13 +427,13 @@ impl ControlPlane {
         // deferred `BEGIN` would fail the lock upgrade under a concurrent
         // writer without ever consulting `busy_timeout` (ADR 0083, #546).
         let mut tx = begin_read_then_write(&self.pool, "leases: expire_due").await?;
-        let report = self.leases.expire_due_in_tx(&mut tx, now).await?;
+        let report = self.leases().expire_due_in_tx(&mut tx, now).await?;
         for &(lease_id, ticket_id) in &report.pairs {
             self.emit_expire_pair(&mut tx, lease_id, ticket_id, &report, now)
                 .await?;
             if !report.requeued_tickets.contains(&ticket_id) {
                 let ticket = self
-                    .tickets
+                    .tickets()
                     .get_in_tx(&mut tx, ticket_id)
                     .await?
                     .ok_or_else(|| {
@@ -445,14 +451,14 @@ impl ControlPlane {
 
     async fn emit_expire_pair(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
         ticket_id: TicketId,
         report: &ExpireReport,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Lease,
             Some(lease_id.0),
@@ -465,7 +471,7 @@ impl ControlPlane {
         .await?;
         if report.requeued_tickets.contains(&ticket_id) {
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Ticket,
                 Some(ticket_id.0),
@@ -503,7 +509,7 @@ impl ControlPlane {
                 )
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 tx,
                 SubjectType::Ticket,
                 Some(ticket_id.0),
@@ -548,11 +554,11 @@ impl ControlPlane {
         require_audit_field("reason", &reason)?;
         let mut tx = begin_read_then_write(&self.pool, "leases: force_release_lease").await?;
         let outcome = self
-            .leases
+            .leases()
             .force_release_in_tx(&mut tx, lease_id, also_requeue, now)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Lease,
             Some(outcome.lease.id.0),
@@ -568,7 +574,7 @@ impl ControlPlane {
         .await?;
         if outcome.ticket_requeued {
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::Ticket,
                 Some(outcome.lease.ticket_id.0),
@@ -596,7 +602,7 @@ impl ControlPlane {
                 )
                 .await?;
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::Ticket,
                 Some(outcome.lease.ticket_id.0),

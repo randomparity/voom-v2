@@ -1,27 +1,27 @@
 use serde_json::{Value, json};
-use sqlx::{Sqlite, Transaction};
 use std::time::Duration;
 use voom_core::VoomError;
 use voom_events::payload::MediaSnapshotRecordedPayload;
 use voom_events::{Event, SubjectType};
 use voom_plan::planner::remux::is_cover_art;
 use voom_policy::{MediaSnapshotInput, TargetRef};
-use voom_store::repo::media::identity::{MediaSnapshot, MediaSnapshotRepo, NewMediaSnapshot};
+use voom_store::StoreTx;
+use voom_store::repo::media::identity::{MediaSnapshot, NewMediaSnapshot};
 
 use crate::ControlPlane;
 use crate::cases::append_event;
 
 pub(crate) async fn record_with_event_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: NewMediaSnapshot,
 ) -> Result<MediaSnapshot, VoomError> {
     let snapshot = control_plane
-        .identity
+        .identity()
         .record_media_snapshot_in_tx(tx, input)
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::MediaSnapshot,
         Some(snapshot.id.0),

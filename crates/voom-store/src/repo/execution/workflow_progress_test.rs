@@ -44,7 +44,11 @@ async fn fixture() -> (
     .execute(&pool)
     .await
     .unwrap();
-    (SqliteWorkflowProgressRepo::new(pool.clone()), pool, tmp)
+    (
+        SqliteWorkflowProgressRepo::new(pool.clone().into()),
+        pool,
+        tmp,
+    )
 }
 
 #[tokio::test]

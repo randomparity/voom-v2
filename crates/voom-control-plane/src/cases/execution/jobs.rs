@@ -1,6 +1,6 @@
 //! Job-lifecycle use cases. Each method opens a transaction, calls the
 //! `SqliteJobRepo` `_in_tx` form, emits the matching event via
-//! `EventRepo::append_in_tx`, then commits.
+//! `SqliteEventRepo::append_in_tx`, then commits.
 
 use time::OffsetDateTime;
 use voom_core::{JobId, VoomError};
@@ -8,6 +8,7 @@ use voom_events::payload::{
     JobCancelledPayload, JobFailedPayload, JobOpenedPayload, JobSucceededPayload,
 };
 use voom_events::{Event, SubjectType};
+use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::{Job, NewJob};
 
 use crate::ControlPlane;
@@ -22,12 +23,12 @@ impl ControlPlane {
     /// Propagates job insertion and event append failures.
     pub(crate) async fn open_job_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewJob,
     ) -> Result<Job, VoomError> {
-        let job = self.jobs.create_in_tx(tx, input.clone()).await?;
+        let job = self.jobs().create_in_tx(tx, input.clone()).await?;
         append_event(
-            &self.events,
+            &self.events(),
             tx,
             SubjectType::Job,
             Some(job.id.0),
@@ -45,7 +46,7 @@ impl ControlPlane {
     /// Open a new job and emit `job.opened` in the same transaction.
     ///
     /// # Errors
-    /// Propagates `SqliteJobRepo::create_in_tx` and `EventRepo::append_in_tx` errors.
+    /// Propagates `SqliteJobRepo::create_in_tx` and `SqliteEventRepo::append_in_tx` errors.
     pub async fn open_job(&self, input: NewJob) -> Result<Job, VoomError> {
         let mut tx = begin_write_first(&self.pool, "jobs: open_job").await?;
         let job = self.open_job_in_tx(&mut tx, input).await?;
@@ -59,9 +60,9 @@ impl ControlPlane {
     /// Propagates `SqliteJobRepo::succeed_in_tx` and event-append errors.
     pub async fn succeed_job(&self, id: JobId, now: OffsetDateTime) -> Result<Job, VoomError> {
         let mut tx = begin_write_first(&self.pool, "jobs: succeed_job").await?;
-        let job = self.jobs.succeed_in_tx(&mut tx, id, now).await?;
+        let job = self.jobs().succeed_in_tx(&mut tx, id, now).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Job,
             Some(id.0),
@@ -86,9 +87,9 @@ impl ControlPlane {
     ) -> Result<Job, VoomError> {
         require_audit_field("reason", &reason)?;
         let mut tx = begin_write_first(&self.pool, "jobs: fail_job").await?;
-        let job = self.jobs.fail_in_tx(&mut tx, id, now).await?;
+        let job = self.jobs().fail_in_tx(&mut tx, id, now).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Job,
             Some(id.0),
@@ -112,9 +113,9 @@ impl ControlPlane {
     ) -> Result<Job, VoomError> {
         require_audit_field("reason", &reason)?;
         let mut tx = begin_write_first(&self.pool, "jobs: cancel_job").await?;
-        let job = self.jobs.cancel_in_tx(&mut tx, id, now).await?;
+        let job = self.jobs().cancel_in_tx(&mut tx, id, now).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::Job,
             Some(id.0),

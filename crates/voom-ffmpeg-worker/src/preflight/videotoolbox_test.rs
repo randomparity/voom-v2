@@ -288,6 +288,71 @@ fn capacity_failure_reaps_remaining_processes() {
     assert!(!status.success());
 }
 
+/// The probe's own read of the progress FIFO is the synchronization point: the
+/// session is alive when the read starts and has exited before it returns a frame.
+#[cfg(unix)]
+#[test]
+fn session_that_exits_while_its_progress_is_read_does_not_prove_overlap() {
+    let temp = tempfile::tempdir().unwrap();
+    let progress = temp.path().join("session.progress");
+    let made = Command::new("mkfifo").arg(&progress).status().unwrap();
+    assert!(made.success());
+    let session = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .spawn()
+        .unwrap();
+    let pid = session.id().to_string();
+    let writer_path = progress.clone();
+    let writer = thread::spawn(move || {
+        // Opening for write blocks until the probe opens the FIFO to read it.
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(writer_path)
+            .unwrap();
+        let killed = Command::new("/bin/kill")
+            .args(["-KILL", &pid])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        wait_until_zombie(&pid);
+        std::io::Write::write_all(&mut fifo, b"frame=1\nprogress=continue\n").unwrap();
+    });
+    let mut children = vec![session];
+
+    let result = require_overlapping_first_frames(
+        "test",
+        &mut children,
+        &[progress],
+        std::time::Instant::now() + PROBE_TIMEOUT,
+    );
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("before overlap proof"), "{error}");
+    assert!(children.is_empty());
+    writer.join().unwrap();
+}
+
+/// A zombie has exited but is not reaped, so the probe's next `try_wait` sees it.
+#[cfg(unix)]
+fn wait_until_zombie(pid: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if state.starts_with('Z') {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session {pid} did not exit; process state `{state}`"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 #[ignore = "requires the host FFmpeg VideoToolbox stack"]

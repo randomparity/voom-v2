@@ -16,7 +16,7 @@ Inputs were generated one-second 64×64 media; each mode used a fresh retained p
 
 The actual files were `group-proof-failures.json` for owner modes and `failures.json` for clones.
 Owner commands: `just check-owner-publication <fresh-extract> extract` and the analogous `abort`.
-Clone commands used `python3 scripts/issue-733-reuse-clone-regression.py` with fresh `--workdir`
+Clone commands used `scripts/issue-733-reuse-clone-regression.py` (since removed; see git history at `13a5d0d5`) with fresh `--workdir`
 and `--mode reuse` or `--mode late-rollback`. Reuse read `<extract>/stack/voom.db`; late rollback read the
 actual `<extract>/stack/prepublication-recovery.db`. Directory tokens above redact private paths.
 Owner timings include their requested Cargo build; cache conditions were not controlled.

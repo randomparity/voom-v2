@@ -3,7 +3,7 @@
 Operator procedures for running and recovering a VOOM installation from the
 `voom` CLI. Each runbook exercises part of the durable control-plane surface
 proven daemon-ready in the Sprint 17 closeout matrix
-(`docs/superpowers/specs/2026-07-02-voom-sprint-17-closeout.md`).
+([`docs/specs/2026-07-02-voom-sprint-17-closeout.md`](../specs/2026-07-02-voom-sprint-17-closeout.md)).
 
 | Runbook | What it covers | Matrix rows it exercises |
 |---|---|---|
@@ -20,7 +20,7 @@ recovery path to a CLI/API command and a test. These runbooks are the
 
 - The **operator-real-media-execution** runbook is the human procedure behind the
   operator execution e2e test
-  (`crates/voom-cli/tests/operator_execution_e2e.rs`) and the `run-local`
+  (`crates/voom-cli/tests/e2e/operator_execution_e2e.rs`) and the `run-local`
   lifecycle tests. It is how an operator drives the node/worker-grant, policy,
   input-set, artifact, and report state families before any daemon automates
   them.

@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId};
+use voom_worker_protocol::container_extent::find_incomplete_container;
 use voom_worker_protocol::{
-    OperationDispatch, OperationFuture, OperationHandler, OperationKind, OperationRequest,
-    OperationResponse, ProgressFrame, ProtocolError, VerifyArtifactExpectedFacts,
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, OperationDispatch, OperationFuture, OperationHandler, OperationKind,
+    OperationRequest, OperationResponse, ProgressFrame, ProtocolError, VerifyArtifactExpectedFacts,
+    VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
-use crate::observe::{ObserveError, observe_file_facts};
+use crate::observe::{ObserveError, observe_error, observe_file_facts};
 
 const PROVIDER: &str = "voom-verify-artifact-worker";
 
@@ -21,6 +22,10 @@ pub enum VerifyArtifactError {
         payload: serde_json::Value,
     },
     ArtifactChecksumMismatch {
+        message: String,
+        payload: serde_json::Value,
+    },
+    MalformedMedia {
         message: String,
         payload: serde_json::Value,
     },
@@ -36,6 +41,7 @@ impl VerifyArtifactError {
         match self {
             Self::ArtifactUnavailable { .. } => FailureClass::ArtifactUnavailable,
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
+            Self::MalformedMedia { .. } => FailureClass::MalformedMedia,
             Self::MalformedWorkerResult { .. } => FailureClass::MalformedWorkerResult,
         }
     }
@@ -50,6 +56,7 @@ impl VerifyArtifactError {
         match self {
             Self::ArtifactUnavailable { payload, .. }
             | Self::ArtifactChecksumMismatch { payload, .. }
+            | Self::MalformedMedia { payload, .. }
             | Self::MalformedWorkerResult { payload, .. } => payload.clone(),
         }
     }
@@ -64,6 +71,7 @@ impl Display for VerifyArtifactError {
             Self::ArtifactChecksumMismatch { message, .. } => {
                 write!(f, "artifact checksum mismatch: {message}")
             }
+            Self::MalformedMedia { message, .. } => write!(f, "malformed media: {message}"),
             Self::MalformedWorkerResult { message, .. } => {
                 write!(f, "malformed worker result: {message}")
             }
@@ -121,6 +129,7 @@ async fn verify_artifact(
         .await
         .map_err(VerifyArtifactError::from)?;
     verify_expected_facts(&observed, &request.expected)?;
+    reject_incomplete_artifact(&path).await?;
 
     Ok(VerifyArtifactResult {
         status: VerifyArtifactStatus::Verified,
@@ -128,6 +137,25 @@ async fn verify_artifact(
         provider_version: env!("CARGO_PKG_VERSION").to_owned(),
         observed,
     })
+}
+
+/// Refuse an artifact that is shorter than its container declares. A file that
+/// needs no change reaches no other step that would notice.
+async fn reject_incomplete_artifact(path: &Path) -> Result<(), VerifyArtifactError> {
+    match find_incomplete_container(path)
+        .await
+        .map_err(observe_error)?
+    {
+        None => Ok(()),
+        Some(incomplete) => Err(VerifyArtifactError::MalformedMedia {
+            message: incomplete.to_string(),
+            payload: serde_json::json!({
+                "stage": "artifact_extent",
+                "declared_bytes": incomplete.declared_bytes,
+                "actual_bytes": incomplete.actual_bytes,
+            }),
+        }),
+    }
 }
 
 /// Reject any artifact path the control plane should never produce: a
@@ -191,7 +219,7 @@ fn containment_error(message: String) -> VerifyArtifactError {
 }
 
 fn verify_expected_facts(
-    observed: &VerifyArtifactObservedFacts,
+    observed: &ObservedFileFacts,
     expected: &VerifyArtifactExpectedFacts,
 ) -> Result<(), VerifyArtifactError> {
     if observed.size_bytes == expected.size_bytes && observed.content_hash == expected.content_hash

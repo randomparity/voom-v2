@@ -2,6 +2,7 @@
 //! writes with matching identity and `asset_bundle.*` events.
 
 use std::path::Path;
+use voom_store::StoreTx;
 
 use time::OffsetDateTime;
 use voom_core::{BundleId, FileAssetId, FileVersionId, MediaVariantId, MediaWorkId, VoomError};
@@ -13,9 +14,7 @@ use voom_events::{Event, SubjectType};
 use voom_store::repo::media::bundles::{
     AssetBundle, BundleMember, BundleMemberRole, NewAssetBundle, NewBundleMember,
 };
-use voom_store::repo::media::identity::{
-    FileVersionRepo, MediaVariantRepo, MediaWorkKind, MediaWorkRepo, NewMediaVariant, NewMediaWork,
-};
+use voom_store::repo::media::identity::{MediaWorkKind, NewMediaVariant, NewMediaWork};
 
 use crate::ControlPlane;
 
@@ -31,7 +30,7 @@ pub(crate) struct PrimaryBundleResolution {
 impl ControlPlane {
     pub(crate) async fn resolve_or_create_primary_bundle_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
         source_path: &Path,
         observed_at: OffsetDateTime,
@@ -61,19 +60,19 @@ impl ControlPlane {
 
     async fn primary_bundle_for_file_version_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
     ) -> Result<(FileAssetId, Option<BundleId>), VoomError> {
         let version = self
-            .identity
+            .identity()
             .get_file_version_in_tx(tx, file_version_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("file_version {file_version_id}")))?;
-        self.identity
+        self.identity()
             .require_active_file_versions_in_tx(tx, &[(version.file_asset_id, file_version_id)])
             .await?;
         let member = self
-            .bundles
+            .bundles()
             .get_member_by_file_asset_in_tx(tx, version.file_asset_id)
             .await?;
         let Some(member) = member else {
@@ -95,9 +94,9 @@ impl ControlPlane {
     pub async fn create_bundle(&self, input: NewAssetBundle) -> Result<AssetBundle, VoomError> {
         let created_at = input.created_at;
         let mut tx = begin_write_first(&self.pool, "bundles: create_bundle").await?;
-        let bundle = self.bundles.create_in_tx(&mut tx, input).await?;
+        let bundle = self.bundles().create_in_tx(&mut tx, input).await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetBundle,
             Some(bundle.id.0),
@@ -129,7 +128,7 @@ impl ControlPlane {
     ) -> Result<BundleMember, VoomError> {
         let mut tx = begin_write_first(&self.pool, "bundles: add_bundle_member").await?;
         let member = self
-            .bundles
+            .bundles()
             .add_member_in_tx(
                 &mut tx,
                 NewBundleMember {
@@ -140,7 +139,7 @@ impl ControlPlane {
             )
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetBundle,
             Some(bundle_id.0),
@@ -173,11 +172,11 @@ impl ControlPlane {
     ) -> Result<BundleMember, VoomError> {
         let mut tx = begin_write_first(&self.pool, "bundles: remove_bundle_member").await?;
         let removed = self
-            .bundles
+            .bundles()
             .remove_member_in_tx(&mut tx, bundle_id, file_asset_id)
             .await?;
         append_event(
-            &self.events,
+            &self.events(),
             &mut tx,
             SubjectType::AssetBundle,
             Some(bundle_id.0),
@@ -202,7 +201,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates `SqliteBundleRepo::get` errors.
     pub async fn get_bundle(&self, id: BundleId) -> Result<Option<AssetBundle>, VoomError> {
-        self.bundles.get(id).await
+        self.bundles().get(id).await
     }
 
     /// List all bundles for a media variant.
@@ -213,7 +212,7 @@ impl ControlPlane {
         &self,
         media_variant_id: MediaVariantId,
     ) -> Result<Vec<AssetBundle>, VoomError> {
-        self.bundles.list_by_variant(media_variant_id).await
+        self.bundles().list_by_variant(media_variant_id).await
     }
 
     /// List bundles newest first (`id DESC`) with member counts,
@@ -226,7 +225,7 @@ impl ControlPlane {
         after_id: Option<u64>,
         limit: u32,
     ) -> Result<Vec<(AssetBundle, u64)>, VoomError> {
-        self.bundles.list_all(after_id, limit).await
+        self.bundles().list_all(after_id, limit).await
     }
 
     /// List members of a bundle.
@@ -237,13 +236,13 @@ impl ControlPlane {
         &self,
         bundle_id: BundleId,
     ) -> Result<Vec<BundleMember>, VoomError> {
-        self.bundles.list_members(bundle_id).await
+        self.bundles().list_members(bundle_id).await
     }
 }
 
 async fn create_primary_bundle_identity_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     file_asset_id: FileAssetId,
     display_name: String,
     observed_at: OffsetDateTime,
@@ -254,7 +253,7 @@ async fn create_primary_bundle_identity_in_tx(
         create_provisional_media_variant_in_tx(control_plane, tx, media_work_id, observed_at)
             .await?;
     let bundle = control_plane
-        .bundles
+        .bundles()
         .create_in_tx(
             tx,
             NewAssetBundle {
@@ -265,7 +264,7 @@ async fn create_primary_bundle_identity_in_tx(
         )
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::AssetBundle,
         Some(bundle.id.0),
@@ -283,12 +282,12 @@ async fn create_primary_bundle_identity_in_tx(
 
 async fn create_provisional_media_work_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     display_name: &str,
     observed_at: OffsetDateTime,
 ) -> Result<MediaWorkId, VoomError> {
     let work = control_plane
-        .identity
+        .identity()
         .create_media_work_in_tx(
             tx,
             NewMediaWork {
@@ -300,7 +299,7 @@ async fn create_provisional_media_work_in_tx(
         )
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::MediaWork,
         Some(work.id.0),
@@ -318,12 +317,12 @@ async fn create_provisional_media_work_in_tx(
 
 async fn create_provisional_media_variant_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     media_work_id: MediaWorkId,
     observed_at: OffsetDateTime,
 ) -> Result<MediaVariantId, VoomError> {
     let variant = control_plane
-        .identity
+        .identity()
         .create_media_variant_in_tx(
             tx,
             NewMediaVariant {
@@ -335,7 +334,7 @@ async fn create_provisional_media_variant_in_tx(
         )
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::MediaVariant,
         Some(variant.id.0),
@@ -353,14 +352,14 @@ async fn create_provisional_media_variant_in_tx(
 
 async fn add_primary_member_in_tx(
     control_plane: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     bundle_id: BundleId,
     file_asset_id: FileAssetId,
     observed_at: OffsetDateTime,
 ) -> Result<(), VoomError> {
     let role = BundleMemberRole::PrimaryVideo;
     control_plane
-        .bundles
+        .bundles()
         .add_member_in_tx(
             tx,
             NewBundleMember {
@@ -371,7 +370,7 @@ async fn add_primary_member_in_tx(
         )
         .await?;
     append_event(
-        &control_plane.events,
+        &control_plane.events(),
         tx,
         SubjectType::AssetBundle,
         Some(bundle_id.0),

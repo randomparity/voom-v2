@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use super::probe_file::ObservedFileFacts;
+
 pub use voom_core::{REMUX_CONTAINER_MKV, RemuxTrackGroup, is_supported_remux_container};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,17 +10,6 @@ pub struct RemuxExpectedFacts {
     pub size_bytes: u64,
     pub content_hash: String,
     pub modified_at: Option<String>,
-    pub local_file_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RemuxObservedFacts {
-    pub size_bytes: u64,
-    pub content_hash: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub modified_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_file_key: Option<String>,
 }
 
@@ -91,9 +82,9 @@ pub struct RemuxResult {
     pub status: RemuxStatus,
     pub provider: String,
     pub provider_version: String,
-    pub input_pre: RemuxObservedFacts,
-    pub input_post: RemuxObservedFacts,
-    pub output: RemuxObservedFacts,
+    pub input_pre: ObservedFileFacts,
+    pub input_post: ObservedFileFacts,
+    pub output: ObservedFileFacts,
     pub output_container: String,
     pub kept_snapshot_stream_ids: Vec<String>,
     pub default_snapshot_stream_ids: Vec<String>,

@@ -2,6 +2,10 @@
 //! records (T12, #281). Thin delegations to the store repos, stamping the
 //! injected clock on create/update. Read semantics and the fail-closed gate that
 //! consumes safety policies live in `safety_gate.rs`.
+//!
+//! The scheduling-policy half is unwired today: no scheduler reads it. It is
+//! retained for the daemon (#1026); see `docs/adr/0028`. Safety policies are
+//! live (consumed by the safety gate).
 
 use voom_core::VoomError;
 use voom_store::repo::policy::safety_policies::{NewSafetyPolicy, SafetyPolicy};
@@ -19,7 +23,7 @@ impl ControlPlane {
         &self,
         input: NewSchedulingPolicy,
     ) -> Result<SchedulingPolicy, VoomError> {
-        self.scheduling_policies
+        self.scheduling_policies()
             .create(input, self.clock().now())
             .await
     }
@@ -32,7 +36,7 @@ impl ControlPlane {
         &self,
         slug: &str,
     ) -> Result<Option<SchedulingPolicy>, VoomError> {
-        self.scheduling_policies.get_by_slug(slug).await
+        self.scheduling_policies().get_by_slug(slug).await
     }
 
     /// List scheduling policies ordered by slug.
@@ -40,7 +44,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn list_scheduling_policies(&self) -> Result<Vec<SchedulingPolicy>, VoomError> {
-        self.scheduling_policies.list().await
+        self.scheduling_policies().list().await
     }
 
     /// Full-replace update of the scheduling policy keyed by `input.slug`.
@@ -52,7 +56,7 @@ impl ControlPlane {
         &self,
         input: NewSchedulingPolicy,
     ) -> Result<Option<SchedulingPolicy>, VoomError> {
-        self.scheduling_policies
+        self.scheduling_policies()
             .update(input, self.clock().now())
             .await
     }
@@ -62,7 +66,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn delete_scheduling_policy(&self, slug: &str) -> Result<bool, VoomError> {
-        self.scheduling_policies.delete(slug).await
+        self.scheduling_policies().delete(slug).await
     }
 
     /// Create a safety policy.
@@ -73,7 +77,9 @@ impl ControlPlane {
         &self,
         input: NewSafetyPolicy,
     ) -> Result<SafetyPolicy, VoomError> {
-        self.safety_policies.create(input, self.clock().now()).await
+        self.safety_policies()
+            .create(input, self.clock().now())
+            .await
     }
 
     /// Read a safety policy by slug.
@@ -81,7 +87,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn get_safety_policy(&self, slug: &str) -> Result<Option<SafetyPolicy>, VoomError> {
-        self.safety_policies.get_by_slug(slug).await
+        self.safety_policies().get_by_slug(slug).await
     }
 
     /// List safety policies ordered by slug.
@@ -89,7 +95,7 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn list_safety_policies(&self) -> Result<Vec<SafetyPolicy>, VoomError> {
-        self.safety_policies.list().await
+        self.safety_policies().list().await
     }
 
     /// Full-replace update of the safety policy keyed by `input.slug`.
@@ -101,7 +107,9 @@ impl ControlPlane {
         &self,
         input: NewSafetyPolicy,
     ) -> Result<Option<SafetyPolicy>, VoomError> {
-        self.safety_policies.update(input, self.clock().now()).await
+        self.safety_policies()
+            .update(input, self.clock().now())
+            .await
     }
 
     /// Delete a safety policy by slug. `Ok(true)` when a row was removed.
@@ -109,6 +117,6 @@ impl ControlPlane {
     /// # Errors
     /// Propagates database errors.
     pub async fn delete_safety_policy(&self, slug: &str) -> Result<bool, VoomError> {
-        self.safety_policies.delete(slug).await
+        self.safety_policies().delete(slug).await
     }
 }

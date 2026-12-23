@@ -138,18 +138,16 @@ drain set.** Draining only those seven leaves `scan_library`, `probe_file`, `has
 `verify_artifact`, and `delete_artifact` behind; `verify_artifact` has a production
 producer today, so that is not a theoretical omission.
 
-**What skipping the drain actually looks like.** The first undrained byte-touching ticket
-the dispatch loop polls aborts the entire workflow run it belongs to
-(`executor/expansion.rs::ready_workflow_tickets`), naming the ticket and the decode error.
-Well-formed tickets in the same workflow that had not yet dispatched do not run, and the
-expansion children they would have produced are never created.
+**What skipping the drain actually looks like.** When the dispatch loop polls an
+undrained byte-touching ticket, it fails that ticket alone, without a lease
+(`executor/spawn.rs`, ADR 0149). The ticket gets a `malformed_ticket_payload`
+`terminal_failure` issue (ADR 0018) naming the ticket and the decode error. Well-formed
+tickets in the same workflow keep running under the run's failure mode. Under an `Abort`
+error strategy the job still fails once in-flight work drains.
 
-The signal is therefore a failed run, not a per-ticket `terminal_failure` issue (ADR
-0018): such a ticket never leases, so it never reaches the terminal transition that would
-open one. Issue #486 tracks giving it a lease-free terminal failure path, which is what
-would let the run skip it and carry on; until that lands, treat the drain as required
-rather than advisable, and size the window on the assumption that a missed ticket costs
-its whole workflow. Fold the drain into the ADR 0055 flag-day root-assignment and rescan
+The undrained ticket's own work is lost, as are the expansion children it would have
+produced. Treat the drain as required rather than advisable, and size the window so that
+no ticket is missed. Fold the drain into the ADR 0055 flag-day root-assignment and rescan
 procedure, which such a deployment already owes.
 
 The same drain covers a second break in the same release, and must be stated to,
@@ -182,13 +180,21 @@ marker. So editing that mapping invalidates every in-flight persisted ticket for
 affected operations, with the same symptom as above: an undecodable row, no possible
 backfill, and a drain required.
 
-That edit is already scheduled. Closing #484 adds a second `storage_root` entry naming
-the true destination root on the seven output-producing operations — `remux`,
-`transcode_video`, `transcode_audio`, `extract_audio`, `edit_tracks`, `back_up_file`,
-and `commit_artifact` — which invalidates every such ticket written by this release.
-Adding an entry is cheap in the *vocabulary* and not cheap in the *stored rows*,
-because the equality check binds the list rather than any single entry. Plan the same
-quiesce-and-drain into that deployment.
+The release that closes #484 makes that edit (ADR 0147). The change covers the seven
+output-producing operations: `remux`, `transcode_video`, `transcode_audio`,
+`extract_audio`, `edit_tracks`, `back_up_file`, and `commit_artifact`. Their `write`
+entry moves from the source root to the root the ticket writes into, which is staging, or
+the backup root for `back_up_file`. Their rendered payload also gains a required
+`rendered_payload.destination_storage_root_id`. Every such ticket written by an earlier
+release lacks that key, so the new binary cannot decode it. The row never recorded the
+destination, so no backfill is possible. Quiesce and drain those seven operations before
+the swap. The drain is mandatory rather than advisable, and an undrained row is not
+limited to its own lost work:
+- The executor fails the row alone, and its work and expansion children are lost.
+- Remote acquisition fails every acquire that reaches an undrained ticket of a
+  node-local-dispatch kind.
+- Owner-local admission lets an undrained `edit_tracks` or `commit_artifact` ticket
+  through without the owner check.
 
 The alternative — a declaration schema version plus a reader tolerant of older
 mappings — is deliberately not taken. It is more machinery than the risk warrants and

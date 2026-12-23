@@ -195,20 +195,6 @@ fn use_lease_id_displays_inner_u64() {
 }
 
 #[test]
-fn commit_id_displays_inner_u64() {
-    assert_eq!(CommitId(9).to_string(), "9");
-}
-
-#[test]
-fn commit_id_round_trips_through_json() {
-    let id = CommitId(42);
-    let json = serde_json::to_string(&id).unwrap();
-    assert_eq!(json, "42");
-    let back: CommitId = serde_json::from_str(&json).unwrap();
-    assert_eq!(id, back);
-}
-
-#[test]
 fn external_system_id_display_and_json_match_public_id_contract() {
     let id = ExternalSystemId(42);
     assert_eq!(id.to_string(), "42");

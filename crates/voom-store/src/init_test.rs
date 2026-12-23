@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use super::*;
 use crate::pool::connect;
-use crate::repo::audit::events::{EventFilter, EventRepo, Page, SqliteEventRepo};
-use crate::schema::{expected_migrations, probe_schema};
+use crate::repo::audit::events::{EventFilter, Page, SqliteEventRepo};
+use crate::schema::{expected_migrations, probe_schema_raw};
 use sqlx::Connection;
 use sqlx::migrate::{Migrate, Migration, MigrationType, Migrator};
 use voom_events::{Event, EventKind};
@@ -13,7 +13,7 @@ async fn init_in_memory_applies_every_embedded_migration() {
     let pool = connect("sqlite::memory:").await.unwrap();
     let report = init_on(&pool).await.unwrap();
     assert!(!report.already_initialized);
-    assert_eq!(expected_migrations(), 7);
+    assert_eq!(expected_migrations(), 12);
     assert_eq!(report.migrations_applied, expected_migrations());
 }
 
@@ -27,7 +27,7 @@ async fn init_emits_schema_initialized_on_fresh_db() {
 
     // Read the events table — there should be exactly one schema.initialized row.
     let pool = connect(&url).await.unwrap();
-    let repo = SqliteEventRepo::new(pool);
+    let repo = SqliteEventRepo::new(pool.into());
     let page = repo
         .list(
             EventFilter {
@@ -63,10 +63,10 @@ async fn schema_initialized_event_emitted_on_recovery() {
 
     // Sanity: the schema is current, and no schema.initialized row exists.
     assert!(matches!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema_raw(&pool).await.unwrap(),
         SchemaState::Current { .. }
     ));
-    let repo = SqliteEventRepo::new(pool.clone());
+    let repo = SqliteEventRepo::new(pool.clone().into());
     let page = repo
         .list(
             EventFilter {
@@ -153,7 +153,7 @@ async fn concurrent_inits_never_double_write_schema_initialized() {
     }
 
     let pool = connect(&url).await.unwrap();
-    let repo = SqliteEventRepo::new(pool);
+    let repo = SqliteEventRepo::new(pool.into());
     let page = repo
         .list(
             EventFilter {
@@ -183,7 +183,7 @@ async fn init_does_not_emit_when_already_initialized() {
     assert!(report.already_initialized);
 
     let pool = connect(&url).await.unwrap();
-    let repo = SqliteEventRepo::new(pool);
+    let repo = SqliteEventRepo::new(pool.into());
     let page = repo
         .list(
             EventFilter {
@@ -253,7 +253,7 @@ async fn failed_migration_rolls_back_to_partial_and_preserves_diagnostic() {
         .expect_err("invalid SQL must fail run_direct");
     drop(tx); // rolls back, releasing the lock
     drop(conn); // return the sole :memory: pool connection before probing
-    let after = probe_schema(&pool).await.unwrap();
+    let after = probe_schema_raw(&pool).await.unwrap();
 
     assert!(
         matches!(after, SchemaState::Partial { .. }),
@@ -408,7 +408,7 @@ async fn probe_after_init_then_extra_row_returns_too_new() {
     .await
     .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::TooNew { applied, expected } => {
             assert_eq!(expected, expected_migrations());
             assert!(applied > expected);
@@ -422,7 +422,7 @@ async fn probe_after_init_then_checksum_mutation_returns_too_new() {
     let pool = connect("sqlite::memory:").await.unwrap();
     init_on(&pool).await.unwrap();
     assert!(matches!(
-        probe_schema(&pool).await.unwrap(),
+        probe_schema_raw(&pool).await.unwrap(),
         SchemaState::Current { .. }
     ));
 
@@ -431,7 +431,7 @@ async fn probe_after_init_then_checksum_mutation_returns_too_new() {
         .await
         .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::TooNew { applied, expected } => {
             assert_eq!(applied, expected, "count unchanged; only checksum differs");
         }
@@ -449,7 +449,7 @@ async fn probe_returns_dirty_when_known_version_row_marked_failed() {
         .await
         .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::Dirty {
             failed_version,
             applied,
@@ -508,7 +508,7 @@ async fn probe_returns_too_new_when_failed_unknown_version_row_present() {
     .await
     .unwrap();
 
-    match probe_schema(&pool).await.unwrap() {
+    match probe_schema_raw(&pool).await.unwrap() {
         SchemaState::TooNew { applied, .. } => {
             assert_eq!(applied, expected_migrations(), "only successful row counts");
         }
@@ -526,7 +526,7 @@ async fn probe_after_init_then_corrupt_schema_meta_returns_migration_error() {
         .await
         .unwrap();
 
-    let err = probe_schema(&pool).await.unwrap_err();
+    let err = probe_schema_raw(&pool).await.unwrap_err();
     assert_eq!(err.code(), "DB_PARTIAL_SCHEMA");
 }
 
@@ -540,7 +540,7 @@ async fn probe_after_init_then_corrupt_schema_init_at_value_returns_migration_er
         .await
         .unwrap();
 
-    let err = probe_schema(&pool).await.unwrap_err();
+    let err = probe_schema_raw(&pool).await.unwrap_err();
     assert_eq!(err.code(), "DB_PARTIAL_SCHEMA");
 }
 
@@ -644,9 +644,11 @@ async fn migration_0037_preserves_every_scheduler_decision_column_index_and_sequ
     let report = crate::init::init_on(&pool).await.unwrap();
     // 0037 (scheduling evidence), 0038 (commit intents), 0041 (observation
     // evidence), 0042 (media dispatch preflight), 0043 (commit-intent source
-    // handle), and 0044 (commit result placement) on the base-schema-only
-    // database.
-    assert_eq!(report.migrations_applied, 6);
+    // handle), 0044 (commit result placement), 0045 (batch publication), 0046
+    // (extraction abandonment), 0047 (extraction target release), 0048
+    // (commit-intent table drop), and 0050 (FK delete-target indexes) on the
+    // base-schema-only database.
+    assert_eq!(report.migrations_applied, 11);
 
     // Every pre-existing column value survives, and the new column is NULL.
     let row = sqlx::query("SELECT * FROM scheduler_decisions WHERE id = 41")

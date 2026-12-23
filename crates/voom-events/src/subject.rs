@@ -32,8 +32,6 @@ pub enum SubjectType {
     MediaSnapshot,
     // M3 — use leases.
     AssetUseLease,
-    // M3 Phase 2 — commit safety gate.
-    CommitIntent,
     // Sprint 17 T15 — external systems.
     ExternalSystem,
 }
@@ -61,7 +59,6 @@ impl SubjectType {
             Self::IdentityEvidence => "identity_evidence",
             Self::MediaSnapshot => "media_snapshot",
             Self::AssetUseLease => "asset_use_lease",
-            Self::CommitIntent => "commit_intent",
             Self::ExternalSystem => "external_system",
         }
     }
@@ -98,7 +95,6 @@ impl SubjectType {
             "identity_evidence" => Self::IdentityEvidence,
             "media_snapshot" => Self::MediaSnapshot,
             "asset_use_lease" => Self::AssetUseLease,
-            "commit_intent" => Self::CommitIntent,
             "external_system" => Self::ExternalSystem,
             other => {
                 return Err(VoomError::database(format!(

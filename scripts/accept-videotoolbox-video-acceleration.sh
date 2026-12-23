@@ -146,18 +146,66 @@ create_profile() {
   jq -e '.status == "ok"' "$task_tmp/profile-$name.json" >/dev/null
 }
 
+# The summary's dispatch_count covers only work the control plane runs itself, so it
+# is 0 here. assert_transcode_hardware proves the single dispatch to the owner node.
 assert_production_execution() {
   local case_name=$1
   local execute_json=$2
 
   if ! jq -e \
     '.status == "ok"
-      and .data.summary.dispatch_count == 1
+      and .data.summary.per_operation.transcode_video.ticket_count == 1
+      and .data.summary.per_operation.transcode_video.success_count == 1
       and .data.summary.failure_count == 0
       and .data.file_phases[0].outcome == "committed"' \
     "$execute_json" >/dev/null; then
     echo "production workflow assertions failed for $case_name" >&2
     cat "$execute_json" >&2
+    return 1
+  fi
+}
+
+# The control plane's dispatch and the worker's result are separate durable records.
+# The worker copies its assignment from the request, so agreement shows which
+# resource the work was bound to, not an independent measurement of the device.
+assert_transcode_hardware() {
+  local case_name=$1
+  local job_id=$2
+  local expected_codec=$3
+  local expected_pixel_format=$4
+  local evidence="$task_tmp/hardware-$case_name.json"
+
+  sqlite3 "$task_tmp/media/voom.db" \
+    "SELECT json_object(
+       'assigned', json((
+         SELECT json_group_array(json_extract(k.response_json,
+           '\$.data.dispatch_payload.rendered_payload.media_dispatch.hardware_assignment'))
+         FROM remote_idempotency_keys k
+         JOIN tickets t ON t.id = json_extract(k.response_json, '\$.data.ticket_id')
+         WHERE t.job_id = $job_id
+           AND json_extract(k.response_json, '\$.data.operation') = 'transcode_video')),
+       'reported', json((
+         SELECT json_group_array(json(result)) FROM tickets
+         WHERE job_id = $job_id
+           AND kind LIKE '%transcode_video'
+           AND state = 'succeeded')))" >"$evidence"
+  if ! jq -e \
+    --arg resource_id "$resource_id" \
+    --arg expected_codec "$expected_codec" \
+    --arg expected_pixel_format "$expected_pixel_format" \
+    '{
+        backend: "video_toolbox",
+        hardware_token: ("videotoolbox:" + $resource_id),
+        resource_id: $resource_id
+      } as $want
+      | (.assigned | length) == 1
+        and .assigned[0] == $want
+        and (.reported | length) == 1
+        and .reported[0].hardware_assignment == $want
+        and .reported[0].output_video_codec == $expected_codec
+        and .reported[0].output_pixel_format == $expected_pixel_format' \
+    "$evidence" >/dev/null; then
+    echo "durable hardware evidence is wrong for $case_name; inspect $evidence" >&2
     return 1
   fi
 }
@@ -197,7 +245,6 @@ execute_case() {
     --policy-version-id "$policy_version_id" \
     --input-set-id "$input_set_id" \
     --max-in-flight-files 1 \
-    --staging-root "$task_tmp/media/staging" \
     --output-dir "$task_tmp/media/output"
   assert_production_execution "$case_name" "$execute_json"
 
@@ -220,24 +267,8 @@ execute_case() {
       and .data.file_phases[0].outcome == "committed"' \
     "$report_json" >/dev/null
 
-  local event
-  event=$(
-    sqlite3 "$task_tmp/media/voom.db" \
-      "SELECT payload FROM events
-       WHERE kind = 'artifact.transcode_succeeded'
-         AND json_extract(payload, '$.job_id') = $job_id
-       ORDER BY event_id DESC LIMIT 1"
-  )
-  jq -e \
-    --arg resource_id "$resource_id" \
-    --arg expected_codec "$expected_codec" \
-    --arg expected_pixel_format "$expected_pixel_format" \
-    '.hardware_backend == "video_toolbox"
-      and .hardware_token == ("videotoolbox:" + $resource_id)
-      and .hardware_resource_id == $resource_id
-      and .hardware_device_uuid == null
-      and .output_video_codec == $expected_codec
-      and .output_pixel_format == $expected_pixel_format' <<<"$event" >/dev/null
+  assert_transcode_hardware "$case_name" "$job_id" \
+    "$expected_codec" "$expected_pixel_format"
 
   local facts
   facts=$(
@@ -262,7 +293,6 @@ cargo test -p voom-ffmpeg-worker \
   real_videotoolbox_preflight_proves_host_pipelines \
   -- --ignored
 cargo test -p voom-control-plane videotoolbox_requirement_
-cargo test -p voom-control-plane videotoolbox_evidence_
 cargo test -p voom-ffmpeg-worker videotoolbox_
 cargo build \
   -p voom-cli \

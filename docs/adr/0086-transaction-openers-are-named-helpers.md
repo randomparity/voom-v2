@@ -27,7 +27,7 @@ production crates that touch `sqlx` found **186 pool-level transactions**:
 
 Control-plane already has the pattern this record generalises, and is 99%
 consistent with it. It does not construct SQL — `check-control-plane-sql-boundary`
-enforces that — but it does own the *transaction boundary*, because a use case
+enforces that (since replaced by `check-control-plane-sqlx-dev-only`, see ADR 0157) — but it does own the *transaction boundary*, because a use case
 composes several repository calls that must commit atomically:
 
 ```rust
@@ -187,3 +187,9 @@ which widens that crate's API by three functions.
   order.** judgment: it only reaches paths a test exercises, and it moves a
   static property into the hot path; the boundary check costs nothing at runtime
   and covers every call site whether tested or not.
+
+## Later decision: StorePool and StoreTx boundary types
+
+[ADR 0157](0157-store-pool-and-tx-boundary-types.md) (issue #1044) moves this record's rule onto the
+opaque `voom_store::StorePool` and `voom_store::StoreTx` types: the named openers take
+`&StorePool` and return `StoreTx`. The decision above is otherwise unchanged.

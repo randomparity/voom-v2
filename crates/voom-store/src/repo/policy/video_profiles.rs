@@ -1,3 +1,4 @@
+use crate::StorePool;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
 use voom_core::{TranscodeVideoProfile, VideoDecodeMode, VoomError, encoder_descriptor};
@@ -145,8 +146,10 @@ pub struct SqliteVideoProfileRepo {
 
 impl SqliteVideoProfileRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 

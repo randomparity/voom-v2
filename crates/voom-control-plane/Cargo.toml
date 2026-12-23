@@ -15,7 +15,7 @@ workspace = true
 # voom-store integration suite can drive state changes that don't have a
 # dedicated case handler (e.g. ticket_dependencies setup). Never enable in
 # production binaries — those callers must go through the case-handler
-# layer so every durable state change pairs with EventRepo::append_in_tx.
+# layer so every durable state change pairs with SqliteEventRepo::append_in_tx.
 test = ["voom-store/test"]
 
 [dependencies]
@@ -31,22 +31,22 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sqlx = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
-voom-artifact = { workspace = true }
 voom-core = { workspace = true }
 voom-events = { workspace = true }
 voom-plan = { workspace = true }
 voom-policy = { workspace = true }
-voom-scheduler = { workspace = true }
 voom-store = { workspace = true }
 voom-worker-protocol = { workspace = true }
 
 [dev-dependencies]
+sqlx = { workspace = true }
 tracing-subscriber = { workspace = true }
 voom-store = { workspace = true, features = ["test"] }
+voom-plan = { workspace = true, features = ["test"] }
+voom-policy = { workspace = true, features = ["test"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "time", "test-util"] }
 # FrozenRng/SeededRng from voom-core::rng_test_support, used by lease
@@ -57,11 +57,6 @@ voom-ffmpeg-worker = { workspace = true }
 voom-test-support = { workspace = true }
 
 [[test]]
-name = "commit_use_lease_gate"
-path = "tests/commit_use_lease_gate.rs"
-required-features = ["test"]
-
-[[test]]
-name = "recover_commit_gate"
-path = "tests/recover_commit_gate.rs"
+name = "gates"
+path = "tests/gates/main.rs"
 required-features = ["test"]

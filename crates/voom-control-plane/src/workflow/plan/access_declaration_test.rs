@@ -18,6 +18,12 @@ fn root_source() -> TicketStorageSource {
     }
 }
 
+/// The destination a same-root render resolves: the source root for an
+/// output-producing operation, nothing for any other.
+fn same_root(operation: OperationKind) -> Option<StorageRootId> {
+    destination_role(operation).map(|_| ROOT)
+}
+
 fn root_entry(rights: &[ArtifactAccessRight]) -> ArtifactAccessEntry {
     entry(root_target(ROOT), rights)
 }
@@ -90,12 +96,12 @@ fn declaration_for_matches_the_mapping_for_every_operation_and_source() {
     for (operation, expected) in mapping() {
         let Some((from_location, from_root)) = expected else {
             assert_eq!(
-                declaration_for(operation, Some(&location_source())).unwrap(),
+                declaration_for(operation, Some(&location_source()), same_root(operation)).unwrap(),
                 None,
                 "{operation:?} is not byte-touching"
             );
             assert_eq!(
-                declaration_for(operation, Some(&root_source())).unwrap(),
+                declaration_for(operation, Some(&root_source()), same_root(operation)).unwrap(),
                 None,
                 "{operation:?} is not byte-touching"
             );
@@ -106,7 +112,7 @@ fn declaration_for_matches_the_mapping_for_every_operation_and_source() {
             (root_source(), from_root),
         ];
         for (source, expected_entries) in cases {
-            let declaration = declaration_for(operation, Some(&source))
+            let declaration = declaration_for(operation, Some(&source), same_root(operation))
                 .unwrap()
                 .unwrap_or_else(|| panic!("{operation:?} declared nothing"));
             assert_eq!(
@@ -124,7 +130,8 @@ fn every_produced_declaration_is_canonical_in_construction_order() {
     // would reject them, so this proves the table is transcribed canonically.
     for operation in OperationKind::ALL {
         for source in [location_source(), root_source()] {
-            let produced = declaration_for(*operation, Some(&source)).unwrap();
+            let produced =
+                declaration_for(*operation, Some(&source), same_root(*operation)).unwrap();
             let Some(declaration) = produced else {
                 continue;
             };
@@ -139,7 +146,7 @@ fn every_produced_declaration_is_canonical_in_construction_order() {
 
 #[test]
 fn scan_library_projects_a_location_source_to_its_root() {
-    let declaration = declaration_for(OperationKind::ScanLibrary, Some(&location_source()))
+    let declaration = declaration_for(OperationKind::ScanLibrary, Some(&location_source()), None)
         .unwrap()
         .unwrap();
 
@@ -150,7 +157,7 @@ fn scan_library_projects_a_location_source_to_its_root() {
 #[test]
 fn a_byte_touching_operation_without_a_source_is_a_config_error() {
     for operation in OperationKind::ALL.iter().filter(|o| o.is_byte_touching()) {
-        let error = declaration_for(*operation, None).unwrap_err();
+        let error = declaration_for(*operation, None, same_root(*operation)).unwrap_err();
         assert!(
             matches!(error, VoomError::Config(_)),
             "{operation:?} returned {error:?}"
@@ -165,14 +172,16 @@ fn a_byte_touching_operation_without_a_source_is_a_config_error() {
 #[test]
 fn a_non_byte_touching_operation_declares_nothing_even_without_a_source() {
     for operation in OperationKind::ALL.iter().filter(|o| !o.is_byte_touching()) {
-        assert_eq!(declaration_for(*operation, None).unwrap(), None);
+        assert_eq!(declaration_for(*operation, None, None).unwrap(), None);
     }
 }
 
 #[test]
 fn a_root_source_never_names_a_location() {
     for operation in OperationKind::ALL {
-        let Some(declaration) = declaration_for(*operation, Some(&root_source())).unwrap() else {
+        let Some(declaration) =
+            declaration_for(*operation, Some(&root_source()), same_root(*operation)).unwrap()
+        else {
             continue;
         };
         assert_eq!(
@@ -184,4 +193,116 @@ fn a_root_source_never_names_a_location() {
             assert_eq!(root, ROOT);
         }
     }
+}
+
+const DESTINATION: StorageRootId = StorageRootId(9);
+
+fn output_operations() -> impl Iterator<Item = OperationKind> {
+    OperationKind::ALL
+        .iter()
+        .copied()
+        .filter(|operation| destination_role(*operation).is_some())
+}
+
+#[test]
+fn destination_roles_are_backup_for_back_up_file_and_staging_for_the_other_outputs() {
+    use media_dispatch::DestinationRole::{Backup, Staging};
+    let roles: Vec<_> = OperationKind::ALL
+        .iter()
+        .filter_map(|operation| destination_role(*operation).map(|role| (*operation, role)))
+        .collect();
+    assert_eq!(
+        roles,
+        OperationKind::ALL
+            .iter()
+            .filter_map(|operation| match operation {
+                OperationKind::BackUpFile => Some((*operation, Backup)),
+                OperationKind::Remux
+                | OperationKind::TranscodeVideo
+                | OperationKind::TranscodeAudio
+                | OperationKind::ExtractAudio
+                | OperationKind::EditTracks
+                | OperationKind::CommitArtifact => Some((*operation, Staging)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn output_write_names_the_destination_root_and_read_keeps_the_source_location() {
+    for operation in output_operations() {
+        let declaration = declaration_for(operation, Some(&location_source()), Some(DESTINATION))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            declaration.entries(),
+            [
+                entry(root_target(DESTINATION), &[Write]),
+                location_entry(&[Read]),
+            ],
+            "{operation:?}"
+        );
+    }
+}
+
+#[test]
+fn root_source_with_a_distinct_destination_declares_two_roots() {
+    // Both orders of the two ids, so the result is canonical whichever sorts first.
+    for destination in [StorageRootId(3), DESTINATION] {
+        let declaration = declaration_for(
+            OperationKind::Remux,
+            Some(&root_source()),
+            Some(destination),
+        )
+        .unwrap()
+        .unwrap();
+        let mut expected = vec![
+            root_entry(&[Read]),
+            entry(root_target(destination), &[Write]),
+        ];
+        expected.sort();
+        assert_eq!(declaration.entries(), expected.as_slice());
+    }
+}
+
+#[test]
+fn destination_presence_must_match_the_destination_role() {
+    for operation in OperationKind::ALL.iter().copied() {
+        let wrong = if destination_role(operation).is_some() {
+            None
+        } else {
+            Some(DESTINATION)
+        };
+        let error = declaration_for(operation, Some(&location_source()), wrong).unwrap_err();
+        assert!(
+            matches!(error, VoomError::Config(_)),
+            "{operation:?} returned {error:?}"
+        );
+    }
+}
+
+#[test]
+fn declare_stamps_the_destination_it_declares() {
+    let mut payload = serde_json::json!({"operation": "remux"});
+    let declaration = declare(
+        OperationKind::Remux,
+        Some(&location_source()),
+        Some(DESTINATION),
+        &mut payload,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(payload[DESTINATION_KEY], serde_json::json!(DESTINATION.0));
+    assert_eq!(declaration.storage_root_ids().next(), Some(DESTINATION));
+
+    let mut payload = serde_json::json!({"operation": "probe_file"});
+    declare(
+        OperationKind::ProbeFile,
+        Some(&location_source()),
+        None,
+        &mut payload,
+    )
+    .unwrap();
+    assert!(payload.get(DESTINATION_KEY).is_none());
 }

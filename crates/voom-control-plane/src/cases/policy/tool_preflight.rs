@@ -1,20 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use voom_core::{
-    FileVersionId, NodeId, OperationKind, TicketOperation, VideoDecodeMode, VideoEncoderBackend,
-    VoomError, WorkerId,
+    FileVersionId, NodeId, OperationKind, StorageRootId, TicketOperation, VideoDecodeMode,
+    VideoEncoderBackend, VoomError, WorkerId,
 };
 use voom_policy::compiled::CompiledTranscodeVideoOperation;
 use voom_policy::{CompiledOperation, CompiledPolicy, PolicyTool, VideoProfileRef};
 use voom_store::repo::execution::artifact_access_resolution::{
-    AccessResolutionError, resolve_file_location,
+    AccessResolutionError, ResolvedLocation, resolve_file_locations,
 };
 use voom_store::repo::execution::nodes::NodeStatus;
 use voom_store::repo::execution::workers::{Worker, WorkerOperationCandidate};
+use voom_store::repo::policy::scan_candidates::LiveRootedLocation;
 use voom_worker_protocol::VideoAcceleratorDescriptor;
 
 use crate::ControlPlane;
-use crate::operation_source::select_location;
+use crate::operation_source::single_live_rooted;
 use crate::video_hardware::candidate_accelerator_descriptor;
 
 const LEGACY_REQUIRES_TOOLS_WARNING: &str = "metadata_requires_tools_deferred";
@@ -117,8 +118,8 @@ impl ControlPlane {
 
         let mut unavailable = Vec::new();
         let mut owners: BTreeSet<NodeId> = BTreeSet::new();
-        for target in targets {
-            match self.resolve_target_owner(target).await? {
+        for owner in self.resolve_target_owners(targets).await? {
+            match owner {
                 TargetOwner::Owned(node_id) => {
                     owners.insert(node_id);
                 }
@@ -142,63 +143,109 @@ impl ControlPlane {
             .await
     }
 
-    /// Resolve one stored target to the node that owns its storage.
+    /// Resolve every stored target to the node that owns its storage, in
+    /// target order, with a bounded number of queries.
     ///
     /// A target that can never dispatch — no live rooted location, or a root
     /// nobody owns — is an unavailable observation rather than a host guess
     /// (ADR 0076 §1). Database failures propagate and abort observation.
-    async fn resolve_target_owner(
+    async fn resolve_target_owners(
         &self,
-        target: &PolicyToolTarget,
-    ) -> Result<TargetOwner, VoomError> {
-        let subject = format!("target {}", target.ordinal);
-        let location = match select_location(self, target.file_version_id, None).await {
-            Ok(location) => location,
-            Err(error @ VoomError::Config(_)) => {
-                return Ok(TargetOwner::Unavailable(UnavailableTool {
-                    subject,
-                    reason: error.to_string(),
-                    guidance: "re-scan or re-ingest the file onto an owned storage root",
-                }));
-            }
-            Err(error) => return Err(error),
-        };
-        let (storage_root_id, _) = location.rooted_address()?;
-        let resolved = match resolve_file_location(&self.pool, location.id, storage_root_id).await {
-            Ok(resolved) => resolved,
-            Err(
-                error @ (AccessResolutionError::InvalidRootState { .. }
-                | AccessResolutionError::InvalidLocationState { .. }),
-            ) => {
-                return Ok(TargetOwner::Unavailable(UnavailableTool {
-                    subject: format!("{subject} (storage root {})", storage_root_id.0),
-                    reason: error.to_string(),
-                    guidance: "restore the storage root before executing",
-                }));
-            }
-            Err(
-                error @ (AccessResolutionError::InvalidRootEpoch { .. }
-                | AccessResolutionError::DatabaseError(_)
-                | AccessResolutionError::StorageRootNotFound { .. }
-                | AccessResolutionError::FileLocationNotFound { .. }
-                | AccessResolutionError::LocationRootInvalid { .. }
-                | AccessResolutionError::MixedOwner { .. }
-                | AccessResolutionError::NoActiveIncarnation { .. }),
-            ) => {
-                return Err(VoomError::database(format!(
-                    "resolve policy target storage owner: {error}"
-                )));
-            }
-        };
-        let owner_node_id = u64::try_from(resolved.owner_node_id).map_err(|_| {
-            VoomError::database(format!(
-                "storage root {} owner node id was negative: {}",
-                storage_root_id.0, resolved.owner_node_id
-            ))
-        })?;
-        Ok(TargetOwner::Owned(NodeId(owner_node_id)))
+        targets: &[PolicyToolTarget],
+    ) -> Result<Vec<TargetOwner>, VoomError> {
+        let versions: Vec<FileVersionId> = targets.iter().map(|t| t.file_version_id).collect();
+        let mut rooted: HashMap<FileVersionId, Vec<LiveRootedLocation>> = HashMap::new();
+        for location in self
+            .policy_inputs()
+            .list_live_rooted_locations_for_versions(&versions)
+            .await?
+        {
+            rooted
+                .entry(location.file_version_id)
+                .or_default()
+                .push(location);
+        }
+        let located = targets
+            .iter()
+            .map(|target| {
+                let locations = rooted
+                    .get(&target.file_version_id)
+                    .cloned()
+                    .unwrap_or_default();
+                match single_live_rooted(target.file_version_id, locations) {
+                    Ok(location) => Ok(Ok((target, location))),
+                    Err(error @ VoomError::Config(_)) => Ok(Err(UnavailableTool {
+                        subject: format!("target {}", target.ordinal),
+                        reason: error.to_string(),
+                        guidance: "re-scan or re-ingest the file onto an owned storage root",
+                    })),
+                    Err(error) => Err(error),
+                }
+            })
+            .collect::<Result<Vec<_>, VoomError>>()?;
+        let requests: Vec<_> = located
+            .iter()
+            .flatten()
+            .map(|(_, l)| (l.file_location_id, l.storage_root_id))
+            .collect();
+        let mut resolutions = resolve_file_locations(&self.pool, &requests)
+            .await
+            .map_err(|error| owner_resolution_database_error(&error))?
+            .into_iter();
+        let mut owners = Vec::with_capacity(located.len());
+        for entry in located {
+            owners.push(match entry {
+                Ok((target, location)) => {
+                    let resolved = resolutions.next().ok_or_else(missing_resolution)?;
+                    owner_from_resolution(target, location.storage_root_id, resolved)?
+                }
+                Err(unavailable) => TargetOwner::Unavailable(unavailable),
+            });
+        }
+        Ok(owners)
     }
+}
 
+fn missing_resolution() -> VoomError {
+    VoomError::Internal("policy target owner resolution lost a located target".to_owned())
+}
+
+fn owner_resolution_database_error(error: &AccessResolutionError) -> VoomError {
+    VoomError::database(format!("resolve policy target storage owner: {error}"))
+}
+
+fn owner_from_resolution(
+    target: &PolicyToolTarget,
+    storage_root_id: StorageRootId,
+    resolved: Result<ResolvedLocation, AccessResolutionError>,
+) -> Result<TargetOwner, VoomError> {
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(
+            error @ (AccessResolutionError::InvalidRootState { .. }
+            | AccessResolutionError::InvalidLocationState { .. }),
+        ) => {
+            return Ok(TargetOwner::Unavailable(UnavailableTool {
+                subject: format!(
+                    "target {} (storage root {})",
+                    target.ordinal, storage_root_id.0
+                ),
+                reason: error.to_string(),
+                guidance: "restore the storage root before executing",
+            }));
+        }
+        Err(error) => return Err(owner_resolution_database_error(&error)),
+    };
+    let owner_node_id = u64::try_from(resolved.owner_node_id).map_err(|_| {
+        VoomError::database(format!(
+            "storage root {} owner node id was negative: {}",
+            storage_root_id.0, resolved.owner_node_id
+        ))
+    })?;
+    Ok(TargetOwner::Owned(NodeId(owner_node_id)))
+}
+
+impl ControlPlane {
     /// Observe every required tool against one owner node (ADR 0076 §2).
     ///
     /// Every unavailable finding is appended; database errors propagate and
@@ -209,7 +256,7 @@ impl ControlPlane {
         tools: &[PolicyTool],
         unavailable: &mut Vec<UnavailableTool>,
     ) -> Result<OwnerWorkerSet, VoomError> {
-        let node = self.nodes.get(node_id).await?.ok_or_else(|| {
+        let node = self.nodes().get(node_id).await?.ok_or_else(|| {
             VoomError::database(format!("owner node {node_id} disappeared during preflight"))
         })?;
         if let Some(reason) = node_readiness_problem(&node, self.clock().now()) {
@@ -227,7 +274,7 @@ impl ControlPlane {
                 unready_reason: Some("owner node has no active agent incarnation".to_owned()),
             });
         };
-        let workers = self.workers.list_by_node(node_id).await?;
+        let workers = self.workers().list_by_node(node_id).await?;
         let bound: Vec<&Worker> = workers
             .iter()
             .filter(|worker| worker.node_incarnation_id.as_ref() == Some(active_incarnation))
@@ -290,7 +337,7 @@ impl ControlPlane {
             return Ok(());
         }
         let candidates = self
-            .workers
+            .workers()
             .operation_candidates(&TicketOperation::from(OperationKind::TranscodeVideo))
             .await?;
         let mut missing = Vec::new();
@@ -330,7 +377,7 @@ impl ControlPlane {
         for operation in operations {
             let operation = TicketOperation::from(*operation);
             let eligibility = self
-                .workers
+                .workers()
                 .operation_eligibility(worker.id, &operation)
                 .await?;
             let finding = if !eligibility.has_capability {
@@ -348,16 +395,22 @@ impl ControlPlane {
     }
 }
 
-/// The backends that currently have a live, capable worker. A set rather than one
-/// flag per backend so adding a backend needs no new field here.
-type BackendAvailability = BTreeSet<VideoEncoderBackend>;
+/// VAAPI tracks uncovered profile pairs because separate profiles may use different devices.
+#[derive(Default)]
+struct BackendAvailability {
+    available: BTreeSet<VideoEncoderBackend>,
+    missing_vaapi: BTreeSet<VaapiBackendRequirement>,
+}
 
 fn backend_availability(
     candidates: &[WorkerOperationCandidate],
     proven: &BTreeSet<WorkerId>,
     requirements: &VideoBackendRequirements,
 ) -> BackendAvailability {
-    let mut availability = BackendAvailability::new();
+    let mut availability = BackendAvailability {
+        missing_vaapi: requirements.vaapi.clone(),
+        ..BackendAvailability::default()
+    };
     for candidate in candidates {
         if !proven.contains(&candidate.worker_id) {
             continue;
@@ -385,7 +438,7 @@ fn backend_availability(
                 let has_decoder =
                     !requirements.nvidia.hardware_decode || !device.decoders.is_empty();
                 if has_encoder && has_decoder {
-                    availability.insert(VideoEncoderBackend::Nvidia);
+                    availability.available.insert(VideoEncoderBackend::Nvidia);
                 }
             }
             Some(VideoAcceleratorDescriptor::Vaapi(device)) => {
@@ -393,11 +446,14 @@ fn backend_availability(
                     .encoders
                     .iter()
                     .any(|encoder| encoder == "hevc_vaapi");
-                let has_decoder =
-                    !requirements.vaapi.hardware_decode || !device.decoders.is_empty();
-                if has_encoder && has_decoder {
-                    availability.insert(VideoEncoderBackend::Vaapi);
-                }
+                availability.missing_vaapi.retain(|required| {
+                    let has_decoder = !required.hardware_decode || !device.decoders.is_empty();
+                    let has_format = required
+                        .encode_pixel_format
+                        .as_ref()
+                        .is_none_or(|format| device.encode_pixel_formats.contains(format));
+                    !(has_encoder && has_decoder && has_format)
+                });
             }
             Some(VideoAcceleratorDescriptor::VideoToolbox(device)) => {
                 let has_encoders = requirements
@@ -407,11 +463,13 @@ fn backend_availability(
                 let has_decoder =
                     !requirements.videotoolbox.hardware_decode || !device.decoders.is_empty();
                 if has_encoders && has_decoder {
-                    availability.insert(VideoEncoderBackend::VideoToolbox);
+                    availability
+                        .available
+                        .insert(VideoEncoderBackend::VideoToolbox);
                 }
             }
             None if candidate.hardware.is_empty() => {
-                availability.insert(VideoEncoderBackend::Software);
+                availability.available.insert(VideoEncoderBackend::Software);
             }
             None => {}
         }
@@ -428,13 +486,21 @@ fn missing_backend_workers(
     let guidance =
         |worker: &str| format!("run a node agent with {worker} on owner node \"{owner_node}\"");
     let mut missing = Vec::new();
-    if requirements.software && !availability.contains(&VideoEncoderBackend::Software) {
+    if requirements.software
+        && !availability
+            .available
+            .contains(&VideoEncoderBackend::Software)
+    {
         missing.push(format!(
             "software transcode profiles require an unbound ffmpeg worker; {}",
             guidance("an unbound ffmpeg worker")
         ));
     }
-    if requirements.nvidia.required && !availability.contains(&VideoEncoderBackend::Nvidia) {
+    if requirements.nvidia.required
+        && !availability
+            .available
+            .contains(&VideoEncoderBackend::Nvidia)
+    {
         let decoder = if requirements.nvidia.hardware_decode {
             " with at least one advertised CUVID decoder"
         } else {
@@ -446,20 +512,28 @@ fn missing_backend_workers(
              probe-verified NVIDIA accelerator descriptor"
         ));
     }
-    if requirements.vaapi.required && !availability.contains(&VideoEncoderBackend::Vaapi) {
-        let decoder = if requirements.vaapi.hardware_decode {
+    for required in &availability.missing_vaapi {
+        let decoder = if required.hardware_decode {
             " with at least one probed VAAPI decoder"
         } else {
             ""
         };
+        let format = required
+            .encode_pixel_format
+            .as_ref()
+            .map_or_else(String::new, |format| {
+                format!(" with proven encode pixel format `{format}`")
+            });
         missing.push(format!(
-            "hevc_vaapi profiles require a live VAAPI-bound ffmpeg worker{decoder} on owner \
+            "hevc_vaapi profiles require a live VAAPI-bound ffmpeg worker{decoder}{format} on owner \
              node \"{owner_node}\"; configure the owner node's ffmpeg worker with its \
              probe-verified VAAPI accelerator descriptor"
         ));
     }
     if requirements.videotoolbox.required
-        && !availability.contains(&VideoEncoderBackend::VideoToolbox)
+        && !availability
+            .available
+            .contains(&VideoEncoderBackend::VideoToolbox)
     {
         let encoders = requirements
             .videotoolbox_encoders
@@ -490,13 +564,20 @@ struct BackendRequirement {
     hardware_decode: bool,
 }
 
+/// One profile must find its encode and decode proof on the same device.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VaapiBackendRequirement {
+    hardware_decode: bool,
+    encode_pixel_format: Option<String>,
+}
+
 /// Software has no decode variant to track: software decode is the omitted default
 /// and needs nothing from a device.
 #[derive(Default)]
 struct VideoBackendRequirements {
     software: bool,
     nvidia: BackendRequirement,
-    vaapi: BackendRequirement,
+    vaapi: BTreeSet<VaapiBackendRequirement>,
     videotoolbox: BackendRequirement,
     /// `VideoToolbox` is the one backend with more than one encoder, so preflight
     /// must check the device advertises the specific encoders the policy names
@@ -506,7 +587,10 @@ struct VideoBackendRequirements {
 
 impl VideoBackendRequirements {
     fn any(&self) -> bool {
-        self.software || self.nvidia.required || self.vaapi.required || self.videotoolbox.required
+        self.software
+            || self.nvidia.required
+            || !self.vaapi.is_empty()
+            || self.videotoolbox.required
     }
 }
 
@@ -553,7 +637,7 @@ fn record_transcode_video_requirement(
     operation: &CompiledTranscodeVideoOperation,
     requirements: &mut VideoBackendRequirements,
 ) -> Result<(), VoomError> {
-    let (encoder, decode) = transcode_video_encoder_and_decode(operation)?;
+    let (encoder, decode, pixel_format) = transcode_video_settings(operation)?;
     let descriptor = voom_core::encoder_descriptor(encoder).ok_or_else(|| {
         VoomError::PolicyExecution(format!(
             "video hardware preflight cannot classify unknown encoder `{encoder}`"
@@ -566,8 +650,14 @@ fn record_transcode_video_requirement(
             requirements.nvidia.hardware_decode |= decode.is_nvidia();
         }
         VideoEncoderBackend::Vaapi => {
-            requirements.vaapi.required = true;
-            requirements.vaapi.hardware_decode |= decode.is_vaapi();
+            // Match spawn: only ten-bit surfaces need proof beyond the legacy baseline.
+            let encode_pixel_format = pixel_format
+                .filter(|format| voom_core::video_pixel_format_depth(format) == Some(10))
+                .map(str::to_owned);
+            requirements.vaapi.insert(VaapiBackendRequirement {
+                hardware_decode: decode.is_vaapi(),
+                encode_pixel_format,
+            });
         }
         VideoEncoderBackend::VideoToolbox => {
             requirements.videotoolbox.required = true;
@@ -580,14 +670,22 @@ fn record_transcode_video_requirement(
     Ok(())
 }
 
-fn transcode_video_encoder_and_decode(
+fn transcode_video_settings(
     operation: &CompiledTranscodeVideoOperation,
-) -> Result<(&str, &VideoDecodeMode), VoomError> {
+) -> Result<(&str, &VideoDecodeMode, Option<&str>), VoomError> {
     if let Some(profile) = &operation.resolved_profile {
-        return Ok((profile.encoder.as_str(), &profile.decode));
+        return Ok((
+            profile.encoder.as_str(),
+            &profile.decode,
+            profile.pixel_format.as_deref(),
+        ));
     }
     match &operation.profile {
-        VideoProfileRef::Inline(settings) => Ok((settings.encoder.as_str(), &settings.decode)),
+        VideoProfileRef::Inline(settings) => Ok((
+            settings.encoder.as_str(),
+            &settings.decode,
+            settings.pixel_format.as_deref(),
+        )),
         VideoProfileRef::Named(_) => Err(VoomError::PolicyExecution(
             "video hardware preflight requires resolved named profiles".to_owned(),
         )),

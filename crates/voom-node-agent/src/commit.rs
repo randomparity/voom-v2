@@ -49,7 +49,7 @@ const TEMP_SIBLING_PREFIX: &str = ".voom-tmp.";
 /// evidence that promotion never happened. Must match the control plane's
 /// `RESOLVED_NOT_APPLIED_REASON`.
 const RESOLVED_NOT_APPLIED_REASON: &str = "target_absent_no_temp_sibling";
-const READ_BUFFER_BYTES: usize = 16 * 1024;
+const READ_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CommitCoordinatorContext {
@@ -167,7 +167,10 @@ async fn drive_open_intents(
     let Some(listing) = until_shutdown(shutdown, open_commit_intents(context)).await else {
         return Ok(DrivePass::ShutdownObserved);
     };
-    let mut groups = std::collections::BTreeMap::<u64, Vec<OpenCommitIntent>>::new();
+    let mut groups = std::collections::BTreeMap::<
+        voom_core::AudioExtractOperationId,
+        Vec<OpenCommitIntent>,
+    >::new();
     for intent in listing?.intents {
         if *shutdown.borrow() != ShutdownKind::Running {
             return Ok(DrivePass::ShutdownObserved);
@@ -708,11 +711,7 @@ async fn copy_to_temp_no_replace(
 
 /// Copy `staging_path` to a new `temp_path`, hashing the bytes as they pass, then flush and
 /// fsync the copy. On error the caller removes `temp_path`.
-///
-/// Public only so the bench-only `copy-commit` example (#898) can time this loop; it is not
-/// part of the crate's API.
-#[doc(hidden)]
-pub async fn stream_copy_with_hash(
+async fn stream_copy_with_hash(
     staging_path: &Path,
     temp_path: &Path,
 ) -> Result<CommitObservedFacts, VoomError> {

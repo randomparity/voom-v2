@@ -775,6 +775,28 @@ async fn handler_rejects_duplicate_keep_provider_index() {
     assert!(err.to_string().contains("duplicate provider_stream_index"));
 }
 
+/// A Matroska file whose Segment declares 200 bytes and holds 5.
+const CUT_MATROSKA: [u8; 17] = [
+    0x1a, 0x45, 0xdf, 0xa3, 0x81, 0, // EBML header
+    0x18, 0x53, 0x80, 0x67, 0x40, 200, // Segment
+    0, 0, 0, 0, 0,
+];
+
+#[tokio::test]
+async fn handler_rejects_incomplete_input_before_provider_run() {
+    let fixture = remux_fixture().await;
+    let input = Path::new(&fixture.request.input.path);
+    let output = Path::new(&fixture.request.output.path);
+    tokio::fs::write(input, CUT_MATROSKA).await.unwrap();
+    let request = request_for_paths(input, output.parent().unwrap(), output).await;
+
+    let err = handle_remux(&request, &fixture.config).await.unwrap_err();
+
+    assert_eq!(err.failure_class(), FailureClass::MalformedMedia);
+    assert!(err.to_string().contains("media ends early"), "{err}");
+    assert!(!output.exists());
+}
+
 #[tokio::test]
 async fn handler_rejects_expected_size_hash_mismatch() {
     let fixture = remux_fixture().await;

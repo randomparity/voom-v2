@@ -29,7 +29,7 @@ use voom_control_plane::workers::RegisterNodeInput;
 use voom_control_plane::{ControlPlane, HealthPlane};
 use voom_core::{ArtifactAccessMode, NodeIncarnationId, OperationKind};
 use voom_events::{Event, EventKind};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::test_support::sqlite_url_for;
 use voom_test_support::TempDatabase;
@@ -274,6 +274,7 @@ async fn valid_bearer_commits_heartbeat_through_real_tls() -> TestResult {
     control_plane
         .remote_activate(RemoteActivateInput {
             storage_roots: Vec::new(),
+            max_parallel_jobs: 1,
             node_id: registered.node.id,
             token: registered.token.clone(),
             idempotency_key: "tls-activation".to_owned(),

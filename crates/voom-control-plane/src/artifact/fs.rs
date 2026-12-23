@@ -73,6 +73,71 @@ pub async fn canonical_existing_file_no_symlink(
     })
 }
 
+/// Promotion may resume with either an absent source leaf or a published target.
+/// This resolves paths only; callers must prove ownership before adopting bytes.
+pub(crate) async fn canonical_promotion_leaf_no_symlink(
+    path: impl AsRef<Path>,
+) -> Result<PathBuf, VoomError> {
+    let path = path.as_ref();
+    match fs::symlink_metadata(path).await {
+        Ok(_) => canonical_existing_file_no_symlink(path).await,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            reject_symlink_components(path).await?;
+            canonical_missing_promotion_path(path)
+                .await?
+                .ok_or_else(|| {
+                    config(format!(
+                        "cannot resolve missing promotion path {}",
+                        path.display()
+                    ))
+                })
+        }
+        Err(error) => Err(config(format!(
+            "cannot inspect promotion path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Resolve a known missing promotion path through its existing ancestor without
+/// creating anything. Byte-path callers enforce their symlink policy first;
+/// working-directory discovery retains its existing canonical alias semantics.
+/// `None` is an unresolved `NotFound` spelling without an ordinary missing suffix;
+/// discovery can skip it, while byte-path callers must refuse that ambiguity.
+pub(crate) async fn canonical_missing_promotion_path(
+    path: &Path,
+) -> Result<Option<PathBuf>, VoomError> {
+    let mut ancestor = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(&ancestor).await {
+            Ok(mut canonical) => {
+                for component in missing.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(Some(canonical));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let Some(leaf) = ancestor.file_name() else {
+                    return Ok(None);
+                };
+                missing.push(leaf.to_os_string());
+                ancestor = ancestor
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+            }
+            Err(error) => {
+                return Err(config(format!(
+                    "cannot resolve promotion path {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
 pub async fn canonical_new_leaf_no_symlink(path: impl AsRef<Path>) -> Result<PathBuf, VoomError> {
     let path = path.as_ref();
     let file_name = path.file_name().ok_or_else(|| {
@@ -686,19 +751,32 @@ fn local_file_key(metadata: &std::fs::Metadata) -> String {
     format!("unix:{}:{}", metadata.dev(), metadata.ino())
 }
 
-async fn reject_symlink_components(path: &Path) -> Result<(), VoomError> {
+pub(crate) async fn reject_symlink_components(path: &Path) -> Result<(), VoomError> {
     let mut current = PathBuf::new();
+    let mut unresolved = false;
     for component in path.components() {
+        // A missing prefix cannot safely be canceled before checking the rest
+        // of the raw spelling. Ordinary missing descendants remain supported.
+        if unresolved && matches!(component, Component::ParentDir) {
+            return Err(config(format!(
+                "artifact path must not traverse an unresolved parent: {}",
+                path.display()
+            )));
+        }
         match component {
             Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-            Component::RootDir
-            | Component::CurDir
-            | Component::ParentDir
-            | Component::Normal(_) => {
+            Component::RootDir => {
+                current.push(component.as_os_str());
+                unresolved = false;
+            }
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {
                 current.push(component.as_os_str());
             }
         }
 
+        if unresolved {
+            continue;
+        }
         match fs::symlink_metadata(&current).await {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(config(format!(
@@ -707,7 +785,7 @@ async fn reject_symlink_components(path: &Path) -> Result<(), VoomError> {
                 )));
             }
             Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) if err.kind() == ErrorKind::NotFound => unresolved = true,
             Err(err) => {
                 return Err(config(format!(
                     "cannot inspect artifact path component {}: {err}",

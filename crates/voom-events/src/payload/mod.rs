@@ -2,7 +2,6 @@
 //! Sprint 1 M1 subset.
 
 mod artifact;
-mod commit;
 mod execution;
 mod external_system;
 mod media_identity;
@@ -14,7 +13,6 @@ mod use_leases;
 mod workers;
 
 pub use artifact::*;
-pub use commit::*;
 pub use execution::*;
 pub use external_system::*;
 pub use media_identity::*;
@@ -135,8 +133,6 @@ pub enum Event {
     ArtifactLocationRetired(ArtifactLocationRetiredPayload),
     #[serde(rename = "artifact_lineage.recorded")]
     ArtifactLineageRecorded(ArtifactLineageRecordedPayload),
-    #[serde(rename = "artifact.staged")]
-    ArtifactStaged(ArtifactStagedPayload),
     #[serde(rename = "artifact.verification_started")]
     ArtifactVerificationStarted(ArtifactVerificationStartedPayload),
     #[serde(rename = "artifact.verification_succeeded")]
@@ -157,40 +153,6 @@ pub enum Event {
     ArtifactCommitIntentAuthorized(ArtifactCommitIntentAuthorizedPayload),
     #[serde(rename = "artifact.commit_receipt_reported")]
     ArtifactCommitReceiptReported(ArtifactCommitReceiptReportedPayload),
-    #[serde(rename = "artifact.transcode_started")]
-    ArtifactTranscodeStarted(ArtifactTranscodeStartedPayload),
-    #[serde(rename = "artifact.transcode_progress")]
-    ArtifactTranscodeProgress(ArtifactTranscodeProgressPayload),
-    #[serde(rename = "artifact.transcode_succeeded")]
-    ArtifactTranscodeSucceeded(ArtifactTranscodeSucceededPayload),
-    #[serde(rename = "artifact.transcode_failed")]
-    ArtifactTranscodeFailed(ArtifactTranscodeFailedPayload),
-    #[serde(rename = "artifact.remux_started")]
-    ArtifactRemuxStarted(ArtifactRemuxStartedPayload),
-    #[serde(rename = "artifact.remux_progress")]
-    ArtifactRemuxProgress(ArtifactRemuxProgressPayload),
-    #[serde(rename = "artifact.remux_succeeded")]
-    ArtifactRemuxSucceeded(ArtifactRemuxSucceededPayload),
-    #[serde(rename = "artifact.remux_failed")]
-    ArtifactRemuxFailed(ArtifactRemuxFailedPayload),
-    #[serde(rename = "artifact.audio_transcode_started")]
-    ArtifactAudioTranscodeStarted(ArtifactAudioTranscodeStartedPayload),
-    #[serde(rename = "artifact.audio_transcode_progress")]
-    ArtifactAudioTranscodeProgress(ArtifactAudioTranscodeProgressPayload),
-    #[serde(rename = "artifact.audio_transcode_succeeded")]
-    ArtifactAudioTranscodeSucceeded(ArtifactAudioTranscodeSucceededPayload),
-    #[serde(rename = "artifact.audio_transcode_failed")]
-    ArtifactAudioTranscodeFailed(ArtifactAudioTranscodeFailedPayload),
-    #[serde(rename = "artifact.audio_extract_started")]
-    ArtifactAudioExtractStarted(ArtifactAudioExtractStartedPayload),
-    #[serde(rename = "artifact.audio_extract_progress")]
-    ArtifactAudioExtractProgress(ArtifactAudioExtractProgressPayload),
-    #[serde(rename = "artifact.audio_extract_succeeded")]
-    ArtifactAudioExtractSucceeded(ArtifactAudioExtractSucceededPayload),
-    #[serde(rename = "artifact.audio_extract_failed")]
-    ArtifactAudioExtractFailed(ArtifactAudioExtractFailedPayload),
-    #[serde(rename = "artifact.audio_extract_quiesced")]
-    ArtifactAudioExtractQuiesced(ArtifactAudioExtractQuiescedPayload),
     #[serde(rename = "issue.opened")]
     IssueOpened(IssueLifecyclePayload),
     #[serde(rename = "issue.updated")]
@@ -211,18 +173,12 @@ pub enum Event {
     FileAssetCreated(FileAssetCreatedPayload),
     #[serde(rename = "file_version.created")]
     FileVersionCreated(FileVersionCreatedPayload),
-    #[serde(rename = "file_location.recorded")]
-    FileLocationRecorded(FileLocationRecordedPayload),
     #[serde(rename = "file_location.rooted_recorded")]
     FileLocationRootedRecorded(FileLocationRootedRecordedPayload),
-    #[serde(rename = "file_location.aliased")]
-    FileLocationAliased(FileLocationAliasedPayload),
     #[serde(rename = "file_location.rooted_aliased")]
     FileLocationRootedAliased(FileLocationRootedAliasedPayload),
     #[serde(rename = "file_location.retired_by_move")]
     FileLocationRetiredByMove(FileLocationRetiredByMovePayload),
-    #[serde(rename = "file_location.recorded_by_move")]
-    FileLocationRecordedByMove(FileLocationRecordedByMovePayload),
     #[serde(rename = "file_location.rooted_recorded_by_move")]
     FileLocationRootedRecordedByMove(FileLocationRootedRecordedByMovePayload),
     #[serde(rename = "identity_evidence.recorded")]
@@ -245,30 +201,6 @@ pub enum Event {
     UseLeaseRecoveredStaleIssuer(UseLeaseRecoveredStaleIssuerPayload),
     #[serde(rename = "use_lease.reanchored_by_move")]
     UseLeaseReanchoredByMove(UseLeaseReanchoredByMovePayload),
-    #[serde(rename = "commit.intent_recorded")]
-    CommitIntentRecorded(CommitIntentRecordedPayload),
-    #[serde(rename = "commit.aborted_by_use_lease")]
-    CommitAbortedByUseLease(CommitAbortedByUseLeasePayload),
-    #[serde(rename = "commit.aborted_by_stale_evidence")]
-    CommitAbortedByStaleEvidence(CommitAbortedByStaleEvidencePayload),
-    #[serde(rename = "commit.aborted_by_closure_incomplete")]
-    CommitAbortedByClosureIncomplete(CommitAbortedByClosureIncompletePayload),
-    #[serde(rename = "commit.aborted_by_pending_commit")]
-    CommitAbortedByPendingCommit(CommitAbortedByPendingCommitPayload),
-    #[serde(rename = "commit.authorized")]
-    CommitAuthorized(CommitAuthorizedPayload),
-    #[serde(rename = "commit.aborted_by_closure_grew")]
-    CommitAbortedByClosureGrew(CommitAbortedByClosureGrewPayload),
-    #[serde(rename = "commit.completed")]
-    CommitCompleted(CommitCompletedPayload),
-    #[serde(rename = "commit.aborted_pre_mutation")]
-    CommitAbortedPreMutation(CommitAbortedPreMutationPayload),
-    #[serde(rename = "commit.aborted_post_mutation")]
-    CommitAbortedPostMutation(CommitAbortedPostMutationPayload),
-    #[serde(rename = "commit.recovery_required")]
-    CommitRecoveryRequired(CommitRecoveryRequiredPayload),
-    #[serde(rename = "commit.forced_override")]
-    CommitForcedOverride(CommitForcedOverridePayload),
     #[serde(rename = "external_system.registered")]
     ExternalSystemRegistered(ExternalSystemRegisteredPayload),
     #[serde(rename = "external_system.health_changed")]
@@ -286,10 +218,6 @@ impl Event {
     /// match so a new variant is a compile error until both `EventKind` and
     /// the `as_str()` table grow to match.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive arm per durable Event variant preserves kind/payload pairing"
-    )]
     pub const fn kind(&self) -> EventKind {
         match self {
             Self::SchemaInitialized(_) => EventKind::SchemaInitialized,
@@ -337,7 +265,6 @@ impl Event {
             Self::ArtifactLocationRecorded(_) => EventKind::ArtifactLocationRecorded,
             Self::ArtifactLocationRetired(_) => EventKind::ArtifactLocationRetired,
             Self::ArtifactLineageRecorded(_) => EventKind::ArtifactLineageRecorded,
-            Self::ArtifactStaged(_) => EventKind::ArtifactStaged,
             Self::ArtifactVerificationStarted(_) => EventKind::ArtifactVerificationStarted,
             Self::ArtifactVerificationSucceeded(_) => EventKind::ArtifactVerificationSucceeded,
             Self::ArtifactVerificationFailed(_) => EventKind::ArtifactVerificationFailed,
@@ -348,23 +275,6 @@ impl Event {
             Self::ArtifactCommitIntentRecorded(_) => EventKind::ArtifactCommitIntentRecorded,
             Self::ArtifactCommitIntentAuthorized(_) => EventKind::ArtifactCommitIntentAuthorized,
             Self::ArtifactCommitReceiptReported(_) => EventKind::ArtifactCommitReceiptReported,
-            Self::ArtifactTranscodeStarted(_) => EventKind::ArtifactTranscodeStarted,
-            Self::ArtifactTranscodeProgress(_) => EventKind::ArtifactTranscodeProgress,
-            Self::ArtifactTranscodeSucceeded(_) => EventKind::ArtifactTranscodeSucceeded,
-            Self::ArtifactTranscodeFailed(_) => EventKind::ArtifactTranscodeFailed,
-            Self::ArtifactRemuxStarted(_) => EventKind::ArtifactRemuxStarted,
-            Self::ArtifactRemuxProgress(_) => EventKind::ArtifactRemuxProgress,
-            Self::ArtifactRemuxSucceeded(_) => EventKind::ArtifactRemuxSucceeded,
-            Self::ArtifactRemuxFailed(_) => EventKind::ArtifactRemuxFailed,
-            Self::ArtifactAudioTranscodeStarted(_) => EventKind::ArtifactAudioTranscodeStarted,
-            Self::ArtifactAudioTranscodeProgress(_) => EventKind::ArtifactAudioTranscodeProgress,
-            Self::ArtifactAudioTranscodeSucceeded(_) => EventKind::ArtifactAudioTranscodeSucceeded,
-            Self::ArtifactAudioTranscodeFailed(_) => EventKind::ArtifactAudioTranscodeFailed,
-            Self::ArtifactAudioExtractStarted(_) => EventKind::ArtifactAudioExtractStarted,
-            Self::ArtifactAudioExtractProgress(_) => EventKind::ArtifactAudioExtractProgress,
-            Self::ArtifactAudioExtractSucceeded(_) => EventKind::ArtifactAudioExtractSucceeded,
-            Self::ArtifactAudioExtractFailed(_) => EventKind::ArtifactAudioExtractFailed,
-            Self::ArtifactAudioExtractQuiesced(_) => EventKind::ArtifactAudioExtractQuiesced,
             Self::IssueOpened(_) => EventKind::IssueOpened,
             Self::IssueUpdated(_) => EventKind::IssueUpdated,
             Self::IssueResolved(_) => EventKind::IssueResolved,
@@ -375,12 +285,9 @@ impl Event {
             Self::AssetBundleMemberRemoved(_) => EventKind::AssetBundleMemberRemoved,
             Self::FileAssetCreated(_) => EventKind::FileAssetCreated,
             Self::FileVersionCreated(_) => EventKind::FileVersionCreated,
-            Self::FileLocationRecorded(_) => EventKind::FileLocationRecorded,
             Self::FileLocationRootedRecorded(_) => EventKind::FileLocationRootedRecorded,
-            Self::FileLocationAliased(_) => EventKind::FileLocationAliased,
             Self::FileLocationRootedAliased(_) => EventKind::FileLocationRootedAliased,
             Self::FileLocationRetiredByMove(_) => EventKind::FileLocationRetiredByMove,
-            Self::FileLocationRecordedByMove(_) => EventKind::FileLocationRecordedByMove,
             Self::FileLocationRootedRecordedByMove(_) => {
                 EventKind::FileLocationRootedRecordedByMove
             }
@@ -394,20 +301,6 @@ impl Event {
             Self::UseLeaseForceReleased(_) => EventKind::UseLeaseForceReleased,
             Self::UseLeaseRecoveredStaleIssuer(_) => EventKind::UseLeaseRecoveredStaleIssuer,
             Self::UseLeaseReanchoredByMove(_) => EventKind::UseLeaseReanchoredByMove,
-            Self::CommitIntentRecorded(_) => EventKind::CommitIntentRecorded,
-            Self::CommitAbortedByUseLease(_) => EventKind::CommitAbortedByUseLease,
-            Self::CommitAbortedByStaleEvidence(_) => EventKind::CommitAbortedByStaleEvidence,
-            Self::CommitAbortedByClosureIncomplete(_) => {
-                EventKind::CommitAbortedByClosureIncomplete
-            }
-            Self::CommitAbortedByPendingCommit(_) => EventKind::CommitAbortedByPendingCommit,
-            Self::CommitAuthorized(_) => EventKind::CommitAuthorized,
-            Self::CommitAbortedByClosureGrew(_) => EventKind::CommitAbortedByClosureGrew,
-            Self::CommitCompleted(_) => EventKind::CommitCompleted,
-            Self::CommitAbortedPreMutation(_) => EventKind::CommitAbortedPreMutation,
-            Self::CommitAbortedPostMutation(_) => EventKind::CommitAbortedPostMutation,
-            Self::CommitRecoveryRequired(_) => EventKind::CommitRecoveryRequired,
-            Self::CommitForcedOverride(_) => EventKind::CommitForcedOverride,
             Self::ExternalSystemRegistered(_) => EventKind::ExternalSystemRegistered,
             Self::ExternalSystemHealthChanged(_) => EventKind::ExternalSystemHealthChanged,
             Self::ExternalSystemLinked(_) => EventKind::ExternalSystemLinked,

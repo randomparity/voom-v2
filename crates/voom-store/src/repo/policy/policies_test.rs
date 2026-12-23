@@ -10,7 +10,7 @@ async fn pool() -> (sqlx::SqlitePool, voom_test_support::TempDatabase) {
 
 async fn repo() -> (SqlitePolicyRepo, voom_test_support::TempDatabase) {
     let (pool, tmp) = pool().await;
-    (SqlitePolicyRepo::new(pool), tmp)
+    (SqlitePolicyRepo::new(pool.into()), tmp)
 }
 
 fn draft(slug: &str, source_text: &str) -> NewPolicyDocumentVersion {
@@ -164,7 +164,7 @@ async fn duplicate_source_returns_existing_version() {
 async fn escaped_title_upgrade_returns_historical_versions_without_mutation() {
     for oracle in POLICY_VERSION_ORACLES {
         let (pool, _tmp) = pool().await;
-        let repo = SqlitePolicyRepo::new(pool.clone());
+        let repo = SqlitePolicyRepo::new(pool.clone().into());
         let expected_json = oracle_json(oracle);
         let (document_id, version_id) = seed_stored_version(&pool, oracle, &expected_json).await;
         let document_before = repo.get_document(document_id).await.unwrap().unwrap();
@@ -214,7 +214,7 @@ async fn escaped_title_upgrade_returns_historical_versions_without_mutation() {
 async fn escaped_title_current_versions_remain_rollback_readable() {
     for oracle in POLICY_VERSION_ORACLES {
         let (pool, _tmp) = pool().await;
-        let repo = SqlitePolicyRepo::new(pool.clone());
+        let repo = SqlitePolicyRepo::new(pool.clone().into());
         let expected_json = oracle_json(oracle);
 
         let created = repo
@@ -242,7 +242,7 @@ async fn escaped_title_current_versions_remain_rollback_readable() {
 #[tokio::test]
 async fn duplicate_lookup_precedes_current_source_compilation() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyRepo::new(pool.clone());
+    let repo = SqlitePolicyRepo::new(pool.clone().into());
     let source = r#"policy "ordering-sentinel" {
   phase a {
     keep subtitle where title contains "terminal\"
@@ -345,7 +345,7 @@ async fn add_version_rejects_source_for_different_policy_slug() {
 #[tokio::test]
 async fn cross_document_current_version_is_rejected() {
     let (pool, _tmp) = pool().await;
-    let repo = SqlitePolicyRepo::new(pool.clone());
+    let repo = SqlitePolicyRepo::new(pool.clone().into());
     let a = repo
         .create_document_with_version(draft("a", "policy \"a\" { phase a {} }"))
         .await
@@ -419,8 +419,8 @@ async fn raw_sql_rejects_non_hex_policy_version_hash() {
 #[tokio::test]
 async fn concurrent_add_version_has_one_winner() {
     let (pool, _tmp) = pool().await;
-    let repo_a = SqlitePolicyRepo::new(pool.clone());
-    let repo_b = SqlitePolicyRepo::new(pool);
+    let repo_a = SqlitePolicyRepo::new(pool.clone().into());
+    let repo_b = SqlitePolicyRepo::new(pool.into());
     let created = repo_a
         .create_document_with_version(draft("race", "policy \"race\" { phase a {} }"))
         .await

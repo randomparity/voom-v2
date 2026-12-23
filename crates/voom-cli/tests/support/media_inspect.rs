@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "media inspection helpers are shared across corpus scenario oracles"
-)]
-
 use std::f64::consts::PI;
 use std::io;
 use std::path::Path;

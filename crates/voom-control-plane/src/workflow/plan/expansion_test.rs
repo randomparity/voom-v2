@@ -9,15 +9,16 @@ use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 
 use crate::ControlPlane;
 use crate::workflow::execution::timing::EffectiveTiming;
-use crate::workflow::plan::access_declaration::{TicketStorageSource, declaration_for};
+use crate::workflow::plan::access_declaration::{TicketStorageSource, declare, destination_role};
 use crate::workflow::plan::binding::{
     BranchContext, branch_context_with_probe_codec, render_default_payload,
     render_default_payload_with_fan_out,
 };
+use crate::workflow::plan::envelope;
 use crate::workflow::plan::expansion::{
     ExpansionContext, branch_ids_from_paths, expand_backup_completion, expand_probe_completion,
     expand_quality_completion, expand_scanner_completion, expand_transform_completion,
-    parent_storage_root, parent_storage_source,
+    parent_destination_root, parent_storage_root, parent_storage_source,
 };
 use crate::workflow::plan::model::WorkflowPlan;
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
@@ -173,13 +174,16 @@ async fn quality_completion_creates_exactly_selected_transform_based_on_needs_tr
 async fn transform_completion_creates_downstream_work_but_not_verify() {
     let fixture = WorkflowExpansionFixture::new().await;
     fixture.point_default_backup_at_self().await;
+    // The commit and edit-tracks children stage their writes (ADR 0147), so the
+    // transform's source root needs the staging default it rendered against.
+    fixture.point_default_staging_at_self().await;
     // The transform ran on an agent and rendered an envelope whose planned
     // output is what the backup child copies (ADR 0075); without it the
     // backup child has no execution contract left.
     let transform = fixture
         .seed_succeeded_ticket_in_branch(
             "transcode",
-            branch_for_seed("file-001", OperationKind::TranscodeVideo),
+            transform_branch("file-001"),
             OperationKind::TranscodeVideo,
             transform_parent_envelope("staged/file-001/file-001.mkv"),
             serde_json::json!({"output_path": "/staging/file-001.h265.mkv"}),
@@ -222,10 +226,11 @@ async fn transform_completion_creates_downstream_work_but_not_verify() {
 async fn transform_completion_accepts_typed_transcode_output_facts() {
     let fixture = WorkflowExpansionFixture::new().await;
     fixture.point_default_backup_at_self().await;
+    fixture.point_default_staging_at_self().await;
     let transform = fixture
         .seed_succeeded_ticket_in_branch(
             "transcode",
-            branch_for_seed("file-001", OperationKind::TranscodeVideo),
+            transform_branch("file-001"),
             OperationKind::TranscodeVideo,
             transform_parent_envelope("staged/file-001/file-001.mkv"),
             serde_json::json!({
@@ -368,6 +373,10 @@ async fn transform_and_backup_children_render_dispatch_envelopes_from_parent_han
             assert_eq!(
                 backup.source.provider_relative_locator.as_str(),
                 output_locator
+            );
+            assert_eq!(
+                backup.destination.provider_relative_locator.as_str(),
+                format!("{}/backup/file-001/file-001.mkv", fixture.ctx().workflow_id)
             );
             backup.destination.provider_relative_locator.clone()
         }
@@ -517,10 +526,238 @@ async fn quality_completion_remux_child_renders_dispatch_envelope() {
                 remux.output.storage_root_id,
                 voom_store::test_support::TEST_STORAGE_ROOT_ID
             );
+            assert_eq!(
+                remux.output.provider_relative_locator.as_str(),
+                format!(
+                    "{}/remux/file-001/file-001.remux.mkv",
+                    fixture.ctx().workflow_id
+                )
+            );
             assert!(!remux.selection.default_streams.is_empty());
         }
         other => panic!("unexpected dispatch envelope: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn remux_child_declares_write_on_the_staging_root_its_envelope_writes() {
+    // #484: staging is a second root, so a declaration naming the source root
+    // for its write would claim a root the ticket never writes.
+    let fixture = WorkflowExpansionFixture::new().await;
+    let (version_id, location_id) = fixture.seed_rooted_source().await;
+    fixture.record_snapshot(version_id).await;
+    let staging = fixture
+        .point_default_at_second_root("default_staging_root_id")
+        .await;
+    let source_root = voom_store::test_support::TEST_STORAGE_ROOT_ID;
+    let branch = BranchContext {
+        branch_id: "file-001".to_owned(),
+        path: "/library/file-001.mkv".to_owned(),
+        probe_codec: Some("h264".to_owned()),
+        source_file: Some(source_file_for_branch("file-001")),
+        storage_source: Some(TicketStorageSource::Location {
+            storage_root_id: source_root,
+            file_location_id: location_id,
+        }),
+    };
+    let quality = fixture
+        .seed_succeeded_ticket_in_branch(
+            "quality",
+            branch,
+            OperationKind::ScoreQuality,
+            serde_json::json!({}),
+            serde_json::json!({"needs_transcode": false}),
+        )
+        .await;
+
+    expand_quality_completion(&fixture.ctx(), "file-001", &quality)
+        .await
+        .unwrap();
+
+    let remux = fixture.ticket("remux", "file-001").await;
+    let resolved = envelope::destination_root(
+        &fixture.cp,
+        crate::workflow::plan::binding::media_dispatch::DestinationRole::Staging,
+        source_root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved, staging, "the resolver and this fixture agree");
+    assert_eq!(
+        remux.declared_artifact_access.unwrap().entries(),
+        [
+            voom_core::ArtifactAccessEntry {
+                target: voom_core::ArtifactAccessTarget::StorageRoot(
+                    voom_core::StorageRootAccess {
+                        storage_root_id: staging,
+                    }
+                ),
+                rights: vec![voom_core::ArtifactAccessRight::Write],
+            },
+            voom_core::ArtifactAccessEntry {
+                target: voom_core::ArtifactAccessTarget::FileLocation(
+                    voom_core::FileLocationAccess {
+                        storage_root_id: source_root,
+                        file_location_id: location_id,
+                    }
+                ),
+                rights: vec![voom_core::ArtifactAccessRight::Read],
+            },
+        ]
+    );
+    assert_eq!(
+        remux.rendered_payload["destination_storage_root_id"],
+        serde_json::json!(staging.0)
+    );
+    match voom_worker_protocol::decode_media_dispatch(&remux.rendered_payload["media_dispatch"])
+        .unwrap()
+    {
+        voom_worker_protocol::MediaDispatch::Remux(dispatch) => {
+            assert_eq!(dispatch.output.storage_root_id, staging);
+            assert_eq!(dispatch.source.storage_root_id, source_root);
+        }
+        other => panic!("unexpected dispatch envelope: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn transform_backup_child_declares_write_on_the_backup_root_its_envelope_writes() {
+    let fixture = WorkflowExpansionFixture::new().await;
+    fixture.point_default_staging_at_self().await;
+    let backup_root = fixture
+        .point_default_at_second_root("default_backup_root_id")
+        .await;
+    let transform = fixture
+        .seed_succeeded_ticket_in_branch(
+            "transcode",
+            transform_branch("file-001"),
+            OperationKind::TranscodeVideo,
+            transform_parent_envelope("staged/file-001/file-001.mkv"),
+            serde_json::json!({"output_path": "/staging/file-001.h265.mkv"}),
+        )
+        .await;
+
+    expand_transform_completion(&fixture.ctx(), "file-001", &transform)
+        .await
+        .unwrap();
+
+    let backup = fixture.ticket("backup", "file-001").await;
+    let declaration = backup.declared_artifact_access.unwrap();
+    let write_roots: Vec<_> = declaration
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry
+                .rights
+                .contains(&voom_core::ArtifactAccessRight::Write)
+        })
+        .map(|entry| entry.target.storage_root_id())
+        .collect();
+    assert_eq!(write_roots, vec![backup_root]);
+    assert_eq!(
+        envelope::parent_envelope_output(&backup.rendered_payload).map(|(root, _)| root),
+        Some(backup_root),
+        "the envelope writes where the declaration says"
+    );
+}
+
+/// The roots a declaration reads.
+fn read_roots(declaration: &voom_core::ArtifactAccessDeclaration) -> Vec<StorageRootId> {
+    declaration
+        .entries()
+        .iter()
+        .filter(|entry| entry.rights.contains(&voom_core::ArtifactAccessRight::Read))
+        .map(|entry| entry.target.storage_root_id())
+        .collect()
+}
+
+#[tokio::test]
+async fn transform_children_declare_their_read_on_the_staged_output_root() {
+    // #968: the children read the transform's staged output, which lives in the
+    // staging root, not the source root the transform itself read.
+    let fixture = WorkflowExpansionFixture::new().await;
+    let staging = fixture
+        .point_default_at_second_root("default_staging_root_id")
+        .await;
+    sqlx::query("UPDATE library_roots SET default_backup_root_id = ? WHERE id = ?")
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .bind(i64::try_from(staging.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let transform = fixture
+        .seed_succeeded_ticket_in_branch(
+            "transcode",
+            transform_branch("file-001"),
+            OperationKind::TranscodeVideo,
+            transform_parent_envelope_on(staging, "staged/file-001/file-001.mkv"),
+            serde_json::json!({"output_path": "/staging/file-001.h265.mkv"}),
+        )
+        .await;
+
+    expand_transform_completion(&fixture.ctx(), "file-001", &transform)
+        .await
+        .unwrap();
+
+    for node_id in ["backup", "external-sync", "issue", "use-lease"] {
+        let child = fixture.ticket(node_id, "file-001").await;
+        assert_eq!(
+            child.rendered_payload["source_storage_root_id"],
+            serde_json::json!(staging.0),
+            "{node_id} reads the staged output"
+        );
+    }
+    let backup = fixture.ticket("backup", "file-001").await;
+    assert_eq!(
+        read_roots(&backup.declared_artifact_access.unwrap()),
+        vec![staging],
+        "the declaration reads the root its envelope copies from"
+    );
+}
+
+#[tokio::test]
+async fn backup_verify_child_declares_its_read_on_the_backup_root() {
+    // #968: verify reads the backup artifact, which lives in the backup root,
+    // not the source root the backup itself read.
+    let fixture = WorkflowExpansionFixture::new().await;
+    let backup_root = fixture
+        .point_default_at_second_root("default_backup_root_id")
+        .await;
+    let backup = fixture
+        .seed_succeeded_ticket_in_branch(
+            "backup",
+            branch_for_seed("file-001", OperationKind::BackUpFile),
+            OperationKind::BackUpFile,
+            serde_json::json!({
+                "media_dispatch": {
+                    "operation": "back_up_file",
+                    "destination": {
+                        "storage_root_id": backup_root.0,
+                        "provider_relative_locator": "file-001/file-001.mkv",
+                        "overwrite": false,
+                    },
+                }
+            }),
+            serde_json::json!({
+                "local_backup_id": "backup-local-001",
+                "agent_observed": {
+                    "outputs": [{
+                        "facts": {"size_bytes": 99_u64, "content_hash": "blake3:copy"},
+                    }]
+                },
+            }),
+        )
+        .await;
+
+    expand_backup_completion(&fixture.ctx(), "file-001", &backup)
+        .await
+        .unwrap();
+
+    let verify = fixture.ticket("verify", "file-001").await;
+    assert_eq!(
+        read_roots(&verify.declared_artifact_access.unwrap()),
+        vec![backup_root]
+    );
 }
 
 #[tokio::test]
@@ -646,7 +883,7 @@ impl WorkflowExpansionFixture {
         let url = format!("sqlite://{}", tmp.path().display());
         let _ = voom_store::init(&url).await.unwrap();
         let pool = voom_store::connect(&url).await.unwrap();
-        let cp = ControlPlane::open_with_pool(pool, Arc::new(SystemClock))
+        let cp = ControlPlane::open_with_pool(pool.into(), Arc::new(SystemClock))
             .await
             .unwrap();
         let now = T0;
@@ -722,6 +959,7 @@ impl WorkflowExpansionFixture {
                 base.insert(key.clone(), value.clone());
             }
         }
+        let declared_artifact_access = seed_declaration(operation, &branch, &mut rendered_payload);
         let payload = WorkflowTicketPayload {
             workflow_id: self.workflow_id.clone(),
             plan_id: self.plan_id.clone(),
@@ -731,8 +969,7 @@ impl WorkflowExpansionFixture {
             rendered_payload,
             timing: timing(),
             source_file: branch.source_file.clone(),
-            declared_artifact_access: declaration_for(operation, branch.storage_source.as_ref())
-                .unwrap(),
+            declared_artifact_access,
         }
         .to_ticket_payload()
         .unwrap();
@@ -759,7 +996,8 @@ impl WorkflowExpansionFixture {
         operation: OperationKind,
     ) -> Ticket {
         let branch = branch_for_seed(branch_id, operation);
-        let rendered_payload = render_default_payload(operation, &branch, timing()).unwrap();
+        let mut rendered_payload = render_default_payload(operation, &branch, timing()).unwrap();
+        let declared_artifact_access = seed_declaration(operation, &branch, &mut rendered_payload);
         let payload = WorkflowTicketPayload {
             workflow_id: self.workflow_id.clone(),
             plan_id: self.plan_id.clone(),
@@ -769,8 +1007,7 @@ impl WorkflowExpansionFixture {
             rendered_payload,
             timing: timing(),
             source_file: Some(source_file_for_branch(branch_id)),
-            declared_artifact_access: declaration_for(operation, branch.storage_source.as_ref())
-                .unwrap(),
+            declared_artifact_access,
         }
         .to_ticket_payload()
         .unwrap();
@@ -891,15 +1128,46 @@ impl WorkflowExpansionFixture {
     async fn point_default_staging_at_self(&self) {
         sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
             .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
+    }
+
+    /// Seed a second active root in the test library and make it the test
+    /// root's `column` default — the two-root shape whose write the declaration
+    /// must name (#484).
+    async fn point_default_at_second_root(&self, column: &str) -> StorageRootId {
+        sqlx::query(
+            "INSERT INTO library_roots \
+             (id, library_id, owner_node_id, provider_kind, provider_locator, display_locator, \
+              state, root_epoch, activation_identity, include_globs, exclude_globs, \
+              extension_allowlist, scan_mode, symlink_policy, hidden_file_policy, max_depth, \
+              stability_seconds, debounce_seconds, default_output_root_id, \
+              default_staging_root_id, default_backup_root_id, enabled, created_at, updated_at) \
+             SELECT 9000002, library_id, owner_node_id, provider_kind, '/second', '/second', \
+              state, root_epoch, 'second-root', include_globs, exclude_globs, \
+              extension_allowlist, scan_mode, symlink_policy, hidden_file_policy, max_depth, \
+              stability_seconds, debounce_seconds, NULL, NULL, NULL, enabled, created_at, \
+              updated_at FROM library_roots WHERE id = ?",
+        )
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .execute(self.cp.pool_for_test())
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "UPDATE library_roots SET {column} = 9000002 WHERE id = ?"
+        ))
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .execute(self.cp.pool_for_test())
+        .await
+        .unwrap();
+        StorageRootId(9_000_002)
     }
 
     async fn point_default_backup_at_self(&self) {
         sqlx::query("UPDATE library_roots SET default_backup_root_id = id WHERE id = ?")
             .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-            .execute(&self.cp.pool)
+            .execute(self.cp.pool_for_test())
             .await
             .unwrap();
     }
@@ -927,7 +1195,7 @@ impl WorkflowExpansionFixture {
     async fn assert_ticket_count(&self, expected: i64) {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tickets WHERE job_id = ?")
             .bind(i64::try_from(self.job_id.0).unwrap())
-            .fetch_one(&self.cp.pool)
+            .fetch_one(self.cp.pool_for_test())
             .await
             .unwrap();
         assert_eq!(count, expected);
@@ -940,7 +1208,7 @@ impl WorkflowExpansionFixture {
              WHERE t.job_id = ?",
         )
         .bind(i64::try_from(self.job_id.0).unwrap())
-        .fetch_one(&self.cp.pool)
+        .fetch_one(self.cp.pool_for_test())
         .await
         .unwrap();
         assert_eq!(count, expected);
@@ -974,7 +1242,7 @@ async fn set_ticket_succeeded(
     .bind(serde_json::to_string(&result).unwrap())
     .bind(format_time(now))
     .bind(i64::try_from(ticket_id.0).unwrap())
-    .execute(&cp.pool)
+    .execute(cp.pool_for_test())
     .await
     .unwrap();
 }
@@ -995,7 +1263,7 @@ async fn find_ticket(
     .bind(i64::try_from(job_id.0).unwrap())
     .bind(node_id)
     .bind(branch_id)
-    .fetch_optional(&cp.pool)
+    .fetch_optional(cp.pool_for_test())
     .await
     .unwrap();
     let (id,) = row?;
@@ -1028,6 +1296,18 @@ fn branch_for_seed(branch_id: &str, operation: OperationKind) -> BranchContext {
             source_file: Some(source_file_for_branch(branch_id)),
             storage_source: Some(seed_storage_source(operation)),
         }
+    }
+}
+
+/// A transform branch on the real test root, whose configured defaults its
+/// children resolve their destinations from.
+fn transform_branch(branch_id: &str) -> BranchContext {
+    BranchContext {
+        storage_source: Some(TicketStorageSource::Location {
+            storage_root_id: voom_store::test_support::TEST_STORAGE_ROOT_ID,
+            file_location_id: SEED_LOCATION,
+        }),
+        ..branch_for_seed(branch_id, OperationKind::TranscodeVideo)
     }
 }
 
@@ -1124,11 +1404,19 @@ fn scanner_entry(
 /// The rendered `media_dispatch` an agent-run transform leaves on its ticket:
 /// enough for the backup child's render to read the recorded staged output.
 fn transform_parent_envelope(output_locator: &str) -> Value {
+    transform_parent_envelope_on(
+        voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        output_locator,
+    )
+}
+
+/// [`transform_parent_envelope`] whose planned output lands in `output_root`.
+fn transform_parent_envelope_on(output_root: StorageRootId, output_locator: &str) -> Value {
     serde_json::json!({
         "media_dispatch": {
             "operation": "transcode_video",
             "output": {
-                "storage_root_id": voom_store::test_support::TEST_STORAGE_ROOT_ID.0,
+                "storage_root_id": output_root.0,
                 "provider_relative_locator": output_locator,
                 "overwrite": false,
             },
@@ -1269,4 +1557,58 @@ fn a_malformed_location_never_widens_a_child_to_the_whole_root() {
             "{label} widened the child to the whole root"
         );
     }
+}
+
+/// Declare a seeded ticket the way a renderer would: an output-producing parent
+/// writes where its envelope says, else into its own source root.
+fn seed_declaration(
+    operation: OperationKind,
+    branch: &BranchContext,
+    rendered_payload: &mut Value,
+) -> Option<voom_core::ArtifactAccessDeclaration> {
+    let destination = destination_role(operation).and_then(|_| {
+        envelope::parent_envelope_output(rendered_payload)
+            .map(|(root, _)| root)
+            .or_else(|| {
+                branch
+                    .storage_source
+                    .map(TicketStorageSource::storage_root_id)
+            })
+    });
+    declare(
+        operation,
+        branch.storage_source.as_ref(),
+        destination,
+        rendered_payload,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_parent_destination_root_is_required_and_must_match_its_envelope() {
+    let ok = payload(serde_json::json!({
+        "destination_storage_root_id": 5,
+        "media_dispatch": {"output": {
+            "storage_root_id": 5,
+            "provider_relative_locator": "staged/a.mkv",
+        }},
+    }));
+    assert_eq!(parent_destination_root(&ok).unwrap(), StorageRootId(5));
+
+    let absent = payload(serde_json::json!({ "source_storage_root_id": 3 }));
+    let error = parent_destination_root(&absent).unwrap_err();
+    assert!(error.to_string().contains("destination_storage_root_id"));
+
+    let zero = payload(serde_json::json!({ "destination_storage_root_id": 0 }));
+    assert!(parent_destination_root(&zero).is_err());
+
+    let disagree = payload(serde_json::json!({
+        "destination_storage_root_id": 5,
+        "media_dispatch": {"output": {
+            "storage_root_id": 6,
+            "provider_relative_locator": "staged/a.mkv",
+        }},
+    }));
+    let error = parent_destination_root(&disagree).unwrap_err();
+    assert!(error.to_string().contains("does not match"), "{error}");
 }

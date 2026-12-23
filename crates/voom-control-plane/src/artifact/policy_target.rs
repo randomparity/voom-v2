@@ -31,7 +31,7 @@ impl ControlPlane {
                 .await?;
         let now = self.clock().now();
         let resolution = self
-            .artifacts
+            .artifacts()
             .resolve_policy_artifact_target_in_tx(
                 &mut tx,
                 file_version_id,
@@ -51,7 +51,7 @@ impl ControlPlane {
         }
         if let Some(handle) = &resolution.created_handle {
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::ArtifactHandle,
                 Some(handle.id.0),
@@ -67,7 +67,7 @@ impl ControlPlane {
         }
         if let Some(location) = &resolution.created_location {
             append_event(
-                &self.events,
+                &self.events(),
                 &mut tx,
                 SubjectType::ArtifactLocation,
                 Some(location.id.0),

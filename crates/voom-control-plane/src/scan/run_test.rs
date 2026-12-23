@@ -86,7 +86,12 @@ async fn request_creates_session_and_ready_namespaced_ticket() {
     assert_eq!(session.status, ScanSessionStatus::Requested);
     assert_eq!(session.storage_root_id, root);
 
-    let ticket = cp.tickets.get(requested.ticket_id).await.unwrap().unwrap();
+    let ticket = cp
+        .tickets()
+        .get(requested.ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         ticket.kind,
         TicketOperation::new("synthetic.workflow.operation.scan_library").unwrap()

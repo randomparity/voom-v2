@@ -32,7 +32,7 @@ fn sample_new_worker(name: &str) -> NewWorker {
 #[tokio::test]
 async fn register_returns_worker_in_registered_status() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let w = repo.register(sample_new_worker("w-1")).await.unwrap();
     assert!(w.id.0 > 0);
     assert_eq!(w.name, "w-1");
@@ -46,9 +46,9 @@ async fn bind_count_and_retire_incarnation_workers_preserve_typed_ownership() {
     let (pool, _tmp) = pool().await;
     let node = register_test_node(&pool, "node-a").await;
     let incarnation_id = NodeIncarnationId::from_str("0123456789abcdef0123456789abcdef").unwrap();
-    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone());
-    let workers = SqliteWorkerRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let workers = SqliteWorkerRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     incarnations
         .insert_in_tx(
             &mut tx,
@@ -100,9 +100,9 @@ async fn prune_retired_incarnation_workers_deletes_only_unreferenced_owned_rows(
     let (pool, _tmp) = pool().await;
     let node = register_test_node(&pool, "prune-worker-node").await;
     let incarnation_id = NodeIncarnationId::from_str("5123456789abcdef0123456789abcdef").unwrap();
-    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone());
-    let workers = SqliteWorkerRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let workers = SqliteWorkerRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     incarnations
         .insert_in_tx(
             &mut tx,
@@ -140,7 +140,7 @@ async fn prune_retired_incarnation_workers_deletes_only_unreferenced_owned_rows(
          VALUES (?, 'probe', '[]', '[]', '[]', '{}')",
     )
     .bind(i64::try_from(retired.id.0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     sqlx::query(
@@ -149,7 +149,7 @@ async fn prune_retired_incarnation_workers_deletes_only_unreferenced_owned_rows(
          VALUES (?, '[]', '[]', '[]', '[]', '{}')",
     )
     .bind(i64::try_from(retired.id.0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     let live = workers
@@ -198,7 +198,7 @@ async fn prune_retired_incarnation_workers_deletes_only_unreferenced_owned_rows(
     .bind(i64::try_from(referenced.id.0).unwrap())
     .bind(i64::try_from(referenced.id.0).unwrap())
     .bind(T0.to_string())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
 
@@ -228,7 +228,7 @@ async fn prune_retired_incarnation_workers_deletes_only_unreferenced_owned_rows(
     )
     .bind(i64::try_from(retired.id.0).unwrap())
     .bind(i64::try_from(retired.id.0).unwrap())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .unwrap();
     assert_eq!(owned_rows, 0);
@@ -239,9 +239,9 @@ async fn prune_retired_incarnation_workers_rejects_corrupt_candidate() {
     let (pool, _tmp) = pool().await;
     let node = register_test_node(&pool, "corrupt-prune-worker-node").await;
     let incarnation_id = NodeIncarnationId::from_str("6123456789abcdef0123456789abcdef").unwrap();
-    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone());
-    let workers = SqliteWorkerRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let workers = SqliteWorkerRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     incarnations
         .insert_in_tx(
             &mut tx,
@@ -286,7 +286,7 @@ async fn prune_retired_incarnation_workers_rejects_corrupt_candidate() {
     })
     .await
     .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let error = workers
         .prune_retired_for_incarnation_in_tx(&mut tx, incarnation_id)
@@ -296,7 +296,7 @@ async fn prune_retired_incarnation_workers_rejects_corrupt_candidate() {
     assert_eq!(error.error_code(), ErrorCode::DbUnreachable);
     let row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workers WHERE id = ?")
         .bind(i64::try_from(worker.id.0).unwrap())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .unwrap();
     assert_eq!(row_count, 1);
@@ -307,9 +307,9 @@ async fn prune_retains_both_scheduler_decision_worker_references() {
     let (pool, _tmp) = pool().await;
     let node = register_test_node(&pool, "scheduler-hold-node").await;
     let incarnation_id = NodeIncarnationId::from_str("7123456789abcdef0123456789abcdef").unwrap();
-    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone());
-    let workers = SqliteWorkerRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone().into());
+    let workers = SqliteWorkerRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     incarnations
         .insert_in_tx(
             &mut tx,
@@ -358,7 +358,7 @@ async fn prune_retains_both_scheduler_decision_worker_references() {
     .bind(&timestamp)
     .bind(&timestamp)
     .bind(i64::try_from(held[0].0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
     sqlx::query(
@@ -373,7 +373,7 @@ async fn prune_retains_both_scheduler_decision_worker_references() {
     .bind(&timestamp)
     .bind(&timestamp)
     .bind(i64::try_from(held[1].0).unwrap())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .unwrap();
 
@@ -387,7 +387,7 @@ async fn prune_retains_both_scheduler_decision_worker_references() {
     let references: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT request_worker_id, selected_worker_id FROM scheduler_decisions ORDER BY id",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await
     .unwrap();
     assert_eq!(
@@ -482,7 +482,7 @@ async fn worker_reads_reject_node_incarnation_owner_disagreement() {
     .execute(&pool)
     .await
     .unwrap();
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let worker = repo
         .register(NewWorker {
             name: "mismatched-worker".to_owned(),
@@ -534,7 +534,7 @@ async fn worker_reads_reject_malformed_persisted_incarnation_id() {
     .execute(&pool)
     .await
     .unwrap();
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let worker = repo
         .register(NewWorker {
             name: "malformed-incarnation-worker".to_owned(),
@@ -558,7 +558,7 @@ async fn worker_reads_reject_malformed_persisted_incarnation_id() {
 #[tokio::test]
 async fn register_with_duplicate_name_fails() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let _w = repo.register(sample_new_worker("w-1")).await.unwrap();
     let err = repo.register(sample_new_worker("w-1")).await.unwrap_err();
     assert!(matches!(err, VoomError::Database { .. }));
@@ -567,14 +567,14 @@ async fn register_with_duplicate_name_fails() {
 #[tokio::test]
 async fn register_builtin_if_missing_inserts_and_returns_the_worker() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let input = NewWorker {
         name: "builtin.verify_artifact".to_owned(),
         kind: WorkerKind::Local,
         registered_at: T0,
         node_id: None,
     };
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let worker = repo
         .register_builtin_if_missing_in_tx(&mut tx, input)
@@ -591,12 +591,12 @@ async fn register_builtin_if_missing_inserts_and_returns_the_worker() {
 #[tokio::test]
 async fn register_builtin_if_missing_returns_existing_identity_without_mutation() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let existing = repo
         .register(sample_new_worker("builtin.worker"))
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let returned = repo
         .register_builtin_if_missing_in_tx(
@@ -623,7 +623,7 @@ async fn register_builtin_if_missing_returns_existing_identity_without_mutation(
 #[tokio::test]
 async fn get_by_name_returns_seeded_worker() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let worker = repo
         .register(sample_new_worker("builtin.ffprobe"))
         .await
@@ -638,7 +638,7 @@ async fn get_by_name_returns_seeded_worker() {
 #[tokio::test]
 async fn get_by_name_returns_none_for_missing_name() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
 
     let found = repo.get_by_name("missing.worker").await.unwrap();
 
@@ -648,7 +648,7 @@ async fn get_by_name_returns_none_for_missing_name() {
 #[tokio::test]
 async fn list_by_name_namespace_includes_exact_prefixed_and_retired_workers() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool);
+    let repo = SqliteWorkerRepo::new(pool.into());
     let exact = repo
         .register(sample_new_worker("local-ffmpeg"))
         .await
@@ -675,7 +675,7 @@ async fn list_by_name_namespace_includes_exact_prefixed_and_retired_workers() {
 #[tokio::test]
 async fn record_capability_stores_arrays_as_json() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let w = repo.register(sample_new_worker("w-1")).await.unwrap();
     let cap = repo
         .record_capability(NewCapability {
@@ -694,7 +694,7 @@ async fn record_capability_stores_arrays_as_json() {
 #[tokio::test]
 async fn record_grant_stores_max_parallel_as_json_object() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let w = repo.register(sample_new_worker("w-1")).await.unwrap();
     let g = repo
         .record_grant(NewGrant {
@@ -713,7 +713,7 @@ async fn record_grant_stores_max_parallel_as_json_object() {
 #[tokio::test]
 async fn runtime_capabilities_for_operations_projects_live_workers_epoch_operation_and_extra() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let registered = repo
         .register(sample_new_worker("registered"))
         .await
@@ -765,7 +765,7 @@ async fn runtime_capabilities_for_operations_projects_live_workers_epoch_operati
 #[tokio::test]
 async fn runtime_capabilities_for_operations_returns_empty_without_operations() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool);
+    let repo = SqliteWorkerRepo::new(pool.into());
 
     let capabilities = repo.runtime_capabilities_for_operations(&[]).await.unwrap();
 
@@ -775,7 +775,7 @@ async fn runtime_capabilities_for_operations_returns_empty_without_operations() 
 #[tokio::test]
 async fn runtime_capabilities_for_operations_rejects_negative_worker_epoch() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let worker = repo
         .register(sample_new_worker("negative-epoch"))
         .await
@@ -814,7 +814,7 @@ async fn runtime_capabilities_for_operations_rejects_negative_worker_epoch() {
 #[tokio::test]
 async fn retire_transitions_status_and_sets_retired_at() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let w = repo.register(sample_new_worker("w-1")).await.unwrap();
     let when = OffsetDateTime::UNIX_EPOCH + time::Duration::days(3);
     let r = repo.retire(w.id, w.epoch, when).await.unwrap();
@@ -825,7 +825,7 @@ async fn retire_transitions_status_and_sets_retired_at() {
 #[tokio::test]
 async fn retire_with_stale_epoch_returns_conflict() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let w = repo.register(sample_new_worker("w-1")).await.unwrap();
     let err = repo
         .retire(w.id, w.epoch + 7, OffsetDateTime::UNIX_EPOCH)
@@ -837,7 +837,7 @@ async fn retire_with_stale_epoch_returns_conflict() {
 #[tokio::test]
 async fn retire_missing_worker_returns_not_found() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let err = repo
         .retire(WorkerId(424_242), 0, OffsetDateTime::UNIX_EPOCH)
         .await
@@ -851,7 +851,7 @@ async fn retire_missing_worker_returns_not_found() {
 #[tokio::test]
 async fn list_by_status_filters_correctly() {
     let (pool, _tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let a = repo.register(sample_new_worker("a")).await.unwrap();
     let _b = repo.register(sample_new_worker("b")).await.unwrap();
     repo.retire(a.id, a.epoch, OffsetDateTime::UNIX_EPOCH)
@@ -919,7 +919,7 @@ async fn worker_inspection_rejects_missing_node_context_for_linked_worker() {
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let missing_node_worker = insert_worker_with_missing_node(&pool).await;
 
     let err = repo.get_inspection(missing_node_worker).await.unwrap_err();
@@ -1114,7 +1114,9 @@ async fn candidate_operations_unite_this_workers_rows_and_exclude_denials() {
         })
         .await
         .unwrap();
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
 
     let operations = fixture
         .repo
@@ -1136,7 +1138,9 @@ async fn candidate_operations_unite_this_workers_rows_and_exclude_denials() {
 #[tokio::test]
 async fn require_live_accepts_registered_and_active_but_distinguishes_rejections() {
     let fixture = worker_fixture().await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let registered = fixture
         .repo
         .require_live_in_tx(&mut tx, fixture.worker_id)
@@ -1146,7 +1150,9 @@ async fn require_live_accepts_registered_and_active_but_distinguishes_rejections
     tx.rollback().await.unwrap();
 
     fixture.set_status("active").await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let active = fixture
         .repo
         .require_live_in_tx(&mut tx, fixture.worker_id)
@@ -1156,7 +1162,9 @@ async fn require_live_accepts_registered_and_active_but_distinguishes_rejections
     tx.rollback().await.unwrap();
 
     fixture.set_status("stale").await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let stale = fixture
         .repo
         .require_live_in_tx(&mut tx, fixture.worker_id)
@@ -1166,7 +1174,9 @@ async fn require_live_accepts_registered_and_active_but_distinguishes_rejections
     assert!(matches!(stale, VoomError::Conflict(message) if message.contains("Stale")));
 
     fixture.set_retired().await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let retired = fixture
         .repo
         .require_live_in_tx(&mut tx, fixture.worker_id)
@@ -1222,7 +1232,9 @@ async fn operation_capacity_honors_custom_ticket_operation_limit() {
             serde_json::json!({"plugin.custom.noop": 7}),
         )
         .await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
 
     let capacity = fixture
         .repo
@@ -1250,7 +1262,9 @@ async fn capability_lookups_tolerate_an_unknown_namespaced_operation() {
         .unwrap();
     assert!(history.is_empty());
 
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let capacity = fixture
         .repo
         .operation_capacity_in_tx(&mut tx, fixture.worker_id, &operation)
@@ -1285,7 +1299,9 @@ async fn capability_lookups_bind_the_whole_unknown_namespaced_token() {
         .operation_capability_history(&namespaced)
         .await
         .unwrap();
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     let capacity = fixture
         .repo
         .operation_capacity_in_tx(&mut tx, fixture.worker_id, &namespaced)
@@ -1312,7 +1328,9 @@ async fn capability_lookups_resolve_both_encodings_of_a_known_operation() {
             .operation_capability_history(&operation)
             .await
             .unwrap();
-        let mut tx = fixture.repo.pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+            .await
+            .unwrap();
         let capacity = fixture
             .repo
             .operation_capacity_in_tx(&mut tx, fixture.worker_id, &operation)
@@ -1328,7 +1346,7 @@ async fn capability_lookups_resolve_both_encodings_of_a_known_operation() {
 #[tokio::test]
 async fn node_owned_worker_in_tx_returns_matching_worker() {
     let (pool, _tmp, repo, node, worker) = worker_with_node_fixture().await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let found = repo
         .node_owned_worker_in_tx(&mut tx, worker.id, node.id)
@@ -1343,7 +1361,7 @@ async fn node_owned_worker_in_tx_returns_matching_worker() {
 async fn node_owned_worker_in_tx_rejects_wrong_node() {
     let (pool, _tmp, repo, _node, worker) = worker_with_node_fixture().await;
     let other = register_test_node(&pool, "node-b").await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let err = repo
         .node_owned_worker_in_tx(&mut tx, worker.id, other.id)
@@ -1356,7 +1374,7 @@ async fn node_owned_worker_in_tx_rejects_wrong_node() {
 #[tokio::test]
 async fn node_owned_worker_in_tx_returns_not_found_for_missing_worker() {
     let (pool, _tmp, repo, node, _worker) = worker_with_node_fixture().await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let err = repo
         .node_owned_worker_in_tx(&mut tx, voom_core::WorkerId(99_999), node.id)
@@ -1373,7 +1391,9 @@ async fn node_owned_worker_in_tx_rejects_worker_without_node() {
         .register(sample_new_worker("legacy-no-node"))
         .await
         .unwrap();
-    let mut tx = repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&repo.pool)
+        .await
+        .unwrap();
 
     let err = repo
         .node_owned_worker_in_tx(&mut tx, legacy.id, node.id)
@@ -1387,7 +1407,7 @@ async fn node_owned_worker_in_tx_rejects_worker_without_node() {
 async fn node_owned_worker_in_tx_rejects_retired_worker() {
     let (pool, _tmp, repo, node, worker) = worker_with_node_fixture().await;
     repo.retire(worker.id, worker.epoch, T0).await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
 
     let err = repo
         .node_owned_worker_in_tx(&mut tx, worker.id, node.id)
@@ -1402,7 +1422,7 @@ async fn worker_repo_with_current_schema() -> (voom_test_support::TempDatabase, 
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    (tmp, SqliteWorkerRepo::new(pool))
+    (tmp, SqliteWorkerRepo::new(pool.into()))
 }
 
 async fn worker_repo_with_seeded_node() -> (voom_test_support::TempDatabase, SqliteWorkerRepo, Node)
@@ -1411,8 +1431,8 @@ async fn worker_repo_with_seeded_node() -> (voom_test_support::TempDatabase, Sql
     let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    let node_repo = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let node_repo = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let node = node_repo
         .register_in_tx(
             &mut tx,
@@ -1429,7 +1449,7 @@ async fn worker_repo_with_seeded_node() -> (voom_test_support::TempDatabase, Sql
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    (tmp, SqliteWorkerRepo::new(pool), node)
+    (tmp, SqliteWorkerRepo::new(pool.into()), node)
 }
 
 async fn worker_with_node_fixture() -> (
@@ -1444,7 +1464,7 @@ async fn worker_with_node_fixture() -> (
         .await
         .unwrap();
     let node = register_test_node(&pool, "node-a").await;
-    let repo = SqliteWorkerRepo::new(pool.clone());
+    let repo = SqliteWorkerRepo::new(pool.clone().into());
     let worker = repo
         .register(NewWorker {
             name: "node-worker".to_owned(),
@@ -1458,8 +1478,8 @@ async fn worker_with_node_fixture() -> (
 }
 
 async fn register_test_node(pool: &sqlx::SqlitePool, name: &str) -> Node {
-    let node_repo = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let node_repo = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let node = node_repo
         .register_in_tx(
             &mut tx,
@@ -1554,7 +1574,7 @@ impl WorkerFixture {
 
 async fn worker_fixture() -> WorkerFixture {
     let (pool, tmp) = pool().await;
-    let repo = SqliteWorkerRepo::new(pool);
+    let repo = SqliteWorkerRepo::new(pool.into());
     let worker = repo
         .register(sample_new_worker("eligible-worker"))
         .await
@@ -1641,7 +1661,9 @@ async fn matching_aliases_apply_capability_grant_and_deny_equivalence() {
                         .is_eligible()
                 );
             }
-            let mut tx = fixture.repo.pool.begin().await.unwrap();
+            let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+                .await
+                .unwrap();
             assert!(
                 fixture
                     .repo
@@ -1689,7 +1711,9 @@ async fn matching_aliases_preserve_custom_and_reject_reserved_even_when_declared
             .unwrap()
             .is_eligible()
     );
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     assert_eq!(
         fixture
             .repo
@@ -1711,7 +1735,9 @@ async fn matching_aliases_decode_corruption_before_denial() {
         .execute(&fixture.repo.pool)
         .await
         .unwrap();
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     assert!(matches!(
         fixture
             .repo
@@ -1733,7 +1759,9 @@ async fn matching_aliases_decode_corruption_before_denial() {
 async fn capacity_matching_aliases_preserve_operation_limit_precedence() {
     let fixture = worker_fixture().await;
     fixture.insert_grant_with_limit(&["probe_file"], &[], serde_json::json!({"probe_file": 2, "synthetic.workflow.operation.probe_file": 5, "*": 9})).await;
-    let mut tx = fixture.repo.pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+        .await
+        .unwrap();
     for token in ["probe_file", "synthetic.workflow.operation.probe_file"] {
         let capacity = fixture
             .repo
@@ -1764,7 +1792,9 @@ async fn matching_aliases_denies_override_other_encoding_across_rows() {
                 .unwrap()
                 .is_denied
         );
-        let mut tx = fixture.repo.pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
+            .await
+            .unwrap();
         assert!(
             fixture
                 .repo

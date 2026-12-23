@@ -10,22 +10,51 @@
 //! media adapters are gone (T8), a byte-touching ticket without an
 //! envelope has no execution contract left, so a missing input aborts
 //! ticket creation with a render error instead of silently falling back.
+//! A policy operation whose stream selection does not derive from its file's
+//! own facts is the exception: [`EnvelopeError::Underivable`] fails that file
+//! alone (ADR 0021).
 
 use serde_json::Value;
 use voom_core::{FileLocationId, FileVersionId, OperationKind, StorageRootId, VoomError};
 use voom_plan::planner::audio::AudioOperationType;
 
 use voom_store::repo::library::library_roots::LibraryRoot;
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersion, FileVersionRepo, MediaSnapshot, MediaSnapshotRepo,
-};
+use voom_store::repo::media::identity::{FileVersion, MediaSnapshot};
 use voom_worker_protocol::{
     AudioExpectedFacts, ExpectedFileFacts, RemuxExpectedFacts, TranscodeVideoExpectedFacts,
     TranscodeVideoProfile, VerifyArtifactExpectedFacts,
 };
 
 use crate::ControlPlane;
+use crate::workflow::plan::access_declaration::destination_role;
 use crate::workflow::plan::binding::{BindingError, PolicyFileSource, media_dispatch};
+
+/// Why a policy envelope did not render.
+#[derive(Debug)]
+pub(crate) enum EnvelopeError {
+    /// The file's recorded streams give the operation no valid selection. This
+    /// is a fact about one file, so it fails that file and not the run.
+    Underivable(String),
+    /// Anything else, including configuration and storage errors.
+    Fatal(VoomError),
+}
+
+impl From<VoomError> for EnvelopeError {
+    fn from(error: VoomError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+/// Classify a failed stream selection. Unreadable stored facts are a storage
+/// error; every other failure is a fact about the file.
+fn selection_error(operation: &str, error: VoomError) -> EnvelopeError {
+    if matches!(error, VoomError::Database { .. }) {
+        return EnvelopeError::Fatal(error);
+    }
+    EnvelopeError::Underivable(format!(
+        "media dispatch envelope: {operation} selection does not derive: {error}"
+    ))
+}
 
 /// Size and hash pinned into an envelope's `expected` block.
 ///
@@ -140,7 +169,7 @@ pub(crate) async fn location_source(
     VoomError,
 > {
     let location = cp
-        .identity
+        .identity()
         .get_file_location(file_location_id)
         .await?
         .ok_or_else(|| {
@@ -209,12 +238,12 @@ pub(crate) async fn destination_root(
     role: media_dispatch::DestinationRole,
     configured_root_id: StorageRootId,
 ) -> Result<StorageRootId, VoomError> {
-    if let Some(root) = cp.libraries.get_library_root(configured_root_id).await?
+    if let Some(root) = cp.libraries().get_library_root(configured_root_id).await?
         && let Some(direct) = root_default(&root, role)
     {
         return Ok(direct);
     }
-    let roots = cp.libraries.list_library_roots(None).await?;
+    let roots = cp.libraries().list_library_roots(None).await?;
     roots
         .iter()
         .filter(|root| names_default(root, configured_root_id, role))
@@ -245,7 +274,7 @@ async fn snapshot_for(
             ))
         })?;
     let snapshot = cp
-        .identity
+        .identity()
         .get_media_snapshot(voom_core::ids::MediaSnapshotId(id))
         .await?
         .ok_or_else(|| {
@@ -261,10 +290,14 @@ async fn snapshot_for(
     Ok(snapshot)
 }
 
-fn binding_result(result: Result<Value, BindingError>) -> Result<Option<Value>, VoomError> {
-    result
-        .map(Some)
-        .map_err(|error| VoomError::Config(format!("media dispatch envelope binding: {error}")))
+fn binding_result<E: From<VoomError>>(
+    result: Result<Value, BindingError>,
+) -> Result<Option<Value>, E> {
+    result.map(Some).map_err(|error| {
+        E::from(VoomError::Config(format!(
+            "media dispatch envelope binding: {error}"
+        )))
+    })
 }
 
 /// Render the `media_dispatch` envelope for a **policy-root** media ticket.
@@ -276,14 +309,15 @@ fn binding_result(result: Result<Value, BindingError>) -> Result<Option<Value>, 
 /// verify tickets, which stay bundled until #528/#424 retargets them.
 pub(crate) async fn policy_envelope(
     cp: &ControlPlane,
-    branch_id: &str,
+    output_dir: &str,
     operation: OperationKind,
     source: &PolicyFileSource,
     operation_payload: &Value,
-) -> Result<Option<Value>, VoomError> {
+    destination: Option<StorageRootId>,
+) -> Result<Option<Value>, EnvelopeError> {
     let (source_ref, _) = location_source(cp, source.storage_root_id, source.location_id).await?;
     let version = cp
-        .identity
+        .identity()
         .get_file_version(source.file_version_id)
         .await?
         .ok_or_else(|| {
@@ -300,16 +334,10 @@ pub(crate) async fn policy_envelope(
             facts.file(),
         )),
         OperationKind::BackUpFile => {
-            let destination = destination_root(
-                cp,
-                media_dispatch::DestinationRole::Backup,
-                source.storage_root_id,
-            )
-            .await?;
             binding_result(media_dispatch::render_media_dispatch_back_up_file(
                 &source_ref,
                 source.file_version_id,
-                destination,
+                required_destination(operation, destination)?,
             ))
         }
         OperationKind::TranscodeVideo => {
@@ -324,12 +352,11 @@ pub(crate) async fn policy_envelope(
                     "media dispatch envelope: transcode-video profile does not resolve: {error}"
                 ))
             })?;
-            let destination = staging_destination(cp, source.storage_root_id).await?;
             binding_result(media_dispatch::render_media_dispatch_transcode_video(
-                branch_id,
+                output_dir,
                 &source_ref,
                 facts.video(),
-                destination,
+                required_destination(operation, destination)?,
                 profile,
                 None,
                 false,
@@ -341,28 +368,24 @@ pub(crate) async fn policy_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                VoomError::Config(format!(
-                    "media dispatch envelope: remux selection does not derive: {error}"
-                ))
-            })?;
-            let destination = staging_destination(cp, source.storage_root_id).await?;
+            .map_err(|error| selection_error("remux", error))?;
             binding_result(media_dispatch::render_media_dispatch_remux(
-                branch_id,
+                output_dir,
                 &source_ref,
                 facts.remux(),
                 selection,
-                destination,
+                required_destination(operation, destination)?,
             ))
         }
         OperationKind::TranscodeAudio | OperationKind::ExtractAudio => {
             audio_envelope(
                 cp,
-                branch_id,
+                output_dir,
                 &source_ref,
                 source.file_version_id,
                 operation_payload,
                 facts,
+                required_destination(operation, destination)?,
             )
             .await
         }
@@ -374,16 +397,43 @@ pub(crate) async fn policy_envelope(
     }
 }
 
-async fn staging_destination(
+/// Resolve the root an output-producing ticket writes, once, from the root
+/// whose bytes it reads (ADR 0147). `None` for an operation with no
+/// destination role.
+///
+/// # Errors
+/// When the role's default is not configured for `root`.
+pub(crate) async fn ticket_destination(
     cp: &ControlPlane,
-    storage_root_id: StorageRootId,
+    operation: OperationKind,
+    root: StorageRootId,
+) -> Result<Option<StorageRootId>, VoomError> {
+    match destination_role(operation) {
+        Some(role) => destination_root(cp, role, root).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The resolved destination an envelope arm requires. Its absence is a caller
+/// defect: every renderer resolves one for an operation with a destination role.
+fn required_destination(
+    operation: OperationKind,
+    destination: Option<StorageRootId>,
 ) -> Result<StorageRootId, VoomError> {
-    destination_root(
-        cp,
-        media_dispatch::DestinationRole::Staging,
-        storage_root_id,
-    )
-    .await
+    destination.ok_or_else(|| {
+        VoomError::Config(format!(
+            "media dispatch envelope: {} rendered without a resolved destination",
+            operation.as_str()
+        ))
+    })
+}
+
+/// A child envelope a parent's completion computed, with the destination it
+/// resolved, so the child's declaration names the same root its envelope does.
+#[derive(Debug)]
+pub(crate) struct ChildEnvelope {
+    pub(crate) media_dispatch: Value,
+    pub(crate) destination: Option<StorageRootId>,
 }
 
 /// Audio synth/transcode/extract envelope from the planner audio block.
@@ -393,12 +443,13 @@ async fn staging_destination(
 /// resolve — with the bundled adapters removed there is no fallback contract.
 async fn audio_envelope(
     cp: &ControlPlane,
-    branch_id: &str,
+    output_dir: &str,
     source_ref: &media_dispatch::MediaDispatchSource,
     file_version_id: FileVersionId,
     operation_payload: &Value,
     facts: SourceFacts,
-) -> Result<Option<Value>, VoomError> {
+    destination: StorageRootId,
+) -> Result<Option<Value>, EnvelopeError> {
     let payload = voom_plan::planner::audio::AudioOperationPayload::try_from_execution_value(
         operation_payload,
     )
@@ -408,26 +459,13 @@ async fn audio_envelope(
         ))
     })?;
     let snapshot = snapshot_for(cp, file_version_id, operation_payload).await?;
-    let declared_root = match source_ref {
-        media_dispatch::MediaDispatchSource::Location {
-            storage_root_id, ..
-        }
-        | media_dispatch::MediaDispatchSource::RecordedStagedOutput {
-            storage_root_id, ..
-        } => *storage_root_id,
-    };
-    let destination = staging_destination(cp, declared_root).await?;
     match payload.operation_type {
         AudioOperationType::ExtractAudio => {
             let plan = crate::audio::selection::extract_selection_from_payload_and_snapshot(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                VoomError::Config(format!(
-                    "media dispatch envelope: extract-audio selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("extract-audio", error))?;
             let mut extractions = Vec::with_capacity(plan.outputs.len());
             for output in &plan.outputs {
                 let output_id = output.output_id.clone().ok_or_else(|| {
@@ -444,7 +482,7 @@ async fn audio_envelope(
                 });
             }
             binding_result(media_dispatch::render_media_dispatch_extract_audio(
-                branch_id,
+                output_dir,
                 source_ref,
                 facts.audio(),
                 &extractions,
@@ -458,11 +496,7 @@ async fn audio_envelope(
                 operation_payload,
                 &snapshot,
             )
-            .map_err(|error| {
-                VoomError::Config(format!(
-                    "media dispatch envelope: transcode-audio selection does not derive: {error}"
-                ))
-            })?;
+            .map_err(|error| selection_error("transcode-audio", error))?;
             let settings = voom_worker_protocol::TranscodeAudioSettings {
                 lossless: None,
                 compatibility: plan.compatibility.clone(),
@@ -472,7 +506,7 @@ async fn audio_envelope(
                 target_channels: plan.target_channels,
             };
             binding_result(media_dispatch::render_media_dispatch_transcode_audio(
-                branch_id,
+                output_dir,
                 source_ref,
                 facts.audio(),
                 plan.selection.clone(),
@@ -530,12 +564,12 @@ pub(crate) fn observed_output_facts(ticket_result: &Value) -> Option<SourceFacts
 /// bundled backup path that used to absorb both cases is gone.
 pub(crate) async fn backup_child_envelope(
     cp: &ControlPlane,
-    branch_id: &str,
+    output_dir: &str,
     parent_rendered_payload: &Value,
-) -> Result<Option<Value>, VoomError> {
+) -> Result<Option<ChildEnvelope>, VoomError> {
     let (root, locator) = parent_envelope_output(parent_rendered_payload).ok_or_else(|| {
         VoomError::Config(format!(
-            "media dispatch envelope: parent of backup child {branch_id} recorded no staged \
+            "media dispatch envelope: parent of backup child {output_dir} recorded no staged \
              output"
         ))
     })?;
@@ -544,11 +578,17 @@ pub(crate) async fn backup_child_envelope(
         storage_root_id: root,
         provider_relative_locator: locator,
     };
-    binding_result(media_dispatch::render_media_dispatch_back_up_staged_output(
-        branch_id,
-        &source,
-        destination,
-    ))
+    Ok(
+        binding_result(media_dispatch::render_media_dispatch_back_up_staged_output(
+            output_dir,
+            &source,
+            destination,
+        ))?
+        .map(|media_dispatch| ChildEnvelope {
+            media_dispatch,
+            destination: Some(destination),
+        }),
+    )
 }
 
 /// Render the `media_dispatch` `VerifyArtifact` envelope for the verify child of
@@ -595,8 +635,10 @@ pub(crate) fn verify_child_envelope(
 pub(crate) async fn expansion_envelope(
     cp: &ControlPlane,
     operation: OperationKind,
+    output_dir: &str,
     branch: &crate::workflow::plan::binding::BranchContext,
     rendered_payload: &Value,
+    destination: Option<StorageRootId>,
 ) -> Result<Option<Value>, VoomError> {
     use crate::workflow::plan::access_declaration::TicketStorageSource;
 
@@ -642,12 +684,11 @@ pub(crate) async fn expansion_envelope(
                     "media dispatch envelope: transcode-video profile does not resolve: {error}"
                 ))
             })?;
-            let destination = staging_destination(cp, storage_root_id).await?;
             binding_result(media_dispatch::render_media_dispatch_transcode_video(
-                &branch.branch_id,
+                output_dir,
                 &source_ref,
                 facts.video(),
-                destination,
+                required_destination(operation, destination)?,
                 profile,
                 None,
                 false,
@@ -655,7 +696,7 @@ pub(crate) async fn expansion_envelope(
         }
         OperationKind::Remux => {
             let snapshot = cp
-                .identity
+                .identity()
                 .list_media_snapshots_by_version(version_id)
                 .await?
                 .into_iter()
@@ -686,13 +727,12 @@ pub(crate) async fn expansion_envelope(
                     "media dispatch envelope: remux selection does not derive: {error}"
                 ))
             })?;
-            let destination = staging_destination(cp, storage_root_id).await?;
             binding_result(media_dispatch::render_media_dispatch_remux(
-                &branch.branch_id,
+                output_dir,
                 &source_ref,
                 facts.remux(),
                 selection,
-                destination,
+                required_destination(operation, destination)?,
             ))
         }
         // A policy verification targets a live library location, but the

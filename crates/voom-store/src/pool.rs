@@ -31,8 +31,9 @@ pub const POOL_ACQUIRE_BUDGET: Duration = Duration::from_secs(45);
 
 /// Open a `SQLite` pool against an existing database. **Never creates the main
 /// database file or parent directories.** On-disk pools may create normal `SQLite`
-/// WAL sidecars (`-wal`/`-shm`). Used by every read-side path; the explicit
-/// `connect_or_create` is reserved for `init()`.
+/// WAL sidecars (`-wal`/`-shm`). Test fixtures use this raw variant; production
+/// callers use [`StorePool::connect`].
+#[cfg(any(test, feature = "test"))]
 pub async fn connect(url: &str) -> Result<SqlitePool, VoomError> {
     connect_inner(url, /* create = */ false).await
 }
@@ -93,6 +94,94 @@ async fn connect_inner(url: &str, create: bool) -> Result<SqlitePool, VoomError>
                 "pool open failed for {url:?} (create={create}): {e}"
             ))
         })
+}
+
+/// Opaque handle to the `SQLite` pool. It is the argument type of the named
+/// transaction openers in [`crate::tx`] (ADR 0157).
+///
+/// Production callers open an existing database through [`StorePool::connect`].
+/// Raw fixture access is available only with the `test` feature.
+///
+/// ```no_run
+/// async fn open(url: &str) -> Result<voom_store::StorePool, voom_core::VoomError> {
+///     voom_store::StorePool::connect(url).await
+/// }
+/// ```
+#[cfg_attr(
+    not(feature = "test"),
+    doc = r#"
+```compile_fail
+use voom_store::connect;
+```
+
+```compile_fail
+use voom_store::pool::connect;
+```
+
+```compile_fail
+fn wrap(pool: &sqlx::SqlitePool) { let _ = voom_store::StorePool::wrap(pool); }
+```
+
+```compile_fail
+fn convert(pool: sqlx::SqlitePool) { let _: voom_store::StorePool = pool.into(); }
+```
+
+```compile_fail
+fn borrow(pool: &voom_store::StorePool) { let _ = pool.as_raw(); }
+```
+
+"#
+)]
+#[derive(Clone, Debug)]
+pub struct StorePool(SqlitePool);
+
+impl StorePool {
+    /// Open an existing database without creating its file, parents or schema.
+    ///
+    /// # Errors
+    /// Returns the existing pool-opening diagnostic if the database cannot be opened.
+    pub async fn connect(url: &str) -> Result<Self, VoomError> {
+        connect_inner(url, false).await.map(Self)
+    }
+
+    /// Clone a raw pool handle for repository implementations inside this crate.
+    #[cfg(not(any(test, feature = "test")))]
+    pub(crate) fn wrap(pool: &SqlitePool) -> Self {
+        Self(pool.clone())
+    }
+
+    /// Wrap a raw pool by cloning its shared handle.
+    ///
+    /// Available only to test fixtures.
+    #[cfg(any(test, feature = "test"))]
+    #[must_use]
+    pub fn wrap(pool: &SqlitePool) -> Self {
+        Self(pool.clone())
+    }
+
+    /// Borrow the raw pool (test fixtures only).
+    #[cfg(any(test, feature = "test"))]
+    #[must_use]
+    pub fn as_raw(&self) -> &SqlitePool {
+        &self.0
+    }
+
+    /// Borrow the raw pool for repository implementations inside this crate.
+    pub(crate) fn raw_pool(&self) -> &SqlitePool {
+        &self.0
+    }
+
+    /// Unwrap into the raw pool for repository implementations inside this crate.
+    pub(crate) fn into_inner(self) -> SqlitePool {
+        self.0
+    }
+}
+
+#[cfg(any(test, feature = "test"))]
+impl From<SqlitePool> for StorePool {
+    fn from(pool: SqlitePool) -> Self {
+        Self(pool)
+    }
 }
 
 /// Extract the filesystem path from a `sqlite:` URL and create any missing

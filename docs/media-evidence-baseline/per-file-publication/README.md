@@ -1,5 +1,8 @@
 # Per-file publication against completion publication (#841)
 
+> The raw JSON records, harness scripts and `just` recipes named below were removed in #1004;
+> they remain in git history at `13a5d0d5`.
+
 Captured on 2026-11-17 (UTC 2026-11-18 01:56–03:04) under the frozen
 [protocol](../../media-evidence-protocol.md), for
 [#841](https://github.com/randomparity/voom-v2/issues/841). Design:

@@ -86,6 +86,8 @@ constrain successful conversion as well as encoder availability. A preservation
 mismatch rejects the result before publication; existing owned staging data may
 remain. Native startup is supported, but success on arbitrary copied audio is
 not promised: stock FFmpeg 9 can omit WavPack packet durations or round AAC timing.
+It also drops the short BlockDuration of a final partial E-AC-3 frame, which the
+FFmpeg 9.1 encoder flushes with discard padding; native fixtures use whole frames.
 
 The acceptance fixture pins FLAC block size and asserts that the installed
 project probe observes one short copied packet with duration 15 in time base

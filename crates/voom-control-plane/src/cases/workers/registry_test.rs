@@ -9,7 +9,7 @@ use voom_core::{
     Clock, ErrorCode, WorkerKind, clock_test_support::ManualClock, rng_test_support::FrozenRng,
 };
 use voom_events::{Event, EventKind, SubjectType};
-use voom_store::repo::audit::events::{EventFilter, EventRepo, Page};
+use voom_store::repo::audit::events::{EventFilter, Page};
 use voom_store::repo::execution::nodes::{NodeKind, NodeStatus};
 
 use crate::cases::cp;
@@ -570,7 +570,7 @@ async fn cp_with_manual_clock(
     let pool = voom_store::connect(&url).await.unwrap();
     let clock = Arc::new(ManualClock::new(now));
     let cp = crate::ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         clock.clone(),
         Arc::new(Mutex::new(FrozenRng::new(u32::MAX))),
     )

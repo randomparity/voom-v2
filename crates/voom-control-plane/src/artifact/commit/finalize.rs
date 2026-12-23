@@ -6,15 +6,14 @@
 //! completed audit event.
 
 use std::path::{Path, PathBuf};
+use voom_store::StoreTx;
 
-use voom_artifact::commit_pipeline::append_commit_event_in_tx;
+use super::pipeline::append_commit_event_in_tx;
 use voom_core::VoomError;
 use voom_events::Event;
 use voom_events::payload::ArtifactCommitCompletedPayload;
 use voom_store::repo::media::artifacts::ArtifactCommitRecord;
-use voom_store::repo::media::identity::{
-    FileLocationRepo, FileVersionRepo, NewFileLocation, NewFileVersion, ProducedBy,
-};
+use voom_store::repo::media::identity::{NewFileLocation, NewFileVersion, ProducedBy};
 
 use crate::ControlPlane;
 use crate::artifact::commit::{CommitArtifactReport, CommitFinalizeInput, CommitRecoveryReport};
@@ -22,13 +21,13 @@ use crate::artifact::fs::ArtifactFileFacts;
 
 pub(crate) async fn finalize_commit_in_tx(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &CommitFinalizeInput,
     target_facts: &ArtifactFileFacts,
 ) -> Result<CommitArtifactReport, VoomError> {
     let now = cp.clock().now();
     let result_version = cp
-        .identity
+        .identity()
         .create_file_version_in_tx(
             tx,
             NewFileVersion {
@@ -42,7 +41,7 @@ pub(crate) async fn finalize_commit_in_tx(
         )
         .await?;
     let result_location = cp
-        .identity
+        .identity()
         .create_file_location_in_tx(
             tx,
             NewFileLocation {
@@ -54,18 +53,18 @@ pub(crate) async fn finalize_commit_in_tx(
             },
         )
         .await?;
-    cp.artifacts
+    cp.artifacts()
         .retire_location_in_tx(tx, input.staging_artifact_location_id, now)
         .await?;
     if let Some((staging_file_location_id, expected_epoch)) = input.staging_file_location {
         // The staged bytes have a durable address no more: retire the rooted
         // row pinned by the intent (spec amendment to ADR 0074).
-        cp.identity
+        cp.identity()
             .retire_file_location_in_tx(tx, staging_file_location_id, now, expected_epoch)
             .await?;
     }
     let committed = cp
-        .artifacts
+        .artifacts()
         .mark_commit_committed_in_tx(
             tx,
             input.record_id,
@@ -76,7 +75,7 @@ pub(crate) async fn finalize_commit_in_tx(
         )
         .await?;
     append_commit_event_in_tx(
-        &cp.events,
+        &cp.events(),
         tx,
         input.artifact_handle_id,
         now,

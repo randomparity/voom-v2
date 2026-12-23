@@ -1,6 +1,16 @@
-use voom_core::VoomError;
+//! Matching video work to the device a worker declares.
+
+use std::collections::HashSet;
+
+use voom_core::{OperationKind, TicketOperation, VideoEncoderBackend, VoomError};
 use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerOperationCapability};
-use voom_worker_protocol::VideoAcceleratorDescriptor;
+use voom_worker_protocol::{
+    NvidiaVideoAcceleratorDescriptor, NvidiaVideoHardwareRequirement, TranscodeVideoProfile,
+    VaapiVideoAcceleratorDescriptor, VaapiVideoHardwareRequirement, VideoAcceleratorDescriptor,
+    VideoHardwareAssignment, VideoHardwareRequirement, VideoToolboxDecodeRequirement,
+    VideoToolboxVideoAcceleratorDescriptor, VideoToolboxVideoHardwareRequirement,
+    vaapi_hardware_token,
+};
 
 pub(crate) fn candidate_accelerator_descriptor(
     candidate: &WorkerOperationCandidate,
@@ -48,5 +58,375 @@ fn parse_descriptor(
         VoomError::Config(format!(
             "{context} has a malformed video accelerator descriptor: {error}"
         ))
+    })
+}
+
+/// The requirement of an owner-node transcode: one whose payload carries the ADR 0075
+/// `media_dispatch` envelope.
+///
+/// `None` for any other ticket, and when the requirement cannot be derived: that ticket
+/// goes to a worker without an assignment, and the worker reports the failure (ADR 0159).
+pub(crate) fn owner_node_requirement(
+    kind: &TicketOperation,
+    payload: &serde_json::Value,
+) -> Option<VideoHardwareRequirement> {
+    let operation = OperationKind::TranscodeVideo;
+    let rendered = payload.get("rendered_payload")?;
+    rendered.get("media_dispatch")?;
+    if kind.normalize().matching_token() != TicketOperation::from(operation) {
+        return None;
+    }
+    video_hardware_requirement(operation, rendered)
+        .inspect_err(|error| {
+            tracing::warn!(%error, "owner-node transcode has no derivable hardware requirement");
+        })
+        .ok()
+        .flatten()
+}
+
+/// Write the assignment into an owner-node transcode's dispatch envelope.
+pub(crate) fn assign_owner_node_hardware(
+    payload: &mut serde_json::Value,
+    assignment: &VideoHardwareAssignment,
+) -> Result<(), VoomError> {
+    let envelope = payload
+        .pointer_mut("/rendered_payload/media_dispatch")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            VoomError::Internal("owner-node transcode lost its media_dispatch envelope".to_owned())
+        })?;
+    let assignment = serde_json::to_value(assignment)
+        .map_err(|error| VoomError::Internal(format!("serialize hardware assignment: {error}")))?;
+    envelope.insert("hardware_assignment".to_owned(), assignment);
+    Ok(())
+}
+
+/// The assignment naming the device a worker declares, whatever work it is for.
+pub(crate) fn device_assignment(
+    descriptor: &VideoAcceleratorDescriptor,
+) -> VideoHardwareAssignment {
+    let token = descriptor.hardware_token();
+    match descriptor {
+        VideoAcceleratorDescriptor::Nvidia(device) => {
+            VideoHardwareAssignment::nvidia(token, device.device_uuid.clone())
+        }
+        VideoAcceleratorDescriptor::Vaapi(device) => {
+            VideoHardwareAssignment::vaapi(token, device.pci_address.clone())
+        }
+        VideoAcceleratorDescriptor::VideoToolbox(device) => {
+            VideoHardwareAssignment::video_toolbox(token, device.resource_id.clone())
+        }
+    }
+}
+
+pub(crate) fn video_hardware_requirement(
+    operation: OperationKind,
+    payload: &serde_json::Value,
+) -> Result<Option<VideoHardwareRequirement>, VoomError> {
+    if operation != OperationKind::TranscodeVideo {
+        return Ok(None);
+    }
+    let profile_value = payload
+        .get("resolved_profile")
+        .or_else(|| payload.get("profile"))
+        .ok_or_else(|| VoomError::Config("transcode payload missing profile".to_owned()))?;
+    let profile: TranscodeVideoProfile = serde_json::from_value(profile_value.clone())
+        .map_err(|error| VoomError::Config(format!("transcode profile malformed: {error}")))?;
+    let descriptor = voom_core::encoder_descriptor(&profile.encoder).ok_or_else(|| {
+        VoomError::Config(format!(
+            "transcode profile names unknown encoder `{}`",
+            profile.encoder
+        ))
+    })?;
+    match descriptor.backend {
+        VideoEncoderBackend::Software => Ok(Some(VideoHardwareRequirement::software())),
+        VideoEncoderBackend::Nvidia => Ok(Some(VideoHardwareRequirement::nvidia(
+            &profile.encoder,
+            nvidia_decode_requirement(&profile, payload)?,
+        ))),
+        VideoEncoderBackend::Vaapi => Ok(Some(VideoHardwareRequirement::Vaapi(
+            VaapiVideoHardwareRequirement {
+                encoder: profile.encoder.clone(),
+                decoder: vaapi_decode_requirement(&profile, payload)?,
+                encode_pixel_format: vaapi_encode_requirement(&profile),
+            },
+        ))),
+        VideoEncoderBackend::VideoToolbox => Ok(Some(VideoHardwareRequirement::video_toolbox(
+            &profile.encoder,
+            videotoolbox_decode_requirement(&profile, payload)?,
+        ))),
+    }
+}
+
+fn nvidia_decode_requirement(
+    profile: &TranscodeVideoProfile,
+    payload: &serde_json::Value,
+) -> Result<Option<String>, VoomError> {
+    if !profile.decode.is_nvidia() {
+        return Ok(None);
+    }
+    let codec = source_video_codec(payload).ok_or_else(|| {
+        VoomError::Config("NVIDIA decode requires a known source video codec".to_owned())
+    })?;
+    let decoder = voom_core::nvidia_decoder_for_video_codec(codec).ok_or_else(|| {
+        VoomError::Config(format!(
+            "NVIDIA decode does not support source video codec `{codec}`"
+        ))
+    })?;
+    Ok(Some(decoder.to_owned()))
+}
+
+/// Only a ten-bit surface needs proof beyond the 8-bit baseline every device has;
+/// profile validation makes an absent `pixel_format` the 8-bit default.
+fn vaapi_encode_requirement(profile: &TranscodeVideoProfile) -> Option<String> {
+    let format = profile.pixel_format.as_deref()?;
+    (voom_core::video_pixel_format_depth(format) == Some(10)).then(|| format.to_owned())
+}
+
+/// A VAAPI decode requirement names the canonical *source codec*, not a decoder:
+/// `-hwaccel vaapi` uses the codec's own decoder, so the descriptor's `decoders`
+/// list holds codecs and the requirement must be spelled the same way to match.
+fn vaapi_decode_requirement(
+    profile: &TranscodeVideoProfile,
+    payload: &serde_json::Value,
+) -> Result<Option<String>, VoomError> {
+    if !profile.decode.is_vaapi() {
+        return Ok(None);
+    }
+    let codec = source_video_codec(payload).ok_or_else(|| {
+        VoomError::Config("VAAPI decode requires a known source video codec".to_owned())
+    })?;
+    let decode_codec = voom_core::vaapi_video_decode_codec(codec).ok_or_else(|| {
+        VoomError::Config(format!(
+            "VAAPI decode does not support source video codec `{codec}`"
+        ))
+    })?;
+    Ok(Some(decode_codec.to_owned()))
+}
+
+/// A `VideoToolbox` decode requirement carries the source codec *and* its pixel
+/// format: the platform advertises decode capability per (codec, pixel format) pair,
+/// so naming the codec alone would match a device that cannot take these frames.
+fn videotoolbox_decode_requirement(
+    profile: &TranscodeVideoProfile,
+    payload: &serde_json::Value,
+) -> Result<Option<VideoToolboxDecodeRequirement>, VoomError> {
+    if !profile.decode.is_video_toolbox() {
+        return Ok(None);
+    }
+    let codec = source_video_codec(payload).ok_or_else(|| {
+        VoomError::Config("VideoToolbox decode requires a known source video codec".to_owned())
+    })?;
+    let pixel_format = source_video_pixel_format(payload).ok_or_else(|| {
+        VoomError::Config(
+            "VideoToolbox decode requires a known source video pixel format".to_owned(),
+        )
+    })?;
+    Ok(Some(VideoToolboxDecodeRequirement {
+        codec: codec.to_owned(),
+        pixel_format: pixel_format.to_owned(),
+    }))
+}
+
+/// A device-bound requirement can only be satisfied by a worker with a live
+/// endpoint, because dispatch re-verifies the device's identity before acquiring the
+/// lease. Written as an exhaustive match so a fifth backend cannot default to the
+/// software path and skip that verification.
+pub(crate) const fn requires_accelerator(requirement: Option<&VideoHardwareRequirement>) -> bool {
+    match requirement {
+        Some(
+            VideoHardwareRequirement::Nvidia(_)
+            | VideoHardwareRequirement::Vaapi(_)
+            | VideoHardwareRequirement::VideoToolbox(_),
+        ) => true,
+        Some(VideoHardwareRequirement::Software(_)) | None => false,
+    }
+}
+
+fn source_video_pixel_format(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("source_video_pixel_format")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .get("input")
+                .and_then(|input| input.get("video_pixel_format"))
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
+fn source_video_codec(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("source_video_codec")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .get("input")
+                .and_then(|input| input.get("video_codec"))
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CandidateCompatibility {
+    Incompatible,
+    Compatible(Option<VideoHardwareAssignment>),
+}
+
+/// Pairs a profile-derived requirement with the device a candidate advertises.
+///
+/// The match is exhaustive over both the requirement and the descriptor
+/// vocabularies with no wildcard arm, so a fifth backend on either side fails to
+/// compile rather than inheriting whichever default happened to sit last. A
+/// requirement and a descriptor naming different backends are incompatible, never
+/// an error: ADR 0049 §6 forbids one worker's hardware from breaking projection for
+/// the rest of the fleet.
+pub(crate) fn compatible_assignment(
+    candidate: &WorkerOperationCandidate,
+    requirement: Option<&VideoHardwareRequirement>,
+    conflicts: &HashSet<String>,
+) -> CandidateCompatibility {
+    let Some(requirement) = requirement else {
+        return CandidateCompatibility::Compatible(None);
+    };
+    // A descriptor this build cannot read excludes the candidate outright. It must
+    // not become an error — that is what ADR 0049 §6 forbids and what the comment
+    // above promises — and it must not read as "no accelerator" either, which is
+    // why this returns `Incompatible` rather than falling through with `None`: a
+    // device-bound worker passing as unaccelerated is the ADR 0049 §5 hazard.
+    let descriptor = match candidate_accelerator_descriptor(candidate) {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            tracing::warn!(
+                worker_id = candidate.worker_id.0,
+                %error,
+                "excluding candidate with an unreadable accelerator descriptor"
+            );
+            return CandidateCompatibility::Incompatible;
+        }
+    };
+    let matches = match (requirement, &descriptor) {
+        (VideoHardwareRequirement::Software(_), None) if candidate.hardware.is_empty() => {
+            return CandidateCompatibility::Compatible(None);
+        }
+        (VideoHardwareRequirement::Software(_), None | Some(_))
+        | (
+            VideoHardwareRequirement::Nvidia(_)
+            | VideoHardwareRequirement::Vaapi(_)
+            | VideoHardwareRequirement::VideoToolbox(_),
+            None,
+        )
+        | (
+            VideoHardwareRequirement::Nvidia(_),
+            Some(
+                VideoAcceleratorDescriptor::Vaapi(_) | VideoAcceleratorDescriptor::VideoToolbox(_),
+            ),
+        )
+        | (
+            VideoHardwareRequirement::Vaapi(_),
+            Some(
+                VideoAcceleratorDescriptor::Nvidia(_) | VideoAcceleratorDescriptor::VideoToolbox(_),
+            ),
+        )
+        | (
+            VideoHardwareRequirement::VideoToolbox(_),
+            Some(VideoAcceleratorDescriptor::Nvidia(_) | VideoAcceleratorDescriptor::Vaapi(_)),
+        ) => false,
+        (
+            VideoHardwareRequirement::Nvidia(required),
+            Some(VideoAcceleratorDescriptor::Nvidia(device)),
+        ) => nvidia_matches(candidate, conflicts, required, device),
+        (
+            VideoHardwareRequirement::Vaapi(required),
+            Some(VideoAcceleratorDescriptor::Vaapi(device)),
+        ) => vaapi_matches(candidate, conflicts, required, device),
+        (
+            VideoHardwareRequirement::VideoToolbox(required),
+            Some(VideoAcceleratorDescriptor::VideoToolbox(device)),
+        ) => videotoolbox_matches(candidate, conflicts, required, device),
+    };
+    match descriptor {
+        Some(device) if matches => {
+            CandidateCompatibility::Compatible(Some(device_assignment(&device)))
+        }
+        _ => CandidateCompatibility::Incompatible,
+    }
+}
+
+fn nvidia_matches(
+    candidate: &WorkerOperationCandidate,
+    conflicts: &HashSet<String>,
+    required: &NvidiaVideoHardwareRequirement,
+    device: &NvidiaVideoAcceleratorDescriptor,
+) -> bool {
+    !conflicts.contains(&device.hardware_token)
+        && candidate.hardware.contains(&device.hardware_token)
+        && device.encoders.contains(&required.encoder)
+        && required
+            .decoder
+            .as_ref()
+            .is_none_or(|decoder| device.decoders.contains(decoder))
+}
+
+/// A requirement naming an encode surface format matches only a device whose startup
+/// probe proved it (ADR 0158); no named format is the 8-bit baseline every device proves.
+pub(crate) fn vaapi_encode_format_proven(
+    required: &VaapiVideoHardwareRequirement,
+    device: &VaapiVideoAcceleratorDescriptor,
+) -> bool {
+    required
+        .encode_pixel_format
+        .as_ref()
+        .is_none_or(|format| device.encode_pixel_formats.contains(format))
+}
+
+/// A VAAPI requirement matches only a live, identity-verified VAAPI descriptor on
+/// the same device: the token derived from the descriptor's PCI address must be one
+/// the candidate still advertises in `hardware`, so the assignment names the device
+/// the worker actually bound (ADR 0052 §1). A VAAPI-decode requirement additionally
+/// needs the source codec to have decoded on that device at startup — the
+/// descriptor lists codecs, not decoder names, because `-hwaccel vaapi` has none.
+fn vaapi_matches(
+    candidate: &WorkerOperationCandidate,
+    conflicts: &HashSet<String>,
+    required: &VaapiVideoHardwareRequirement,
+    device: &VaapiVideoAcceleratorDescriptor,
+) -> bool {
+    let token = vaapi_hardware_token(&device.pci_address);
+    !conflicts.contains(&token)
+        && candidate.hardware.contains(&token)
+        && device.encoders.contains(&required.encoder)
+        && vaapi_encode_format_proven(required, device)
+        && required
+            .decoder
+            .as_ref()
+            .is_none_or(|codec| device.decoders.contains(codec))
+}
+
+/// A `VideoToolbox` requirement matches only a host-bound `VideoToolbox` descriptor
+/// whose advertised decode capability covers the exact (codec, pixel format) pair the
+/// source needs — the platform advertises decode per pair, not per codec.
+fn videotoolbox_matches(
+    candidate: &WorkerOperationCandidate,
+    conflicts: &HashSet<String>,
+    required: &VideoToolboxVideoHardwareRequirement,
+    device: &VideoToolboxVideoAcceleratorDescriptor,
+) -> bool {
+    !conflicts.contains(&device.hardware_token)
+        && candidate.hardware.contains(&device.hardware_token)
+        && device.encoders.contains(&required.encoder)
+        && required
+            .decoder
+            .as_ref()
+            .is_none_or(|decoder| videotoolbox_decoder_matches(&device.decoders, decoder))
+}
+
+pub(crate) fn videotoolbox_decoder_matches(
+    capabilities: &[voom_worker_protocol::VideoToolboxDecodeCapability],
+    required: &VideoToolboxDecodeRequirement,
+) -> bool {
+    capabilities.iter().any(|capability| {
+        capability.codec == required.codec
+            && capability.pixel_formats.contains(&required.pixel_format)
     })
 }

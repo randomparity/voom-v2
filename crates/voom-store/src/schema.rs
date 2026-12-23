@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 use time::OffsetDateTime;
 use voom_core::VoomError;
 
+use crate::StorePool;
 use crate::migrator::MIGRATOR;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +36,9 @@ pub enum SchemaState {
     },
 }
 
-/// Number of migrations this build ships, derived from the embedded MIGRATOR
-/// at runtime. No hand-maintained constant — adding a `migrations/000N_*.sql`
-/// file automatically bumps this without code changes.
+/// Number of migrations registered in the embedded `MIGRATOR`.
+/// Register each migration in `migrator.rs` at its physical version when
+/// adding its SQL file under `migrations/`.
 #[must_use]
 pub fn expected_migrations() -> u32 {
     u32::try_from(MIGRATOR.iter().count()).unwrap_or(u32::MAX)
@@ -57,7 +58,11 @@ static EMBEDDED_VERSIONS: LazyLock<HashMap<i64, Vec<u8>>> = LazyLock::new(|| {
 });
 
 /// Inspect the schema without modifying it.
-pub async fn probe_schema(pool: &SqlitePool) -> Result<SchemaState, VoomError> {
+pub async fn probe_schema(pool: &StorePool) -> Result<SchemaState, VoomError> {
+    probe_schema_raw(pool.raw_pool()).await
+}
+
+pub(crate) async fn probe_schema_raw(pool: &SqlitePool) -> Result<SchemaState, VoomError> {
     // Identity guard + presence check in one statement-atomic scan.
     //
     // An empty SQLite file with no tables is a fresh DB we own. An existing

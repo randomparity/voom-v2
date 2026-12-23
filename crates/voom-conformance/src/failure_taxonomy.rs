@@ -114,6 +114,11 @@ const REGISTRY: &[FailureTaxonomyEntry] = &[
         PlannedCoverageSource::ChaosWorkerScenario,
     ),
     entry(
+        "failure_taxonomy_malformed_ticket_payload",
+        FailureClass::MalformedTicketPayload,
+        PlannedCoverageSource::SyntheticFrame,
+    ),
+    entry(
         "failure_taxonomy_stale_identity_evidence",
         FailureClass::StaleIdentityEvidence,
         PlannedCoverageSource::SyntheticFrame,

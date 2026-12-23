@@ -127,7 +127,7 @@ async fn complete_group(
         Ok(request) => request,
         Err(message) => return bad_args_response(GROUP_COMPLETE_COMMAND, message),
     };
-    if request.proof.group.operation_id != operation_id {
+    if request.proof.group.operation_id.0 != operation_id {
         return bad_args_response(
             GROUP_COMPLETE_COMMAND,
             "group path/body operation differs".to_owned(),

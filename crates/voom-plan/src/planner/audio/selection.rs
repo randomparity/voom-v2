@@ -17,15 +17,15 @@ pub struct SnapshotAudioStreamFact {
     pub title: Option<String>,
     pub channels: Option<u32>,
     pub channel_layout: Option<String>,
-    pub default: bool,
+    pub default: Option<bool>,
     pub disposition: AudioDispositionFact,
     pub commentary: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDispositionFact {
-    pub default: bool,
-    pub forced: bool,
+    pub default: Option<bool>,
+    pub forced: Option<bool>,
     pub commentary: Option<bool>,
 }
 
@@ -147,10 +147,13 @@ fn evaluate_supported_audio_filter(
         TrackFilter::Commentary(voom_policy::compiled::CommentaryTrackFilter {}) => stream
             .commentary
             .ok_or(AudioPlanningBlock::InsufficientSnapshotFacts),
-        TrackFilter::Forced(voom_policy::compiled::ForcedTrackFilter {}) => {
-            Ok(stream.disposition.forced)
-        }
-        TrackFilter::Default(voom_policy::compiled::DefaultTrackFilter {}) => Ok(stream.default),
+        TrackFilter::Forced(voom_policy::compiled::ForcedTrackFilter {}) => stream
+            .disposition
+            .forced
+            .ok_or(AudioPlanningBlock::InsufficientSnapshotFacts),
+        TrackFilter::Default(voom_policy::compiled::DefaultTrackFilter {}) => stream
+            .default
+            .ok_or(AudioPlanningBlock::InsufficientSnapshotFacts),
         TrackFilter::TitleContains(voom_policy::compiled::TitleContainsTrackFilter { value }) => {
             let title = stream
                 .title
@@ -278,10 +281,10 @@ pub fn transcode_audio_shape(
 }
 
 /// Plan shape for `synthesize audio` (ADR 0026, #276). Synthesis *adds* a
-/// downmixed companion per selected source stream, so it is never a `NoOp`. It
-/// is blocked when the filter matches nothing, when a selected source has no
-/// known channel count, or when the target channel count is not a downmix
-/// (zero, or ≥ the source's channels).
+/// downmixed companion per selected source stream, so it is a `NoOp` only when
+/// the filter matches nothing. It is blocked when the match cannot be decided,
+/// when a selected source has no known channel count, or when the target channel
+/// count is not a downmix (zero, or ≥ the source's channels).
 #[must_use]
 pub fn synthesize_audio_shape(
     snapshot: &MediaSnapshotInput,
@@ -293,7 +296,7 @@ pub fn synthesize_audio_shape(
         Err(block) => return AudioPlanShape::Blocked(block),
     };
     if selected.is_empty() {
-        return AudioPlanShape::Blocked(AudioPlanningBlock::ZeroMatches);
+        return AudioPlanShape::NoOp;
     }
     for stream in &selected {
         let Some(channels) = stream.channels else {
@@ -489,12 +492,11 @@ fn audio_disposition(disposition: Option<&Value>) -> AudioDispositionFact {
     }
 }
 
-fn disposition_flag(disposition: Option<&Value>, key: &str) -> bool {
+fn disposition_flag(disposition: Option<&Value>, key: &str) -> Option<bool> {
     disposition
         .and_then(Value::as_object)
         .and_then(|object| object.get(key))
         .and_then(Value::as_bool)
-        .unwrap_or(false)
 }
 
 fn compare_u64(left: u64, op: ComparisonOp, right: u64) -> bool {

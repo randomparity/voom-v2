@@ -13,7 +13,7 @@ use voom_store::repo::media::artifacts::{
 };
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_worker_protocol::{
-    VerifyArtifactObservedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
+    ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 
 use crate::ControlPlane;
@@ -287,7 +287,7 @@ async fn fixture() -> (
     voom_store::init(&url).await.unwrap();
     let pool = voom_store::connect(&url).await.unwrap();
     let cp = ControlPlane::open_with_pool_and_rng(
-        pool,
+        pool.into(),
         std::sync::Arc::new(voom_core::SystemClock),
         std::sync::Arc::new(std::sync::Mutex::new(FrozenRng::new(u32::MAX))),
     )
@@ -428,7 +428,9 @@ async fn stage_verify_and_fail_commit_bytes(
     // and a leftover temp sibling from the retired host-side flow shape.
     std::fs::write(&target_path, b"concurrent writer").unwrap();
     std::fs::write(format!("{target_path}.tmp"), b"recovery bytes").unwrap();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let failed = cp
         .artifacts()
         .mark_commit_failed_in_tx(
@@ -467,7 +469,9 @@ async fn stage_verify_and_recovery_commit_bytes(
     // and a leftover temp sibling from the retired host-side flow shape.
     std::fs::write(&target_path, b"concurrent writer").unwrap();
     std::fs::write(format!("{target_path}.tmp"), b"recovery bytes").unwrap();
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     cp.artifacts()
         .mark_commit_recovery_required_in_tx(
             &mut tx,
@@ -540,7 +544,9 @@ async fn create_pending_commit(
     verification_id: ArtifactVerificationId,
     target_path: &str,
 ) -> voom_store::repo::media::artifacts::ArtifactCommitRecord {
-    let mut tx = cp.pool_for_test().begin().await.unwrap();
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
     let record = cp
         .artifacts()
         .create_pending_commit_in_tx(
@@ -622,7 +628,7 @@ impl VerifyArtifactDispatcher for StaticDispatcher {
                 status: VerifyArtifactStatus::Verified,
                 provider: "test-dispatcher".to_owned(),
                 provider_version: "test".to_owned(),
-                observed: VerifyArtifactObservedFacts {
+                observed: ObservedFileFacts {
                     size_bytes: u64::try_from(bytes.len()).unwrap(),
                     content_hash: blake3_checksum(bytes),
                     modified_at: None,

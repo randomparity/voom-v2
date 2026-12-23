@@ -119,7 +119,7 @@ fn the_shutdown_budgets_deliberately_invert_the_ladder() {
     // to exit, not to diagnose. See docs/adr/0088-bounded-node-agent-shutdown.md.
     //
     // The magnitudes — the 90s ceiling and the published `grace + 26` arithmetic — are
-    // asserted in runtime_test.rs. This file owns only the ordering.
+    // asserted in runtime/shutdown_test.rs. This file owns only the ordering.
     assert!(
         ShutdownBudgets::DEFAULT.call < production_request_budget(),
         "the shutdown budget ({:?}) is meant to cut a retrying call ({:?}) short",

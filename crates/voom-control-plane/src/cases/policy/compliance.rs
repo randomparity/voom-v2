@@ -1,8 +1,9 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use voom_store::StoreTx;
 
 use secrecy::SecretString;
 use serde_json::json;
@@ -12,6 +13,8 @@ use voom_core::{
 };
 use voom_events::{Event, SubjectType, payload::IssueLifecyclePayload};
 use voom_plan::PlanOperationKind;
+use voom_store::repo::execution::workflow_progress::{FileProgress, FileProgressState};
+use voom_store::repo::execution::workflow_summaries::{FilePhaseOutcome, FilePhaseSummary};
 use voom_store::repo::issues::{
     PolicyIssueDraft, PolicyIssueMutation, PolicyIssueMutationKind, PolicyIssueStatus,
 };
@@ -352,6 +355,7 @@ impl ComplianceExecuteData {
     fn from_outcome(
         issues: IssueApplicationSummary,
         outcome: &crate::workflow::coordinator::CoordinatorOutcome,
+        progress: ProgressCountsView,
         audio_extract_outputs: Vec<ComplianceAudioExtractOutput>,
         audio_synthesis_companions: Vec<ComplianceAudioSynthesisCompanion>,
         artifact_verifications: Vec<ArtifactVerificationView>,
@@ -366,7 +370,7 @@ impl ComplianceExecuteData {
             .collect();
         Self {
             issues,
-            summary: WorkflowSummaryView::from_summary(&outcome.summary, &file_phases),
+            summary: WorkflowSummaryView::from_summary(&outcome.summary, progress),
             phases,
             file_phases,
             artifact_verifications,
@@ -406,7 +410,7 @@ pub struct WorkflowSummaryView {
 impl WorkflowSummaryView {
     fn from_summary(
         summary: &voom_store::repo::execution::workflow_summaries::WorkflowSummary,
-        file_phases: &[FilePhaseSummaryView],
+        progress: ProgressCountsView,
     ) -> Self {
         Self {
             job_id: summary.job_id.0,
@@ -417,17 +421,16 @@ impl WorkflowSummaryView {
             failure_count: summary.failure_count,
             peak_active_workflow_leases: summary.peak_active_workflow_leases,
             per_operation: summary.per_operation.clone(),
-            progress: progress_counts(file_phases),
+            progress,
         }
     }
 }
 
-/// Per-file progress counts for a run, computed per distinct `branch_id` by its
-/// latest (highest `phase_ordinal`) file-phase outcome. `skipped` is its own
-/// bucket — a skipped-because-compliant file is finished, not outstanding — so
-/// `remaining` (`total − completed − failed − skipped`) is `0` for a
-/// fully-recorded successful run and `> 0` only when a partial/failed run
-/// recorded rows for some files but not others.
+/// Per-file progress counts for a run. `total` is every input file. A file that has
+/// finished the policy is `completed` or `skipped` by its latest phase outcome;
+/// `skipped` is its own bucket because a compliant file is finished, not outstanding.
+/// A file whose latest phase was blocked is `failed`. Every other file is `remaining`,
+/// which is `0` for a successful run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProgressCountsView {
     pub total: u32,
@@ -437,37 +440,37 @@ pub struct ProgressCountsView {
     pub remaining: u32,
 }
 
-fn progress_counts(file_phases: &[FilePhaseSummaryView]) -> ProgressCountsView {
-    use std::collections::BTreeMap;
-
-    // Latest (highest phase_ordinal) outcome per distinct file/branch.
-    let mut latest: BTreeMap<&str, (u32, &str)> = BTreeMap::new();
-    for file_phase in file_phases {
-        let entry = latest
-            .entry(file_phase.branch_id.as_str())
-            .or_insert((file_phase.phase_ordinal, file_phase.outcome));
-        if file_phase.phase_ordinal >= entry.0 {
-            *entry = (file_phase.phase_ordinal, file_phase.outcome);
+/// `outcomes` holds `(branch_id, phase_ordinal, outcome)` for each recorded phase.
+fn progress_counts<'a>(
+    files: &'a [FileProgress],
+    outcomes: impl IntoIterator<Item = (&'a str, u32, FilePhaseOutcome)>,
+) -> ProgressCountsView {
+    let mut latest: BTreeMap<&str, (u32, FilePhaseOutcome)> = BTreeMap::new();
+    for (branch_id, phase_ordinal, outcome) in outcomes {
+        let entry = latest.entry(branch_id).or_insert((phase_ordinal, outcome));
+        if phase_ordinal >= entry.0 {
+            *entry = (phase_ordinal, outcome);
         }
     }
 
     let mut counts = ProgressCountsView {
-        total: u32::try_from(latest.len()).unwrap_or(u32::MAX),
+        total: u32::try_from(files.len()).unwrap_or(u32::MAX),
         ..ProgressCountsView::default()
     };
-    for (_, outcome) in latest.values() {
-        match *outcome {
-            "committed" | "verified" => counts.completed += 1,
-            "blocked" => counts.failed += 1,
-            "skipped" => counts.skipped += 1,
-            _ => {}
+    for file in files {
+        let finished = file.state == FileProgressState::Terminal;
+        let outcome = latest
+            .get(file.branch_id.as_str())
+            .map(|(_, outcome)| *outcome);
+        match outcome {
+            Some(FilePhaseOutcome::Blocked) => counts.failed += 1,
+            Some(FilePhaseOutcome::Committed | FilePhaseOutcome::Verified) if finished => {
+                counts.completed += 1;
+            }
+            Some(FilePhaseOutcome::Skipped) if finished => counts.skipped += 1,
+            _ => counts.remaining += 1,
         }
     }
-    counts.remaining = counts
-        .total
-        .saturating_sub(counts.completed)
-        .saturating_sub(counts.failed)
-        .saturating_sub(counts.skipped);
     counts
 }
 
@@ -589,12 +592,10 @@ pub struct ComplianceExecutionOptions {
     /// Maximum time a ticket waits, without consuming an attempt, for a
     /// previously advertised accelerator to become reachable again.
     pub accelerator_unavailable_timeout: Duration,
-    pub transcode_staging_root: PathBuf,
-    pub transcode_target_dir: PathBuf,
-    pub remux_staging_root: PathBuf,
-    pub remux_target_dir: PathBuf,
-    pub audio_staging_root: PathBuf,
-    pub audio_target_dir: PathBuf,
+    /// Folder each file's final artifact is delivered to (`--output-dir`). `None`
+    /// leaves results in their staging root. Staging has no option here: it is the
+    /// saved `default_staging_root_id` alone (ADR 0097).
+    pub output_dir: Option<PathBuf>,
     /// Opt-in backup-before-mutation destination root (`--backup-root`). `Some`
     /// backs up every mutating operation's source here before dispatch; `None`
     /// disables the gate. A safety policy with `backup_required` drives this hook:
@@ -613,12 +614,7 @@ impl Default for ComplianceExecutionOptions {
             max_in_flight_files: DEFAULT_MAX_IN_FLIGHT_FILES,
             accelerator_unavailable_timeout: WorkflowQueueOptions::default()
                 .accelerator_unavailable_timeout,
-            transcode_staging_root: PathBuf::from("/tmp/voom/transcode/staging"),
-            transcode_target_dir: PathBuf::from("/tmp/voom/transcode/output"),
-            remux_staging_root: PathBuf::from("/tmp/voom/remux/staging"),
-            remux_target_dir: PathBuf::from("/tmp/voom/remux/output"),
-            audio_staging_root: PathBuf::from("/tmp/voom/audio/staging"),
-            audio_target_dir: PathBuf::from("/tmp/voom/audio/output"),
+            output_dir: None,
             // Backup destinations resolve durably through library-root defaults
             // (`LibraryRoot.default_backup_root_id`); the facade only tracks
             // operator opt-in for the ADR 0025 safety gate.
@@ -647,72 +643,6 @@ impl ComplianceExecutionOptions {
             ))
         })
     }
-
-    /// Route a single staging-root override to every operation family.
-    pub fn apply_staging_root(&mut self, root: PathBuf) {
-        self.transcode_staging_root.clone_from(&root);
-        self.remux_staging_root.clone_from(&root);
-        self.audio_staging_root = root;
-    }
-
-    /// Route a single output-directory override to every operation family.
-    pub fn apply_output_dir(&mut self, dir: PathBuf) {
-        self.transcode_target_dir.clone_from(&dir);
-        self.remux_target_dir.clone_from(&dir);
-        self.audio_target_dir = dir;
-    }
-
-    /// Per-operation `(working dir, --output-dir)` pairs the phase-barrier
-    /// coordinator uses for post-run promotion. Every phase commits its artifact
-    /// into the working dir (see [`committed_working_dir`]); after the run each
-    /// file's terminal artifact is moved from its working dir into the matching
-    /// `output_dir`. The `*_target_dir` fields carry the operator's intended
-    /// `--output-dir`, NOT the commit target.
-    pub(crate) fn promotion_plan(&self) -> PromotionPlan {
-        PromotionPlan {
-            pairs: vec![
-                PromotionPair {
-                    working_dir: committed_working_dir(&self.transcode_staging_root, "transcode"),
-                    output_dir: self.transcode_target_dir.clone(),
-                },
-                PromotionPair {
-                    working_dir: committed_working_dir(&self.remux_staging_root, "remux"),
-                    output_dir: self.remux_target_dir.clone(),
-                },
-                PromotionPair {
-                    working_dir: committed_working_dir(&self.audio_staging_root, "audio"),
-                    output_dir: self.audio_target_dir.clone(),
-                },
-            ],
-        }
-    }
-}
-
-/// Subdirectory of a staging root that holds committed-but-not-yet-promoted
-/// artifacts, partitioned per operation so each family's working dir is a
-/// distinct prefix (promotion matches a terminal artifact to its output dir by
-/// working-dir prefix).
-const COMMITTED_SUBDIR: &str = ".committed";
-
-/// The directory a given operation family commits its artifacts into. Distinct
-/// from the operator's `--output-dir`: intermediate (non-terminal) artifacts
-/// stay here, and only each file's terminal artifact is promoted out.
-pub(crate) fn committed_working_dir(staging_root: &Path, operation: &str) -> PathBuf {
-    staging_root.join(COMMITTED_SUBDIR).join(operation)
-}
-
-/// One operation family's commit working dir paired with the operator output
-/// dir its terminal artifacts promote into.
-#[derive(Debug, Clone)]
-pub(crate) struct PromotionPair {
-    pub(crate) working_dir: PathBuf,
-    pub(crate) output_dir: PathBuf,
-}
-
-/// Per-operation promotion pairs for a run, derived from the execution options.
-#[derive(Debug, Clone)]
-pub(crate) struct PromotionPlan {
-    pub(crate) pairs: Vec<PromotionPair>,
 }
 
 impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
@@ -723,12 +653,7 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
             prior_job_id: _,
             max_in_flight_files,
             accelerator_unavailable_timeout,
-            transcode_staging_root,
-            transcode_target_dir,
-            remux_staging_root,
-            remux_target_dir,
-            audio_staging_root,
-            audio_target_dir,
+            output_dir: _,
             backup_root,
             safety_policy_slug,
         } = options;
@@ -737,17 +662,6 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
         // (see `execute_compliance_policy_with_options`), not by the workflow
         // executor; drop it here.
         let _ = safety_policy_slug;
-        // Each operation's staging root/output dir still feeds the #528-excluded
-        // post-run promotion plan directly off these options; the workflow
-        // executor itself no longer carries byte-path configuration.
-        let _ = (
-            &transcode_staging_root,
-            &transcode_target_dir,
-            &remux_staging_root,
-            &remux_target_dir,
-            &audio_staging_root,
-            &audio_target_dir,
-        );
         let _ = backup_root;
         Self {
             queue: WorkflowQueueOptions {
@@ -844,7 +758,7 @@ impl ControlPlane {
         let mut evidence = Vec::new();
         for file_version_id in plan_file_version_targets(plan) {
             let rows = self
-                .backups
+                .backups()
                 .list_by_file_version(file_version_id, BACKUP_EVIDENCE_LIMIT)
                 .await?;
             evidence.extend(rows.into_iter().map(BackupEvidence::from));
@@ -909,7 +823,7 @@ impl ControlPlane {
                 voom_plan::IssueActionHint::CreateOrUpdatePlanned
                 | voom_plan::IssueActionHint::CreateOrUpdateOpen => {
                     let mutation = self
-                        .issues
+                        .issues()
                         .upsert_policy_noncompliant_in_tx(&mut tx, issue_draft(&key, check), now)
                         .await?;
                     count_and_emit_issue_event(
@@ -925,7 +839,7 @@ impl ControlPlane {
                 }
                 voom_plan::IssueActionHint::ResolveMatching => {
                     if let Some(mutation) = self
-                        .issues
+                        .issues()
                         .resolve_policy_noncompliant_by_dedupe_key_in_tx(
                             &mut tx,
                             &key,
@@ -954,7 +868,7 @@ impl ControlPlane {
         }
 
         for row in self
-            .issues
+            .issues()
             .list_live_policy_noncompliant_by_dedupe_prefix_in_tx(&mut tx, &prefix)
             .await?
         {
@@ -962,7 +876,7 @@ impl ControlPlane {
                 continue;
             }
             if let Some(mutation) = self
-                .issues
+                .issues()
                 .resolve_policy_noncompliant_by_dedupe_key_in_tx(
                     &mut tx,
                     &row.dedupe_key,
@@ -1087,7 +1001,7 @@ impl ControlPlane {
         options: &ComplianceExecutionOptions,
     ) -> Result<(voom_plan::ExecutionPlan, PreparedComplianceRun), VoomError> {
         if let Some(prior_job_id) = options.prior_job_id
-            && self.jobs.get(prior_job_id).await?.is_none()
+            && self.jobs().get(prior_job_id).await?.is_none()
         {
             return Err(VoomError::NotFound(format!(
                 "resume: prior job {prior_job_id} does not exist"
@@ -1103,7 +1017,7 @@ impl ControlPlane {
             .prepare_resume_phase_barrier_run_inputs(prior_job_id, inputs)
             .await?;
         let window = self
-            .workflow_progress
+            .workflow_progress()
             .file_window(prior_job_id)
             .await?
             .ok_or_else(|| {
@@ -1158,6 +1072,10 @@ impl ControlPlane {
         };
         match result {
             Ok(outcome) => {
+                let progress = self
+                    .run_progress(outcome.job_id, &outcome.file_phases)
+                    .await
+                    .map_err(no_partial)?;
                 let outputs = self
                     .audio_extract_outputs_for_job(outcome.job_id)
                     .await
@@ -1173,6 +1091,7 @@ impl ControlPlane {
                 Ok(ComplianceExecuteData::from_outcome(
                     issues,
                     &outcome,
+                    progress,
                     outputs,
                     companions,
                     artifact_verifications,
@@ -1180,6 +1099,10 @@ impl ControlPlane {
             }
             Err(err) => {
                 let partial = if let Some(outcome) = err.partial {
+                    let progress = self
+                        .run_progress(outcome.job_id, &outcome.file_phases)
+                        .await
+                        .map_err(no_partial)?;
                     let outputs = self
                         .audio_extract_outputs_for_job(outcome.job_id)
                         .await
@@ -1195,6 +1118,7 @@ impl ControlPlane {
                     Some(ComplianceExecuteData::from_outcome(
                         issues,
                         &outcome,
+                        progress,
                         outputs,
                         companions,
                         artifact_verifications,
@@ -1231,7 +1155,7 @@ impl ControlPlane {
             TicketOperation::from(OperationKind::ExtractAudio),
         ];
         for capability in self
-            .workers
+            .workers()
             .runtime_capabilities_for_operations(&operations)
             .await?
         {
@@ -1341,7 +1265,7 @@ impl ControlPlane {
             TicketOperation::from(OperationKind::ExtractAudio),
         ];
         let capabilities = self
-            .workers
+            .workers()
             .runtime_capabilities_for_operations(&operations)
             .await?;
 
@@ -1363,14 +1287,14 @@ impl ControlPlane {
         input_set_id: PolicyInputSetId,
     ) -> Result<DurableComplianceInputs, VoomError> {
         let version = self
-            .policies
+            .policies()
             .get_version(policy_version_id)
             .await?
             .ok_or_else(|| {
                 VoomError::NotFound(format!("policy version {policy_version_id} not found"))
             })?;
         let document = self
-            .policies
+            .policies()
             .get_document(version.policy_document_id)
             .await?
             .ok_or_else(|| {
@@ -1385,7 +1309,7 @@ impl ControlPlane {
             )));
         }
         let input = self
-            .policy_inputs
+            .policy_inputs()
             .get_input_set(input_set_id)
             .await?
             .ok_or_else(|| {
@@ -1426,9 +1350,9 @@ impl ControlPlane {
         &self,
         job_id: voom_core::JobId,
     ) -> Result<ComplianceRunReportData, VoomError> {
-        let repo = &self.workflow_summaries;
+        let repo = &self.workflow_summaries();
         let Some(summary) = repo.get_summary(job_id).await? else {
-            let message = if self.jobs.get(job_id).await?.is_some() {
+            let message = if self.jobs().get(job_id).await?.is_some() {
                 format!(
                     "job {} has no completed workflow summary (still running or not a workflow job)",
                     job_id.0
@@ -1444,18 +1368,16 @@ impl ControlPlane {
             .iter()
             .map(PhaseSummaryView::from)
             .collect();
-        let file_phases: Vec<FilePhaseSummaryView> = repo
-            .file_phases_for_job(job_id)
-            .await?
-            .iter()
-            .map(FilePhaseSummaryView::from)
-            .collect();
+        let recorded = repo.file_phases_for_job(job_id).await?;
+        let progress = self.run_progress(job_id, &recorded).await?;
+        let file_phases: Vec<FilePhaseSummaryView> =
+            recorded.iter().map(FilePhaseSummaryView::from).collect();
         let audio_extract_outputs = self.audio_extract_outputs_for_job(job_id).await?;
         let audio_synthesis_companions = self.audio_synthesis_companions_for_job(job_id).await?;
         let artifact_verifications = self.artifact_verifications_for_job(job_id).await?;
         let latest_phase_index = latest_phase_index(&phases);
         Ok(ComplianceRunReportData {
-            summary: WorkflowSummaryView::from_summary(&summary, &file_phases),
+            summary: WorkflowSummaryView::from_summary(&summary, progress),
             phases,
             file_phases,
             artifact_verifications,
@@ -1465,12 +1387,28 @@ impl ControlPlane {
         })
     }
 
+    async fn run_progress(
+        &self,
+        job_id: JobId,
+        recorded: &[FilePhaseSummary],
+    ) -> Result<ProgressCountsView, VoomError> {
+        let files = self
+            .workflow_progress()
+            .file_progress_for_job(job_id)
+            .await?;
+        // A resumed run's own rows include the outcomes of earlier attempts.
+        let outcomes = recorded
+            .iter()
+            .map(|row| (row.branch_id.as_str(), row.phase_ordinal, row.outcome));
+        Ok(progress_counts(&files, outcomes))
+    }
+
     async fn artifact_verifications_for_job(
         &self,
         job_id: voom_core::JobId,
     ) -> Result<Vec<ArtifactVerificationView>, VoomError> {
         Ok(self
-            .artifacts
+            .artifacts()
             .verifications_for_workflow_job(job_id)
             .await?
             .into_iter()
@@ -1483,7 +1421,7 @@ impl ControlPlane {
         job_id: voom_core::JobId,
     ) -> Result<Vec<ComplianceAudioExtractOutput>, VoomError> {
         let rows = self
-            .tickets
+            .tickets()
             .succeeded_results_for_job_and_operation(
                 job_id,
                 TicketOperation::new("synthetic.workflow.operation.extract_audio")?,
@@ -1504,7 +1442,7 @@ impl ControlPlane {
         job_id: voom_core::JobId,
     ) -> Result<Vec<ComplianceAudioSynthesisCompanion>, VoomError> {
         let rows = self
-            .tickets
+            .tickets()
             .succeeded_results_for_job_and_operation(
                 job_id,
                 TicketOperation::new("synthetic.workflow.operation.transcode_audio")?,
@@ -1649,7 +1587,7 @@ fn dedupe_key(
 
 async fn count_and_emit_issue_event(
     cp: &ControlPlane,
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     summary: &mut IssueApplicationSummary,
     mutation: PolicyIssueMutation,
     policy_version_id: PolicyVersionId,
@@ -1675,7 +1613,7 @@ async fn count_and_emit_issue_event(
         }
     };
     append_event(
-        &cp.events,
+        &cp.events(),
         tx,
         SubjectType::System,
         Some(mutation.row.id.0),

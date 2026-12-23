@@ -174,7 +174,7 @@ fn guarded_request(path: &std::path::Path) -> ProbeFileRequest {
                 "blake3:{}",
                 blake3::hash(&std::fs::read(path).unwrap()).to_hex()
             ),
-            modified_at: crate::observe::modified_at(&metadata),
+            modified_at: voom_worker_protocol::file_observation::modified_at(&metadata),
             local_file_key: None,
         },
         guard: Some(voom_worker_protocol::ProbeGuard {

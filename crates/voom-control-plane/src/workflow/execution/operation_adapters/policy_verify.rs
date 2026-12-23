@@ -89,6 +89,7 @@ fn verification_error(report: &crate::artifact::VerifyArtifactReport) -> VoomErr
     match report.error_code {
         Some(ErrorCode::ArtifactChecksumMismatch) => VoomError::ArtifactChecksumMismatch(message),
         Some(ErrorCode::ArtifactUnavailable) => VoomError::ArtifactUnavailable(message),
+        Some(ErrorCode::MalformedMedia) => VoomError::MalformedMedia(message),
         Some(ErrorCode::MalformedWorkerResult) => VoomError::MalformedWorkerResult(message),
         Some(ErrorCode::WorkerTimeout) => VoomError::WorkerTimeout(message),
         Some(ErrorCode::WorkerCrash) => VoomError::WorkerCrash(message),

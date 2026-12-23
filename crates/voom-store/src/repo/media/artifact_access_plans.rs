@@ -2,6 +2,8 @@
 //! (issue #477, ADR 0071). Each row persists the resolved owner-local proof:
 //! the acquiring node as common owner plus canonical locator-free evidence.
 
+use crate::StorePool;
+use crate::StoreTx;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
@@ -82,8 +84,10 @@ pub struct SqliteArtifactAccessPlanRepo {
 
 impl SqliteArtifactAccessPlanRepo {
     #[must_use]
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
     }
 }
 
@@ -92,7 +96,7 @@ impl Repository for SqliteArtifactAccessPlanRepo {}
 impl SqliteArtifactAccessPlanRepo {
     pub async fn create_selected_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         input: NewArtifactAccessPlan,
     ) -> Result<ArtifactAccessPlan, VoomError> {
         validate_plan_coherence_in_tx(tx, &input).await?;
@@ -145,7 +149,7 @@ impl SqliteArtifactAccessPlanRepo {
         .bind(&evidence)
         .bind(&now)
         .bind(&now)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| map_insert_err(&e, input.lease_id))?;
 
@@ -163,8 +167,11 @@ impl SqliteArtifactAccessPlanRepo {
         &self,
         input: NewArtifactAccessPlan,
     ) -> Result<ArtifactAccessPlan, VoomError> {
-        let mut tx =
-            begin_read_then_write(&self.pool, "artifact_access_plans: create_selected").await?;
+        let mut tx = begin_read_then_write(
+            &StorePool::wrap(&self.pool),
+            "artifact_access_plans: create_selected",
+        )
+        .await?;
         let plan = self.create_selected_in_tx(&mut tx, input).await?;
         tx.commit()
             .await
@@ -174,7 +181,7 @@ impl SqliteArtifactAccessPlanRepo {
 
     pub async fn mark_status_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         id: u64,
         status: ArtifactAccessPlanStatus,
         reason: Option<String>,
@@ -202,7 +209,7 @@ impl SqliteArtifactAccessPlanRepo {
             id,
             concat!(module_path!(), ": ", stringify!(id)),
         )?)
-        .execute(&mut **tx)
+        .execute(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_access_plans status update", e))?;
 
@@ -229,7 +236,11 @@ impl SqliteArtifactAccessPlanRepo {
         evidence: JsonValue,
         now: OffsetDateTime,
     ) -> Result<ArtifactAccessPlan, VoomError> {
-        let mut tx = begin_write_first(&self.pool, "artifact_access_plans: mark_status").await?;
+        let mut tx = begin_write_first(
+            &StorePool::wrap(&self.pool),
+            "artifact_access_plans: mark_status",
+        )
+        .await?;
         let plan = self
             .mark_status_in_tx(&mut tx, id, status, reason, evidence, now)
             .await?;
@@ -256,7 +267,7 @@ impl SqliteArtifactAccessPlanRepo {
 
     pub async fn get_by_lease_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut StoreTx<'_>,
         lease_id: LeaseId,
     ) -> Result<Option<ArtifactAccessPlan>, VoomError> {
         let row = sqlx::query(SELECT_PLAN_BY_LEASE)
@@ -264,7 +275,7 @@ impl SqliteArtifactAccessPlanRepo {
                 lease_id.0,
                 concat!(module_path!(), ": ", stringify!(lease_id.0)),
             )?)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx.raw_conn())
             .await
             .map_err(|e| {
                 VoomError::database_context("artifact_access_plans get_by_lease_in_tx", e)
@@ -338,7 +349,7 @@ const SELECT_PLANS_BY_NODE: &str = "SELECT id, lease_id, ticket_id, worker_id, n
      FROM artifact_access_plans WHERE node_id = ? ORDER BY id";
 
 async fn validate_plan_coherence_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     input: &NewArtifactAccessPlan,
 ) -> Result<(), VoomError> {
     let row = sqlx::query(
@@ -356,7 +367,7 @@ async fn validate_plan_coherence_in_tx(
         input.lease_id.0,
         concat!(module_path!(), ": ", stringify!(input.lease_id.0)),
     )?)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx.raw_conn())
     .await
     .map_err(|e| VoomError::database_context("artifact_access_plans coherence check", e))?;
 
@@ -430,10 +441,7 @@ async fn validate_plan_coherence_in_tx(
     Ok(())
 }
 
-async fn get_by_id_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    id: u64,
-) -> Result<ArtifactAccessPlan, VoomError> {
+async fn get_by_id_in_tx(tx: &mut StoreTx<'_>, id: u64) -> Result<ArtifactAccessPlan, VoomError> {
     get_optional_by_id_in_tx(tx, id).await?.ok_or_else(|| {
         VoomError::Internal(format!(
             "artifact_access_plans row vanished after write id={id}"
@@ -442,7 +450,7 @@ async fn get_by_id_in_tx(
 }
 
 async fn get_optional_by_id_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut StoreTx<'_>,
     id: u64,
 ) -> Result<Option<ArtifactAccessPlan>, VoomError> {
     let row = sqlx::query(SELECT_PLAN_BY_ID)
@@ -450,7 +458,7 @@ async fn get_optional_by_id_in_tx(
             id,
             concat!(module_path!(), ": ", stringify!(id)),
         )?)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| VoomError::database_context("artifact_access_plans get_by_id", e))?;
     row.as_ref().map(row_to_plan).transpose()

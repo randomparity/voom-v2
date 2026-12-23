@@ -12,8 +12,8 @@ use crate::test_support::T0;
 #[tokio::test]
 async fn nodes_register_get_and_list_round_trip_without_exposing_plaintext_token() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let node = repo
         .register_in_tx(
             &mut tx,
@@ -46,7 +46,7 @@ async fn nodes_register_get_and_list_round_trip_without_exposing_plaintext_token
 #[tokio::test]
 async fn node_reads_reject_null_pointer_with_active_incarnation() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let node = seed_node(&pool, &repo, "corrupt-null", NodeStatus::Active, T0, 60).await;
     insert_incarnation(&pool, node.id, "0123456789abcdef0123456789abcdef", "active").await;
 
@@ -58,7 +58,7 @@ async fn node_reads_reject_null_pointer_with_active_incarnation() {
 #[tokio::test]
 async fn node_reads_reject_cross_node_active_pointer() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let owner = seed_node(&pool, &repo, "owner", NodeStatus::Active, T0, 60).await;
     let pointed = seed_node(&pool, &repo, "pointed", NodeStatus::Active, T0, 60).await;
     let incarnation_id = "0123456789abcdef0123456789abcdef";
@@ -73,7 +73,7 @@ async fn node_reads_reject_cross_node_active_pointer() {
     let error = repo.get(pointed.id).await.unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::DbUnreachable);
     assert!(error.to_string().contains("owned by node"));
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let auth_error = repo
         .auth_record_in_tx(&mut tx, pointed.id)
         .await
@@ -84,7 +84,7 @@ async fn node_reads_reject_cross_node_active_pointer() {
 #[tokio::test]
 async fn node_reads_reject_malformed_active_incarnation_id() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let node = seed_node(&pool, &repo, "malformed", NodeStatus::Active, T0, 60).await;
     insert_incarnation(&pool, node.id, "malformed", "active").await;
     sqlx::query("UPDATE nodes SET active_incarnation_id = 'malformed' WHERE id = ?")
@@ -101,7 +101,7 @@ async fn node_reads_reject_malformed_active_incarnation_id() {
 #[tokio::test]
 async fn node_reads_reject_terminal_active_pointer_before_lifecycle_classification() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let node = seed_node(&pool, &repo, "terminal", NodeStatus::Retired, T0, 60).await;
     let incarnation_id = "0123456789abcdef0123456789abcdef";
     insert_incarnation(&pool, node.id, incarnation_id, "active").await;
@@ -121,7 +121,7 @@ async fn node_reads_reject_terminal_active_pointer_before_lifecycle_classificati
     .await
     .unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let error = repo
         .retire_in_tx(&mut tx, node.id, node.epoch, T0)
         .await
@@ -133,12 +133,12 @@ async fn node_reads_reject_terminal_active_pointer_before_lifecycle_classificati
 #[tokio::test]
 async fn node_incarnation_pointer_transitions_bridge_atomic_replacement_and_clear() {
     let (pool, _tmp) = fresh_pool().await;
-    let nodes = SqliteNodeRepo::new(pool.clone());
-    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone());
+    let nodes = SqliteNodeRepo::new(pool.clone().into());
+    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone().into());
     let node = seed_node(&pool, &nodes, "transition", NodeStatus::Registered, T0, 60).await;
     let incarnation_id: NodeIncarnationId = "0123456789abcdef0123456789abcdef".parse().unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     incarnations
         .insert_in_tx(
             &mut tx,
@@ -181,7 +181,7 @@ async fn node_incarnation_pointer_transitions_bridge_atomic_replacement_and_clea
 #[tokio::test]
 async fn nodes_debug_redacts_auth_token_hash_but_keeps_hint() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let hash = "voom-node-token-sha256-v1:debug-secret";
     let expected_hint = "hint1234";
     let input = NewNode {
@@ -199,7 +199,7 @@ async fn nodes_debug_redacts_auth_token_hash_but_keeps_hint() {
     assert!(!input_debug.contains("voom-node-token-sha256-v1:"));
     assert!(input_debug.contains(expected_hint));
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let node = repo.register_in_tx(&mut tx, input).await.unwrap();
     let auth = repo
         .auth_record_in_tx(&mut tx, node.id)
@@ -217,7 +217,7 @@ async fn nodes_debug_redacts_auth_token_hash_but_keeps_hint() {
 async fn nodes_heartbeat_moves_registered_or_stale_node_to_active_and_increments_epoch() {
     for status in [NodeStatus::Registered, NodeStatus::Stale] {
         let (_tmp, pool, repo, node) = seeded_node(status, T0).await;
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         let updated = repo
             .heartbeat_in_tx(&mut tx, node.id, T0 + Duration::seconds(10))
             .await
@@ -233,8 +233,8 @@ async fn nodes_heartbeat_moves_registered_or_stale_node_to_active_and_increments
 #[tokio::test]
 async fn nodes_heartbeat_unknown_node_returns_not_found() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .heartbeat_in_tx(&mut tx, NodeId(9_999), T0 + Duration::seconds(10))
         .await
@@ -246,7 +246,7 @@ async fn nodes_heartbeat_unknown_node_returns_not_found() {
 #[tokio::test]
 async fn nodes_mark_stale_changes_only_freshly_expired_non_retired_rows() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let expired = seed_node(&pool, &repo, "expired", NodeStatus::Active, T0, 5).await;
     let fresh = seed_node(
         &pool,
@@ -260,7 +260,7 @@ async fn nodes_mark_stale_changes_only_freshly_expired_non_retired_rows() {
     let stale = seed_node(&pool, &repo, "already-stale", NodeStatus::Stale, T0, 5).await;
 
     // Mirror the control-plane reaper: enumerate candidates, then transition each one.
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let mut changed = Vec::new();
     for candidate in repo.stale_candidates_in_tx(&mut tx).await.unwrap() {
         if let Some(node) = repo
@@ -290,13 +290,13 @@ async fn nodes_mark_stale_changes_only_freshly_expired_non_retired_rows() {
 #[tokio::test]
 async fn nodes_mark_stale_candidate_refuses_a_node_that_still_owns_an_incarnation() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
-    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
+    let incarnations = SqliteNodeIncarnationRepo::new(pool.clone().into());
     let node = seed_node(&pool, &repo, "expired", NodeStatus::Active, T0, 5).await;
     let incarnation_id =
         NodeIncarnationId::from_str("0123456789abcdef0123456789abcdef").expect("incarnation id");
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     incarnations
         .insert_in_tx(
             &mut tx,
@@ -329,11 +329,11 @@ async fn nodes_mark_stale_candidate_refuses_a_node_that_still_owns_an_incarnatio
 #[tokio::test]
 async fn nodes_mark_stale_skips_obsolete_candidate_snapshot() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let node = seed_node(&pool, &repo, "expired", NodeStatus::Active, T0, 5).await;
     let stale_snapshot = repo.get(node.id).await.unwrap().unwrap();
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let heartbeat = repo
         .heartbeat_in_tx(&mut tx, node.id, T0 + Duration::seconds(20))
         .await
@@ -354,8 +354,8 @@ async fn nodes_mark_stale_skips_obsolete_candidate_snapshot() {
 #[tokio::test]
 async fn nodes_retire_unknown_node_returns_not_found() {
     let (pool, _tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteNodeRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .retire_in_tx(&mut tx, NodeId(9_999), 0, T0 + Duration::seconds(30))
         .await
@@ -368,7 +368,7 @@ async fn nodes_retire_unknown_node_returns_not_found() {
 async fn nodes_retire_is_terminal_and_epoch_guarded() {
     let (_tmp, pool, repo, node) = seeded_node(NodeStatus::Active, T0).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .retire_in_tx(&mut tx, node.id, node.epoch + 1, T0 + Duration::seconds(29))
         .await
@@ -380,7 +380,7 @@ async fn nodes_retire_is_terminal_and_epoch_guarded() {
         NodeStatus::Active
     );
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let retired = repo
         .retire_in_tx(&mut tx, node.id, node.epoch, T0 + Duration::seconds(30))
         .await
@@ -389,7 +389,7 @@ async fn nodes_retire_is_terminal_and_epoch_guarded() {
 
     assert_eq!(retired.status, NodeStatus::Retired);
     assert_eq!(retired.retired_at, Some(T0 + Duration::seconds(30)));
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .retire_in_tx(&mut tx, node.id, retired.epoch, T0 + Duration::seconds(31))
         .await
@@ -413,7 +413,7 @@ async fn seed_node(
     last_seen_at: OffsetDateTime,
     ttl_seconds: u32,
 ) -> Node {
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let mut node = repo
         .register_in_tx(
             &mut tx,
@@ -457,7 +457,7 @@ async fn seeded_node(
     Node,
 ) {
     let (pool, tmp) = fresh_pool().await;
-    let repo = SqliteNodeRepo::new(pool.clone());
+    let repo = SqliteNodeRepo::new(pool.clone().into());
     let node = seed_node(&pool, &repo, "seeded", status, last_seen_at, 60).await;
     (tmp, pool, repo, node)
 }

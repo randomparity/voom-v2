@@ -165,8 +165,8 @@ async fn create_pending(
     pool: &SqlitePool,
     commit_record_id: ArtifactCommitRecordId,
 ) -> ArtifactCommitIntent {
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let intent = repo
         .create_pending_in_tx(&mut tx, new_intent(commit_record_id))
         .await
@@ -176,8 +176,8 @@ async fn create_pending(
 }
 
 async fn authorize(pool: &SqlitePool, id: ArtifactCommitIntentId) -> ArtifactCommitIntent {
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(pool).await.unwrap();
     let intent = repo
         .authorize_in_tx(&mut tx, id, owner_incarnation(), T0)
         .await
@@ -204,8 +204,8 @@ async fn create_pending_pins_full_scope() {
         "committed/movie.mkv"
     );
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let fetched = repo.require_intent_in_tx(&mut tx, intent.id).await.unwrap();
     assert_eq!(fetched.id, intent.id);
     let by_record = repo
@@ -220,8 +220,8 @@ async fn create_pending_pins_full_scope() {
 async fn second_intent_for_same_commit_record_conflicts() {
     let (pool, _tmp, record) = fixture().await;
     create_pending(&pool, record).await;
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .create_pending_in_tx(&mut tx, new_intent(record))
         .await
@@ -232,8 +232,8 @@ async fn second_intent_for_same_commit_record_conflicts() {
 #[tokio::test]
 async fn require_unknown_intent_is_not_found() {
     let (pool, _tmp, _record) = fixture().await;
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .require_intent_in_tx(&mut tx, ArtifactCommitIntentId(999_999))
         .await
@@ -257,8 +257,8 @@ async fn authorize_mints_one_time_fence_and_bumps_epoch() {
     assert_eq!(authorized.receipt, None);
 
     // A second authorize fails closed: the CAS no longer matches pending.
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .authorize_in_tx(&mut tx, intent.id, owner_incarnation(), T0)
         .await
@@ -292,8 +292,8 @@ async fn receipt_ordering_applying_then_applied() {
     let intent = create_pending(&pool, record).await;
     let _authorized = authorize(&pool, intent.id).await;
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     // Applied before any Applying journal is rejected.
     let err = repo
         .record_receipt_in_tx(
@@ -356,9 +356,9 @@ async fn receipt_ordering_applying_then_applied() {
 async fn receipt_on_pending_or_terminal_state_is_rejected() {
     let (pool, _tmp, record) = fixture().await;
     let intent = create_pending(&pool, record).await;
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .record_receipt_in_tx(
             &mut tx,
@@ -373,13 +373,13 @@ async fn receipt_on_pending_or_terminal_state_is_rejected() {
     assert!(matches!(err, VoomError::Conflict(_)));
 
     let aborted = {
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         repo.mark_aborted_in_tx(&mut tx, intent.id, T0)
             .await
             .unwrap()
     };
     assert_eq!(aborted.state, ArtifactCommitIntentState::Aborted);
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .record_receipt_in_tx(
             &mut tx,
@@ -404,8 +404,8 @@ async fn unknown_receipt_vocabulary_decodes_as_database_error() {
         .await
         .unwrap();
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let err = repo
         .require_intent_in_tx(&mut tx, intent.id)
         .await
@@ -421,8 +421,8 @@ async fn complete_consumes_fence_from_authorized() {
     let intent = create_pending(&pool, record).await;
     authorize(&pool, intent.id).await;
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let completed = repo
         .mark_completed_in_tx(&mut tx, intent.id, T0)
         .await
@@ -452,8 +452,8 @@ async fn recovery_required_accepts_supplemental_receipt_then_completes() {
     let intent = create_pending(&pool, record).await;
     authorize(&pool, intent.id).await;
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     // Supplemental evidence cannot land on an authorized intent.
     let err = repo
         .append_supplemental_receipt_in_tx(
@@ -504,8 +504,8 @@ async fn abort_nulls_the_fence_of_an_authorized_intent() {
     let intent = create_pending(&pool, record).await;
     assert!(authorize(&pool, intent.id).await.commit_fence.is_some());
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let aborted = repo
         .mark_aborted_in_tx(&mut tx, intent.id, T0)
         .await
@@ -520,8 +520,8 @@ async fn abort_nulls_the_fence_of_an_authorized_intent() {
 async fn abort_releases_pending_without_fence() {
     let (pool, _tmp, record) = fixture().await;
     let intent = create_pending(&pool, record).await;
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let aborted = repo
         .mark_aborted_in_tx(&mut tx, intent.id, T0)
         .await
@@ -538,8 +538,8 @@ async fn open_listing_follows_current_root_owner_and_epoch() {
     let (pool, _tmp, record) = fixture().await;
     let intent = create_pending(&pool, record).await;
 
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let listed = repo
         .list_open_for_roots_in_tx(&mut tx, NodeId(OWNER_NODE_ID))
         .await
@@ -553,7 +553,7 @@ async fn open_listing_follows_current_root_owner_and_epoch() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert!(
         repo.list_open_for_roots_in_tx(&mut tx, NodeId(OWNER_NODE_ID))
             .await
@@ -568,7 +568,7 @@ async fn open_listing_follows_current_root_owner_and_epoch() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert_eq!(
         repo.list_open_for_roots_in_tx(&mut tx, NodeId(OWNER_NODE_ID))
             .await
@@ -598,7 +598,7 @@ async fn open_listing_follows_current_root_owner_and_epoch() {
         .execute(&pool)
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert!(
         repo.list_open_for_roots_in_tx(&mut tx, NodeId(OWNER_NODE_ID))
             .await
@@ -616,15 +616,15 @@ async fn open_listing_follows_current_root_owner_and_epoch() {
 async fn open_listing_hides_terminal_intents() {
     let (pool, _tmp, record) = fixture().await;
     let intent = create_pending(&pool, record).await;
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
     {
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
         repo.mark_aborted_in_tx(&mut tx, intent.id, T0)
             .await
             .unwrap();
         tx.commit().await.unwrap();
     }
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     assert!(
         repo.list_open_for_roots_in_tx(&mut tx, NodeId(OWNER_NODE_ID))
             .await
@@ -639,7 +639,7 @@ async fn open_listing_hides_terminal_intents() {
 async fn blocking_lease_refused_on_pinned_scope_until_abort() {
     let (pool, _tmp, record) = fixture().await;
     let intent = create_pending(&pool, record).await;
-    let leases = SqliteUseLeaseRepo::new(pool.clone());
+    let leases = SqliteUseLeaseRepo::new(pool.clone().into());
     let err = leases
         .acquire(NewUseLease {
             kind: UseLeaseKind::Playback,
@@ -714,8 +714,8 @@ async fn blocking_lease_refused_on_pinned_scope_until_abort() {
     assert!(other.epoch == 0);
 
     // Abort releases the pin.
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.mark_aborted_in_tx(&mut tx, intent.id, T0)
         .await
         .unwrap();
@@ -746,7 +746,7 @@ async fn scan_reconciliation_lock_refuses_retiring_a_pinned_staging_location() {
     let (pool, _tmp, record) = fixture().await;
     let intent = create_pending(&pool, record).await;
 
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(
         &mut tx,
         StorageRootId(9_000_001),
@@ -763,7 +763,7 @@ async fn scan_reconciliation_lock_refuses_retiring_a_pinned_staging_location() {
 
     // The fence stays blocking through authorization and recovery.
     let intent = authorize(&pool, intent.id).await;
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(
         &mut tx,
         StorageRootId(9_000_001),
@@ -779,13 +779,13 @@ async fn scan_reconciliation_lock_refuses_retiring_a_pinned_staging_location() {
     );
 
     // Abort releases the pin: the location may be retired again.
-    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone());
-    let mut tx = pool.begin().await.unwrap();
+    let repo = SqliteArtifactCommitIntentRepo::new(pool.clone().into());
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     repo.mark_aborted_in_tx(&mut tx, intent.id, T0)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(
         &mut tx,
         StorageRootId(9_000_001),

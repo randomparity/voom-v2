@@ -861,6 +861,7 @@ fn sample_agent_config() -> AgentConfig {
             provider_locator: PathBuf::from("/tmp/voom-root"),
         }],
         probe_hash_reuse: false,
+        max_parallel_jobs: 1,
         workers: vec![crate::config::WorkerConfig {
             name: "echo".to_owned(),
             program: PathBuf::from("/bin/echo"),

@@ -1,0 +1,215 @@
+{
+  "issue": 471,
+  "procedure_spec": "docs/workflow/specs/2026-11-29-scan-session-performance-design.md",
+  "procedure_spec_git_blob": "535e47860af5f30a302f9515108cd76186967528",
+  "started_at_utc": "2026-11-29T14:50:26.234611+00:00",
+  "provenance": {
+    "source_base_commit": "a7a414f6661e59b9e5c30b0e02ed2b4ba85e052f",
+    "diagnostic_path": "crates/voom-control-plane/tests/scan_session_scale.rs",
+    "diagnostic_git_blob": "81773a3fe0bc8301145d610a49f4ad9054834db0",
+    "source_overlay": "instrumented diagnostic content identified by Git blob; other tracked source unchanged from base",
+    "binary_sha256": "6b1bfd36f6ed4b6112298d6c16e2185e2f64c3c0f39edaafe3f1c643d9f87da6",
+    "binary_name": "scan_session_scale-5af812379a3e19ec",
+    "profile": {
+      "name": "test",
+      "opt_level": 0,
+      "debuginfo": 2,
+      "debug_assertions": true,
+      "features": []
+    },
+    "cargo_lock_sha256": "ab37c507a55babed74c3de492701846ee0e5ea0cd000601780dcb859e3bf9e51",
+    "cargo_config_sha256": "655aa8edcde7d01e07354756ac676e149e0a6d7b909765bc279706559dd0c1ee",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "environment": {
+      "os": "Fedora Linux 44 (Workstation Edition)",
+      "kernel": "7.2.9-200.fc44.x86_64",
+      "architecture": "x86_64",
+      "logical_cpus": 48,
+      "available_cpu_affinity": 48,
+      "memory_total_gib": 250.92,
+      "filesystem": "btrfs",
+      "storage": "local NVMe-backed repository filesystem; pinned .test-tmp SQLite root",
+      "constraints": "no imposed cgroup CPU/memory/I/O limits; host shared, hardware not isolated",
+      "cache_policy": "no cache flush or warmup; caches and background load uncontrolled",
+      "macos": "unmeasured"
+    },
+    "final_diagnostic_git_blob": "256d5ffc8ac93acb99dc176c189910260eca679e",
+    "post_capture_source_change": "Final source adds only two function-scoped clippy::print_stdout expectation attributes with reason the opt-in diagnostic reports measured phases. Remove those two attributes to reconstruct the measured diagnostic blob; runtime code is unchanged."
+  },
+  "procedure": {
+    "compile_command": "cargo test -p voom-control-plane --test scan_session_scale --no-run",
+    "sample_command": "cargo test -p voom-control-plane --test scan_session_scale <case> -- --ignored --exact --nocapture --test-threads=1",
+    "order": "three sequential rounds; empty_scan_reconciles_100k then max_ledger_reconciles_100k; separate Cargo process per sample",
+    "compilation": "excluded from phase timers; prebuilt before six samples",
+    "warmups": 0,
+    "discarded_successful_samples": 0,
+    "failed_samples": 0,
+    "phase_boundary": "fixture initialization through completion input construction; completion call-await only, before unwrap/assertions",
+    "sample_database": "fresh SQLite in Cargo-forced repository-relative .test-tmp; cleaned by TempDatabase",
+    "limitations": "synthetic SQL-loaded completion/reconciliation only; dropped parent-frontier validation trigger for maximal ledger; no ordinary API ingestion, owner discovery/hash/probe, full scan, macOS, cold-cache or population-tail claim"
+  },
+  "samples": [
+    {
+      "repetition": 1,
+      "case": "empty_scan_reconciles_100k",
+      "location_count": 100000,
+      "batch_count": 0,
+      "observation_count": 0,
+      "fixture_preparation_seconds": 0.364752052,
+      "complete_scan_session_seconds": 0.601892033,
+      "test_exit": 0,
+      "process_wall_seconds": 1.1366256764158607,
+      "loadavg_before": [
+        3.10302734375,
+        3.1279296875,
+        2.970703125
+      ],
+      "loadavg_after": [
+        3.10302734375,
+        3.1279296875,
+        2.970703125
+      ]
+    },
+    {
+      "repetition": 1,
+      "case": "max_ledger_reconciles_100k",
+      "location_count": 100000,
+      "batch_count": 100000,
+      "observation_count": 100000,
+      "fixture_preparation_seconds": 0.97040959,
+      "complete_scan_session_seconds": 5.393876692,
+      "test_exit": 0,
+      "process_wall_seconds": 6.539162950590253,
+      "loadavg_before": [
+        3.10302734375,
+        3.1279296875,
+        2.970703125
+      ],
+      "loadavg_after": [
+        3.3955078125,
+        3.18994140625,
+        2.9931640625
+      ]
+    },
+    {
+      "repetition": 2,
+      "case": "empty_scan_reconciles_100k",
+      "location_count": 100000,
+      "batch_count": 0,
+      "observation_count": 0,
+      "fixture_preparation_seconds": 0.341909749,
+      "complete_scan_session_seconds": 0.598008232,
+      "test_exit": 0,
+      "process_wall_seconds": 1.1096628606319427,
+      "loadavg_before": [
+        3.3955078125,
+        3.18994140625,
+        2.9931640625
+      ],
+      "loadavg_after": [
+        3.3955078125,
+        3.18994140625,
+        2.9931640625
+      ]
+    },
+    {
+      "repetition": 2,
+      "case": "max_ledger_reconciles_100k",
+      "location_count": 100000,
+      "batch_count": 100000,
+      "observation_count": 100000,
+      "fixture_preparation_seconds": 0.950293106,
+      "complete_scan_session_seconds": 5.456277314,
+      "test_exit": 0,
+      "process_wall_seconds": 6.579438532702625,
+      "loadavg_before": [
+        3.3955078125,
+        3.18994140625,
+        2.9931640625
+      ],
+      "loadavg_after": [
+        3.4443359375,
+        3.20361328125,
+        2.9990234375
+      ]
+    },
+    {
+      "repetition": 3,
+      "case": "empty_scan_reconciles_100k",
+      "location_count": 100000,
+      "batch_count": 0,
+      "observation_count": 0,
+      "fixture_preparation_seconds": 0.354462785,
+      "complete_scan_session_seconds": 0.605355184,
+      "test_exit": 0,
+      "process_wall_seconds": 1.129155645146966,
+      "loadavg_before": [
+        3.4443359375,
+        3.20361328125,
+        2.9990234375
+      ],
+      "loadavg_after": [
+        3.40869140625,
+        3.2001953125,
+        2.99951171875
+      ]
+    },
+    {
+      "repetition": 3,
+      "case": "max_ledger_reconciles_100k",
+      "location_count": 100000,
+      "batch_count": 100000,
+      "observation_count": 100000,
+      "fixture_preparation_seconds": 0.997641473,
+      "complete_scan_session_seconds": 5.454013478,
+      "test_exit": 0,
+      "process_wall_seconds": 6.62368681281805,
+      "loadavg_before": [
+        3.40869140625,
+        3.2001953125,
+        2.99951171875
+      ],
+      "loadavg_after": [
+        3.5361328125,
+        3.23046875,
+        3.0107421875
+      ]
+    }
+  ],
+  "summaries": {
+    "empty_scan_reconciles_100k": {
+      "fixture_preparation_seconds": {
+        "minimum": 0.341909749,
+        "median": 0.354462785,
+        "maximum": 0.364752052,
+        "range_over_median": 0.06444203444375693
+      },
+      "complete_scan_session_seconds": {
+        "minimum": 0.598008232,
+        "median": 0.601892033,
+        "maximum": 0.605355184,
+        "range_over_median": 0.012206428391119803
+      }
+    },
+    "max_ledger_reconciles_100k": {
+      "fixture_preparation_seconds": {
+        "minimum": 0.950293106,
+        "median": 0.97040959,
+        "maximum": 0.997641473,
+        "range_over_median": 0.04879214662336539
+      },
+      "complete_scan_session_seconds": {
+        "minimum": 5.393876692,
+        "median": 5.454013478,
+        "maximum": 5.456277314,
+        "range_over_median": 0.011441229885424236
+      }
+    }
+  },
+  "decision": {
+    "numeric_slo": null,
+    "new_performance_gate": false,
+    "reason": "one shared Linux host and three samples per synthetic case cannot establish representative workload/platform variance"
+  }
+}

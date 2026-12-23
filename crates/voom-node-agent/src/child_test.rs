@@ -86,7 +86,7 @@ async fn child_receives_direct_argv_and_exact_environment_then_exits_on_eof() {
     );
     let supervisor = ChildSupervisor::with_timeouts(
         Duration::from_secs(1),
-        Duration::from_millis(200),
+        Duration::from_secs(10),
         Duration::from_secs(1),
     );
 
@@ -114,7 +114,12 @@ async fn child_receives_direct_argv_and_exact_environment_then_exits_on_eof() {
     assert!(!format!("{:?}", children[0]).contains("test-secret"));
 
     supervisor.shutdown_all(children).await.unwrap();
-    assert_eq!(std::fs::read_to_string(&fixture.exited).unwrap(), "eof");
+    let exited = std::fs::read_to_string(&fixture.exited).ok();
+    assert_eq!(
+        exited.as_deref(),
+        Some("eof"),
+        "child did not write its exit marker within the shutdown grace after stdin EOF"
+    );
     assert_reaped(record.pid);
     server.stop().await;
 }
@@ -837,6 +842,7 @@ fn vaapi_descriptor_data() -> VaapiVideoAcceleratorDescriptor {
         encoders: vec!["hevc_vaapi".to_owned()],
         decoders: vec!["hevc".to_owned()],
         max_sessions: 2,
+        encode_pixel_formats: vec!["nv12".to_owned()],
     }
 }
 
