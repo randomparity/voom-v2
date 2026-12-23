@@ -1019,6 +1019,8 @@ fn rejects_combining_a_filtered_exists_with_other_conditions() {
         "exists audio and exists audio where commentary",
         "(exists audio where commentary) and video.width > 1920",
         "video.width > 1920 or (exists audio where commentary)",
+        "exists audio\twhere language in [\"eng\"] and exists subtitle where forced",
+        "exists audio,where commentary or exists subtitle where default",
     ] {
         for source in [
             format!("policy \"p\" {{ phase a {{ when {condition} {{ container mkv }} }} }}"),

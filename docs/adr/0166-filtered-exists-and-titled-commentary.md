@@ -28,6 +28,8 @@ in its title, so VOOM treated it as normal audio.
 
 - Existing policies that use `commentary` treat titled tracks as commentary from now on.
 - A title such as "No commentary" also counts.
+- Audio work planned before the upgrade for a file with a titled commentary track can fail when it
+  starts, because its track choice no longer matches. Planning the file again fixes it.
 - A control plane older than this decision refuses to run a policy with a filtered `exists`.
 
 ## Considered & rejected

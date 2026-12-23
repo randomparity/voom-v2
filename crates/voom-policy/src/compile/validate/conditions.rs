@@ -1,4 +1,4 @@
-use crate::compile::track_filter::parse_track_filter;
+use crate::compile::track_filter::parse_optional_filter;
 use crate::text::{
     comparison_rhs, is_decimal, is_single_value, split_bool_expression, strip_outer_group, words,
 };
@@ -74,10 +74,7 @@ impl Validator<'_> {
             }
             ["exists", target, "where", ..] => {
                 self.validate_track_target(statement.span(), target);
-                let Some(Ok(filter)) = text
-                    .split_once(" where ")
-                    .map(|(_, filter)| parse_track_filter(filter))
-                else {
+                let Ok(Some(filter)) = parse_optional_filter(text) else {
                     return false;
                 };
                 self.validate_filter_languages(statement, &filter);
