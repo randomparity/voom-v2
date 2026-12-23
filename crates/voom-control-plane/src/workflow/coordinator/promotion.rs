@@ -18,57 +18,25 @@ use voom_store::repo::media::artifacts::CommitPlacementState;
 use voom_store::repo::media::identity::{FileLocation, FileLocationAddress};
 
 use crate::ControlPlane;
-use crate::artifact::fs::{
-    canonical_existing_file_no_symlink, canonical_missing_promotion_path, observe_regular_file,
-};
+use crate::artifact::fs::{canonical_existing_file_no_symlink, observe_regular_file};
 use crate::cases::commit_tx;
-use crate::cases::policy::compliance::PromotionPlan;
 use crate::workflow::coordinator::finalize::WorkingDirArtifact;
 use voom_store::tx::begin_write_first;
 
-/// Canonicalized `(working dir, output dir)` pairs, retaining known missing
-/// suffixes for historical recovery without creating unused directories.
-struct ResolvedPromotionDirs {
-    working_to_output: Vec<(PathBuf, PathBuf)>,
-}
-
-impl ResolvedPromotionDirs {
-    /// The output dir for an artifact path, by longest working-dir prefix match.
-    fn output_for(&self, path: &Path) -> Option<&Path> {
-        self.pair_for(path).map(|(_, output)| output)
-    }
-
-    fn pair_for(&self, path: &Path) -> Option<(&Path, &Path)> {
-        self.working_to_output
-            .iter()
-            .filter(|(working, _)| path.starts_with(working))
-            .max_by_key(|(working, _)| working.as_os_str().len())
-            .map(|(working, output)| (working.as_path(), output.as_path()))
-    }
-}
-
-/// Resolve working-directory layout even after an operator removed an empty
-/// historical directory. Unused missing operations remain harmless scope entries.
-async fn resolve_promotion_dirs(plan: &PromotionPlan) -> Result<ResolvedPromotionDirs, VoomError> {
-    let mut working_to_output = Vec::new();
-    for pair in &plan.pairs {
-        match tokio::fs::canonicalize(&pair.working_dir).await {
-            Ok(canonical) => working_to_output.push((canonical, pair.output_dir.clone())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(canonical) = canonical_missing_promotion_path(&pair.working_dir).await?
-                {
-                    working_to_output.push((canonical, pair.output_dir.clone()));
-                }
-            }
-            Err(error) => {
-                return Err(VoomError::ArtifactUnavailable(format!(
-                    "cannot resolve promotion working directory {}: {error}",
-                    pair.working_dir.display()
-                )));
-            }
-        }
-    }
-    Ok(ResolvedPromotionDirs { working_to_output })
+/// The `<staging root>/.committed/<family>` directory holding a committed artifact
+/// that has not been promoted, or `None` for a path outside one.
+///
+/// Read from the artifact's own address: the owner node commits into the root that
+/// `default_staging_root_id` named at the time, so no setting has to repeat it.
+fn working_dir(path: &Path) -> Option<PathBuf> {
+    let parts = path.components().collect::<Vec<_>>();
+    let end = parts.windows(2).position(|pair| {
+        pair[0].as_os_str() == ".committed"
+            && ["transcode", "remux", "audio"]
+                .iter()
+                .any(|family| pair[1].as_os_str() == *family)
+    })? + 2;
+    (end < parts.len()).then(|| parts[..end].iter().collect())
 }
 
 /// The longest directory path shared by every input, compared component-wise
@@ -717,8 +685,9 @@ async fn copy_into_place(
 }
 
 impl ControlPlane {
-    /// Warn once when a skipped chain tip is a `staged` result: it matches no
-    /// working dir, so it never reaches an output root (ADR 0103 section 5).
+    /// Warn once when a skipped chain tip is a `staged` result: without an output
+    /// dir or outside a working dir, it never reaches an output root (ADR 0103
+    /// section 5).
     /// `placed`, `retained` and record-less tips are expected skips and stay
     /// silent. Log only: the run's outcome and events do not change.
     async fn warn_if_staged_tip_is_skipped(&self, artifact: &WorkingDirArtifact, current: &Path) {
@@ -743,8 +712,8 @@ impl ControlPlane {
             tracing::warn!(
                 commit_record = %record.id,
                 location = %current.display(),
-                "skipped a staged result that matches no promotion working dir; \
-                 it was never promoted to an output root"
+                "skipped a staged result: no output directory was given, or it is \
+                 outside a promotion working dir; it was never promoted to an output root"
             );
         }
     }
@@ -762,21 +731,20 @@ impl ControlPlane {
     /// contract — a destination collision fails the run.
     pub(super) async fn promote_terminal_artifacts(
         &self,
-        plan: &PromotionPlan,
+        output_dir: Option<&Path>,
         location_ids: &[FileLocationId],
         source_root: &Path,
         branch_source_dir: Option<&Path>,
     ) -> Result<(), VoomError> {
-        let dirs = resolve_promotion_dirs(plan).await?;
-        if plan.pairs.is_empty() || location_ids.is_empty() {
-            return Ok(());
-        }
         let tips = self
-            .resolve_scoped_promotion_tips(location_ids, &dirs)
+            .resolve_scoped_promotion_tips(location_ids, output_dir)
             .await?;
+        let Some(output_dir) = output_dir else {
+            return Ok(());
+        };
         if !tips
             .iter()
-            .any(|(_, current)| dirs.pair_for(current).is_some())
+            .any(|(_, current)| working_dir(current).is_some())
         {
             return Ok(());
         }
@@ -788,39 +756,27 @@ impl ControlPlane {
         let mut source_dirs = Vec::new();
         let mut auxiliary_dirs = Vec::new();
         for (artifact, current) in tips {
-            let pair = dirs.pair_for(&current);
+            let working = working_dir(&current);
             let source_dir = self
                 .scoped_promotion_source_path(
                     &artifact,
                     location_ids,
-                    pair.map(|_| current.as_path()),
+                    working.as_ref().map(|_| current.as_path()),
                 )
                 .await?
                 .and_then(|path| path.parent().map(Path::to_path_buf));
             if let Some(dir) = &source_dir {
                 source_dirs.push(dir.clone());
                 if self
-                    .is_auxiliary_promotion_source(
-                        artifact.location_id,
-                        &dirs,
-                        dir,
-                        pair.map(|(working, _)| working),
-                    )
+                    .is_auxiliary_promotion_source(artifact.location_id, dir, working.as_deref())
                     .await?
                 {
                     auxiliary_dirs.push(dir.clone());
                 }
             }
-            let Some((working_dir, output_dir)) = pair else {
-                continue;
-            };
-            candidates.push((
-                artifact,
-                current,
-                working_dir.to_path_buf(),
-                output_dir.to_path_buf(),
-                source_dir,
-            ));
+            if let Some(working) = working {
+                candidates.push((artifact, current, working, source_dir));
+            }
         }
         let common_root = promotion_common_root(source_root, &source_dirs);
         let auxiliary_root = longest_common_dir(&auxiliary_dirs);
@@ -828,28 +784,28 @@ impl ControlPlane {
         // Keep that exact alternate candidate for source-absent historical proof.
         let legacy_source_dirs = candidates
             .iter()
-            .filter_map(|(_, _, _, _, source_dir)| source_dir.clone())
+            .filter_map(|(_, _, _, source_dir)| source_dir.clone())
             .collect::<Vec<_>>();
         let legacy_common_root = promotion_common_root(source_root, &legacy_source_dirs);
         let legacy_auxiliary_dirs = candidates
             .iter()
-            .filter_map(|(_, _, working_dir, _, source_dir)| {
+            .filter_map(|(_, _, working, source_dir)| {
                 source_dir
                     .as_ref()
-                    .filter(|dir| dir.starts_with(working_dir))
+                    .filter(|dir| dir.starts_with(working))
                     .cloned()
             })
             .collect::<Vec<_>>();
         let legacy_auxiliary_root = longest_common_dir(&legacy_auxiliary_dirs);
         // Pass 2: move each terminal artifact under its branch-scoped mirrored
         // subtree. An unknown artifact source still uses the branch subtree.
-        for (artifact, current, working_dir, output_dir, source_dir) in candidates {
+        for (artifact, current, working, source_dir) in candidates {
             let relative = promotion_relative_dir(
                 source_dir.as_deref(),
                 &common_root,
                 branch_source_dir,
                 &auxiliary_root,
-                &working_dir,
+                &working,
             );
             let dest_dir = output_dir.join(&relative);
             let legacy_relative = promotion_relative_dir(
@@ -857,7 +813,7 @@ impl ControlPlane {
                 &legacy_common_root,
                 branch_source_dir,
                 &legacy_auxiliary_root,
-                &working_dir,
+                &working,
             );
             let legacy_dest_dir = output_dir.join(legacy_relative);
             self.promote_artifact(&artifact, &current, &dest_dir, Some(&legacy_dest_dir))
@@ -891,9 +847,12 @@ impl ControlPlane {
 
     pub(super) async fn reclaim_superseded_intermediates(
         &self,
-        plan: &PromotionPlan,
+        output_dir: Option<&Path>,
         file_phases: &[FilePhaseSummary],
     ) -> Result<(), VoomError> {
+        if output_dir.is_none() {
+            return Ok(());
+        }
         let terminal_location = file_phases
             .iter()
             .rev()
@@ -910,7 +869,6 @@ impl ControlPlane {
         if candidates.is_empty() {
             return Ok(());
         }
-        let dirs = resolve_promotion_dirs(plan).await?;
         for location_id in candidates {
             let Some(location) = self.identity().get_file_location(location_id).await? else {
                 continue;
@@ -926,7 +884,7 @@ impl ControlPlane {
                 &location,
             )
             .await?;
-            if dirs.output_for(&canonical).is_none() {
+            if working_dir(&canonical).is_none() {
                 continue;
             }
             self.reclaim_intermediate_location(&location, &canonical)
@@ -987,7 +945,7 @@ impl ControlPlane {
     async fn resolve_scoped_promotion_tips(
         &self,
         location_ids: &[FileLocationId],
-        dirs: &ResolvedPromotionDirs,
+        output_dir: Option<&Path>,
     ) -> Result<Vec<(WorkingDirArtifact, PathBuf)>, VoomError> {
         let mut tips = Vec::new();
         for artifact in self.working_dir_artifacts(location_ids).await? {
@@ -998,7 +956,7 @@ impl ControlPlane {
                 &artifact.provider_relative_locator,
             )
             .await?;
-            if dirs.pair_for(&current).is_none() {
+            if output_dir.is_none() || working_dir(&current).is_none() {
                 current = crate::operation_source::resolve_root_relative_existing_path(
                     self,
                     "workflow promotion",
@@ -1020,7 +978,6 @@ impl ControlPlane {
     async fn is_auxiliary_promotion_source(
         &self,
         location_id: FileLocationId,
-        dirs: &ResolvedPromotionDirs,
         source_dir: &Path,
         current_working: Option<&Path>,
     ) -> Result<bool, VoomError> {
@@ -1036,9 +993,7 @@ impl ControlPlane {
         };
         let original =
             crate::operation_source::resolve_original_promotion_path(self, &record).await?;
-        Ok(dirs
-            .pair_for(&original)
-            .is_some_and(|(working, _)| source_dir.starts_with(working)))
+        Ok(working_dir(&original).is_some_and(|working| source_dir.starts_with(working)))
     }
 
     /// Ordinary workflow inputs use the first version's current live rooted

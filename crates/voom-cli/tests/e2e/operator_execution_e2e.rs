@@ -98,13 +98,8 @@ async fn operator_runs_media_pipeline_through_cli() {
     let (policy_version_id, input_set_id) = create_library_policy(&cp, &url, &library).await;
 
     let out_dir = library.join("out");
-    let execute = run_execute_with_concurrent_reader(
-        &url,
-        policy_version_id,
-        input_set_id,
-        &library,
-        &out_dir,
-    );
+    let execute =
+        run_execute_with_concurrent_reader(&url, policy_version_id, input_set_id, &out_dir);
     assert_execute_committed(&execute, &out_dir);
     ffmpeg.shutdown().unwrap();
 }
@@ -197,14 +192,9 @@ fn run_execute_with_concurrent_reader(
     url: &str,
     policy_version_id: u64,
     input_set_id: u64,
-    library: &Path,
     out_dir: &Path,
 ) -> std::process::Output {
     let exec_url = url.to_owned();
-    // The staging flag mirrors the storage-root path (the library): the
-    // coordinator's promotion plan pairs `<staging>/.committed/<op>` working
-    // dirs with the operator output dir.
-    let staging = library.display().to_string();
     let output = out_dir.display().to_string();
     let exec = std::thread::spawn(move || {
         run_voom(
@@ -216,8 +206,6 @@ fn run_execute_with_concurrent_reader(
                 &policy_version_id.to_string(),
                 "--input-set-id",
                 &input_set_id.to_string(),
-                "--staging-root",
-                &staging,
                 "--output-dir",
                 &output,
             ],

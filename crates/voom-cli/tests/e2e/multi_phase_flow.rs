@@ -95,10 +95,6 @@ async fn multi_phase_execute_then_report_by_job_id() {
     let input_id = input.id.0;
 
     let out_dir = root.join("out");
-    // The owner node commits under the envelope's staging root, so the run's
-    // `--staging-root` names the same root for promotion's working dirs to
-    // match the committed paths (the flag/envelope split is #618).
-    let staging_root = root.clone();
     assert_no_legacy_endpoints(&url).await;
     let execute = run_voom(
         &url,
@@ -109,8 +105,6 @@ async fn multi_phase_execute_then_report_by_job_id() {
             &version_id.to_string(),
             "--input-set-id",
             &input_id.to_string(),
-            "--staging-root",
-            &staging_root.display().to_string(),
             "--output-dir",
             &out_dir.display().to_string(),
         ],
@@ -134,14 +128,7 @@ async fn multi_phase_execute_then_report_by_job_id() {
     );
 
     assert_report_reads_back_chain(&url, job_id, run_phases);
-    assert_resume_preserves_completed_chain(
-        &url,
-        version_id,
-        input_id,
-        &root,
-        &out_dir,
-        &execute_json,
-    );
+    assert_resume_preserves_completed_chain(&url, version_id, input_id, &out_dir, &execute_json);
     assert_eq!(
         std::fs::read(&source).unwrap(),
         b"multi-phase e2e source bytes"
@@ -152,7 +139,6 @@ fn assert_resume_preserves_completed_chain(
     url: &str,
     version_id: u64,
     input_id: u64,
-    staging_root: &Path,
     out_dir: &Path,
     executed: &Value,
 ) {
@@ -177,8 +163,6 @@ fn assert_resume_preserves_completed_chain(
                 &input_id.to_string(),
                 "--resume-job-id",
                 &prior_job_id.to_string(),
-                "--staging-root",
-                &staging_root.display().to_string(),
                 "--output-dir",
                 &out_dir.display().to_string(),
             ],

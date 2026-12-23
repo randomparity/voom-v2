@@ -919,8 +919,6 @@ async fn selected_branch_ids_reject_duplicate_selected_versions() {
 /// state, even when the symlink resolves under the configured working directory.
 #[tokio::test]
 async fn promote_terminal_artifacts_rejects_symlinked_working_dir() {
-    use crate::cases::policy::compliance::{PromotionPair, PromotionPlan};
-
     let (cp, _db) = cp().await;
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -971,18 +969,16 @@ async fn promote_terminal_artifacts_rejects_symlinked_working_dir() {
         .await
         .unwrap();
 
-    // The working dir is supplied symlinked, exactly as it would arrive from a
-    // `--staging-root` that traverses a symlink.
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: link.join(".committed").join("remux"),
-            output_dir: out_dir.clone(),
-        }],
-    };
+    let output_dir = Some(out_dir.clone());
 
     let location_id = live_location_id(&cp, version).await;
     let error = cp
-        .promote_terminal_artifacts(&plan, &[location_id], std::path::Path::new(""), None)
+        .promote_terminal_artifacts(
+            output_dir.as_deref(),
+            &[location_id],
+            std::path::Path::new(""),
+            None,
+        )
         .await
         .unwrap_err();
 
@@ -1017,8 +1013,6 @@ async fn promote_terminal_artifacts_rejects_symlinked_working_dir() {
 /// same destination and fail the run after the transcodes already ran.
 #[tokio::test]
 async fn promote_terminal_artifacts_mirrors_source_subtree_for_duplicate_basenames() {
-    use crate::cases::policy::compliance::{PromotionPair, PromotionPlan};
-
     let (cp, _db) = cp().await;
     voom_store::test_support::set_test_storage_root_self_defaults(cp.pool_for_test())
         .await
@@ -1086,12 +1080,7 @@ async fn promote_terminal_artifacts_mirrors_source_subtree_for_duplicate_basenam
         tips.push((season, v2.id, source_dir));
     }
 
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: working.clone(),
-            output_dir: out_dir.clone(),
-        }],
-    };
+    let output_dir = Some(out_dir.clone());
 
     let mut location_ids = Vec::new();
     for (_, vid, _) in &tips {
@@ -1099,9 +1088,14 @@ async fn promote_terminal_artifacts_mirrors_source_subtree_for_duplicate_basenam
     }
     let source_root = tips[0].2.parent().unwrap().to_path_buf();
     for ((_, _, source_dir), location_id) in tips.iter().zip(location_ids) {
-        cp.promote_terminal_artifacts(&plan, &[location_id], &source_root, Some(source_dir))
-            .await
-            .unwrap();
+        cp.promote_terminal_artifacts(
+            output_dir.as_deref(),
+            &[location_id],
+            &source_root,
+            Some(source_dir),
+        )
+        .await
+        .unwrap();
     }
 
     for (season, vid, _) in tips {
@@ -1129,8 +1123,6 @@ async fn promote_terminal_artifacts_mirrors_source_subtree_for_duplicate_basenam
 
 #[tokio::test]
 async fn promote_terminal_artifacts_ignores_unscoped_working_dir_artifacts() {
-    use crate::cases::policy::compliance::{PromotionPair, PromotionPlan};
-
     let (cp, _db) = cp().await;
     voom_store::test_support::set_test_storage_root_self_defaults(cp.pool_for_test())
         .await
@@ -1146,16 +1138,16 @@ async fn promote_terminal_artifacts_ignores_unscoped_working_dir_artifacts() {
         seed_terminal_artifact(&cp, "/library/run-a/Movie.mkv", "hash-run-a", &first_path).await;
     let second =
         seed_terminal_artifact(&cp, "/library/run-b/Other.mkv", "hash-run-b", &second_path).await;
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: working,
-            output_dir: out_dir.clone(),
-        }],
-    };
+    let output_dir = Some(out_dir.clone());
 
-    cp.promote_terminal_artifacts(&plan, &[first.location_id], std::path::Path::new(""), None)
-        .await
-        .unwrap();
+    cp.promote_terminal_artifacts(
+        output_dir.as_deref(),
+        &[first.location_id],
+        std::path::Path::new(""),
+        None,
+    )
+    .await
+    .unwrap();
 
     assert!(
         out_dir.join("Movie.remux.mkv").is_file(),
@@ -1188,7 +1180,6 @@ async fn promote_terminal_artifacts_ignores_unscoped_working_dir_artifacts() {
 /// artifact's own root.
 #[tokio::test]
 async fn promotion_resolves_the_artifact_roots_own_output_default() {
-    use crate::cases::policy::compliance::{PromotionPair, PromotionPlan};
     use voom_core::{NodeId, ProviderLocator, StorageProviderKind};
     use voom_store::repo::library::library_roots::{
         HiddenFilePolicy, LibraryRootUpdate, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
@@ -1244,15 +1235,10 @@ async fn promotion_resolves_the_artifact_roots_own_output_default() {
         &artifact_path,
     )
     .await;
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: working,
-            output_dir: out_dir.clone(),
-        }],
-    };
+    let output_dir = Some(out_dir.clone());
 
     cp.promote_terminal_artifacts(
-        &plan,
+        output_dir.as_deref(),
         &[artifact.location_id],
         std::path::Path::new(""),
         None,
@@ -1276,8 +1262,6 @@ async fn promotion_resolves_the_artifact_roots_own_output_default() {
 
 #[tokio::test]
 async fn promote_terminal_artifacts_skips_non_tip_scoped_locations() {
-    use crate::cases::policy::compliance::{PromotionPair, PromotionPlan};
-
     let (cp, _db) = cp().await;
     voom_store::test_support::set_test_storage_root_self_defaults(cp.pool_for_test())
         .await
@@ -1330,15 +1314,10 @@ async fn promote_terminal_artifacts_skips_non_tip_scoped_locations() {
         })
         .await
         .unwrap();
-    let plan = PromotionPlan {
-        pairs: vec![PromotionPair {
-            working_dir: working,
-            output_dir: out_dir.clone(),
-        }],
-    };
+    let output_dir = Some(out_dir.clone());
 
     cp.promote_terminal_artifacts(
-        &plan,
+        output_dir.as_deref(),
         &[old_location_id, new_location.id],
         std::path::Path::new(""),
         None,

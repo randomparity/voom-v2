@@ -168,7 +168,6 @@ while kill -0 "$chaos_pid" 2>/dev/null; do
           "$voom_bin" --database-url "$url" compliance execute \
             --policy-version-id "$policy_version_id" \
             --input-set-id "$policy_input_set_id" \
-            --staging-root "$workdir/staging" \
             --output-dir "$workdir/output" > "$policy_report_out"
           policy_report_rc=$?
           set -e

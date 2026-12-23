@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use voom_store::StoreTx;
@@ -590,12 +590,10 @@ pub struct ComplianceExecutionOptions {
     /// Maximum time a ticket waits, without consuming an attempt, for a
     /// previously advertised accelerator to become reachable again.
     pub accelerator_unavailable_timeout: Duration,
-    pub transcode_staging_root: PathBuf,
-    pub transcode_target_dir: PathBuf,
-    pub remux_staging_root: PathBuf,
-    pub remux_target_dir: PathBuf,
-    pub audio_staging_root: PathBuf,
-    pub audio_target_dir: PathBuf,
+    /// Folder each file's final artifact is delivered to (`--output-dir`). `None`
+    /// leaves results in their staging root. Staging has no option here: it is the
+    /// saved `default_staging_root_id` alone (ADR 0097).
+    pub output_dir: Option<PathBuf>,
     /// Opt-in backup-before-mutation destination root (`--backup-root`). `Some`
     /// backs up every mutating operation's source here before dispatch; `None`
     /// disables the gate. A safety policy with `backup_required` drives this hook:
@@ -614,12 +612,7 @@ impl Default for ComplianceExecutionOptions {
             max_in_flight_files: DEFAULT_MAX_IN_FLIGHT_FILES,
             accelerator_unavailable_timeout: WorkflowQueueOptions::default()
                 .accelerator_unavailable_timeout,
-            transcode_staging_root: PathBuf::from("/tmp/voom/transcode/staging"),
-            transcode_target_dir: PathBuf::from("/tmp/voom/transcode/output"),
-            remux_staging_root: PathBuf::from("/tmp/voom/remux/staging"),
-            remux_target_dir: PathBuf::from("/tmp/voom/remux/output"),
-            audio_staging_root: PathBuf::from("/tmp/voom/audio/staging"),
-            audio_target_dir: PathBuf::from("/tmp/voom/audio/output"),
+            output_dir: None,
             // Backup destinations resolve durably through library-root defaults
             // (`LibraryRoot.default_backup_root_id`); the facade only tracks
             // operator opt-in for the ADR 0025 safety gate.
@@ -648,72 +641,6 @@ impl ComplianceExecutionOptions {
             ))
         })
     }
-
-    /// Route a single staging-root override to every operation family.
-    pub fn apply_staging_root(&mut self, root: PathBuf) {
-        self.transcode_staging_root.clone_from(&root);
-        self.remux_staging_root.clone_from(&root);
-        self.audio_staging_root = root;
-    }
-
-    /// Route a single output-directory override to every operation family.
-    pub fn apply_output_dir(&mut self, dir: PathBuf) {
-        self.transcode_target_dir.clone_from(&dir);
-        self.remux_target_dir.clone_from(&dir);
-        self.audio_target_dir = dir;
-    }
-
-    /// Per-operation `(working dir, --output-dir)` pairs the phase-barrier
-    /// coordinator uses for post-run promotion. Every phase commits its artifact
-    /// into the working dir (see [`committed_working_dir`]); after the run each
-    /// file's terminal artifact is moved from its working dir into the matching
-    /// `output_dir`. The `*_target_dir` fields carry the operator's intended
-    /// `--output-dir`, NOT the commit target.
-    pub(crate) fn promotion_plan(&self) -> PromotionPlan {
-        PromotionPlan {
-            pairs: vec![
-                PromotionPair {
-                    working_dir: committed_working_dir(&self.transcode_staging_root, "transcode"),
-                    output_dir: self.transcode_target_dir.clone(),
-                },
-                PromotionPair {
-                    working_dir: committed_working_dir(&self.remux_staging_root, "remux"),
-                    output_dir: self.remux_target_dir.clone(),
-                },
-                PromotionPair {
-                    working_dir: committed_working_dir(&self.audio_staging_root, "audio"),
-                    output_dir: self.audio_target_dir.clone(),
-                },
-            ],
-        }
-    }
-}
-
-/// Subdirectory of a staging root that holds committed-but-not-yet-promoted
-/// artifacts, partitioned per operation so each family's working dir is a
-/// distinct prefix (promotion matches a terminal artifact to its output dir by
-/// working-dir prefix).
-const COMMITTED_SUBDIR: &str = ".committed";
-
-/// The directory a given operation family commits its artifacts into. Distinct
-/// from the operator's `--output-dir`: intermediate (non-terminal) artifacts
-/// stay here, and only each file's terminal artifact is promoted out.
-pub(crate) fn committed_working_dir(staging_root: &Path, operation: &str) -> PathBuf {
-    staging_root.join(COMMITTED_SUBDIR).join(operation)
-}
-
-/// One operation family's commit working dir paired with the operator output
-/// dir its terminal artifacts promote into.
-#[derive(Debug, Clone)]
-pub(crate) struct PromotionPair {
-    pub(crate) working_dir: PathBuf,
-    pub(crate) output_dir: PathBuf,
-}
-
-/// Per-operation promotion pairs for a run, derived from the execution options.
-#[derive(Debug, Clone)]
-pub(crate) struct PromotionPlan {
-    pub(crate) pairs: Vec<PromotionPair>,
 }
 
 impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
@@ -724,12 +651,7 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
             prior_job_id: _,
             max_in_flight_files,
             accelerator_unavailable_timeout,
-            transcode_staging_root,
-            transcode_target_dir,
-            remux_staging_root,
-            remux_target_dir,
-            audio_staging_root,
-            audio_target_dir,
+            output_dir: _,
             backup_root,
             safety_policy_slug,
         } = options;
@@ -738,17 +660,6 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
         // (see `execute_compliance_policy_with_options`), not by the workflow
         // executor; drop it here.
         let _ = safety_policy_slug;
-        // Each operation's staging root/output dir still feeds the #528-excluded
-        // post-run promotion plan directly off these options; the workflow
-        // executor itself no longer carries byte-path configuration.
-        let _ = (
-            &transcode_staging_root,
-            &transcode_target_dir,
-            &remux_staging_root,
-            &remux_target_dir,
-            &audio_staging_root,
-            &audio_target_dir,
-        );
         let _ = backup_root;
         Self {
             queue: WorkflowQueueOptions {

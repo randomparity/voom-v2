@@ -45,11 +45,9 @@ def main():
             "--input-set-id", inputs["input_set_id"],
         ]
         plan = stack.voom("plan", "show", *selection)["data"]["plan"]
-        stage = next(root for root in stack.roots if root["role"] == "staging")
         output = next(root for root in stack.roots if root["role"] == "output")
         execution = stack.voom(
             "compliance", "execute", *selection,
-            "--staging-root", stage["provider_locator"],
             "--output-dir", output["provider_locator"],
         )["data"]
         produced = list(Path(output["provider_locator"]).rglob("*.mkv"))

@@ -566,9 +566,19 @@ voom compliance execute \
   --policy-version-id <version_id> \
   --input-set-id <input_set_id> \
   --max-in-flight-files 4 \
-  --staging-root /path/to/staging \
   --output-dir /path/to/output
 ```
+
+There is no staging option here. Each library root's saved staging root decides
+where its results are staged. The bootstrap helper sets it; to change it:
+
+```
+voom library root update --root-id <root_id> \
+  --staging-root <staging_root_id> --output-root <output_root_id>
+```
+
+Without `--output-dir`, finished files stay in staging and the result lists a
+warning for each one.
 
 ## Output, re-runs, and partial failure
 
@@ -586,7 +596,7 @@ voom compliance execute \
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, staging/output roots, and safety/backup options.
+  version, input set, file window, output directory, and safety/backup options.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
@@ -618,7 +628,6 @@ voom compliance execute \
   --input-set-id <input_set_id> \
   --resume-job-id <prior_job_id> \
   --max-in-flight-files 4 \
-  --staging-root <original_staging_root> \
   --output-dir <original_output_root>
 ```
 

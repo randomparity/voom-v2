@@ -263,13 +263,7 @@ impl CompatibilityFixture {
     }
 
     async fn execute_version(&self, version: voom_core::PolicyVersionId) -> ComplianceExecuteData {
-        let options = ComplianceExecutionOptions {
-            audio_staging_root: self.root.join("audio-stage"),
-            audio_target_dir: self.root.join("audio-out"),
-            remux_staging_root: self.root.join("remux-stage"),
-            remux_target_dir: self.root.join("remux-out"),
-            ..ComplianceExecutionOptions::default()
-        };
+        let options = ComplianceExecutionOptions::default();
         tokio::time::timeout(
             HANG_GUARD,
             self.cp

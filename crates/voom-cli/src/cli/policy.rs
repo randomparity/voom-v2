@@ -223,8 +223,8 @@ pub enum ComplianceCommand {
             value_parser = clap::value_parser!(u64).range(301..)
         )]
         accelerator_unavailable_timeout_seconds: u64,
-        #[arg(long)]
-        staging_root: Option<std::path::PathBuf>,
+        /// Folder finished files are delivered to. When omitted, results stay in the
+        /// library root's saved staging root (`library root update --staging-root`).
         #[arg(long)]
         output_dir: Option<std::path::PathBuf>,
         /// Slug of a safety policy to enforce fail-closed before dispatch. When
