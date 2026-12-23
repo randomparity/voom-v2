@@ -7,7 +7,9 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use voom_core::{FailureClass, JobId, TicketId, VoomError};
 use voom_events::Event;
+use voom_worker_protocol::bounded_error_diagnostic;
 
+use crate::workflow::execution::dispatch::voom_error_for_failure_class;
 use crate::workflow::execution::executor::WorkflowExecutor;
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 use crate::workflow::summary::WorkflowRunSummary;
@@ -68,10 +70,12 @@ impl WorkflowExecutor {
                     )));
                 }
             };
-        Ok(Some(VoomError::Internal(format!(
-            "workflow ticket {} failed",
-            workflow_payload.node_id
-        ))))
+        let recorded = self.recorded_ticket_failure(ticket_id).await?;
+        let (_, source) = recorded_failure_error(
+            &format!("workflow ticket {} failed", workflow_payload.node_id),
+            recorded,
+        );
+        Ok(Some(source))
     }
 
     pub(super) async fn ticket_failure_class(
@@ -130,6 +134,25 @@ impl WorkflowExecutor {
         Duration::try_from(wait)
             .map(Some)
             .map_err(|e| VoomError::Internal(format!("workflow retry delay for {job_id}: {e}")))
+    }
+}
+
+/// The class and error for a failed ticket this run did not see fail. The reason comes
+/// from a worker or node, so it is bounded like other worker diagnostics (ADR 0128).
+pub(super) fn recorded_failure_error(
+    subject: &str,
+    recorded: Option<RecordedTicketFailure>,
+) -> (FailureClass, VoomError) {
+    match recorded {
+        Some(RecordedTicketFailure { class, reason }) => {
+            let reason = bounded_error_diagnostic(&reason);
+            let source = voom_error_for_failure_class(class, format!("{subject}: {reason}"));
+            (class, source)
+        }
+        None => (
+            FailureClass::VerificationFailure,
+            VoomError::Internal(format!("{subject} with no recorded failure")),
+        ),
     }
 }
 

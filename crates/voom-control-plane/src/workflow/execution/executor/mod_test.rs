@@ -5744,3 +5744,52 @@ async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit()
         }
     }
 }
+
+/// Settlement folds in media tickets and the join set folds in this run's own
+/// dispatches. Any other ticket finished by someone else, such as one whose lease
+/// expired, is found only when the run concludes, and must still name its cause.
+#[tokio::test]
+async fn ticket_failed_outside_the_run_reports_its_recorded_reason() {
+    for (failure_mode, job_state) in [
+        (super::RunFailureMode::AbortJob, "failed"),
+        (super::RunFailureMode::ContinueIndependent, "open"),
+    ] {
+        let fixture = ExecutorFixture::with_ready_tickets(0).await;
+        let worker_id = fixture.first_worker_id.unwrap();
+        let (ticket_id, lease_id) = fixture.create_heartbeat_test_lease(worker_id).await;
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+        let job_id = ticket.job_id.unwrap();
+        let reason = format!("{}source vanished", "x".repeat(5000));
+        fixture
+            .cp
+            .fail_lease(lease_id, reason, FailureClass::ArtifactUnavailable, T0)
+            .await
+            .unwrap();
+        let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+        let mut state = RunLoopState::new(job_id, Duration::ZERO);
+        let invocation = RunInvocation {
+            job_id,
+            workflow_id: "heartbeat-workflow",
+            plan: &fixture.plan,
+            failure_mode,
+        };
+
+        let error = executor
+            .conclude_run(&mut state, &invocation, Instant::now())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.source.error_code(), ErrorCode::ArtifactUnavailable);
+        let message = error.source.to_string();
+        assert!(
+            message.contains("workflow ticket hash failed: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("source vanished") && message.len() < 4300,
+            "{} {message}",
+            message.len()
+        );
+        assert_eq!(fixture.job_state(job_id).await, job_state);
+    }
+}
