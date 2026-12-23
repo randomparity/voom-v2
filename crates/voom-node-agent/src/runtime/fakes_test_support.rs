@@ -85,6 +85,7 @@ pub(super) struct FakeControlPlane {
     pub(super) reject_complete: AtomicBool,
     pub(super) lose_lease_on_complete: AtomicBool,
     pub(super) events: Mutex<Vec<String>>,
+    pub(super) ignore_tool_runs: AtomicBool,
     pub(super) tool_runs: Mutex<Vec<voom_worker_protocol::NodeToolRun>>,
 }
 
@@ -123,6 +124,7 @@ impl Default for FakeControlPlane {
             reject_complete: AtomicBool::new(false),
             lose_lease_on_complete: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
+            ignore_tool_runs: AtomicBool::new(false),
             tool_runs: Mutex::new(Vec::new()),
         }
     }
@@ -134,6 +136,9 @@ impl crate::tool_runs::ToolRunReceiver for FakeControlPlane {
         &self,
         request: &RetryRequest<voom_worker_protocol::ToolRunBatch>,
     ) -> Result<voom_worker_protocol::ToolRunBatchOutcome, VoomError> {
+        if self.ignore_tool_runs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let batch: voom_worker_protocol::ToolRunBatch =
             serde_json::from_slice(request.body()).unwrap();
         let recorded = batch.runs.len();

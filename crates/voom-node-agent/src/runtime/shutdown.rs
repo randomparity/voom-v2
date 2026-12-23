@@ -384,6 +384,35 @@ pub(super) enum LeaseCancellation {
     Fenced,
 }
 
+/// Wait for `work` until `deadline`, or until a termination signal that forces the exit.
+pub(super) async fn until_second_signal<F>(
+    work: F,
+    signals: &mut mpsc::UnboundedReceiver<()>,
+    signal_phase: &mut ShutdownSignalPhase,
+    deadline: Instant,
+) -> Result<(), VoomError>
+where
+    F: Future<Output = Result<(), VoomError>>,
+{
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(shutdown_deadline_error());
+            }
+            signal = signals.recv() => {
+                let Some(()) = signal else {
+                    return Err(forced_shutdown_error());
+                };
+                if signal_phase.signal_forces() {
+                    return Err(forced_shutdown_error());
+                }
+            }
+        }
+    }
+}
+
 /// Run the shutdown tail, giving up after `bound`.
 ///
 /// The inner budgets bound the waits this design enumerated; this bounds the ones it

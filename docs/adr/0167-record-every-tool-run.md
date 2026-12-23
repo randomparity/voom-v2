@@ -24,7 +24,8 @@ reasons.
    the control plane as they arrive, and the control plane stores one row for each run.
 3. A job whose output FFmpeg or mkvmerge made cannot complete until the control plane holds a run of
    that job that wrote that output and exited with code 0. It is refused before anything is staged.
-   The agent sends all waiting reports before it settles a job and before it submits a scan batch.
+   Before it settles a job and before it submits a scan batch, the agent waits until the reports it
+   has are stored, for at most the time it allows any request.
 4. While the control plane cannot be reached, the agent keeps the reports in memory and tries again.
    The control plane skips a report it already has. It stores a report for an ended lease, marks it
    late, and changes nothing else. A node can report only runs of its own workers and leases.
@@ -40,15 +41,21 @@ reasons.
 
 - The worker protocol is version 7. Control plane, node agents and workers are upgraded together,
   after unfinished media work is drained.
-- An agent that stops while the control plane is unreachable loses the reports it still holds. No
-  job completes without the record of the run that made its output, so no new file lacks its command.
-- A run can have a start and no result, for example after a power loss.
+- A stopping agent waits up to 5 seconds for its last reports. This is part of the time ADR 0088
+  allows for its last call, so it does not lengthen the stop, and a second signal ends it. Reports
+  still unsent then are lost. No job completes without the record of the run that made its output,
+  so no new file lacks its command.
+- A run can have a start and no result: when its job is cancelled, times out or loses its lease, and
+  after a crash or power loss.
 - A startup check that pipes one tool into another, or that is stopped at its time limit, may have
   no log.
+- Some commands read temporary subtitle or cover files that the worker deletes afterwards, so they
+  cannot be run again exactly as recorded.
 - For a check of a finished output, the row names the job's source file. The output is in the
   arguments.
 - A scan runs FFprobe before the file has a version, so its rows get the version when the scan batch
-  is published.
+  is published. A report that arrives after that, because the control plane was slow, has the path
+  and no version.
 - Rows are kept until someone deletes them. A scan adds at least one row for each file it probes.
 - Backup jobs copy files without these tools and have no rows.
 

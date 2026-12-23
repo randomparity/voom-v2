@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use super::AgentRuntime;
+use super::{AgentRuntime, TOOL_RUN_EXIT_LIMIT};
 use crate::runtime::coordinator::RESTART_DELAY;
 use crate::runtime::fakes_test_support::{AcquireMode, FakeControlPlane};
 use crate::runtime::fixtures_test_support::{
@@ -19,12 +19,15 @@ use crate::runtime::shutdown::{
     RuntimeExit, RuntimeFatal, ShutdownBudgets, ShutdownForce, ShutdownProgress,
     ShutdownSignalPhase,
 };
+use crate::tool_runs::ToolRunQueue;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
-use voom_core::{FailureClass, NodeIncarnationEndReason, WorkerId};
-use voom_worker_protocol::{VaapiVideoAcceleratorDescriptor, VideoAcceleratorDescriptor};
+use voom_core::{FailureClass, NodeId, NodeIncarnationEndReason, WorkerId};
+use voom_worker_protocol::{
+    ToolRunEnd, ToolRunReport, VaapiVideoAcceleratorDescriptor, VideoAcceleratorDescriptor,
+};
 
 #[tokio::test]
 async fn acquisition_poll_entropy_failure_precedes_activation() {
@@ -316,6 +319,7 @@ async fn second_signal_interrupts_deactivation_only_after_reap() {
                 &mut signal_phase,
                 // Far future: these test the signal, not the budget.
                 Instant::now() + Duration::from_hours(1),
+                &ToolRunQueue::closed(),
             )
             .await
     });
@@ -347,6 +351,7 @@ async fn restart_exhausted_deactivation_requires_a_genuine_second_signal() {
         },
     );
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
+    let no_reports = ToolRunQueue::closed();
     let finishing = runtime.finish_shutdown_lifecycle(
         incarnation(),
         RuntimeExit::RestartExhausted,
@@ -356,6 +361,7 @@ async fn restart_exhausted_deactivation_requires_a_genuine_second_signal() {
         }),
         pending_heartbeat_handle(),
         &mut signal_rx,
+        &no_reports,
     );
     tokio::pin!(finishing);
     let early = tokio::time::timeout(Duration::from_secs(5), async {
@@ -450,6 +456,7 @@ async fn fatal_exit_stops_heartbeat_before_return_and_skips_deactivation() {
             }),
             heartbeat,
             &mut signal_rx,
+            &ToolRunQueue::closed(),
         )
         .await
         .unwrap_err();
@@ -478,6 +485,7 @@ async fn second_signal_interrupts_a_non_graceful_deactivation() {
                 &mut signal_phase,
                 // Far future: these test the signal, not the budget.
                 Instant::now() + Duration::from_hours(1),
+                &ToolRunQueue::closed(),
             )
             .await
     });
@@ -551,6 +559,7 @@ async fn a_deadline_forced_settlement_still_deactivates() {
             }),
             pending_heartbeat_handle(),
             &mut signal_rx,
+            &ToolRunQueue::closed(),
         )
         .await
         .unwrap_err();
@@ -585,6 +594,7 @@ async fn shutdown_deadline_abandons_a_blocked_deactivation() {
             &mut signal_rx,
             &mut signal_phase,
             deadline,
+            &ToolRunQueue::closed(),
         ),
     )
     .await
@@ -621,6 +631,7 @@ async fn a_queued_signal_still_forces_after_a_deadline_force() {
             }),
             pending_heartbeat_handle(),
             &mut signal_rx,
+            &ToolRunQueue::closed(),
         )
         .await
         .unwrap_err();
@@ -746,5 +757,128 @@ async fn root_activation_missing_or_non_directory_binding_prevents_remote_activa
         let runtime = AgentRuntime::with_client(config, control.clone());
         assert!(runtime.activate(incarnation()).await.is_err());
         assert_eq!(control.activate_started_count.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A queue holding one report that still has to be sent.
+fn queue_with_a_report(control: &Arc<FakeControlPlane>) -> ToolRunQueue {
+    let queue = ToolRunQueue::start(control.clone(), NodeId(7));
+    queue
+        .clone()
+        .scope(WorkerId(14), None)
+        .report(ToolRunReport::Ended(ToolRunEnd {
+            run_id: "last".to_owned(),
+            duration_ms: 4,
+            exit_code: Some(0),
+            signal: None,
+            failure: None,
+            log_tail: String::new(),
+        }));
+    queue
+}
+
+fn unforced(signal_phase: ShutdownSignalPhase) -> ShutdownProgress {
+    ShutdownProgress {
+        signal_phase,
+        forced: None,
+    }
+}
+
+fn fatal_exit() -> RuntimeExit {
+    RuntimeExit::Fatal(RuntimeFatal::Internal("fatal".to_owned()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_tool_runs_stay_within_one_shutdown_call() {
+    for (exit, expected) in [
+        (RuntimeExit::Graceful, None),
+        (fatal_exit(), Some("internal error: fatal")),
+    ] {
+        let control = Arc::new(FakeControlPlane::default());
+        control.ignore_tool_runs.store(true, Ordering::SeqCst);
+        let runtime = AgentRuntime::with_client(loaded_config(), control.clone());
+        let (_signal_tx, mut signal_rx) = mpsc::unbounded_channel();
+        let began = Instant::now();
+
+        let result = runtime
+            .finish_shutdown_lifecycle(
+                incarnation(),
+                exit,
+                Ok(unforced(ShutdownSignalPhase::ForceEnabled)),
+                pending_heartbeat_handle(),
+                &mut signal_rx,
+                &queue_with_a_report(&control),
+            )
+            .await;
+
+        assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected);
+        assert_eq!(began.elapsed().as_secs(), TOOL_RUN_EXIT_LIMIT.as_secs());
+        assert!(TOOL_RUN_EXIT_LIMIT < ShutdownBudgets::DEFAULT.call);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_signal_ends_the_wait_for_unanswered_tool_runs() {
+    for (exit, expected) in [
+        (RuntimeExit::Graceful, "termination signal"),
+        (fatal_exit(), "internal error: fatal"),
+    ] {
+        let control = Arc::new(FakeControlPlane::default());
+        control.ignore_tool_runs.store(true, Ordering::SeqCst);
+        let runtime = AgentRuntime::with_client(loaded_config(), control.clone());
+        let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
+        let began = Instant::now();
+        let second_signal = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            signal_tx.send(()).unwrap();
+        };
+
+        let queue = queue_with_a_report(&control);
+        let (result, ()) = tokio::join!(
+            runtime.finish_shutdown_lifecycle(
+                incarnation(),
+                exit,
+                Ok(unforced(ShutdownSignalPhase::ForceEnabled)),
+                pending_heartbeat_handle(),
+                &mut signal_rx,
+                &queue,
+            ),
+            second_signal
+        );
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(began.elapsed().as_secs(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_tool_runs_are_sent_before_the_agent_exits() {
+    for startup_failed in [true, false] {
+        let control = Arc::new(FakeControlPlane::default());
+        let runtime = AgentRuntime::with_client(loaded_config(), control.clone());
+        let (_signal_tx, mut signal_rx) = mpsc::unbounded_channel();
+        let queue = queue_with_a_report(&control);
+
+        if startup_failed {
+            runtime
+                .deactivate_after_startup_failure(incarnation(), &mut signal_rx, &queue)
+                .await
+                .unwrap();
+        } else {
+            runtime
+                .finish_shutdown_lifecycle(
+                    incarnation(),
+                    fatal_exit(),
+                    Ok(unforced(ShutdownSignalPhase::AwaitingFirst)),
+                    pending_heartbeat_handle(),
+                    &mut signal_rx,
+                    &queue,
+                )
+                .await
+                .unwrap_err();
+        }
+
+        assert_eq!(control.tool_runs.lock().await.len(), 1);
     }
 }
