@@ -135,7 +135,7 @@ fn inline_hash_changes_only_when_deinterlacing_is_on() {
     auto.deinterlace = voom_core::DeinterlaceMode::Auto;
     assert_ne!(inline_profile_id(&absent), inline_profile_id(&auto));
 
-    // An id from before the setting existed names the same profile.
+    // Stored plans and jobs without the setting keep their text.
     let old = serde_json::to_value(&absent).unwrap();
     assert!(old.get("deinterlace").is_none(), "{old}");
 }
