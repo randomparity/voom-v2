@@ -121,7 +121,7 @@ pub(super) fn verify_synthesize_audio_probe(
                 "compatibility output layout mismatch".to_owned(),
             ));
         }
-        if source.language != output.language {
+        if !same_language(source.language.as_deref(), output.language.as_deref()) {
             return Err(FfmpegError::OutputFactsMismatch(
                 "synthesized audio language was not preserved".to_owned(),
             ));
@@ -151,7 +151,7 @@ pub(super) fn verify_extract_audio_probe(
             "extract_audio expected opus in ogg".to_owned(),
         ));
     }
-    if source.language.is_some() && source.language != output.language {
+    if !same_language(source.language.as_deref(), output.language.as_deref()) {
         return Err(FfmpegError::OutputFactsMismatch(
             "extract_audio language was not preserved".to_owned(),
         ));
@@ -164,11 +164,17 @@ pub(super) fn verify_extract_audio_probe(
     Ok(())
 }
 
+/// MP4 always stores a language, `und` when there is none, while `FFmpeg` writes
+/// no tag for `und` in Matroska. Both mean the language is not known.
+fn same_language(source: Option<&str>, output: Option<&str>) -> bool {
+    source.unwrap_or("und") == output.unwrap_or("und")
+}
+
 fn verify_preserved_audio_metadata(
     source: &SourceAudioFact,
     output: &AudioOutputStreamFact,
 ) -> Result<(), FfmpegError> {
-    if source.language != output.language {
+    if !same_language(source.language.as_deref(), output.language.as_deref()) {
         return Err(FfmpegError::OutputFactsMismatch(
             "selected audio language mismatch".to_owned(),
         ));

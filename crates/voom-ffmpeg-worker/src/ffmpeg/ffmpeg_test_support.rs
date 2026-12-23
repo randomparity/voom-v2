@@ -2,8 +2,8 @@ use serde_json::Value;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use voom_worker_protocol::{
-    AudioStreamRef, TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioSelection,
-    TranscodeAudioSettings, TranscodeVideoProfile,
+    AudioStreamRef, ExtractAudioOutput, ExtractAudioRequest, TranscodeAudioOutput,
+    TranscodeAudioRequest, TranscodeAudioSelection, TranscodeAudioSettings, TranscodeVideoProfile,
 };
 
 /// Writes a stub ffmpeg that records all its args one-per-line to args.txt in
@@ -249,4 +249,30 @@ pub(super) fn flac_source_json() -> Value {
     serde_json::json!({"index":1,"codec_type":"audio","codec_name":"flac",
         "sample_rate":"48000","sample_fmt":"s32","bits_per_raw_sample":"24",
         "channels":6,"channel_layout":"5.1","disposition":{"default":0,"forced":0,"comment":0}})
+}
+
+pub(super) fn extract_audio_request(root: &Path, selected: u32) -> ExtractAudioRequest {
+    ExtractAudioRequest {
+        input: voom_worker_protocol::ExtractAudioInput {
+            path: root.join("input.mkv").to_string_lossy().into_owned(),
+            expected: voom_worker_protocol::AudioExpectedFacts {
+                size_bytes: 5,
+                content_hash: "blake3:input".to_owned(),
+                modified_at: None,
+                local_file_key: None,
+            },
+        },
+        output: ExtractAudioOutput {
+            staging_root: root.to_string_lossy().into_owned(),
+            path: root.join("out.ogg").to_string_lossy().into_owned(),
+            container: "ogg".to_owned(),
+            audio_codec: "opus".to_owned(),
+            overwrite: false,
+        },
+        selection: AudioStreamRef {
+            snapshot_stream_id: format!("stream-{selected}"),
+            provider_stream_index: selected,
+        },
+        outputs: None,
+    }
 }

@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
-use voom_worker_protocol::{AudioStreamRef, ExtractAudioOutput, ExtractAudioRequest};
+use voom_worker_protocol::AudioStreamRef;
 
 use super::*;
 use crate::ffmpeg::audio_probe::stream_tag;
 use crate::ffmpeg::ffmpeg_test_support::{
-    arg_capture_ffmpeg, audio_probe_stub, ffprobe_synthesize_stub, flac_source_json, stub_bin,
-    synthesize_audio_request, transcode_audio_request,
+    arg_capture_ffmpeg, audio_probe_stub, extract_audio_request, ffprobe_synthesize_stub,
+    flac_source_json, stub_bin, synthesize_audio_request, transcode_audio_request,
 };
 use crate::ffmpeg::probe::probe_json;
 use crate::ffmpeg::{DEFAULT_PROCESS_TIMEOUT, FfmpegConfig};
@@ -86,32 +86,6 @@ fn with_subtitle(source: &Path) -> PathBuf {
         String::from_utf8_lossy(&muxed.stderr)
     );
     input
-}
-
-fn extract_audio_request(root: &Path, selected: u32) -> ExtractAudioRequest {
-    ExtractAudioRequest {
-        input: voom_worker_protocol::ExtractAudioInput {
-            path: root.join("input.mkv").to_string_lossy().into_owned(),
-            expected: voom_worker_protocol::AudioExpectedFacts {
-                size_bytes: 5,
-                content_hash: "blake3:input".to_owned(),
-                modified_at: None,
-                local_file_key: None,
-            },
-        },
-        output: ExtractAudioOutput {
-            staging_root: root.to_string_lossy().into_owned(),
-            path: root.join("out.ogg").to_string_lossy().into_owned(),
-            container: "ogg".to_owned(),
-            audio_codec: "opus".to_owned(),
-            overwrite: false,
-        },
-        selection: AudioStreamRef {
-            snapshot_stream_id: format!("stream-{selected}"),
-            provider_stream_index: selected,
-        },
-        outputs: None,
-    }
 }
 
 fn ffprobe_audio_stub(

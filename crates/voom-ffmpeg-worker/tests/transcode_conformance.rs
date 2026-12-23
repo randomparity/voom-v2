@@ -1173,6 +1173,60 @@ async fn add_track_synthesis_places_stereo_companion_after_surround() {
     }
 }
 
+/// MP4 stores an unlabelled audio language as `und`; `FFmpeg` drops that tag
+/// when it writes Matroska (#1226).
+#[tokio::test]
+async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
+    let preflight = preflight_from_process_env()
+        .expect("preflight failed — ensure ffmpeg and ffprobe are available");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mp4");
+    let generated = Command::new(&preflight.ffmpeg_path)
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("anullsrc=channel_layout=5.1:sample_rate=48000")
+        // Eight whole 32 ms frames that start at zero: stock FFmpeg copies them exactly.
+        .args(["-af", "atrim=end_sample=12032", "-c:a", "eac3"])
+        .args(["-use_editlist", "0"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(generated.success());
+    for add_track in [true, false] {
+        let output = dir.path().join(format!("output-{add_track}.mkv"));
+        let request = TranscodeAudioRequest {
+            input: TranscodeAudioInput {
+                path: input.to_string_lossy().into_owned(),
+                expected: audio_expected(&input).await,
+            },
+            output: TranscodeAudioOutput {
+                staging_root: dir.path().to_string_lossy().into_owned(),
+                path: output.to_string_lossy().into_owned(),
+                container: "mkv".to_owned(),
+                overwrite: false,
+            },
+            selection: TranscodeAudioSelection {
+                selected_streams: vec![AudioStreamRef {
+                    snapshot_stream_id: "audio".to_owned(),
+                    provider_stream_index: 0,
+                }],
+            },
+            audio: TranscodeAudioSettings {
+                lossless: None,
+                compatibility: None,
+                target_codec: "aac".to_owned(),
+                profile: AUDIO_PROFILE_DEFAULT.to_owned(),
+                add_track,
+                target_channels: add_track.then_some(2),
+            },
+        };
+        let result = synthesize_through_worker(&request).await;
+        assert_eq!(
+            result.selected_output_streams[0].channels,
+            Some(if add_track { 2 } else { 6 })
+        );
+    }
+}
+
 #[expect(
     clippy::panic,
     reason = "unexpected worker terminal frames must fail this integration test"
