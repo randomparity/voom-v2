@@ -648,11 +648,11 @@ read-only while the run is in flight — reads never block the running writer.
   "progress": { "total": 12, "completed": 9, "failed": 1, "skipped": 2, "remaining": 0 }
   ```
 
-  counted per file by its latest phase outcome: `completed` = committed,
-  `failed` = blocked, `skipped` = no work needed / deferred (a distinct bucket,
-  not outstanding work), and `remaining` = files not yet in a terminal bucket
-  (`0` for a fully-recorded successful run). The same `progress` object is in the
-  `execute` command's own output.
+  `total` is every input file. A file that finished the whole policy counts as
+  `completed` or, when its last phase had nothing to do, `skipped`. A file whose
+  latest phase was blocked counts as `failed`. `remaining` is every other file: not
+  started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  The same `progress` object is in the `execute` command's own output.
 
   This is a **recorded-run breakdown, not a live ticker**: the workflow summary
   and per-file-phase rows are written once, when the run finalizes (or when a

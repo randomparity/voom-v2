@@ -9,6 +9,10 @@ use voom_plan::PlanOperationKind;
 use voom_policy::{FixtureName, load_fixture, load_policy_fixture};
 use voom_store::repo::execution::tickets::NewTicket;
 use voom_store::repo::execution::workers::{NewCapability, NewGrant};
+use voom_store::repo::execution::workflow_progress::{
+    FileAdmissionTier, FileProgress, FileProgressState,
+};
+use voom_store::repo::execution::workflow_summaries::FilePhaseOutcome;
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome};
 use voom_test_support::worker::cargo_bin_or_build;
 
@@ -20,59 +24,74 @@ use crate::workflow::execution::executor::WorkflowExecutorOptions;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
-fn file_phase_view(
-    branch_id: &str,
-    phase_ordinal: u32,
-    outcome: &'static str,
-) -> super::FilePhaseSummaryView {
-    super::FilePhaseSummaryView {
-        phase_ordinal,
+fn file_progress(branch_id: &str, state: FileProgressState) -> FileProgress {
+    FileProgress {
+        job_id: voom_core::JobId(1),
         branch_id: branch_id.to_owned(),
-        outcome,
-        ticket_ids: Vec::new(),
-        produced_file_version_id: None,
-        produced_file_location_id: None,
-        artifact_handle_id: None,
-        artifact_verification_id: None,
-        reprobe_snapshot_id: None,
+        input_ordinal: 0,
+        admission_tier: FileAdmissionTier::Pending,
+        state,
+        next_phase_ordinal: 0,
+        admitted_at: None,
+        terminal_at: None,
     }
 }
 
 #[test]
-fn progress_counts_empty_is_all_zero() {
-    let counts = super::progress_counts(&[]);
-    assert_eq!(counts, super::ProgressCountsView::default());
-    assert_eq!(counts.total, 0);
-    assert_eq!(counts.remaining, 0);
+fn progress_counts_of_a_finished_run_use_the_latest_outcome_per_file() {
+    let files = ["a.mkv", "b.mkv", "c.mkv"]
+        .map(|branch| file_progress(branch, FileProgressState::Terminal));
+    let counts = super::progress_counts(
+        &files,
+        [
+            ("a.mkv", 1, FilePhaseOutcome::Committed),
+            ("a.mkv", 0, FilePhaseOutcome::Skipped),
+            ("b.mkv", 0, FilePhaseOutcome::Blocked),
+            ("c.mkv", 0, FilePhaseOutcome::Skipped),
+        ],
+    );
+    assert_eq!(
+        counts,
+        super::ProgressCountsView {
+            total: 3,
+            completed: 1,
+            failed: 1,
+            skipped: 1,
+            remaining: 0,
+        }
+    );
 }
 
 #[test]
-fn progress_counts_buckets_latest_outcome_per_file() {
-    // Three distinct files: one committed, one blocked, one skipped. A file that
-    // advanced across phases is counted by its latest (highest-ordinal) row.
-    let file_phases = [
-        file_phase_view("a.mkv", 0, "skipped"),
-        file_phase_view("a.mkv", 1, "committed"), // latest wins for a.mkv
-        file_phase_view("b.mkv", 0, "blocked"),
-        file_phase_view("c.mkv", 0, "skipped"),
+fn progress_counts_of_an_aborted_run_cover_files_that_did_not_finish() {
+    let files = [
+        file_progress("finished.mkv", FileProgressState::Terminal),
+        file_progress("committed-first-phase.mkv", FileProgressState::Active),
+        file_progress("undelivered.mkv", FileProgressState::Terminalizing),
+        file_progress("blocked.mkv", FileProgressState::Active),
+        file_progress("not-started.mkv", FileProgressState::Pending),
     ];
-    let counts = super::progress_counts(&file_phases);
-    assert_eq!(counts.total, 3);
-    assert_eq!(counts.completed, 1);
-    assert_eq!(counts.failed, 1);
-    assert_eq!(counts.skipped, 1);
-    // Every file is terminal, so nothing is left outstanding.
-    assert_eq!(counts.remaining, 0);
+    let counts = super::progress_counts(
+        &files,
+        [
+            ("finished.mkv", 0, FilePhaseOutcome::Verified),
+            ("committed-first-phase.mkv", 0, FilePhaseOutcome::Committed),
+            ("undelivered.mkv", 0, FilePhaseOutcome::Skipped),
+            ("blocked.mkv", 0, FilePhaseOutcome::Blocked),
+        ],
+    );
+    assert_eq!(
+        counts,
+        super::ProgressCountsView {
+            total: 5,
+            completed: 1,
+            failed: 1,
+            skipped: 0,
+            remaining: 3,
+        }
+    );
 }
 
-#[test]
-fn progress_counts_skipped_is_not_remaining() {
-    // A skipped-because-compliant file is finished, not outstanding work.
-    let counts = super::progress_counts(&[file_phase_view("only.mkv", 0, "skipped")]);
-    assert_eq!(counts.total, 1);
-    assert_eq!(counts.skipped, 1);
-    assert_eq!(counts.remaining, 0);
-}
 #[test]
 fn compliance_execution_defaults_use_production_transcode_paths() {
     let compliance_defaults = super::ComplianceExecutionOptions::default();
@@ -1218,6 +1237,9 @@ async fn failed_policy_verification_persists_evidence_and_gates_downstream_phase
         .unwrap();
     assert_eq!(stored.artifact_verifications.len(), 1);
     assert_eq!(stored.artifact_verifications[0].status, "failed");
+    for progress in [&partial.summary.progress, &stored.summary.progress] {
+        assert_eq!((progress.total, progress.remaining), (1, 1));
+    }
 
     let states: Vec<(String, String)> =
         sqlx::query_as("SELECT kind, state FROM tickets ORDER BY id")

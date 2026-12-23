@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +13,8 @@ use voom_core::{
 };
 use voom_events::{Event, SubjectType, payload::IssueLifecyclePayload};
 use voom_plan::PlanOperationKind;
+use voom_store::repo::execution::workflow_progress::{FileProgress, FileProgressState};
+use voom_store::repo::execution::workflow_summaries::{FilePhaseOutcome, FilePhaseSummary};
 use voom_store::repo::issues::{
     PolicyIssueDraft, PolicyIssueMutation, PolicyIssueMutationKind, PolicyIssueStatus,
 };
@@ -353,6 +355,7 @@ impl ComplianceExecuteData {
     fn from_outcome(
         issues: IssueApplicationSummary,
         outcome: &crate::workflow::coordinator::CoordinatorOutcome,
+        progress: ProgressCountsView,
         audio_extract_outputs: Vec<ComplianceAudioExtractOutput>,
         audio_synthesis_companions: Vec<ComplianceAudioSynthesisCompanion>,
         artifact_verifications: Vec<ArtifactVerificationView>,
@@ -367,7 +370,7 @@ impl ComplianceExecuteData {
             .collect();
         Self {
             issues,
-            summary: WorkflowSummaryView::from_summary(&outcome.summary, &file_phases),
+            summary: WorkflowSummaryView::from_summary(&outcome.summary, progress),
             phases,
             file_phases,
             artifact_verifications,
@@ -407,7 +410,7 @@ pub struct WorkflowSummaryView {
 impl WorkflowSummaryView {
     fn from_summary(
         summary: &voom_store::repo::execution::workflow_summaries::WorkflowSummary,
-        file_phases: &[FilePhaseSummaryView],
+        progress: ProgressCountsView,
     ) -> Self {
         Self {
             job_id: summary.job_id.0,
@@ -418,17 +421,16 @@ impl WorkflowSummaryView {
             failure_count: summary.failure_count,
             peak_active_workflow_leases: summary.peak_active_workflow_leases,
             per_operation: summary.per_operation.clone(),
-            progress: progress_counts(file_phases),
+            progress,
         }
     }
 }
 
-/// Per-file progress counts for a run, computed per distinct `branch_id` by its
-/// latest (highest `phase_ordinal`) file-phase outcome. `skipped` is its own
-/// bucket — a skipped-because-compliant file is finished, not outstanding — so
-/// `remaining` (`total − completed − failed − skipped`) is `0` for a
-/// fully-recorded successful run and `> 0` only when a partial/failed run
-/// recorded rows for some files but not others.
+/// Per-file progress counts for a run. `total` is every input file. A file that has
+/// finished the policy is `completed` or `skipped` by its latest phase outcome;
+/// `skipped` is its own bucket because a compliant file is finished, not outstanding.
+/// A file whose latest phase was blocked is `failed`. Every other file is `remaining`,
+/// which is `0` for a successful run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProgressCountsView {
     pub total: u32,
@@ -438,37 +440,37 @@ pub struct ProgressCountsView {
     pub remaining: u32,
 }
 
-fn progress_counts(file_phases: &[FilePhaseSummaryView]) -> ProgressCountsView {
-    use std::collections::BTreeMap;
-
-    // Latest (highest phase_ordinal) outcome per distinct file/branch.
-    let mut latest: BTreeMap<&str, (u32, &str)> = BTreeMap::new();
-    for file_phase in file_phases {
-        let entry = latest
-            .entry(file_phase.branch_id.as_str())
-            .or_insert((file_phase.phase_ordinal, file_phase.outcome));
-        if file_phase.phase_ordinal >= entry.0 {
-            *entry = (file_phase.phase_ordinal, file_phase.outcome);
+/// `outcomes` holds `(branch_id, phase_ordinal, outcome)` for each recorded phase.
+fn progress_counts<'a>(
+    files: &'a [FileProgress],
+    outcomes: impl IntoIterator<Item = (&'a str, u32, FilePhaseOutcome)>,
+) -> ProgressCountsView {
+    let mut latest: BTreeMap<&str, (u32, FilePhaseOutcome)> = BTreeMap::new();
+    for (branch_id, phase_ordinal, outcome) in outcomes {
+        let entry = latest.entry(branch_id).or_insert((phase_ordinal, outcome));
+        if phase_ordinal >= entry.0 {
+            *entry = (phase_ordinal, outcome);
         }
     }
 
     let mut counts = ProgressCountsView {
-        total: u32::try_from(latest.len()).unwrap_or(u32::MAX),
+        total: u32::try_from(files.len()).unwrap_or(u32::MAX),
         ..ProgressCountsView::default()
     };
-    for (_, outcome) in latest.values() {
-        match *outcome {
-            "committed" | "verified" => counts.completed += 1,
-            "blocked" => counts.failed += 1,
-            "skipped" => counts.skipped += 1,
-            _ => {}
+    for file in files {
+        let finished = file.state == FileProgressState::Terminal;
+        let outcome = latest
+            .get(file.branch_id.as_str())
+            .map(|(_, outcome)| *outcome);
+        match outcome {
+            Some(FilePhaseOutcome::Blocked) => counts.failed += 1,
+            Some(FilePhaseOutcome::Committed | FilePhaseOutcome::Verified) if finished => {
+                counts.completed += 1;
+            }
+            Some(FilePhaseOutcome::Skipped) if finished => counts.skipped += 1,
+            _ => counts.remaining += 1,
         }
     }
-    counts.remaining = counts
-        .total
-        .saturating_sub(counts.completed)
-        .saturating_sub(counts.failed)
-        .saturating_sub(counts.skipped);
     counts
 }
 
@@ -1159,6 +1161,10 @@ impl ControlPlane {
         };
         match result {
             Ok(outcome) => {
+                let progress = self
+                    .run_progress(outcome.job_id, &outcome.file_phases)
+                    .await
+                    .map_err(no_partial)?;
                 let outputs = self
                     .audio_extract_outputs_for_job(outcome.job_id)
                     .await
@@ -1174,6 +1180,7 @@ impl ControlPlane {
                 Ok(ComplianceExecuteData::from_outcome(
                     issues,
                     &outcome,
+                    progress,
                     outputs,
                     companions,
                     artifact_verifications,
@@ -1181,6 +1188,10 @@ impl ControlPlane {
             }
             Err(err) => {
                 let partial = if let Some(outcome) = err.partial {
+                    let progress = self
+                        .run_progress(outcome.job_id, &outcome.file_phases)
+                        .await
+                        .map_err(no_partial)?;
                     let outputs = self
                         .audio_extract_outputs_for_job(outcome.job_id)
                         .await
@@ -1196,6 +1207,7 @@ impl ControlPlane {
                     Some(ComplianceExecuteData::from_outcome(
                         issues,
                         &outcome,
+                        progress,
                         outputs,
                         companions,
                         artifact_verifications,
@@ -1445,18 +1457,16 @@ impl ControlPlane {
             .iter()
             .map(PhaseSummaryView::from)
             .collect();
-        let file_phases: Vec<FilePhaseSummaryView> = repo
-            .file_phases_for_job(job_id)
-            .await?
-            .iter()
-            .map(FilePhaseSummaryView::from)
-            .collect();
+        let recorded = repo.file_phases_for_job(job_id).await?;
+        let progress = self.run_progress(job_id, &recorded).await?;
+        let file_phases: Vec<FilePhaseSummaryView> =
+            recorded.iter().map(FilePhaseSummaryView::from).collect();
         let audio_extract_outputs = self.audio_extract_outputs_for_job(job_id).await?;
         let audio_synthesis_companions = self.audio_synthesis_companions_for_job(job_id).await?;
         let artifact_verifications = self.artifact_verifications_for_job(job_id).await?;
         let latest_phase_index = latest_phase_index(&phases);
         Ok(ComplianceRunReportData {
-            summary: WorkflowSummaryView::from_summary(&summary, &file_phases),
+            summary: WorkflowSummaryView::from_summary(&summary, progress),
             phases,
             file_phases,
             artifact_verifications,
@@ -1464,6 +1474,31 @@ impl ControlPlane {
             audio_synthesis_companions,
             latest_phase_index,
         })
+    }
+
+    async fn run_progress(
+        &self,
+        job_id: JobId,
+        recorded: &[FilePhaseSummary],
+    ) -> Result<ProgressCountsView, VoomError> {
+        let files = self
+            .workflow_progress()
+            .file_progress_for_job(job_id)
+            .await?;
+        // A resumed run keeps the outcomes of earlier attempts as history.
+        let inherited = self
+            .workflow_summaries()
+            .file_run_history_for_job(job_id)
+            .await?;
+        let outcomes = inherited
+            .iter()
+            .map(|row| (row.branch_id.as_str(), row.phase_ordinal, row.outcome))
+            .chain(
+                recorded
+                    .iter()
+                    .map(|row| (row.branch_id.as_str(), row.phase_ordinal, row.outcome)),
+            );
+        Ok(progress_counts(&files, outcomes))
     }
 
     async fn artifact_verifications_for_job(
