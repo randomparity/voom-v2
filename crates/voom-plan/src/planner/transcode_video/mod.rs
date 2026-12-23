@@ -195,7 +195,7 @@ fn transcode_profile(
     {
         return Err(shape);
     }
-    let profile = match video_stream_field(snapshot, "pixel_format") {
+    let mut profile = match video_stream_field(snapshot, "pixel_format") {
         Some(source) => voom_core::resolve_output_pixel_format(resolved, source)
             .map_err(TranscodeVideoShape::UnsupportedShape)?,
         None if resolved.pixel_format.is_some() || encoder_is_software(resolved) => {
@@ -207,6 +207,13 @@ fn transcode_profile(
             ));
         }
     };
+    if needs_deinterlacing(snapshot, resolved)? {
+        if let Some(shape) = deinterlace_shape(snapshot) {
+            return Err(shape);
+        }
+    } else {
+        profile.deinterlace = voom_core::DeinterlaceMode::Off;
+    }
     let decode_shape = if profile.decode.is_video_toolbox() {
         videotoolbox_decode_shape(snapshot, &profile)
     } else if profile.decode.is_vaapi() {
@@ -218,6 +225,38 @@ fn transcode_profile(
         Some(shape) => Err(shape),
         None => Ok(profile),
     }
+}
+
+/// Whether the profile asks to deinterlace and this file is marked interlaced (ADR 0169).
+fn needs_deinterlacing(
+    snapshot: &MediaSnapshotInput,
+    resolved: &voom_core::TranscodeVideoProfile,
+) -> Result<bool, TranscodeVideoShape> {
+    if resolved.deinterlace.is_off() {
+        return Ok(false);
+    }
+    super::video_facts::interlaced(snapshot).ok_or_else(|| {
+        TranscodeVideoShape::InsufficientFacts(
+            "snapshot does not say whether this video is interlaced; rescan this file".to_owned(),
+        )
+    })
+}
+
+/// The result is only checked for 4:2:0 so far, so any other layout is refused (ADR 0169).
+fn deinterlace_shape(snapshot: &MediaSnapshotInput) -> Option<TranscodeVideoShape> {
+    let Some(pixel_format) = video_stream_field(snapshot, "pixel_format") else {
+        return Some(TranscodeVideoShape::InsufficientFacts(
+            "snapshot video pixel_format is unknown".to_owned(),
+        ));
+    };
+    let is_420 = ["yuv420p", "yuvj420p", "nv12", "p010"]
+        .iter()
+        .any(|prefix| pixel_format.starts_with(prefix));
+    (!is_420).then(|| {
+        TranscodeVideoShape::UnsupportedShape(format!(
+            "interlaced `{pixel_format}` video cannot be deinterlaced yet; only 4:2:0 video can"
+        ))
+    })
 }
 
 /// A hardware-decode backend that cannot decode this source codec at all is a
@@ -361,6 +400,7 @@ fn transcode_video_needs_change(
     needs_change |= pixel_format_needs_change(snapshot, resolved)?;
     needs_change |= codec_profile_needs_change(snapshot, resolved)?;
     needs_change |= codec_level_needs_change(snapshot, resolved)?;
+    needs_change |= needs_deinterlacing(snapshot, resolved)?;
 
     Ok(needs_change)
 }
@@ -555,6 +595,9 @@ fn transcode_video_notes(
         ));
     }
     notes.extend(quality_note(resolved));
+    if !resolved.deinterlace.is_off() {
+        notes.push("deinterlace=bwdif".to_owned());
+    }
     // Never on a VAAPI profile: that combination is blocked at planning, so a
     // `downscale=` note there would describe work no device will perform.
     if !encoder_is_vaapi(resolved)

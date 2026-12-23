@@ -25,6 +25,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         output_container: Some("mp4".to_owned()),
         copy_compatible: None,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -113,4 +114,30 @@ fn offline_resolution_rejects_named_profile_nested_in_rules() {
 
     assert_eq!(error.code(), "CONFIG_INVALID");
     assert!(error.to_string().contains("default-hevc"));
+}
+
+#[test]
+fn inline_deinterlacing_reaches_the_profile_that_the_planner_reads() {
+    for (setting, expected) in [
+        ("deinterlace: auto", voom_core::DeinterlaceMode::Auto),
+        ("deinterlace: off", voom_core::DeinterlaceMode::Off),
+        ("", voom_core::DeinterlaceMode::Off),
+    ] {
+        let mut policy = voom_policy::compile_policy(&format!(
+            r#"policy "p" {{ phase v {{ transcode video to hevc {{
+                encoder: libx265 preset: medium crf: 20 {setting}
+            }} }} }}"#
+        ))
+        .unwrap()
+        .policy;
+        resolve_inline_profiles_in_policy(&mut policy).unwrap();
+
+        let voom_policy::CompiledOperation::TranscodeVideo(operation) =
+            &policy.phases[0].operations[0]
+        else {
+            unreachable!("the phase transcodes video");
+        };
+        let resolved = operation.resolved_profile.as_ref().unwrap();
+        assert_eq!(resolved.deinterlace, expected, "{setting}");
+    }
 }

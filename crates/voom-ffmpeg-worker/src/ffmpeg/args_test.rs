@@ -120,14 +120,14 @@ fn container_args_unsupported_container_is_error() {
 #[test]
 fn scale_args_not_emitted_when_within_cap() {
     let profile = profile_1080p(); // max 1920x1080
-    assert!(scale_args(&profile, 1280, 720).is_empty());
-    assert!(scale_args(&profile, 1920, 1080).is_empty());
+    assert!(cpu_filter_args(&profile, 1280, 720, None).is_empty());
+    assert!(cpu_filter_args(&profile, 1920, 1080, None).is_empty());
 }
 
 #[test]
 fn scale_args_emitted_when_exceeds_cap() {
     let profile = profile_1080p(); // max 1920x1080
-    let args = scale_args(&profile, 3840, 2160);
+    let args = cpu_filter_args(&profile, 3840, 2160, None);
     let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(strs[0], "-vf");
     assert!(strs[1].contains("scale="));
@@ -138,7 +138,7 @@ fn scale_args_emitted_when_exceeds_cap() {
 #[test]
 fn scale_args_not_emitted_when_no_cap_set() {
     let profile = TranscodeVideoProfile::default_hevc(); // no max_width/max_height
-    assert!(scale_args(&profile, 9999, 9999).is_empty());
+    assert!(cpu_filter_args(&profile, 9999, 9999, None).is_empty());
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn scale_args_emitted_for_width_only_cap_when_source_wider() {
     let mut profile = profile_1080p();
     profile.max_width = Some(1920);
     profile.max_height = None;
-    let args = scale_args(&profile, 3840, 1080);
+    let args = cpu_filter_args(&profile, 3840, 1080, None);
     let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(strs[0], "-vf");
     assert!(strs[1].contains("min(1920,iw)"));
@@ -157,7 +157,7 @@ fn scale_args_emitted_for_height_only_cap_when_source_taller() {
     let mut profile = profile_1080p();
     profile.max_width = None;
     profile.max_height = Some(1080);
-    let args = scale_args(&profile, 1920, 2160);
+    let args = cpu_filter_args(&profile, 1920, 2160, None);
     let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(strs[0], "-vf");
     assert!(strs[1].contains("min(1080,ih)"));
@@ -168,7 +168,7 @@ fn scale_args_not_emitted_for_single_cap_within_bound() {
     let mut profile = profile_1080p();
     profile.max_width = Some(1920);
     profile.max_height = None;
-    assert!(scale_args(&profile, 1280, 9999).is_empty());
+    assert!(cpu_filter_args(&profile, 1280, 9999, None).is_empty());
 }
 
 /// Rate control is stated on every VAAPI shape, never inherited. `auto` is

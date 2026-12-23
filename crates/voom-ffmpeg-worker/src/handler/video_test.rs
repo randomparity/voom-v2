@@ -167,6 +167,7 @@ async fn unavailable_encoder_is_config_invalid_before_ffmpeg() {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     request.output.video_codec = "av1".to_owned();
     let config = config(dir.path())
@@ -442,4 +443,28 @@ async fn a_size_cap_the_encoder_cannot_apply_is_config_invalid() {
     assert!(err.to_string().contains("caps output at 640x360"), "{err}");
     assert_eq!(err.failure_class(), FailureClass::WorkerConfigInvalid);
     assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
+}
+
+#[tokio::test]
+async fn deinterlacing_needs_an_ffmpeg_with_the_filter_and_a_new_encode() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input.mkv");
+    std::fs::write(&input, b"input").unwrap();
+    let mut request = request(root.path(), &input).await;
+    request.profile.deinterlace = voom_core::DeinterlaceMode::Auto;
+
+    let without = config(root.path());
+    let error = handle_transcode_video(&request, &without)
+        .await
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
+    assert!(error.to_string().contains("bwdif"), "{error}");
+
+    let with = config(root.path()).with_deinterlace_filter(true);
+    let mut copy = request.clone();
+    copy.copy_video = true;
+    let error = handle_transcode_video(&copy, &with).await.unwrap_err();
+    assert!(error.to_string().contains("cannot deinterlace"), "{error}");
+
+    handle_transcode_video(&request, &with).await.unwrap();
 }

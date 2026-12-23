@@ -139,6 +139,7 @@ fn ffmpeg_config(preflight: &voom_ffmpeg_worker::FfmpegPreflight) -> FfmpegConfi
     )
     .with_pcm_wavex(preflight.pcm_wavex)
     .with_audio_duration(preflight.audio_duration)
+    .with_deinterlace_filter(preflight.deinterlace_filter)
 }
 
 async fn observed_facts(path: &Path) -> TranscodeVideoExpectedFacts {
@@ -262,6 +263,7 @@ async fn libsvtav1_av1_mkv_transcode_succeeds() {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -315,6 +317,7 @@ async fn libaom_av1_mkv_transcode_succeeds() {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -406,6 +409,7 @@ async fn av1_mp4_output_uses_av01_tag() {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mp4", "av1", profile),
@@ -449,6 +453,7 @@ async fn downscale_applied_when_source_exceeds_cap() {
         max_height: Some(45),
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -500,6 +505,7 @@ async fn copy_video_path_uses_stream_copy() {
         max_height: None,
         copy_compatible: true,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let mut request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -791,6 +797,7 @@ async fn pixel_format_constraint_is_honored_in_output() {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -837,6 +844,7 @@ async fn output_codec_mismatch_is_malformed_result() {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -3282,4 +3290,111 @@ async fn webvtt_subtitles_become_srt_with_their_cues_and_flags() {
             .starts_with("voom-")),
         "temporary subtitle files must be removed"
     );
+}
+
+/// Frames of `path` whose picture looks interlaced, and all frames, whatever the file's mark says.
+fn interlaced_frames(ffmpeg: &Path, path: &Path) -> (u32, u32) {
+    let output = Command::new(ffmpeg)
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args(["-vf", "idet", "-an", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log = String::from_utf8(output.stderr).unwrap();
+    let line = log
+        .lines()
+        .rfind(|line| line.contains("Multi frame detection"))
+        .unwrap();
+    let count = |label: &str| -> u32 {
+        let rest = line.split_once(label).unwrap().1;
+        rest.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    let interlaced = count("TFF:") + count("BFF:");
+    (
+        interlaced,
+        interlaced + count("Progressive:") + count("Undetermined:"),
+    )
+}
+
+/// Two moments of a moving picture woven into each frame, as an interlaced camera records them.
+fn generate_interlaced_fixture(
+    ffmpeg: &Path,
+    path: &Path,
+    encoder: &str,
+    marks: &[&str],
+    pixel_format: &str,
+) {
+    let status = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("testsrc2=size=720x576:rate=50")
+        .args(["-t", "2", "-vf", "tinterlace=interleave_top,setfield=tff"])
+        .args(["-c:v", encoder, "-preset", "ultrafast"])
+        .args(marks)
+        .args(["-pix_fmt", pixel_format])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "interlaced fixture generation failed");
+}
+
+#[tokio::test]
+async fn deinterlacing_changes_the_picture_and_keeps_every_frame() {
+    let preflight = preflight_from_process_env().unwrap();
+    assert!(preflight.deinterlace_filter, "this FFmpeg has no bwdif");
+    let config = ffmpeg_config(&preflight);
+    let ffmpeg = &preflight.ffmpeg_path;
+    let dir = tempfile::tempdir().unwrap();
+    let marks: &[&str] = &["-flags", "+ilme+ildct"];
+    // The HEVC file says that it is interlaced, but its frames do not.
+    for (encoder, marks, pixel_format) in [
+        ("libx264", marks, "yuv420p"),
+        ("libx264", marks, "yuv420p10le"),
+        ("libx265", &[], "yuv420p"),
+    ] {
+        let source = format!("{encoder}.{pixel_format}");
+        let input = dir.path().join(format!("{source}.mkv"));
+        generate_interlaced_fixture(ffmpeg, &input, encoder, marks, pixel_format);
+        let (interlaced, frames) = interlaced_frames(ffmpeg, &input);
+        assert_eq!(
+            (interlaced, frames),
+            (50, 50),
+            "the fixture must be interlaced"
+        );
+
+        for (name, mode, max_width) in [
+            ("off", voom_core::DeinterlaceMode::Off, None),
+            ("auto", voom_core::DeinterlaceMode::Auto, None),
+            ("scaled", voom_core::DeinterlaceMode::Auto, Some(480)),
+        ] {
+            let output = dir.path().join(format!("{source}.{name}.mkv"));
+            let mut profile = TranscodeVideoProfile::default_hevc();
+            profile.preset = Some("ultrafast".to_owned());
+            profile.deinterlace = mode;
+            profile.max_width = max_width;
+            let request = with_real_expected(
+                basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
+                &input,
+            )
+            .await;
+            handle_transcode_video(&request, &config).await.unwrap();
+
+            let (interlaced, frames) = interlaced_frames(ffmpeg, &output);
+            assert_eq!(frames, 50, "{source} {name}");
+            if mode.is_off() {
+                // Without the filter the same measure still sees interlaced frames.
+                assert!(interlaced >= 45, "{source} {name}: {interlaced}");
+            } else {
+                assert!(interlaced <= 10, "{source} {name}: {interlaced}");
+            }
+        }
+    }
 }

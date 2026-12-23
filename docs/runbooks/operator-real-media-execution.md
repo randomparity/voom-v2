@@ -479,6 +479,37 @@ skipped.
 re-run, either `voom policy list` to find the existing document id and
 `voom policy version add --document-id <id> --file <f>`, or choose a new slug.
 
+#### Interlaced video
+
+DVDs, older broadcasts and some camera files are interlaced. To make them progressive, add
+`deinterlace: auto` to the video settings, or `--deinterlace auto` to `voom profile create`:
+
+```
+transcode video to hevc {
+  encoder: libx265
+  preset: medium
+  crf: 20
+  deinterlace: auto
+}
+```
+
+- Only files marked interlaced are treated, also when their codec already matches. All others are
+  handled as without the setting. The frame rate stays the same.
+- A file that was scanned before this version is blocked with "rescan this file".
+- Interlaced video that is not 4:2:0 is blocked.
+- It does not work with `decode: vaapi` or `decode: video_toolbox`; use `decode: software`. NVIDIA
+  decoding works, but VOOM does not decode MPEG-2 with it, and many interlaced files are MPEG-2.
+  `decode: software` handles all of them.
+- A worker whose FFmpeg has no `bwdif` filter prints `ffmpeg does not list the bwdif filter` when it
+  starts, and refuses these jobs. No such line means the filter is there.
+- The mark can be wrong. An interlaced file marked progressive is not treated. In MPEG-2, H.264 and
+  other older codecs each frame has its own mark, and unmarked frames stay as they are. In HEVC, AV1,
+  VP8 and VP9 files the filter runs over every frame when the file is marked interlaced. Film transferred to
+  29.97 frames per second becomes watchable, but less smooth than with inverse telecine, which
+  VOOM does not have.
+
+See [ADR 0169](../adr/0169-deinterlace-files-marked-interlaced.md).
+
 #### Sample policy catalog
 
 The two-phase policy above is the minimal example. A set of committed samples in
@@ -800,6 +831,10 @@ command names them and asks for `--root <ROOT_ID>`. The output has:
 - `runs`, newest first. Each phase lists its `decisions`, with the facts, conditions and values that
   were seen, and its `work`, with every attempt, failure and command.
 - `scan_commands`: the FFprobe commands of the scans that found the file.
+
+If VOOM refuses to run a phase as planned, its decisions can say `run` although nothing ran. The
+reason is in the output of the command that started the run. If several files failed, that output and
+the job's `job.failed` event hold only the first failure; the others are only in the log.
 
 Each command has a `command_line` that you can paste into a shell. It names the original output path,
 so change that path first. Some commands read temporary files that no longer exist. For a remux,

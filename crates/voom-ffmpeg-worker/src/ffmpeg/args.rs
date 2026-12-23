@@ -286,21 +286,53 @@ pub fn container_args(container: &str, codec: &str) -> Result<Vec<OsString>, Ffm
     }
 }
 
-/// Returns the scale filter arguments for aspect-preserving downscale-only.
+/// Returns the arguments of the filters that run on the CPU.
 ///
-/// Only emits `-vf scale=...` when the source dimensions exceed the profile's
-/// caps. A missing cap is treated as unbounded so a single-dimension cap is
+/// Scaling keeps the aspect ratio and only makes the picture smaller, so it is
+/// emitted only when the source dimensions exceed the profile's caps. A missing cap is treated as unbounded so a single-dimension cap is
 /// honored independently (matching policy validation and the planner, which
 /// treat `max_width` and `max_height` as independent). The filter forces even
 /// dimensions (required by most codecs).
 #[must_use]
-pub fn scale_args(profile: &TranscodeVideoProfile, src_w: u32, src_h: u32) -> Vec<OsString> {
-    software_scale_filter(profile, src_w, src_h)
+pub fn cpu_filter_args(
+    profile: &TranscodeVideoProfile,
+    src_w: u32,
+    src_h: u32,
+    unmarked_field_order: Option<&str>,
+) -> Vec<OsString> {
+    cpu_filters(profile, src_w, src_h, unmarked_field_order)
         .map(|filter| vec![OsString::from("-vf"), OsString::from(filter)])
         .unwrap_or_default()
 }
 
-pub(super) fn software_scale_filter(
+/// Deinterlaces only frames that are themselves marked interlaced, and keeps the frame rate
+/// (ADR 0169).
+const DEINTERLACE_FILTER: &str = "bwdif=mode=send_frame:parity=auto:deint=interlaced";
+
+/// Deinterlacing comes first: scaling would mix the two fields of a frame.
+///
+/// `unmarked_field_order` is the field order of an interlaced source whose codec does not mark its
+/// frames. Without it the filter would skip every frame.
+pub(super) fn cpu_filters(
+    profile: &TranscodeVideoProfile,
+    src_w: u32,
+    src_h: u32,
+    unmarked_field_order: Option<&str>,
+) -> Option<String> {
+    let deinterlace = (!profile.deinterlace.is_off()).then(|| {
+        unmarked_field_order.map_or_else(
+            || DEINTERLACE_FILTER.to_owned(),
+            |order| format!("setfield={order},{DEINTERLACE_FILTER}"),
+        )
+    });
+    let filters: Vec<String> = deinterlace
+        .into_iter()
+        .chain(software_scale_filter(profile, src_w, src_h))
+        .collect();
+    (!filters.is_empty()).then(|| filters.join(","))
+}
+
+fn software_scale_filter(
     profile: &TranscodeVideoProfile,
     src_w: u32,
     src_h: u32,

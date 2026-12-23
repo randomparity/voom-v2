@@ -89,6 +89,11 @@ const MIGRATION_0051_SQL: &str = include_str!("../../../migrations/0051_tool_run
 /// see the file header.
 const MIGRATION_0052_SQL: &str = include_str!("../../../migrations/0052_policy_decisions.sql");
 
+/// Migration 0053 (physical version 15): the deinterlacing setting of stored
+/// video profiles (issue #1248, ADR 0169). Additive; see the file header.
+const MIGRATION_0053_SQL: &str =
+    include_str!("../../../migrations/0053_video_profile_deinterlace.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -200,6 +205,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("policy_decisions"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0052_SQL),
+            false,
+        ),
+        Migration::new(
+            15,
+            Cow::Borrowed("video_profile_deinterlace"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0053_SQL),
             false,
         ),
     ]),

@@ -17,6 +17,7 @@ fn sample_settings() -> voom_policy::VideoProfileSettings {
         output_container: None,
         copy_compatible: None,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -125,4 +126,16 @@ fn cpu_cost_lookup_is_deterministic() {
     assert_eq!(cpu_cost("libx265", "medium"), "medium");
     assert_eq!(cpu_cost("libaom-av1", "0"), "high");
     assert_eq!(cpu_cost("libsvtav1", "8"), "low");
+}
+
+#[test]
+fn inline_hash_changes_only_when_deinterlacing_is_on() {
+    let absent = sample_settings();
+    let mut auto = absent.clone();
+    auto.deinterlace = voom_core::DeinterlaceMode::Auto;
+    assert_ne!(inline_profile_id(&absent), inline_profile_id(&auto));
+
+    // Stored plans and jobs without the setting keep their text.
+    let old = serde_json::to_value(&absent).unwrap();
+    assert!(old.get("deinterlace").is_none(), "{old}");
 }

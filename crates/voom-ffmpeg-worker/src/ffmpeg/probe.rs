@@ -31,6 +31,23 @@ fn unstated_colour(video_stream: &Value) -> Vec<&'static str> {
     .collect()
 }
 
+/// The field order of an interlaced source whose codec does not mark its frames, as a `setfield`
+/// mode. In HEVC, AV1 and VP8/VP9 files usually only the file says that the video is interlaced.
+/// Other codecs mark each frame, and their unmarked frames are progressive.
+fn unmarked_field_order(video_stream: &Value) -> Option<&'static str> {
+    let codec = video_stream.get("codec_name").and_then(Value::as_str)?;
+    if !matches!(codec, "hevc" | "av1" | "vp8" | "vp9") {
+        return None;
+    }
+    // The first letter is the field that is shown first. FFmpeg's header says so only for `tt` and
+    // `bb`, but real `tb` files measured as top field first.
+    match video_stream.get("field_order").and_then(Value::as_str)? {
+        "tt" | "tb" => Some("tff"),
+        "bb" | "bt" => Some("bff"),
+        _ => None,
+    }
+}
+
 /// Probes the input file and returns key video stream facts needed for
 /// downscale and copy-video revalidation.
 pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProbe, FfmpegError> {
@@ -109,6 +126,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         cover_art: cover_art::from_probe(&json)?,
         statistics_tags: statistics_tags(video_stream),
         unstated_colour: unstated_colour(video_stream),
+        unmarked_field_order: unmarked_field_order(video_stream),
         tags: SourceTags::from_probe(&json),
         attachment_count: json["streams"].as_array().map_or(0, |streams| {
             streams
@@ -202,6 +220,9 @@ pub(super) async fn probe_output(
             "output height {height} exceeds cap {max_h}"
         )));
     }
+    if !profile.deinterlace.is_off() {
+        check_progressive(video_stream)?;
+    }
     // Validate pixel format when constrained. An unknown (empty) output
     // pixel_format under a constraint is non-conforming — fail fast, matching
     // validate_copy_video_preconditions.
@@ -236,6 +257,20 @@ pub(super) async fn probe_output(
         height,
         pixel_format,
     })
+}
+
+/// `ffprobe` names a field order only for interlaced video. This catches a filter that did not
+/// run, not a poor result.
+fn check_progressive(video_stream: Option<&Value>) -> Result<(), FfmpegError> {
+    let field_order = video_stream
+        .and_then(|stream| stream.get("field_order"))
+        .and_then(Value::as_str);
+    match field_order {
+        Some(order @ ("tt" | "bb" | "tb" | "bt")) => Err(FfmpegError::OutputFactsMismatch(
+            format!("expected deinterlaced output, but it is still marked interlaced ({order})"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Maps ffprobe codec names to canonical voom-worker-protocol forms.

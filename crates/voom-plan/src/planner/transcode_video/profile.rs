@@ -82,6 +82,9 @@ fn canonical_form(s: &VideoProfileSettings) -> String {
             parts.push(format!("decode={}", s.decode.as_str()));
         }
     }
+    if !s.deinterlace.is_off() {
+        parts.push(format!("deinterlace={}", s.deinterlace.as_str()));
+    }
     parts.join(";")
 }
 

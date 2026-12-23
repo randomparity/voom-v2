@@ -97,6 +97,34 @@ async fn input_probe_lists_colour_properties_the_source_does_not_state() {
 }
 
 #[tokio::test]
+async fn input_probe_takes_the_field_order_only_from_codecs_that_do_not_mark_frames() {
+    for (codec, field_order, expected) in [
+        ("hevc", "tb", Some("tff")),
+        ("hevc", "tt", Some("tff")),
+        ("av1", "bt", Some("bff")),
+        ("vp9", "bb", Some("bff")),
+        ("hevc", "progressive", None),
+        ("mpeg2video", "tb", None),
+        ("h264", "tt", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // A later key replaces the codec name of the shared stub.
+        let config = video_probe_config(
+            dir.path(),
+            &format!("\"codec_name\":\"{codec}\",\"field_order\":\"{field_order}\""),
+        );
+        let probe = probe_input(&config, &dir.path().join("input.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(probe.codec, codec);
+        assert_eq!(
+            probe.unmarked_field_order, expected,
+            "{codec} {field_order}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn output_with_another_codec_level_or_bit_depth_is_refused() {
     let mut profile = TranscodeVideoProfile::default_hevc();
     profile.codec_level = Some("5.1".to_owned());
@@ -142,4 +170,33 @@ async fn full_range_output_meets_an_eight_bit_pixel_format() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn deinterlaced_output_that_is_still_marked_interlaced_is_refused() {
+    for (field_order, refused) in [
+        (",\"field_order\":\"tt\"", true),
+        (",\"field_order\":\"bb\"", true),
+        (",\"field_order\":\"tb\"", true),
+        (",\"field_order\":\"bt\"", true),
+        (",\"field_order\":\"progressive\"", false),
+        (",\"field_order\":\"unknown\"", false),
+        ("", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            video_probe_config(dir.path(), &format!("\"pix_fmt\":\"yuv420p\"{field_order}"));
+        let output = dir.path().join("out.mkv");
+        let mut profile = TranscodeVideoProfile::default_hevc();
+        probe_output(&config, &output, "mkv", "hevc", &profile)
+            .await
+            .unwrap();
+
+        profile.deinterlace = voom_core::DeinterlaceMode::Auto;
+        let result = probe_output(&config, &output, "mkv", "hevc", &profile).await;
+        assert_eq!(result.is_err(), refused, "{field_order}: {result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("interlaced"), "{error}");
+        }
+    }
 }

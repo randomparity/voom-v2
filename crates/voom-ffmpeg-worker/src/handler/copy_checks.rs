@@ -12,6 +12,12 @@ pub(super) fn validate_copy_video_preconditions(
     probe: &InputProbe,
 ) -> Result<(), TranscodeVideoError> {
     let profile = &request.profile;
+    if !profile.deinterlace.is_off() {
+        return Err(malformed_worker_result(
+            "copy_video",
+            "copy_video cannot deinterlace; the video must be encoded".to_owned(),
+        ));
+    }
     validate_copy_codec(&request.output.video_codec, probe)?;
     validate_copy_dimensions(profile, probe)?;
     validate_copy_pixel_format(profile, probe)?;

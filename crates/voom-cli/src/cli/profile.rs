@@ -75,6 +75,25 @@ pub struct VideoProfileFields {
     pub copy_compatible: bool,
     #[arg(long, value_enum, default_value_t = VideoDecodeBackendArg::Software)]
     pub decode: VideoDecodeBackendArg,
+    /// `auto` makes a file that is marked interlaced progressive.
+    #[arg(long, value_enum, default_value_t = DeinterlaceArg::Off)]
+    pub deinterlace: DeinterlaceArg,
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum, PartialEq, Eq)]
+pub enum DeinterlaceArg {
+    #[default]
+    Off,
+    Auto,
+}
+
+impl From<DeinterlaceArg> for voom_core::DeinterlaceMode {
+    fn from(value: DeinterlaceArg) -> Self {
+        match value {
+            DeinterlaceArg::Off => Self::Off,
+            DeinterlaceArg::Auto => Self::Auto,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, PartialEq, Eq)]

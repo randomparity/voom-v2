@@ -94,6 +94,7 @@ fn video_source(
         attachment_count: 0,
         statistics_tags: &[],
         unstated_colour: &[],
+        unmarked_field_order: None,
         tags: &SourceTags::NONE,
     }
 }
@@ -119,6 +120,7 @@ fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVideoProfile {
         max_width: None,
         max_height: None,
         decode,
+        deinterlace: voom_core::DeinterlaceMode::Off,
         copy_compatible: false,
     }
 }
@@ -201,6 +203,7 @@ fn profile_videotoolbox(
         max_height: None,
         copy_compatible: false,
         decode,
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -339,6 +342,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         attachment_count: 0,
         statistics_tags: &[],
         unstated_colour: &[],
+        unmarked_field_order: None,
         tags: &SourceTags::NONE,
     };
 
@@ -1080,6 +1084,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         attachment_count: 0,
         statistics_tags: &[],
         unstated_colour: &[],
+        unmarked_field_order: None,
         tags: &SourceTags::NONE,
     };
 
@@ -1417,5 +1422,60 @@ fn hardware_encoders_refuse_a_job_without_a_pixel_format() {
     for profile in [nvenc, vaapi] {
         let error = video_filter_args(&profile, video_source(1920, 1080, &[]), false).unwrap_err();
         assert!(error.to_string().contains("plan the file again"), "{error}");
+    }
+}
+
+const BWDIF: &str = "bwdif=mode=send_frame:parity=auto:deint=interlaced";
+
+/// The scaler would mix the two fields of an interlaced frame, and a GPU upload would hide the
+/// frame from the filter.
+#[test]
+fn every_encoder_deinterlaces_before_scaling_and_upload() {
+    let software = voom_core::VideoDecodeMode::default();
+    let scale = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,\
+                 scale=trunc(iw/2)*2:trunc(ih/2)*2";
+    let capped = |mut profile: TranscodeVideoProfile| {
+        profile.max_width = Some(1280);
+        profile.max_height = Some(720);
+        profile
+    };
+    for (mut profile, expected) in [
+        (profile_x265(), BWDIF.to_owned()),
+        (capped(profile_x265()), format!("{BWDIF},{scale}")),
+        (
+            capped(profile_nvenc(voom_core::VideoDecodeMode::nvidia())),
+            format!("setparams=colorspace=unknown,{BWDIF},{scale},format=nv12"),
+        ),
+        (
+            profile_vaapi(software, Some("nv12"), None),
+            format!("{BWDIF},format=nv12,hwupload"),
+        ),
+        (
+            profile_videotoolbox(
+                "hevc_videotoolbox",
+                "hevc",
+                "main",
+                None,
+                "yuv420p",
+                software,
+            ),
+            format!("{BWDIF},format=nv12"),
+        ),
+    ] {
+        profile.deinterlace = voom_core::DeinterlaceMode::Auto;
+        let mut source = video_source(1920, 1080, &[]);
+        source.unstated_colour = &["colorspace"];
+        let args = video_filter_args(&profile, source, false).unwrap();
+        assert_eq!(args[1], OsString::from(&expected), "{}", profile.name);
+
+        source.unmarked_field_order = Some("bff");
+        let args = video_filter_args(&profile, source, false).unwrap();
+        let expected = expected.replace(BWDIF, &format!("setfield=bff,{BWDIF}"));
+        assert_eq!(args[1], OsString::from(expected), "{}", profile.name);
+
+        profile.deinterlace = voom_core::DeinterlaceMode::Off;
+        let args = video_filter_args(&profile, source, false).unwrap();
+        let filters = args.get(1).map(|arg| arg.to_string_lossy().into_owned());
+        assert!(!filters.unwrap_or_default().contains("setfield"));
     }
 }

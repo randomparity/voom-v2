@@ -14,7 +14,7 @@ mod webvtt;
 #[cfg(test)]
 mod ffmpeg_test_support;
 
-pub use args::{container_args, scale_args, video_codec_args};
+pub use args::{container_args, cpu_filter_args, video_codec_args};
 pub use audio::{run_ffmpeg_extract_audio, run_ffmpeg_transcode_audio};
 pub(crate) use audio_args::{audio_encoder, pcm_precision};
 pub use cover_art::CoverArt;
@@ -93,6 +93,7 @@ pub struct FfmpegConfig {
     available_audio_encoders: BTreeSet<String>,
     pcm_wavex: bool,
     audio_duration: bool,
+    deinterlace_filter: bool,
     pub(crate) ffprobe_version: Option<String>,
     pub(crate) tool_runs: ToolRunRecorder,
 }
@@ -119,6 +120,7 @@ impl FfmpegConfig {
             accelerator: None,
             pcm_wavex: false,
             audio_duration: false,
+            deinterlace_filter: false,
             ffprobe_version: None,
             tool_runs: ToolRunRecorder::default(),
             available_audio_encoders: ALL_AUDIO_ENCODERS
@@ -195,6 +197,19 @@ impl FfmpegConfig {
     #[must_use]
     pub const fn has_audio_duration(&self) -> bool {
         self.audio_duration
+    }
+
+    /// Records whether the build has the deinterlacing filter.
+    #[must_use]
+    pub const fn with_deinterlace_filter(mut self, available: bool) -> Self {
+        self.deinterlace_filter = available;
+        self
+    }
+
+    /// Whether this build can deinterlace.
+    #[must_use]
+    pub const fn has_deinterlace_filter(&self) -> bool {
+        self.deinterlace_filter
     }
 
     /// Binds this worker configuration to one accelerator descriptor.
@@ -304,6 +319,8 @@ pub struct InputProbe {
     pub statistics_tags: Vec<String>,
     /// Colour properties the video stream does not state, by their `setparams` option name.
     pub unstated_colour: Vec<&'static str>,
+    /// `setfield` mode of an interlaced source whose codec does not mark its frames.
+    pub unmarked_field_order: Option<&'static str>,
     pub tags: SourceTags,
 }
 
@@ -319,6 +336,7 @@ pub struct VideoTranscodeInput<'a> {
     pub attachment_count: usize,
     pub statistics_tags: &'a [String],
     pub unstated_colour: &'a [&'static str],
+    pub unmarked_field_order: Option<&'static str>,
     pub tags: &'a SourceTags,
 }
 

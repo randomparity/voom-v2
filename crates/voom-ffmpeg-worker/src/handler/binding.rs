@@ -5,7 +5,7 @@ use voom_worker_protocol::{TranscodeVideoRequest, VideoHardwareAssignment, vaapi
 use super::copy_checks::codec_tokens_match;
 use super::{TranscodeVideoError, config_invalid};
 
-/// Rejects a transcode request whose profile names a video encoder this ffmpeg
+/// Rejects a transcode request whose profile needs a video encoder or filter this ffmpeg
 /// build does not advertise, before any ffmpeg process is launched. A
 /// `copy_video` request emits `-c:v copy` and uses no encoder, so it is exempt.
 pub(super) fn validate_encoder_available(
@@ -14,6 +14,14 @@ pub(super) fn validate_encoder_available(
 ) -> Result<(), TranscodeVideoError> {
     if request.copy_video {
         return Ok(());
+    }
+    if !request.profile.deinterlace.is_off() && !config.has_deinterlace_filter() {
+        return Err(config_invalid(
+            "transcode_video",
+            "this ffmpeg build has no `bwdif` filter, so it cannot deinterlace; use a worker \
+             with an FFmpeg build that has it"
+                .to_owned(),
+        ));
     }
     let encoder = &request.profile.encoder;
     if config.has_video_encoder(encoder) {

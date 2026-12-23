@@ -77,6 +77,7 @@ fn inline_to_worker_profile(s: &VideoProfileSettings) -> Result<TranscodeVideoPr
         max_height: s.max_height,
         copy_compatible: s.copy_compatible.unwrap_or(false),
         decode: s.decode,
+        deinterlace: s.deinterlace,
     })
 }
 

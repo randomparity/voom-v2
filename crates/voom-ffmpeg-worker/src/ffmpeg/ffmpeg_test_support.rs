@@ -39,6 +39,7 @@ pub(super) fn profile_x265_main10() -> TranscodeVideoProfile {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -60,6 +61,7 @@ pub(super) fn profile_svtav1() -> TranscodeVideoProfile {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -81,6 +83,7 @@ pub(super) fn profile_libaom() -> TranscodeVideoProfile {
         max_height: None,
         copy_compatible: false,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -102,6 +105,7 @@ pub(super) fn profile_1080p() -> TranscodeVideoProfile {
         max_height: Some(1080),
         copy_compatible: true,
         decode: voom_core::VideoDecodeMode::default(),
+        deinterlace: voom_core::DeinterlaceMode::Off,
     }
 }
 
@@ -242,6 +246,7 @@ pub(super) fn profile_vaapi(
         max_width: None,
         max_height: None,
         decode,
+        deinterlace: voom_core::DeinterlaceMode::Off,
         copy_compatible: false,
     }
 }
