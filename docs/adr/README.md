@@ -140,3 +140,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0158](0158-vaapi-ten-bit-encode-proof.md) | VAAPI 10-bit encode is probe-proven and recorded additively | Accepted |
 | [0159](0159-owner-node-hardware-assignment.md) | Assign accelerators when an owner node acquires a transcode | Accepted |
 | [0160](0160-worker-configuration-failure-class.md) | Report worker configuration errors under their own failure class | Accepted |
+| [0161](0161-local-paths-in-failure-reasons.md) | Failure reasons may contain local paths | Accepted |
