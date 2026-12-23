@@ -6161,3 +6161,37 @@ async fn undecodable_ticket_failed_outside_the_run_reports_its_recorded_reason()
         "{error}"
     );
 }
+
+/// A joined success is final, so settlement must not expand its children again (#1174).
+#[tokio::test]
+async fn joined_success_is_left_out_of_settlement() {
+    let (fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+    let executor = fixture.executor_with_options(WorkflowExecutorOptions::for_tests());
+    let invocation = RunInvocation {
+        job_id,
+        workflow_id: "joined-success",
+        plan: &fixture.plan,
+        failure_mode: super::RunFailureMode::ContinueIndependent,
+    };
+    let identity = DispatchIdentity {
+        ticket_id,
+        worker_id: WorkerId(1),
+        lease_id: LeaseId(1),
+        operation: OperationKind::TranscodeVideo,
+    };
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.reservations.insert(identity.worker_id, 1);
+    let handle = state.active.spawn(async move {
+        DispatchOutcome {
+            ticket_id: identity.ticket_id,
+            worker_id: identity.worker_id,
+            operation: identity.operation,
+            terminal: DispatchTerminal::Success,
+        }
+    });
+    state.active_identities.insert(handle.id(), identity);
+
+    state.wait_for_one(&executor, &invocation).await;
+
+    assert!(state.node_local_settled.contains(&ticket_id));
+}
