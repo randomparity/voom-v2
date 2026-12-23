@@ -90,8 +90,9 @@ A new table, `tool_runs`, holds one row for each FFmpeg, FFprobe or mkvmerge pro
   them when the connection returns. If the agent also stops before then, those reports are lost. The
   job has then not completed either, so no changed file lacks its command.
 - **No record, no change.** The control plane refuses the completion of a job whose output was
-  made by FFmpeg or mkvmerge until it holds the record of the run that made it. This is checked before the file is staged
-  for commit. It adds no new dependency: completing a job needs the same connection.
+  made by FFmpeg or mkvmerge until it holds the record of the run that made it. This is checked
+  before the file is staged for commit. It adds no new dependency: completing a job needs the
+  same connection.
 - **Reused results.** A job may reuse audio that an earlier job made (ADR 0109). It then points
   to the earlier run's record. A result from before the upgrade has none; it is accepted and
   shown as "not recorded".
@@ -165,7 +166,7 @@ host names.
 | HDR type: `none`, `hdr10`, `hlg`, `dolby_vision` | colour transfer and stream data | `video.hdr == "hdr10"` |
 | Interlaced | field order | `video.interlaced == true` |
 | Frame rate | average frame rate | `video.frame_rate > 30` |
-| Bitrate of the video stream | stream value, or Matroska statistics tag if plausible | `video.stream_bitrate > 8000000` |
+| Bitrate of the video stream | stream value, or Matroska statistics tag if plausible, or measured | `video.stream_bitrate > 8000000` |
 | Bits per pixel | calculated from the above | `video.bits_per_pixel < 0.05` |
 
 - `video.bitrate` keeps its present meaning, the bitrate of the whole file. ADR 0044 forbids
@@ -207,7 +208,7 @@ would lose its original audio. The documentation will show only the safe form.
 
 Today VOOM recognises commentary only by the file's commentary flag. This piece adds the title: a
 track whose title contains "commentary", in any case, counts as commentary. A track with neither
-still counts as normal audio.
+still counts as normal audio. This also applies to existing policies that use `commentary`.
 
 The filter runs to the end of the condition. Combining it with other conditions is rejected at
 upload; nested `when` blocks do that. ADR 0036 forbids filters here today, so a new ADR
@@ -296,7 +297,7 @@ As today, changing encoder settings does not convert files again that already me
 
 - **Who runs it:** one operator with one control plane and one or more own nodes.
 - **What must not break:** originals are never changed; no output is committed without its
-  record; existing policies keep their meaning; secrets never enter a record.
+  record; existing policies keep their meaning, with the exceptions in Success item 8; secrets never enter a record.
 - **Accepted:** the history grows until deleted; wrong marks in a file lead to wrong decisions,
   which the history then shows; the tag can be removed by other programs, and the database
   remains the main record.
@@ -313,8 +314,8 @@ As today, changing encoder settings does not convert files again that already me
 5. A real interlaced file comes out progressive, with the same duration and number of frames.
 6. A file with no preferred-language track keeps all its audio and is still converted.
 7. A misspelled or invalid encoder option never leads to a converted file.
-8. An existing policy makes the same decisions as before, except for the defects listed above and
-   the HDR rule.
+8. An existing policy makes the same decisions as before, except for the defects listed above,
+   the HDR rule and commentary recognised by title.
 9. An MP4 with cover art and a comment keeps both after conversion.
 
 Each piece is tested with real FFmpeg and with a real control plane, agent and workers. After
