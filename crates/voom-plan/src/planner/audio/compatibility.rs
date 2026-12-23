@@ -1,3 +1,5 @@
+use crate::planner::remux::title_says_commentary;
+
 use super::payload::CompatibilityStreamIdentity;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,6 +117,9 @@ fn channels(stream: &Value) -> Result<u32, AudioCompatibilityError> {
 }
 
 fn commentary(stream: &Value) -> Result<bool, AudioCompatibilityError> {
+    if title_says_commentary(stream.get("title")) {
+        return Ok(true);
+    }
     stream
         .pointer("/disposition/commentary")
         .or_else(|| stream.pointer("/disposition/comment"))

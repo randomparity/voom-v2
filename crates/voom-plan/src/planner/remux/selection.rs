@@ -124,13 +124,28 @@ pub fn stream_facts(
             mime_type,
             filename,
             attached_picture,
-            commentary: disposition_fact(stream.get("disposition"), "commentary"),
+            commentary: match disposition_fact(stream.get("disposition"), "commentary") {
+                SnapshotFact::Value(false) | SnapshotFact::Missing
+                    if title_says_commentary(stream.get("title")) =>
+                {
+                    SnapshotFact::Value(true)
+                }
+                fact => fact,
+            },
             is_default: disposition_fact(stream.get("disposition"), "default"),
             is_forced: disposition_fact(stream.get("disposition"), "forced"),
         });
     }
 
     Ok(facts)
+}
+
+/// Many files name a commentary track only in its title and leave the flag unset (ADR 0166).
+#[must_use]
+pub fn title_says_commentary(title: Option<&Value>) -> bool {
+    title
+        .and_then(Value::as_str)
+        .is_some_and(|title| title.to_lowercase().contains("commentary"))
 }
 
 /// Normalized cover classification shared by remux and primary-video projection (ADR 0125).

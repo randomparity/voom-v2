@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+> **Superseded by [0166](0166-filtered-exists-and-titled-commentary.md)**
+> (2026-12-23), only for the rule that `exists` has no filter.
+
 ## Context
 
 The published policy grammar includes:

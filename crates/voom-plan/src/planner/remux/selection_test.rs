@@ -597,3 +597,37 @@ fn snapshot_with_streams(streams: &serde_json::Value) -> MediaSnapshotInput {
         existing_media_snapshot_id: None,
     }
 }
+
+#[test]
+fn a_title_that_says_commentary_counts_as_commentary() {
+    let stream = |title: &serde_json::Value, disposition: &serde_json::Value| json!({"id": "a", "index": 1, "kind": "audio", "title": title, "disposition": disposition});
+    let commentary = |title, disposition| {
+        stream_facts(&snapshot_with_streams(&json!([stream(
+            &title,
+            &disposition
+        )])))
+        .unwrap()[0]
+            .commentary
+            .clone()
+    };
+    let unset = json!({"commentary": false});
+    for title in ["Commentary", "Director's COMMENTARY (Stereo)"] {
+        assert_eq!(
+            commentary(json!(title), unset.clone()),
+            SnapshotFact::Value(true)
+        );
+        assert_eq!(
+            commentary(json!(title), json!({})),
+            SnapshotFact::Value(true)
+        );
+    }
+    assert_eq!(
+        commentary(json!("Comments"), unset.clone()),
+        SnapshotFact::Value(false)
+    );
+    assert_eq!(commentary(json!(null), unset), SnapshotFact::Value(false));
+    assert_eq!(
+        commentary(json!("Comments"), json!({})),
+        SnapshotFact::Missing
+    );
+}

@@ -735,6 +735,7 @@ The V1 condition and track-filter vocabulary is intentionally finite:
   | video.hdr == "none"|"hdr10"|"hlg"|"dolby_vision"
   | video.hdr
   | exists audio|subtitle
+  | exists audio|subtitle where <track-filter>
   | count audio|subtitle <op> <number>
   | not <condition>
   | <condition> and <condition>
@@ -770,6 +771,26 @@ known to have that property, and any other fact when it is known. For a file sca
 `video.hdr` is therefore false even if the file is HDR; `video.hdr != "none"` blocks it. Files scanned
 before these facts existed need one rescan, except for the bit depth and frame rate, which earlier
 scans already recorded. See [ADR 0164](../adr/0164-video-stream-facts.md).
+
+In `exists ... where`, the filter runs to the end of the condition, so it cannot be combined with
+other conditions. Use nested `when` blocks for that. A file is blocked if no track matches but a fact
+needed to answer the filter is missing for one of them.
+
+This removes other languages only from files that have English audio. Files without it keep all
+their audio:
+
+```text
+when exists audio where language in ["eng"] and not commentary {
+  keep audio where language in ["eng"]
+}
+```
+
+`not commentary` keeps the original audio of a foreign film whose only English track is a
+commentary. Audio without a language counts as `und` and is removed when English exists; use
+`["eng", "und"]` in the `keep` line to retain it.
+
+A track is a commentary if the file marks it as one or its title contains "commentary", in any case.
+See [ADR 0166](../adr/0166-filtered-exists-and-titled-commentary.md).
 
 #### Quoted track-filter strings
 

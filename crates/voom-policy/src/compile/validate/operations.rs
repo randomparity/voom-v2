@@ -1058,7 +1058,11 @@ impl Validator<'_> {
         self.validate_filter_languages(statement, &filter);
     }
 
-    fn validate_filter_languages(&mut self, statement: &StatementAst, filter: &TrackFilter) {
+    pub(super) fn validate_filter_languages(
+        &mut self,
+        statement: &StatementAst,
+        filter: &TrackFilter,
+    ) {
         match filter {
             TrackFilter::LanguageIn(crate::compiled::LanguageInTrackFilter { values }) => {
                 for value in values {

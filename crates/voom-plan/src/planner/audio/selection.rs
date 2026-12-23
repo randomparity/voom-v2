@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 use voom_policy::{ComparisonOp, MediaSnapshotInput, TrackFilter};
 
+use crate::planner::remux::title_says_commentary;
+
 use super::payload::{
     ExtractAudioOutputDescriptor, SynthesizeAudioCompanionDescriptor, extract_output_id,
     synthesis_companion_id,
@@ -102,7 +104,11 @@ pub fn stream_facts(
                 .and_then(Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok()),
             default: disposition.default,
-            commentary: disposition.commentary,
+            commentary: if title_says_commentary(stream.get("title")) {
+                Some(true)
+            } else {
+                disposition.commentary
+            },
             disposition,
         });
     }

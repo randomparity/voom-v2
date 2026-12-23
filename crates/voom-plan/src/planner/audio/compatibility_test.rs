@@ -208,3 +208,15 @@ fn compatibility_reuses_only_resolved_identity() {
         Some("existing")
     );
 }
+
+#[test]
+fn a_titled_commentary_track_is_not_a_compatibility_source() {
+    let mut titled = audio("titled", 1, Some("eng"));
+    titled["title"] = json!("Director's Commentary");
+    assert_eq!(
+        resolve_audio_compatibility(&snapshot(vec![titled, audio("main", 2, Some("eng"))]))
+            .unwrap()
+            .source_snapshot_stream_id,
+        "main"
+    );
+}

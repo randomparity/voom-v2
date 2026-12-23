@@ -860,6 +860,11 @@ fn accepts_published_stream_condition_source_forms() {
     for condition in [
         "exists audio",
         "exists subtitle",
+        "exists audio where commentary",
+        "exists audio where language in [\"eng\"] and not commentary",
+        "exists subtitle where forced or language == \"eng\"",
+        "exists audio where title contains \"5.1 and more\"",
+        "not exists audio where language in [\"eng\"]",
         "count audio == 0",
         "count audio != 1",
         "count audio < 2",
@@ -880,7 +885,12 @@ fn accepts_published_stream_condition_source_forms() {
 #[test]
 fn rejects_unpublished_stream_condition_source_forms() {
     for condition in [
-        "exists audio where commentary",
+        "exists audio where",
+        "exists audio where unknown",
+        "exists audio commentary",
+        "exists audio extra where commentary",
+        "exists video where default",
+        "count audio where commentary == 1",
         "exists video",
         "exists attachment",
         "exists subtitles",
@@ -997,4 +1007,42 @@ fn canonical_integer_pcm_archival_and_explicit_downmix_compile() {
             assert!(compile_policy(&source).is_ok(), "{source}");
         }
     }
+}
+
+#[test]
+fn rejects_combining_a_filtered_exists_with_other_conditions() {
+    for condition in [
+        "exists audio where commentary and video.width > 1920",
+        "exists audio where commentary or exists subtitle",
+        "video.width > 1920 and exists audio where commentary",
+        "video.interlaced and exists audio where commentary",
+        "exists audio and exists audio where commentary",
+        "(exists audio where commentary) and video.width > 1920",
+        "video.width > 1920 or (exists audio where commentary)",
+        "exists audio\twhere language in [\"eng\"] and exists subtitle where forced",
+        "exists audio,where commentary or exists subtitle where default",
+    ] {
+        for source in [
+            format!("policy \"p\" {{ phase a {{ when {condition} {{ container mkv }} }} }}"),
+            format!("policy \"p\" {{ phase a {{ skip when {condition} container mkv }} }}"),
+        ] {
+            let error = compile_policy(&source).unwrap_err();
+            assert!(
+                error
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("nest `when` blocks")),
+                "{source}: {:?}",
+                error.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn a_filtered_exists_checks_its_language_codes() {
+    assert!(
+        codes("policy \"p\" { phase a { when exists audio where language in [\"english\"] { container mkv } } }")
+            .contains(&"invalid_language_code".to_owned())
+    );
 }

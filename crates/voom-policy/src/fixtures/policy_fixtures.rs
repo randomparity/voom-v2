@@ -76,13 +76,13 @@ const VALID_POLICY_FIXTURES: &[PolicyFixture] = &[
         source_path: "fixtures/policies/filter-addressed-tracks.voom",
         expected_json_path: "fixtures/compiled/filter-addressed-tracks.json",
     },
+    PolicyFixture {
+        source_path: "fixtures/policies/production-normalize-reduced.voom",
+        expected_json_path: "fixtures/compiled/production-normalize-reduced.json",
+    },
 ];
 
 const INVALID_POLICY_FIXTURES: &[PolicyFixture] = &[
-    PolicyFixture {
-        source_path: "fixtures/policies/production-normalize-reduced.voom",
-        expected_json_path: "fixtures/diagnostics/production-normalize-reduced.json",
-    },
     PolicyFixture {
         source_path: "fixtures/policies/invalid-deferred-transcode.voom",
         expected_json_path: "fixtures/diagnostics/invalid-deferred-transcode.json",

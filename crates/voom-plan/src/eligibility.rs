@@ -321,7 +321,7 @@ fn unpublished_diagnostic(
 ) -> Option<PlanningDiagnostic> {
     let detail = match condition {
         CompiledCondition::Exists(CompiledExistsCondition { target, filter }) => {
-            if is_published_target(*target) && filter.is_none() {
+            if is_published_target(*target) {
                 return None;
             }
             format!(

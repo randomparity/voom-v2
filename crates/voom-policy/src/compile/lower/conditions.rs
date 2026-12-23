@@ -1,6 +1,7 @@
 use crate::text::{comparison_rhs, is_decimal, split_bool_expression, strip_outer_group, words};
 
 use super::super::compiled::{ComparisonOp, CompiledCondition, CompiledValue, TrackTarget};
+use super::super::track_filter::parse_optional_filter;
 
 pub(super) fn condition_from_text(text: &str) -> CompiledCondition {
     let text = strip_outer_group(text.trim());
@@ -20,10 +21,12 @@ pub(super) fn condition_from_text(text: &str) -> CompiledCondition {
             inner: Box::new(condition_from_text(text.trim_start_matches("not").trim())),
         });
     }
-    if tokens.first() == Some(&"exists") {
+    if tokens.first() == Some(&"exists")
+        && let Ok(filter) = parse_optional_filter(text)
+    {
         return CompiledCondition::Exists(crate::compiled::CompiledExistsCondition {
             target: track_target(tokens.get(1).copied()).unwrap_or(TrackTarget::Audio),
-            filter: None,
+            filter,
         });
     }
     if tokens.first() == Some(&"count") {
