@@ -304,8 +304,21 @@ impl RunLoopState {
         self.active.len() < max_in_flight
     }
 
+    /// Keep the first fatal error: it is normally the cause of the ones after it.
     fn record_fatal_error(&mut self, source: VoomError) {
-        self.fatal_error = Some(source);
+        let first = self.first_fatal_error(source);
+        self.fatal_error = Some(first);
+    }
+
+    /// Take the fatal error already recorded, or `source` when there is none.
+    fn first_fatal_error(&mut self, source: VoomError) -> VoomError {
+        match self.take_fatal_error() {
+            Some(first) => {
+                log_unreported_failure(&first, &source);
+                first
+            }
+            None => source,
+        }
     }
 
     fn record_ticket_failure(&mut self, mode: RunFailureMode, source: VoomError) {
@@ -400,6 +413,7 @@ impl RunLoopState {
         source: VoomError,
         started: Instant,
     ) -> WorkflowRunError {
+        let source = self.first_fatal_error(source);
         let transition_error = control
             .fail_job(job_id, source.to_string(), control.clock().now())
             .await
@@ -454,7 +468,14 @@ impl RunLoopState {
             ..*invocation
         };
         self.drain_active(executor, &drain_invocation).await;
-        let source = self.take_fatal_error().unwrap_or(source);
+        // A failure of the drain itself outranks the ticket failure that started it.
+        let source = match self.take_fatal_error() {
+            Some(drain_error) => {
+                log_unreported_failure(&drain_error, &source);
+                drain_error
+            }
+            None => source,
+        };
         self.fail_job(&executor.control_plane, invocation.job_id, source, started)
             .await
     }
@@ -540,6 +561,11 @@ impl RunLoopState {
             )
             .await;
     }
+}
+
+/// A run reports one error; the others stay visible in the log.
+fn log_unreported_failure(reported: &VoomError, unreported: &VoomError) {
+    tracing::warn!(%reported, %unreported, "workflow failure not reported by the run");
 }
 
 fn joined_task_id(joined: &Result<(Id, DispatchOutcome), tokio::task::JoinError>) -> Id {

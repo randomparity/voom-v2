@@ -5744,3 +5744,62 @@ async fn owner_node_ten_bit_vaapi_transcode_needs_a_device_that_proved_ten_bit()
         }
     }
 }
+
+/// The operator needs the cause, and the durable record must name the same one.
+#[tokio::test]
+async fn aborted_job_reports_and_records_its_first_failure() {
+    let (mut fixture, job_id, _) = owner_transcode_fixture("libx265").await;
+    let workflow_id = format!("workflow-{}-several", job_id.0);
+    for (reason, class) in [
+        ("first cause", FailureClass::MalformedMedia),
+        ("later cause", FailureClass::ArtifactUnavailable),
+    ] {
+        let ticket = fixture
+            .seed_node_local_ready_ticket(job_id, &workflow_id, 0)
+            .await;
+        fail_owner_ticket(&mut fixture, ticket, reason, class).await;
+    }
+
+    let error = run_invocation(
+        &fixture,
+        WorkflowExecutorOptions::for_tests(),
+        job_id,
+        "several",
+        independent_hash_plan(0),
+        super::RunFailureMode::AbortJob,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.source.error_code(), ErrorCode::MalformedMedia);
+    assert!(error.source.to_string().contains("first cause"));
+    assert!(error.job_failed);
+    let recorded: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'job.failed'",
+    )
+    .fetch_one(fixture.cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(recorded, error.source.to_string());
+}
+
+/// A failure already recorded outranks one met while the job is being failed.
+#[tokio::test]
+async fn failing_a_job_keeps_a_failure_recorded_earlier() {
+    let fixture = ExecutorFixture::without_workers(0).await;
+    let job_id = fixture.open_workflow_job().await;
+    let mut state = RunLoopState::new(job_id, Duration::ZERO);
+    state.record_fatal_error(VoomError::WorkerCrash("first cause".to_owned()));
+
+    let error = state
+        .fail_job(
+            &fixture.cp,
+            job_id,
+            VoomError::Internal("later cause".to_owned()),
+            Instant::now(),
+        )
+        .await;
+
+    assert_eq!(error.source.error_code(), ErrorCode::WorkerCrash);
+    assert!(error.job_failed);
+}
