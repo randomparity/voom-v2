@@ -86,10 +86,11 @@ A new table, `tool_runs`, holds one row for each FFmpeg, FFprobe or mkvmerge pro
   machine loses power during an encode, the command is already stored and shows "no result
   received".
 - **If the connection is down,** the agent keeps the reports in memory and sends them before it
-  reports the job as complete. If the agent also stops before then, those reports are lost. The
+  reports the job as complete or failed. If the job is cancelled or its lease is lost, it sends
+  them when the connection returns. If the agent also stops before then, those reports are lost. The
   job has then not completed either, so no changed file lacks its command.
-- **No record, no change.** The control plane refuses the completion of a job that made a file
-  until it holds the record of the run that made it. This is checked before the file is staged
+- **No record, no change.** The control plane refuses the completion of a job whose output was
+  made by FFmpeg or mkvmerge until it holds the record of the run that made it. This is checked before the file is staged
   for commit. It adds no new dependency: completing a job needs the same connection.
 - **Reused results.** A job may reuse audio that an earlier job made (ADR 0109). It then points
   to the earlier run's record. A result from before the upgrade has none; it is accepted and
@@ -99,8 +100,9 @@ A new table, `tool_runs`, holds one row for each FFmpeg, FFprobe or mkvmerge pro
 - Recording a command must not change it: the worker builds one argument list, runs it, and
   reports that same list.
 
-FFprobe runs during a scan are included. So are the test encodes a worker makes at startup: it
-keeps them until it is connected, then reports them. They belong to the worker, not to a file.
+FFprobe runs during a scan are included. So are the test encodes a worker makes at startup. The
+worker hands them to the node agent when it is ready, and also before it exits because a test
+failed. They belong to the worker, not to a file.
 
 **Paths.** Commands contain full local paths. ADR 0161 allows those in records only the operator
 can read; a new ADR extends that to successful runs. No network route returns them.
@@ -150,7 +152,8 @@ host names.
 - The tag is written during the conversion, because the file is hashed right after it.
 - MP4 has no free-form entries. FFmpeg's flag for them deletes cover art without an error
   (tested), so all four values go into the standard `grouping` field. Cover art and an existing
-  comment stay (tested). An existing `grouping` value is kept in front of them.
+  comment stay (tested). Other text in `grouping` is kept; entries from an earlier
+  VOOM conversion are replaced.
 - mkvmerge currently drops them as well, so the remux step must write them again.
 - A later step replaces `VOOM_RECORD`. `VOOM_ENCODER` stays until the video is encoded again.
 
@@ -170,12 +173,17 @@ host names.
 - Policies gain decimal numbers, which bits per pixel needs. They are compared exactly.
 - **Old statistics tags.** Today a converted file keeps the source's bitrate tag, which is then
   wrong (tested). VOOM will remove these tags from each stream it encodes. For files converted
-  earlier, a tag is ignored if the streams' bitrates add up to more than the whole file's.
+  earlier, a tag is used only if every stream states a bitrate and they add up to no more than
+  the whole file's. The rule covers tag names with a language suffix, such as `BPS-eng`.
+- **Measured when missing.** Without a usable value, VOOM adds up the packet sizes of the video
+  stream. That needs no decoding, but reads the file once more during a scan.
 - `when video.hdr { ... }` tests for presence and stays false for SDR files, as today.
 - HDR10+ is reported as `hdr10`; telling them apart needs decoding.
 - "Interlaced" and the frame rate are what the file states. For film on DVD they can be wrong, as
   the two film files in section 6 show.
-- A fact the file does not state stays unknown. It is never guessed.
+- A bit depth or frame rate the file does not state stays unknown. It is never guessed.
+- HDR and interlacing are signals: if a current scan finds none, the values are `none` and
+  `false`. They are unknown only for files scanned before this change.
 
 **One rescan is needed.** Files scanned earlier do not have the new facts (ADR 0131). A rule that
 uses a missing fact blocks that file, as today, and the reason will now name the fact and say to
@@ -195,8 +203,11 @@ A file with an English track keeps only its English audio, commentary included. 
 one keeps all its audio, and the rest of the policy still applies. No new operation is needed.
 
 `not commentary` matters: without it, a foreign film whose only English track is a commentary
-would lose its original audio. A commentary track is recognised by its flag or title, so one with
-neither still counts as normal audio. The documentation will show only the safe form.
+would lose its original audio. The documentation will show only the safe form.
+
+Today VOOM recognises commentary only by the file's commentary flag. This piece adds the title: a
+track whose title contains "commentary", in any case, counts as commentary. A track with neither
+still counts as normal audio.
 
 The filter runs to the end of the condition. Combining it with other conditions is rejected at
 upload; nested `when` blocks do that. ADR 0036 forbids filters here today, so a new ADR
@@ -214,7 +225,8 @@ New video setting `deinterlace: auto | off`. If it is absent, nothing changes fr
 - An interlaced file does not count as done, even if its codec already matches.
 - After the encode, the output must be marked progressive, or the step fails. This catches a
   missing filter, not a poor result, so acceptance tests also measure the picture itself.
-- Only 4:2:0 sources are accepted. A 4:2:2 test clip still measured as interlaced after the
+- Files scanned before this change are blocked with "rescan this file".
+- A file marked interlaced must be 4:2:0. A 4:2:2 test clip still measured as interlaced after the
   filter; such files are blocked with a reason until that is understood.
 - The filter runs on the CPU. With VAAPI or VideoToolbox hardware decoding, `auto` is rejected
   when the policy is uploaded, with the advice to use `decode: software`. NVIDIA decoding works
