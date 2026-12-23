@@ -493,8 +493,7 @@ async fn zero_phase_run_preserves_seed_file_phases_without_repromotion() {
     let context = voom_plan::PlanningContext::default();
     let base_draft = file_draft("zero-phase-promotion", &[]);
     let options = ComplianceExecutionOptions {
-        transcode_staging_root: staging_root,
-        transcode_target_dir: out_dir,
+        output_dir: Some(out_dir),
         ..ComplianceExecutionOptions::default()
     };
     let runner = cp.clone();
