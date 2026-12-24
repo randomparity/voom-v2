@@ -110,14 +110,14 @@ fn lines(log: &str) -> impl Iterator<Item = &str> {
     log.split(['\n', '\r'])
 }
 
-/// Whether the encoder or the part of `FFmpeg` that drives it names a fault in the arguments.
+/// Whether the encoder names a parameter that it does not take. `FFmpeg` itself reports `Invalid
+/// argument` for every encoder that does not start, also when the GPU is gone.
 fn refused(log: &[u8]) -> bool {
     let log = String::from_utf8_lossy(log);
     lines(&log).any(|line| {
-        line.starts_with("x265 [error]")
-            || line.starts_with("Svt[error]")
+        (line.starts_with("x265 [error]") && !line.contains("alloc"))
+            || line.contains("Error setting encoder parameters: bad parameter")
             || line.contains("Error setting option")
-            || line.contains("Invalid argument")
             || line.contains(": Invalid parameter")
             || line.contains("InitializeEncoder failed: invalid param")
     })

@@ -31,8 +31,9 @@ line in their log. Others change nothing and write nothing. Some options read or
 3. Everything else is refused when the policy is uploaded or the profile is stored:
    - a name that is not on the list. The message names the profile setting that already controls it,
      or says that it reads or writes files, or lists the names on offer;
-   - a value outside the tested ones. Numbers have digits, an optional minus sign and an optional
-     fraction only. No value can hold `:` or `=`, which separate options in the argument;
+   - a value outside the tested ones. Numbers are plain decimal ones, without a leading zero,
+     which x265 and SVT-AV1 read as octal. No value can hold `:` or `=`, which separate options in
+     the argument;
    - an option that needs another one, such as `variance-octile` without `enable-variance-boost`;
    - an option that did nothing in those encodes with the preset, tune or named settings of the
      profile;
@@ -45,7 +46,8 @@ line in their log. Others change nothing and write nothing. Some options read or
    changed or dropped something. A known warning counts only when the profile sets the option it is
    about. An unknown one of that kind always counts. The job then fails for good with the line of the
    encoder, and the output is discarded.
-6. A test encode that fails for another reason, such as a busy GPU, is retried like any failed encode.
+6. A test encode that fails is permanent only when the encoder names a parameter that it does not take.
+   Any other failure, such as a missing or busy GPU, is retried like any failed encode.
 7. Options are part of the ID of an inline profile. A profile without options keeps its ID and its
    command.
 

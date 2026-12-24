@@ -64,19 +64,19 @@ impl Values {
     }
 }
 
-/// Digits with an optional minus sign. `parse` alone would also take `+1`.
+/// A whole number in its usual form. x265 and SVT-AV1 read a leading zero as octal: `0100` is 64.
 fn whole(text: &str) -> Option<i32> {
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    let plain = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
-    plain.then(|| text.parse().ok()).flatten()
+    let value: i32 = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
 }
 
-/// Digits with an optional fraction. `parse` alone would also take `1e1`, `inf` and `nan`.
+/// A whole number from zero, with an optional fraction of up to six digits. `parse` alone would also
+/// take `1e1`, `inf` and `nan`.
 fn decimal(text: &str) -> Option<f64> {
     let (units, fraction) = text.split_once('.').unwrap_or((text, "0"));
-    let plain = [units, fraction]
-        .into_iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    let plain = whole(units).is_some_and(|units| units >= 0)
+        && (1..=6).contains(&fraction.len())
+        && fraction.bytes().all(|byte| byte.is_ascii_digit());
     plain.then(|| text.parse().ok()).flatten()
 }
 
