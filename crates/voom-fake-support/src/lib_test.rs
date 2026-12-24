@@ -4,7 +4,7 @@ use voom_worker_protocol::{
     TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult,
     TranscodeAudioSelection, TranscodeAudioSettings, TranscodeAudioStatus,
     TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile,
-    TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus, http::OperationBody,
+    TranscodeVideoRequest, TranscodeVideoResult, http::OperationBody,
 };
 
 #[test]
@@ -255,7 +255,9 @@ fn fake_transcoder_returns_typed_video_result_for_protocol_payload() {
     let payload = terminal_payload(&frames).clone();
     let result: TranscodeVideoResult = serde_json::from_value(payload).unwrap();
 
-    assert_eq!(result.status, TranscodeVideoStatus::Transcoded);
+    let TranscodeVideoResult::Transcoded(result) = result else {
+        unreachable!("the fake always converts");
+    };
     assert_eq!(result.provider, "fake-transcoder");
     assert_eq!(result.input_pre.size_bytes, 12_345);
     assert_eq!(result.input_post.content_hash, "blake3:input");

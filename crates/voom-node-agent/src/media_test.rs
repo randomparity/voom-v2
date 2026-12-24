@@ -612,10 +612,20 @@ async fn run(
     registry: ChildEndpointRegistry,
     payload: JsonValue,
 ) -> super::LeaseOutcome {
+    run_operation(root, worker, registry, "transcode_audio", payload).await
+}
+
+async fn run_operation(
+    root: &TempDir,
+    worker: Arc<dyn ClientHandle>,
+    registry: ChildEndpointRegistry,
+    operation: &str,
+    payload: JsonValue,
+) -> super::LeaseOutcome {
     let context = context(storage_roots(root), registry);
     let credentials = credentials();
     media_outcome(
-        &media_dispatch("transcode_audio", payload),
+        &media_dispatch(operation, payload),
         worker,
         &credentials,
         &context,
@@ -725,7 +735,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 11")
+            if reason.contains("media dispatch schema 3 does not match protocol version 12")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }
@@ -1297,4 +1307,77 @@ async fn removal_does_not_follow_a_symlinked_folder() {
     remove_worker_outputs(&dispatch, &storage_roots(&root)).await;
 
     assert!(victim.exists());
+}
+
+fn kept_original_result() -> JsonValue {
+    json!({
+        "status": "original_kept", "provider": "test-ffmpeg", "provider_version": "0",
+        "input_pre": audio_observed(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES)),
+        "input_post": audio_observed(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES)),
+        "kept": {"reason": "over_size_limit", "source_bytes": 1000, "result_bytes": 1100,
+            "max_size_percent": 100}
+    })
+}
+
+#[tokio::test]
+async fn a_kept_original_completes_without_an_output() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    ensure_output_parent(&root);
+    let mut envelope = transcode_audio_envelope(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES));
+    let worker = ScriptedMediaWorker::new(Box::new(|request| {
+        result_frame(request.lease_id, kept_original_result())
+    }));
+    let audio = run(
+        &root,
+        worker.clone(),
+        registry_with(None),
+        media_payload(&envelope),
+    )
+    .await;
+    assert!(
+        matches!(
+            audio,
+            super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, ..)
+        ),
+        "only a video step can keep its original: {audio:?}"
+    );
+
+    let fields = envelope.as_object_mut().unwrap();
+    fields.remove("selection");
+    fields.remove("settings");
+    fields.insert("operation".to_owned(), json!("transcode_video"));
+    fields.insert("output_video_codec".to_owned(), json!("hevc"));
+    fields.insert(
+        "profile".to_owned(),
+        json!(voom_worker_protocol::TranscodeVideoProfile::default_hevc()),
+    );
+    let payload = voom_control_plane::workflow::WorkflowTicketPayload::new_for_test(
+        "media-workflow",
+        "media-plan",
+        "media-node",
+        "media-branch",
+        OperationKind::TranscodeVideo,
+        json!({"ticket_id": 7, "media_dispatch": envelope}),
+    )
+    .to_ticket_payload()
+    .unwrap();
+    let outcome = run_operation(
+        &root,
+        worker,
+        registry_with(None),
+        "transcode_video",
+        payload,
+    )
+    .await;
+
+    let super::LeaseOutcome::Complete(result) = outcome else {
+        unreachable!("expected completion, got {outcome:?}")
+    };
+    assert_eq!(result["kept"]["result_bytes"], json!(1100));
+    assert_eq!(result["agent_observed"]["outputs"], json!([]));
+    assert_eq!(
+        result["agent_observed"]["input_post"]["content_hash"],
+        json!(hash_of(SOURCE_BYTES))
+    );
 }

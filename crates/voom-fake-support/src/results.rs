@@ -4,7 +4,7 @@ use voom_worker_protocol::{
     AudioDispositionFact, AudioOutputStreamFact, ExtractAudioOutputResult, ExtractAudioRequest,
     ExtractAudioResult, ExtractAudioStatus, ObservedFileFacts, OperationKind, ProtocolError,
     RemuxRequest, RemuxResult, RemuxStatus, TranscodeAudioRequest, TranscodeAudioResult,
-    TranscodeAudioStatus, TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus,
+    TranscodeAudioStatus, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
 };
 
 use crate::catalog::operation_name;
@@ -200,8 +200,7 @@ fn fake_transcode_video_result(
         &request.input.expected.content_hash,
         request.input.expected.local_file_key.clone(),
     );
-    Ok(TranscodeVideoResult {
-        status: TranscodeVideoStatus::Transcoded,
+    Ok(TranscodeVideoResult::Transcoded(TranscodedVideo {
         provider: provider.to_owned(),
         provider_version: "test".to_owned(),
         input_pre: input.clone(),
@@ -223,7 +222,7 @@ fn fake_transcode_video_result(
             .unwrap_or_else(|| "yuv420p".to_owned()),
         hardware_assignment: request.hardware_assignment.clone(),
         copied_video: request.copy_video,
-    })
+    }))
 }
 
 fn fake_transcode_audio_result(

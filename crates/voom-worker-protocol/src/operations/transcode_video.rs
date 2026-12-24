@@ -74,21 +74,66 @@ pub struct TranscodeVideoRequest {
     pub tag: Option<ConversionTag>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranscodeVideoStatus {
-    Transcoded,
-}
-
 /// Worker result schema for `transcode_video`.
 ///
 /// Like [`TranscodeVideoRequest`], this schema is lock-stepped with the
 /// control-plane build (bundled co-deployed worker, ADR-0002). The strict
 /// fields are a fail-loud in-build contract, not a durable-replay format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TranscodeVideoResult {
+    Transcoded(TranscodedVideo),
+    /// The step ended without a new file, and the original stays (ADR 0174).
+    OriginalKept(KeptOriginal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TranscodeVideoResult {
-    pub status: TranscodeVideoStatus,
+pub struct KeptOriginal {
+    pub provider: String,
+    pub provider_version: String,
+    pub input_pre: ObservedFileFacts,
+    pub input_post: ObservedFileFacts,
+    pub kept: OriginalKeptReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_assignment: Option<VideoHardwareAssignment>,
+}
+
+/// Why a video step kept the original, with the numbers it decided on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum OriginalKeptReason {
+    /// The finished file was larger than the policy allows.
+    OverSizeLimit(OverSizeLimit),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverSizeLimit {
+    pub source_bytes: u64,
+    pub result_bytes: u64,
+    pub max_size_percent: u32,
+}
+
+impl std::fmt::Display for OriginalKeptReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OverSizeLimit(OverSizeLimit {
+                source_bytes,
+                result_bytes,
+                max_size_percent,
+            }) => write!(
+                f,
+                "the new file had {result_bytes} bytes and the original {source_bytes}; the limit \
+                 is {max_size_percent} %"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscodedVideo {
     pub provider: String,
     pub provider_version: String,
     pub input_pre: ObservedFileFacts,

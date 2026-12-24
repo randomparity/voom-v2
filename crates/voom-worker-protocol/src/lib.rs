@@ -78,10 +78,11 @@ pub use operations::scan_library::{
     encode_candidate_progress,
 };
 pub use operations::transcode_video::{
-    TRANSCODE_VIDEO_CODEC, TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1,
-    TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
-    TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile,
-    TranscodeVideoRequest, TranscodeVideoResult, TranscodeVideoStatus, canonical_video_codec,
+    KeptOriginal, OriginalKeptReason, OverSizeLimit, TRANSCODE_VIDEO_CODEC,
+    TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CONTAINER,
+    TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE, TranscodeVideoExpectedFacts,
+    TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest,
+    TranscodeVideoResult, TranscodedVideo, canonical_video_codec,
     is_supported_transcode_video_codec, is_supported_transcode_video_container,
     normalize_codec_token, validate_profile_against_descriptor,
 };

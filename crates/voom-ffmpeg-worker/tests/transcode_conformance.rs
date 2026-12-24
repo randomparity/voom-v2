@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use voom_ffmpeg_worker::handler::{handle_extract_audio, handle_transcode_audio};
+use voom_ffmpeg_worker::handler::{
+    TranscodeVideoError, handle_extract_audio, handle_transcode_audio,
+};
 use voom_ffmpeg_worker::{
     DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, handle_transcode_video, preflight_from_process_env,
 };
@@ -29,12 +31,24 @@ use voom_worker_protocol::{
     OperationRequest, ProgressFrame, TranscodeAudioInput, TranscodeAudioOutput,
     TranscodeAudioRequest, TranscodeAudioResult, TranscodeAudioSelection, TranscodeAudioSettings,
     TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile,
-    TranscodeVideoRequest, WorkerCredentials,
+    TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo, WorkerCredentials,
 };
 
 // ---------------------------------------------------------------------------
 // Fixture generation
 // ---------------------------------------------------------------------------
+
+async fn convert(
+    request: &TranscodeVideoRequest,
+    config: &FfmpegConfig,
+) -> Result<TranscodedVideo, TranscodeVideoError> {
+    handle_transcode_video(request, config)
+        .await
+        .map(|result| match result {
+            TranscodeVideoResult::Transcoded(video) => video,
+            TranscodeVideoResult::OriginalKept(kept) => unreachable!("kept: {}", kept.kept),
+        })
+}
 
 /// Generates a tiny (64x64, 2 seconds, 10fps) H.264 source file at `path`,
 /// using the same ffmpeg binary the worker uses. A larger/longer source avoids
@@ -218,7 +232,7 @@ async fn libx265_hevc_mkv_transcode_succeeds_with_correct_codec_and_container() 
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("libx265 hevc mkv transcode failed");
 
@@ -359,7 +373,7 @@ async fn libsvtav1_av1_mkv_transcode_succeeds() {
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("libsvtav1 av1 mkv transcode failed");
 
@@ -415,7 +429,7 @@ async fn libaom_av1_mkv_transcode_succeeds() {
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("libaom-av1 av1 mkv transcode failed");
 
@@ -441,7 +455,7 @@ async fn hevc_mp4_output_uses_hvc1_tag() {
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("hevc mp4 transcode failed");
 
@@ -509,7 +523,7 @@ async fn av1_mp4_output_uses_av01_tag() {
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("av1 mp4 transcode failed");
 
@@ -555,7 +569,7 @@ async fn downscale_applied_when_source_exceeds_cap() {
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("downscale transcode failed");
 
@@ -610,7 +624,7 @@ async fn copy_video_path_uses_stream_copy() {
     .await;
     request.copy_video = true;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("copy_video transcode failed");
 
@@ -903,7 +917,7 @@ async fn pixel_format_constraint_is_honored_in_output() {
     )
     .await;
 
-    let result = handle_transcode_video(&request, &config)
+    let result = convert(&request, &config)
         .await
         .expect("10-bit hevc transcode failed");
 
@@ -3012,7 +3026,7 @@ async fn cover_art_transcode_preserves_generated_images() {
                     &input,
                 )
                 .await;
-                let result = handle_transcode_video(&request, &config).await.unwrap();
+                let result = convert(&request, &config).await.unwrap();
                 assert_eq!(result.output_video_codec, "hevc");
                 assert_eq!((result.output_width, result.output_height), (32, 32));
                 assert_eq!(
@@ -3064,12 +3078,7 @@ async fn cover_art_transcode_preserves_generated_images() {
                 )
                 .await;
                 request.copy_video = true;
-                assert!(
-                    handle_transcode_video(&request, &config)
-                        .await
-                        .unwrap()
-                        .copied_video
-                );
+                assert!(convert(&request, &config).await.unwrap().copied_video);
                 assert_cover_art_output(&preflight, &copied, &originals, &codecs, generic).await;
             }
         },
@@ -3774,7 +3783,7 @@ async fn encode_with_every_setting(
             let codec = caps.target_codec;
             let request = basic_request(&input, &output, dir.path(), "mkv", codec, profile.clone());
             let request = with_real_expected(request, &input).await;
-            let result = handle_transcode_video(&request, &config).await;
+            let result = convert(&request, &config).await;
             assert!(result.is_ok(), "{profile:?}: {result:?}");
             if let ("plain", Some(tune)) = (label, profile.tune) {
                 tunes.insert(tune, video_packets(&preflight, &output).0);

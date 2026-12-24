@@ -4,6 +4,7 @@ pub mod accelerator_claims;
 pub mod artifact_access_resolution;
 pub mod file_history;
 pub mod jobs;
+pub mod kept_originals;
 pub mod leases;
 pub mod node_incarnations;
 pub mod nodes;

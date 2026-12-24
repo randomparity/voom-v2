@@ -235,5 +235,8 @@ pub enum ComplianceCommand {
         /// policy sets `backup_required`.
         #[arg(long)]
         backup_root: Option<std::path::PathBuf>,
+        /// Convert videos again whose original an earlier run kept.
+        #[arg(long)]
+        retest: bool,
     },
 }

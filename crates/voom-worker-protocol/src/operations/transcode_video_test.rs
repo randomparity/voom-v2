@@ -40,8 +40,7 @@ fn transcode_video_request_serializes_stable_snake_case_shape() {
 
 #[test]
 fn transcode_video_result_status_serializes_as_transcoded() {
-    let result = TranscodeVideoResult {
-        status: TranscodeVideoStatus::Transcoded,
+    let result = TranscodeVideoResult::Transcoded(TranscodedVideo {
         provider: "ffmpeg".to_owned(),
         provider_version: "ffmpeg version 7.0".to_owned(),
         input_pre: observed_facts("blake3:input-before"),
@@ -54,7 +53,7 @@ fn transcode_video_result_status_serializes_as_transcoded() {
         output_pixel_format: "yuv420p".to_owned(),
         hardware_assignment: None,
         copied_video: false,
-    };
+    });
 
     let json = serde_json::to_value(&result).unwrap();
 
@@ -322,8 +321,42 @@ fn result_carries_observed_output_dimensions_and_copied_flag() {
         "copied_video": false
     });
     let result: TranscodeVideoResult = serde_json::from_value(json).unwrap();
+    let TranscodeVideoResult::Transcoded(result) = result else {
+        unreachable!("the status is `transcoded`");
+    };
     assert_eq!(result.output_width, 1920);
     assert_eq!(result.output_height, 1080);
     assert_eq!(result.output_pixel_format, "yuv420p");
     assert!(!result.copied_video);
+}
+
+#[test]
+fn a_kept_original_states_its_reason_and_numbers_and_names_no_output() {
+    let json = serde_json::json!({
+        "status": "original_kept",
+        "provider": "ffmpeg",
+        "provider_version": "ffmpeg version 7.0",
+        "input_pre": {"size_bytes": 1, "content_hash": "blake3:a"},
+        "input_post": {"size_bytes": 1, "content_hash": "blake3:a"},
+        "kept": {
+            "reason": "over_size_limit",
+            "source_bytes": 1000,
+            "result_bytes": 1200,
+            "max_size_percent": 100
+        }
+    });
+    let result: TranscodeVideoResult = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap(), json);
+    let TranscodeVideoResult::OriginalKept(kept) = result else {
+        unreachable!("the status is `original_kept`");
+    };
+    assert_eq!(
+        kept.kept.to_string(),
+        "the new file had 1200 bytes and the original 1000; the limit is 100 %"
+    );
+
+    let mut with_output = json;
+    with_output["output"] = serde_json::json!({"size_bytes": 2, "content_hash": "blake3:b"});
+    let error = serde_json::from_value::<TranscodeVideoResult>(with_output).unwrap_err();
+    assert!(error.to_string().contains("unknown field"), "{error}");
 }

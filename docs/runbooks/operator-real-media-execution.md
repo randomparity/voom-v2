@@ -803,6 +803,12 @@ wrote are removed separately; see "Worker output in staging" below.
   Files that the policy blocked do not make a run fail.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
+- **A video step can end with the original kept.** That is not a failure: the phase is recorded as
+  `skipped`, and later phases go on with the original. `voom file explain` shows the reason and the
+  numbers. Later runs skip the step while the file and the video settings are the same. When a later
+  phase of the policy changes the file, such as its audio, the next run tests the video once more. To convert
+  these videos again, start a run with `--retest`; it applies to all files of the run. No setting leads to a kept
+  original yet ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
 - **`verify artifact` is a durable read-only phase.** A successful phase reports
   `outcome: "verified"` without advancing the file version. Both
   `compliance execute` and `compliance report --job-id` include the persisted

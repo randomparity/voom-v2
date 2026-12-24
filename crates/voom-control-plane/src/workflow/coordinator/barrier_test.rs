@@ -154,7 +154,7 @@ async fn fresh_run_records_retained_active_version_at_phase_zero() {
         .await
         .unwrap();
     let (initial_plan, prepared) = cp
-        .prepare_phase_barrier_run_inputs(created.version.id, input.id)
+        .prepare_phase_barrier_run_inputs(created.version.id, input.id, false)
         .await
         .unwrap();
     assert_eq!(prepared.files[0].version_id, active);

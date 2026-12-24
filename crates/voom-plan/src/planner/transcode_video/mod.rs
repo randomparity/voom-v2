@@ -7,7 +7,8 @@ use voom_core::video_pixel_format_depth;
 use voom_policy::MediaSnapshotInput;
 
 use crate::{
-    NodeStatus, PlanOperationKind, PlanningDiagnostic, PlanningDiagnosticCode, ResourceEstimates,
+    KeptOriginalVideo, NodeStatus, PlanOperationKind, PlanningDiagnostic, PlanningDiagnosticCode,
+    ResourceEstimates, TargetRef,
 };
 
 use super::remux::is_cover_art;
@@ -29,45 +30,52 @@ pub(super) fn plan(
     snapshot: &MediaSnapshotInput,
     resolved: &voom_core::TranscodeVideoProfile,
     container: &str,
+    kept_originals: &[KeptOriginalVideo],
 ) -> Result<OperationPlan, PlanGenerationError> {
     let target_codec = &resolved.target_codec;
     let mut payload = transcode_video_payload(resolved, container, snapshot)
         .map_err(|error| serialization_error(&error))?;
     let observed_state = transcode_video_observed_state(snapshot);
     let mut notes = Vec::new();
-    let (status, status_reason, capability, diagnostic) =
-        match transcode_video_shape(snapshot, resolved, container) {
-            TranscodeVideoShape::Compliant => (
-                NodeStatus::NoOp,
-                format!("video is already {target_codec} in {container}"),
+    let mut shape = transcode_video_shape(snapshot, resolved, container);
+    if matches!(shape, TranscodeVideoShape::NeedsTranscode(_))
+        && let Some(reason) = kept_before(snapshot, resolved, container, kept_originals)
+            .map_err(|error| serialization_error(&error))?
+    {
+        shape = TranscodeVideoShape::Skipped(reason);
+    }
+    let (status, status_reason, capability, diagnostic) = match shape {
+        TranscodeVideoShape::Compliant => (
+            NodeStatus::NoOp,
+            format!("video is already {target_codec} in {container}"),
+            None,
+            None,
+        ),
+        TranscodeVideoShape::Skipped(message) => (NodeStatus::NoOp, message, None, None),
+        TranscodeVideoShape::NeedsTranscode(output_profile) => {
+            payload = transcode_video_payload(&output_profile, container, snapshot)
+                .map_err(|error| serialization_error(&error))?;
+            notes = transcode_video_notes(&output_profile, snapshot);
+            (
+                NodeStatus::Planned,
+                format!("video will be transcoded to {target_codec} in {container}"),
+                Some("transcode_video".to_owned()),
                 None,
-                None,
-            ),
-            TranscodeVideoShape::Skipped(message) => (NodeStatus::NoOp, message, None, None),
-            TranscodeVideoShape::NeedsTranscode(output_profile) => {
-                payload = transcode_video_payload(&output_profile, container, snapshot)
-                    .map_err(|error| serialization_error(&error))?;
-                notes = transcode_video_notes(&output_profile, snapshot);
-                (
-                    NodeStatus::Planned,
-                    format!("video will be transcoded to {target_codec} in {container}"),
-                    Some("transcode_video".to_owned()),
-                    None,
-                )
-            }
-            TranscodeVideoShape::InsufficientFacts(message) => (
-                NodeStatus::Blocked,
-                message,
-                None,
-                Some(PlanningDiagnosticCode::InsufficientSnapshotFacts),
-            ),
-            TranscodeVideoShape::UnsupportedShape(message) => (
-                NodeStatus::Blocked,
-                message,
-                None,
-                Some(PlanningDiagnosticCode::UnsupportedMediaShape),
-            ),
-        };
+            )
+        }
+        TranscodeVideoShape::InsufficientFacts(message) => (
+            NodeStatus::Blocked,
+            message,
+            None,
+            Some(PlanningDiagnosticCode::InsufficientSnapshotFacts),
+        ),
+        TranscodeVideoShape::UnsupportedShape(message) => (
+            NodeStatus::Blocked,
+            message,
+            None,
+            Some(PlanningDiagnosticCode::UnsupportedMediaShape),
+        ),
+    };
 
     let plan = OperationPlan::new(
         PlanOperationKind::TranscodeVideo,
@@ -81,6 +89,45 @@ pub(super) fn plan(
     Ok(with_optional_diagnostic(
         plan, diagnostic, phase_name, snapshot,
     ))
+}
+
+/// The settings that a kept original is remembered for: those the policy states, not what was
+/// decided for one file. The profile's name does not count.
+///
+/// # Errors
+///
+/// Returns an error when the profile cannot be written as JSON.
+pub fn kept_video_settings(
+    resolved: &voom_core::TranscodeVideoProfile,
+    container: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut profile = serde_json::to_value(resolved)?;
+    if let Some(fields) = profile.as_object_mut() {
+        fields.remove("name");
+    }
+    Ok(json!({"container": container, "profile": profile}))
+}
+
+fn kept_before(
+    snapshot: &MediaSnapshotInput,
+    resolved: &voom_core::TranscodeVideoProfile,
+    container: &str,
+    kept_originals: &[KeptOriginalVideo],
+) -> Result<Option<String>, serde_json::Error> {
+    if kept_originals.is_empty() {
+        return Ok(None);
+    }
+    let settings = kept_video_settings(resolved, container)?;
+    Ok(kept_originals
+        .iter()
+        .find(|kept| {
+            snapshot.target
+                == TargetRef::FileVersion {
+                    id: kept.file_version_id,
+                }
+                && kept.settings == settings
+        })
+        .map(|kept| kept.reason.clone()))
 }
 
 pub(super) fn missing_resolution_diagnostic(

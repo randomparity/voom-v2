@@ -276,6 +276,7 @@ async fn run_compliance(
             output_dir,
             safety_policy,
             backup_root,
+            retest,
         } => {
             let args = compliance::ExecuteArgs {
                 policy_version_id,
@@ -286,6 +287,7 @@ async fn run_compliance(
                 output_dir,
                 safety_policy,
                 backup_root,
+                retest,
             };
             compliance::execute(db_url, local, args).await
         }

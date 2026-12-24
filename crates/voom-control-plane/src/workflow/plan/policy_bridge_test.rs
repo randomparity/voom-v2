@@ -16,6 +16,7 @@ fn policy_workflow_node_id_helpers_share_prefix_contract() {
     assert_eq!(node_id, "policy-node_node_remux");
     assert!(is_policy_workflow_node_id(&node_id));
     assert!(!is_policy_workflow_node_id("node_remux"));
+    assert_eq!(policy_plan_node_id(&node_id), Some("node_remux"));
 }
 
 #[test]

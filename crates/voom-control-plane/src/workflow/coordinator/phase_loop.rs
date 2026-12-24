@@ -54,6 +54,8 @@ pub(super) struct PhaseLoop<'a> {
     executor: WorkflowExecutor,
     files: Vec<PhaseFile>,
     output_dir: Option<PathBuf>,
+    /// Do steps again that kept the original before.
+    retest: bool,
     file_phases: Vec<FilePhaseSummary>,
     last_run: Option<crate::workflow::WorkflowRunSummary>,
     continued_error: Option<VoomError>,
@@ -74,6 +76,7 @@ impl<'a> PhaseLoop<'a> {
     ) -> Self {
         // The conversion below drops the output dir: only promotion uses it.
         let output_dir = inputs.options.output_dir.clone();
+        let retest = inputs.options.retest;
         let mut base_draft = inputs.base_draft;
         base_draft.media_snapshots.clear();
         let executor = WorkflowExecutor::with_options(
@@ -102,6 +105,7 @@ impl<'a> PhaseLoop<'a> {
             executor,
             files: inputs.files,
             output_dir,
+            retest,
             file_phases: inputs.seed_file_phases,
             last_run: None,
             continued_error: None,
@@ -147,8 +151,12 @@ impl<'a> PhaseLoop<'a> {
                     self.last_run.as_ref(),
                 ));
             }
+            let context = self
+                .phase_context(&entry.entering)
+                .await
+                .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             let decided = self
-                .plan_phase_for_files(phase_name, &entry.entering)
+                .plan_phase_for_files(phase_name, &entry.entering, context)
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
             self.record_phase_decisions(
                 phase_ordinal,
@@ -396,10 +404,27 @@ impl<'a> PhaseLoop<'a> {
         }
     }
 
+    async fn phase_context(&self, entering: &[PhaseFile]) -> Result<PlanningContext, VoomError> {
+        let mut context = self.context.clone();
+        context.kept_originals = if self.retest {
+            Vec::new()
+        } else {
+            let versions = entering
+                .iter()
+                .map(|file| file.version_id)
+                .collect::<Vec<_>>();
+            self.control_plane
+                .kept_originals_for_planning(&versions, None)
+                .await?
+        };
+        Ok(context)
+    }
+
     fn plan_phase_for_files(
         &self,
         phase_name: &str,
         entering: &[PhaseFile],
+        context: PlanningContext,
     ) -> Result<DecidedPhase, VoomError> {
         let gate_admission = phase_gate_admission(&self.policy, phase_name, entering)?;
         let admitted = entering
@@ -420,7 +445,7 @@ impl<'a> PhaseLoop<'a> {
             PlanningRequest {
                 policy,
                 input: draft,
-                context: self.context.clone(),
+                context,
             },
             phase_name,
         )

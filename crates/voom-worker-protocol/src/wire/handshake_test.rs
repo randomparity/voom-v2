@@ -2,17 +2,17 @@ use super::*;
 use crate::ProtocolError;
 
 #[test]
-fn protocol_version_is_eleven_for_encoder_options() {
-    assert_eq!(voom_core::PROTOCOL_VERSION, 11);
+fn protocol_version_is_twelve_for_kept_originals() {
+    assert_eq!(voom_core::PROTOCOL_VERSION, 12);
 }
 
 #[test]
-fn previous_worker_cannot_negotiate_without_encoder_options() {
+fn previous_worker_cannot_negotiate_without_kept_originals() {
     assert!(matches!(
-        negotiate(10),
+        negotiate(11),
         Err(ProtocolError::UnsupportedProtocolVersion {
-            offered: 10,
-            expected: 11
+            offered: 11,
+            expected: 12
         })
     ));
 }

@@ -103,6 +103,8 @@ enum ParsedResult {
     Outputs(Vec<ReportedOutput>),
     /// `probe_file`: the worker's own post-probe facts must agree with ours.
     Probe(Box<ProbeFileResult>),
+    /// The step ended without a new file (ADR 0174).
+    OriginalKept,
 }
 
 /// Execute one byte-touching media lease end to end (design C3).
@@ -664,6 +666,7 @@ async fn settle_media_result(
                 );
             }
         }
+        ParsedResult::OriginalKept => {}
         ParsedResult::Outputs(reported) => {
             if let Some(outcome) =
                 verify_reported_outputs(operation, plan, &reported, &result_payload, &mut evidence)
@@ -839,10 +842,13 @@ fn parse_worker_result(
         MediaDispatch::TranscodeVideo(_) => {
             let result: TranscodeVideoResult = serde_json::from_value(payload.clone())
                 .map_err(|error| format!("decode transcode_video result: {error}"))?;
-            Ok(ParsedResult::Outputs(vec![reported(
-                result.output.size_bytes,
-                &result.output.content_hash,
-            )]))
+            Ok(match result {
+                TranscodeVideoResult::Transcoded(video) => ParsedResult::Outputs(vec![reported(
+                    video.output.size_bytes,
+                    &video.output.content_hash,
+                )]),
+                TranscodeVideoResult::OriginalKept(_) => ParsedResult::OriginalKept,
+            })
         }
         MediaDispatch::Remux(_) => {
             let result: RemuxResult = serde_json::from_value(payload.clone())

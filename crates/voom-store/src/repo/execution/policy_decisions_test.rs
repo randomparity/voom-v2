@@ -80,6 +80,23 @@ async fn decisions_are_listed_by_phase_and_statement_and_the_first_one_stays() {
     assert_eq!(listed[1].decision, skipped());
     assert_eq!(listed[2].subject, subject(1));
     assert_eq!(listed[2].decision, ran());
+
+    for (job, version, node, expected) in [
+        (3, 5, "node", Some(0)),
+        (4, 5, "node", None),
+        (3, 6, "node", None),
+        (3, 5, "other", None),
+    ] {
+        let found = repo
+            .find_for_node_in_tx(&mut tx, JobId(job), FileVersionId(version), node)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.map(|row| row.statement_ordinal),
+            expected,
+            "job {job}, version {version}, {node}"
+        );
+    }
 }
 
 #[tokio::test]

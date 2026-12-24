@@ -24,6 +24,7 @@ use voom_store::repo::media::identity::MediaSnapshot;
 use voom_worker_protocol::{MediaDispatch, decode_media_dispatch};
 
 use crate::ControlPlane;
+use crate::kept_originals::is_original_kept;
 use crate::workflow::coordinator::planning::{job_grain_summary, zero_phase_summary};
 use crate::workflow::coordinator::{CoordinatorOutcome, Disposition, PhaseFile};
 use crate::workflow::ticket_results::PolicyVerificationTicketResult;
@@ -838,6 +839,11 @@ impl ControlPlane {
                     let dispatch = decode_media_dispatch(encoded).map_err(|error| {
                         VoomError::database(format!("media dispatch for {ticket_id}: {error}"))
                     })?;
+                    if is_original_kept(&evidence.result)
+                        && matches!(dispatch, MediaDispatch::TranscodeVideo(_))
+                    {
+                        continue;
+                    }
                     if matches!(
                         dispatch,
                         MediaDispatch::Remux(_)

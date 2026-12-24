@@ -184,6 +184,36 @@ async fn older_work_says_that_its_command_was_not_recorded() {
 }
 
 #[tokio::test]
+async fn a_kept_original_says_why_with_its_numbers() {
+    let (cp, _tmp) = cp().await;
+    converted_file(&cp).await;
+    run(
+        &cp,
+        "UPDATE tickets SET result = '{\"status\":\"original_kept\",\"kept\":{\
+             \"reason\":\"over_size_limit\",\"source_bytes\":1000,\"result_bytes\":1100,\
+             \"max_size_percent\":100}}' WHERE id = 20",
+    )
+    .await;
+
+    let explanation = cp.explain_file(&at("/synthetic-1.mkv")).await.unwrap();
+
+    let work = explanation
+        .runs
+        .iter()
+        .flat_map(|run| &run.phases)
+        .flat_map(|phase| &phase.work)
+        .find(|work| work.record == 20)
+        .unwrap();
+    let kept = work.original_kept.as_ref().unwrap();
+    assert!(
+        kept.summary.contains("1100") && kept.summary.contains("1000"),
+        "{}",
+        kept.summary
+    );
+    assert_eq!(kept.details["max_size_percent"], json!(100));
+}
+
+#[tokio::test]
 async fn an_unknown_path_is_reported() {
     let (cp, _tmp) = cp().await;
 

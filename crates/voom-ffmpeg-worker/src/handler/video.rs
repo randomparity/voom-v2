@@ -5,7 +5,7 @@ use crate::observe::observe_file_facts;
 use std::path::{Path, PathBuf};
 use voom_worker_protocol::{
     ObservedFileFacts, TranscodeVideoExpectedFacts, TranscodeVideoRequest, TranscodeVideoResult,
-    TranscodeVideoStatus,
+    TranscodedVideo,
 };
 
 use super::binding::{validate_encoder_available, validate_video_hardware_binding};
@@ -112,8 +112,7 @@ pub async fn handle_transcode_video(
     let (input_post, output) =
         finalize_video_operation(&input_path, &output_path, &input_pre).await?;
 
-    Ok(TranscodeVideoResult {
-        status: TranscodeVideoStatus::Transcoded,
+    Ok(TranscodeVideoResult::Transcoded(TranscodedVideo {
         provider: PROVIDER.to_owned(),
         provider_version: config.provider_version.clone(),
         input_pre,
@@ -126,7 +125,7 @@ pub async fn handle_transcode_video(
         output_pixel_format: probe.pixel_format,
         hardware_assignment: request.hardware_assignment.clone(),
         copied_video: request.copy_video,
-    })
+    }))
 }
 
 /// Shared pre-ffmpeg flow for video transcode: validate the output path

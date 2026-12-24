@@ -363,3 +363,89 @@ async fn phase_outcome_matches_completion_rows_to_entered_branches() {
     assert_eq!(phases.len(), 1);
     assert_eq!(phases[0].outcome, PhaseOutcome::PartiallyCommitted);
 }
+
+async fn report_status_of_a_kept_video(kept_by_this_job: bool, retest: bool) -> String {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/report/kept.mkv",
+        "hash-report-kept",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let file = phase_file(&cp, version, "kept").await;
+    let files = vec![file.clone()];
+    let (job, _) = cp
+        .open_sliding_file_job(
+            &run_starts_for_files(&files),
+            Vec::new(),
+            Vec::new(),
+            &files,
+            1,
+        )
+        .await
+        .unwrap();
+    cp.workflow_progress()
+        .upsert_file_phase_entry(
+            NewFilePhaseEntry {
+                job_id: job.id,
+                phase_ordinal: 0,
+                branch_id: file.branch_id.clone(),
+                media_snapshot_id: file.snapshot.id,
+                gate_admitted: true,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    let ticket: i64 = sqlx::query_scalar(
+        "INSERT INTO tickets (job_id, kind, state, payload, attempt, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         VALUES (?, 'test', 'succeeded', '{}', 1, 1, '1970-01-01T00:00:00Z', \
+             '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z') RETURNING id",
+    )
+    .bind(i64::try_from(job.id.0).unwrap())
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    let ticket = u64::try_from(ticket).unwrap();
+    let policy = transcode_hevc_policy();
+    let kept_by = ticket + u64::from(!kept_by_this_job);
+    remember_kept(&cp, &policy, version, voom_core::TicketId(kept_by)).await;
+    let inputs = PhaseLoopInputs {
+        job_id: job.id,
+        policy,
+        context: voom_plan::PlanningContext::default(),
+        base_draft: file_draft("kept-report", std::slice::from_ref(&file.snapshot)),
+        files,
+        seed_file_phases: Vec::new(),
+        options: ComplianceExecutionOptions {
+            retest,
+            ..ComplianceExecutionOptions::default()
+        },
+        runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
+    };
+
+    let (phases, _) = cp.persist_sliding_phase_summaries(&inputs).await.unwrap();
+
+    let report = phases[0].report.as_ref().unwrap();
+    report.report["checks"][0]["check_status"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_retest_report_shows_only_what_this_job_kept() {
+    for (kept_by_this_job, retest, expected) in [
+        (false, false, "compliant"),
+        (false, true, "noncompliant"),
+        (true, true, "compliant"),
+    ] {
+        assert_eq!(
+            report_status_of_a_kept_video(kept_by_this_job, retest).await,
+            expected,
+            "kept by this job: {kept_by_this_job}, retest: {retest}"
+        );
+    }
+}
