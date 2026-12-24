@@ -269,7 +269,8 @@ also has its own heartbeat, which stays active until completion/failure is ackno
 valid NDJSON progress frame. Silence, malformed frames, a child exit, or a protocol failure
 settles the lease with the corresponding failure class.
 
-After a child exits, the agent first persists not-ready, then cancels and
+After a child exits, the agent stops every tool the child left running, such as FFmpeg.
+It then persists not-ready, cancels and
 settles that child's held leases before attempting a restart. Three consecutive
 startup failures exhaust the restart budget, retire the incarnation with
 `child_restart_exhausted`, and make the agent exit unsuccessfully. A child that
