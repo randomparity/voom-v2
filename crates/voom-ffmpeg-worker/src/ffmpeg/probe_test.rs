@@ -125,7 +125,7 @@ async fn input_probe_takes_the_field_order_only_from_codecs_that_do_not_mark_fra
 }
 
 #[tokio::test]
-async fn input_probe_reads_the_average_frame_rate() {
+async fn input_probe_reads_the_average_frame_rate_and_the_time_unit() {
     for (rate, expected) in [
         ("24000/1001", Some((24_000, 1001))),
         ("0/0", None),
@@ -133,11 +133,13 @@ async fn input_probe_reads_the_average_frame_rate() {
         ("25/0", None),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let config = video_probe_config(dir.path(), &format!("\"avg_frame_rate\":\"{rate}\""));
+        let fields = format!("\"avg_frame_rate\":\"{rate}\",\"time_base\":\"{rate}\"");
+        let config = video_probe_config(dir.path(), &fields);
         let probe = probe_input(&config, &dir.path().join("input.mkv"))
             .await
             .unwrap();
         assert_eq!(probe.frame_rate, expected, "{rate}");
+        assert_eq!(probe.time_base, expected, "{rate}");
     }
 }
 

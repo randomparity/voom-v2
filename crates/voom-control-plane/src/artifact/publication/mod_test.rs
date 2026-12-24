@@ -860,20 +860,26 @@ async fn owner_backed_prepared_address_is_checked() {
 /// Re-point ticket 1 at a synthesize-audio workflow operation over the owner
 /// fixture's source, whose pinned snapshot carries one 6-channel source stream.
 async fn synthesis_ticket(owned: &OwnerCommit) {
-    let pool = &owned.fixture.publisher;
     let snapshot = json!({"container": "mkv", "streams": [
         {"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"},
         {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "eac3", "channels": 6,
             "language": "eng", "disposition": {"default": true, "forced": false, "commentary": false}}
     ]});
-    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
-        .bind(snapshot.to_string()).execute(pool).await.unwrap();
+    insert_synthesis_snapshot(owned, &snapshot).await;
     let companion = voom_plan::planner::audio::synthesis_companion_id("node-synthesis", "a-1");
-    let audio_payload = json!({"type": "synthesize_audio", "target_codec": "aac", "container": "mkv",
+    set_synthesis_payload(owned, json!({"type": "synthesize_audio", "target_codec": "aac", "container": "mkv",
         "source_media_snapshot_id": 9_100_001, "filter": {"type": "channels", "op": "gte", "value": 6},
         "target_channels": 2, "operation_id": "node-synthesis",
         "companions": [{"companion_id": companion, "source_snapshot_stream_id": "a-1",
-            "source_provider_stream_index": 1, "result_snapshot_stream_id": companion}]});
+            "source_provider_stream_index": 1, "result_snapshot_stream_id": companion}]})).await;
+}
+
+async fn insert_synthesis_snapshot(owned: &OwnerCommit, snapshot: &Value) {
+    sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
+        .bind(snapshot.to_string()).execute(&owned.fixture.publisher).await.unwrap();
+}
+
+async fn set_synthesis_payload(owned: &OwnerCommit, audio_payload: Value) {
     let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
         &owned.fixture.cp.identity(),
         voom_core::MediaSnapshotId(9_100_001),
@@ -886,6 +892,11 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
         &pinned,
     )
     .unwrap();
+    let mut settings = json!({"target_codec": audio_payload["target_codec"], "profile": "default",
+        "add_track": true, "target_channels": audio_payload["target_channels"]});
+    if let Some(compatibility) = &selection.compatibility {
+        settings["compatibility"] = json!(compatibility);
+    }
     let dispatch = json!({
         "operation": "transcode_audio", "schema": voom_core::PROTOCOL_VERSION,
         "source": {"storage_root_id": 9_000_001, "provider_relative_locator": "workflow-fixture.mkv"},
@@ -895,7 +906,7 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
         "output": {"storage_root_id": 9_000_001, "provider_relative_locator": "synth-stage/out.mkv",
             "overwrite": false},
         "selection": selection.selection,
-        "settings": {"target_codec": "aac", "profile": "default", "add_track": true, "target_channels": 2},
+        "settings": settings,
     });
     let payload = WorkflowTicketPayload::new_for_test(
         "workflow", "plan", "node", "branch", OperationKind::TranscodeAudio,
@@ -905,7 +916,7 @@ async fn synthesis_ticket(owned: &OwnerCommit) {
     .to_ticket_payload()
     .unwrap();
     sqlx::query("UPDATE tickets SET kind = 'synthetic.workflow.operation.transcode_audio', payload = ? WHERE id = 1")
-        .bind(payload.to_string()).execute(pool).await.unwrap();
+        .bind(payload.to_string()).execute(&owned.fixture.publisher).await.unwrap();
 }
 
 /// Admit ticket 1's synthesis under `lease`, as remote acquisition does.
@@ -1246,6 +1257,163 @@ async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
         let snapshot = if rescanned { 9_100_002 } else { 9_100_001 };
         assert_eq!(record.operation.source_media_snapshot_id.0, snapshot);
     }
+}
+
+#[tokio::test]
+async fn an_added_track_with_changed_settings_is_new_work() {
+    let states = [
+        "UPDATE audio_synthesis_operations SET state = 'planned'",
+        "UPDATE audio_synthesis_operations SET state = 'staged'",
+        "UPDATE audio_synthesis_operations SET state = 'committed', \
+         finished_at = '1970-01-01T00:00:00Z'",
+    ];
+    let changes = [
+        ("\"target_codec\":\"aac\"", "\"target_codec\":\"ac3\""),
+        ("\"target_channels\":2", "\"target_channels\":1"),
+    ];
+    for state in states {
+        for (before, after) in changes {
+            for earlier_version in [false, true] {
+                let case = format!("{state}, {after}, earlier version: {earlier_version}");
+                let owned = owner_commit().await;
+                synthesis_ticket(&owned).await;
+                let cp = &owned.fixture.cp;
+                admit_synthesis(cp, LeaseId(1)).await.unwrap();
+                if earlier_version {
+                    use_key_of_earlier_version(&owned).await;
+                }
+                owned.sql(state).await;
+                owned.fixture.sql_release_lease_and_hold(2).await;
+                let old = synthesis_operations(&owned).await;
+                owned
+                    .sql(&format!(
+                        "UPDATE tickets SET payload = replace(payload, '{before}', '{after}')"
+                    ))
+                    .await;
+
+                admit_synthesis(cp, LeaseId(2)).await.unwrap();
+
+                let all = synthesis_operations(&owned).await;
+                let [first, second] = all.as_slice() else {
+                    unreachable!("{case}: one operation for each setting: {all:?}");
+                };
+                assert_eq!(first, &old[0], "{case}: the old one is unchanged");
+                assert_ne!(first.target_path, second.target_path, "{case}");
+                assert_eq!((second.generation, second.lease), (0, Some(2)), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_track_for_compatibility_is_other_work_than_the_same_added_track() {
+    let owned = owner_commit().await;
+    let disposition = json!({"default": true, "forced": false, "commentary": false});
+    let snapshot = json!({"container": "mkv", "streams": [
+        {"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"},
+        {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "flac", "channels": 8,
+            "channel_layout": "7.1", "language": "eng", "disposition": disposition}
+    ]});
+    insert_synthesis_snapshot(&owned, &snapshot).await;
+    let companion = voom_plan::planner::audio::synthesis_companion_id("node-synthesis", "a-1");
+    let added = json!({"type": "synthesize_audio", "target_codec": "eac3", "container": "mkv",
+        "source_media_snapshot_id": 9_100_001, "target_channels": 6,
+        "filter": {"type": "channels", "op": "gte", "value": 8},
+        "operation_id": "node-synthesis",
+        "companions": [{"companion_id": companion, "source_snapshot_stream_id": "a-1",
+            "source_provider_stream_index": 1, "result_snapshot_stream_id": companion}]});
+    let mut compatible = added.clone();
+    compatible["type"] = json!("ensure_audio_compatibility");
+    compatible.as_object_mut().unwrap().remove("filter");
+    compatible["compatibility"] = json!({
+        "source_snapshot_stream_id": "a-1", "source_provider_stream_index": 1,
+        "source_channels": 8, "source_channel_layout": "7.1",
+        "target_channel_layout": "5.1(side)", "result_snapshot_stream_id": companion,
+        "retained_streams": [{"snapshot_stream_id": "v-1", "provider_stream_index": 0},
+            {"snapshot_stream_id": "a-1", "provider_stream_index": 1}]});
+
+    set_synthesis_payload(&owned, added).await;
+    admit_synthesis(&owned.fixture.cp, LeaseId(1))
+        .await
+        .unwrap();
+    owned.fixture.sql_release_lease_and_hold(2).await;
+    set_synthesis_payload(&owned, compatible).await;
+    admit_synthesis(&owned.fixture.cp, LeaseId(2))
+        .await
+        .unwrap();
+
+    let all = synthesis_operations(&owned).await;
+    let [first, second] = all.as_slice() else {
+        unreachable!("one operation for each kind: {all:?}");
+    };
+    assert_ne!(first.key, second.key);
+}
+
+const EARLIER_KEY: &str = "synthesize:9000001:node-synthesis";
+
+/// Stores the only operation as VOOM did before #1269, when keys did not name the settings.
+async fn use_key_of_earlier_version(owned: &OwnerCommit) {
+    let created = &synthesis_operations(owned).await[0];
+    assert!(
+        created.key.starts_with(&format!("{EARLIER_KEY}:")),
+        "{created:?}"
+    );
+    let token = |key: &str| blake3::hash(key.as_bytes()).to_hex()[..16].to_owned();
+    let (new, earlier) = (token(&created.key), token(EARLIER_KEY));
+    owned
+        .sql(&format!(
+            "UPDATE audio_synthesis_operations SET operation_key = '{EARLIER_KEY}', \
+             target_path = replace(target_path, '{new}', '{earlier}')"
+        ))
+        .await;
+}
+
+#[tokio::test]
+async fn an_added_track_finds_its_operation_under_the_key_of_an_earlier_version() {
+    let owned = owner_commit().await;
+    synthesis_ticket(&owned).await;
+    let cp = &owned.fixture.cp;
+    admit_synthesis(cp, LeaseId(1)).await.unwrap();
+    use_key_of_earlier_version(&owned).await;
+    owned.fixture.sql_release_lease_and_hold(2).await;
+
+    admit_synthesis(cp, LeaseId(2)).await.unwrap();
+
+    let all = synthesis_operations(&owned).await;
+    let [found] = all.as_slice() else {
+        unreachable!("the earlier operation goes on: {all:?}");
+    };
+    assert_eq!((found.key.as_str(), found.generation), (EARLIER_KEY, 1));
+}
+
+#[derive(Debug, PartialEq)]
+struct SynthesisRow {
+    key: String,
+    target_path: String,
+    state: String,
+    generation: i64,
+    lease: Option<i64>,
+}
+
+async fn synthesis_operations(owned: &OwnerCommit) -> Vec<SynthesisRow> {
+    let rows: Vec<(String, String, String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT operation_key, target_path, state, dispatch_generation, claim_lease_id \
+         FROM audio_synthesis_operations ORDER BY id",
+    )
+    .fetch_all(&owned.fixture.publisher)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(
+            |(key, target_path, state, generation, lease)| SynthesisRow {
+                key,
+                target_path,
+                state,
+                generation,
+                lease,
+            },
+        )
+        .collect()
 }
 
 /// Every scan makes a new snapshot, and the next plan names that one.
