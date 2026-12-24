@@ -105,6 +105,32 @@ pub struct AudioSynthesisOperationRecord {
     pub companions: Vec<AudioSynthesisCompanion>,
 }
 
+impl AudioSynthesisOperationRecord {
+    /// Whether this operation adds the same tracks in the same codec, channels and container.
+    #[must_use]
+    pub fn has_settings_of(
+        &self,
+        planned: &NewAudioSynthesisOperation,
+        companions: &[NewAudioSynthesisCompanion],
+    ) -> bool {
+        self.operation.target_codec == planned.target_codec
+            && self.operation.target_channels == planned.target_channels
+            && self.operation.container == planned.container
+            && self.companions.len() == companions.len()
+            && self
+                .companions
+                .iter()
+                .zip(companions)
+                .all(|(stored, planned)| {
+                    stored.companion_id == planned.companion_id
+                        && stored.source_snapshot_stream_id == planned.source_snapshot_stream_id
+                        && stored.source_provider_stream_index
+                            == planned.source_provider_stream_index
+                        && stored.result_snapshot_stream_id == planned.result_snapshot_stream_id
+                })
+    }
+}
+
 pub type NewAudioSynthesisClaim = NewAudioOperationClaim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1702,22 +1728,8 @@ fn require_exact_replay(
         && operation.planned_operation_id == input.planned_operation_id
         && operation.source_file_version_id == input.source_file_version_id
         && operation.source_media_snapshot_id == input.source_media_snapshot_id
-        && operation.target_codec == input.target_codec
-        && operation.target_channels == input.target_channels
-        && operation.container == input.container
         && operation.target_path == input.target_path;
-    let exact_companions = stored.companions.len() == companions.len()
-        && stored
-            .companions
-            .iter()
-            .zip(companions)
-            .all(|(stored, requested)| {
-                stored.companion_id == requested.companion_id
-                    && stored.source_snapshot_stream_id == requested.source_snapshot_stream_id
-                    && stored.source_provider_stream_index == requested.source_provider_stream_index
-                    && stored.result_snapshot_stream_id == requested.result_snapshot_stream_id
-            });
-    if exact_operation && exact_companions {
+    if exact_operation && stored.has_settings_of(input, companions) {
         return Ok(());
     }
     Err(VoomError::Conflict(format!(

@@ -211,6 +211,41 @@ async fn create_planned_replays_the_exact_ordered_companion_set() {
 }
 
 #[tokio::test]
+async fn an_operation_has_the_settings_of_a_step_only_when_all_are_the_same() {
+    let fixture = fixture().await;
+    let planned = fixture.operation();
+    let stored = fixture
+        .repo
+        .create_planned(planned.clone(), &companions(), OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+    assert!(stored.has_settings_of(&planned, &companions()));
+
+    let codec = NewAudioSynthesisOperation {
+        target_codec: "opus".to_owned(),
+        ..planned.clone()
+    };
+    let channels = NewAudioSynthesisOperation {
+        target_channels: 1,
+        ..planned.clone()
+    };
+    let container = NewAudioSynthesisOperation {
+        container: "mp4".to_owned(),
+        ..planned.clone()
+    };
+    for changed in [codec, channels, container] {
+        assert!(
+            !stored.has_settings_of(&changed, &companions()),
+            "{changed:?}"
+        );
+    }
+    assert!(!stored.has_settings_of(&planned, &companions()[..1]));
+    let mut other_track = companions();
+    other_track[1].source_snapshot_stream_id = "stream-4".to_owned();
+    assert!(!stored.has_settings_of(&planned, &other_track));
+}
+
+#[tokio::test]
 async fn malformed_worker_result_preserves_serde_source() {
     let fixture = fixture().await;
     fixture
