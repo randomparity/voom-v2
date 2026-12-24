@@ -211,4 +211,6 @@ these settings and of whether the track is added for compatibility. Changed sett
 operation with its own folder and target. The source snapshot is not part of the key, because an
 operation that is still `planned` follows a newer scan (ADR 0173).
 
-An operation stored under the shorter key still counts for a step with the same settings.
+An operation stored under the shorter key still counts for a step with the same codec, channel count,
+container and tracks. It does not say whether its track was added for compatibility, so it counts for
+both kinds.
