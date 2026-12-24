@@ -81,7 +81,7 @@ pub(super) async fn run_coordinator(
     let permits = Arc::new(Semaphore::new(context.worker.max_parallel as usize));
     let mut leases = JoinSet::new();
     let mut crashes = CrashBudget::new();
-    let (cancel_tx, cancel_rx) = watch::channel(LeaseCancellation::Running);
+    let (cancel_tx, _) = watch::channel(LeaseCancellation::Running);
     let mut poll_before_acquire = false;
     publish_child_endpoint(&context, &child);
     loop {
@@ -125,7 +125,9 @@ pub(super) async fn run_coordinator(
                     client,
                     credentials,
                     lease_context,
-                    cancel_rx.clone(),
+                    // A new receiver, so that a cancellation from before a restart of the
+                    // worker does not end this lease.
+                    cancel_tx.subscribe(),
                     shutdown.clone(),
                     lease_rng,
                 ));
@@ -273,7 +275,7 @@ pub(super) async fn restart_after_child_exit(
     };
     readiness.map_err(|error| CoordinatorExit::Fatal(RuntimeFatal::ControlPlane(error)))?;
     publish_child_endpoint(context, &restarted);
-    let _ = cancel_tx.send(LeaseCancellation::Running);
+    cancel_tx.send_replace(LeaseCancellation::Running);
     Ok(restarted)
 }
 
