@@ -135,6 +135,7 @@ VOOM may still need it to finish publishing.
 
 Such an audio step fails with `commit_failure` and "already dispatched and unfinished" when another
 job is still working on the same output, or when an earlier job was stopped while it published it.
+After a new scan, the message for an added track is "does not match persisted descriptors" instead.
 Wait for that job, or settle its commit as described under
 [Stop and upgrade](operator-node-agent.md#stop-and-upgrade).
 

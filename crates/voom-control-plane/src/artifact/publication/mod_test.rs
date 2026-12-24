@@ -1209,15 +1209,7 @@ async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
         admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
 
         if rescanned {
-            // Every scan makes a new snapshot, and the next plan names that one.
-            owned
-                .sql(
-                    "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
-                     SELECT 9100002, file_version_id, '1970-01-02T00:00:00Z', payload \
-                     FROM media_snapshots WHERE id = 9100001; \
-                     UPDATE tickets SET payload = replace(payload, '9100001', '9100002')",
-                )
-                .await;
+            owned.sql(RESCAN).await;
             let refused = admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
             assert!(
                 refused.to_string().contains("already dispatched"),
@@ -1254,6 +1246,72 @@ async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
         let snapshot = if rescanned { 9_100_002 } else { 9_100_001 };
         assert_eq!(record.operation.source_media_snapshot_id.0, snapshot);
     }
+}
+
+/// Every scan makes a new snapshot, and the next plan names that one.
+const RESCAN: &str = "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+    SELECT 9100002, file_version_id, '1970-01-02T00:00:00Z', payload \
+    FROM media_snapshots WHERE id = 9100001; \
+    UPDATE tickets SET payload = replace(payload, '9100001', '9100002')";
+
+#[tokio::test]
+async fn an_extraction_starts_over_after_a_rescan() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+    fixture.sql_release_lease_and_hold(2).await;
+    sqlx::raw_sql(RESCAN)
+        .execute(&fixture.publisher)
+        .await
+        .unwrap();
+
+    admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap();
+    let operations = extraction_operations(&fixture.publisher).await;
+    let [first, second] = operations.as_slice() else {
+        unreachable!("a new scan plans a new operation: {operations:?}");
+    };
+    assert_eq!((first.2, second.2), (Some(1), Some(2)));
+    assert_ne!(first.3, second.3, "each has its own folder");
+}
+
+/// The end of the lease does not free an output that is already being published.
+#[tokio::test]
+async fn an_audio_step_in_publication_is_refused_after_its_lease_has_ended() {
+    for state in ["staged", "prepared"] {
+        let fixture = waiter_fixture().await;
+        extraction_ticket(&fixture).await;
+        admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+        sqlx::query("UPDATE audio_extract_operations SET state = ?")
+            .bind(state)
+            .execute(&fixture.publisher)
+            .await
+            .unwrap();
+        let before = extraction_operations(&fixture.publisher).await;
+        fixture.sql_release_lease_and_hold(2).await;
+        let refused = admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("already dispatched"),
+            "{refused}"
+        );
+        assert_eq!(extraction_operations(&fixture.publisher).await, before);
+    }
+
+    let owned = owner_commit().await;
+    synthesis_ticket(&owned).await;
+    admit_synthesis(&owned.fixture.cp, LeaseId(1))
+        .await
+        .unwrap();
+    owned
+        .sql("UPDATE audio_synthesis_operations SET state = 'staged'")
+        .await;
+    owned.fixture.sql_release_lease_and_hold(2).await;
+    let refused = admit_synthesis(&owned.fixture.cp, LeaseId(2))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("already dispatched"),
+        "{refused}"
+    );
 }
 
 /// #1264: a refused audio step fails alone. As an error of the request it stopped the node agent.
