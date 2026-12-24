@@ -447,6 +447,8 @@ enum ScanFrame {
     /// Terminal success with `(discovered, skipped)`.
     Result(u64, u64),
     Crash,
+    /// The stream ends without a terminal frame.
+    GoAway,
 }
 
 impl ScriptedScanWorker {
@@ -527,6 +529,7 @@ impl ClientHandle for ScriptedScanWorker {
                         .await;
                         return;
                     }
+                    ScanFrame::GoAway => return,
                     ScanFrame::Crash => {
                         write_frame(
                             &mut writer,
@@ -1546,10 +1549,19 @@ impl ClientHandle for DenseProbeWorker {
 
 #[tokio::test]
 async fn fatal_scan_worker_crash_fails_session_and_lease() {
+    assert_scan_crash(ScanFrame::Crash, "scan worker failed").await;
+}
+
+#[tokio::test]
+async fn a_scan_worker_that_goes_away_fails_session_and_lease_as_a_crash() {
+    assert_scan_crash(ScanFrame::GoAway, "ended its stream before").await;
+}
+
+async fn assert_scan_crash(frame: ScanFrame, text: &str) {
     let fixture = pump_fixture().await;
     let context = fixture.context();
     let registry = registry_with(
-        ScriptedScanWorker::new(vec![ScanFrame::Crash]),
+        ScriptedScanWorker::new(vec![frame]),
         ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
         ScriptedSingleFileWorker::new(OperationKind::ProbeFile, SingleFileBehavior::Agree),
     );
@@ -1570,7 +1582,7 @@ async fn fatal_scan_worker_crash_fails_session_and_lease() {
     };
     assert_eq!(evidence, json!({}));
     assert_eq!(class, FailureClass::WorkerCrash);
-    assert!(reason.contains("scan worker failed"));
+    assert!(reason.contains(text));
     // The best-effort fail call is fire-and-forget; poll briefly for it.
     for _ in 0..100 {
         if session_status(&fixture).await == "failed" {

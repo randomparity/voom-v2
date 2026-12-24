@@ -23,18 +23,20 @@ fn is_malformed_media_stderr(stderr: &str) -> bool {
         .any(|signature| lowered.contains(signature))
 }
 
-/// Classify a non-zero process exit. A structural-input-fault stderr on a real
-/// exit (not a signal kill) is a permanent [`FfmpegError::MalformedMedia`];
-/// anything else takes the caller's transient constructor
+/// Classify an unsuccessful process exit. A signal kill is [`FfmpegError::Crashed`].
+/// A structural-input-fault stderr on a real exit is a permanent
+/// [`FfmpegError::MalformedMedia`]; anything else takes the caller's transient constructor
 /// (`FfmpegFailed`/`FfprobeFailed`).
 pub(super) fn classify_process_failure(
+    tool: MediaTool,
     output: &std::process::Output,
     transient: impl Fn(String) -> FfmpegError,
 ) -> FfmpegError {
-    let malformed = output.status.code().is_some()
-        && is_malformed_media_stderr(&String::from_utf8_lossy(&output.stderr));
-    let message = command_error(output);
-    if malformed {
+    let message = command_error(tool, output);
+    if output.status.code().is_none() {
+        return FfmpegError::Crashed(message);
+    }
+    if is_malformed_media_stderr(&String::from_utf8_lossy(&output.stderr)) {
         return FfmpegError::MalformedMedia(message);
     }
     transient(message)
@@ -108,6 +110,7 @@ pub(super) async fn run_ffmpeg_command(
     .await?;
     if !process_output.status.success() {
         return Err(classify_process_failure(
+            MediaTool::Ffmpeg,
             &process_output,
             FfmpegError::FfmpegFailed,
         ));
@@ -115,19 +118,16 @@ pub(super) async fn run_ffmpeg_command(
     Ok(process_output)
 }
 
-pub(super) fn command_error(output: &std::process::Output) -> String {
-    format!(
-        "status {}: {}",
-        output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
-        bounded_error_diagnostic(&shorten_long_lines(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )))
-    )
+pub(super) fn command_error(tool: MediaTool, output: &std::process::Output) -> String {
+    format!("{}: {}", tool.exit_text(output.status), diagnostic(output))
+}
+
+pub(super) fn diagnostic(output: &std::process::Output) -> String {
+    bounded_error_diagnostic(&shorten_long_lines(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )))
 }
 
 /// Cut the middle out of each long line, so `FFmpeg`'s multi-kilobyte pixel-format lists do

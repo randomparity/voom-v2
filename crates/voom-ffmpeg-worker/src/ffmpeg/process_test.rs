@@ -41,11 +41,14 @@ fn failed_output(stderr: &str) -> std::process::Output {
 #[test]
 fn command_error_drops_long_format_lists_and_keeps_the_cause() {
     let formats = "yuv420p yuv422p ".repeat(300);
-    let message = command_error(&failed_output(&format!(
-        "[graph] Impossible to convert between the formats supported by the filters\n\
+    let message = command_error(
+        MediaTool::Ffmpeg,
+        &failed_output(&format!(
+            "[graph] Impossible to convert between the formats supported by the filters\n\
          [graph]   src: cuda\n[graph]   dst: {formats}\n\
          [vf#0:0] Error reinitializing filters!\n"
-    )));
+        )),
+    );
 
     assert!(message.len() < 700, "{} bytes: {message}", message.len());
     assert!(
@@ -63,9 +66,10 @@ fn command_error_drops_long_format_lists_and_keeps_the_cause() {
 #[test]
 fn command_error_keeps_an_error_written_after_carriage_return_progress() {
     let progress = "frame=  100 fps= 50 q=28.0 size=    1024KiB time=00:00:04.00\r".repeat(20);
-    let message = command_error(&failed_output(&format!(
-        "{progress}No space left on device\n"
-    )));
+    let message = command_error(
+        MediaTool::Ffmpeg,
+        &failed_output(&format!("{progress}No space left on device\n")),
+    );
 
     assert!(
         message.ends_with("\rNo space left on device\n"),
@@ -76,9 +80,12 @@ fn command_error_keeps_an_error_written_after_carriage_return_progress() {
 #[test]
 fn command_error_keeps_the_cause_after_a_long_path() {
     let path = "folder/".repeat(100);
-    let message = command_error(&failed_output(&format!(
-        "Error opening output {path}title.mkv: No such file or directory\n"
-    )));
+    let message = command_error(
+        MediaTool::Ffmpeg,
+        &failed_output(&format!(
+            "Error opening output {path}title.mkv: No such file or directory\n"
+        )),
+    );
 
     assert!(
         message.contains("Error opening output folder/"),
@@ -92,7 +99,10 @@ fn command_error_keeps_the_cause_after_a_long_path() {
 
 #[test]
 fn command_error_shortens_multibyte_lines_on_a_character_boundary() {
-    let message = command_error(&failed_output(&format!("x{}", "é".repeat(1000))));
+    let message = command_error(
+        MediaTool::Ffmpeg,
+        &failed_output(&format!("x{}", "é".repeat(1000))),
+    );
 
     assert!(message.contains("[1602 bytes omitted]"), "{message}");
 }

@@ -28,7 +28,7 @@ use voom_worker_protocol::{
 };
 
 use crate::client::{ControlPlaneClient, LeaseDispatch, RetryRequest, production_request_budget};
-use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, LeaseOutcome};
+use crate::runtime::{ChildEndpoint, ChildEndpointRegistry, LeaseOutcome, stream_failure_class};
 use crate::scan_client::{
     ScanBatchRequest, ScanCompleteRequest, ScanFailRequest, ScanObservationWire, ScanStartRequest,
 };
@@ -475,8 +475,7 @@ async fn dispatch_scan_library(
         request,
         context.progress_timeout,
     )
-    .await
-    .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
+    .await?;
     let mut enumeration = Enumeration {
         candidate_frames: Vec::new(),
         result: ScanLibraryResult {
@@ -498,13 +497,13 @@ async fn dispatch_scan_library(
             }
             Ok(Err(error)) => {
                 return Err(PumpFailure::new(
-                    FailureClass::MalformedWorkerResult,
+                    stream_failure_class(&error),
                     format!("scan worker stream failed: {error}"),
                 ));
             }
             Ok(Ok(NdjsonOutcome::StreamEnd)) => {
                 return Err(PumpFailure::new(
-                    FailureClass::MalformedWorkerResult,
+                    FailureClass::WorkerCrash,
                     "scan worker ended its stream before a terminal frame",
                 ));
             }
@@ -572,7 +571,8 @@ async fn dispatch_until_terminal(
         request,
         progress_timeout,
     )
-    .await?;
+    .await
+    .map_err(|failure| failure.reason)?;
     loop {
         let frame = tokio::time::timeout(progress_timeout, stream.next_frame()).await;
         match frame {
@@ -614,7 +614,7 @@ async fn open_dispatch_stream(
     idempotency_key: &str,
     request: OperationRequest,
     progress_timeout: Duration,
-) -> Result<voom_worker_protocol::NdjsonStream, String> {
+) -> Result<voom_worker_protocol::NdjsonStream, PumpFailure> {
     let dispatch = tokio::time::timeout(
         progress_timeout,
         child.dispatch(credentials, idempotency_key, request),
@@ -622,9 +622,13 @@ async fn open_dispatch_stream(
     .await;
     match dispatch {
         Ok(Ok(stream)) => Ok(stream.frames),
-        Ok(Err(error)) => Err(format!("worker dispatch failed: {error}")),
-        Err(_) => Err(format!(
-            "worker dispatch did not start within {progress_timeout:?}"
+        Ok(Err(error)) => Err(PumpFailure::new(
+            stream_failure_class(&error),
+            format!("worker dispatch failed: {error}"),
+        )),
+        Err(_) => Err(PumpFailure::new(
+            FailureClass::MalformedWorkerResult,
+            format!("worker dispatch did not start within {progress_timeout:?}"),
         )),
     }
 }

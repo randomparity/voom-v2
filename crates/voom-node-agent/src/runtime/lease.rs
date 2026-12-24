@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use voom_core::{FailureClass, OperationKind, VoomError};
 use voom_worker_protocol::{
-    ClientHandle, NdjsonOutcome, OperationRequest, ProgressFrame, WorkerCredentials,
+    ClientHandle, NdjsonOutcome, OperationRequest, ProgressFrame, ProtocolError, WorkerCredentials,
 };
 
 pub(super) const VALIDATION_ATTEMPTS: u32 = 3;
@@ -299,11 +299,19 @@ pub(crate) async fn open_worker_stream(
     match dispatch_stream {
         Ok(Ok(stream)) => Ok(stream.frames),
         Ok(Err(error)) => Err(LeaseOutcome::Failure(
-            FailureClass::MalformedWorkerResult,
+            stream_failure_class(&error),
             format!("worker dispatch failed: {error}"),
             json!({}),
         )),
         Err(_) => Err(progress_timeout_outcome(context.progress_timeout)),
+    }
+}
+
+/// A worker that went away crashed; one that answered against the protocol sent a bad result.
+pub(crate) const fn stream_failure_class(error: &ProtocolError) -> FailureClass {
+    match error {
+        ProtocolError::ConnectionLost { .. } => FailureClass::WorkerCrash,
+        _ => FailureClass::MalformedWorkerResult,
     }
 }
 
@@ -318,14 +326,14 @@ pub(crate) async fn consume_progress_stream(
             Err(_) => return progress_timeout_outcome(progress_timeout),
             Ok(Err(error)) => {
                 return LeaseOutcome::Failure(
-                    FailureClass::MalformedWorkerResult,
+                    stream_failure_class(&error),
                     format!("worker progress stream failed: {error}"),
                     json!({}),
                 );
             }
             Ok(Ok(NdjsonOutcome::StreamEnd)) => {
                 return LeaseOutcome::Failure(
-                    FailureClass::MalformedWorkerResult,
+                    FailureClass::WorkerCrash,
                     "worker progress stream ended before a terminal frame".to_owned(),
                     json!({}),
                 );

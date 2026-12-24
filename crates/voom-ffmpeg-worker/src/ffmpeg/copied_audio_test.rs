@@ -169,6 +169,8 @@ async fn packet_probe_bounds_both_pipes_and_propagates_nonzero_exit() {
         ),
         ("exit 7", "exited unsuccessfully"),
         ("exec sleep 20", "timed out"),
+        ("kill -KILL $$", "ffprobe was ended by signal 9"),
+        ("printf x; kill -KILL $$", "ffprobe was ended by signal 9"),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let mut config = probe_config(directory.path(), body);

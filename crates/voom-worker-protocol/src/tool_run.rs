@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::io;
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus, Output};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -84,6 +85,16 @@ impl MediaTool {
             Self::Ffmpeg => "ffmpeg",
             Self::Ffprobe => "ffprobe",
             Self::Mkvmerge => "mkvmerge",
+        }
+    }
+
+    /// How an unsuccessful run ended. A signal means that the tool crashed or was killed.
+    #[must_use]
+    pub fn exit_text(self, status: ExitStatus) -> String {
+        match (status.code(), status.signal()) {
+            (Some(code), _) => format!("status {code}"),
+            (None, Some(signal)) => format!("{} was ended by signal {signal}", self.as_str()),
+            (None, None) => format!("{} ended without a status", self.as_str()),
         }
     }
 }

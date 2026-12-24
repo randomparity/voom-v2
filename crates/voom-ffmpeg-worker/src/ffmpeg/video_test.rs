@@ -1643,6 +1643,17 @@ async fn a_failed_test_encode_is_permanent_only_when_the_encoder_refused_the_opt
                 "{error}"
             );
             assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(
+                error
+                    .to_string()
+                    .starts_with("ffmpeg was ended by signal 11 in the test encode"),
+                end.starts_with("kill"),
+                "{error}"
+            );
+            assert_eq!(
+                matches!(error, FfmpegError::Crashed(_)),
+                end.starts_with("kill")
+            );
             assert_eq!(runs(dir.path()).len(), attempt, "a failure is tried again");
         }
     }

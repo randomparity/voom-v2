@@ -146,7 +146,7 @@ async fn dispatch_ticket_inner(
             "dispatch response timeout for lease {lease_id} after {dispatch_timeout:?}"
         ))
     })
-    .and_then(|result| result.map_err(|err| map_dispatch_setup_protocol_error(&err)));
+    .and_then(|result| result.map_err(|err| map_protocol_error(&err)));
     let dispatch = match dispatch {
         Ok(dispatch) => dispatch,
         Err(source) => {
@@ -247,11 +247,12 @@ pub(super) async fn consume_dispatch_stream(
                         ).await;
                     }
                     Err(err) => {
+                        let source = map_protocol_error(&err);
                         return fail_lease_and_return(
                             control,
                             lease_id,
-                            FailureClass::MalformedWorkerResult,
-                            map_protocol_error(&err),
+                            failure_class_for_error(&source),
+                            source,
                         ).await;
                     }
                 }
@@ -309,26 +310,10 @@ fn map_protocol_error(err: &ProtocolError) -> VoomError {
         }
         ProtocolError::WrongLeaseId { .. }
         | ProtocolError::OutOfOrderFrame { .. }
+        | ProtocolError::FrameTooLarge { .. }
         | ProtocolError::UnexpectedFrameAfterTerminal
         | ProtocolError::InvalidPayload { .. } => VoomError::MalformedWorkerResult(err.to_string()),
         _ => VoomError::WorkerCrash(err.to_string()),
-    }
-}
-
-fn map_dispatch_setup_protocol_error(err: &ProtocolError) -> VoomError {
-    match err {
-        ProtocolError::MalformedFrame { detail }
-            if detail.contains("missing response/body separator")
-                || detail.contains("response read") =>
-        {
-            VoomError::WorkerCrash(err.to_string())
-        }
-        ProtocolError::InvalidPayload { detail }
-            if detail.contains("request:") || detail.contains("body:") =>
-        {
-            VoomError::WorkerCrash(err.to_string())
-        }
-        _ => map_protocol_error(err),
     }
 }
 

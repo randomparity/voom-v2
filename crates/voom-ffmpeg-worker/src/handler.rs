@@ -63,6 +63,11 @@ pub enum TranscodeVideoError {
         message: String,
         payload: serde_json::Value,
     },
+    /// The system ended a tool of this step by a signal.
+    WorkerCrash {
+        message: String,
+        payload: serde_json::Value,
+    },
 }
 
 pub type TranscodeAudioError = TranscodeVideoError;
@@ -78,6 +83,7 @@ impl TranscodeVideoError {
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
             Self::ExternalSystemUnavailable { .. } => FailureClass::ExternalSystemUnavailable,
             Self::MalformedMedia { .. } => FailureClass::MalformedMedia,
+            Self::WorkerCrash { .. } => FailureClass::WorkerCrash,
         }
     }
 
@@ -94,7 +100,8 @@ impl TranscodeVideoError {
             | Self::ArtifactChecksumMismatch { payload, .. }
             | Self::ExternalSystemUnavailable { payload, .. }
             | Self::MalformedMedia { payload, .. }
-            | Self::MalformedWorkerResult { payload, .. } => payload.clone(),
+            | Self::MalformedWorkerResult { payload, .. }
+            | Self::WorkerCrash { payload, .. } => payload.clone(),
         }
     }
 }
@@ -118,6 +125,7 @@ impl Display for TranscodeVideoError {
             Self::MalformedWorkerResult { message, .. } => {
                 write!(f, "malformed worker result: {message}")
             }
+            Self::WorkerCrash { message, .. } => f.write_str(message),
         }
     }
 }
@@ -260,6 +268,10 @@ impl From<FfmpegError> for TranscodeVideoError {
                     message,
                 }
             }
+            FfmpegError::Crashed(message) => Self::WorkerCrash {
+                payload: serde_json::json!({"stage": "ffmpeg", "message": message}),
+                message,
+            },
             FfmpegError::MalformedMedia(message) => Self::MalformedMedia {
                 payload: serde_json::json!({"stage": "ffmpeg", "message": message}),
                 message,

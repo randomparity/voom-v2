@@ -18,10 +18,13 @@ use crate::runtime::shutdown::{LeaseCancellation, ShutdownKind};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::json;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
 use voom_core::{FailureClass, LeaseId, OperationKind};
+use voom_worker_protocol::HttpClient;
 
 #[test]
 fn validation_accepts_only_responses_before_half_ttl() {
@@ -233,6 +236,80 @@ fn legacy_artifact_access_plan_fields_rejected_on_decode() {
     ] {
         let err = serde_json::from_str::<ArtifactAccessPlan>(legacy).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+}
+
+/// Answers one HTTP request with `answer` and closes the connection, as a dying worker does.
+async fn dispatch_answered_with(answer: String) -> (FailureClass, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = HttpClient::new(listener.local_addr().unwrap());
+    let worker = tokio::spawn(async move {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"}") {
+            assert_ne!(connection.read_buf(&mut request).await.unwrap(), 0);
+        }
+        connection.write_all(answer.as_bytes()).await.unwrap();
+    });
+    let mut dispatch = dispatch_with_payload(31, json!({"path": "/media/a.mkv"}));
+    dispatch.operation = "probe_file".to_owned();
+    let context = context(Arc::new(FakeControlPlane::default()));
+    let outcome = dispatch_to_child(&dispatch, &child, &credentials(), &context).await;
+    worker.await.unwrap();
+    let LeaseOutcome::Failure(class, reason, _) = outcome else {
+        unreachable!("the worker never sends a result");
+    };
+    (class, reason)
+}
+
+fn chunk(text: &str) -> String {
+    format!("{:x}\r\n{text}\r\n", text.len())
+}
+
+#[tokio::test]
+async fn a_worker_that_goes_away_crashed_and_one_that_breaks_the_protocol_did_not() {
+    let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+    let accepted = format!(
+        "{head}{}",
+        chunk("{\"lease_id\":31,\"accepted_at\":\"1970-01-01T00:00:00Z\"}\n")
+    );
+    let end = "0\r\n\r\n";
+    let crash = FailureClass::WorkerCrash;
+    let malformed = FailureClass::MalformedWorkerResult;
+    for (answer, expected, text) in [
+        (String::new(), crash, "worker lost: request"),
+        (head.to_owned(), crash, "worker lost: response read"),
+        (format!("{head}{end}"), crash, "ended before its first line"),
+        (accepted.clone(), crash, "worker lost: read error"),
+        (
+            format!("{accepted}{}", chunk("{")),
+            crash,
+            "worker lost: read error",
+        ),
+        (
+            format!("{accepted}{end}"),
+            crash,
+            "ended before a terminal frame",
+        ),
+        (
+            format!("{accepted}{}{end}", chunk("{}\n")),
+            malformed,
+            "json decode",
+        ),
+        (
+            format!("{accepted}{}{end}", chunk("{")),
+            malformed,
+            "mid-frame",
+        ),
+        (
+            format!("{head}{}{end}", chunk("{}\n")),
+            malformed,
+            "response decode",
+        ),
+    ] {
+        let (class, reason) = dispatch_answered_with(answer.clone()).await;
+        assert_eq!(class, expected, "{answer:?}: {reason}");
+        assert!(reason.contains(text), "{answer:?}: {reason}");
     }
 }
 
