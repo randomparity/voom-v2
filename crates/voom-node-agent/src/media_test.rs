@@ -1319,12 +1319,74 @@ fn kept_original_result() -> JsonValue {
     })
 }
 
+fn transcode_video_payload() -> JsonValue {
+    let mut envelope = transcode_audio_envelope(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES));
+    let fields = envelope.as_object_mut().unwrap();
+    fields.remove("selection");
+    fields.remove("settings");
+    fields.insert("operation".to_owned(), json!("transcode_video"));
+    fields.insert("output_video_codec".to_owned(), json!("hevc"));
+    fields.insert(
+        "profile".to_owned(),
+        json!(voom_worker_protocol::TranscodeVideoProfile::default_hevc()),
+    );
+    voom_control_plane::workflow::WorkflowTicketPayload::new_for_test(
+        "media-workflow",
+        "media-plan",
+        "media-node",
+        "media-branch",
+        OperationKind::TranscodeVideo,
+        json!({"ticket_id": 7, "media_dispatch": envelope}),
+    )
+    .to_ticket_payload()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn working_folders_of_a_quality_target_go_before_a_video_job_and_after_its_worker() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    let folder = ensure_output_parent(&root).with_file_name("voom-quality-a1b2c3");
+    let leave = |folder: &std::path::Path| {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("try-28-0.mkv"), OUTPUT_BYTES).unwrap();
+    };
+    leave(&folder);
+
+    let absent_at_dispatch = Arc::new(AtomicBool::new(false));
+    let (watcher, watched) = (Arc::clone(&absent_at_dispatch), folder.clone());
+    let worker = ScriptedMediaWorker::new(Box::new(move |request| {
+        watcher.store(!watched.exists(), Ordering::SeqCst);
+        result_frame(request.lease_id, kept_original_result())
+    }));
+    let outcome = run_operation(
+        &root,
+        worker,
+        registry_with(None),
+        "transcode_video",
+        transcode_video_payload(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, super::LeaseOutcome::Complete(_)),
+        "{outcome:?}"
+    );
+    assert!(absent_at_dispatch.load(Ordering::SeqCst));
+
+    if !folder.exists() {
+        leave(&folder);
+    }
+    let dispatch = media_dispatch("transcode_video", transcode_video_payload());
+    remove_worker_outputs(&dispatch, &storage_roots(&root)).await;
+    assert!(!folder.exists());
+}
+
 #[tokio::test]
 async fn a_kept_original_completes_without_an_output() {
     let root = TempDir::new().unwrap();
     write_source(&root);
     ensure_output_parent(&root);
-    let mut envelope = transcode_audio_envelope(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES));
+    let envelope = transcode_audio_envelope(SOURCE_BYTES.len() as u64, &hash_of(SOURCE_BYTES));
     let worker = ScriptedMediaWorker::new(Box::new(|request| {
         result_frame(request.lease_id, kept_original_result())
     }));
@@ -1343,31 +1405,12 @@ async fn a_kept_original_completes_without_an_output() {
         "only a video step can keep its original: {audio:?}"
     );
 
-    let fields = envelope.as_object_mut().unwrap();
-    fields.remove("selection");
-    fields.remove("settings");
-    fields.insert("operation".to_owned(), json!("transcode_video"));
-    fields.insert("output_video_codec".to_owned(), json!("hevc"));
-    fields.insert(
-        "profile".to_owned(),
-        json!(voom_worker_protocol::TranscodeVideoProfile::default_hevc()),
-    );
-    let payload = voom_control_plane::workflow::WorkflowTicketPayload::new_for_test(
-        "media-workflow",
-        "media-plan",
-        "media-node",
-        "media-branch",
-        OperationKind::TranscodeVideo,
-        json!({"ticket_id": 7, "media_dispatch": envelope}),
-    )
-    .to_ticket_payload()
-    .unwrap();
     let outcome = run_operation(
         &root,
         worker,
         registry_with(None),
         "transcode_video",
-        payload,
+        transcode_video_payload(),
     )
     .await;
 
