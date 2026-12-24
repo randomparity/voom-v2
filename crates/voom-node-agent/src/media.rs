@@ -24,7 +24,7 @@ use crate::client::{CommitObservedFacts, LeaseDispatch};
 use crate::commit::{canonical_root, remove_file_if_exists, rooted_path};
 use crate::runtime::{
     ChildEndpoint, ChildEndpointRegistry, CoordinatorContext, LeaseOutcome,
-    consume_progress_stream, duration_millis_u32, open_worker_stream,
+    consume_progress_stream, duration_millis_u32, open_worker_stream, open_worker_stream_with_key,
 };
 use voom_core::{FailureClass, OperationKind, ProviderRelativeLocator, VoomError};
 use voom_worker_protocol::conversion_tag::CONVERSION_TAG_KEY;
@@ -32,12 +32,12 @@ use voom_worker_protocol::{
     BackUpFileRequest, BackUpFileResult, ClientHandle, ConversionTag, ExpectedFileFacts,
     ExtractAudioInput, ExtractAudioOutput, ExtractAudioOutputDescriptor, ExtractAudioRequest,
     ExtractAudioResult, MediaDispatch, MediaExtractAudioDispatch, MediaPlannedOutput,
-    MediaSourceRef, MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, NdjsonOutcome,
-    ObservedFileFacts, OperationRequest, ProbeFileRequest, ProbeFileResult, ProgressFrame,
-    RemuxInput, RemuxOutput, RemuxRequest, RemuxResult, TranscodeAudioInput, TranscodeAudioOutput,
-    TranscodeAudioRequest, TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput,
-    TranscodeVideoRequest, TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult,
-    WorkerCredentials, decode_media_dispatch,
+    MediaSourceRef, MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, ObservedFileFacts,
+    OperationRequest, ProbeFileRequest, ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest,
+    RemuxResult, TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest,
+    TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoRequest,
+    TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult, WorkerCredentials,
+    decode_media_dispatch,
 };
 use voom_worker_protocol::{
     OwnerObservedEvidence as AgentObservedEvidence, OwnerObservedOutput as AgentObservedOutput,
@@ -679,13 +679,11 @@ async fn settle_media_result(
     if is_staged_output_operation(operation) {
         for (index, output) in evidence.outputs.iter_mut().enumerate() {
             let path = plan.outputs[index].path.clone();
-            let Some(probe) =
-                probe_output(registry, dispatch, context, &path, &output.facts, index).await
-            else {
-                return malformed(
-                    "staged output has no attributed matching probe".to_owned(),
-                    json!({}),
-                );
+            let probe = match probe_output(registry, dispatch, context, &path, &output.facts, index)
+                .await
+            {
+                Ok(probe) => probe,
+                Err(outcome) => return outcome,
             };
             output.snapshot = Some(probe.result.snapshot.clone());
             output.probe = Some(probe);
@@ -890,7 +888,8 @@ fn is_staged_output_operation(operation: OperationKind) -> bool {
 }
 
 /// Probe through the actual live child and retain its identity and exact facts.
-/// A failure leaves the required mutation without publication evidence.
+/// A failure leaves the required mutation without publication evidence and keeps
+/// the class of what went wrong, so a crash of the probe is reported as a crash.
 async fn probe_output(
     registry: &ChildEndpointRegistry,
     dispatch: &LeaseDispatch,
@@ -898,8 +897,14 @@ async fn probe_output(
     path: &Path,
     facts: &ObservedFileFacts,
     index: usize,
-) -> Option<OwnerProbeEvidence> {
-    let endpoint = wait_for_probe_endpoint(registry).await?;
+) -> Result<OwnerProbeEvidence, LeaseOutcome> {
+    let Some(endpoint) = wait_for_probe_endpoint(registry).await else {
+        return Err(LeaseOutcome::Failure(
+            FailureClass::NoEligibleWorker,
+            "staged output probe: no live probe_file worker".to_owned(),
+            json!({}),
+        ));
+    };
     let request = OperationRequest {
         operation: OperationKind::ProbeFile,
         lease_id: dispatch.lease_id,
@@ -920,45 +925,54 @@ async fn probe_output(
         "{}-{}-probe-{}",
         context.incarnation_id, dispatch.lease_id.0, index
     );
-    let stream = tokio::time::timeout(
-        context.progress_timeout,
-        endpoint
-            .client
-            .dispatch(&endpoint.credentials, &key, request),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let mut frames = stream.frames;
     let tool_runs = context
         .tool_runs
         .clone()
         .scope(endpoint.credentials.worker_id, Some(dispatch.lease_id));
-    loop {
-        match tokio::time::timeout(context.progress_timeout, frames.next_frame()).await {
-            Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Result { payload, .. }))) => {
-                let result = serde_json::from_value::<ProbeFileResult>(payload).ok()?;
-                if [&result.pre_probe, &result.post_probe]
-                    .iter()
-                    .any(|observed| {
-                        observed.size_bytes != facts.size_bytes
-                            || observed.content_hash != facts.content_hash
-                    })
-                {
-                    return None;
-                }
-                return Some(OwnerProbeEvidence {
-                    worker_id: endpoint.credentials.worker_id,
-                    result,
-                });
-            }
-            Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::Progress { .. }))) => {}
-            Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::ToolRun { report, .. }))) => {
-                tool_runs.report(report);
-            }
-            Ok(Ok(_) | Err(_)) | Err(_) => return None,
+    let outcome = match open_worker_stream_with_key(
+        &key,
+        endpoint.client.as_ref(),
+        &endpoint.credentials,
+        context,
+        request,
+    )
+    .await
+    {
+        Ok(stream) => consume_progress_stream(stream, context.progress_timeout, &tool_runs).await,
+        Err(outcome) => outcome,
+    };
+    let payload = match outcome {
+        LeaseOutcome::Complete(payload) => payload,
+        LeaseOutcome::Failure(class, reason, payload) => {
+            return Err(LeaseOutcome::Failure(
+                class,
+                format!("staged output probe: {reason}"),
+                payload,
+            ));
         }
+        LeaseOutcome::Fenced => return Err(LeaseOutcome::Fenced),
+    };
+    let result = serde_json::from_value::<ProbeFileResult>(payload).map_err(|error| {
+        malformed(
+            format!("staged output probe: decode probe_file result: {error}"),
+            json!({}),
+        )
+    })?;
+    if [&result.pre_probe, &result.post_probe]
+        .iter()
+        .any(|observed| {
+            observed.size_bytes != facts.size_bytes || observed.content_hash != facts.content_hash
+        })
+    {
+        return Err(malformed(
+            "staged output has no attributed matching probe".to_owned(),
+            json!({}),
+        ));
     }
+    Ok(OwnerProbeEvidence {
+        worker_id: endpoint.credentials.worker_id,
+        result,
+    })
 }
 
 /// Bounded wait for any live child declaring `probe_file`, mirroring the scan

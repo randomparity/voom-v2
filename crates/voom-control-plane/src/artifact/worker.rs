@@ -250,26 +250,15 @@ fn bundled_verify_artifact_command_from(
 
 fn map_dispatch_protocol_error(err: &ProtocolError) -> VerifyWorkerError {
     match err {
-        ProtocolError::MalformedFrame { detail }
-            if detail.contains("missing response/body separator")
-                || detail.contains("response read")
-                || detail.starts_with("response decode:") =>
-        {
-            VerifyWorkerError::worker_crash(format!("worker dispatch failed: {err}"))
-        }
-        ProtocolError::InvalidPayload { detail }
-            if detail.starts_with("request:") || detail.starts_with("body:") =>
-        {
-            VerifyWorkerError::worker_crash(format!("worker dispatch failed: {err}"))
-        }
         // A duplicate idempotency key (raced dispatch), a saturated worker
         // idempotency cache (backpressure), and a client-side request timeout
-        // (unresponsive worker) are all transient conditions, not corrupt
+        // (unresponsive worker) or lost connection are all transient conditions, not corrupt
         // results — map them to a retriable WorkerCrash rather than the terminal
         // MalformedWorkerResult catch-all.
         ProtocolError::DuplicateIdempotencyKey { .. }
         | ProtocolError::ServiceAtCapacity
-        | ProtocolError::Timeout { .. } => {
+        | ProtocolError::Timeout { .. }
+        | ProtocolError::ConnectionLost { .. } => {
             VerifyWorkerError::worker_crash(format!("worker dispatch failed: {err}"))
         }
         _ => VerifyWorkerError::malformed_worker_result(format!("worker dispatch failed: {err}")),

@@ -146,6 +146,12 @@ pub enum FfprobeError {
         message: String,
         payload: serde_json::Value,
     },
+    /// The system ended `ffprobe` by a signal.
+    #[error("{message}")]
+    WorkerCrash {
+        message: String,
+        payload: serde_json::Value,
+    },
 }
 
 impl FfprobeError {
@@ -156,6 +162,7 @@ impl FfprobeError {
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
             Self::ExternalSystemUnavailable { .. } => FailureClass::ExternalSystemUnavailable,
             Self::MalformedMedia { .. } => FailureClass::MalformedMedia,
+            Self::WorkerCrash { .. } => FailureClass::WorkerCrash,
             Self::ConfigInvalid { .. } => FailureClass::WorkerConfigInvalid,
             Self::MalformedWorkerResult { .. } => FailureClass::MalformedWorkerResult,
         }
@@ -174,7 +181,8 @@ impl FfprobeError {
             | Self::ArtifactChecksumMismatch { payload, .. }
             | Self::ExternalSystemUnavailable { payload, .. }
             | Self::MalformedMedia { payload, .. }
-            | Self::MalformedWorkerResult { payload, .. } => payload.clone(),
+            | Self::MalformedWorkerResult { payload, .. }
+            | Self::WorkerCrash { payload, .. } => payload.clone(),
         }
     }
 }
@@ -233,21 +241,17 @@ pub async fn run_ffprobe_json(path: &Path, config: &FfprobeConfig) -> Result<Val
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let malformed = output.status.code().is_some() && is_malformed_media_stderr(&stderr);
-        let message = format!(
-            "ffprobe exited with status {}: {}",
-            output
-                .status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
-            bounded_error_diagnostic(stderr.trim())
-        );
+        let exit = MediaTool::Ffprobe.exit_text(output.status);
+        let diagnostic = bounded_error_diagnostic(stderr.trim());
+        // A signal kill says nothing about the file, whatever stderr held before it.
+        if output.status.code().is_none() {
+            return Err(worker_crash("exit", format!("{exit}: {diagnostic}")));
+        }
+        let message = format!("ffprobe exited with {exit}: {diagnostic}");
         // A non-zero exit whose diagnostics name a structural input fault is a
-        // permanent MalformedMedia (the file cannot be probed on any retry); a
-        // signal kill or any other non-zero exit stays the transient
-        // ExternalSystemUnavailable. Signal kills carry no code, so they take
-        // the transient branch even when earlier stderr matches a signature.
-        if malformed {
+        // permanent MalformedMedia (the file cannot be probed on any retry); any
+        // other non-zero exit stays the transient ExternalSystemUnavailable.
+        if is_malformed_media_stderr(&stderr) {
             return Err(malformed_media("exit", message));
         }
         return Err(external_system_unavailable("exit", message));
@@ -538,6 +542,16 @@ fn parse_ffprobe_version(line: &str) -> Option<String> {
 
 fn external_system_unavailable(stage: &str, message: String) -> FfprobeError {
     FfprobeError::ExternalSystemUnavailable {
+        payload: serde_json::json!({
+            "stage": stage,
+            "message": message,
+        }),
+        message,
+    }
+}
+
+fn worker_crash(stage: &str, message: String) -> FfprobeError {
+    FfprobeError::WorkerCrash {
         payload: serde_json::json!({
             "stage": stage,
             "message": message,

@@ -1349,6 +1349,15 @@ async fn malformed_result_frame_fails_terminally() {
 }
 
 #[tokio::test]
+async fn a_lost_connection_is_a_worker_crash() {
+    let fixture = ExecutorFixture::single_worker_with_behavior(FakeBehavior::ConnectionLost).await;
+    let err = fixture.run().await.unwrap_err();
+
+    assert_eq!(err.source.error_code(), ErrorCode::WorkerCrash);
+    assert_eq!(fixture.first_ticket_failed_class().await, "worker_crash");
+}
+
+#[tokio::test]
 async fn progress_timeout_fails_terminally() {
     let fixture = ExecutorFixture::single_worker_with_behavior(FakeBehavior::Hang).await;
     let err = fixture
@@ -4122,10 +4131,24 @@ impl FakeClient {
     }
 }
 
+/// Fails like the connection to a worker that was killed.
+struct LostConnection;
+
+impl tokio::io::AsyncRead for LostConnection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum FakeBehavior {
     Success,
     MalformedFrame,
+    ConnectionLost,
     Hang,
     ProgressFlood,
     Crash,
@@ -4176,7 +4199,11 @@ impl ClientHandle for FakeClient {
                 accepted_at: OffsetDateTime::now_utc(),
             },
             frames: NdjsonReader::new(
-                Box::pin(reader) as Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+                if matches!(behavior, FakeBehavior::ConnectionLost) {
+                    Box::pin(LostConnection) as Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>
+                } else {
+                    Box::pin(reader)
+                },
                 lease_id,
             ),
         })
@@ -4205,7 +4232,10 @@ async fn write_behavior(
             }
             std::future::pending::<()>().await;
         }
-        FakeBehavior::Crash | FakeBehavior::CrashOnce | FakeBehavior::DispatchError => {}
+        FakeBehavior::Crash
+        | FakeBehavior::CrashOnce
+        | FakeBehavior::ConnectionLost
+        | FakeBehavior::DispatchError => {}
     }
 }
 

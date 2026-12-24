@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -15,6 +16,7 @@ use super::{FfmpegConfig, FfmpegError};
 
 const LINE_LIMIT: u64 = 1024;
 const STDERR_LIMIT: u64 = 16_384;
+const SIGPIPE: i32 = 13;
 type Fingerprint = (u64, [u8; 32]);
 
 fn invalid(detail: &str) -> FfmpegError {
@@ -332,15 +334,23 @@ async fn collect(
         )
     })
     .await;
+    // Output that breaks off is an error before the end of the process is seen.
+    let ended = match &outcome {
+        Ok(Ok((_, (), status))) => Some(*status),
+        Ok(Err(_)) => timeout(Duration::from_millis(200), child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok),
+        Err(_) => None,
+    };
     // Errors on stderr end the check even when the process itself exits normally.
-    match &outcome {
-        Ok(Ok((_, (), status))) => run.exited(*status, &log),
-        Ok(Err(error)) => match child.try_wait() {
-            Ok(Some(status)) => run.exited(status, &log),
-            _ => run.stopped(&error.to_string(), &log),
-        },
-        Err(_) => run.stopped("packet probe timed out", &log),
+    match (&outcome, ended) {
+        (_, Some(status)) => run.exited(status, &log),
+        (Ok(Err(error)), None) => run.stopped(&error.to_string(), &log),
+        _ => run.stopped("packet probe timed out", &log),
     }
+    // SIGPIPE only says that this worker stopped reading.
+    let crash = ended.filter(|status| !matches!(status.signal(), None | Some(SIGPIPE)));
     match outcome {
         Ok(Ok((packets, (), status))) if status.success() => Ok(packets),
         other => {
@@ -348,6 +358,9 @@ async fn collect(
                 .await
                 .map_err(|_| invalid("packet probe cleanup timed out"))?
                 .map_err(|_| invalid("packet probe cleanup failed"))?;
+            if let Some(status) = crash {
+                return Err(FfmpegError::Crashed(MediaTool::Ffprobe.exit_text(status)));
+            }
             match other {
                 Err(_) => Err(invalid("packet probe timed out")),
                 Ok(Err(error)) => Err(error),

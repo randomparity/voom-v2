@@ -11,7 +11,7 @@ use tokio::process::Command;
 use voom_core::EncoderOptions;
 use voom_worker_protocol::{MediaTool, ToolRunPurpose, TranscodeVideoProfile};
 
-use super::process::{command_error, recorded_output, run_ffmpeg_command};
+use super::process::{command_error, diagnostic, recorded_output, run_ffmpeg_command};
 use super::{FfmpegConfig, FfmpegError};
 
 /// The arguments of the test encodes that passed since this worker started.
@@ -62,20 +62,25 @@ pub(super) async fn check(
     )
     .await?;
     refuse_ignored(profile, &output.stderr)?;
+    // An encoder that crashes, for example without memory, refused nothing.
+    if output.status.code().is_none() {
+        return Err(FfmpegError::Crashed(format!(
+            "{} in the test encode with encoder_options: {}",
+            MediaTool::Ffmpeg.exit_text(output.status),
+            diagnostic(&output)
+        )));
+    }
     if !output.status.success() {
         let message = format!(
             "the test encode with encoder_options failed: {}",
-            command_error(&output)
+            command_error(MediaTool::Ffmpeg, &output)
         );
-        // Anything else may be a passing fault of this machine, such as a busy GPU. An encoder that
-        // crashes, for example without memory, has no exit code and refused nothing.
-        return Err(
-            if output.status.code().is_some() && refused(&output.stderr) {
-                FfmpegError::RequestRejected(message)
-            } else {
-                FfmpegError::FfmpegFailed(message)
-            },
-        );
+        // Anything else may be a passing fault of this machine, such as a busy GPU.
+        return Err(if refused(&output.stderr) {
+            FfmpegError::RequestRejected(message)
+        } else {
+            FfmpegError::FfmpegFailed(message)
+        });
     }
     config.checked_options.insert(args);
     Ok(())

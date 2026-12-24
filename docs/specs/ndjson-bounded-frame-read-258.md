@@ -81,8 +81,8 @@ would report a capped `bytes` value.
   `MalformedFrame` (unchanged).
 - EOF immediately (nothing buffered) → `StreamEnd` (unchanged).
 - EOF after a partial line → `MalformedFrame` "truncated" (unchanged).
-- Read error from the underlying reader → `MalformedFrame` "read error"
-  (unchanged).
+- Read error from the underlying reader → `ConnectionLost` "read error"
+  (`MalformedFrame` until #1260).
 
 **Acceptance criteria:**
 - A reader that streams `N` non-newline bytes (`N` fixed at 4 MiB — far larger

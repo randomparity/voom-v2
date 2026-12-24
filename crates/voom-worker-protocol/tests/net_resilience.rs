@@ -299,18 +299,23 @@ async fn latency_under_deadline_succeeds() {
 
 /// The invariant for a connection fault: a typed, non-`Timeout` error (proves
 /// the client surfaced the fault promptly instead of hanging until the
-/// deadline). Tightened to the `request:`-prefixed `InvalidPayload` that
-/// `client.rs` produces at the `request().await` seam.
+/// deadline). Tightened to the `request:`-prefixed detail that `client.rs`
+/// produces at the `request().await` seam: `InvalidPayload` for a handshake,
+/// `ConnectionLost` for a dispatch.
 fn assert_connection_error(err: &ProtocolError) {
     assert!(
         !matches!(err, ProtocolError::Timeout { .. }),
         "connection fault must not surface as Timeout: {err:?}"
     );
     match err {
-        ProtocolError::InvalidPayload { detail } => assert!(
-            detail.starts_with("request:"),
-            "expected a `request:` connection-seam detail, got: {detail}"
+        ProtocolError::InvalidPayload { detail } | ProtocolError::ConnectionLost { detail } => {
+            assert!(
+                detail.starts_with("request:"),
+                "expected a `request:` connection-seam detail, got: {detail}"
+            );
+        }
+        other => panic!(
+            "expected InvalidPayload or ConnectionLost for a connection fault, got {other:?}"
         ),
-        other => panic!("expected InvalidPayload for a connection fault, got {other:?}"),
     }
 }

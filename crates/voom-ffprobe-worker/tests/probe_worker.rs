@@ -28,7 +28,7 @@ async fn oversized_ffprobe_stderr_preserves_classification_through_default_reade
             FailureClass::MalformedMedia,
             ErrorCode::MalformedMedia,
             "exit 42",
-            "42",
+            "ffprobe exited with status 42",
         ),
         (
             "transient dependency failure",
@@ -36,15 +36,15 @@ async fn oversized_ffprobe_stderr_preserves_classification_through_default_reade
             FailureClass::ExternalSystemUnavailable,
             ErrorCode::ExternalSystemUnavailable,
             "exit 42",
-            "42",
+            "ffprobe exited with status 42",
         ),
         (
             "Invalid data found when processing input",
             "\u{1}".repeat(70_000),
-            FailureClass::ExternalSystemUnavailable,
-            ErrorCode::ExternalSystemUnavailable,
+            FailureClass::WorkerCrash,
+            ErrorCode::WorkerCrash,
             "kill -TERM $$",
-            "signal",
+            "ffprobe was ended by signal 15",
         ),
     ] {
         let dir = tempfile::tempdir().expect("temporary probe fixture");
@@ -79,7 +79,7 @@ async fn oversized_ffprobe_stderr_preserves_classification_through_default_reade
             .expect("retained UTF-8 suffix")
             .0;
         let expected = format!(
-            "ffprobe exited with status {status}: [truncated {start} UTF-8 bytes] {}",
+            "{status}: [truncated {start} UTF-8 bytes] {}",
             &decoded[start..]
         );
         assert_eq!(

@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use voom_core::{FailureClass, OperationKind, VoomError};
 use voom_worker_protocol::{
-    ClientHandle, NdjsonOutcome, OperationRequest, ProgressFrame, WorkerCredentials,
+    ClientHandle, NdjsonOutcome, OperationRequest, ProgressFrame, ProtocolError, WorkerCredentials,
 };
 
 pub(super) const VALIDATION_ATTEMPTS: u32 = 3;
@@ -284,26 +284,41 @@ pub(crate) async fn open_worker_stream(
     context: &CoordinatorContext,
     request: OperationRequest,
 ) -> Result<voom_worker_protocol::NdjsonStream, LeaseOutcome> {
+    let key = voom_worker_protocol::owner_dispatch_idempotency_key(
+        context.incarnation_id,
+        dispatch.lease_id,
+    );
+    open_worker_stream_with_key(&key, child, credentials, context, request).await
+}
+
+pub(crate) async fn open_worker_stream_with_key(
+    idempotency_key: &str,
+    child: &dyn ClientHandle,
+    credentials: &WorkerCredentials,
+    context: &CoordinatorContext,
+    request: OperationRequest,
+) -> Result<voom_worker_protocol::NdjsonStream, LeaseOutcome> {
     let dispatch_stream = tokio::time::timeout(
         context.progress_timeout,
-        child.dispatch(
-            credentials,
-            &voom_worker_protocol::owner_dispatch_idempotency_key(
-                context.incarnation_id,
-                dispatch.lease_id,
-            ),
-            request,
-        ),
+        child.dispatch(credentials, idempotency_key, request),
     )
     .await;
     match dispatch_stream {
         Ok(Ok(stream)) => Ok(stream.frames),
         Ok(Err(error)) => Err(LeaseOutcome::Failure(
-            FailureClass::MalformedWorkerResult,
+            stream_failure_class(&error),
             format!("worker dispatch failed: {error}"),
             json!({}),
         )),
         Err(_) => Err(progress_timeout_outcome(context.progress_timeout)),
+    }
+}
+
+/// A worker that went away crashed; one that answered against the protocol sent a bad result.
+pub(crate) const fn stream_failure_class(error: &ProtocolError) -> FailureClass {
+    match error {
+        ProtocolError::ConnectionLost { .. } => FailureClass::WorkerCrash,
+        _ => FailureClass::MalformedWorkerResult,
     }
 }
 
@@ -318,14 +333,14 @@ pub(crate) async fn consume_progress_stream(
             Err(_) => return progress_timeout_outcome(progress_timeout),
             Ok(Err(error)) => {
                 return LeaseOutcome::Failure(
-                    FailureClass::MalformedWorkerResult,
+                    stream_failure_class(&error),
                     format!("worker progress stream failed: {error}"),
                     json!({}),
                 );
             }
             Ok(Ok(NdjsonOutcome::StreamEnd)) => {
                 return LeaseOutcome::Failure(
-                    FailureClass::MalformedWorkerResult,
+                    FailureClass::WorkerCrash,
                     "worker progress stream ended before a terminal frame".to_owned(),
                     json!({}),
                 );

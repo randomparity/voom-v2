@@ -39,6 +39,14 @@ fn service_at_capacity_maps_to_worker_crash_not_malformed() {
 }
 
 #[test]
+fn a_lost_connection_maps_to_worker_crash_not_malformed() {
+    let err = map_dispatch_protocol_error(&ProtocolError::ConnectionLost {
+        detail: "request: reset".to_owned(),
+    });
+    assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
+}
+
+#[test]
 fn dispatch_timeout_maps_to_worker_crash_not_malformed() {
     // A client-side dispatch timeout means the worker accepted the connection
     // but never sent a response — an unresponsive worker, not a corrupt result.

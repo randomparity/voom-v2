@@ -447,6 +447,8 @@ enum ScanFrame {
     /// Terminal success with `(discovered, skipped)`.
     Result(u64, u64),
     Crash,
+    /// The stream ends without a terminal frame.
+    GoAway,
 }
 
 impl ScriptedScanWorker {
@@ -527,6 +529,7 @@ impl ClientHandle for ScriptedScanWorker {
                         .await;
                         return;
                     }
+                    ScanFrame::GoAway => return,
                     ScanFrame::Crash => {
                         write_frame(
                             &mut writer,
@@ -562,12 +565,33 @@ enum SingleFileBehavior {
     Reused,
     /// The stream ends before any terminal frame, as when the worker dies.
     StreamEnd,
+    /// Answers with bytes that are not a frame.
+    Garbage,
+    /// Accepts the request and never answers.
+    Silent,
     /// Probe-only: refuses `dense.mkv` as oversized media and agrees on every other path.
     RefuseDense,
     /// Dense file: normalize actual content or mixed provider defects through production translation.
     RefuseNormalization {
         provider_defect: bool,
     },
+}
+
+async fn answers_without_a_frame(
+    behavior: SingleFileBehavior,
+    writer: &mut tokio::io::DuplexStream,
+) -> bool {
+    match behavior {
+        SingleFileBehavior::StreamEnd => {}
+        SingleFileBehavior::Silent => std::future::pending().await,
+        SingleFileBehavior::Garbage => {
+            tokio::io::AsyncWriteExt::write_all(writer, b"{}\n")
+                .await
+                .unwrap();
+        }
+        _ => return false,
+    }
+    true
 }
 
 #[derive(Debug)]
@@ -626,8 +650,7 @@ impl ClientHandle for ScriptedSingleFileWorker {
             .as_str()
             .is_some_and(|path| path.ends_with("dense.mkv"));
         tokio::spawn(async move {
-            if behavior == SingleFileBehavior::StreamEnd {
-                drop(writer);
+            if answers_without_a_frame(behavior, &mut writer).await {
                 return;
             }
             let run = voom_worker_protocol::tool_run_frame(request.lease_id, 0, started_run(&key));
@@ -1546,10 +1569,19 @@ impl ClientHandle for DenseProbeWorker {
 
 #[tokio::test]
 async fn fatal_scan_worker_crash_fails_session_and_lease() {
+    assert_scan_crash(ScanFrame::Crash, "scan worker failed").await;
+}
+
+#[tokio::test]
+async fn a_scan_worker_that_goes_away_fails_session_and_lease_as_a_crash() {
+    assert_scan_crash(ScanFrame::GoAway, "ended its stream before").await;
+}
+
+async fn assert_scan_crash(frame: ScanFrame, text: &str) {
     let fixture = pump_fixture().await;
     let context = fixture.context();
     let registry = registry_with(
-        ScriptedScanWorker::new(vec![ScanFrame::Crash]),
+        ScriptedScanWorker::new(vec![frame]),
         ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
         ScriptedSingleFileWorker::new(OperationKind::ProbeFile, SingleFileBehavior::Agree),
     );
@@ -1570,7 +1602,7 @@ async fn fatal_scan_worker_crash_fails_session_and_lease() {
     };
     assert_eq!(evidence, json!({}));
     assert_eq!(class, FailureClass::WorkerCrash);
-    assert!(reason.contains("scan worker failed"));
+    assert!(reason.contains(text));
     // The best-effort fail call is fire-and-forget; poll briefly for it.
     for _ in 0..100 {
         if session_status(&fixture).await == "failed" {
@@ -1754,6 +1786,29 @@ async fn reused_result_without_guard_is_refused() {
     };
     assert_eq!(summary["failed_content_count"], 1);
     assert!(only_evidence(&fixture).await.is_none());
+}
+
+#[tokio::test]
+async fn a_single_file_failure_keeps_its_class() {
+    for (behavior, expected) in [
+        (
+            SingleFileBehavior::Garbage,
+            FailureClass::MalformedWorkerResult,
+        ),
+        (SingleFileBehavior::Silent, FailureClass::WorkerTimeout),
+    ] {
+        for (hash, probe) in [
+            (behavior, SingleFileBehavior::Agree),
+            (SingleFileBehavior::Agree, behavior),
+        ] {
+            let fixture = pump_fixture().await;
+            let (outcome, _) = pump_one_candidate(&fixture, hash, probe, false).await;
+            let LeaseOutcome::Failure(class, reason, _) = outcome else {
+                unreachable!("{behavior:?} fails the session");
+            };
+            assert_eq!(class, expected, "{reason}");
+        }
+    }
 }
 
 /// A worker killed mid-dispatch fails the lease and publishes nothing.

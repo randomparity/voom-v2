@@ -324,6 +324,7 @@ pub(super) async fn probe_json_with(
     .await?;
     if !output.status.success() {
         return Err(classify_process_failure(
+            MediaTool::Ffprobe,
             &output,
             FfmpegError::FfprobeFailed,
         ));

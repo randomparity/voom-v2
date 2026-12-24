@@ -52,6 +52,9 @@ pub enum MkvtoolnixError {
     MkvmergeFailed(String),
     #[error("mkvmerge identify failed: {0}")]
     IdentifyFailed(String),
+    /// The system ended `mkvmerge` by a signal.
+    #[error("{0}")]
+    Crashed(String),
     #[error("output facts mismatch: {0}")]
     OutputFactsMismatch(String),
     #[error("mkvmerge config invalid: {0}")]

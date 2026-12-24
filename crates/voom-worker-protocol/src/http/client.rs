@@ -254,7 +254,7 @@ impl ClientHandle for HttpClient {
                 self.client
                     .request(req)
                     .await
-                    .map_err(|e| ProtocolError::InvalidPayload {
+                    .map_err(|e| ProtocolError::ConnectionLost {
                         detail: format!("request: {e}"),
                     })?;
             let status = resp.status();
@@ -263,7 +263,7 @@ impl ClientHandle for HttpClient {
                     .into_body()
                     .collect()
                     .await
-                    .map_err(|e| ProtocolError::InvalidPayload {
+                    .map_err(|e| ProtocolError::ConnectionLost {
                         detail: format!("body: {e}"),
                     })?
                     .to_bytes();
@@ -311,12 +311,12 @@ async fn read_response_line<R: AsyncBufReadExt + Unpin>(
         let chunk = reader
             .fill_buf()
             .await
-            .map_err(|e| ProtocolError::MalformedFrame {
+            .map_err(|e| ProtocolError::ConnectionLost {
                 detail: format!("response read: {e}"),
             })?;
         if chunk.is_empty() {
-            return Err(ProtocolError::MalformedFrame {
-                detail: "missing response/body separator".to_owned(),
+            return Err(ProtocolError::ConnectionLost {
+                detail: "the response ended before its first line".to_owned(),
             });
         }
         let newline = chunk.iter().position(|&b| b == b'\n');
