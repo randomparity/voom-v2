@@ -28,6 +28,7 @@ fn vaapi_profile(decode: voom_core::VideoDecodeMode) -> TranscodeVideoProfile {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
         copy_compatible: false,
     }
 }

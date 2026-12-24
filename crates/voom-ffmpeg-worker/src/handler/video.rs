@@ -1,11 +1,11 @@
 use crate::ffmpeg::{
-    FfmpegConfig, FfmpegError, VideoTranscodeInput, probe_input, run_ffmpeg_transcode,
+    FfmpegConfig, FfmpegError, InputProbe, VideoTranscodeInput, probe_input, run_ffmpeg_transcode,
 };
 use crate::observe::observe_file_facts;
 use std::path::{Path, PathBuf};
 use voom_worker_protocol::{
-    ObservedFileFacts, TranscodeVideoExpectedFacts, TranscodeVideoRequest, TranscodeVideoResult,
-    TranscodedVideo,
+    KeptOriginal, ObservedFileFacts, OriginalKeptReason, OverSizeLimit,
+    TranscodeVideoExpectedFacts, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
 };
 
 use super::binding::{validate_encoder_available, validate_video_hardware_binding};
@@ -44,28 +44,7 @@ pub async fn handle_transcode_video(
     let input_probe = probe_input(config, &input_path)
         .await
         .map_err(TranscodeVideoError::from)?;
-    if let Some(expected_codec) = &request.input.video_codec
-        && !codec_tokens_match(&input_probe.codec, expected_codec)
-    {
-        return Err(malformed_worker_result(
-            "input.video_codec",
-            format!(
-                "source codec `{}` does not match expected `{expected_codec}`",
-                input_probe.codec
-            ),
-        ));
-    }
-    if let Some(expected_pixel_format) = &request.input.video_pixel_format
-        && input_probe.pixel_format != *expected_pixel_format
-    {
-        return Err(malformed_worker_result(
-            "input.video_pixel_format",
-            format!(
-                "source pixel format `{}` does not match expected `{expected_pixel_format}`",
-                input_probe.pixel_format
-            ),
-        ));
-    }
+    verify_expected_video(request, &input_probe)?;
     if input_probe.video_stream_count != 1 {
         // The transcode maps one primary video; multiple primary streams
         // would silently drop the rest. Fail loud rather than lose data.
@@ -111,6 +90,16 @@ pub async fn handle_transcode_video(
     .map_err(TranscodeVideoError::from)?;
     let (input_post, output) =
         finalize_video_operation(&input_path, &output_path, &input_pre).await?;
+    if let Some(over) = over_size_limit(request, input_pre.size_bytes, output.size_bytes) {
+        return Ok(TranscodeVideoResult::OriginalKept(KeptOriginal {
+            provider: PROVIDER.to_owned(),
+            provider_version: config.provider_version.clone(),
+            input_pre,
+            input_post,
+            kept: OriginalKeptReason::OverSizeLimit(over),
+            hardware_assignment: request.hardware_assignment.clone(),
+        }));
+    }
 
     Ok(TranscodeVideoResult::Transcoded(TranscodedVideo {
         provider: PROVIDER.to_owned(),
@@ -126,6 +115,52 @@ pub async fn handle_transcode_video(
         hardware_assignment: request.hardware_assignment.clone(),
         copied_video: request.copy_video,
     }))
+}
+
+/// The source must still have the codec and pixel format that the plan was made for.
+fn verify_expected_video(
+    request: &TranscodeVideoRequest,
+    input_probe: &InputProbe,
+) -> Result<(), TranscodeVideoError> {
+    if let Some(expected_codec) = &request.input.video_codec
+        && !codec_tokens_match(&input_probe.codec, expected_codec)
+    {
+        return Err(malformed_worker_result(
+            "input.video_codec",
+            format!(
+                "source codec `{}` does not match expected `{expected_codec}`",
+                input_probe.codec
+            ),
+        ));
+    }
+    if let Some(expected_pixel_format) = &request.input.video_pixel_format
+        && input_probe.pixel_format != *expected_pixel_format
+    {
+        return Err(malformed_worker_result(
+            "input.video_pixel_format",
+            format!(
+                "source pixel format `{}` does not match expected `{expected_pixel_format}`",
+                input_probe.pixel_format
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A copied video is not measured: that step changes the container, not the size.
+fn over_size_limit(
+    request: &TranscodeVideoRequest,
+    source_bytes: u64,
+    result_bytes: u64,
+) -> Option<OverSizeLimit> {
+    let max_size_percent = request.profile.max_size_percent?;
+    let over =
+        u128::from(result_bytes) * 100 > u128::from(source_bytes) * u128::from(max_size_percent);
+    (over && !request.copy_video).then_some(OverSizeLimit {
+        source_bytes,
+        result_bytes,
+        max_size_percent,
+    })
 }
 
 /// Shared pre-ffmpeg flow for video transcode: validate the output path

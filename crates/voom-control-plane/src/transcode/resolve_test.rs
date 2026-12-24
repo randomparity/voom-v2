@@ -28,6 +28,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -147,5 +148,30 @@ fn inline_settings_reach_the_profile_that_the_planner_reads() {
         assert_eq!(resolved.deinterlace, expected, "{setting}");
         assert_eq!(resolved.tuning.b_frames, b_frames, "{setting}");
         assert_eq!(resolved.encoder_options.get("psy-rd"), Some("1.5"));
+    }
+}
+
+#[test]
+fn an_inline_size_limit_reaches_the_profile_that_the_worker_gets() {
+    for (setting, expected) in [
+        ("max_size_percent: 80", Some(80)),
+        ("max_size_percent: none", None),
+        ("", None),
+    ] {
+        let mut policy = voom_policy::compile_policy(&format!(
+            "policy \"p\" {{ phase v {{ transcode video to hevc {{ \
+             encoder: libx265 preset: medium crf: 20 {setting} }} }} }}"
+        ))
+        .unwrap()
+        .policy;
+        resolve_inline_profiles_in_policy(&mut policy).unwrap();
+
+        let voom_policy::CompiledOperation::TranscodeVideo(operation) =
+            &policy.phases[0].operations[0]
+        else {
+            unreachable!("the phase transcodes video");
+        };
+        let resolved = operation.resolved_profile.as_ref().unwrap();
+        assert_eq!(resolved.max_size_percent, expected, "{setting}");
     }
 }

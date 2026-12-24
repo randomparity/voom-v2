@@ -2366,6 +2366,7 @@ fn profile_videotoolbox_main10() -> voom_core::TranscodeVideoProfile {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -5045,10 +5046,13 @@ fn a_video_that_was_kept_with_the_same_settings_is_not_encoded_again() {
     renamed.name = "another-name".to_owned();
     let mut changed = resolved.clone();
     changed.crf = Some(30);
+    let mut limited = resolved.clone();
+    limited.max_size_percent = Some(80);
     for (kept, expected) in [
         (vec![kept_with(&resolved, id.0)], NodeStatus::NoOp),
         (vec![kept_with(&renamed, id.0)], NodeStatus::NoOp),
         (vec![kept_with(&changed, id.0)], NodeStatus::Planned),
+        (vec![kept_with(&limited, id.0)], NodeStatus::Planned),
         (vec![kept_with(&resolved, id.0 + 1)], NodeStatus::Planned),
         (Vec::new(), NodeStatus::Planned),
     ] {

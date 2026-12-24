@@ -574,6 +574,30 @@ transcode video to hevc {
 
 See [ADR 0170](../adr/0170-encoder-settings-with-one-meaning.md).
 
+#### Size limit
+
+`max_size_percent` keeps the original when the new file is not small enough:
+
+```
+transcode video to hevc {
+  encoder: libx265
+  preset: medium
+  crf: 20
+  max_size_percent: 80
+}
+```
+
+- The size of the whole new file is compared with the file it replaces. Above 80 percent the new
+  file is deleted and the original stays. Exactly 80 percent is accepted.
+- The value is a whole number from 1 to 1000. `none` means no limit, the same as leaving it out.
+- The size is known only when the file is finished, so a kept original takes as long as a
+  converted one. Later runs do not try it again; see "Output, re-runs, and partial failure".
+- Only a policy with its video settings inline can have a limit. Stored profiles have none.
+- Leave the limit out when size is not the reason for the conversion, such as for a device that
+  plays only HEVC.
+
+See [ADR 0175](../adr/0175-size-limit-for-converted-files.md).
+
 #### Encoder options
 
 These are options of one encoder, under the encoder's own names. Both names and values are quoted:
@@ -807,8 +831,10 @@ wrote are removed separately; see "Worker output in staging" below.
   `skipped`, and later phases go on with the original. `voom file explain` shows the reason and the
   numbers. Later runs skip the step while the file and the video settings are the same. When a later
   phase of the policy changes the file, such as its audio, the next run tests the video once more. To convert
-  these videos again, start a run with `--retest`; it applies to all files of the run. No setting leads to a kept
-  original yet ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
+  these videos again, start a run with `--retest`; it applies to all files of the run. Together
+  with `--resume-job-id` it does not repeat phases that the failed run finished. The setting
+  `max_size_percent` can lead to this; see "Size limit"
+  ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
 - **`verify artifact` is a durable read-only phase.** A successful phase reports
   `outcome: "verified"` without advancing the file version. Both
   `compliance execute` and `compliance report --job-id` include the persisted

@@ -1147,3 +1147,24 @@ fn inline_encoder_options_are_checked_against_the_list_of_the_encoder() {
         ["invalid_video_profile_setting"]
     );
 }
+
+#[test]
+fn an_inline_size_limit_is_a_percentage_or_none() {
+    let inline = |limit: &str| {
+        format!(
+            "policy \"p\" {{ phase a {{ transcode video to hevc {{ encoder: libx265 crf: 23 \
+             preset: medium max_size_percent: {limit} }} }} }}"
+        )
+    };
+    for limit in ["80", "100", "none"] {
+        let found = codes(&inline(limit));
+        assert!(found.is_empty(), "{limit}: {found:?}");
+    }
+    for limit in ["0", "1001", "79.5", "true", "small"] {
+        assert_eq!(
+            codes(&inline(limit)),
+            ["invalid_video_profile_setting"],
+            "{limit}"
+        );
+    }
+}

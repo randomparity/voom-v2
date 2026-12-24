@@ -147,6 +147,11 @@ node agent and every bundled worker together. Migration 0056 only adds the empty
 `kept_originals`. An older binary refuses the migrated database with `DB_SCHEMA_TOO_NEW`, so rolling
 back needs the pre-upgrade database snapshot.
 
+**Size limit / protocol 13 (ADR 0175).** Persisted `media_dispatch.schema` advances from 12 to 13
+with the worker protocol, so let running jobs finish, then drain or operator-disposition unfinished
+schema-12 media work exactly as for protocol 5 above. Upgrade the control plane, every node agent and
+every bundled worker together. There is no database migration.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

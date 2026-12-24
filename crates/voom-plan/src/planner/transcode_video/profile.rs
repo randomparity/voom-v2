@@ -87,6 +87,9 @@ fn canonical_form(s: &VideoProfileSettings) -> String {
     }
     parts.extend(s.tuning.parts());
     parts.extend(s.encoder_options.parts());
+    if let Some(limit) = s.max_size_percent {
+        parts.push(format!("max_size_percent={limit}"));
+    }
     parts.join(";")
 }
 

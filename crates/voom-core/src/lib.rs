@@ -120,8 +120,8 @@ pub mod transcode_video_profile {
         TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
         canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
         is_supported_transcode_video_codec, is_supported_transcode_video_container,
-        normalize_codec_token, pixel_format_conforms, resolve_output_pixel_format,
-        validate_deinterlace, validate_profile_against_descriptor,
+        normalize_codec_token, parse_max_size_percent, pixel_format_conforms,
+        resolve_output_pixel_format, validate_deinterlace, validate_profile_against_descriptor,
     };
 }
 
@@ -188,8 +188,8 @@ pub use transcode_video_profile::{
     TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
     canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
     is_supported_transcode_video_codec, is_supported_transcode_video_container,
-    normalize_codec_token, pixel_format_conforms, resolve_output_pixel_format,
-    validate_deinterlace, validate_profile_against_descriptor,
+    normalize_codec_token, parse_max_size_percent, pixel_format_conforms,
+    resolve_output_pixel_format, validate_deinterlace, validate_profile_against_descriptor,
 };
 pub use version::VersionInfo;
 
@@ -210,4 +210,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;

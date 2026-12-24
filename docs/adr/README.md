@@ -155,3 +155,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0172](0172-one-more-attempt-after-a-crash.md) | Try a step once more after a crash | Accepted |
 | [0173](0173-a-failed-audio-step-starts-over.md) | A failed audio step starts over in a new folder | Accepted |
 | [0174](0174-a-video-step-can-keep-the-original.md) | A video step can keep the original | Accepted |
+| [0175](0175-size-limit-for-converted-files.md) | A size limit for converted files | Accepted |
