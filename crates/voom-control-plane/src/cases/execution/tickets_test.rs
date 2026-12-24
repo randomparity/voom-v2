@@ -220,74 +220,32 @@ async fn ticket_lifecycle_in_tx_rolls_back_rows_and_events_together() {
 }
 
 #[tokio::test]
-async fn pre_lease_no_eligible_worker_requeues_without_creating_lease() {
+async fn pre_lease_failure_rejects_a_ticket_that_waits_for_its_second_attempt() {
     let (cp, _tmp) = cp().await;
     let t = cp
-        .create_ticket(ticket_with_max_attempts("test.noop", 3))
+        .create_ticket(ticket_with_max_attempts("test.noop", 2))
         .await
         .unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
-
-    let now = T0 + TDuration::seconds(5);
-    let (ticket, terminal) = recorded(
-        cp.record_pre_lease_ticket_failure(t.id, FailureClass::NoEligibleWorker, now)
-            .await
-            .unwrap(),
-    );
-
-    assert!(!terminal);
-    assert_eq!(ticket.state, TicketState::Ready);
-    assert_eq!(ticket.attempt, 1);
-    assert!(ticket.next_eligible_at >= now);
-    assert!(ticket.next_eligible_at <= now + TDuration::seconds(10));
-    assert_eq!(lease_count(&cp).await, 0);
-    assert_eq!(event_count(&cp, EventKind::LeaseAcquired).await, 0);
-    assert_eq!(event_count(&cp, EventKind::LeaseReleased).await, 0);
-
-    let page = events(&cp, EventKind::TicketFailedRetriable).await;
-    assert_eq!(page.items.len(), 1);
-    let voom_events::Event::TicketFailedRetriable(payload) = &page.items[0].envelope.payload else {
-        panic!("expected TicketFailedRetriable payload");
-    };
-    assert_eq!(payload.ticket_id, t.id);
-    assert_eq!(payload.attempt, 1);
-    assert_eq!(payload.max_attempts, 3);
-    assert_eq!(payload.class, FailureClass::NoEligibleWorker);
-    assert_eq!(
-        payload.reason,
-        "no eligible worker before lease acquisition"
-    );
-    assert_eq!(payload.next_eligible_at, ticket.next_eligible_at);
-    assert_eq!(event_count(&cp, EventKind::TicketFailedTerminal).await, 0);
-}
-
-#[tokio::test]
-async fn pre_lease_no_eligible_worker_rejects_retry_before_next_eligible_at() {
-    let (cp, _tmp) = cp().await;
-    let t = cp
-        .create_ticket(ticket_with_max_attempts("test.noop", 3))
+    sqlx::query("UPDATE tickets SET next_eligible_at = '1970-01-01T00:01:00Z' WHERE id = ?")
+        .bind(i64::try_from(t.id.0).unwrap())
+        .execute(cp.pool_for_test())
         .await
         .unwrap();
-    cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
-
-    let now = T0 + TDuration::seconds(5);
-    let (first, _) = recorded(
-        cp.record_pre_lease_ticket_failure(t.id, FailureClass::NoEligibleWorker, now)
-            .await
-            .unwrap(),
-    );
 
     let err = cp
-        .record_pre_lease_ticket_failure(t.id, FailureClass::NoEligibleWorker, now)
+        .record_pre_lease_ticket_failure(
+            t.id,
+            FailureClass::NoEligibleWorker,
+            T0 + TDuration::seconds(5),
+        )
         .await
         .unwrap_err();
 
     assert!(matches!(err, VoomError::Conflict(_)));
     let unchanged = cp.tickets().get(t.id).await.unwrap().unwrap();
-    assert_eq!(unchanged.attempt, first.attempt);
+    assert_eq!(unchanged.attempt, 0);
     assert_eq!(unchanged.state, TicketState::Ready);
-    assert_eq!(unchanged.next_eligible_at, first.next_eligible_at);
-    assert_eq!(event_count(&cp, EventKind::TicketFailedRetriable).await, 1);
     assert_eq!(event_count(&cp, EventKind::TicketFailedTerminal).await, 0);
 }
 
@@ -300,7 +258,7 @@ async fn pre_lease_ambiguous_worker_selection_terminal_fails_immediately() {
         .unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
 
-    let (ticket, terminal) = recorded(
+    let ticket = recorded(
         cp.record_pre_lease_ticket_failure(
             t.id,
             FailureClass::AmbiguousWorkerSelection,
@@ -310,7 +268,6 @@ async fn pre_lease_ambiguous_worker_selection_terminal_fails_immediately() {
         .unwrap(),
     );
 
-    assert!(terminal);
     assert_eq!(ticket.state, TicketState::Failed);
     assert_eq!(ticket.attempt, 1);
     assert_eq!(lease_count(&cp).await, 0);
@@ -355,15 +312,15 @@ async fn pre_lease_ambiguous_worker_selection_terminal_fails_immediately() {
 }
 
 #[tokio::test]
-async fn pre_lease_no_eligible_worker_terminal_fails_when_attempts_exhausted() {
+async fn pre_lease_no_eligible_worker_terminal_fails_while_attempts_remain() {
     let (cp, _tmp) = cp().await;
     let t = cp
-        .create_ticket(ticket_with_max_attempts("test.noop", 1))
+        .create_ticket(ticket_with_max_attempts("test.noop", 2))
         .await
         .unwrap();
     cp.mark_ready_if_unblocked(t.id, T0).await.unwrap();
 
-    let (ticket, terminal) = recorded(
+    let ticket = recorded(
         cp.record_pre_lease_ticket_failure(
             t.id,
             FailureClass::NoEligibleWorker,
@@ -373,7 +330,6 @@ async fn pre_lease_no_eligible_worker_terminal_fails_when_attempts_exhausted() {
         .unwrap(),
     );
 
-    assert!(terminal);
     assert_eq!(ticket.state, TicketState::Failed);
     assert_eq!(ticket.attempt, 1);
     assert_eq!(event_count(&cp, EventKind::TicketFailedRetriable).await, 0);
@@ -385,7 +341,7 @@ async fn pre_lease_no_eligible_worker_terminal_fails_when_attempts_exhausted() {
     };
     assert_eq!(payload.ticket_id, t.id);
     assert_eq!(payload.attempt, 1);
-    assert_eq!(payload.max_attempts, 1);
+    assert_eq!(payload.max_attempts, 2);
     assert_eq!(payload.class, FailureClass::NoEligibleWorker);
 }
 
@@ -530,14 +486,14 @@ async fn pre_lease_failure_after_job_cancellation_preserves_ticket_history() {
     }
 }
 
-/// The guard reads the parent job, so an open job must still take the existing
-/// retry path rather than being mistaken for a cancelled one.
+/// The guard reads the parent job, so an open job must still record its
+/// failure rather than being mistaken for a cancelled one.
 #[tokio::test]
 async fn pre_lease_failure_for_an_open_job_still_records() {
     let (cp, _tmp) = cp().await;
     let t = ready_job_ticket(&cp).await;
 
-    let (ticket, terminal) = recorded(
+    let ticket = recorded(
         cp.record_pre_lease_ticket_failure(
             t.id,
             FailureClass::NoEligibleWorker,
@@ -547,10 +503,9 @@ async fn pre_lease_failure_for_an_open_job_still_records() {
         .unwrap(),
     );
 
-    assert!(!terminal);
-    assert_eq!(ticket.state, TicketState::Ready);
+    assert_eq!(ticket.state, TicketState::Failed);
     assert_eq!(ticket.attempt, 1);
-    assert_eq!(event_count(&cp, EventKind::TicketFailedRetriable).await, 1);
+    assert_eq!(event_count(&cp, EventKind::TicketFailedTerminal).await, 1);
 }
 
 async fn ready_job_ticket(cp: &crate::ControlPlane) -> Ticket {
@@ -569,9 +524,9 @@ async fn ready_job_ticket(cp: &crate::ControlPlane) -> Ticket {
     cp.tickets().get(t.id).await.unwrap().unwrap()
 }
 
-fn recorded(outcome: PreLeaseFailureOutcome) -> (Ticket, bool) {
+fn recorded(outcome: PreLeaseFailureOutcome) -> Ticket {
     match outcome {
-        PreLeaseFailureOutcome::Recorded { ticket, terminal } => (ticket, terminal),
+        PreLeaseFailureOutcome::Recorded { ticket } => ticket,
         PreLeaseFailureOutcome::JobCancelled { ticket } => {
             panic!("ticket {} unexpectedly reported a cancelled job", ticket.id)
         }

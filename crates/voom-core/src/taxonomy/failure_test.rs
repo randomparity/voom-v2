@@ -58,7 +58,6 @@ fn retriable_partition_matches_spec() {
         FailureClass::CommitFailure,
     ];
     for c in retriable {
-        assert!(c.is_retriable(), "{c:?} should be retriable");
         assert_eq!(c.retry_class(), FailureRetryClass::Retriable);
     }
 
@@ -71,7 +70,6 @@ fn retriable_partition_matches_spec() {
         FailureClass::MalformedMedia,
     ];
     for c in non_retriable {
-        assert!(!c.is_retriable(), "{c:?} should not be retriable");
         assert_eq!(c.retry_class(), FailureRetryClass::NonRetriable);
     }
 
@@ -83,8 +81,18 @@ fn retriable_partition_matches_spec() {
         FailureClass::PriorityPolicyConflict,
     ];
     for c in operator_required {
-        assert!(!c.is_retriable(), "{c:?} should not be retriable");
         assert_eq!(c.retry_class(), FailureRetryClass::OperatorRequired);
+    }
+}
+
+#[test]
+fn only_a_crash_is_retried_automatically() {
+    for class in FailureClass::ALL {
+        assert_eq!(
+            class.is_retried_automatically(),
+            *class == FailureClass::WorkerCrash,
+            "{class:?}"
+        );
     }
 }
 
@@ -172,7 +180,6 @@ fn malformed_media_is_non_retriable_and_round_trips_its_own_error_code() {
         FailureClass::MalformedMedia.retry_class(),
         FailureRetryClass::NonRetriable
     );
-    assert!(!FailureClass::MalformedMedia.is_retriable());
     assert_eq!(
         FailureClass::MalformedMedia.into_error_code(),
         ErrorCode::MalformedMedia

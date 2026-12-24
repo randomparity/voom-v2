@@ -50,7 +50,6 @@ pub(super) enum SettlementMode {
 #[derive(Debug)]
 pub(super) enum SpawnOutcome {
     Spawned(Vec<String>),
-    PreLeaseRetriable,
     PreLeaseTerminal(VoomError),
     CapacityDeferred,
     AcceleratorUnavailable(Vec<String>),
@@ -351,18 +350,15 @@ impl WorkflowExecutor {
             .control_plane
             .record_pre_lease_ticket_failure(ticket_id, class, self.control_plane.clock().now())
             .await?;
-        let PreLeaseFailureOutcome::Recorded { terminal, .. } = outcome else {
+        if matches!(outcome, PreLeaseFailureOutcome::JobCancelled { .. }) {
             return Ok(SpawnOutcome::JobCancelled);
-        };
-        state.summary.failure_count += u64::from(terminal);
-        if terminal {
-            // Node-local settlement re-reads every failed media row and would replace
-            // this cause with a generic one; the row is already folded into the run.
-            state.summary.record_failure(operation, class);
-            state.node_local_settled.insert(ticket_id);
-            return Ok(SpawnOutcome::PreLeaseTerminal(source));
         }
-        Ok(SpawnOutcome::PreLeaseRetriable)
+        state.summary.failure_count += 1;
+        // Node-local settlement re-reads every failed media row and would replace
+        // this cause with a generic one; the row is already folded into the run.
+        state.summary.record_failure(operation, class);
+        state.node_local_settled.insert(ticket_id);
+        Ok(SpawnOutcome::PreLeaseTerminal(source))
     }
 
     /// Fail an undecodable ready ticket terminally without a lease (#956,

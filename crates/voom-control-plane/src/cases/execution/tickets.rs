@@ -4,16 +4,11 @@
 
 use time::OffsetDateTime;
 use voom_core::{FailureClass, IssueId, TicketId, VoomError};
-use voom_events::payload::{
-    TicketCreatedPayload, TicketFailedRetriablePayload, TicketFailedTerminalPayload,
-    TicketReadyPayload,
-};
+use voom_events::payload::{TicketCreatedPayload, TicketFailedTerminalPayload, TicketReadyPayload};
 use voom_events::{Event, SubjectType};
 use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::JobState;
-use voom_store::repo::execution::tickets::{
-    NewTicket, PreLeaseFailureTransition, Ticket, TicketState,
-};
+use voom_store::repo::execution::tickets::{NewTicket, Ticket, TicketState};
 
 use crate::ControlPlane;
 
@@ -30,9 +25,9 @@ pub(crate) struct MarkReadyTransactionObserver {
 /// What `record_pre_lease_ticket_failure` did with a selection failure.
 #[derive(Debug, Clone)]
 pub enum PreLeaseFailureOutcome {
-    /// The failure consumed an attempt: the ticket is retry-scheduled, or
-    /// terminally failed when `terminal`.
-    Recorded { ticket: Ticket, terminal: bool },
+    /// The ticket failed. No worker had it, so there is no crash to retry
+    /// (ADR 0172).
+    Recorded { ticket: Ticket },
     /// The ticket's parent job was already cancelled, so nothing was written;
     /// `ticket` is the unchanged row.
     JobCancelled { ticket: Ticket },
@@ -188,15 +183,11 @@ impl ControlPlane {
                 "pre-lease failure: ticket {ticket_id} attempt overflow"
             ))
         })?;
-        let terminal =
-            class == FailureClass::AmbiguousWorkerSelection || next_attempt >= ticket.max_attempts;
-        let ticket = self
-            .transition_pre_lease_failure_ticket(&mut tx, &ticket, next_attempt, terminal, now)
-            .await?;
-        self.emit_pre_lease_failure_event(&mut tx, &ticket, terminal, reason, class, now)
+        let (ticket, _) = self
+            .fail_ticket_before_lease_in_tx(&mut tx, &ticket, next_attempt, reason, class, now)
             .await?;
         commit_tx(tx).await?;
-        Ok(PreLeaseFailureOutcome::Recorded { ticket, terminal })
+        Ok(PreLeaseFailureOutcome::Recorded { ticket })
     }
 
     /// Terminally fail a ticket the caller's transaction just made ready, because
@@ -216,96 +207,46 @@ impl ControlPlane {
         if self.ticket_job_cancelled_in_tx(tx, ticket).await? {
             return Ok(());
         }
-        let failed = self
-            .transition_pre_lease_failure_ticket(tx, ticket, ticket.attempt + 1, true, now)
-            .await?;
-        self.emit_pre_lease_failure_event(tx, &failed, true, reason, class, now)
+        self.fail_ticket_before_lease_in_tx(tx, ticket, ticket.attempt + 1, reason, class, now)
             .await?;
         Ok(())
     }
 
-    pub(super) async fn transition_pre_lease_failure_ticket(
+    /// Fail a ticket that no worker has, open its `terminal_failure` issue and
+    /// append the event.
+    pub(super) async fn fail_ticket_before_lease_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         ticket: &Ticket,
         next_attempt: u32,
-        terminal: bool,
-        now: OffsetDateTime,
-    ) -> Result<Ticket, VoomError> {
-        let transition = if terminal {
-            PreLeaseFailureTransition::Terminal
-        } else {
-            let mut shot = self.snapshot_rng();
-            let backoff = voom_store::repo::execution::tickets::SqliteTicketRepo::default_backoff(
-                next_attempt,
-                &mut shot,
-            );
-            PreLeaseFailureTransition::RetryAt(now + backoff)
-        };
-        self.tickets()
-            .transition_ready_before_lease_failure_in_tx(
-                tx,
-                ticket.id,
-                ticket.attempt,
-                next_attempt,
-                transition,
-                now,
-            )
-            .await
-    }
-
-    /// Append the pre-lease failure event; on the terminal branch, first open
-    /// the ticket-only `terminal_failure` issue and return its id.
-    pub(super) async fn emit_pre_lease_failure_event(
-        &self,
-        tx: &mut StoreTx<'_>,
-        ticket: &Ticket,
-        terminal: bool,
         reason: &str,
         class: FailureClass,
         now: OffsetDateTime,
-    ) -> Result<Option<IssueId>, VoomError> {
-        if terminal {
-            // No lease exists on the pre-lease selection-failure path.
-            let issue_id = self
-                .open_terminal_failure_issue_in_tx(tx, ticket.id, None, class, reason, now)
-                .await?;
-            append_event(
-                &self.events(),
-                tx,
-                SubjectType::Ticket,
-                Some(ticket.id.0),
-                now,
-                Event::TicketFailedTerminal(TicketFailedTerminalPayload {
-                    ticket_id: ticket.id,
-                    attempt: ticket.attempt,
-                    max_attempts: ticket.max_attempts,
-                    reason: reason.to_owned(),
-                    class,
-                    issue_id: Some(issue_id),
-                }),
-            )
+    ) -> Result<(Ticket, IssueId), VoomError> {
+        let failed = self
+            .tickets()
+            .fail_ready_before_lease_in_tx(tx, ticket.id, ticket.attempt, next_attempt, now)
             .await?;
-            Ok(Some(issue_id))
-        } else {
-            append_event(
-                &self.events(),
-                tx,
-                SubjectType::Ticket,
-                Some(ticket.id.0),
-                now,
-                Event::TicketFailedRetriable(TicketFailedRetriablePayload {
-                    ticket_id: ticket.id,
-                    attempt: ticket.attempt,
-                    max_attempts: ticket.max_attempts,
-                    reason: reason.to_owned(),
-                    class,
-                    next_eligible_at: ticket.next_eligible_at,
-                }),
-            )
+        let issue_id = self
+            .open_terminal_failure_issue_in_tx(tx, failed.id, None, class, reason, now)
             .await?;
-            Ok(None)
-        }
+        append_event(
+            &self.events(),
+            tx,
+            SubjectType::Ticket,
+            Some(failed.id.0),
+            now,
+            Event::TicketFailedTerminal(TicketFailedTerminalPayload {
+                ticket_id: failed.id,
+                attempt: failed.attempt,
+                max_attempts: failed.max_attempts,
+                reason: reason.to_owned(),
+                class,
+                issue_id: Some(issue_id),
+            }),
+        )
+        .await?;
+        Ok((failed, issue_id))
     }
 }
 

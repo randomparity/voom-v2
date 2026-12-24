@@ -26,7 +26,6 @@ fn duplicate_idempotency_key_maps_to_worker_crash_not_malformed() {
         original_status: "active".to_owned(),
     });
     assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
-    assert!(err.failure_class().is_retriable());
 }
 
 #[test]
@@ -37,7 +36,6 @@ fn service_at_capacity_maps_to_worker_crash_not_malformed() {
     // MalformedWorkerResult.
     let err = map_dispatch_protocol_error(&ProtocolError::ServiceAtCapacity);
     assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
-    assert!(err.failure_class().is_retriable());
 }
 
 #[test]
@@ -51,7 +49,6 @@ fn dispatch_timeout_maps_to_worker_crash_not_malformed() {
         detail: "dispatch: worker did not send a response line".to_owned(),
     });
     assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
-    assert!(err.failure_class().is_retriable());
 }
 
 #[tokio::test]

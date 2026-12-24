@@ -756,7 +756,7 @@ impl SqliteLeaseRepo {
             concat!(module_path!(), ": ", stringify!(ticket_id_i)),
         )?);
         let attempts_remain = attempt < max_attempts;
-        let retriable = class.is_retriable();
+        let retriable = class.is_retried_automatically();
         let now_str = iso8601(now)?;
         let release_reason = if retriable && attempts_remain {
             ReleaseReason::FailedRetriable
