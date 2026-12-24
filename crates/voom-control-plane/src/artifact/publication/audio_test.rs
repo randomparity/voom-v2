@@ -146,3 +146,52 @@ fn normalized_audio_facts_preserve_checked_optional_observations() {
             .is_err()
     );
 }
+
+#[test]
+fn every_setting_of_an_added_track_changes_its_key() {
+    let planned = NewAudioSynthesisOperation {
+        operation_key: "synthesize:1:node".to_owned(),
+        planned_operation_id: "node".to_owned(),
+        source_file_version_id: FileVersionId(1),
+        source_media_snapshot_id: MediaSnapshotId(1),
+        target_codec: "aac".to_owned(),
+        target_channels: 2,
+        container: "mkv".to_owned(),
+        target_path: String::new(),
+    };
+    let track = |index: u32| NewAudioSynthesisCompanion {
+        companion_id: format!("companion-{index}"),
+        source_snapshot_stream_id: format!("stream-{index}"),
+        source_provider_stream_index: index,
+        result_snapshot_stream_id: format!("companion-{index}"),
+    };
+    let codec = NewAudioSynthesisOperation {
+        target_codec: "opus".to_owned(),
+        ..planned.clone()
+    };
+    let channels = NewAudioSynthesisOperation {
+        target_channels: 1,
+        ..planned.clone()
+    };
+    let container = NewAudioSynthesisOperation {
+        container: "mp4".to_owned(),
+        ..planned.clone()
+    };
+    let rescanned = NewAudioSynthesisOperation {
+        source_media_snapshot_id: MediaSnapshotId(2),
+        ..planned.clone()
+    };
+    let key = synthesis_key_with_settings;
+    let first = key(&planned, &[track(1)], false);
+    let keys = std::collections::HashSet::from([
+        first.clone(),
+        key(&planned, &[track(1)], true),
+        key(&planned, &[track(2)], false),
+        key(&planned, &[track(1), track(2)], false),
+        key(&codec, &[track(1)], false),
+        key(&channels, &[track(1)], false),
+        key(&container, &[track(1)], false),
+    ]);
+    assert_eq!(keys.len(), 7, "{keys:?}");
+    assert_eq!(key(&rescanned, &[track(1)], false), first);
+}

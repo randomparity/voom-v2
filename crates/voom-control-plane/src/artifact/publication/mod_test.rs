@@ -1262,50 +1262,64 @@ async fn an_added_track_with_changed_settings_is_new_work() {
     ];
     for state in states {
         for (before, after) in changes {
-            let owned = owner_commit().await;
-            synthesis_ticket(&owned).await;
-            let cp = &owned.fixture.cp;
-            admit_synthesis(cp, LeaseId(1)).await.unwrap();
-            owned.sql(state).await;
-            owned.fixture.sql_release_lease_and_hold(2).await;
-            let old = synthesis_operations(&owned).await;
-            owned
-                .sql(&format!(
-                    "UPDATE tickets SET payload = replace(payload, '{before}', '{after}')"
-                ))
-                .await;
+            for earlier_version in [false, true] {
+                let case = format!("{state}, {after}, earlier version: {earlier_version}");
+                let owned = owner_commit().await;
+                synthesis_ticket(&owned).await;
+                let cp = &owned.fixture.cp;
+                admit_synthesis(cp, LeaseId(1)).await.unwrap();
+                if earlier_version {
+                    use_key_of_earlier_version(&owned).await;
+                }
+                owned.sql(state).await;
+                owned.fixture.sql_release_lease_and_hold(2).await;
+                let old = synthesis_operations(&owned).await;
+                owned
+                    .sql(&format!(
+                        "UPDATE tickets SET payload = replace(payload, '{before}', '{after}')"
+                    ))
+                    .await;
 
-            admit_synthesis(cp, LeaseId(2)).await.unwrap();
+                admit_synthesis(cp, LeaseId(2)).await.unwrap();
 
-            let all = synthesis_operations(&owned).await;
-            let [first, second] = all.as_slice() else {
-                unreachable!("{state}, {after}: one operation for each setting: {all:?}");
-            };
-            assert_eq!(first, &old[0], "{state}, {after}: the old one is unchanged");
-            assert_ne!(first.target_path, second.target_path, "{state}, {after}");
-            assert_eq!((second.generation, second.lease), (0, Some(2)));
+                let all = synthesis_operations(&owned).await;
+                let [first, second] = all.as_slice() else {
+                    unreachable!("{case}: one operation for each setting: {all:?}");
+                };
+                assert_eq!(first, &old[0], "{case}: the old one is unchanged");
+                assert_ne!(first.target_path, second.target_path, "{case}");
+                assert_eq!((second.generation, second.lease), (0, Some(2)), "{case}");
+            }
         }
     }
 }
 
-/// Keys did not name the settings before #1269.
+const EARLIER_KEY: &str = "synthesize:9000001:node-synthesis";
+
+/// Stores the only operation as VOOM did before #1269, when keys did not name the settings.
+async fn use_key_of_earlier_version(owned: &OwnerCommit) {
+    let created = &synthesis_operations(owned).await[0];
+    assert!(
+        created.key.starts_with(&format!("{EARLIER_KEY}:")),
+        "{created:?}"
+    );
+    let token = |key: &str| blake3::hash(key.as_bytes()).to_hex()[..16].to_owned();
+    let (new, earlier) = (token(&created.key), token(EARLIER_KEY));
+    owned
+        .sql(&format!(
+            "UPDATE audio_synthesis_operations SET operation_key = '{EARLIER_KEY}', \
+             target_path = replace(target_path, '{new}', '{earlier}')"
+        ))
+        .await;
+}
+
 #[tokio::test]
 async fn an_added_track_finds_its_operation_under_the_key_of_an_earlier_version() {
     let owned = owner_commit().await;
     synthesis_ticket(&owned).await;
     let cp = &owned.fixture.cp;
     admit_synthesis(cp, LeaseId(1)).await.unwrap();
-    let key = "synthesize:9000001:node-synthesis";
-    let created = &synthesis_operations(&owned).await[0];
-    assert!(created.key.starts_with(&format!("{key}:")), "{created:?}");
-    let token = |key: &str| blake3::hash(key.as_bytes()).to_hex()[..16].to_owned();
-    let (new, earlier) = (token(&created.key), token(key));
-    owned
-        .sql(&format!(
-            "UPDATE audio_synthesis_operations SET operation_key = '{key}', \
-             target_path = replace(target_path, '{new}', '{earlier}')"
-        ))
-        .await;
+    use_key_of_earlier_version(&owned).await;
     owned.fixture.sql_release_lease_and_hold(2).await;
 
     admit_synthesis(cp, LeaseId(2)).await.unwrap();
@@ -1314,7 +1328,7 @@ async fn an_added_track_finds_its_operation_under_the_key_of_an_earlier_version(
     let [found] = all.as_slice() else {
         unreachable!("the earlier operation goes on: {all:?}");
     };
-    assert_eq!((found.key.as_str(), found.generation), (key, 1));
+    assert_eq!((found.key.as_str(), found.generation), (EARLIER_KEY, 1));
 }
 
 #[derive(Debug, PartialEq)]

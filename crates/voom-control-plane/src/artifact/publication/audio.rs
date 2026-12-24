@@ -1161,6 +1161,7 @@ async fn plan_synthesis_in_tx(
         .await?
         .ok_or_else(|| VoomError::database("synthesis staging root missing".to_owned()))?;
     let companions = synthesis_companions(audio)?;
+    let for_compatibility = selection.compatibility.is_some();
     let target_channels = u32::try_from(
         selection
             .target_channels
@@ -1181,7 +1182,8 @@ async fn plan_synthesis_in_tx(
     let earlier =
         SqliteAudioSynthesisOperationRepo::get_by_key_in_tx(tx, &planned.operation_key).await?;
     if !earlier.is_some_and(|earlier| earlier.has_settings_of(&planned, &companions)) {
-        planned.operation_key = synthesis_key_with_settings(&planned, &companions);
+        planned.operation_key =
+            synthesis_key_with_settings(&planned, &companions, for_compatibility);
     }
     let target = ProviderRelativeLocator::new(committed_audio_path(
         "operation",
@@ -1222,6 +1224,7 @@ fn synthesis_companions(audio: &Value) -> Result<Vec<NewAudioSynthesisCompanion>
 fn synthesis_key_with_settings(
     planned: &NewAudioSynthesisOperation,
     companions: &[NewAudioSynthesisCompanion],
+    for_compatibility: bool,
 ) -> String {
     let tracks: Vec<_> = companions
         .iter()
@@ -1236,7 +1239,8 @@ fn synthesis_key_with_settings(
         planned.target_codec,
         planned.target_channels,
         planned.container,
-        tracks
+        tracks,
+        for_compatibility
     ]);
     let token = blake3::hash(settings.to_string().as_bytes()).to_hex();
     format!("{}:{token}", planned.operation_key)
