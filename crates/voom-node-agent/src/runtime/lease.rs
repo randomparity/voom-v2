@@ -284,16 +284,23 @@ pub(crate) async fn open_worker_stream(
     context: &CoordinatorContext,
     request: OperationRequest,
 ) -> Result<voom_worker_protocol::NdjsonStream, LeaseOutcome> {
+    let key = voom_worker_protocol::owner_dispatch_idempotency_key(
+        context.incarnation_id,
+        dispatch.lease_id,
+    );
+    open_worker_stream_with_key(&key, child, credentials, context, request).await
+}
+
+pub(crate) async fn open_worker_stream_with_key(
+    idempotency_key: &str,
+    child: &dyn ClientHandle,
+    credentials: &WorkerCredentials,
+    context: &CoordinatorContext,
+    request: OperationRequest,
+) -> Result<voom_worker_protocol::NdjsonStream, LeaseOutcome> {
     let dispatch_stream = tokio::time::timeout(
         context.progress_timeout,
-        child.dispatch(
-            credentials,
-            &voom_worker_protocol::owner_dispatch_idempotency_key(
-                context.incarnation_id,
-                dispatch.lease_id,
-            ),
-            request,
-        ),
+        child.dispatch(credentials, idempotency_key, request),
     )
     .await;
     match dispatch_stream {

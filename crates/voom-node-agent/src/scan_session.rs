@@ -563,7 +563,7 @@ async fn dispatch_until_terminal(
     idempotency_key: &str,
     progress_timeout: Duration,
     tool_runs: &ToolRunScope,
-) -> Result<WorkerTerminal, String> {
+) -> Result<WorkerTerminal, PumpFailure> {
     let mut stream = open_dispatch_stream(
         child,
         credentials,
@@ -571,15 +571,27 @@ async fn dispatch_until_terminal(
         request,
         progress_timeout,
     )
-    .await
-    .map_err(|failure| failure.reason)?;
+    .await?;
     loop {
         let frame = tokio::time::timeout(progress_timeout, stream.next_frame()).await;
         match frame {
-            Err(_) => return Err(format!("worker made no progress for {progress_timeout:?}")),
-            Ok(Err(error)) => return Err(format!("worker stream failed: {error}")),
+            Err(_) => {
+                return Err(PumpFailure::new(
+                    FailureClass::WorkerTimeout,
+                    format!("worker made no progress for {progress_timeout:?}"),
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err(PumpFailure::new(
+                    stream_failure_class(&error),
+                    format!("worker stream failed: {error}"),
+                ));
+            }
             Ok(Ok(NdjsonOutcome::StreamEnd)) => {
-                return Err("worker ended its stream before a terminal frame".to_owned());
+                return Err(PumpFailure::new(
+                    FailureClass::WorkerCrash,
+                    "worker ended its stream before a terminal frame",
+                ));
             }
             // Single-file operations carry no interesting progress frames.
             Ok(Ok(NdjsonOutcome::Frame(ProgressFrame::Progress { .. }))) => {}
@@ -587,12 +599,18 @@ async fn dispatch_until_terminal(
                 tool_runs.report(report);
             }
             Ok(Ok(NdjsonOutcome::Frame(_))) => {
-                return Err("worker emitted a terminal frame as non-terminal progress".to_owned());
+                return Err(PumpFailure::new(
+                    FailureClass::MalformedWorkerResult,
+                    "worker emitted a terminal frame as non-terminal progress",
+                ));
             }
             Ok(Ok(NdjsonOutcome::Terminated(
                 ProgressFrame::Progress { .. } | ProgressFrame::ToolRun { .. },
             ))) => {
-                return Err("worker terminated with a progress frame".to_owned());
+                return Err(PumpFailure::new(
+                    FailureClass::MalformedWorkerResult,
+                    "worker terminated with a progress frame",
+                ));
             }
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Result { payload, .. }))) => {
                 return Ok(WorkerTerminal::Result(payload));
@@ -627,7 +645,7 @@ async fn open_dispatch_stream(
             format!("worker dispatch failed: {error}"),
         )),
         Err(_) => Err(PumpFailure::new(
-            FailureClass::MalformedWorkerResult,
+            FailureClass::WorkerTimeout,
             format!("worker dispatch did not start within {progress_timeout:?}"),
         )),
     }
@@ -715,7 +733,7 @@ async fn hash_one(
         Ok(WorkerTerminal::Error(class, code, message)) => {
             Ok(Err(classify_single_file_error(class, code, &message)?))
         }
-        Err(message) => Err(PumpFailure::new(FailureClass::WorkerCrash, message)),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -811,7 +829,7 @@ async fn probe_primary(
                 CandidateGap::UnusableIdentity => ProbeOutcome::Disagree,
             })
         }
-        Err(message) => Err(PumpFailure::new(FailureClass::WorkerCrash, message)),
+        Err(failure) => Err(failure),
     }
 }
 

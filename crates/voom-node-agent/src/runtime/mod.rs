@@ -49,7 +49,8 @@ pub(crate) use self::control_plane::{ControlPlaneApi, storage_root_bindings};
 pub(crate) use self::coordinator::{CoordinatorContext, CoordinatorExit, until_shutdown};
 pub use self::lease::HeldLeaseGuard;
 pub(crate) use self::lease::{
-    LeaseOutcome, consume_progress_stream, open_worker_stream, stream_failure_class,
+    LeaseOutcome, consume_progress_stream, open_worker_stream, open_worker_stream_with_key,
+    stream_failure_class,
 };
 pub(crate) use self::schedule::{centered_jitter, duration_millis_u32, new_key};
 pub use self::shutdown::ShutdownBudgets;

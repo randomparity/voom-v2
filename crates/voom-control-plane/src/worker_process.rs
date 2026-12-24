@@ -444,3 +444,7 @@ fn random_hex_bytes(len: usize) -> String {
     rng.fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
+
+#[cfg(test)]
+#[path = "worker_process_test.rs"]
+mod tests;

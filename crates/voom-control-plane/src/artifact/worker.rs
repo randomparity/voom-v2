@@ -250,9 +250,6 @@ fn bundled_verify_artifact_command_from(
 
 fn map_dispatch_protocol_error(err: &ProtocolError) -> VerifyWorkerError {
     match err {
-        ProtocolError::MalformedFrame { detail } if detail.starts_with("response decode:") => {
-            VerifyWorkerError::worker_crash(format!("worker dispatch failed: {err}"))
-        }
         // A duplicate idempotency key (raced dispatch), a saturated worker
         // idempotency cache (backpressure), and a client-side request timeout
         // (unresponsive worker) or lost connection are all transient conditions, not corrupt
