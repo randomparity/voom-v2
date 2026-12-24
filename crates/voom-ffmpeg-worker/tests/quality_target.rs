@@ -1,0 +1,301 @@
+//! Quality targets with a real ffmpeg. A build without libvmaf is a logged skip.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "conformance tests use unwrap/expect for assertion plumbing"
+)]
+#![expect(clippy::print_stderr, reason = "a skipped test says why")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use voom_core::{OnConflict, QualityMetric, QualityTarget};
+use voom_ffmpeg_worker::{
+    DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, handle_transcode_video, preflight_from_process_env,
+};
+use voom_worker_protocol::{
+    KeptOriginal, OriginalKeptReason, TranscodeVideoExpectedFacts, TranscodeVideoInput,
+    TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult,
+    TranscodedVideo,
+};
+
+struct Bench {
+    folder: tempfile::TempDir,
+    config: FfmpegConfig,
+}
+
+/// `None` when this ffmpeg cannot measure `metric`.
+fn bench(metric: QualityMetric) -> Option<Bench> {
+    let preflight = preflight_from_process_env().expect("ffmpeg preflight");
+    if !preflight.quality_metrics.contains(&metric) {
+        eprintln!("SKIP: this ffmpeg cannot measure {}", metric.as_str());
+        return None;
+    }
+    Some(Bench {
+        folder: tempfile::tempdir().unwrap(),
+        config: FfmpegConfig::new(
+            preflight.ffmpeg_path,
+            preflight.ffprobe_path,
+            preflight.ffmpeg_version,
+            DEFAULT_PROCESS_TIMEOUT,
+        )
+        .with_scoring_threads(4),
+    })
+}
+
+impl Bench {
+    fn source(&self, arguments: &[&str]) -> PathBuf {
+        let path = self.folder.path().join("source.mkv");
+        let status = Command::new(&self.config.ffmpeg_path)
+            .args(["-y", "-v", "error"])
+            .args(arguments)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    fn frames(&self, path: &Path) -> usize {
+        let output = Command::new(&self.config.ffprobe_path)
+            .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+            .args(["-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let count = String::from_utf8(output.stdout).unwrap();
+        count.trim().trim_end_matches(',').parse().unwrap()
+    }
+
+    async fn run(
+        &self,
+        source: &Path,
+        target: QualityTarget,
+        max_size_percent: Option<u32>,
+    ) -> TranscodeVideoResult {
+        let staging = tempfile::tempdir_in(self.folder.path()).unwrap().keep();
+        let bytes = std::fs::read(source).unwrap();
+        let request = TranscodeVideoRequest {
+            input: TranscodeVideoInput {
+                path: source.display().to_string(),
+                expected: TranscodeVideoExpectedFacts {
+                    size_bytes: bytes.len() as u64,
+                    content_hash: format!("blake3:{}", blake3::hash(&bytes).to_hex()),
+                    modified_at: None,
+                    local_file_key: None,
+                },
+                video_codec: None,
+                video_pixel_format: None,
+            },
+            output: TranscodeVideoOutput {
+                staging_root: staging.display().to_string(),
+                path: staging.join("result.mkv").display().to_string(),
+                container: "mkv".to_owned(),
+                video_codec: "hevc".to_owned(),
+                overwrite: false,
+            },
+            profile: TranscodeVideoProfile {
+                crf: None,
+                preset: Some("ultrafast".to_owned()),
+                max_size_percent,
+                quality_target: Some(target),
+                ..TranscodeVideoProfile::default_hevc()
+            },
+            hardware_assignment: None,
+            copy_video: false,
+            tag: None,
+        };
+        let result = handle_transcode_video(&request, &self.config)
+            .await
+            .unwrap();
+        // Only the new file is left, and nothing when the original is kept.
+        let left: Vec<_> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        match &result {
+            TranscodeVideoResult::Transcoded(_) => assert_eq!(left, ["result.mkv"]),
+            TranscodeVideoResult::OriginalKept(_) => assert!(left.is_empty(), "{left:?}"),
+        }
+        if let TranscodeVideoResult::Transcoded(_) = &result {
+            assert_eq!(
+                self.frames(&staging.join("result.mkv")),
+                self.frames(source)
+            );
+        }
+        result
+    }
+
+    async fn converted(
+        &self,
+        source: &Path,
+        target: QualityTarget,
+        max_size_percent: Option<u32>,
+    ) -> TranscodedVideo {
+        match self.run(source, target, max_size_percent).await {
+            TranscodeVideoResult::Transcoded(video) => video,
+            TranscodeVideoResult::OriginalKept(kept) => unreachable!("kept: {}", kept.kept),
+        }
+    }
+
+    async fn kept(
+        &self,
+        source: &Path,
+        target: QualityTarget,
+        max_size_percent: Option<u32>,
+    ) -> KeptOriginal {
+        match self.run(source, target, max_size_percent).await {
+            TranscodeVideoResult::OriginalKept(kept) => kept,
+            TranscodeVideoResult::Transcoded(video) => unreachable!("{:?}", video.quality),
+        }
+    }
+}
+
+const fn target(metric: QualityMetric, average: u8, on_conflict: OnConflict) -> QualityTarget {
+    QualityTarget {
+        metric,
+        average,
+        worst_scenes: None,
+        on_conflict,
+    }
+}
+
+const LARGE_CLIP: [&str; 6] = [
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=320x180:rate=25:duration=6,noise=alls=12:allf=t",
+    "-c:v",
+    "ffv1",
+];
+
+#[tokio::test]
+async fn the_new_file_has_the_wanted_score() {
+    for (metric, average) in [(QualityMetric::Vmaf, 90), (QualityMetric::Xpsnr, 36)] {
+        let Some(bench) = bench(metric) else { continue };
+        let source = bench.source(&LARGE_CLIP);
+        let wanted = target(metric, average, OnConflict::KeepOriginal);
+        let video = bench.converted(&source, wanted, Some(100)).await;
+        let quality = video.quality.unwrap();
+        assert_eq!(quality.samples, None, "a short video is used whole");
+        let used = quality.encodes.last().unwrap();
+        let tried = |setting| quality.tries.iter().find(|t| t.setting == setting);
+        let chosen = tried(used.setting).unwrap();
+        assert!(chosen.average.0 >= u32::from(average) * 100, "{quality:?}");
+        let next = tried(used.setting + 1).unwrap();
+        assert!(next.average.0 < u32::from(average) * 100, "{quality:?}");
+        // The whole video was the sample, so both scores are about the same.
+        let scores = used.scores.unwrap();
+        assert!(scores.average.0.abs_diff(chosen.average.0) <= 10);
+        assert!(scores.worst_scenes <= scores.average);
+        assert_eq!(used.size_bytes, video.output.size_bytes);
+        assert_eq!(quality.model.is_some(), metric == QualityMetric::Vmaf);
+    }
+}
+
+#[tokio::test]
+async fn a_long_video_is_searched_with_samples() {
+    let Some(bench) = bench(QualityMetric::Vmaf) else {
+        return;
+    };
+    let source = bench.source(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=10:duration=200,noise=alls=12:allf=t",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=230",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "8",
+        "-c:a",
+        "flac",
+    ]);
+    let wanted = target(QualityMetric::Vmaf, 90, OnConflict::KeepOriginal);
+    let video = bench.converted(&source, wanted, None).await;
+    let quality = video.quality.unwrap();
+    let samples = quality.samples.unwrap();
+    assert_eq!(samples.positions_ms.len(), 20);
+    // The longer sound does not move the samples past the end of the video.
+    assert_eq!(samples.positions_ms[19], 193_000);
+    let used = quality.encodes.last().unwrap();
+    let chosen = quality.tries.iter().find(|t| t.setting == used.setting);
+    let estimate = chosen.unwrap().estimated_bytes;
+    let off = estimate.abs_diff(used.size_bytes) * 100 / used.size_bytes;
+    assert!(off <= 15, "estimated {estimate}, got {}", used.size_bytes);
+}
+
+#[tokio::test]
+async fn a_video_with_a_changing_frame_rate_keeps_every_frame() {
+    let Some(bench) = bench(QualityMetric::Vmaf) else {
+        return;
+    };
+    let source = bench.source(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=24:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=60:duration=2",
+        "-filter_complex",
+        "[0:v]settb=1/1000[a];[1:v]settb=1/1000[b];[a][b]concat=n=2,settb=1/1000[v]",
+        "-map",
+        "[v]",
+        "-fps_mode",
+        "passthrough",
+        "-enc_time_base",
+        "1:1000",
+        "-c:v",
+        "libx264",
+        "-qp",
+        "4",
+    ]);
+    assert_eq!(bench.frames(&source), 168);
+    let wanted = target(QualityMetric::Vmaf, 85, OnConflict::KeepOriginal);
+    bench.converted(&source, wanted, None).await;
+}
+
+#[tokio::test]
+async fn target_and_limit_that_exclude_each_other_follow_the_conflict_rule() {
+    let Some(bench) = bench(QualityMetric::Vmaf) else {
+        return;
+    };
+    let source = bench.source(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=25:duration=4,noise=alls=12:allf=t",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "30",
+    ]);
+    let wanted = |on_conflict| target(QualityMetric::Vmaf, 95, on_conflict);
+    let kept = bench
+        .kept(&source, wanted(OnConflict::KeepOriginal), Some(40))
+        .await;
+    assert!(
+        matches!(kept.kept, OriginalKeptReason::EstimateOverSizeLimit(_)),
+        "{}",
+        kept.kept
+    );
+    assert!(kept.quality.unwrap().encodes.is_empty());
+
+    let larger = bench
+        .converted(&source, wanted(OnConflict::FavorQuality), Some(40))
+        .await;
+    assert!(larger.output.size_bytes * 100 > larger.input_pre.size_bytes * 40);
+
+    let smaller = bench
+        .converted(&source, wanted(OnConflict::FavorSize), Some(40))
+        .await;
+    assert!(smaller.output.size_bytes * 100 <= smaller.input_pre.size_bytes * 40);
+    let scores = smaller.quality.unwrap().encodes.last().unwrap().scores;
+    assert!(scores.unwrap().average.0 < 9500);
+}

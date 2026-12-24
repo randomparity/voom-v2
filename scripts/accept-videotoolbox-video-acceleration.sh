@@ -335,7 +335,7 @@ ffmpeg -hide_banner -loglevel error -nostdin \
   2>"$task_tmp/worker.stderr" &
 worker_pid=$!
 
-deadline=$((SECONDS + 465))
+deadline=$((SECONDS + 555))
 while ! rg -q '"status":"ready"' "$task_tmp/worker.stdout"; do
   if ! kill -0 "$worker_pid" 2>/dev/null; then
     wait "$worker_pid" || true
@@ -344,7 +344,7 @@ while ! rg -q '"status":"ready"' "$task_tmp/worker.stdout"; do
     exit 1
   fi
   if ((SECONDS >= deadline)); then
-    echo "VideoToolbox worker did not become ready within 465 seconds" >&2
+    echo "VideoToolbox worker did not become ready within 555 seconds" >&2
     exit 1
   fi
   sleep 1

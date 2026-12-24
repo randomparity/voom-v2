@@ -321,6 +321,13 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
     }
     let str_at = |key: &str| by_key.get(key).map(|expr| expr_scalar_string(expr));
     let u32_at = |key: &str| str_at(key).and_then(|value| value.parse::<u32>().ok());
+    // Validation has already refused a target or a choice that cannot be read.
+    let on_conflict = str_at("on_conflict")
+        .and_then(|value| voom_core::OnConflict::parse(&value).ok())
+        .unwrap_or_default();
+    let quality_target = by_key
+        .get(crate::syntax::ast::QUALITY_TARGET)
+        .and_then(|expr| expr.quality_target(on_conflict).ok());
     crate::VideoProfileSettings {
         encoder: str_at("encoder").unwrap_or_default(),
         crf: str_at("crf").and_then(|value| value.parse::<u8>().ok()),
@@ -354,9 +361,11 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
             .get(crate::syntax::ast::ENCODER_OPTIONS)
             .and_then(|expr| expr.encoder_options().ok())
             .unwrap_or_default(),
-        max_size_percent: str_at("max_size_percent")
-            .and_then(|value| voom_core::parse_max_size_percent(&value).ok())
-            .flatten(),
+        max_size_percent: match str_at("max_size_percent") {
+            Some(value) => voom_core::parse_max_size_percent(&value).ok().flatten(),
+            None => quality_target.map(|_| voom_core::DEFAULT_TARGET_MAX_SIZE_PERCENT),
+        },
+        quality_target,
     }
 }
 

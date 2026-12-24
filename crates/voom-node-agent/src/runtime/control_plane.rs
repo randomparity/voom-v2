@@ -16,6 +16,7 @@ use crate::config::AgentConfig;
 use crate::tool_runs::ToolRunReceiver;
 use async_trait::async_trait;
 use voom_core::ids::ArtifactCommitIntentId;
+use voom_core::quality_target::QualityMetric;
 use voom_core::{LeaseId, NodeIncarnationId, VoomError, WorkerId, WorkerReadiness};
 
 pub(super) async fn set_worker_readiness(
@@ -24,12 +25,14 @@ pub(super) async fn set_worker_readiness(
     incarnation_id: NodeIncarnationId,
     worker_id: WorkerId,
     readiness: WorkerReadiness,
+    quality_metrics: &[QualityMetric],
 ) -> Result<(), VoomError> {
     let request = RetryRequest::new(
         new_key("worker-readiness"),
         &WorkerReadinessRequest {
             incarnation_id,
             readiness,
+            quality_metrics: quality_metrics.to_vec(),
         },
     )?;
     let outcome = client

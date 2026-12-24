@@ -51,6 +51,7 @@ fn child_spec(name: &str, id: u64, operation: OperationKind) -> ChildSpec {
             worker_epoch: 1,
             secret: "generated-container-node-test".to_owned().into(),
         },
+        1,
     )
 }
 

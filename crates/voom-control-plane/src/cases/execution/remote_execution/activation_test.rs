@@ -9,11 +9,12 @@ use time::{Duration, OffsetDateTime};
 use voom_core::{
     ArtifactAccessMode, ErrorCode, LibraryId, NodeIncarnationEndReason, NodeIncarnationStatus,
     OperationKind, ProviderLocator, ScanSessionStatus, StorageProviderKind, StorageRootId,
-    WorkerId, WorkerReadiness,
+    TicketOperation, WorkerId, WorkerReadiness,
     clock_test_support::{FrozenClock, ManualClock},
 };
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::repo::execution::tickets::NewTicket;
+use voom_store::repo::execution::workers::NewCapability;
 use voom_store::repo::library::libraries::{LibraryMediaKind, NewLibrary};
 use voom_store::repo::library::library_roots::{
     HiddenFilePolicy, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
@@ -64,6 +65,7 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
             incarnation_id: activation.incarnation_id,
             worker_id: WorkerId(u64::MAX),
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -80,6 +82,7 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
             incarnation_id: activation.incarnation_id,
             worker_id,
             readiness,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap();
@@ -93,6 +96,80 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
                 .as_str(),
             expected_status
         );
+    }
+}
+
+#[tokio::test]
+async fn a_ready_worker_replaces_the_quality_metrics_of_its_earlier_start() {
+    use voom_core::quality_target::QualityMetric::{Vmaf, Xpsnr};
+    let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+    let registered = cp
+        .register_node(RegisterNodeInput {
+            name: "quality-metrics".to_owned(),
+            kind: NodeKind::Remote,
+            heartbeat_ttl_seconds: 60,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    let activation = cp
+        .remote_activate(activation_input(
+            registered.node.id,
+            registered.token.clone(),
+        ))
+        .await
+        .unwrap();
+    let worker_id = activation.workers[0].worker_id;
+    let transcode = TicketOperation::from(OperationKind::TranscodeVideo);
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.workers()
+        .record_capability_in_tx(
+            &mut tx,
+            NewCapability {
+                worker_id,
+                operation: transcode.clone(),
+                codecs: Vec::new(),
+                hardware: Vec::new(),
+                artifact_access: Vec::new(),
+                extra: json!({"kept": 1}),
+            },
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    for (readiness, reported, stored) in [
+        (
+            WorkerReadiness::Ready,
+            vec![Vmaf, Xpsnr],
+            json!(["vmaf", "xpsnr"]),
+        ),
+        (WorkerReadiness::NotReady, vec![], json!(["vmaf", "xpsnr"])),
+        (WorkerReadiness::Ready, vec![], json!([])),
+    ] {
+        cp.remote_worker_readiness(RemoteWorkerReadinessInput {
+            node_id: registered.node.id,
+            token: registered.token.clone(),
+            incarnation_id: activation.incarnation_id,
+            worker_id,
+            readiness,
+            quality_metrics: reported,
+        })
+        .await
+        .unwrap();
+        let history = cp
+            .workers()
+            .operation_capability_history(&transcode)
+            .await
+            .unwrap();
+        let own: Vec<_> = history
+            .iter()
+            .filter(|capability| capability.worker_id == worker_id)
+            .map(|capability| &capability.extra)
+            .collect();
+        assert_eq!(own, [&json!({"kept": 1, "quality_metrics": stored})]);
     }
 }
 
@@ -130,6 +207,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             incarnation_id: second_activation.incarnation_id,
             worker_id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -142,6 +220,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             incarnation_id: second_activation.incarnation_id,
             worker_id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -159,6 +238,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             incarnation_id: first_activation.incarnation_id,
             worker_id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -177,6 +257,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             incarnation_id: first_activation.incarnation_id,
             worker_id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1653,6 +1734,7 @@ async fn acquire_hash_work(
         incarnation_id: activated.incarnation_id,
         worker_id: activated.workers[1].worker_id,
         readiness: WorkerReadiness::Ready,
+        quality_metrics: Vec::new(),
     })
     .await
     .unwrap();

@@ -103,6 +103,7 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
                     active_message: "active",
                 },
                 tool_runs,
+                Progress::default(),
                 async move {
                     let run = recorder
                         .start(
@@ -176,4 +177,40 @@ async fn streaming_operation_acknowledges_and_reports_progress_before_completion
     assert_eq!(started.run_id(), ended.run_id());
     let _ = running.shutdown.send(());
     let _ = running.joined.await;
+}
+
+#[tokio::test]
+async fn an_operation_ends_when_its_caller_goes_away() {
+    struct SaysWhenDropped(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for SaysWhenDropped {
+        fn drop(&mut self) {
+            self.0.take().map(|sender| sender.send(()));
+        }
+    }
+
+    let (sender, dropped) = tokio::sync::oneshot::channel();
+    let (_recorder, tool_runs) = voom_worker_protocol::ToolRunRecorder::channel();
+    let guard = SaysWhenDropped(Some(sender));
+    let dispatch = stream_operation(
+        StreamingOperation {
+            lease_id: LeaseId(42),
+            accepted_at: OffsetDateTime::now_utc(),
+            progress_idle_deadline_ms: 60_000,
+            started_message: "started",
+            active_message: "active",
+        },
+        tool_runs,
+        Progress::default(),
+        async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+            Ok(serde_json::json!({}))
+        },
+    )
+    .unwrap();
+    drop(dispatch);
+    tokio::time::timeout(Duration::from_secs(5), dropped)
+        .await
+        .unwrap()
+        .unwrap();
 }

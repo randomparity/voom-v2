@@ -1,7 +1,7 @@
 #![expect(
     clippy::print_stdout,
     clippy::print_stderr,
-    reason = "ffmpeg-worker advertises readiness with BOUND addr=... on stdout, and \
+    reason = "ffmpeg-worker advertises readiness with BOUND {...} on stdout, and \
               reports unproven probe codecs on stderr; it initializes no tracing \
               subscriber, so a log macro would be silently dropped"
 )]
@@ -19,7 +19,7 @@ use voom_ffmpeg_worker::{
     VaapiDeviceBinding, operation_handler, preflight, preflight_from_process_env,
 };
 use voom_worker_protocol::{
-    HttpServer, LocalWorkerBound, NvidiaVideoAcceleratorDescriptor,
+    HttpServer, LocalWorkerBound, NvidiaVideoAcceleratorDescriptor, PARALLEL_JOBS_ENV,
     VaapiVideoAcceleratorDescriptor, VideoAcceleratorDescriptor,
     VideoToolboxVideoAcceleratorDescriptor, WorkerStartupError, load_worker_bind_addr_from_env,
     load_worker_credentials_from_env, serve_worker_http,
@@ -32,23 +32,20 @@ async fn main() -> Result<(), WorkerStartupError> {
     report_unproven_capabilities(&preflight);
     let binding = bound_accelerator(&preflight)?;
     let accelerator = binding.as_ref().map(advertised_accelerator);
-    let config = ffmpeg_config_from_preflight(preflight, binding);
+    let quality_metrics = preflight.quality_metrics.clone();
+    let config = ffmpeg_config_from_preflight(preflight, binding, parallel_jobs()?);
     let bind = load_worker_bind_addr_from_env()?;
 
     let server = HttpServer::new(credentials, operation_handler(config));
     let running = serve_worker_http(&server, bind).await?;
 
-    match accelerator {
-        Some(accelerator) => {
-            let bound = LocalWorkerBound {
-                addr: running.bound,
-                accelerator: Some(accelerator),
-            };
-            let bound = serde_json::to_string(&bound).map_err(WorkerStartupError::dependency)?;
-            println!("BOUND {bound}");
-        }
-        None => println!("BOUND addr={}", running.bound),
-    }
+    let bound = LocalWorkerBound {
+        addr: running.bound,
+        accelerator,
+        quality_metrics,
+    };
+    let bound = serde_json::to_string(&bound).map_err(WorkerStartupError::dependency)?;
+    println!("BOUND {bound}");
 
     let shutdown_tx = running.shutdown;
     let joined = running.joined;
@@ -67,6 +64,27 @@ async fn main() -> Result<(), WorkerStartupError> {
     let _ = watchdog.join();
     let _ = joined.await;
     Ok(())
+}
+
+/// How many jobs share this machine. A worker started by hand has it for itself.
+fn parallel_jobs() -> Result<usize, WorkerStartupError> {
+    match std::env::var_os(PARALLEL_JOBS_ENV) {
+        None => Ok(1),
+        Some(value) => value
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .filter(|jobs| *jobs > 0)
+            .ok_or_else(|| {
+                WorkerStartupError::dependency(format!(
+                    "{PARALLEL_JOBS_ENV} must be a whole number above 0"
+                ))
+            }),
+    }
+}
+
+/// The share of one job. Reading the two videos limits a score, so more threads would not help.
+fn scoring_threads(processors: usize, parallel_jobs: usize) -> usize {
+    (processors / parallel_jobs).clamp(1, 16)
 }
 
 /// Names every codec whose hardware decode probe failed, and why.
@@ -257,6 +275,7 @@ fn vaapi_accelerator_descriptor(
 fn ffmpeg_config_from_preflight(
     preflight: preflight::FfmpegPreflight,
     binding: Option<AcceleratorBinding>,
+    parallel_jobs: usize,
 ) -> FfmpegConfig {
     let available_video_encoders: Vec<String> = ALL_VIDEO_ENCODERS
         .iter()
@@ -279,7 +298,12 @@ fn ffmpeg_config_from_preflight(
     .with_available_audio_encoders(available_audio_encoders)
     .with_pcm_wavex(preflight.pcm_wavex)
     .with_audio_duration(preflight.audio_duration)
-    .with_deinterlace_filter(preflight.deinterlace_filter);
+    .with_deinterlace_filter(preflight.deinterlace_filter)
+    .with_quality_metrics(preflight.quality_metrics)
+    .with_scoring_threads(scoring_threads(
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        parallel_jobs,
+    ));
     match binding {
         Some(AcceleratorBinding::Nvidia(nvidia)) => config.with_accelerator(nvidia),
         Some(AcceleratorBinding::Vaapi(vaapi)) => config.with_vaapi_device(vaapi),

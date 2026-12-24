@@ -67,9 +67,9 @@ fn media_profiles_enclose_container_commands_without_changing_native_bounds() {
     let native = Duration::from_secs(10);
     for (ffmpeg, ffprobe, expected) in [
         (Native, Native, 10),
-        (Container, Native, 380),
-        (Native, Container, 155),
-        (Container, Container, 455),
+        (Container, Native, 470),
+        (Native, Container, 170),
+        (Container, Container, 545),
     ] {
         assert_eq!(
             ffmpeg_startup_timeout(ffmpeg, ffprobe, native),

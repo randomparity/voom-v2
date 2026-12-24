@@ -162,3 +162,30 @@ fn a_startup_line_is_told_apart_from_the_ready_line() {
     );
     assert!(parse_startup_report("TOOL_RUN {").is_err());
 }
+
+#[test]
+fn a_repeated_run_is_reported_only_when_it_does_not_succeed() {
+    let (recorder, mut reports) = ToolRunRecorder::channel();
+    let recorder = recorder.only_failures();
+    let start = |script| {
+        let mut command = sh(script);
+        let run = recorder
+            .start(&command, ToolRunPurpose::Sample, MediaTool::Ffmpeg, None)
+            .unwrap();
+        (run, command.output())
+    };
+    let (run, output) = start("exit 0");
+    run.output(&output);
+    assert_eq!(reports.try_next(), None);
+
+    let (run, output) = start("exit 1");
+    run.output(&output);
+    let begun = started(reports.try_next());
+    let end = ended(reports.try_next());
+    assert_eq!((end.run_id, end.exit_code), (begun.run_id, Some(1)));
+
+    let (run, _) = start("exit 0");
+    drop(run);
+    started(reports.try_next());
+    assert!(ended(reports.try_next()).failure.is_some());
+}

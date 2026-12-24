@@ -68,6 +68,7 @@ async fn bundled_kinds_record_exact_operation_capabilities_and_grants() {
             "s3cret",
             "127.0.0.1:9000".parse().unwrap(),
             None,
+            &[],
         )
         .await
         .unwrap();
@@ -290,6 +291,7 @@ fn local_readiness_rejects_oversized_lines_and_invalid_descriptors() {
     let bound = LocalWorkerBound {
         addr: "127.0.0.1:9000".parse().unwrap(),
         accelerator: Some(VideoAcceleratorDescriptor::Nvidia(descriptor)),
+        quality_metrics: Vec::new(),
     };
     let line = format!("BOUND {}", serde_json::to_string(&bound).unwrap());
     let error = parse_bound_line(line.as_bytes()).unwrap_err();
@@ -324,6 +326,7 @@ async fn nvidia_capability_records_the_tagged_descriptor_token_and_capacity() {
         "s3cret",
         "127.0.0.1:9000".parse().unwrap(),
         Some(&VideoAcceleratorDescriptor::Nvidia(descriptor.clone())),
+        &[],
     )
     .await
     .unwrap();
@@ -420,6 +423,7 @@ async fn vaapi_capability_records_the_tagged_descriptor_token_and_capacity() {
         "s3cret",
         "127.0.0.1:9001".parse().unwrap(),
         Some(&descriptor),
+        &[],
     )
     .await
     .unwrap();
@@ -610,7 +614,7 @@ async fn register_local_row(
         .await
         .unwrap();
     if let Some(endpoint) = endpoint {
-        cp.record_local_worker_registry(kind, worker.id, "s3cret", endpoint, None)
+        cp.record_local_worker_registry(kind, worker.id, "s3cret", endpoint, None, &[])
             .await
             .unwrap();
     }
@@ -848,7 +852,7 @@ async fn invalid_local_media_profile_precedes_self_heal_and_registration() {
     );
     assert_eq!(
         super::local_startup_timeout(LocalWorkerKind::Ffmpeg, profiles, None),
-        Duration::from_secs(380)
+        Duration::from_secs(470)
     );
     let mut command = crate::worker_process::WorkerCommand::new("/bin/sh");
     command.args = vec![

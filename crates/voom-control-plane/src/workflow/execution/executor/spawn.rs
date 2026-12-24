@@ -7,11 +7,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::scheduler::{WorkerView, select_least_loaded_worker};
 use voom_core::OperationKind;
+use voom_core::quality_target::QualityMetric;
 use voom_core::{FailureClass, StorageRootId, TicketId, TicketOperation, VoomError, WorkerId};
 use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::leases::{LeaseAcquireOutcome, NewLease};
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
-use voom_store::repo::execution::workers::WorkerOperationCandidate;
+use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerStatus};
 use voom_worker_protocol::{
     VideoAcceleratorDescriptor, VideoHardwareAssignment, VideoHardwareRequirement,
 };
@@ -19,10 +20,10 @@ use voom_worker_protocol::{
 use crate::cases::execution::tickets::PreLeaseFailureOutcome;
 use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 use crate::video_hardware::{
-    CandidateCompatibility, candidate_accelerator_descriptor, compatible_assignment,
-    historical_accelerator_descriptor, nvidia_encode_format_proven, owner_node_requirement,
-    requires_accelerator, vaapi_encode_format_proven, video_hardware_requirement,
-    videotoolbox_decoder_matches,
+    CandidateCompatibility, MetricProof, candidate_accelerator_descriptor, compatible_assignment,
+    historical_accelerator_descriptor, metric_proof, nvidia_encode_format_proven,
+    owner_node_requirement, requires_accelerator, vaapi_encode_format_proven,
+    video_hardware_requirement, videotoolbox_decoder_matches, wanted_quality_metric,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::{
@@ -245,9 +246,9 @@ impl WorkflowExecutor {
         ticket: &Ticket,
         workflow_payload: &WorkflowTicketPayload,
     ) -> Result<Option<SpawnOutcome>, VoomError> {
-        if !self.owner_node_could_run(ticket).await? {
+        if let Some(lack) = self.owner_node_lack(ticket).await? {
             let source = VoomError::NoEligibleWorker(format!(
-                "ticket {}: no worker declared by its owner node can run this transcode",
+                "ticket {}: no worker declared by its owner node can {lack}",
                 ticket.id
             ));
             match self
@@ -279,21 +280,23 @@ impl WorkflowExecutor {
         Ok(job.is_some_and(|job| job.state == JobState::Cancelled))
     }
 
-    /// Whether an owner-node transcode's node has ever declared a worker able to run it.
+    /// What no worker that an owner-node transcode's node has ever declared can do, or `None`
+    /// when one could run it.
     ///
     /// Retired workers count: a suitable worker that is only offline can come back, and
-    /// the ticket waits for it (ADR 0159). Any other ticket, and one whose requirement or
+    /// the ticket waits for it (ADR 0159). Which quality metrics a worker has is known once it
+    /// was ready, so a current one that is still starting counts too (ADR 0176). Any other ticket, and one whose requirement or
     /// owner cannot be derived, is left to the path that already reports its failure.
-    async fn owner_node_could_run(&self, ticket: &Ticket) -> Result<bool, VoomError> {
+    async fn owner_node_lack(&self, ticket: &Ticket) -> Result<Option<String>, VoomError> {
         let Some(requirement) = owner_node_requirement(&ticket.kind, &ticket.payload) else {
-            return Ok(true);
+            return Ok(None);
         };
         let Some(root_id) = ticket
             .payload
             .pointer("/rendered_payload/media_dispatch/output/storage_root_id")
             .and_then(serde_json::Value::as_u64)
         else {
-            return Ok(true);
+            return Ok(None);
         };
         let Some(owner) = self
             .control_plane
@@ -302,22 +305,22 @@ impl WorkflowExecutor {
             .await?
             .and_then(|root| root.owner_node_id)
         else {
-            return Ok(true);
+            return Ok(None);
         };
         let workers = self.control_plane.workers();
         let owned = workers
             .list_by_node(owner)
             .await?
             .into_iter()
-            .map(|worker| worker.id)
-            .collect::<HashSet<_>>();
+            .map(|worker| (worker.id, worker.status))
+            .collect::<HashMap<_, _>>();
         let history = workers
             .operation_capability_history(&TicketOperation::from(OperationKind::TranscodeVideo))
             .await?;
-        Ok(history
+        let suitable = history
             .into_iter()
-            .filter(|capability| owned.contains(&capability.worker_id))
-            .any(|capability| {
+            .filter(|capability| owned.contains_key(&capability.worker_id))
+            .filter_map(|capability| {
                 let candidate = WorkerOperationCandidate {
                     worker_id: capability.worker_id,
                     active_leases: 0,
@@ -325,9 +328,36 @@ impl WorkflowExecutor {
                     hardware: capability.hardware,
                     capability_extra: vec![capability.extra],
                 };
-                compatible_assignment(&candidate, Some(&requirement), &HashSet::new())
-                    != CandidateCompatibility::Incompatible
-            }))
+                (compatible_assignment(&candidate, Some(&requirement), &HashSet::new())
+                    != CandidateCompatibility::Incompatible)
+                    .then_some(candidate)
+            })
+            .collect::<Vec<_>>();
+        if suitable.is_empty() {
+            return Ok(Some("run this transcode".to_owned()));
+        }
+        let Some(metric) = ticket
+            .payload
+            .get("rendered_payload")
+            .and_then(wanted_quality_metric)
+        else {
+            return Ok(None);
+        };
+        let measurable = suitable.iter().any(|candidate| {
+            match metric_proof(&candidate.capability_extra, metric) {
+                MetricProof::Proven => true,
+                MetricProof::Missing => false,
+                MetricProof::Unknown => {
+                    owned.get(&candidate.worker_id) != Some(&WorkerStatus::Retired)
+                }
+            }
+        });
+        Ok((!measurable).then(|| {
+            format!(
+                "run this transcode and measure its quality target with {}",
+                metric.as_str()
+            )
+        }))
     }
 
     /// Record a worker-selection failure on its still-unleased ticket and map
@@ -699,6 +729,7 @@ impl WorkflowExecutor {
         if device_bound && accelerator_runtimes.is_none() {
             *accelerator_runtimes = Some(self.control_plane.live_policy_runtime_registry().await?);
         }
+        let metric = wanted_quality_metric(payload);
         let conflicts = conflicting_accelerator_tokens(&candidates);
         let mut workers = Vec::new();
         let mut assignments = HashMap::new();
@@ -708,6 +739,11 @@ impl WorkflowExecutor {
                     .as_ref()
                     .is_some_and(|runtimes| runtimes.contains(candidate.worker_id))
             {
+                continue;
+            }
+            if metric.is_some_and(|metric| {
+                metric_proof(&candidate.capability_extra, metric) != MetricProof::Proven
+            }) {
                 continue;
             }
             let assignment =
@@ -728,7 +764,7 @@ impl WorkflowExecutor {
             });
         }
         let recovery_tokens = self
-            .historical_accelerator_tokens(operation, requirement.as_ref(), history)
+            .historical_accelerator_tokens(operation, requirement.as_ref(), metric, history)
             .await?
             .into_iter()
             .filter(|token| !conflicts.contains(token))
@@ -750,6 +786,7 @@ impl WorkflowExecutor {
         &self,
         operation: OperationKind,
         requirement: Option<&VideoHardwareRequirement>,
+        metric: Option<QualityMetric>,
         history: &mut HashMap<String, Vec<String>>,
     ) -> Result<Vec<String>, VoomError> {
         let Some(requirement) = requirement else {
@@ -758,7 +795,7 @@ impl WorkflowExecutor {
         if matches!(requirement, VideoHardwareRequirement::Software(_)) {
             return Ok(Vec::new());
         }
-        let cache_key = serde_json::to_string(requirement)
+        let cache_key = serde_json::to_string(&(requirement, metric))
             .map_err(|error| VoomError::Internal(format!("serialize requirement: {error}")))?;
         if let Some(tokens) = history.get(&cache_key) {
             return Ok(tokens.clone());
@@ -770,6 +807,12 @@ impl WorkflowExecutor {
             .await?;
         let mut tokens = Vec::new();
         for capability in capabilities {
+            if metric.is_some_and(|metric| {
+                metric_proof(std::slice::from_ref(&capability.extra), metric)
+                    == MetricProof::Missing
+            }) {
+                continue;
+            }
             // A historical row written by a build that knew a backend this one does
             // not must not make the whole token lookup fail.
             let descriptor = match historical_accelerator_descriptor(&capability) {

@@ -6,6 +6,7 @@ use crate::encoder_caps::{
 };
 use crate::encoder_options::{EncoderOptionContext, EncoderOptions};
 use crate::encoder_tuning::EncoderTuning;
+use crate::quality_target::QualityTarget;
 
 pub const TRANSCODE_VIDEO_CONTAINER: &str = "mkv";
 pub const TRANSCODE_VIDEO_CONTAINER_MP4: &str = "mp4";
@@ -73,7 +74,23 @@ pub fn validate_profile_against_descriptor(profile: &TranscodeVideoProfile) -> R
             profile.encoder, descriptor.target_codec, profile.target_codec
         ));
     }
-    validate_quality_domain(descriptor, profile)?;
+    if let Some(target) = &profile.quality_target {
+        if [profile.crf, profile.cq, profile.qp]
+            .iter()
+            .any(Option::is_some)
+            || profile.bitrate_kbps.is_some()
+        {
+            return Err("quality_target replaces crf, cq, qp and bitrate_kbps".to_owned());
+        }
+        target.validate(
+            descriptor,
+            profile.max_size_percent,
+            profile.tune.as_deref(),
+            &profile.encoder_options,
+        )?;
+    } else {
+        validate_quality_domain(descriptor, profile)?;
+    }
     validate_decode_pairing(descriptor, profile)?;
     validate_deinterlace(profile.deinterlace, profile.decode)?;
     validate_preset(descriptor, profile)?;
@@ -642,6 +659,9 @@ pub struct TranscodeVideoProfile {
     /// Largest size of the new file in percent of the file it replaces; `None` for no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size_percent: Option<u32>,
+    /// A wanted quality in place of `crf`, `cq`, `qp` and `bitrate_kbps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_target: Option<QualityTarget>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_compatible: bool,
 }
@@ -655,6 +675,20 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl TranscodeVideoProfile {
+    /// This profile with a quality number for its encoder, found for its target.
+    #[must_use]
+    pub fn with_fixed_quality(&self, quality: u8) -> Self {
+        let mut fixed = self.clone();
+        match encoder_descriptor(&self.encoder).map(|descriptor| descriptor.quality_domain) {
+            Some(QualityDomain::Crf { .. }) => fixed.crf = Some(quality),
+            Some(QualityDomain::Cq { .. }) => fixed.cq = Some(quality),
+            Some(QualityDomain::Qp { .. }) => fixed.qp = Some(quality),
+            // A profile that passed validation has no target with such an encoder.
+            Some(QualityDomain::BitrateKbps { .. }) | None => {}
+        }
+        fixed
+    }
+
     #[must_use]
     pub fn default_hevc() -> Self {
         Self {
@@ -677,6 +711,7 @@ impl TranscodeVideoProfile {
             tuning: EncoderTuning::default(),
             encoder_options: EncoderOptions::default(),
             max_size_percent: None,
+            quality_target: None,
             copy_compatible: false,
         }
     }

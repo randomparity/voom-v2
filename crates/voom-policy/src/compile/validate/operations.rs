@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::compile::compiled::{TrackFilter, is_canonical_language_code};
 use crate::compile::track_filter::parse_track_filter;
-use crate::syntax::ast::ENCODER_OPTIONS;
+use crate::syntax::ast::{ENCODER_OPTIONS, QUALITY_TARGET};
 use crate::text::{
     is_single_value, list_values, quoted_value, rule_header, statement_text, text_after_list,
     text_after_quoted_value, words,
@@ -488,7 +488,9 @@ impl Validator<'_> {
             "decode",
             "deinterlace",
             "max_size_percent",
+            "on_conflict",
             ENCODER_OPTIONS,
+            QUALITY_TARGET,
         ];
         let mut seen = BTreeSet::new();
         let mut ok = true;
@@ -519,8 +521,69 @@ impl Validator<'_> {
         descriptor: &voom_core::EncoderDescriptor,
         by_key: &BTreeMap<&str, &ExprAst>,
     ) {
-        self.validate_inline_quality(span, descriptor, by_key);
+        if by_key.contains_key(QUALITY_TARGET) {
+            self.validate_inline_target(span, descriptor, by_key);
+        } else {
+            self.validate_inline_quality(span, descriptor, by_key);
+        }
         self.validate_inline_preset(span, descriptor, by_key);
+    }
+
+    fn validate_inline_target(
+        &mut self,
+        span: SourceSpan,
+        descriptor: &voom_core::EncoderDescriptor,
+        by_key: &BTreeMap<&str, &ExprAst>,
+    ) {
+        if let Some(key) = ["crf", "cq", "qp", "bitrate_kbps"]
+            .into_iter()
+            .find(|key| by_key.contains_key(key))
+        {
+            self.error(
+                DiagnosticCode::InvalidVideoProfileSetting,
+                span,
+                format!("state either `{key}` or `quality_target`, not both"),
+            );
+            return;
+        }
+        // An unreadable choice, limit or option has its own error.
+        let on_conflict = self
+            .inline_optional_str(span, by_key, "on_conflict")
+            .and_then(|value| voom_core::OnConflict::parse(&value).ok())
+            .unwrap_or_default();
+        let limit = self
+            .inline_optional_str(span, by_key, "max_size_percent")
+            .map_or(Some(voom_core::DEFAULT_TARGET_MAX_SIZE_PERCENT), |value| {
+                voom_core::parse_max_size_percent(&value).unwrap_or(Some(1))
+            });
+        let options = by_key
+            .get(ENCODER_OPTIONS)
+            .and_then(|expr| expr.encoder_options().ok())
+            .unwrap_or_default();
+        let tune = self.inline_optional_str(span, by_key, "tune");
+        let checked = by_key[QUALITY_TARGET]
+            .quality_target(on_conflict)
+            .and_then(|target| target.validate(descriptor, limit, tune.as_deref(), &options));
+        if let Err(message) = checked {
+            self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
+        }
+    }
+
+    fn validate_inline_on_conflict(&mut self, span: SourceSpan, by_key: &BTreeMap<&str, &ExprAst>) {
+        let Some(value) = self.inline_optional_str(span, by_key, "on_conflict") else {
+            return;
+        };
+        let checked = voom_core::OnConflict::parse(&value).and_then(|choice| {
+            if choice == voom_core::OnConflict::KeepOriginal || by_key.contains_key(QUALITY_TARGET)
+            {
+                Ok(())
+            } else {
+                Err(format!("on_conflict {value} needs a quality_target"))
+            }
+        });
+        if let Err(message) = checked {
+            self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
+        }
     }
 
     /// Exactly one quality field is legal per encoder — the one its `QualityDomain`
@@ -670,6 +733,7 @@ impl Validator<'_> {
             codec_profile.as_deref(),
         );
         self.validate_inline_container_and_dimensions(span, by_key);
+        self.validate_inline_on_conflict(span, by_key);
         if let Some(limit) = self.inline_optional_str(span, by_key, "max_size_percent")
             && let Err(message) = voom_core::parse_max_size_percent(&limit)
         {

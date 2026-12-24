@@ -214,6 +214,42 @@ async fn a_kept_original_says_why_with_its_numbers() {
 }
 
 #[tokio::test]
+async fn a_quality_target_is_explained_with_its_tries() {
+    let (cp, _tmp) = cp().await;
+    converted_file(&cp).await;
+    run(
+        &cp,
+        "UPDATE tickets SET result = json_set(result, '$.input_pre', json('{\"size_bytes\":1000}'), \
+             '$.quality', json('{\"setting_name\":\"cq\",\
+             \"samples\":{\"length_ms\":4000,\"positions_ms\":[2000,9000]},\
+             \"tries\":[{\"setting\":28,\"average\":9500,\"estimated_bytes\":420}],\
+             \"encodes\":[{\"setting\":28,\"written_as\":\"a/encode-1.mkv\",\"size_bytes\":410,\
+             \"scores\":{\"average\":9460,\"worst_scenes\":9280}}]}')) WHERE id = 20",
+    )
+    .await;
+
+    let explanation = cp.explain_file(&at("/synthetic-1.mkv")).await.unwrap();
+
+    let work = explanation
+        .runs
+        .iter()
+        .flat_map(|run| &run.phases)
+        .flat_map(|phase| &phase.work)
+        .find(|work| work.record == 20)
+        .unwrap();
+    let quality = work.quality.as_ref().unwrap();
+    assert_eq!(
+        quality.summary,
+        "tried cq 28: 95.00; whole file with cq 28: 94.60, worst scenes 92.80, 41.0 % of the \
+         original size"
+    );
+    assert_eq!(
+        quality.details["samples"]["positions_ms"],
+        json!([2000, 9000])
+    );
+}
+
+#[tokio::test]
 async fn an_unknown_path_is_reported() {
     let (cp, _tmp) = cp().await;
 

@@ -90,6 +90,9 @@ fn canonical_form(s: &VideoProfileSettings) -> String {
     if let Some(limit) = s.max_size_percent {
         parts.push(format!("max_size_percent={limit}"));
     }
+    if let Some(target) = &s.quality_target {
+        parts.extend(target.parts());
+    }
     parts.join(";")
 }
 

@@ -13,11 +13,12 @@ pub const LAUNCHER_COMMAND_SECONDS: u64 = 90;
 /// One launcher command, such as a probe or a fixture encode.
 pub const LAUNCHER_COMMAND_TIMEOUT: Duration = Duration::from_secs(LAUNCHER_COMMAND_SECONDS);
 
-/// Worker readiness: ffmpeg-worker preflight runs five launcher commands before it binds
-/// (`ffmpeg -version`, `ffprobe -version`, `-encoders`, `-h muxer=matroska`, `-muxers`).
+/// Worker readiness: ffmpeg-worker preflight runs six launcher commands before it binds
+/// (`ffmpeg -version`, `ffprobe -version`, `-encoders`, `-h muxer=matroska`, `-muxers`, and the
+/// quality metric tests, which run at the same time).
 // Five seconds of production coordination plus ten seconds for harness scheduling.
 pub const WORKER_PREFLIGHT_TIMEOUT: Duration =
-    Duration::from_secs(5 * LAUNCHER_COMMAND_SECONDS + 15);
+    Duration::from_secs(6 * LAUNCHER_COMMAND_SECONDS + 15);
 
 /// One audio operation runs at most eight launcher commands: input probe, encode, output
 /// probe, compatibility probe, and the copied-audio source/output probes and packet scans.

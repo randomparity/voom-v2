@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use voom_core::quality_target::QualityMetric;
 
 /// Per-process deadline for one `VideoToolbox` preflight stage.
 pub const VIDEOTOOLBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -413,6 +414,40 @@ pub struct LocalWorkerBound {
     pub addr: SocketAddr,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accelerator: Option<VideoAcceleratorDescriptor>,
+    /// The quality metrics a startup check has proven (ADR 0176).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_metrics: Vec<QualityMetric>,
+}
+
+impl LocalWorkerBound {
+    /// Parse the readiness line of a worker. A worker with nothing to declare names only its
+    /// address.
+    ///
+    /// # Errors
+    /// Returns a description of the damaged part.
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let payload = line
+            .strip_prefix("BOUND ")
+            .ok_or("readiness line must start with BOUND ")?;
+        let bound = match payload.strip_prefix("addr=") {
+            Some(address) => Self {
+                addr: address
+                    .trim()
+                    .parse()
+                    .map_err(|error| format!("invalid readiness address: {error}"))?,
+                accelerator: None,
+                quality_metrics: Vec::new(),
+            },
+            None => serde_json::from_str::<Self>(payload)
+                .map_err(|error| format!("invalid structured readiness metadata: {error}"))?,
+        };
+        if let Some(accelerator) = bound.accelerator.as_ref() {
+            accelerator
+                .validate_declaration()
+                .map_err(|message| format!("invalid accelerator readiness metadata: {message}"))?;
+        }
+        Ok(bound)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

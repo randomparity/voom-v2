@@ -3,6 +3,7 @@
 use secrecy::SecretString;
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
+use voom_core::quality_target::QualityMetric;
 use voom_core::{
     ArtifactAccessMode, ErrorCode, FailureClass, LeaseId, NodeId, NodeIncarnationEndReason,
     NodeIncarnationId, NodeIncarnationStatus, OperationKind, ScanSessionId, TicketId, VoomError,
@@ -94,6 +95,8 @@ pub struct RemoteWorkerReadinessInput {
     pub incarnation_id: NodeIncarnationId,
     pub worker_id: WorkerId,
     pub readiness: WorkerReadiness,
+    /// The quality metrics a ready worker has proven (ADR 0176).
+    pub quality_metrics: Vec<QualityMetric>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

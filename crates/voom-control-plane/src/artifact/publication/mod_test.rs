@@ -679,6 +679,41 @@ async fn a_media_job_cannot_complete_without_the_run_that_wrote_its_output() {
     stage_owner_remux(&fixture).await.unwrap();
 }
 
+/// The record of a discarded encode, or of a sample, must not stand for the published file.
+#[tokio::test]
+async fn an_encode_for_a_quality_target_needs_the_run_of_its_last_encode() {
+    use ToolRunPurpose::{Encode, Sample};
+    let fixture = owner_remux().await;
+    let encode = |name: &str| json!({"setting": 28, "written_as": name, "size_bytes": 1});
+    let result = json!({"quality": {
+        "setting_name": "crf", "tries": [],
+        "encodes": [encode("voom-quality-a/encode-1.mkv"), encode("voom-quality-a/encode-2.mkv")]
+    }});
+    let outputs = [MediaPlannedOutput {
+        storage_root_id: voom_core::StorageRootId(1),
+        provider_relative_locator: ProviderRelativeLocator::new(OWNER_OUTPUT.to_owned()).unwrap(),
+        overwrite: false,
+    }];
+    for (purpose, output, accepted) in [
+        (Encode, OWNER_OUTPUT, false),
+        (Encode, "voom-quality-a/encode-1.mkv", false),
+        (Sample, "voom-quality-a/encode-2.mkv", false),
+        (Encode, "voom-quality-a/encode-2.mkv", true),
+    ] {
+        report_tool_run(&fixture, purpose, output, Some(0)).await;
+        let mut tx = voom_store::test_support::begin_test_tx(&fixture.publisher)
+            .await
+            .unwrap();
+        let checked =
+            require_tool_runs_in_tx(&fixture.cp, &mut tx, LeaseId(1), &outputs, &result).await;
+        assert_eq!(
+            checked.is_ok(),
+            accepted,
+            "{purpose:?} {output}: {checked:?}"
+        );
+    }
+}
+
 async fn owner_commit() -> OwnerCommit {
     let fixture = owner_remux().await;
     report_tool_run(&fixture, ToolRunPurpose::Remux, OWNER_OUTPUT, Some(0)).await;

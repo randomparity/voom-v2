@@ -11,8 +11,9 @@ use crate::cases::execution::remote_execution::{
 };
 use crate::scheduler::{SchedulerCandidate, SchedulerScorer, ScoreDecision, ScoreOutcome};
 use crate::video_hardware::{
-    CandidateCompatibility, assign_owner_node_hardware, candidate_accelerator_descriptor,
-    compatible_assignment, device_assignment, owner_node_requirement, requires_accelerator,
+    CandidateCompatibility, MetricProof, assign_owner_node_hardware,
+    candidate_accelerator_descriptor, compatible_assignment, device_assignment, metric_proof,
+    owner_node_requirement, requires_accelerator, wanted_quality_metric,
 };
 use crate::workflow::plan::artifact_access_resolution::AccessResolution;
 use time::Duration;
@@ -417,8 +418,18 @@ impl ControlPlane {
             if let Some(requirement) = owner_node_requirement(&ticket.kind, &ticket.payload) {
                 // Acquire counts sessions per device across workers, so two workers
                 // declaring different limits share the lower one (ADR 0159).
+                let measurable = ticket
+                    .payload
+                    .get("rendered_payload")
+                    .and_then(wanted_quality_metric)
+                    .is_none_or(|metric| {
+                        metric_proof(&device.capability_extra, metric) == MetricProof::Proven
+                    });
                 match compatible_assignment(&device, Some(&requirement), &HashSet::new()) {
                     CandidateCompatibility::Incompatible => eligibility.has_capability = false,
+                    CandidateCompatibility::Compatible(_) if !measurable => {
+                        eligibility.has_capability = false;
+                    }
                     CandidateCompatibility::Compatible(Some(assignment)) => {
                         assignment_by_ticket.insert(ticket.id, assignment);
                     }

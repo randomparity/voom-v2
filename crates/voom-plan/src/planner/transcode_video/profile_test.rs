@@ -21,6 +21,7 @@ fn sample_settings() -> voom_policy::VideoProfileSettings {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 
@@ -181,4 +182,39 @@ fn inline_hash_changes_only_when_a_size_limit_is_set() {
 
     let old = serde_json::to_value(&absent).unwrap();
     assert!(old.get("max_size_percent").is_none(), "{old}");
+}
+
+#[test]
+fn inline_hash_covers_each_part_of_a_quality_target() {
+    let mut settings = sample_settings();
+    settings.crf = None;
+    let target = voom_core::QualityTarget {
+        metric: voom_core::QualityMetric::Vmaf,
+        average: 94,
+        worst_scenes: Some(88),
+        on_conflict: voom_core::OnConflict::KeepOriginal,
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for changed in [
+        target,
+        voom_core::QualityTarget {
+            metric: voom_core::QualityMetric::Xpsnr,
+            ..target
+        },
+        voom_core::QualityTarget {
+            average: 95,
+            ..target
+        },
+        voom_core::QualityTarget {
+            worst_scenes: None,
+            ..target
+        },
+        voom_core::QualityTarget {
+            on_conflict: voom_core::OnConflict::FavorSize,
+            ..target
+        },
+    ] {
+        settings.quality_target = Some(changed);
+        assert!(ids.insert(inline_profile_id(&settings)), "{changed:?}");
+    }
 }

@@ -15,13 +15,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinSet;
 use voom_worker_protocol::{
-    ClientHandle, HttpClient, LocalWorkerBound, MAX_FRAME_BYTES, STARTUP_REPORTS_ENV,
-    VAAPI_PREFLIGHT_BUDGET, VIDEOTOOLBOX_PREFLIGHT_BUDGET, VideoAcceleratorDescriptor,
-    WorkerCredentials, parse_startup_report,
+    ClientHandle, HttpClient, LocalWorkerBound, MAX_FRAME_BYTES, PARALLEL_JOBS_ENV,
+    STARTUP_REPORTS_ENV, VAAPI_PREFLIGHT_BUDGET, VIDEOTOOLBOX_PREFLIGHT_BUDGET,
+    VideoAcceleratorDescriptor, WorkerCredentials, parse_startup_report,
 };
 
 use crate::config::{WorkerConfig, WorkerDependencyPaths};
 use crate::tool_runs::{ToolRunQueue, ToolRunScope};
+use voom_core::quality_target::QualityMetric;
 use voom_worker_protocol::startup::{
     FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, ffmpeg_startup_timeout, ffprobe_startup_timeout,
 };
@@ -97,6 +98,7 @@ pub struct ChildSpec {
     credentials: WorkerCredentials,
     dependencies: WorkerDependencyPaths,
     accelerator: Option<VideoAcceleratorDescriptor>,
+    parallel_jobs: u32,
 }
 
 impl std::fmt::Debug for ChildSpec {
@@ -108,13 +110,19 @@ impl std::fmt::Debug for ChildSpec {
             .field("args", &self.args)
             .field("credentials", &self.credentials)
             .field("accelerator", &self.accelerator)
+            .field("parallel_jobs", &self.parallel_jobs)
             .finish_non_exhaustive()
     }
 }
 
 impl ChildSpec {
+    /// `parallel_jobs` is the number of jobs the whole node may run at once.
     #[must_use]
-    pub fn from_worker(config: &WorkerConfig, credentials: WorkerCredentials) -> Self {
+    pub fn from_worker(
+        config: &WorkerConfig,
+        credentials: WorkerCredentials,
+        parallel_jobs: u32,
+    ) -> Self {
         Self {
             logical_name: config.name.clone(),
             program: config.program.clone(),
@@ -122,6 +130,7 @@ impl ChildSpec {
             dependencies: config.dependencies.clone(),
             accelerator: config.accelerator.clone(),
             credentials,
+            parallel_jobs,
         }
     }
 
@@ -169,6 +178,7 @@ impl Drop for ToolGroup {
 pub struct RunningChild {
     spec: ChildSpec,
     endpoint: SocketAddrV4,
+    quality_metrics: Vec<QualityMetric>,
     client: Arc<HttpClient>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -196,6 +206,12 @@ impl RunningChild {
     #[must_use]
     pub const fn endpoint(&self) -> SocketAddrV4 {
         self.endpoint
+    }
+
+    /// The quality metrics this worker has proven at its start.
+    #[must_use]
+    pub fn quality_metrics(&self) -> &[QualityMetric] {
+        &self.quality_metrics
     }
 
     #[must_use]
@@ -496,6 +512,7 @@ fn worker_command(spec: &ChildSpec, reports_startup: bool) -> Command {
             spec.credentials.secret.expose_secret(),
         )
         .env("VOOM_WORKER_BIND", "127.0.0.1:0")
+        .env(PARALLEL_JOBS_ENV, spec.parallel_jobs.to_string())
         // Set only in coverage runs, where the child must know where to write its profile.
         .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .stdin(Stdio::piped())
@@ -545,7 +562,7 @@ async fn launch(
             "spawned child has no stdout readiness pipe",
         ));
     };
-    let endpoint = read_verified_endpoint(
+    let (endpoint, quality_metrics) = read_verified_endpoint(
         &mut child,
         stdout,
         startup_timeout,
@@ -587,6 +604,7 @@ async fn launch(
     Ok(RunningChild {
         spec,
         endpoint,
+        quality_metrics,
         client,
         child: Some(child),
         stdin: Some(stdin),
@@ -601,7 +619,7 @@ async fn read_verified_endpoint(
     startup_timeout: Duration,
     spec: &ChildSpec,
     tool_runs: Option<&ToolRunScope>,
-) -> Result<SocketAddrV4, ChildError> {
+) -> Result<(SocketAddrV4, Vec<QualityMetric>), ChildError> {
     let readiness = match read_bound(stdout, startup_timeout, tool_runs).await {
         Ok(readiness) => readiness,
         Err(message) => {
@@ -622,7 +640,7 @@ async fn read_verified_endpoint(
             "readiness address must be IPv4 loopback",
         ));
     };
-    Ok(endpoint)
+    Ok((endpoint, readiness.quality_metrics))
 }
 
 fn apply_dependency_environment(command: &mut Command, dependencies: &WorkerDependencyPaths) {
@@ -733,24 +751,8 @@ fn pass_on_startup_report(line: &[u8], tool_runs: Option<&ToolRunScope>) -> bool
 /// Rejects malformed metadata, unknown fields, invalid accelerator declarations,
 /// IPv6, non-loopback, and zero-port addresses.
 pub fn parse_bound_line(line: &str) -> Result<LocalWorkerBound, ChildError> {
-    let payload = line
-        .strip_prefix("BOUND ")
-        .ok_or_else(|| ChildError::startup("unknown", "readiness line must start with BOUND "))?;
-    let bound = if let Some(address) = payload.strip_prefix("addr=") {
-        LocalWorkerBound {
-            addr: address.parse::<SocketAddr>().map_err(|error| {
-                ChildError::startup("unknown", format!("invalid readiness address: {error}"))
-            })?,
-            accelerator: None,
-        }
-    } else {
-        serde_json::from_str::<LocalWorkerBound>(payload).map_err(|error| {
-            ChildError::startup(
-                "unknown",
-                format!("invalid structured readiness metadata: {error}"),
-            )
-        })?
-    };
+    let bound =
+        LocalWorkerBound::parse(line).map_err(|message| ChildError::startup("unknown", message))?;
     let SocketAddr::V4(address) = bound.addr else {
         return Err(ChildError::startup(
             "unknown",
@@ -762,14 +764,6 @@ pub fn parse_bound_line(line: &str) -> Result<LocalWorkerBound, ChildError> {
             "unknown",
             "readiness address must be IPv4 loopback with a nonzero port",
         ));
-    }
-    if let Some(accelerator) = bound.accelerator.as_ref() {
-        accelerator.validate_declaration().map_err(|message| {
-            ChildError::startup(
-                "unknown",
-                format!("invalid accelerator readiness metadata: {message}"),
-            )
-        })?;
     }
     Ok(bound)
 }

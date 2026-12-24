@@ -221,6 +221,7 @@ fn vaapi_hevc_profile() -> TranscodeVideoProfile {
         tuning: crate::EncoderTuning::default(),
         encoder_options: crate::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
         copy_compatible: false,
     }
 }
@@ -634,4 +635,36 @@ fn a_size_limit_is_a_percentage_or_none() {
     assert_eq!(validate_profile_against_descriptor(&profile), Ok(()));
     profile.max_size_percent = Some(0);
     assert!(validate_profile_against_descriptor(&profile).is_err());
+}
+
+#[test]
+fn a_quality_target_replaces_the_fixed_number() {
+    let target = crate::QualityTarget {
+        metric: crate::QualityMetric::Vmaf,
+        average: 94,
+        worst_scenes: None,
+        on_conflict: crate::OnConflict::KeepOriginal,
+    };
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    let unset = serde_json::to_value(&profile).unwrap();
+    assert!(unset.get("quality_target").is_none(), "{unset}");
+    profile.quality_target = Some(target);
+    assert!(
+        validate_profile_against_descriptor(&profile).is_err(),
+        "both"
+    );
+    profile.crf = None;
+    assert_eq!(validate_profile_against_descriptor(&profile), Ok(()));
+
+    for (encoder, preset, expected) in [
+        ("libx265", Some("medium"), (Some(27), None, None)),
+        ("hevc_nvenc", Some("p5"), (None, Some(27), None)),
+        ("hevc_vaapi", None, (None, None, Some(27))),
+    ] {
+        profile.encoder = encoder.to_owned();
+        profile.preset = preset.map(str::to_owned);
+        let fixed = profile.with_fixed_quality(27);
+        assert_eq!((fixed.crf, fixed.cq, fixed.qp), expected, "{encoder}");
+        assert_eq!(fixed.quality_target, Some(target));
+    }
 }

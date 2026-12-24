@@ -649,6 +649,9 @@ fn transcode_video_notes(
         ));
     }
     notes.extend(quality_note(resolved));
+    if let Some(target) = &resolved.quality_target {
+        notes.extend(target.parts());
+    }
     if !resolved.deinterlace.is_off() {
         notes.push("deinterlace=bwdif".to_owned());
     }

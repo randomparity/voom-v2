@@ -154,6 +154,7 @@ async fn seed_owner_node(cp: &ControlPlane) -> (NodeId, NodeIncarnationId, Secre
             incarnation_id,
             worker_id: worker.worker_id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap();

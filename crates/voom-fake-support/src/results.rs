@@ -221,6 +221,7 @@ fn fake_transcode_video_result(
             .clone()
             .unwrap_or_else(|| "yuv420p".to_owned()),
         hardware_assignment: request.hardware_assignment.clone(),
+        quality: None,
         copied_video: request.copy_video,
     }))
 }

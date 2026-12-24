@@ -1,7 +1,8 @@
 use std::{
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     time::Duration,
 };
 
@@ -19,11 +20,14 @@ pub use videotoolbox::{
     VideoToolboxPreflight, VideoToolboxPreflightConfig, preflight_with_videotoolbox,
 };
 
+use voom_core::QualityMetric;
 use voom_worker_protocol::MediaTool;
 use voom_worker_protocol::startup::{FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, MediaToolProfile};
 
 use nvidia::validate_nvidia_uuid;
 use vaapi::{VAAPI_HEVC_ENCODER, vaapi_config_from_env_values};
+
+use crate::ffmpeg::quality_test_graphs;
 
 use process::{
     PROBE_TIMEOUT, command_text, first_output_line, note_ffmpeg_version, parse_token,
@@ -58,6 +62,8 @@ pub struct FfmpegPreflight {
     pub pcm_wavex: bool,
     pub audio_duration: bool,
     pub deinterlace_filter: bool,
+    /// The metrics with which this build scored a test picture.
+    pub quality_metrics: Vec<QualityMetric>,
     pub matroska_muxer: String,
     pub mp4_muxer: String,
     pub ogg_muxer: String,
@@ -302,7 +308,7 @@ fn preflight_with_timeouts(
     require_executable_file("ffmpeg", ffmpeg_path)?;
     require_executable_file("ffprobe", ffprobe_path)?;
 
-    let ffmpeg = |args: &[&str]| {
+    let ffmpeg = |args: &[&str]| -> io::Result<Output> {
         let mut command = Command::new(ffmpeg_path);
         command.arg("-hide_banner").args(args);
         tool_output_within(MediaTool::Ffmpeg, &mut command, ffmpeg_timeout)
@@ -354,6 +360,7 @@ fn preflight_with_timeouts(
         ffmpeg_profile,
     )?;
     let deinterlace_filter = has_deinterlace_filter(filters.as_deref());
+    let quality_metrics = proven_quality_metrics(filters.as_deref(), &ffmpeg);
     let muxers = command_text("ffmpeg -hide_banner -muxers", ffmpeg(&["-muxers"]))?;
     let matroska_muxer = parse_token(&muxers, "matroska").ok_or_else(|| {
         FfmpegPreflightError::Failed("ffmpeg does not advertise required matroska muxer".to_owned())
@@ -384,6 +391,7 @@ fn preflight_with_timeouts(
         pcm_wavex,
         audio_duration,
         deinterlace_filter,
+        quality_metrics,
         matroska_muxer,
         mp4_muxer,
         ogg_muxer,
@@ -428,6 +436,71 @@ fn has_deinterlace_filter(filters: Option<&str>) -> bool {
         );
     }
     found
+}
+
+/// Scores a short test picture with each metric, at the same time, because the worker must become
+/// ready within a fixed time.
+#[expect(
+    clippy::print_stderr,
+    reason = "a worker reports at startup what its FFmpeg cannot do"
+)]
+fn proven_quality_metrics(
+    filters: Option<&str>,
+    ffmpeg: &(impl Fn(&[&str]) -> io::Result<Output> + Sync),
+) -> Vec<QualityMetric> {
+    const PICTURE: &str = "testsrc2=size=192x108:rate=25";
+    let test = |graph: &str| {
+        let output = ffmpeg(&[
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            PICTURE,
+            "-f",
+            "lavfi",
+            "-i",
+            PICTURE,
+            "-filter_complex",
+            graph,
+            "-frames:v",
+            "3",
+            "-f",
+            "null",
+            "-",
+        ]);
+        command_text("the test of a quality metric", output)
+    };
+    std::thread::scope(|scope| {
+        let tests: Vec<_> = QualityMetric::ALL
+            .into_iter()
+            .map(|metric| {
+                let (filter, graphs) = quality_test_graphs(metric);
+                let listed = filters.is_some_and(|text| parse_token(text, filter).is_some());
+                let runs = graphs.iter().filter(|_| listed);
+                let runs: Vec<_> = runs.map(|graph| scope.spawn(|| test(graph))).collect();
+                (metric, filter, runs)
+            })
+            .collect();
+        let mut proven = Vec::new();
+        for (metric, filter, runs) in tests {
+            let listed = !runs.is_empty();
+            let failure = runs.into_iter().find_map(|run| match run.join() {
+                Ok(result) => result.err().map(|error| error.to_string()),
+                Err(_) => Some("the test stopped".to_owned()),
+            });
+            match failure {
+                None if listed => proven.push(metric),
+                None => eprintln!(
+                    "ffmpeg does not list the {filter} filter; this worker refuses jobs that \
+                     measure quality with it"
+                ),
+                Some(error) => eprintln!(
+                    "this worker refuses jobs that measure quality with {filter}: {error}"
+                ),
+            }
+        }
+        proven
+    })
 }
 
 fn vaapi_config_from_process_env() -> Result<Option<VaapiPreflightConfig>, FfmpegPreflightError> {

@@ -102,7 +102,7 @@ class Bootstrap:
 
     def selected_node_startup_timeout(self):
         # Concurrent children: the FFmpeg worker has the longest selected probe graph.
-        selected = 4 * (90 if self.args.ffmpeg_profile == "container" else 15)
+        selected = 5 * (90 if self.args.ffmpeg_profile == "container" else 15)
         selected += 90 if self.args.ffprobe_profile == "container" else 15
         # BOUND coordination, two worker proofs, heartbeat and six serial ready reports.
         return selected + 5 + 2 * 10 + 7 * 30

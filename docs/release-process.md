@@ -152,6 +152,12 @@ with the worker protocol, so let running jobs finish, then drain or operator-dis
 schema-12 media work exactly as for protocol 5 above. Upgrade the control plane, every node agent and
 every bundled worker together. There is no database migration.
 
+**Quality targets / protocol 14 (ADR 0176).** Persisted `media_dispatch.schema` advances from 13 to
+14 with the worker protocol, so let running jobs finish, then drain or operator-disposition
+unfinished schema-13 media work exactly as for protocol 5 above. Upgrade the control plane, every
+node agent and every bundled worker together. There is no database migration. A worker now also runs
+short scoring tests when it starts.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

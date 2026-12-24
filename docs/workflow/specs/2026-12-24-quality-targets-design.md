@@ -170,8 +170,9 @@ limit. The finished file can also miss, although the samples looked good.
 **A step without a new file.** Today each finished video step must deliver a file. A new result,
 `original_kept`, carries the reason and numbers instead:
 
-- The worker removes its files; the node agent and the control plane accept no output for this
-  result only, and nothing is published.
+- The worker removes its files, and the node agent removes the planned output and what a killed
+  worker left. The node agent and the control plane accept no output for this result only, and
+  nothing is published.
 - The rule "no record, no change" stays: without a change, no encode record is required.
 - The file's phase counts as `skipped`. That result exists today, and later phases go on with the
   original. The run ends as successful.

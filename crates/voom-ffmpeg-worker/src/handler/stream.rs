@@ -8,6 +8,8 @@ use voom_worker_protocol::{
     tool_run_frame,
 };
 
+use crate::ffmpeg::Progress;
+
 use super::{
     MAX_PROGRESS_INTERVAL, PROVIDER, StreamingOperation, TranscodeVideoError,
     malformed_worker_result,
@@ -16,6 +18,7 @@ use super::{
 pub(super) fn stream_operation<T, F>(
     context: StreamingOperation,
     mut tool_runs: ToolRunReports,
+    progress: Progress,
     operation: F,
 ) -> Result<OperationDispatch, ProtocolError>
 where
@@ -75,12 +78,15 @@ where
                     let _ = writer.write_frame(&frame);
                     return;
                 }
+                // Returning drops the operation, which ends its tools.
+                () = writer.closed() => return,
                 _ = ticker.tick() => {
+                    let message = progress.get();
                     let frame = progress_frame(
                         context.lease_id,
                         seq,
                         OffsetDateTime::now_utc(),
-                        context.active_message,
+                        message.as_deref().unwrap_or(context.active_message),
                     );
                     if writer.write_frame(&frame).is_err() {
                         return;
