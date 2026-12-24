@@ -281,6 +281,21 @@ async fn libx265_command_uses_named_preset_and_optional_flags() {
     assert!(args.contains("-f\nmatroska\n"), "missing -f matroska");
 }
 
+#[test]
+fn a_very_fine_time_unit_is_limited() {
+    for (time_base, expected) in [
+        ((1, 1000), "1:1000"),
+        ((1001, 30_000), "1001:30000"),
+        ((1, 10_000_000), "1:10000000"),
+        ((1, 1_000_000_000), "1:10000000"),
+    ] {
+        assert_eq!(
+            frame_time_args(Some(time_base)),
+            ["-enc_time_base:v:0", expected]
+        );
+    }
+}
+
 #[tokio::test]
 async fn only_an_encode_with_a_known_time_unit_states_it() {
     for (copy_video, time_base, stated) in [

@@ -219,12 +219,17 @@ fn append_video_options(
 /// Lets the encoder count time in the unit of the source. By default `FFmpeg` uses one tick per
 /// frame of the average rate, and drops frames that share a tick when the rate changes (#1268).
 fn frame_time_args(time_base: Option<(u64, u64)>) -> Vec<String> {
-    time_base.map_or_else(Vec::new, |(numerator, denominator)| {
-        vec![
-            "-enc_time_base:v:0".to_owned(),
-            format!("{numerator}:{denominator}"),
-        ]
-    })
+    /// libaom fails with a unit of a nanosecond. This one still places a frame to 0.1 µs.
+    const FINEST_TICKS_PER_SECOND: u64 = 10_000_000;
+    let Some((numerator, denominator)) = time_base else {
+        return Vec::new();
+    };
+    let unit = if denominator / numerator > FINEST_TICKS_PER_SECOND {
+        format!("1:{FINEST_TICKS_PER_SECOND}")
+    } else {
+        format!("{numerator}:{denominator}")
+    };
+    vec!["-enc_time_base:v:0".to_owned(), unit]
 }
 
 fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bool) {
