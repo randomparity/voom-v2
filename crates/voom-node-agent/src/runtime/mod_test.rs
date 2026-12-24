@@ -254,6 +254,42 @@ async fn child_crash_restarts_only_after_every_held_lease_settles() {
     server.stop().await;
 }
 
+/// #1261: every lease that a restarted worker got was dropped at once, and only expired.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restarted_worker_gets_the_work_of_its_new_leases() {
+    let fixture = ProcessWorkerFixture::new();
+    let control = Arc::new(FakeControlPlane::default());
+    let leases = Arc::new(StdMutex::new([dispatch_with_lease(11)].into()));
+    *control.acquire_mode.lock().await = AcquireMode::Leases(Arc::clone(&leases));
+    let runtime = AgentRuntime::with_client(
+        loaded_config_with_worker(fixture.worker(2)),
+        control.clone(),
+    );
+    let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+    let running = tokio::spawn(async move { runtime.run_with_shutdowns(signal_rx).await });
+    let server = fixture.start_pending_server().await;
+    wait_for_count_bounded(&server.dispatched, &server.dispatches, 1).await;
+
+    fixture.crash();
+    wait_for_event_count(control.as_ref(), "readiness:ready", 2).await;
+    leases.lock().unwrap().push_back(dispatch_with_lease(12));
+    wait_for_count_bounded(&server.dispatched, &server.dispatches, 2).await;
+    assert_eq!(
+        control.failures.lock().await.as_slice(),
+        &[FailureClass::WorkerCrash],
+        "only the first lease has ended"
+    );
+
+    signal_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.stop().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn graceful_shutdown_settles_before_child_reap_and_deactivation() {

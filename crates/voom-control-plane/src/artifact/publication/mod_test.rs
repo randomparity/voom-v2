@@ -1479,6 +1479,23 @@ async fn a_crash_is_final_once_the_step_cannot_start_again() {
         let published = owner_commit().await;
         assert_eq!(end_first_attempt(&published.fixture, crash).await, Failed);
 
+        // A verify step records a verification too, but it publishes nothing.
+        let verified = owner_commit().await;
+        verified
+            .sql(
+                "UPDATE artifact_verifications SET workflow_ticket_id = NULL, \
+                 workflow_lease_id = NULL; \
+                 INSERT INTO artifact_verifications (artifact_handle_id, artifact_location_id, path, \
+                 worker_id, status, expected_size_bytes, expected_checksum, failure_class, \
+                 error_code, message, report, started_at, finished_at, workflow_lease_id, \
+                 workflow_ticket_id) \
+                 SELECT artifact_handle_id, artifact_location_id, path, worker_id, 'failed', \
+                 expected_size_bytes, expected_checksum, 'worker_crash', 'WORKER_CRASH', 'gone', \
+                 report, started_at, finished_at, 1, 1 FROM artifact_verifications",
+            )
+            .await;
+        assert_eq!(end_first_attempt(&verified.fixture, crash).await, Ready);
+
         let extraction = waiter_fixture().await;
         extraction_ticket(&extraction).await;
         admit_extraction(&extraction.cp, LeaseId(1)).await.unwrap();
