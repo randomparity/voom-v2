@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::Row;
 use sqlx::sqlite::{SqlitePool, SqliteRow};
 use time::OffsetDateTime;
-use voom_core::{FileVersionId, TicketId, VoomError};
+use voom_core::{FileVersionId, JobId, TicketId, VoomError};
 
 use super::Repository;
 use super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
@@ -58,20 +58,27 @@ impl SqliteKeptOriginalRepo {
         Ok(())
     }
 
-    /// The records of these file versions, newest first.
+    /// The records of these file versions, newest first; with `job` only those of that job.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
     pub async fn list_for_file_versions(
         &self,
         versions: &[FileVersionId],
+        job: Option<JobId>,
     ) -> Result<Vec<KeptOriginalRecord>, VoomError> {
         let ids = versions.iter().map(|version| version.0).collect::<Vec<_>>();
+        let job = job
+            .map(|job| i64_from_u64(job.0, module_path!()))
+            .transpose()?;
         sqlx::query(
             "SELECT * FROM kept_originals \
-             WHERE file_version_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
+             WHERE file_version_id IN (SELECT value FROM json_each(?1)) \
+               AND (?2 IS NULL OR ticket_id IN (SELECT id FROM tickets WHERE job_id = ?2)) \
+             ORDER BY id DESC",
         )
         .bind(Value::from(ids).to_string())
+        .bind(job)
         .fetch_all(&self.pool)
         .await
         .map_err(|error| VoomError::database_context("kept_originals list", error))?

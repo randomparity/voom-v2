@@ -334,31 +334,7 @@ async fn a_kept_original_is_planned_again_only_with_retest() {
     .await;
     let files = vec![phase_file(&cp, version, "movie").await];
     let policy = transcode_hevc_policy();
-    let Some(voom_policy::CompiledOperation::TranscodeVideo(step)) =
-        policy.phases[0].operations.first()
-    else {
-        unreachable!("the policy starts with a video step")
-    };
-    let record = voom_store::repo::execution::kept_originals::KeptOriginalRecord {
-        file_version_id: version,
-        settings: voom_plan::kept_video_settings(
-            step.resolved_profile.as_ref().unwrap(),
-            &step.container,
-        )
-        .unwrap(),
-        kept: json!({"reason": "over_size_limit", "source_bytes": 1000, "result_bytes": 1100,
-            "max_size_percent": 100}),
-        ticket_id: voom_core::TicketId(1),
-        created_at: T0,
-    };
-    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
-        .await
-        .unwrap();
-    cp.kept_originals()
-        .record_in_tx(&mut tx, &record)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    remember_kept(&cp, &policy, version, voom_core::TicketId(1)).await;
 
     for retest in [false, true] {
         let phase_loop = PhaseLoop::new(

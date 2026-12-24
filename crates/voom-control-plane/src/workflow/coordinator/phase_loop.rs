@@ -414,7 +414,7 @@ impl<'a> PhaseLoop<'a> {
                 .map(|file| file.version_id)
                 .collect::<Vec<_>>();
             self.control_plane
-                .kept_originals_for_planning(&versions)
+                .kept_originals_for_planning(&versions, None)
                 .await?
         };
         Ok(context)

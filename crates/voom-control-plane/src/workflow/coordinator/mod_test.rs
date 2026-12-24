@@ -371,6 +371,40 @@ pub(super) fn transcode_hevc_policy() -> voom_policy::CompiledPolicy {
     policy
 }
 
+/// Stores that the video step of `policy` kept the original of this version.
+pub(super) async fn remember_kept(
+    cp: &crate::ControlPlane,
+    policy: &voom_policy::CompiledPolicy,
+    version: FileVersionId,
+    ticket_id: voom_core::TicketId,
+) {
+    let Some(voom_policy::CompiledOperation::TranscodeVideo(step)) =
+        policy.phases[0].operations.first()
+    else {
+        unreachable!("the policy starts with a video step")
+    };
+    let record = voom_store::repo::execution::kept_originals::KeptOriginalRecord {
+        file_version_id: version,
+        settings: voom_plan::kept_video_settings(
+            step.resolved_profile.as_ref().unwrap(),
+            &step.container,
+        )
+        .unwrap(),
+        kept: json!({"reason": "over_size_limit", "source_bytes": 1000, "result_bytes": 1100,
+            "max_size_percent": 100}),
+        ticket_id,
+        created_at: T0,
+    };
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.kept_originals()
+        .record_in_tx(&mut tx, &record)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 pub(super) fn policy_with_run_if(
     trigger: voom_policy::RunIfTrigger,
 ) -> voom_policy::CompiledPolicy {

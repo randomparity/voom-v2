@@ -28,13 +28,14 @@ pub(crate) struct KeptStep<'a> {
 }
 
 impl ControlPlane {
-    /// What earlier runs kept of these files, as the planner needs it.
+    /// What was kept of these files, as the planner needs it; with `job` only by that job.
     pub(crate) async fn kept_originals_for_planning(
         &self,
         versions: &[FileVersionId],
+        job: Option<JobId>,
     ) -> Result<Vec<KeptOriginalVideo>, VoomError> {
         self.kept_originals()
-            .list_for_file_versions(versions)
+            .list_for_file_versions(versions, job)
             .await?
             .into_iter()
             .map(|record| {
@@ -58,7 +59,7 @@ impl ControlPlane {
             .iter()
             .map(|file| file.active_version.id)
             .collect::<Vec<_>>();
-        self.kept_originals_for_planning(&versions).await
+        self.kept_originals_for_planning(&versions, None).await
     }
 
     /// Remember a kept original for the settings that the policy stated for this step.

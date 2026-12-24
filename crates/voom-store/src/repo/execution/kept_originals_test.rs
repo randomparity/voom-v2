@@ -27,10 +27,10 @@ async fn records_are_listed_for_the_asked_versions_newest_first() {
     tx.commit().await.unwrap();
 
     let found = repo
-        .list_for_file_versions(&[FileVersionId(1), FileVersionId(3)])
+        .list_for_file_versions(&[FileVersionId(1), FileVersionId(3)], None)
         .await
         .unwrap();
 
     assert_eq!(found, [record(3, 13), record(1, 12), record(1, 10)]);
-    assert_eq!(repo.list_for_file_versions(&[]).await.unwrap(), []);
+    assert_eq!(repo.list_for_file_versions(&[], None).await.unwrap(), []);
 }

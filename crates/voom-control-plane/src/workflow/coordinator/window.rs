@@ -294,7 +294,11 @@ impl ControlPlane {
                 .map(|(_, snapshot)| snapshot.file_version_id)
                 .collect::<Vec<_>>();
             let mut context = inputs.context.clone();
-            context.kept_originals = self.kept_originals_for_planning(&versions).await?;
+            // With `--retest` the report must not show what only an earlier run kept.
+            let only_job = inputs.options.retest.then_some(inputs.job_id);
+            context.kept_originals = self
+                .kept_originals_for_planning(&versions, only_job)
+                .await?;
             let report = regenerate_phase_report(
                 &inputs.policy,
                 &context,

@@ -2020,7 +2020,7 @@ async fn complete_owner_step(
 async fn kept_by_owner(fixture: &WaitFixture) -> Vec<voom_plan::KeptOriginalVideo> {
     fixture
         .cp
-        .kept_originals_for_planning(&[FileVersionId(9_000_001)])
+        .kept_originals_for_planning(&[FileVersionId(9_000_001)], None)
         .await
         .unwrap()
 }
@@ -2085,6 +2085,10 @@ async fn only_a_video_step_can_keep_its_original() {
 
     let refused = complete_owner_step(&fixture, &kept_original_input(&fixture.owner)).await;
 
-    assert!(refused.is_err());
+    let refused = refused.err();
+    assert!(
+        matches!(refused, Some(VoomError::Conflict(_))),
+        "treated as a remux without a finished tool run: {refused:?}"
+    );
     assert!(kept_by_owner(&fixture).await.is_empty());
 }
