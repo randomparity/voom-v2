@@ -12,7 +12,8 @@ const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_PROGRESS_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_READY_BATCH_SIZE: u32 = 64;
-const DEFAULT_MAX_ATTEMPTS: u32 = 1;
+/// Only a crash uses the second attempt (ADR 0172).
+const DEFAULT_MAX_ATTEMPTS: u32 = 2;
 const DEFAULT_CAPACITY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_CAPACITY_RETRY_TIMEOUT: Duration = Duration::from_mins(1);
 const DEFAULT_ACCELERATOR_UNAVAILABLE_TIMEOUT: Duration = Duration::from_mins(15);

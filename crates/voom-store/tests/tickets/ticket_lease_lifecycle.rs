@@ -164,7 +164,7 @@ async fn max_attempts_2_via_fail_retriable_yields_two_dispatched_attempts() {
     cp.fail_lease(
         l1.id,
         "transient".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         T0 + Duration::seconds(5),
     )
     .await
@@ -189,7 +189,7 @@ async fn max_attempts_2_via_fail_retriable_yields_two_dispatched_attempts() {
     cp.fail_lease(
         l2.id,
         "still bad".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         now2 + Duration::seconds(5),
     )
     .await
@@ -310,7 +310,7 @@ async fn max_attempts_3_mixed_fail_and_expire_due() {
     cp.fail_lease(
         l1.id,
         "x".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         T0 + Duration::seconds(1),
     )
     .await
@@ -354,7 +354,7 @@ async fn max_attempts_3_mixed_fail_and_expire_due() {
     cp.fail_lease(
         l3.id,
         "final".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         now3 + Duration::seconds(1),
     )
     .await

@@ -885,7 +885,7 @@ async fn fail_retriable_requeues_ticket_and_sets_backoff() {
     lrepo
         .fail(
             l.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + Duration::seconds(10),
             &mut ceiling_rng(),
         )
@@ -916,7 +916,7 @@ async fn fail_retriable_with_floor_rng_sets_next_eligible_to_now() {
     lrepo
         .fail(
             l.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + Duration::seconds(10),
             &mut floor_rng(),
         )
@@ -974,7 +974,7 @@ async fn fail_terminal_marks_ticket_failed() {
         lrepo
             .fail(
                 l.id,
-                FailureClass::WorkerTimeout,
+                FailureClass::WorkerCrash,
                 T0 + Duration::seconds(60 * i + 1),
                 &mut floor_rng(),
             )
@@ -1035,7 +1035,7 @@ async fn expire_due_requeue_resets_next_eligible_at() {
     lrepo
         .fail(
             l1.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + Duration::seconds(10),
             &mut ceiling_rng(),
         )
@@ -1682,7 +1682,7 @@ async fn fail_retriable_returns_conflict_when_ticket_no_longer_leased() {
     let err = lrepo
         .fail(
             l.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + Duration::seconds(1),
             &mut floor_rng(),
         )
@@ -1709,7 +1709,7 @@ async fn fail_terminal_returns_conflict_when_ticket_no_longer_leased() {
     lrepo
         .fail(
             l1.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + Duration::seconds(1),
             &mut floor_rng(),
         )
@@ -1728,7 +1728,7 @@ async fn fail_terminal_returns_conflict_when_ticket_no_longer_leased() {
     lrepo
         .fail(
             l2.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             now2 + Duration::seconds(1),
             &mut floor_rng(),
         )
@@ -1754,7 +1754,7 @@ async fn fail_terminal_returns_conflict_when_ticket_no_longer_leased() {
     let err = lrepo
         .fail(
             l3.id,
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             now3 + Duration::seconds(2),
             &mut floor_rng(),
         )

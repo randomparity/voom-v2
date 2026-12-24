@@ -497,7 +497,11 @@ impl ControlPlane {
                 })?;
             // Per spec §10.2: lease-expiry terminal failures implicitly
             // classify as WorkerCrash.
-            let reason = "lease expired with no retries remaining";
+            let reason = if failed.attempt < failed.max_attempts {
+                "lease expired, and the step cannot start again from the beginning"
+            } else {
+                "lease expired with no retries remaining"
+            };
             let issue_id = self
                 .open_terminal_failure_issue_in_tx(
                     tx,

@@ -2333,10 +2333,7 @@ async fn remote_fail_marks_artifact_plan_and_replays_without_second_mutation() {
 
     assert_eq!(replay, first);
     assert_eq!(count(&fixture.cp, EventKind::LeaseReleased).await, 1);
-    assert_eq!(
-        count(&fixture.cp, EventKind::TicketFailedRetriable).await,
-        1
-    );
+    assert_eq!(count(&fixture.cp, EventKind::TicketFailedTerminal).await, 1);
     let plan = fixture
         .cp
         .artifact_access_plans()

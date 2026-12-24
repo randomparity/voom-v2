@@ -1446,3 +1446,69 @@ async fn extraction_admission_over_an_abandoned_predecessor_dispatches_a_fresh_o
         );
     }
 }
+
+/// End lease 1 of a ticket that has a second attempt; `crash` reports a crash, else it expires.
+async fn end_first_attempt(
+    fixture: &WaitFixture,
+    crash: bool,
+) -> voom_store::repo::execution::tickets::TicketState {
+    sqlx::query("UPDATE tickets SET max_attempts = 2, attempt = 1, state = 'leased' WHERE id = 1")
+        .execute(&fixture.publisher)
+        .await
+        .unwrap();
+    let cp = &fixture.cp;
+    let now = OffsetDateTime::UNIX_EPOCH;
+    if crash {
+        let class = voom_core::FailureClass::WorkerCrash;
+        cp.fail_lease(LeaseId(1), "gone".to_owned(), class, now)
+            .await
+            .unwrap();
+    } else {
+        cp.expire_due(now + time::Duration::days(1)).await.unwrap();
+    }
+    cp.tickets().get(TicketId(1)).await.unwrap().unwrap().state
+}
+
+#[tokio::test]
+async fn a_crash_is_final_once_the_step_cannot_start_again() {
+    use voom_store::repo::execution::tickets::TicketState::{Failed, Ready};
+    for crash in [true, false] {
+        let fixture = owner_remux().await;
+        assert_eq!(end_first_attempt(&fixture, crash).await, Ready);
+
+        let published = owner_commit().await;
+        assert_eq!(end_first_attempt(&published.fixture, crash).await, Failed);
+
+        // A verify step records a verification too, but it publishes nothing.
+        let verified = owner_commit().await;
+        verified
+            .sql(
+                "UPDATE artifact_verifications SET workflow_ticket_id = NULL, \
+                 workflow_lease_id = NULL; \
+                 INSERT INTO artifact_verifications (artifact_handle_id, artifact_location_id, path, \
+                 worker_id, status, expected_size_bytes, expected_checksum, failure_class, \
+                 error_code, message, report, started_at, finished_at, workflow_lease_id, \
+                 workflow_ticket_id) \
+                 SELECT artifact_handle_id, artifact_location_id, path, worker_id, 'failed', \
+                 expected_size_bytes, expected_checksum, 'worker_crash', 'WORKER_CRASH', 'gone', \
+                 report, started_at, finished_at, 1, 1 FROM artifact_verifications",
+            )
+            .await;
+        assert_eq!(end_first_attempt(&verified.fixture, crash).await, Ready);
+
+        let extraction = waiter_fixture().await;
+        extraction_ticket(&extraction).await;
+        admit_extraction(&extraction.cp, LeaseId(1)).await.unwrap();
+        assert_eq!(end_first_attempt(&extraction, crash).await, Failed);
+
+        let synthesis = owner_commit().await;
+        synthesis_ticket(&synthesis).await;
+        synthesis
+            .sql("UPDATE artifact_verifications SET workflow_ticket_id = NULL, workflow_lease_id = NULL")
+            .await;
+        admit_synthesis(&synthesis.fixture.cp, LeaseId(1))
+            .await
+            .unwrap();
+        assert_eq!(end_first_attempt(&synthesis.fixture, crash).await, Failed);
+    }
+}

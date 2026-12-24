@@ -397,7 +397,7 @@ async fn offset_eligibility_local_selection_applies_limit_after_filtering() {
 }
 
 #[tokio::test]
-async fn offset_eligibility_pre_lease_retry_accepts_due_positive_offset() {
+async fn offset_eligibility_pre_lease_failure_accepts_due_positive_offset() {
     let fixture = ticket_fixture().await;
     let ticket = fixture.ready_ticket("transcode_video", 0, 0).await;
     sqlx::query("UPDATE tickets SET next_eligible_at = '1970-01-01T05:00:30+05:00' WHERE id = ?")
@@ -407,25 +407,18 @@ async fn offset_eligibility_pre_lease_retry_accepts_due_positive_offset() {
         .unwrap();
     let mut tx = crate::tx::begin_read_then_write(
         &StorePool::wrap(&fixture.repo.pool),
-        "test: offset retry",
+        "test: offset failure",
     )
     .await
     .unwrap();
-    let retry = fixture
+    let failed = fixture
         .repo
-        .transition_ready_before_lease_failure_in_tx(
-            &mut tx,
-            ticket.id,
-            0,
-            1,
-            PreLeaseFailureTransition::RetryAt(fixture.now + Duration::seconds(10)),
-            fixture.now,
-        )
+        .fail_ready_before_lease_in_tx(&mut tx, ticket.id, 0, 1, fixture.now)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(retry.state, TicketState::Ready);
-    assert_eq!(retry.attempt, 1);
+    assert_eq!(failed.state, TicketState::Failed);
+    assert_eq!(failed.attempt, 1);
     let leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leases")
         .fetch_one(&fixture.repo.pool)
         .await
@@ -810,53 +803,28 @@ async fn list_dependents_returns_tickets_that_depend_on_this_one() {
 }
 
 #[tokio::test]
-async fn pre_lease_failure_transition_returns_terminal_and_retry_ticket_rows() {
+async fn failing_a_ready_ticket_returns_the_failed_row() {
     let fixture = ticket_fixture().await;
-    let terminal_source = fixture.ready_ticket("terminal", 0, 0).await;
-    let retry_source = fixture.ready_ticket("retry", 0, 0).await;
-    let terminal_at = fixture.now + Duration::seconds(1);
-    let retry_at = fixture.now + Duration::seconds(30);
+    let ready = fixture.ready_ticket("terminal", 0, 0).await;
+    let failed_at = fixture.now + Duration::seconds(1);
     let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
         .await
         .unwrap();
 
-    let terminal = fixture
+    let failed = fixture
         .repo
-        .transition_ready_before_lease_failure_in_tx(
-            &mut tx,
-            terminal_source.id,
-            terminal_source.attempt,
-            1,
-            PreLeaseFailureTransition::Terminal,
-            terminal_at,
-        )
-        .await
-        .unwrap();
-    let retry = fixture
-        .repo
-        .transition_ready_before_lease_failure_in_tx(
-            &mut tx,
-            retry_source.id,
-            retry_source.attempt,
-            1,
-            PreLeaseFailureTransition::RetryAt(retry_at),
-            terminal_at,
-        )
+        .fail_ready_before_lease_in_tx(&mut tx, ready.id, ready.attempt, 1, failed_at)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
-    assert_eq!(terminal.state, TicketState::Failed);
-    assert_eq!(terminal.attempt, 1);
-    assert_eq!(terminal.state_changed_at, terminal_at);
-    assert_eq!(retry.state, TicketState::Ready);
-    assert_eq!(retry.attempt, 1);
-    assert_eq!(retry.next_eligible_at, retry_at);
-    assert_eq!(retry.state_changed_at, terminal_at);
+    assert_eq!(failed.state, TicketState::Failed);
+    assert_eq!(failed.attempt, 1);
+    assert_eq!(failed.state_changed_at, failed_at);
 }
 
 #[tokio::test]
-async fn pre_lease_failure_transition_rejects_a_changed_previous_attempt() {
+async fn failing_a_ready_ticket_rejects_a_changed_previous_attempt() {
     let fixture = ticket_fixture().await;
     let ticket = fixture.ready_ticket("stale-attempt", 0, 0).await;
     let mut tx = crate::test_support::begin_test_tx(&fixture.repo.pool)
@@ -865,14 +833,7 @@ async fn pre_lease_failure_transition_rejects_a_changed_previous_attempt() {
 
     let err = fixture
         .repo
-        .transition_ready_before_lease_failure_in_tx(
-            &mut tx,
-            ticket.id,
-            ticket.attempt + 1,
-            1,
-            PreLeaseFailureTransition::Terminal,
-            fixture.now,
-        )
+        .fail_ready_before_lease_in_tx(&mut tx, ticket.id, ticket.attempt + 1, 1, fixture.now)
         .await
         .unwrap_err();
     tx.rollback().await.unwrap();

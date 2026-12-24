@@ -2,7 +2,7 @@
 //! across `SqliteLeaseRepo::fail`, `SqliteLeaseRepo::expire_due`, and the
 //! `ticket.failed_*` event payloads. Mirrors the architectural spec's
 //! Failure taxonomy (Error Handling And Recovery → Failure taxonomy)
-//! exactly so the `retry_class`/`is_retriable` partition cannot drift
+//! exactly so the `retry_class` partition cannot drift
 //! from the spec without a compile error somewhere downstream.
 
 use crate::error::ErrorCode;
@@ -70,9 +70,8 @@ pub enum FailureClass {
 }
 
 /// Coarse-grained retriability class. Used by the terminal-failure
-/// auto-open path (§10.2) to derive issue priority and severity, and
-/// by the lease-fail path to decide whether to requeue vs. transition
-/// to terminal failure.
+/// auto-open path (§10.2) to derive issue priority and severity. Whether
+/// a failed lease is requeued is [`FailureClass::is_retried_automatically`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureRetryClass {
     Retriable,
@@ -184,11 +183,12 @@ impl FailureClass {
         }
     }
 
-    /// `true` iff a fresh attempt against the same input could plausibly
-    /// succeed without operator intervention or upstream change.
+    /// Whether VOOM tries the step again by itself while attempts remain
+    /// (ADR 0172). [`Self::retry_class`] only says whether a new attempt could
+    /// help at all.
     #[must_use]
-    pub const fn is_retriable(self) -> bool {
-        matches!(self.retry_class(), FailureRetryClass::Retriable)
+    pub const fn is_retried_automatically(self) -> bool {
+        matches!(self, Self::WorkerCrash)
     }
 
     /// Severity to stamp on the `terminal_failure` issue opened by the

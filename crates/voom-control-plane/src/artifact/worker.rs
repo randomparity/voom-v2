@@ -80,6 +80,15 @@ impl VerifyWorkerError {
         )
     }
 
+    fn worker_timeout(message: impl Into<String>) -> Self {
+        Self::new(
+            FailureClass::WorkerTimeout,
+            ErrorCode::WorkerTimeout,
+            message,
+            true,
+        )
+    }
+
     fn progress_timeout(message: impl Into<String>) -> Self {
         Self::new(
             FailureClass::ProgressTimeout,
@@ -251,15 +260,17 @@ fn bundled_verify_artifact_command_from(
 fn map_dispatch_protocol_error(err: &ProtocolError) -> VerifyWorkerError {
     match err {
         // A duplicate idempotency key (raced dispatch), a saturated worker
-        // idempotency cache (backpressure), and a client-side request timeout
-        // (unresponsive worker) or lost connection are all transient conditions, not corrupt
-        // results — map them to a retriable WorkerCrash rather than the terminal
-        // MalformedWorkerResult catch-all.
+        // idempotency cache (backpressure), and a lost connection are all transient
+        // conditions, not corrupt results — map them to a retriable WorkerCrash rather than
+        // the terminal MalformedWorkerResult catch-all.
         ProtocolError::DuplicateIdempotencyKey { .. }
         | ProtocolError::ServiceAtCapacity
-        | ProtocolError::Timeout { .. }
         | ProtocolError::ConnectionLost { .. } => {
             VerifyWorkerError::worker_crash(format!("worker dispatch failed: {err}"))
+        }
+        // A worker that never answered did not crash, so this is not repeated (ADR 0172).
+        ProtocolError::Timeout { .. } => {
+            VerifyWorkerError::worker_timeout(format!("worker dispatch failed: {err}"))
         }
         _ => VerifyWorkerError::malformed_worker_result(format!("worker dispatch failed: {err}")),
     }

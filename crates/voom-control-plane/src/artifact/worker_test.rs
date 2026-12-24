@@ -26,7 +26,6 @@ fn duplicate_idempotency_key_maps_to_worker_crash_not_malformed() {
         original_status: "active".to_owned(),
     });
     assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
-    assert!(err.failure_class().is_retriable());
 }
 
 #[test]
@@ -37,7 +36,6 @@ fn service_at_capacity_maps_to_worker_crash_not_malformed() {
     // MalformedWorkerResult.
     let err = map_dispatch_protocol_error(&ProtocolError::ServiceAtCapacity);
     assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
-    assert!(err.failure_class().is_retriable());
 }
 
 #[test]
@@ -49,17 +47,15 @@ fn a_lost_connection_maps_to_worker_crash_not_malformed() {
 }
 
 #[test]
-fn dispatch_timeout_maps_to_worker_crash_not_malformed() {
+fn dispatch_timeout_maps_to_worker_timeout_not_crash_or_malformed() {
     // A client-side dispatch timeout means the worker accepted the connection
-    // but never sent a response — an unresponsive worker, not a corrupt result.
-    // It must map to a retriable WorkerCrash so the dispatch is rescheduled,
-    // never the terminal MalformedWorkerResult catch-all.
+    // but never sent a response — an unresponsive worker, neither a corrupt result
+    // nor a crash, which would repeat the step.
     let err = map_dispatch_protocol_error(&ProtocolError::Timeout {
         elapsed: Duration::from_secs(30),
         detail: "dispatch: worker did not send a response line".to_owned(),
     });
-    assert_eq!(err.failure_class(), FailureClass::WorkerCrash);
-    assert!(err.failure_class().is_retriable());
+    assert_eq!(err.failure_class(), FailureClass::WorkerTimeout);
 }
 
 #[tokio::test]

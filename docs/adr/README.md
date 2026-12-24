@@ -152,3 +152,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0169](0169-deinterlace-files-marked-interlaced.md) | A profile can deinterlace files that are marked interlaced | Accepted |
 | [0170](0170-encoder-settings-with-one-meaning.md) | Encoder settings mean the same on every encoder | Accepted |
 | [0171](0171-encoder-options-from-a-tested-list.md) | Options of one encoder come from a tested list | Accepted |
+| [0172](0172-one-more-attempt-after-a-crash.md) | Try a step once more after a crash | Accepted |
