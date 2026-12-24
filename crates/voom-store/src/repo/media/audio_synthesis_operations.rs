@@ -403,7 +403,14 @@ impl SqliteAudioSynthesisOperationRepo {
         now: OffsetDateTime,
     ) -> Result<AudioSynthesisOperationRecord, VoomError> {
         validate_new_operation(input, companions)?;
-        if let Some(existing) = load_record_by_key(tx, &input.operation_key).await? {
+        if let Some(mut existing) = load_record_by_key(tx, &input.operation_key).await? {
+            let snapshot = input.source_media_snapshot_id;
+            if existing.operation.source_media_snapshot_id != snapshot
+                && existing.operation.state == AudioSynthesisOperationState::Planned
+            {
+                follow_newer_scan_in_tx(tx, existing.operation.id, snapshot).await?;
+                existing.operation.source_media_snapshot_id = snapshot;
+            }
             require_exact_replay(&existing, input, companions)?;
             return Ok(existing);
         }
@@ -1089,6 +1096,50 @@ impl SqliteAudioSynthesisOperationRepo {
         )
     }
 
+    /// Move a planned operation past generation `generation`, whose encoder was started by a
+    /// lease that has ended, and return the generation a new encoder may use (ADR 0173).
+    ///
+    /// Clearing the claim is what keeps the old encoder out: its completion finds no operation.
+    /// Returns `None`, and changes nothing, when that lease is still held or the operation is no
+    /// longer planned.
+    pub async fn supersede_ended_attempt_in_tx(
+        tx: &mut StoreTx<'_>,
+        operation_id: AudioSynthesisOperationId,
+        generation: u32,
+    ) -> Result<Option<u32>, VoomError> {
+        let id = i64_from_u64(operation_id.0, "superseded audio synthesis operation")?;
+        let advanced = sqlx::query(
+            "UPDATE audio_synthesis_operations \
+             SET dispatch_generation = dispatch_generation + 1, claim_lease_id = NULL, \
+                 claim_token = NULL, claim_expires_at = NULL \
+             WHERE id = ? AND state = 'planned' AND dispatch_generation = ? \
+             AND NOT EXISTS (SELECT 1 FROM leases \
+                 WHERE leases.id = claim_lease_id AND leases.state = 'held')",
+        )
+        .bind(id)
+        .bind(i64::from(generation))
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| {
+            VoomError::database_context("supersede audio synthesis generation", error)
+        })?;
+        if advanced.rows_affected() == 0 {
+            return Ok(None);
+        }
+        sqlx::query(
+            "UPDATE audio_synthesis_dispatch_attempts SET status = 'quarantined' \
+             WHERE operation_id = ? AND generation = ? AND status = 'active'",
+        )
+        .bind(id)
+        .bind(i64::from(generation))
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| {
+            VoomError::database_context("quarantine audio synthesis attempt", error)
+        })?;
+        Ok(Some(generation + 1))
+    }
+
     pub async fn quarantine_and_advance_generation(
         &self,
         claim: &NewAudioSynthesisClaim,
@@ -1616,6 +1667,28 @@ fn validate_dispatch_attempt(attempt: &NewAudioSynthesisDispatchAttempt) -> Resu
             "audio synthesis dispatch requires key and exact paths".to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Point a planned operation at a newer scan of the same file version (ADR 0173).
+///
+/// Every scan makes a new snapshot, so without this a rescan after a failed attempt would refuse
+/// the step for good. When an encoder still holds the operation, admission refuses the step and
+/// rolls this back.
+async fn follow_newer_scan_in_tx(
+    tx: &mut StoreTx<'_>,
+    operation_id: AudioSynthesisOperationId,
+    snapshot: MediaSnapshotId,
+) -> Result<(), VoomError> {
+    sqlx::query("UPDATE audio_synthesis_operations SET source_media_snapshot_id = ? WHERE id = ?")
+        .bind(i64_from_u64(snapshot.0, "newer audio synthesis snapshot")?)
+        .bind(i64_from_u64(
+            operation_id.0,
+            "rescanned audio synthesis operation",
+        )?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("audio synthesis newer scan", error))?;
     Ok(())
 }
 

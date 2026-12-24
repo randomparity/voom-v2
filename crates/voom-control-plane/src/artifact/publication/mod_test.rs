@@ -8,6 +8,8 @@ use std::sync::{
 use tokio::sync::Notify;
 use voom_core::{AudioExtractOperationId, AudioSynthesisOperationId};
 use voom_store::StorePool;
+use voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo;
+use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
 
 use crate::workflow::plan::binding::media_dispatch::ticket_output_dir;
 
@@ -917,8 +919,12 @@ async fn admit_synthesis(cp: &ControlPlane, lease: LeaseId) -> Result<(), VoomEr
     .await?;
     let admitted =
         admit_audio_in_tx(cp, &mut tx, &ticket, &lease, OffsetDateTime::UNIX_EPOCH).await?;
-    assert!(matches!(admitted, AudioAdmission::Dispatch(_)));
-    commit_tx(tx).await
+    commit_tx(tx).await?;
+    match admitted {
+        AudioAdmission::Dispatch(_) => Ok(()),
+        AudioAdmission::Refused(reason) => Err(VoomError::Conflict(reason)),
+        AudioAdmission::Committed(_) => unreachable!("no synthesis was committed"),
+    }
 }
 
 #[tokio::test]
@@ -1105,8 +1111,10 @@ async fn admit_extraction(cp: &ControlPlane, lease: LeaseId) -> Result<Vec<Strin
     let admitted =
         admit_audio_in_tx(cp, &mut tx, &ticket, &lease, OffsetDateTime::UNIX_EPOCH).await?;
     commit_tx(tx).await?;
-    let AudioAdmission::Dispatch(payload) = admitted else {
-        panic!("a planned extraction dispatches rather than reusing a committed one");
+    let payload = match admitted {
+        AudioAdmission::Dispatch(payload) => payload,
+        AudioAdmission::Refused(reason) => return Err(VoomError::Conflict(reason)),
+        AudioAdmission::Committed(_) => unreachable!("no extraction was committed"),
     };
     let outputs = payload["rendered_payload"]["media_dispatch"]["outputs"]
         .as_array()
@@ -1138,20 +1146,25 @@ async fn extraction_operations(
     .unwrap()
 }
 
-/// A dispatched generation that has not been reconciled is still the live producer:
-/// admission must refuse another encoder rather than plan around it.
+/// A completion is matched by the lease that sent it, as [`audio::resolve_in_tx`] does.
+async fn begin_read(cp: &ControlPlane) -> voom_store::tx::StoreTx<'static> {
+    voom_store::tx::begin_read_only(&StorePool::wrap(cp.pool_for_test()), "test: find claim")
+        .await
+        .unwrap()
+}
+
+/// #1264: a new attempt starts over in its own folder, but only once the lease of the attempt
+/// before it has ended.
 #[tokio::test]
-async fn extraction_admission_refuses_a_dispatched_planned_predecessor() {
+async fn an_extraction_starts_over_once_the_lease_of_its_attempt_has_ended() {
     let fixture = waiter_fixture().await;
     extraction_ticket(&fixture).await;
     let cp = &fixture.cp;
-    admit_extraction(cp, LeaseId(1)).await.unwrap();
+    let first = admit_extraction(cp, LeaseId(1)).await.unwrap();
     let before = extraction_operations(&fixture.publisher).await;
     assert_eq!(before.len(), 1, "{before:?}");
-    assert_eq!(before[0].1, "planned");
 
-    fixture.sql_release_lease_and_hold(2).await;
-    let refused = admit_extraction(cp, LeaseId(2)).await.unwrap_err();
+    let refused = admit_extraction(cp, LeaseId(1)).await.unwrap_err();
     assert!(
         matches!(&refused, VoomError::Conflict(message) if message.contains("already dispatched")),
         "{refused}"
@@ -1161,6 +1174,218 @@ async fn extraction_admission_refuses_a_dispatched_planned_predecessor() {
         before,
         "a refused admission plans, claims, and dispatches nothing"
     );
+
+    fixture.sql_release_lease_and_hold(2).await;
+    let second = admit_extraction(cp, LeaseId(2)).await.unwrap();
+    assert_ne!(first, second);
+    let after = extraction_operations(&fixture.publisher).await;
+    assert_eq!(after.len(), 2, "one operation with two attempts: {after:?}");
+    for (attempt, (key, state, claim, directory)) in after.iter().enumerate() {
+        assert_eq!((key, state.as_str()), (&before[0].0, "planned"));
+        assert_eq!(*claim, Some(2), "the old lease can no longer publish");
+        let folder = format!("/generation-{attempt}");
+        assert!(directory.as_ref().unwrap().ends_with(&folder), "{after:?}");
+    }
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM audio_extract_dispatch_attempts ORDER BY generation",
+    )
+    .fetch_all(&fixture.publisher)
+    .await
+    .unwrap();
+    assert_eq!(statuses, ["quarantined", "active"]);
+    let mut tx = begin_read(cp).await;
+    let claimed = SqliteAudioExtractOperationRepo::claimed_for_lease_in_tx;
+    assert!(claimed(&mut tx, LeaseId(1)).await.unwrap().is_none());
+    assert!(claimed(&mut tx, LeaseId(2)).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
+    for rescanned in [false, true] {
+        let owned = owner_commit().await;
+        synthesis_ticket(&owned).await;
+        let cp = &owned.fixture.cp;
+        admit_synthesis(cp, LeaseId(1)).await.unwrap();
+        admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
+
+        if rescanned {
+            owned.sql(RESCAN).await;
+            let refused = admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("already dispatched"),
+                "{refused}"
+            );
+            let snapshot: i64 = sqlx::query_scalar(
+                "SELECT source_media_snapshot_id FROM audio_synthesis_operations",
+            )
+            .fetch_one(&owned.fixture.publisher)
+            .await
+            .unwrap();
+            assert_eq!(snapshot, 9_100_001, "a refused step changes nothing");
+        }
+        owned.fixture.sql_release_lease_and_hold(2).await;
+        admit_synthesis(cp, LeaseId(2)).await.unwrap();
+        let attempts: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT dispatch_lease_id, status, attempt_directory \
+             FROM audio_synthesis_dispatch_attempts ORDER BY generation",
+        )
+        .fetch_all(&owned.fixture.publisher)
+        .await
+        .unwrap();
+        let [first, second] = attempts.as_slice() else {
+            unreachable!("one attempt for each lease: {attempts:?}");
+        };
+        assert_eq!((first.0, first.1.as_str()), (1, "quarantined"));
+        assert_eq!((second.0, second.1.as_str()), (2, "active"));
+        assert!(second.2.ends_with("/generation-1"), "{second:?}");
+
+        let mut tx = begin_read(cp).await;
+        let claimed = SqliteAudioSynthesisOperationRepo::claimed_for_lease_in_tx;
+        assert!(claimed(&mut tx, LeaseId(1)).await.unwrap().is_none());
+        let (record, _) = claimed(&mut tx, LeaseId(2)).await.unwrap().unwrap();
+        let snapshot = if rescanned { 9_100_002 } else { 9_100_001 };
+        assert_eq!(record.operation.source_media_snapshot_id.0, snapshot);
+    }
+}
+
+/// Every scan makes a new snapshot, and the next plan names that one.
+const RESCAN: &str = "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+    SELECT 9100002, file_version_id, '1970-01-02T00:00:00Z', payload \
+    FROM media_snapshots WHERE id = 9100001; \
+    UPDATE tickets SET payload = replace(payload, '9100001', '9100002')";
+
+#[tokio::test]
+async fn an_extraction_starts_over_after_a_rescan() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+    fixture.sql_release_lease_and_hold(2).await;
+    sqlx::raw_sql(RESCAN)
+        .execute(&fixture.publisher)
+        .await
+        .unwrap();
+
+    admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap();
+    let operations = extraction_operations(&fixture.publisher).await;
+    let [first, second] = operations.as_slice() else {
+        unreachable!("a new scan plans a new operation: {operations:?}");
+    };
+    assert_eq!((first.2, second.2), (Some(1), Some(2)));
+    assert_ne!(first.3, second.3, "each has its own folder");
+}
+
+/// The end of the lease does not free an output that is already being published.
+#[tokio::test]
+async fn an_audio_step_in_publication_is_refused_after_its_lease_has_ended() {
+    for state in ["staged", "prepared"] {
+        let fixture = waiter_fixture().await;
+        extraction_ticket(&fixture).await;
+        admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+        sqlx::query("UPDATE audio_extract_operations SET state = ?")
+            .bind(state)
+            .execute(&fixture.publisher)
+            .await
+            .unwrap();
+        let before = extraction_operations(&fixture.publisher).await;
+        fixture.sql_release_lease_and_hold(2).await;
+        let refused = admit_extraction(&fixture.cp, LeaseId(2)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("already dispatched"),
+            "{refused}"
+        );
+        assert_eq!(extraction_operations(&fixture.publisher).await, before);
+    }
+
+    let owned = owner_commit().await;
+    synthesis_ticket(&owned).await;
+    admit_synthesis(&owned.fixture.cp, LeaseId(1))
+        .await
+        .unwrap();
+    owned
+        .sql("UPDATE audio_synthesis_operations SET state = 'staged'")
+        .await;
+    owned.fixture.sql_release_lease_and_hold(2).await;
+    let refused = admit_synthesis(&owned.fixture.cp, LeaseId(2))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("already dispatched"),
+        "{refused}"
+    );
+}
+
+/// #1264: a refused audio step fails alone. As an error of the request it stopped the node agent.
+#[tokio::test]
+async fn a_refused_audio_step_fails_alone_and_the_worker_gets_other_work() {
+    let fixture = waiter_fixture().await;
+    extraction_ticket(&fixture).await;
+    let cp = &fixture.cp;
+    let pool = &fixture.publisher;
+    admit_extraction(cp, LeaseId(1)).await.unwrap();
+    let before = extraction_operations(pool).await;
+    voom_store::test_support::set_test_storage_root_self_defaults(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO scheduler_node_limits (node_id, max_parallel_leases, created_at, updated_at)
+        VALUES (9000001, 4, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z');
+        INSERT INTO worker_capabilities (worker_id, operation, codecs, hardware, artifact_access, extra)
+        VALUES (1, 'extract_audio', '[]', '[]', '["shared_mount"]', '{}');
+        INSERT INTO worker_grants (worker_id, can_execute, can_access_read, can_access_write, denies, max_parallel)
+        VALUES (1, '["extract_audio"]', '[]', '[]', '[]', '{"extract_audio": 4}');
+        INSERT INTO tickets (id,job_id,kind,state,priority,payload,next_eligible_at,created_at,state_changed_at)
+        SELECT 2,1,kind,'ready',5,payload,next_eligible_at,created_at,state_changed_at FROM tickets WHERE id = 1;
+        "#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    plan_extraction_ticket(&fixture, "node-other").await;
+    sqlx::raw_sql(
+        "INSERT INTO tickets \
+         (id,job_id,kind,state,priority,payload,next_eligible_at,created_at,state_changed_at) \
+         SELECT 3,1,kind,'ready',0,payload,next_eligible_at,created_at,state_changed_at \
+         FROM tickets WHERE id = 1",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let outcome = cp
+        .remote_acquire(
+            crate::cases::execution::remote_execution::RemoteAcquireInput {
+                node_id: fixture.owner.node_id,
+                token: fixture.owner.token.clone(),
+                incarnation_id: fixture.owner.incarnation_id,
+                worker_id: WorkerId(1),
+                idempotency_key: "refused-audio".to_owned(),
+                request_hash: "refused-audio".to_owned(),
+                lease_ttl_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+
+    let crate::cases::execution::remote_execution::RemoteAcquireOutcome::Leased(dispatch) = outcome
+    else {
+        unreachable!("the other step is ready: {outcome:?}");
+    };
+    assert_eq!(dispatch.ticket_id, TicketId(3));
+    let refused = cp.tickets().get(TicketId(2)).await.unwrap().unwrap();
+    assert_eq!(
+        refused.state,
+        voom_store::repo::execution::tickets::TicketState::Failed
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events \
+         WHERE kind = 'ticket.failed_terminal' AND subject_id = 2",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(reason.contains("already dispatched"), "{reason}");
+    assert_eq!(extraction_operations(pool).await[..1], before);
 }
 
 /// The operation key and the committed target must not name the job: a second job over
@@ -1196,12 +1421,10 @@ async fn extraction_in_a_later_job_finds_the_earlier_operation() {
 
     fixture.sql_release_lease_and_hold(2).await;
     plan_in_workflow("workflow-2-file-1-phase-0").await;
-    let refused = admit_extraction(cp, LeaseId(2)).await.unwrap_err();
-    assert!(
-        matches!(&refused, VoomError::Conflict(message) if message.contains("already dispatched")),
-        "{refused}"
-    );
-    assert_eq!(extraction_operations(&fixture.publisher).await, before);
+    admit_extraction(cp, LeaseId(2)).await.unwrap();
+    let after = extraction_operations(&fixture.publisher).await;
+    assert_eq!(after.len(), 2, "one operation with two attempts: {after:?}");
+    assert!(after.iter().all(|row| row.0 == before[0].0), "{after:?}");
 }
 
 /// #1236: sources in different folders can share a file name.
@@ -1285,13 +1508,11 @@ async fn extraction_recorded_at_the_old_shared_target_is_found_again() {
         .unwrap();
 
     fixture.sql_release_lease_and_hold(2).await;
-    let refused = admit_extraction(cp, LeaseId(2)).await.unwrap_err();
+    admit_extraction(cp, LeaseId(2)).await.unwrap();
 
-    assert!(
-        matches!(&refused, VoomError::Conflict(message) if message.contains("already dispatched")),
-        "{refused}"
-    );
-    assert_eq!(extraction_operations(pool).await, before);
+    let after = extraction_operations(pool).await;
+    assert_eq!(after.len(), 2, "one operation with two attempts: {after:?}");
+    assert!(after.iter().all(|row| row.0 == before[0].0), "{after:?}");
     assert_eq!(extraction_targets(pool).await, [old_target]);
 }
 
@@ -1476,6 +1697,13 @@ async fn a_crash_is_final_once_the_step_cannot_start_again() {
         let fixture = owner_remux().await;
         assert_eq!(end_first_attempt(&fixture, crash).await, Ready);
 
+        let closed = owner_remux().await;
+        sqlx::query("UPDATE jobs SET state = 'cancelled'")
+            .execute(&closed.publisher)
+            .await
+            .unwrap();
+        assert_eq!(end_first_attempt(&closed, crash).await, Failed);
+
         let published = owner_commit().await;
         assert_eq!(end_first_attempt(&published.fixture, crash).await, Failed);
 
@@ -1496,19 +1724,33 @@ async fn a_crash_is_final_once_the_step_cannot_start_again() {
             .await;
         assert_eq!(end_first_attempt(&verified.fixture, crash).await, Ready);
 
-        let extraction = waiter_fixture().await;
-        extraction_ticket(&extraction).await;
-        admit_extraction(&extraction.cp, LeaseId(1)).await.unwrap();
-        assert_eq!(end_first_attempt(&extraction, crash).await, Failed);
+        for (state, expected) in [("planned", Ready), ("prepared", Failed)] {
+            let extraction = waiter_fixture().await;
+            extraction_ticket(&extraction).await;
+            admit_extraction(&extraction.cp, LeaseId(1)).await.unwrap();
+            sqlx::query("UPDATE audio_extract_operations SET state = ?")
+                .bind(state)
+                .execute(&extraction.publisher)
+                .await
+                .unwrap();
+            assert_eq!(end_first_attempt(&extraction, crash).await, expected);
+        }
 
-        let synthesis = owner_commit().await;
-        synthesis_ticket(&synthesis).await;
-        synthesis
-            .sql("UPDATE artifact_verifications SET workflow_ticket_id = NULL, workflow_lease_id = NULL")
-            .await;
-        admit_synthesis(&synthesis.fixture.cp, LeaseId(1))
-            .await
-            .unwrap();
-        assert_eq!(end_first_attempt(&synthesis.fixture, crash).await, Failed);
+        for (state, expected) in [("planned", Ready), ("staged", Failed)] {
+            let synthesis = owner_commit().await;
+            synthesis_ticket(&synthesis).await;
+            synthesis
+                .sql("UPDATE artifact_verifications SET workflow_ticket_id = NULL, workflow_lease_id = NULL")
+                .await;
+            admit_synthesis(&synthesis.fixture.cp, LeaseId(1))
+                .await
+                .unwrap();
+            synthesis
+                .sql(&format!(
+                    "UPDATE audio_synthesis_operations SET state = '{state}'"
+                ))
+                .await;
+            assert_eq!(end_first_attempt(&synthesis.fixture, crash).await, expected);
+        }
     }
 }

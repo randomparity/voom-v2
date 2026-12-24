@@ -41,7 +41,7 @@ mod wake;
 pub(crate) use wake::PublicationWake;
 use wake::{FALLBACK_POLL, next_check};
 
-pub(crate) use audio::{AudioAdmission, admit_in_tx as admit_audio_in_tx};
+pub(crate) use audio::{AudioAdmission, admit_or_refuse_in_tx as admit_audio_in_tx};
 pub(crate) use group::finish_extraction_group_in_tx;
 
 /// Safe original request identity retained with the exact staged evidence.

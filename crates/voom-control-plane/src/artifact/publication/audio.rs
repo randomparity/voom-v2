@@ -32,9 +32,40 @@ mod tests;
 pub(crate) enum AudioAdmission {
     Dispatch(Value),
     Committed(Value),
+    /// This step must not start an encoder. Nothing was written.
+    Refused(String),
 }
 
-pub(crate) async fn admit_in_tx(
+/// Admit an audio step before its dispatch. A conflict refuses this step alone (ADR 0173).
+pub(crate) async fn admit_or_refuse_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    ticket: &Ticket,
+    lease: &Lease,
+    now: OffsetDateTime,
+) -> Result<AudioAdmission, VoomError> {
+    let mut savepoint = tx
+        .savepoint()
+        .await
+        .map_err(|error| VoomError::database_context("audio admission savepoint", error))?;
+    match admit_in_tx(cp, &mut savepoint, ticket, lease, now).await {
+        Ok(admission) => {
+            savepoint.commit().await.map_err(|error| {
+                VoomError::database_context("audio admission savepoint release", error)
+            })?;
+            Ok(admission)
+        }
+        Err(VoomError::Conflict(reason)) => {
+            savepoint.rollback().await.map_err(|error| {
+                VoomError::database_context("audio admission savepoint rollback", error)
+            })?;
+            Ok(AudioAdmission::Refused(reason))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn admit_in_tx(
     cp: &ControlPlane,
     tx: &mut StoreTx<'_>,
     ticket: &Ticket,
@@ -142,6 +173,14 @@ enum AdmissionDecision {
     Committed(Value),
 }
 
+/// The refusal of a second encoder while the first may still publish its output.
+fn unfinished_operation(kind: &str, id: u64, state: &impl std::fmt::Debug) -> VoomError {
+    VoomError::Conflict(format!(
+        "audio {kind} operation {id} is already dispatched and unfinished (state {state:?}); \
+         run this step again after that operation has ended"
+    ))
+}
+
 async fn admit_extraction_in_tx(
     cp: &ControlPlane,
     tx: &mut StoreTx<'_>,
@@ -171,20 +210,38 @@ async fn admit_extraction_in_tx(
             .await?,
         ));
     }
-    if operation.operation.state != AudioExtractOperationState::Planned
-        || SqliteAudioExtractOperationRepo::get_dispatch_attempt_in_tx(
+    let mut generation = operation.operation.dispatch_generation;
+    if SqliteAudioExtractOperationRepo::get_dispatch_attempt_in_tx(
+        tx,
+        operation.operation.id,
+        generation,
+    )
+    .await?
+    .is_some()
+    {
+        generation = SqliteAudioExtractOperationRepo::supersede_ended_attempt_in_tx(
             tx,
             operation.operation.id,
-            operation.operation.dispatch_generation,
+            generation,
         )
         .await?
-        .is_some()
-    {
-        return Err(VoomError::Conflict("extraction already dispatched; reconcile exact prior generation before another encoder".to_owned()));
+        .ok_or_else(|| {
+            unfinished_operation(
+                "extraction",
+                operation.operation.id.0,
+                &operation.operation.state,
+            )
+        })?;
+    } else if operation.operation.state != AudioExtractOperationState::Planned {
+        return Err(unfinished_operation(
+            "extraction",
+            operation.operation.id.0,
+            &operation.operation.state,
+        ));
     }
     let claim = NewAudioExtractClaim {
         operation_key: operation_key.clone(),
-        expected_generation: operation.operation.dispatch_generation,
+        expected_generation: generation,
         lease_id: lease.id,
         claim_token: crate::worker_process::random_hex_128(),
         expires_at: lease.expires_at,
@@ -267,23 +324,38 @@ async fn admit_synthesis_in_tx(
             .await?,
         ));
     }
-    if operation.operation.state != AudioSynthesisOperationState::Planned
-        || SqliteAudioSynthesisOperationRepo::get_dispatch_attempt_in_tx(
+    let mut generation = operation.operation.dispatch_generation;
+    if SqliteAudioSynthesisOperationRepo::get_dispatch_attempt_in_tx(
+        tx,
+        operation.operation.id,
+        generation,
+    )
+    .await?
+    .is_some()
+    {
+        generation = SqliteAudioSynthesisOperationRepo::supersede_ended_attempt_in_tx(
             tx,
             operation.operation.id,
-            operation.operation.dispatch_generation,
+            generation,
         )
         .await?
-        .is_some()
-    {
-        return Err(VoomError::Conflict(
-            "synthesis already dispatched; reconcile exact prior generation before another encoder"
-                .to_owned(),
+        .ok_or_else(|| {
+            unfinished_operation(
+                "synthesis",
+                operation.operation.id.0,
+                &operation.operation.state,
+            )
+        })?;
+    } else if operation.operation.state != AudioSynthesisOperationState::Planned {
+        return Err(unfinished_operation(
+            "synthesis",
+            operation.operation.id.0,
+            &operation.operation.state,
         ));
     }
     let claim = NewAudioSynthesisClaim {
         operation_key: key,
-        expected_generation: operation.operation.dispatch_generation,
+        expected_generation: generation,
         lease_id: lease.id,
         claim_token: crate::worker_process::random_hex_128(),
         expires_at: lease.expires_at,

@@ -995,7 +995,7 @@ async fn replanning_an_abandoned_extraction_walks_to_a_fresh_key() {
         .create_planned(fixture.operation(), &drifted, now)
         .await
         .unwrap_err();
-    assert!(matches!(error, VoomError::Config(_)), "{error:?}");
+    assert!(matches!(error, VoomError::Conflict(_)), "{error:?}");
 
     // An abandoned row is history: a re-plan that changes only fields outside the
     // key hash walks past it.

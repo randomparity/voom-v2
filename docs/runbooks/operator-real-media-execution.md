@@ -114,19 +114,30 @@ can resume them. Capacity saturation uses the shorter one-minute capacity wait.
 If the 15-minute device-recovery window expires, the job fails with the hardware
 token in the error while unrelated in-flight work is drained.
 
+These windows apply to workers the control plane dispatches to itself. Work that runs
+through a storage owner's node agent waits for that agent with no time limit. If its GPU
+has been removed for good, cancel the job. A transcode that no worker declared by the
+owner node could ever run fails with `NO_ELIGIBLE_WORKER` instead of waiting.
+
 A step is tried once more in the same run when its worker or its media tool crashed
 (`worker_crash`), or when its node went away and its lease expired. Any other failure is final at
 once, and so is a second crash. To try such a file again, resume the job. The second attempt starts
 the step again from the beginning; `voom file explain` shows both attempts.
 
-A crash is final when the finished output was already being published, and for an audio extraction or
-an added audio track. Such an audio step is refused in a later run too, because VOOM cannot tell
-whether its first encoder still writes.
+The second attempt of a step on a storage owner's node waits for that node, also when its agent has
+ended after too many crashes. Start the agent again. If the node is gone for good, cancel the job.
 
-These windows apply to workers the control plane dispatches to itself. Work that runs
-through a storage owner's node agent waits for that agent with no time limit. If its GPU
-has been removed for good, cancel the job. A transcode that no worker declared by the
-owner node could ever run fails with `NO_ELIGIBLE_WORKER` instead of waiting.
+A crash is final when the finished output was already being published. An audio extraction or an added
+audio track starts over in a new folder, `operation-…/generation-…` in the staging root. The folder
+of the first attempt stays there when the node agent was killed or lost its lease. Once no job runs,
+you can delete a `generation-…` folder that has a sibling with a higher number. Keep the highest one:
+VOOM may still need it to finish publishing.
+
+Such an audio step fails with `commit_failure` and "already dispatched and unfinished" when another
+job is still working on the same output, or when an earlier job was stopped while it published it.
+After a new scan, the message for an added track is "does not match persisted descriptors" instead.
+Wait for that job, or settle its commit as described under
+[Stop and upgrade](operator-node-agent.md#stop-and-upgrade).
 
 To repeat the repository's real-device acceptance on every installed NVIDIA
 accelerator:
