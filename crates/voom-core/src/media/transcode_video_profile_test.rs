@@ -220,6 +220,7 @@ fn vaapi_hevc_profile() -> TranscodeVideoProfile {
         deinterlace: DeinterlaceMode::Off,
         tuning: crate::EncoderTuning::default(),
         encoder_options: crate::EncoderOptions::default(),
+        max_size_percent: None,
         copy_compatible: false,
     }
 }
@@ -615,4 +616,22 @@ fn deinterlace_needs_frames_in_system_memory() {
     vaapi.deinterlace = DeinterlaceMode::Auto;
     let error = validate_profile_against_descriptor(&vaapi).unwrap_err();
     assert!(error.contains("deinterlace"), "{error}");
+}
+
+#[test]
+fn a_size_limit_is_a_percentage_or_none() {
+    assert_eq!(parse_max_size_percent("none"), Ok(None));
+    assert_eq!(parse_max_size_percent("1"), Ok(Some(1)));
+    assert_eq!(parse_max_size_percent("1000"), Ok(Some(1000)));
+    for wrong in ["0", "1001", "80%", "79.5", "-1", "None", ""] {
+        assert!(parse_max_size_percent(wrong).is_err(), "{wrong}");
+    }
+
+    let mut profile = TranscodeVideoProfile::default_hevc();
+    let unset = serde_json::to_value(&profile).unwrap();
+    assert!(unset.get("max_size_percent").is_none(), "{unset}");
+    profile.max_size_percent = Some(80);
+    assert_eq!(validate_profile_against_descriptor(&profile), Ok(()));
+    profile.max_size_percent = Some(0);
+    assert!(validate_profile_against_descriptor(&profile).is_err());
 }

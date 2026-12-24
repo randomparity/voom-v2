@@ -185,6 +185,7 @@ async fn unavailable_encoder_is_config_invalid_before_ffmpeg() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     request.output.video_codec = "av1".to_owned();
     let config = config(dir.path())
@@ -484,4 +485,56 @@ async fn deinterlacing_needs_an_ffmpeg_with_the_filter_and_a_new_encode() {
     assert!(error.to_string().contains("cannot deinterlace"), "{error}");
 
     handle_transcode_video(&request, &with).await.unwrap();
+}
+
+/// The stub writes 6 bytes, whatever the source is.
+#[tokio::test]
+async fn a_result_over_the_size_limit_keeps_the_original() {
+    for (source_bytes, limit, kept) in [
+        (6, None, false),
+        (6, Some(100), false),
+        (5, Some(100), true),
+        (5, Some(120), false),
+        (12, Some(50), false),
+        (12, Some(49), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.mkv");
+        tokio::fs::write(&input, vec![b'i'; source_bytes])
+            .await
+            .unwrap();
+        let mut request = request(dir.path(), &input).await;
+        request.profile.max_size_percent = limit;
+
+        let result = handle_transcode_video(&request, &config(dir.path()))
+            .await
+            .unwrap();
+
+        let reason = match result {
+            TranscodeVideoResult::Transcoded(_) => None,
+            TranscodeVideoResult::OriginalKept(kept) => Some(kept.kept),
+        };
+        let expected = kept.then(|| {
+            OriginalKeptReason::OverSizeLimit(OverSizeLimit {
+                source_bytes: source_bytes as u64,
+                result_bytes: 6,
+                max_size_percent: limit.unwrap(),
+            })
+        });
+        assert_eq!(reason, expected, "{source_bytes} bytes, limit {limit:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_size_limit_does_not_count_for_a_copied_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mkv");
+    tokio::fs::write(&input, b"i").await.unwrap();
+    let mut request = request(dir.path(), &input).await;
+    request.profile.max_size_percent = Some(1);
+    request.copy_video = true;
+
+    let result = convert(&request, &config(dir.path())).await.unwrap();
+
+    assert!(result.copied_video);
 }

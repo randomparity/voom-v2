@@ -20,6 +20,7 @@ fn sample_settings() -> voom_policy::VideoProfileSettings {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -166,4 +167,18 @@ fn inline_hash_changes_only_when_encoder_options_are_set() {
 
     let old = serde_json::to_value(&absent).unwrap();
     assert!(old.get("encoder_options").is_none(), "{old}");
+}
+
+#[test]
+fn inline_hash_changes_only_when_a_size_limit_is_set() {
+    let absent = sample_settings();
+    let mut limited = absent.clone();
+    limited.max_size_percent = Some(80);
+    let mut other = absent.clone();
+    other.max_size_percent = Some(90);
+    assert_ne!(inline_profile_id(&absent), inline_profile_id(&limited));
+    assert_ne!(inline_profile_id(&limited), inline_profile_id(&other));
+
+    let old = serde_json::to_value(&absent).unwrap();
+    assert!(old.get("max_size_percent").is_none(), "{old}");
 }

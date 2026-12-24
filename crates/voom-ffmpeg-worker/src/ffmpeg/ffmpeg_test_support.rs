@@ -42,6 +42,7 @@ pub(super) fn profile_x265_main10() -> TranscodeVideoProfile {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -66,6 +67,7 @@ pub(super) fn profile_svtav1() -> TranscodeVideoProfile {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -90,6 +92,7 @@ pub(super) fn profile_libaom() -> TranscodeVideoProfile {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -114,6 +117,7 @@ pub(super) fn profile_1080p() -> TranscodeVideoProfile {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     }
 }
 
@@ -257,6 +261,7 @@ pub(super) fn profile_vaapi(
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
         copy_compatible: false,
     }
 }
@@ -314,6 +319,7 @@ pub(super) fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVide
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
         copy_compatible: false,
     }
 }

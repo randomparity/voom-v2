@@ -354,6 +354,9 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
             .get(crate::syntax::ast::ENCODER_OPTIONS)
             .and_then(|expr| expr.encoder_options().ok())
             .unwrap_or_default(),
+        max_size_percent: str_at("max_size_percent")
+            .and_then(|value| voom_core::parse_max_size_percent(&value).ok())
+            .flatten(),
     }
 }
 

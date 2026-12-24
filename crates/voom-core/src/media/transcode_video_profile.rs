@@ -77,6 +77,7 @@ pub fn validate_profile_against_descriptor(profile: &TranscodeVideoProfile) -> R
     validate_decode_pairing(descriptor, profile)?;
     validate_deinterlace(profile.deinterlace, profile.decode)?;
     validate_preset(descriptor, profile)?;
+    validate_max_size_percent(profile.max_size_percent)?;
     profile.tuning.validate(
         descriptor,
         profile.preset.as_deref(),
@@ -259,6 +260,30 @@ pub fn codec_level_conforms(profile: &TranscodeVideoProfile, observed: &str) -> 
         observed == requested
     } else {
         observed <= requested
+    }
+}
+
+/// Reads `max_size_percent`; `none` stands for no limit.
+///
+/// # Errors
+/// Returns a descriptive error for a value that is neither `none` nor a percentage in range.
+pub fn parse_max_size_percent(value: &str) -> Result<Option<u32>, String> {
+    if value == "none" {
+        return Ok(None);
+    }
+    let limit = value
+        .parse()
+        .map_err(|_| format!("max_size_percent `{value}` must be a whole number or none"))?;
+    validate_max_size_percent(Some(limit))?;
+    Ok(Some(limit))
+}
+
+fn validate_max_size_percent(limit: Option<u32>) -> Result<(), String> {
+    match limit {
+        Some(limit) if !(1..=1000).contains(&limit) => {
+            Err(format!("max_size_percent {limit} must be from 1 to 1000"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -614,6 +639,9 @@ pub struct TranscodeVideoProfile {
     pub tuning: EncoderTuning,
     #[serde(default, skip_serializing_if = "EncoderOptions::is_empty")]
     pub encoder_options: EncoderOptions,
+    /// Largest size of the new file in percent of the file it replaces; `None` for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size_percent: Option<u32>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_compatible: bool,
 }
@@ -648,6 +676,7 @@ impl TranscodeVideoProfile {
             deinterlace: DeinterlaceMode::Off,
             tuning: EncoderTuning::default(),
             encoder_options: EncoderOptions::default(),
+            max_size_percent: None,
             copy_compatible: false,
         }
     }

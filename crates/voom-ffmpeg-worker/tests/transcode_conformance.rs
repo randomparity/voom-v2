@@ -366,6 +366,7 @@ async fn libsvtav1_av1_mkv_transcode_succeeds() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -422,6 +423,7 @@ async fn libaom_av1_mkv_transcode_succeeds() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -516,6 +518,7 @@ async fn av1_mp4_output_uses_av01_tag() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mp4", "av1", profile),
@@ -562,6 +565,7 @@ async fn downscale_applied_when_source_exceeds_cap() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -616,6 +620,7 @@ async fn copy_video_path_uses_stream_copy() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let mut request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -910,6 +915,7 @@ async fn pixel_format_constraint_is_honored_in_output() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -959,6 +965,7 @@ async fn output_codec_mismatch_is_malformed_result() {
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
+        max_size_percent: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),

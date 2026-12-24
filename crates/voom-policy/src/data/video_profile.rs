@@ -49,6 +49,9 @@ pub struct VideoProfileSettings {
     pub tuning: EncoderTuning,
     #[serde(default, skip_serializing_if = "EncoderOptions::is_empty")]
     pub encoder_options: EncoderOptions,
+    /// Largest size of the new file in percent of the file it replaces; `None` for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size_percent: Option<u32>,
 }
 
 /// A policy reference to a video encode profile: a registry name or inline

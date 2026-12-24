@@ -108,6 +108,7 @@ impl NewVideoProfile {
             deinterlace: self.deinterlace,
             tuning: self.tuning,
             encoder_options: self.encoder_options.clone(),
+            max_size_percent: None,
         };
         voom_core::validate_profile_against_descriptor(&typed).map_err(VoomError::Config)?;
         if !voom_core::is_supported_transcode_video_container(&self.output_container) {
@@ -153,6 +154,7 @@ impl VideoProfile {
             deinterlace: self.deinterlace,
             tuning: self.tuning,
             encoder_options: self.encoder_options.clone(),
+            max_size_percent: None,
         }
     }
 }

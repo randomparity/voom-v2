@@ -487,6 +487,7 @@ impl Validator<'_> {
             "copy_compatible",
             "decode",
             "deinterlace",
+            "max_size_percent",
             ENCODER_OPTIONS,
         ];
         let mut seen = BTreeSet::new();
@@ -669,6 +670,11 @@ impl Validator<'_> {
             codec_profile.as_deref(),
         );
         self.validate_inline_container_and_dimensions(span, by_key);
+        if let Some(limit) = self.inline_optional_str(span, by_key, "max_size_percent")
+            && let Err(message) = voom_core::parse_max_size_percent(&limit)
+        {
+            self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
+        }
         let decode = self.inline_optional_str(span, by_key, "decode");
         if let Some(decode) = &decode {
             self.validate_inline_decode(span, descriptor, decode);
