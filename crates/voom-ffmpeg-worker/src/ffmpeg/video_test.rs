@@ -96,6 +96,7 @@ fn video_source(
         unstated_colour: &[],
         unmarked_field_order: None,
         frame_rate: None,
+        time_base: None,
         tags: &SourceTags::NONE,
     }
 }
@@ -281,6 +282,41 @@ async fn libx265_command_uses_named_preset_and_optional_flags() {
 }
 
 #[tokio::test]
+async fn only_an_encode_with_a_known_time_unit_states_it() {
+    for (copy_video, time_base, stated) in [
+        (false, Some((1, 90_000)), true),
+        (false, None, false),
+        (true, Some((1, 90_000)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ffmpeg, args_path) = arg_capture_ffmpeg(dir.path());
+        let ffprobe = hevc_mkv_ffprobe(dir.path());
+        tokio::fs::write(dir.path().join("input.mkv"), b"input")
+            .await
+            .unwrap();
+        let mut request = basic_request(dir.path(), "mkv", "hevc", profile_x265());
+        request.copy_video = copy_video;
+        let config = FfmpegConfig::new(ffmpeg, ffprobe, "test".to_owned(), DEFAULT_PROCESS_TIMEOUT);
+        let source = VideoTranscodeInput {
+            time_base,
+            ..video_source(1920, 1080, &[])
+        };
+
+        run_ffmpeg_transcode(&config, &request, source)
+            .await
+            .unwrap();
+
+        let args = std::fs::read_to_string(args_path).unwrap();
+        assert_eq!(
+            args.contains("-enc_time_base:v:0\n1:90000\n"),
+            stated,
+            "{args}"
+        );
+        assert_eq!(args.contains("-enc_time_base"), stated, "{args}");
+    }
+}
+
+#[tokio::test]
 async fn nvenc_software_decode_hands_system_frames_to_the_bound_device() {
     let dir = tempfile::tempdir().unwrap();
     let (ffmpeg, args_path) = arg_capture_ffmpeg(dir.path());
@@ -325,6 +361,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         unstated_colour: &[],
         unmarked_field_order: None,
         frame_rate: None,
+        time_base: None,
         tags: &SourceTags::NONE,
     };
 
@@ -1068,6 +1105,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         unstated_colour: &[],
         unmarked_field_order: None,
         frame_rate: None,
+        time_base: None,
         tags: &SourceTags::NONE,
     };
 

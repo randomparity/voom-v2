@@ -63,12 +63,7 @@ pub async fn run_ffmpeg_transcode(
 
     let codec_args = codec_args(profile, source, request.copy_video)?;
     check_options(config, request, source, &codec_args).await?;
-    append_primary_options(&mut command, codec_args.clone(), scope_primary);
-    append_primary_options(
-        &mut command,
-        video_filter_args(profile, source, request.copy_video)?,
-        scope_primary,
-    );
+    append_video_options(&mut command, request, source, &codec_args, scope_primary)?;
     command.args([
         "-c:a",
         "copy",
@@ -203,6 +198,33 @@ fn codec_args(
         args.extend(keyframe_args(profile, source.frame_rate)?);
     }
     Ok(args)
+}
+
+fn append_video_options(
+    command: &mut Command,
+    request: &TranscodeVideoRequest,
+    source: VideoTranscodeInput<'_>,
+    codec_args: &[OsString],
+    scoped: bool,
+) -> Result<(), FfmpegError> {
+    append_primary_options(command, codec_args.to_vec(), scoped);
+    if !request.copy_video {
+        command.args(frame_time_args(source.time_base));
+    }
+    let filters = video_filter_args(&request.profile, source, request.copy_video)?;
+    append_primary_options(command, filters, scoped);
+    Ok(())
+}
+
+/// Lets the encoder count time in the unit of the source. By default `FFmpeg` uses one tick per
+/// frame of the average rate, and drops frames that share a tick when the rate changes (#1268).
+fn frame_time_args(time_base: Option<(u64, u64)>) -> Vec<String> {
+    time_base.map_or_else(Vec::new, |(numerator, denominator)| {
+        vec![
+            "-enc_time_base:v:0".to_owned(),
+            format!("{numerator}:{denominator}"),
+        ]
+    })
 }
 
 fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bool) {
