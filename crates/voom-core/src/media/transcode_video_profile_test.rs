@@ -219,6 +219,7 @@ fn vaapi_hevc_profile() -> TranscodeVideoProfile {
         decode: VideoDecodeMode::vaapi(),
         deinterlace: DeinterlaceMode::Off,
         tuning: crate::EncoderTuning::default(),
+        encoder_options: crate::EncoderOptions::default(),
         copy_compatible: false,
     }
 }

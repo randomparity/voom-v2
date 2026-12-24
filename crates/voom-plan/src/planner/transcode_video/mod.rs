@@ -606,6 +606,7 @@ fn transcode_video_notes(
         notes.push("deinterlace=bwdif".to_owned());
     }
     notes.extend(resolved.tuning.parts());
+    notes.extend(resolved.encoder_options.parts());
     // Never on a VAAPI profile: that combination is blocked at planning, so a
     // `downscale=` note there would describe work no device will perform.
     if !encoder_is_vaapi(resolved)

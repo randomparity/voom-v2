@@ -60,6 +60,7 @@ fn sample_new(name: &str) -> NewVideoProfile {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -364,4 +365,36 @@ async fn encoder_tuning_is_stored_updated_checked_and_empty_for_seeded_profiles(
     profile.tuning.maxrate_kbps = Some(8_000);
     let error = repo.update(profile).await.unwrap_err();
     assert!(error.to_string().contains("set together"), "{error}");
+}
+
+#[tokio::test]
+async fn encoder_options_are_stored_updated_checked_and_empty_for_seeded_profiles() {
+    let (repo, _pool, _tmp) = repo().await;
+    for profile in repo.list().await.unwrap() {
+        assert!(profile.encoder_options.is_empty(), "{}", profile.name);
+    }
+    let options = |name: &str, value: &str| {
+        voom_core::EncoderOptions::from_pairs([(name.to_owned(), value.to_owned())]).unwrap()
+    };
+
+    let mut profile = sample_new("options-hevc");
+    profile.encoder_options = options("sao", "0");
+    let created = repo.create(profile.clone()).await.unwrap();
+    let read = repo.get_by_name("options-hevc").await.unwrap().unwrap();
+    assert_eq!(read, created);
+    assert_eq!(
+        read.to_worker_profile().encoder_options,
+        options("sao", "0")
+    );
+
+    profile.encoder_options = voom_core::EncoderOptions::default();
+    let updated = repo.update(profile.clone()).await.unwrap().unwrap();
+    assert!(updated.encoder_options.is_empty());
+
+    profile.encoder_options = options("csv", "/tmp/x");
+    let error = repo.update(profile).await.unwrap_err();
+    assert!(
+        error.to_string().contains("reads or writes files"),
+        "{error}"
+    );
 }

@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use voom_core::{DeinterlaceMode, EncoderTuning, VideoDecodeMode};
+use voom_core::{DeinterlaceMode, EncoderOptions, EncoderTuning, VideoDecodeMode};
 
 /// Typed inline encode settings. `encoder` and exactly one quality field are
 /// mandatory in an inline body; `preset` is mandatory for every encoder whose
@@ -47,6 +47,8 @@ pub struct VideoProfileSettings {
     pub deinterlace: DeinterlaceMode,
     #[serde(default, skip_serializing_if = "EncoderTuning::is_empty")]
     pub tuning: EncoderTuning,
+    #[serde(default, skip_serializing_if = "EncoderOptions::is_empty")]
+    pub encoder_options: EncoderOptions,
 }
 
 /// A policy reference to a video encode profile: a registry name or inline

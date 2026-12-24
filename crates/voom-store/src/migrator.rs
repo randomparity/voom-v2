@@ -98,6 +98,11 @@ const MIGRATION_0053_SQL: &str =
 /// profiles (issue #1249, ADR 0170). Additive; see the file header.
 const MIGRATION_0054_SQL: &str = include_str!("../../../migrations/0054_video_profile_tuning.sql");
 
+/// Migration 0055 (physical version 17): the encoder options of stored video
+/// profiles (issue #1250, ADR 0171). Additive; see the file header.
+const MIGRATION_0055_SQL: &str =
+    include_str!("../../../migrations/0055_video_profile_encoder_options.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -223,6 +228,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("video_profile_tuning"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0054_SQL),
+            false,
+        ),
+        Migration::new(
+            17,
+            Cow::Borrowed("video_profile_encoder_options"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0055_SQL),
             false,
         ),
     ]),

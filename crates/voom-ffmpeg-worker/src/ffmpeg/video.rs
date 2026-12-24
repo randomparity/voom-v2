@@ -1,13 +1,15 @@
 use std::ffi::OsString;
 use std::path::Path;
 use tokio::process::Command;
-use voom_core::{VideoEncoderBackend, nvidia_decoder_for_video_codec};
-use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
+use voom_core::{
+    DeinterlaceMode, VideoDecodeMode, VideoEncoderBackend, nvidia_decoder_for_video_codec,
+};
+use voom_worker_protocol::{TranscodeVideoProfile, TranscodeVideoRequest};
 
 use super::args::{container_args, cpu_filter_args, cpu_filters, keyframe_args, video_codec_args};
 use super::cover_art;
+use super::options;
 use super::probe::probe_output;
-use super::process::run_ffmpeg_command;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::webvtt::PreparedSubtitles;
 use super::{FfmpegConfig, FfmpegError, OutputProbe, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
@@ -60,6 +62,7 @@ pub async fn run_ffmpeg_transcode(
     append_maps(&mut command, subtitles.as_ref());
 
     let codec_args = codec_args(profile, source, request.copy_video)?;
+    check_options(config, request, source, &codec_args).await?;
     append_primary_options(&mut command, codec_args.clone(), scope_primary);
     append_primary_options(
         &mut command,
@@ -105,7 +108,7 @@ pub async fn run_ffmpeg_transcode(
     }
     command.arg(output).kill_on_drop(true);
 
-    run_ffmpeg_command(config, command, ToolRunPurpose::Encode).await?;
+    options::encode(config, command, profile).await?;
     if let Some(subtitles) = subtitles {
         subtitles.close()?;
     }
@@ -118,6 +121,47 @@ pub async fn run_ffmpeg_transcode(
         prepared.close()?;
     }
     Ok(result)
+}
+
+/// Tries the encoder options of the job before its long encode.
+async fn check_options(
+    config: &FfmpegConfig,
+    request: &TranscodeVideoRequest,
+    source: VideoTranscodeInput<'_>,
+    codec_args: &[OsString],
+) -> Result<(), FfmpegError> {
+    let profile = &request.profile;
+    if request.copy_video || profile.encoder_options.is_empty() {
+        return Ok(());
+    }
+    let command = settings_check_command(config, profile, source, codec_args)?;
+    options::check(config, command, profile).await
+}
+
+/// Encodes ten frames of a test picture with the encoder arguments of the job.
+fn settings_check_command(
+    config: &FfmpegConfig,
+    profile: &TranscodeVideoProfile,
+    source: VideoTranscodeInput<'_>,
+    codec_args: &[OsString],
+) -> Result<Command, FfmpegError> {
+    // The test picture is neither decoded by hardware nor scaled nor deinterlaced.
+    let profile = TranscodeVideoProfile {
+        decode: VideoDecodeMode::default(),
+        deinterlace: DeinterlaceMode::Off,
+        max_width: None,
+        max_height: None,
+        ..profile.clone()
+    };
+    let mut command = Command::new(&config.ffmpeg_path);
+    command.args(["-hide_banner", "-nostdin"]);
+    append_hardware_input_args(&mut command, config, &profile, source.codec, false)?;
+    command.args(["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25"]);
+    command.args(codec_args);
+    command.args(video_filter_args(&profile, source, false)?);
+    command.args(["-frames:v", "10", "-f", "null", "-"]);
+    command.kill_on_drop(true);
+    Ok(command)
 }
 
 fn conversion_tag_args(

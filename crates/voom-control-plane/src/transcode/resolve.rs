@@ -79,6 +79,7 @@ fn inline_to_worker_profile(s: &VideoProfileSettings) -> Result<TranscodeVideoPr
         decode: s.decode,
         deinterlace: s.deinterlace,
         tuning: s.tuning,
+        encoder_options: s.encoder_options.clone(),
     })
 }
 

@@ -2,7 +2,9 @@ use std::io;
 
 use serde::Serialize;
 use voom_control_plane::ControlPlane;
-use voom_core::{DeinterlaceMode, EncoderTuning, ErrorCode, VideoDecodeMode};
+use voom_core::{
+    DeinterlaceMode, EncoderOptions, EncoderTuning, ErrorCode, VideoDecodeMode, VoomError,
+};
 use voom_store::repo::policy::video_profiles::{NewVideoProfile, VideoProfile};
 
 use crate::cli::{ProfileCommand, VideoProfileFields};
@@ -53,6 +55,8 @@ struct ProfileData {
     deinterlace: DeinterlaceMode,
     #[serde(skip_serializing_if = "EncoderTuning::is_empty")]
     tuning: EncoderTuning,
+    #[serde(skip_serializing_if = "EncoderOptions::is_empty")]
+    encoder_options: EncoderOptions,
     retired_at: Option<String>,
 }
 
@@ -65,11 +69,19 @@ pub async fn run(database_url: &str, local: Local, command: ProfileCommand) -> i
         ProfileCommand::List => list(&cp, local).await,
         ProfileCommand::Show { name } => show(&cp, local, &name).await,
         ProfileCommand::Create(fields) => {
-            emit_one(cp.create_video_profile(fields.into()).await, local)
+            let result = match NewVideoProfile::try_from(fields) {
+                Ok(profile) => cp.create_video_profile(profile).await,
+                Err(error) => Err(error),
+            };
+            emit_one(result, local)
         }
         ProfileCommand::Update(fields) => {
             let name = fields.name.clone();
-            emit_optional(cp.update_video_profile(fields.into()).await, &name, local)
+            let result = match NewVideoProfile::try_from(fields) {
+                Ok(profile) => cp.update_video_profile(profile).await,
+                Err(error) => Err(error),
+            };
+            emit_optional(result, &name, local)
         }
         ProfileCommand::Retire { name } => {
             emit_optional(cp.retire_video_profile(&name).await, &name, local)
@@ -100,7 +112,7 @@ async fn show(cp: &ControlPlane, local: Local, name: &str) -> io::Result<i32> {
     }
 }
 
-fn emit_one(result: Result<VideoProfile, voom_core::VoomError>, local: Local) -> io::Result<i32> {
+fn emit_one(result: Result<VideoProfile, VoomError>, local: Local) -> io::Result<i32> {
     match result {
         Ok(profile) => emit_profile(profile, local),
         Err(err) => emit_voom_error(COMMAND, &err, local),
@@ -108,7 +120,7 @@ fn emit_one(result: Result<VideoProfile, voom_core::VoomError>, local: Local) ->
 }
 
 fn emit_optional(
-    result: Result<Option<VideoProfile>, voom_core::VoomError>,
+    result: Result<Option<VideoProfile>, VoomError>,
     name: &str,
     local: Local,
 ) -> io::Result<i32> {
@@ -142,9 +154,11 @@ fn not_found(name: &str, local: Local) -> io::Result<i32> {
     Ok(2)
 }
 
-impl From<VideoProfileFields> for NewVideoProfile {
-    fn from(fields: VideoProfileFields) -> Self {
-        Self {
+impl TryFrom<VideoProfileFields> for NewVideoProfile {
+    type Error = VoomError;
+
+    fn try_from(fields: VideoProfileFields) -> Result<Self, VoomError> {
+        Ok(Self {
             name: fields.name,
             encoder: fields.encoder,
             crf: fields.crf,
@@ -163,7 +177,9 @@ impl From<VideoProfileFields> for NewVideoProfile {
             decode: fields.decode.into(),
             deinterlace: fields.deinterlace.into(),
             tuning: fields.tuning.into(),
-        }
+            encoder_options: EncoderOptions::from_pairs(fields.encoder_options)
+                .map_err(VoomError::Config)?,
+        })
     }
 }
 
@@ -190,6 +206,7 @@ impl From<VideoProfile> for ProfileData {
             decode: profile.decode,
             deinterlace: profile.deinterlace,
             tuning: profile.tuning,
+            encoder_options: profile.encoder_options,
             retired_at: profile.retired_at.map(voom_core::format_iso8601),
         }
     }

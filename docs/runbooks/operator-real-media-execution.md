@@ -553,6 +553,48 @@ transcode video to hevc {
 
 See [ADR 0170](../adr/0170-encoder-settings-with-one-meaning.md).
 
+#### Encoder options
+
+These are options of one encoder, under the encoder's own names. Both names and values are quoted:
+
+```
+transcode video to hevc {
+  encoder: libx265
+  preset: medium
+  crf: 20
+  encoder_options { "psy-rd": "1.5"  "deblock": "-1,-1" }
+}
+```
+
+For a stored profile, repeat `--encoder-option psy-rd=1.5` in `voom profile create`.
+
+| Encoder | On or off, `1` or `0` | Other values |
+|---|---|---|
+| `libx265` | `amp`¹, `cutree`, `early-skip`, `limit-modes`¹, `rect`, `sao`, `ssim-rd`, `strong-intra-smoothing`, `tskip`, `weightp` | `b-adapt` 0–2, `cbqpoffs` and `crqpoffs` −12–12, `ctu` 32 or 64, `deblock` two numbers from −6 to 6, `max-merge` 1–5, `me` `dia` `hex` `umh` `star` `sea` `full`, `merange` 0–256, `nr-inter` and `nr-intra` 0–2000, `psy-rd` 0–5.0, `psy-rdoq`² 0–50, `qcomp` 0.5–0.9, `rd` 2–6, `rdoq-level` 0–2, `ref` 1–6, `rskip` 0–2, `scenecut` 0–100, `subme` 0–7, `tu-inter-depth` and `tu-intra-depth` 1–4 |
+| `libsvtav1` | `enable-dlf`, `enable-qm`, `enable-variance-boost`, `film-grain-denoise`³ | `enable-tf` 0–2, `film-grain` 0–50, `hierarchical-levels` 2–5, `luminance-qp-bias` 0–100, `qm-min`⁴ 0–14 and `qm-max`⁴ 0–15, `scm` 0–2, `sharpness` −7–7, `tile-columns` 0–4, `tile-rows` 0–3, `variance-boost-strength`⁵ 1–4, `variance-octile`⁵ 1–8 |
+| `libaom-av1` | `enable-cdef`, `enable-chroma-deltaq`, `enable-qm`, `quant-b-adapt` | `aq-mode` 0–3, `arnr-maxframes` 0–15, `denoise-noise-level` 0–50, `enable-keyframe-filtering` 0–2, `qm-min`⁴ 0–14 and `qm-max`⁴ 0–15, `sharpness` 0–7, `tile-columns` and `tile-rows` 0–4 |
+| `hevc_nvenc` | `unidir_b` | `b_ref_mode` `disabled` `each` `middle`, `dpb_size` 1–16, `multipass` `disabled` `qres` `fullres`, `refs` 1–4 |
+
+Needs also: ¹ `rect` 1; ² `rdoq-level` 1 or 2; ³ `film-grain` above 0; ⁴ `enable-qm` 1, and `qm-min`
+not above `qm-max` (unless set they are 8 and 15 in `libsvtav1`, 5 and 9 in `libaom-av1`);
+⁵ `enable-variance-boost` 1.
+
+- Anything else is refused when the policy is uploaded, with the reason. That includes options that
+  read or write files, and options that a setting above already controls.
+- An option that does nothing with the other settings is refused too, such as `b-adapt` with
+  `b_frames: 0`, `cutree` with tune `zerolatency`, or `b_ref_mode` with the NVENC preset `p1`.
+- Before the first file, each worker encodes ten test frames with the same arguments. `voom file
+  explain` shows that run as `settings_check`.
+- When the encoder refuses or ignores an option, in the test or in the real encode, the file fails
+  with the encoder's own message and nothing is converted. Example: `--tskip disabled, requires
+  --rdlevel 3 or higher` means that `tskip` also needs `"rd": "3"`.
+
+- The table holds for SVT-AV1 3.1. Version 2.3, which the container worker has, lacks `sharpness` and
+  `luminance-qp-bias`. Version 4.3 does not use `scm` with a preset above 8. Files fail in these cases
+  as described above.
+
+See [ADR 0171](../adr/0171-encoder-options-from-a-tested-list.md).
+
 #### Sample policy catalog
 
 The two-phase policy above is the minimal example. A set of committed samples in

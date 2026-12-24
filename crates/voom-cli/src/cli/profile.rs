@@ -80,6 +80,15 @@ pub struct VideoProfileFields {
     pub deinterlace: DeinterlaceArg,
     #[command(flatten)]
     pub tuning: EncoderTuningFields,
+    /// An option of this encoder under its own name, such as `psy-rd=2.0`. Repeat for more.
+    #[arg(long = "encoder-option", value_name = "NAME=VALUE", value_parser = parse_encoder_option)]
+    pub encoder_options: Vec<(String, String)>,
+}
+
+fn parse_encoder_option(text: &str) -> Result<(String, String), String> {
+    text.split_once('=')
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .ok_or_else(|| "must be NAME=VALUE".to_owned())
 }
 
 #[derive(clap::Args, Copy, Clone, Debug, Default, PartialEq, Eq)]

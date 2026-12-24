@@ -5,6 +5,7 @@ mod audio_probe;
 mod audio_verify;
 mod copied_audio;
 pub(crate) mod cover_art;
+mod options;
 mod probe;
 mod process;
 mod tag;
@@ -96,6 +97,7 @@ pub struct FfmpegConfig {
     deinterlace_filter: bool,
     pub(crate) ffprobe_version: Option<String>,
     pub(crate) tool_runs: ToolRunRecorder,
+    checked_options: options::CheckedOptions,
 }
 
 impl FfmpegConfig {
@@ -123,6 +125,7 @@ impl FfmpegConfig {
             deinterlace_filter: false,
             ffprobe_version: None,
             tool_runs: ToolRunRecorder::default(),
+            checked_options: options::CheckedOptions::default(),
             available_audio_encoders: ALL_AUDIO_ENCODERS
                 .iter()
                 .map(|item| (*item).to_owned())

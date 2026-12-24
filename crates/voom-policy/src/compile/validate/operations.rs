@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::compile::compiled::{TrackFilter, is_canonical_language_code};
 use crate::compile::track_filter::parse_track_filter;
+use crate::syntax::ast::ENCODER_OPTIONS;
 use crate::text::{
     is_single_value, list_values, quoted_value, rule_header, statement_text, text_after_list,
     text_after_quoted_value, words,
@@ -486,6 +487,7 @@ impl Validator<'_> {
             "copy_compatible",
             "decode",
             "deinterlace",
+            ENCODER_OPTIONS,
         ];
         let mut seen = BTreeSet::new();
         let mut ok = true;
@@ -697,10 +699,24 @@ impl Validator<'_> {
             .into_iter()
             .filter_map(|key| Some((key, self.inline_optional_str(span, by_key, key)?)))
             .collect();
-        let checked = voom_core::EncoderTuning::from_text(|key| values.get(key).cloned()).and_then(
-            |tuning| tuning.validate(descriptor, preset.as_deref(), tune, codec_level.as_deref()),
-        );
+        let tuning = voom_core::EncoderTuning::from_text(|key| values.get(key).cloned());
+        let context = voom_core::EncoderOptionContext {
+            preset: preset.as_deref(),
+            tune,
+            // An unreadable setting gets its own error below.
+            tuning: tuning.clone().unwrap_or_default(),
+        };
+        let checked = tuning.and_then(|tuning| {
+            tuning.validate(descriptor, preset.as_deref(), tune, codec_level.as_deref())
+        });
         if let Err(message) = checked {
+            self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
+        }
+        if let Some(expr) = by_key.get(ENCODER_OPTIONS)
+            && let Err(message) = expr
+                .encoder_options()
+                .and_then(|options| options.validate(descriptor.encoder, context))
+        {
             self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
         }
     }
@@ -862,7 +878,7 @@ impl Validator<'_> {
             | ExprAst::String(value)
             | ExprAst::Number(value)
             | ExprAst::FieldPath(value) => Some(value.value.clone()),
-            ExprAst::Boolean(_) | ExprAst::List { .. } => {
+            ExprAst::Boolean(_) | ExprAst::List { .. } | ExprAst::Map { .. } => {
                 self.error(
                     DiagnosticCode::InvalidVideoProfileSetting,
                     span,

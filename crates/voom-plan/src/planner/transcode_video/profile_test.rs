@@ -19,6 +19,7 @@ fn sample_settings() -> voom_policy::VideoProfileSettings {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -153,4 +154,16 @@ fn inline_hash_changes_only_when_encoder_tuning_is_set() {
 
     let old = serde_json::to_value(&absent).unwrap();
     assert!(old.get("tuning").is_none(), "{old}");
+}
+
+#[test]
+fn inline_hash_changes_only_when_encoder_options_are_set() {
+    let absent = sample_settings();
+    let mut set = absent.clone();
+    set.encoder_options =
+        voom_core::EncoderOptions::from_pairs([("sao".to_owned(), "0".to_owned())]).unwrap();
+    assert_ne!(inline_profile_id(&absent), inline_profile_id(&set));
+
+    let old = serde_json::to_value(&absent).unwrap();
+    assert!(old.get("encoder_options").is_none(), "{old}");
 }

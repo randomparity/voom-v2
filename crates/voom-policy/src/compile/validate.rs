@@ -53,7 +53,7 @@ const fn expr_span(value: &ExprAst) -> SourceSpan {
         | ExprAst::Number(value)
         | ExprAst::FieldPath(value) => value.span,
         ExprAst::Boolean(value) => value.span,
-        ExprAst::List { span, .. } => *span,
+        ExprAst::List { span, .. } | ExprAst::Map { span, .. } => *span,
     }
 }
 

@@ -27,6 +27,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -130,6 +131,7 @@ fn inline_settings_reach_the_profile_that_the_planner_reads() {
         let mut policy = voom_policy::compile_policy(&format!(
             r#"policy "p" {{ phase v {{ transcode video to hevc {{
                 encoder: libx265 preset: medium crf: 20 {setting}
+                encoder_options {{ "psy-rd": "1.5" }}
             }} }} }}"#
         ))
         .unwrap()
@@ -144,5 +146,6 @@ fn inline_settings_reach_the_profile_that_the_planner_reads() {
         let resolved = operation.resolved_profile.as_ref().unwrap();
         assert_eq!(resolved.deinterlace, expected, "{setting}");
         assert_eq!(resolved.tuning.b_frames, b_frames, "{setting}");
+        assert_eq!(resolved.encoder_options.get("psy-rd"), Some("1.5"));
     }
 }

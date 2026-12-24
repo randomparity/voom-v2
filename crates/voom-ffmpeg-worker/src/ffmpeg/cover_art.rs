@@ -230,7 +230,9 @@ async fn extract(
         ])
         .arg(output)
         .kill_on_drop(true);
-    run_ffmpeg_command(config, command, ToolRunPurpose::ExtractCover).await
+    run_ffmpeg_command(config, command, ToolRunPurpose::ExtractCover)
+        .await
+        .map(drop)
 }
 
 #[cfg(test)]

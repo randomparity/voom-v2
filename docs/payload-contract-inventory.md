@@ -120,6 +120,7 @@ Migration identifiers identify the durable schema transitions that make the curr
 
 | Migration | Durable change | Current read contract |
 |---|---|---|
+| `0055` | Adds `video_profiles.encoder_options`, a JSON object of names and values. | `encoder_options: EncoderOptions` is additive; absent means none, is omitted when serialized, and affects inline-profile identity only when it is not empty. Names and values are checked against the list of the encoder. |
 | `0054` | Adds `video_profiles.tuning`, a JSON object. | `tuning: EncoderTuning` is additive; absent means that the encoder chooses, unset fields are omitted when serialized, and only set fields affect inline-profile identity. |
 | `0053` | Adds `video_profiles.deinterlace`. | `deinterlace: DeinterlaceMode` is additive; absent means off, is omitted when serialized, and affects inline-profile identity only when it is `auto`. |
 | `0033` | Adds a missing `scheduler_decision_id` to historical remote acquire replay outcomes. | `RemoteAcquireOutcome` always receives the field; `0` identifies a replay written before scheduler-decision persistence. |
