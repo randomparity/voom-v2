@@ -8,7 +8,7 @@ fn with_option(mut profile: TranscodeVideoProfile, name: &str) -> TranscodeVideo
 }
 
 /// Encoder, option of the profile, line, and whether the line is a refusal. `FFmpeg` 8.1.3, x265 4.1 and
-/// SVT-AV1 3.1.2 wrote these lines, except the title and `something new`.
+/// SVT-AV1 3.1.2 and 4.3.0 wrote these lines, except the title and `something new`.
 const LINES: &[(&str, &str, &str, bool)] = &[
     (
         "libx265",
@@ -135,6 +135,20 @@ const LINES: &[(&str, &str, &str, bool)] = &[
         "Svt[warn]: Setting preset to M9 as it is the highest supported preset for 4k and \
              higher resolutions in Random Access mode",
         false,
+    ),
+    (
+        "libsvtav1",
+        "enable-qm",
+        "Svt[warn]: Screen-content detection and tools are disabled for RA mode coding at M9 and \
+             above; forcing NSC path",
+        false,
+    ),
+    (
+        "libsvtav1",
+        "scm",
+        "Svt[warn]: Screen-content detection and tools are disabled for RA mode coding at M9 and \
+             above; forcing NSC path",
+        true,
     ),
     (
         "libsvtav1",

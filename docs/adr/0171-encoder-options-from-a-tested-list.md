@@ -55,6 +55,9 @@ line in their log. Others change nothing and write nothing. Some options read or
 
 - The worker protocol is version 11. Control plane, node agents and workers are upgraded together,
   after unfinished media work is drained.
+- The list was measured with x265 4.1 and 4.4, SVT-AV1 2.3, 3.1 and 4.3, libaom 3.13 and an RTX A6000.
+  An encoder that lacks an option, such as `sharpness` in SVT-AV1 2.3 of the container worker, says
+  so in its log, and the job fails in the test encode.
 - A new option, a wider range or a newer encoder needs the measurements again. A test encodes with
   every software option at once and fails when the encoder reports that it dropped one. An option
   that a new encoder drops in silence is found only by the measurements.

@@ -589,6 +589,10 @@ not above `qm-max` (unless set they are 8 and 15 in `libsvtav1`, 5 and 9 in `lib
   with the encoder's own message and nothing is converted. Example: `--tskip disabled, requires
   --rdlevel 3 or higher` means that `tskip` also needs `"rd": "3"`.
 
+- The table holds for SVT-AV1 3.1. Version 2.3, which the container worker has, lacks `sharpness` and
+  `luminance-qp-bias`. Version 4.3 does not use `scm` with a preset above 8. Files fail in these cases
+  as described above.
+
 See [ADR 0171](../adr/0171-encoder-options-from-a-tested-list.md).
 
 #### Sample policy catalog

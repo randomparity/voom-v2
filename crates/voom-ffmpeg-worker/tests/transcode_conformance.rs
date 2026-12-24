@@ -3588,18 +3588,30 @@ async fn software_encoders_use_every_offered_option() {
         profile.preset = Some(preset.to_owned());
         let mut seen = Vec::new();
         for (name, options) in [("plain", ""), ("options", options)] {
-            let pairs = options
+            let mut pairs: Vec<_> = options
                 .split_whitespace()
-                .filter_map(|pair| pair.split_once('='));
-            profile.encoder_options = voom_core::EncoderOptions::from_pairs(
-                pairs.map(|(name, value)| (name.to_owned(), value.to_owned())),
-            )
-            .unwrap();
-            voom_core::validate_profile_against_descriptor(&profile).unwrap();
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
             let output = dir.path().join(format!("{encoder}.{name}.mkv"));
-            let request = basic_request(&input, &output, dir.path(), "mkv", codec, profile.clone());
-            let request = with_real_expected(request, &input).await;
-            handle_transcode_video(&request, &config).await.unwrap();
+            loop {
+                profile.encoder_options =
+                    voom_core::EncoderOptions::from_pairs(pairs.clone()).unwrap();
+                voom_core::validate_profile_against_descriptor(&profile).unwrap();
+                let request =
+                    basic_request(&input, &output, dir.path(), "mkv", codec, profile.clone());
+                let request = with_real_expected(request, &input).await;
+                let Err(error) = handle_transcode_video(&request, &config).await else {
+                    break;
+                };
+                // An older encoder does not have every option, and VOOM must say so.
+                let error = error.to_string();
+                let missing = pairs
+                    .iter()
+                    .position(|(name, _)| error.contains(&format!("parsing option {name}:")));
+                let (name, _) = pairs.remove(missing.unwrap_or_else(|| unreachable!("{error}")));
+                eprintln!("{encoder} does not have {name}");
+            }
             seen.push(video_packets(&preflight, &output).0);
         }
         assert_ne!(seen[0], seen[1], "{encoder}");

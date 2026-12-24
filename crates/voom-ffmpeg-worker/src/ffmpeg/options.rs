@@ -162,6 +162,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("tpl is disabled", &[]),
     ("setting aq mode to 0", &[]),
     ("restoration filtering", &[]),
+    ("screen-content detection", &["scm"]),
     ("quantization matrices", &["enable-qm", "qm-min", "qm-max"]),
     ("film grain denoise apply signal", &["film-grain-denoise"]),
     (

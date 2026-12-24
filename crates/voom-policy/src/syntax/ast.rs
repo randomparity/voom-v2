@@ -38,7 +38,7 @@ pub enum ExprAst {
         span: crate::SourceSpan,
     },
     FieldPath(Spanned<String>),
-    /// `{ "name": "value" … }`, only as the value of [`ENCODER_OPTIONS`].
+    /// `{ "name": "value" … }`, only as the value of `encoder_options`.
     Map {
         entries: Vec<(Spanned<String>, Spanned<String>)>,
         span: crate::SourceSpan,
