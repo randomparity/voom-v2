@@ -1155,17 +1155,50 @@ async fn plan_synthesis_in_tx(
     let operation_id = selection
         .operation_id
         .ok_or_else(|| VoomError::database("synthesis operation id missing".to_owned()))?;
-    let key = format!("synthesize:{}:{operation_id}", source_id.0);
     let root = cp
         .libraries()
         .get_library_root_in_tx(tx, dispatch.output.storage_root_id)
         .await?
         .ok_or_else(|| VoomError::database("synthesis staging root missing".to_owned()))?;
+    let companions = synthesis_companions(audio)?;
+    let target_channels = u32::try_from(
+        selection
+            .target_channels
+            .ok_or_else(|| VoomError::database("synthesis target channels missing".to_owned()))?,
+    )
+    .map_err(|error| VoomError::database_context("synthesis channels", error))?;
+    let mut planned = NewAudioSynthesisOperation {
+        operation_key: format!("synthesize:{}:{operation_id}", source_id.0),
+        planned_operation_id: operation_id,
+        source_file_version_id: source_id,
+        source_media_snapshot_id: snapshot_id,
+        target_codec: selection.target_codec,
+        target_channels,
+        container: selection.container,
+        target_path: String::new(),
+    };
+    // Before #1269 the key did not name the settings. Such an operation still counts for them.
+    let earlier =
+        SqliteAudioSynthesisOperationRepo::get_by_key_in_tx(tx, &planned.operation_key).await?;
+    if !earlier.is_some_and(|earlier| earlier.has_settings_of(&planned, &companions)) {
+        planned.operation_key = synthesis_key_with_settings(&planned, &companions);
+    }
     let target = ProviderRelativeLocator::new(committed_audio_path(
         "operation",
-        &key,
+        &planned.operation_key,
         &dispatch.output.provider_relative_locator,
     ))?;
+    planned.target_path = std::path::Path::new(root.provider_locator.as_str())
+        .join(target.as_str())
+        .to_string_lossy()
+        .into_owned();
+    let operation =
+        SqliteAudioSynthesisOperationRepo::create_planned_in_tx(tx, &planned, &companions, now)
+            .await?;
+    Ok((operation, root))
+}
+
+fn synthesis_companions(audio: &Value) -> Result<Vec<NewAudioSynthesisCompanion>, VoomError> {
     let descriptors: Vec<voom_plan::planner::audio::SynthesizeAudioCompanionDescriptor> =
         serde_json::from_value(
             audio
@@ -1174,7 +1207,7 @@ async fn plan_synthesis_in_tx(
                 .ok_or_else(|| VoomError::database("synthesis companions missing".to_owned()))?,
         )
         .map_err(|error| VoomError::database_context("synthesis companion descriptors", error))?;
-    let companions: Vec<_> = descriptors
+    Ok(descriptors
         .into_iter()
         .map(|descriptor| NewAudioSynthesisCompanion {
             companion_id: descriptor.companion_id,
@@ -1182,30 +1215,31 @@ async fn plan_synthesis_in_tx(
             source_provider_stream_index: descriptor.source_provider_stream_index,
             result_snapshot_stream_id: descriptor.result_snapshot_stream_id,
         })
+        .collect())
+}
+
+/// Adds the settings to the key, so that changed settings are new work (ADR 0043).
+fn synthesis_key_with_settings(
+    planned: &NewAudioSynthesisOperation,
+    companions: &[NewAudioSynthesisCompanion],
+) -> String {
+    let tracks: Vec<_> = companions
+        .iter()
+        .map(|companion| {
+            (
+                &companion.source_snapshot_stream_id,
+                companion.source_provider_stream_index,
+            )
+        })
         .collect();
-    let operation = SqliteAudioSynthesisOperationRepo::create_planned_in_tx(
-        tx,
-        &NewAudioSynthesisOperation {
-            operation_key: key.clone(),
-            planned_operation_id: operation_id,
-            source_file_version_id: source_id,
-            source_media_snapshot_id: snapshot_id,
-            target_codec: selection.target_codec,
-            target_channels: u32::try_from(selection.target_channels.ok_or_else(|| {
-                VoomError::database("synthesis target channels missing".to_owned())
-            })?)
-            .map_err(|error| VoomError::database_context("synthesis channels", error))?,
-            container: selection.container,
-            target_path: std::path::Path::new(root.provider_locator.as_str())
-                .join(target.as_str())
-                .to_string_lossy()
-                .into_owned(),
-        },
-        &companions,
-        now,
-    )
-    .await?;
-    Ok((operation, root))
+    let settings = serde_json::json!([
+        planned.target_codec,
+        planned.target_channels,
+        planned.container,
+        tracks
+    ]);
+    let token = blake3::hash(settings.to_string().as_bytes()).to_hex();
+    format!("{}:{token}", planned.operation_key)
 }
 
 async fn bind_extraction_in_tx(

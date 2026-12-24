@@ -201,3 +201,13 @@ shared framework, and the issue requires a surgical vertical slice.
 
 Rejected by ADR 0026 and the published grammar. Synthesis remains add-track
 mode on `transcode_audio`.
+
+## Later decision: the key names the settings (2026-12-24)
+
+This record says that the operation key covers codec, channel count, container and tracks, but the
+code used the source file version and the planned operation ID only. A changed setting was therefore
+refused as a mismatch with the earlier operation, for good (#1269). The key now ends with a hash of
+these settings, and changed settings are a new operation with its own folder and target. The source
+snapshot is not part of the key, because an operation follows a newer scan (ADR 0173).
+
+An operation stored under the shorter key still counts for a step with the same settings.

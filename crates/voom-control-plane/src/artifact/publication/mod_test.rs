@@ -1248,6 +1248,105 @@ async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
     }
 }
 
+#[tokio::test]
+async fn an_added_track_with_changed_settings_is_new_work() {
+    let states = [
+        "UPDATE audio_synthesis_operations SET state = 'planned'",
+        "UPDATE audio_synthesis_operations SET state = 'staged'",
+        "UPDATE audio_synthesis_operations SET state = 'committed', \
+         finished_at = '1970-01-01T00:00:00Z'",
+    ];
+    let changes = [
+        ("\"target_codec\":\"aac\"", "\"target_codec\":\"ac3\""),
+        ("\"target_channels\":2", "\"target_channels\":1"),
+    ];
+    for state in states {
+        for (before, after) in changes {
+            let owned = owner_commit().await;
+            synthesis_ticket(&owned).await;
+            let cp = &owned.fixture.cp;
+            admit_synthesis(cp, LeaseId(1)).await.unwrap();
+            owned.sql(state).await;
+            owned.fixture.sql_release_lease_and_hold(2).await;
+            let old = synthesis_operations(&owned).await;
+            owned
+                .sql(&format!(
+                    "UPDATE tickets SET payload = replace(payload, '{before}', '{after}')"
+                ))
+                .await;
+
+            admit_synthesis(cp, LeaseId(2)).await.unwrap();
+
+            let all = synthesis_operations(&owned).await;
+            let [first, second] = all.as_slice() else {
+                unreachable!("{state}, {after}: one operation for each setting: {all:?}");
+            };
+            assert_eq!(first, &old[0], "{state}, {after}: the old one is unchanged");
+            assert_ne!(first.target_path, second.target_path, "{state}, {after}");
+            assert_eq!((second.generation, second.lease), (0, Some(2)));
+        }
+    }
+}
+
+/// Keys did not name the settings before #1269.
+#[tokio::test]
+async fn an_added_track_finds_its_operation_under_the_key_of_an_earlier_version() {
+    let owned = owner_commit().await;
+    synthesis_ticket(&owned).await;
+    let cp = &owned.fixture.cp;
+    admit_synthesis(cp, LeaseId(1)).await.unwrap();
+    let key = "synthesize:9000001:node-synthesis";
+    let created = &synthesis_operations(&owned).await[0];
+    assert!(created.key.starts_with(&format!("{key}:")), "{created:?}");
+    let token = |key: &str| blake3::hash(key.as_bytes()).to_hex()[..16].to_owned();
+    let (new, earlier) = (token(&created.key), token(key));
+    owned
+        .sql(&format!(
+            "UPDATE audio_synthesis_operations SET operation_key = '{key}', \
+             target_path = replace(target_path, '{new}', '{earlier}')"
+        ))
+        .await;
+    owned.fixture.sql_release_lease_and_hold(2).await;
+
+    admit_synthesis(cp, LeaseId(2)).await.unwrap();
+
+    let all = synthesis_operations(&owned).await;
+    let [found] = all.as_slice() else {
+        unreachable!("the earlier operation goes on: {all:?}");
+    };
+    assert_eq!((found.key.as_str(), found.generation), (key, 1));
+}
+
+#[derive(Debug, PartialEq)]
+struct SynthesisRow {
+    key: String,
+    target_path: String,
+    state: String,
+    generation: i64,
+    lease: Option<i64>,
+}
+
+async fn synthesis_operations(owned: &OwnerCommit) -> Vec<SynthesisRow> {
+    let rows: Vec<(String, String, String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT operation_key, target_path, state, dispatch_generation, claim_lease_id \
+         FROM audio_synthesis_operations ORDER BY id",
+    )
+    .fetch_all(&owned.fixture.publisher)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(
+            |(key, target_path, state, generation, lease)| SynthesisRow {
+                key,
+                target_path,
+                state,
+                generation,
+                lease,
+            },
+        )
+        .collect()
+}
+
 /// Every scan makes a new snapshot, and the next plan names that one.
 const RESCAN: &str = "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
     SELECT 9100002, file_version_id, '1970-01-02T00:00:00Z', payload \
