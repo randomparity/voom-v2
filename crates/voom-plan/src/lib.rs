@@ -38,10 +38,11 @@ pub use fixtures::{GoldenPlanFixtureError, load_golden_compliance_report, load_g
 pub use hash::{edge_id, node_id, plan_hash, plan_id};
 pub use model::{
     ArtifactExpectations, CapabilityHints, DependencyKind, Edge, Estimate, ExecutionPlan,
-    InputIdentity, NodeStatus, PlanNode, PlanOperationKind, PlanProvenance, PlanSummary,
-    PlanningContext, PlanningRequest, PolicyIdentity, ResourceEstimates, SafetyHints,
+    InputIdentity, KeptOriginalVideo, NodeStatus, PlanNode, PlanOperationKind, PlanProvenance,
+    PlanSummary, PlanningContext, PlanningRequest, PolicyIdentity, ResourceEstimates, SafetyHints,
     SchedulingHints, TargetRef,
 };
+pub use planner::transcode_video::kept_video_settings;
 pub use planner::{
     ConditionEval, ConditionSource, ConditionTrace, DecisionCondition, DecisionOutcome,
     PlanGenerationError, PolicyDecision, gated_out_decisions, generate_plan, plan_phase,

@@ -95,7 +95,7 @@ async fn phase_planning_applies_each_files_modified_gate_decision() {
     );
 
     let planned = phase_loop
-        .plan_phase_for_files("normalize", &files)
+        .plan_phase_for_files("normalize", &files, phase_loop.context.clone())
         .unwrap()
         .planned
         .unwrap();
@@ -149,7 +149,7 @@ async fn phase_planning_reports_zero_checks_when_no_files_pass_the_gate() {
     );
 
     let planned = phase_loop
-        .plan_phase_for_files("normalize", &files)
+        .plan_phase_for_files("normalize", &files, phase_loop.context.clone())
         .unwrap()
         .planned
         .unwrap();
@@ -195,7 +195,7 @@ async fn a_phase_that_cannot_run_as_planned_keeps_its_decisions() {
     );
 
     let decided = phase_loop
-        .plan_phase_for_files("normalize", &files)
+        .plan_phase_for_files("normalize", &files, phase_loop.context.clone())
         .unwrap();
 
     let Err(error) = decided.planned else {
@@ -320,4 +320,78 @@ async fn phase_ticket_lookup_ignores_matching_nodes_from_other_invocations() {
             .collect::<Vec<_>>(),
         vec![(tickets[1].id, Some("policy-node-normalize"))]
     );
+}
+
+#[tokio::test]
+async fn a_kept_original_is_planned_again_only_with_retest() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/kept/movie.mkv",
+        "hash-kept",
+        reprobe_payload("h264"),
+    )
+    .await;
+    let files = vec![phase_file(&cp, version, "movie").await];
+    let policy = transcode_hevc_policy();
+    let Some(voom_policy::CompiledOperation::TranscodeVideo(step)) =
+        policy.phases[0].operations.first()
+    else {
+        unreachable!("the policy starts with a video step")
+    };
+    let record = voom_store::repo::execution::kept_originals::KeptOriginalRecord {
+        file_version_id: version,
+        settings: voom_plan::kept_video_settings(
+            step.resolved_profile.as_ref().unwrap(),
+            &step.container,
+        )
+        .unwrap(),
+        kept: json!({"reason": "over_size_limit", "source_bytes": 1000, "result_bytes": 1100,
+            "max_size_percent": 100}),
+        ticket_id: voom_core::TicketId(1),
+        created_at: T0,
+    };
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.kept_originals()
+        .record_in_tx(&mut tx, &record)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    for retest in [false, true] {
+        let phase_loop = PhaseLoop::new(
+            &cp,
+            PhaseLoopInputs {
+                job_id: JobId(1),
+                policy: policy.clone(),
+                context: voom_plan::PlanningContext::default(),
+                base_draft: file_draft("kept", &[files[0].snapshot.clone()]),
+                files: files.clone(),
+                seed_file_phases: Vec::new(),
+                options: ComplianceExecutionOptions {
+                    retest,
+                    ..ComplianceExecutionOptions::default()
+                },
+                runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
+            },
+            std::path::PathBuf::new(),
+            None,
+            FileAdmissionGate::new(),
+        );
+        let context = phase_loop.phase_context(&files).await.unwrap();
+        let planned = phase_loop
+            .plan_phase_for_files(&policy.phases[0].name, &files, context)
+            .unwrap()
+            .planned
+            .unwrap();
+
+        let expected = if retest {
+            voom_plan::NodeStatus::Planned
+        } else {
+            voom_plan::NodeStatus::NoOp
+        };
+        assert_eq!(planned.plan.nodes[0].status, expected, "retest: {retest}");
+    }
 }

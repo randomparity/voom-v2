@@ -1754,3 +1754,169 @@ async fn a_crash_is_final_once_the_step_cannot_start_again() {
         }
     }
 }
+
+/// Lease 1 holds a video step whose stored decision states the default HEVC settings.
+async fn owner_video() -> WaitFixture {
+    use voom_policy::compiled::CompiledTranscodeVideoOperation;
+    let fixture = owner_remux().await;
+    let profile = voom_core::TranscodeVideoProfile::default_hevc();
+    let dispatch = json!({
+        "operation": "transcode_video",
+        "schema": voom_core::PROTOCOL_VERSION,
+        "source": {"storage_root_id": 9_000_001,
+            "provider_relative_locator": "workflow-fixture.mkv"},
+        "expected": {"size_bytes": 1024, "content_hash": "blake3:workflow-fixture",
+            "modified_at": null, "local_file_key": null},
+        "output_container": "mkv", "output_video_codec": "hevc",
+        "output": {"storage_root_id": 9_000_001, "provider_relative_locator": OWNER_OUTPUT,
+            "overwrite": false},
+        "profile": profile,
+    });
+    let payload = WorkflowTicketPayload::new_for_test(
+        "workflow",
+        "plan",
+        "policy-node_video",
+        "branch",
+        OperationKind::TranscodeVideo,
+        json!({"source_file_version_id": 9_000_001, "source_location_id": 9_000_001,
+            "source_storage_root_id": 9_000_001, "media_dispatch": dispatch}),
+    )
+    .to_ticket_payload()
+    .unwrap();
+    let statement =
+        voom_policy::CompiledOperation::TranscodeVideo(CompiledTranscodeVideoOperation {
+            target_codec: "hevc".to_owned(),
+            container: "mkv".to_owned(),
+            profile: voom_policy::VideoProfileRef::Named(profile.name.clone()),
+            resolved_profile: Some(profile),
+        });
+    sqlx::query(
+        "UPDATE tickets SET kind = 'synthetic.workflow.operation.transcode_video', payload = ? \
+         WHERE id = 1",
+    )
+    .bind(payload.to_string())
+    .execute(&fixture.publisher)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO policy_decisions (job_id, branch_id, phase_ordinal, phase_name, \
+             statement_ordinal, file_version_id, media_snapshot_id, location, kind, statement, \
+             conditions, outcome, reason, settings, node_id, created_at) VALUES \
+         (1, 'branch', 0, 'video', 0, 9000001, 1, 'operations[0]', 'transcode_video', ?, '[]', \
+          'run', 'codec differs', '{}', 'video', '1970-01-01T00:00:00Z')",
+    )
+    .bind(serde_json::to_string(&statement).unwrap())
+    .execute(&fixture.publisher)
+    .await
+    .unwrap();
+    fixture
+}
+
+fn kept_original_input(
+    owner: &voom_test_support::commit_node::SimulatedOwnerNode,
+) -> RemoteCompleteInput {
+    let mut input = owner_completion_input(owner);
+    let facts = json!({"size_bytes": 1024, "content_hash": "blake3:workflow-fixture"});
+    input.result = json!({
+        "status": "original_kept", "provider": "test", "provider_version": "1",
+        "input_pre": facts, "input_post": facts,
+        "kept": {"reason": "over_size_limit", "source_bytes": 1000, "result_bytes": 1100,
+            "max_size_percent": 100},
+        "agent_observed": {"input_pre": facts, "input_post": facts, "outputs": []},
+    });
+    input
+}
+
+async fn complete_owner_step(
+    fixture: &WaitFixture,
+    input: &RemoteCompleteInput,
+) -> Result<Option<PendingMedia>, VoomError> {
+    let ticket = fixture.cp.tickets().get(TicketId(1)).await?.unwrap();
+    let mut tx = voom_store::tx::begin_read_then_write(
+        &StorePool::wrap(&fixture.publisher),
+        "test: owner publication",
+    )
+    .await?;
+    let pending = stage_in_tx(
+        &fixture.cp,
+        &mut tx,
+        input,
+        &ticket,
+        OffsetDateTime::UNIX_EPOCH,
+    )
+    .await?;
+    tx.commit().await.unwrap();
+    Ok(pending)
+}
+
+async fn kept_by_owner(fixture: &WaitFixture) -> Vec<voom_plan::KeptOriginalVideo> {
+    fixture
+        .cp
+        .kept_originals_for_planning(&[FileVersionId(9_000_001)])
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_kept_original_is_remembered_and_publishes_nothing() {
+    let fixture = owner_video().await;
+
+    let pending = complete_owner_step(&fixture, &kept_original_input(&fixture.owner))
+        .await
+        .unwrap();
+
+    assert!(pending.is_none(), "nothing waits for a publication");
+    let kept = kept_by_owner(&fixture).await;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].settings,
+        voom_plan::kept_video_settings(&voom_core::TranscodeVideoProfile::default_hevc(), "mkv")
+            .unwrap()
+    );
+    assert!(
+        kept[0].reason.starts_with("original kept on 1970-01-01: "),
+        "{}",
+        kept[0].reason
+    );
+    for table in ["artifact_handles", "artifact_commit_records"] {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&fixture.publisher)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn a_kept_original_with_an_output_or_a_changed_source_is_refused() {
+    let fixture = owner_video().await;
+    let accepted = kept_original_input(&fixture.owner);
+    let reported =
+        owner_completion_input(&fixture.owner).result["agent_observed"]["outputs"].clone();
+    let other = json!({"size_bytes": 1024, "content_hash": "blake3:other"});
+    for (path, value) in [
+        ("/agent_observed/outputs", reported),
+        ("/agent_observed/input_post", other.clone()),
+        ("/input_post", other),
+        ("/kept/reason", json!("unknown")),
+    ] {
+        let mut input = accepted.clone();
+        *input.result.pointer_mut(path).unwrap() = value;
+        let refused = complete_owner_step(&fixture, &input).await.err();
+        assert!(
+            matches!(refused, Some(VoomError::MalformedWorkerResult(_))),
+            "{path}: {refused:?}"
+        );
+    }
+    assert!(kept_by_owner(&fixture).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_video_step_can_keep_its_original() {
+    let fixture = owner_remux().await;
+
+    let refused = complete_owner_step(&fixture, &kept_original_input(&fixture.owner)).await;
+
+    assert!(refused.is_err());
+    assert!(kept_by_owner(&fixture).await.is_empty());
+}

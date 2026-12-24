@@ -250,6 +250,7 @@ impl ControlPlane {
                 VoomError::NotFound(format!("policy input set {input_set_id} not found"))
             })?;
         let input = self.resolve_stored_planning_input(&policy, input).await?;
+        let kept_originals = self.kept_originals_of_input(&input).await?;
         plan_compiled_policy_with_input(
             policy,
             input.draft,
@@ -257,6 +258,7 @@ impl ControlPlane {
                 policy_document_id: Some(version.policy_document_id),
                 policy_version_id: Some(version.id),
                 policy_input_set_id: Some(input_set_id),
+                kept_originals,
                 ..voom_plan::PlanningContext::default()
             },
         )

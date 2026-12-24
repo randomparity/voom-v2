@@ -446,20 +446,7 @@ impl<'a> PlanBuilder<'a> {
                 resolved_profile,
                 ..
             }) => {
-                let Some(resolved) = resolved_profile.as_ref() else {
-                    // Resolution invariant (pinned Phase 5↔6 contract): the control
-                    // plane fills `resolved_profile` in-memory before planning. A
-                    // `None` here means resolution was skipped — a hard internal
-                    // error, never a silent no-op.
-                    self.record_fatal_diagnostic(transcode_video::missing_resolution_diagnostic(
-                        phase_name, snapshot,
-                    ));
-                    return;
-                };
-                match transcode_video::plan(phase_name, snapshot, resolved, container) {
-                    Ok(plan) => self.push_operation_plan(phase_name, snapshot, plan),
-                    Err(error) => self.record_fatal(error),
-                }
+                self.push_video_plan(phase_name, snapshot, resolved_profile.as_ref(), container);
             }
             CompiledOperation::EnsureAudioCompatibility(_) => {
                 self.push_audio_compatibility_plan(phase_name, snapshot);
@@ -549,6 +536,34 @@ impl<'a> PlanBuilder<'a> {
             snapshot,
             audio::plan_ensure_compatibility(phase_name, snapshot, &operation_id),
         );
+    }
+
+    fn push_video_plan(
+        &mut self,
+        phase_name: &str,
+        snapshot: &MediaSnapshotInput,
+        resolved: Option<&voom_core::TranscodeVideoProfile>,
+        container: &str,
+    ) {
+        let Some(resolved) = resolved else {
+            // Resolution invariant (pinned Phase 5↔6 contract): the control plane fills
+            // `resolved_profile` in-memory before planning. A `None` here means resolution was
+            // skipped — a hard internal error, never a silent no-op.
+            self.record_fatal_diagnostic(transcode_video::missing_resolution_diagnostic(
+                phase_name, snapshot,
+            ));
+            return;
+        };
+        match transcode_video::plan(
+            phase_name,
+            snapshot,
+            resolved,
+            container,
+            &self.context.kept_originals,
+        ) {
+            Ok(plan) => self.push_operation_plan(phase_name, snapshot, plan),
+            Err(error) => self.record_fatal(error),
+        }
     }
 
     fn push_extract_audio_plan(

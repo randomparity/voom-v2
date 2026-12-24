@@ -113,7 +113,7 @@ async fn admission_failure_drains_the_already_admitted_pipeline() {
         .await
         .unwrap();
     let (_, prepared) = cp
-        .prepare_phase_barrier_run_inputs(policy.version.id, input.id)
+        .prepare_phase_barrier_run_inputs(policy.version.id, input.id, false)
         .await
         .unwrap();
     let starts = run_starts_for_files(&prepared.files);

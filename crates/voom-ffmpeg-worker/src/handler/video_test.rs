@@ -2,13 +2,28 @@ use crate::DEFAULT_PROCESS_TIMEOUT;
 use crate::ffmpeg::FfmpegConfig;
 use std::path::Path;
 use voom_core::{ErrorCode, FailureClass};
-use voom_worker_protocol::{TranscodeVideoProfile, VideoHardwareAssignment, vaapi_hardware_token};
+use voom_worker_protocol::{
+    TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
+    VideoHardwareAssignment, vaapi_hardware_token,
+};
 
 use super::*;
 use crate::handler::TranscodeVideoError;
 use crate::handler::handler_test_support::{
     CUT_MATROSKA, config, request, stub_bin, vaapi_binding,
 };
+
+async fn convert(
+    request: &TranscodeVideoRequest,
+    config: &FfmpegConfig,
+) -> Result<TranscodedVideo, TranscodeVideoError> {
+    handle_transcode_video(request, config)
+        .await
+        .map(|result| match result {
+            TranscodeVideoResult::Transcoded(video) => video,
+            TranscodeVideoResult::OriginalKept(kept) => unreachable!("kept: {}", kept.kept),
+        })
+}
 
 fn vaapi_copy_profile() -> TranscodeVideoProfile {
     let mut profile = TranscodeVideoProfile::default_hevc();
@@ -232,7 +247,7 @@ async fn mp4_output_contract_now_accepted() {
     );
 
     // Should succeed — mp4 is now accepted
-    let result = handle_transcode_video(&req, &config).await;
+    let result = convert(&req, &config).await;
     assert!(
         result.is_ok(),
         "mp4 output should now be accepted: {result:?}"
@@ -270,7 +285,7 @@ async fn output_dims_and_pixfmt_populated_from_probe() {
     let req = request(dir.path(), &input).await;
     let config = config(dir.path());
 
-    let result = handle_transcode_video(&req, &config).await.unwrap();
+    let result = convert(&req, &config).await.unwrap();
     assert_eq!(result.output_width, 1920);
     assert_eq!(result.output_height, 1080);
     assert_eq!(result.output_pixel_format, "yuv420p");
@@ -307,7 +322,7 @@ async fn copy_video_sets_copied_video_flag() {
     // ffprobe returns hevc/mkv — matches the target codec
     let config = config(dir.path());
 
-    let result = handle_transcode_video(&req, &config).await.unwrap();
+    let result = convert(&req, &config).await.unwrap();
     assert!(result.copied_video);
 }
 
@@ -334,7 +349,7 @@ async fn copy_video_is_allowed_under_a_vaapi_profile_when_the_source_conforms() 
     let config =
         config(dir.path()).with_vaapi_device(vaapi_binding(dir.path(), vec!["hevc".to_owned()]));
 
-    let result = handle_transcode_video(&req, &config).await.unwrap();
+    let result = convert(&req, &config).await.unwrap();
 
     assert!(result.copied_video);
     assert_eq!(result.output_pixel_format, "yuv420p");

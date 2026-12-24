@@ -20,6 +20,19 @@ pub struct PlanningContext {
     pub policy_input_set_id: Option<voom_core::PolicyInputSetId>,
     pub input_source_label: Option<String>,
     pub generated_at: Option<OffsetDateTime>,
+    /// Newest first. A video step that would repeat one of these is not planned (ADR 0174).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_originals: Vec<KeptOriginalVideo>,
+}
+
+/// An earlier run kept this file's video with these settings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeptOriginalVideo {
+    pub file_version_id: voom_core::FileVersionId,
+    /// As made by [`crate::kept_video_settings`].
+    pub settings: serde_json::Value,
+    pub reason: String,
 }
 
 impl Default for PlanningContext {
@@ -31,6 +44,7 @@ impl Default for PlanningContext {
             policy_input_set_id: None,
             input_source_label: None,
             generated_at: None,
+            kept_originals: Vec::new(),
         }
     }
 }

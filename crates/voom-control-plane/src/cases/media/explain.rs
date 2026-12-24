@@ -1,6 +1,6 @@
 //! `voom file explain`: how a file came to be, from what was stored at the time (ADR 0168).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use voom_core::{
@@ -15,7 +15,10 @@ use voom_store::repo::execution::policy_decisions::RecordedDecision;
 use voom_store::repo::execution::tool_runs::ToolRun;
 use voom_store::tx::begin_read_only;
 
+use voom_worker_protocol::OriginalKeptReason;
+
 use crate::ControlPlane;
+use crate::kept_originals::is_original_kept;
 use crate::workflow::plan::policy_bridge::policy_workflow_node_id;
 
 const NOT_RECORDED: &str = "No command was recorded for this work. Commands are recorded for work \
@@ -119,7 +122,16 @@ pub struct ExplainedWork {
     pub failures: Vec<ExplainedFailure>,
     /// The commands that made a result this work took over from an earlier job.
     pub reused_commands: Vec<ExplainedCommand>,
+    /// Set when this work ended with the original kept.
+    pub original_kept: Option<ExplainedKept>,
     pub note: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExplainedKept {
+    pub summary: String,
+    /// The reason and the numbers it was decided on.
+    pub details: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -350,6 +362,7 @@ impl ControlPlane {
             attempts,
             failures,
             reused_commands: reused.into_iter().map(ExplainedCommand::from).collect(),
+            original_kept: explain_kept(work.result.as_ref())?,
             note: unrecorded.then_some(NOT_RECORDED),
         })
     }
@@ -405,6 +418,18 @@ fn explain_decision(row: &RecordedDecision, work: &[&WorkRecord]) -> ExplainedDe
         settings: row.decision.settings.clone(),
         records,
     }
+}
+
+fn explain_kept(result: Option<&Value>) -> Result<Option<ExplainedKept>, VoomError> {
+    let Some(result) = result.filter(|result| is_original_kept(result)) else {
+        return Ok(None);
+    };
+    let kept = OriginalKeptReason::deserialize(&result["kept"])
+        .map_err(|error| VoomError::database_context("kept original of a ticket", error))?;
+    Ok(Some(ExplainedKept {
+        summary: kept.to_string(),
+        details: result["kept"].clone(),
+    }))
 }
 
 fn runs_a_tool(operation: &TicketOperation) -> bool {

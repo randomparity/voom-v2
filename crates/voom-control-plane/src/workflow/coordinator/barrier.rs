@@ -66,7 +66,7 @@ impl ControlPlane {
         runtimes: WorkerRuntimeRegistry,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let (_, inputs) = self
-            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id)
+            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id, options.retest)
             .await?;
         Box::pin(self.run_prepared_phase_barrier(inputs, options, runtimes)).await
     }
@@ -142,7 +142,7 @@ impl ControlPlane {
             .into());
         }
         let (_, inputs) = self
-            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id)
+            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id, options.retest)
             .await?;
         let prepared = self
             .prepare_resume_phase_barrier_run_inputs(prior_job_id, inputs)
@@ -228,6 +228,7 @@ impl ControlPlane {
         &self,
         policy_version_id: PolicyVersionId,
         input_set_id: PolicyInputSetId,
+        retest: bool,
     ) -> Result<(ExecutionPlan, PhaseBarrierRunInputs), VoomError> {
         let inputs = self
             .load_current_accepted_policy_and_input(policy_version_id, input_set_id)
@@ -251,14 +252,19 @@ impl ControlPlane {
             self.preflight_policy_tools(&mut policy, &targets).await?;
             self.ensure_policy_verifier(&policy).await?;
         }
-        let context = PlanningContext {
+        let mut context = PlanningContext {
             policy_document_id: Some(inputs.version.policy_document_id),
             policy_version_id: Some(policy_version_id),
             policy_input_set_id: Some(input_set_id),
             ..PlanningContext::default()
         };
+        if !retest {
+            context.kept_originals = self.kept_originals_of_input(&stored).await?;
+        }
         let initial_plan =
             plan_compiled_policy_with_input(policy.clone(), stored.draft.clone(), context.clone())?;
+        // Each phase looks them up again for the version it plans.
+        context.kept_originals.clear();
         let selected = stored
             .files
             .iter()

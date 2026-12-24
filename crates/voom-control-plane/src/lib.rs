@@ -28,7 +28,8 @@ use voom_core::{Clock, NodeId, SystemClock, VoomError};
 use voom_store::repo::{
     audit::events::SqliteEventRepo,
     execution::{
-        file_history::SqliteFileHistoryRepo, jobs::SqliteJobRepo, leases::SqliteLeaseRepo,
+        file_history::SqliteFileHistoryRepo, jobs::SqliteJobRepo,
+        kept_originals::SqliteKeptOriginalRepo, leases::SqliteLeaseRepo,
         node_incarnations::SqliteNodeIncarnationRepo, nodes::SqliteNodeRepo,
         policy_decisions::SqlitePolicyDecisionRepo,
         remote_idempotency::SqliteRemoteIdempotencyRepo,
@@ -61,6 +62,7 @@ pub mod artifact;
 pub mod audio;
 mod cases;
 mod health;
+mod kept_originals;
 mod local_worker;
 mod media_snapshot;
 mod node_auth;
@@ -369,6 +371,7 @@ repo_views! {
         use_leases: SqliteUseLeaseRepo,
         policy_inputs: SqlitePolicyInputRepo,
         tool_runs: SqliteToolRunRepo,
+        kept_originals: SqliteKeptOriginalRepo,
         policy_decisions: SqlitePolicyDecisionRepo,
         file_history: SqliteFileHistoryRepo,
     }

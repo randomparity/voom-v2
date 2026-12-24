@@ -5026,3 +5026,60 @@ fn a_keyframe_distance_needs_the_frame_rate_of_the_file() {
         "tuning alone changes no file"
     );
 }
+
+fn kept_with(profile: &voom_core::TranscodeVideoProfile, version: u64) -> crate::KeptOriginalVideo {
+    crate::KeptOriginalVideo {
+        file_version_id: voom_core::FileVersionId(version),
+        settings: crate::kept_video_settings(profile, "mkv").unwrap(),
+        reason: "original kept on 2026-01-02: too big".to_owned(),
+    }
+}
+
+#[test]
+fn a_video_that_was_kept_with_the_same_settings_is_not_encoded_again() {
+    let id = voom_core::FileVersionId(7);
+    let mut source = h264_source("yuv420p", Some("none"));
+    source.target = TargetRef::FileVersion { id };
+    let resolved = voom_core::TranscodeVideoProfile::default_hevc();
+    let mut renamed = resolved.clone();
+    renamed.name = "another-name".to_owned();
+    let mut changed = resolved.clone();
+    changed.crf = Some(30);
+    for (kept, expected) in [
+        (vec![kept_with(&resolved, id.0)], NodeStatus::NoOp),
+        (vec![kept_with(&renamed, id.0)], NodeStatus::NoOp),
+        (vec![kept_with(&changed, id.0)], NodeStatus::Planned),
+        (vec![kept_with(&resolved, id.0 + 1)], NodeStatus::Planned),
+        (Vec::new(), NodeStatus::Planned),
+    ] {
+        let mut request = request_with_transcode(source.clone());
+        request.context.kept_originals = kept;
+        let context = request.context.clone();
+        let plan = generate_plan(request).unwrap();
+
+        assert_eq!(node_status(&plan), expected, "{context:?}");
+        assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+        if expected == NodeStatus::NoOp {
+            assert_eq!(
+                plan.nodes[0].status_reason,
+                "original kept on 2026-01-02: too big"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_blocked_video_stays_blocked_when_it_was_kept_before() {
+    let id = voom_core::FileVersionId(7);
+    let mut source = snapshot_with(Some("mkv"), Some("h264"), Some(2));
+    source.target = TargetRef::FileVersion { id };
+    let mut request = request_with_transcode(source);
+    request.context.kept_originals = vec![kept_with(
+        &voom_core::TranscodeVideoProfile::default_hevc(),
+        id.0,
+    )];
+
+    let plan = generate_plan(request).unwrap();
+
+    assert_eq!(node_status(&plan), NodeStatus::Blocked);
+}

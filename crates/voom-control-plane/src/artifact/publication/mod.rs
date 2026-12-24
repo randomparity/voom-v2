@@ -4,6 +4,7 @@
 use crate::ControlPlane;
 use crate::cases::{append_event, commit_tx};
 use crate::execution::{RemoteCompleteInput, RemoteCompleteOutcome};
+use crate::kept_originals::{KeptStep, is_original_kept};
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -189,19 +190,35 @@ pub(crate) async fn stage_in_tx(
     }
     let context = completion_context_in_tx(cp, tx, input, ticket, &payload).await?;
     let admitted_audio = audio::resolve_in_tx(cp, tx, &mut dispatch, &context).await?;
-    let outputs =
-        planned_outputs(&dispatch).ok_or_else(|| malformed("unsupported mutation dispatch"))?;
+    let outputs = planned_outputs(&dispatch)
+        .filter(|outputs| !outputs.is_empty())
+        .ok_or_else(|| malformed("unsupported mutation dispatch"))?;
     if let Some(pending) =
         existing_pending_in_tx(cp, tx, input, &context, admitted_audio.as_ref()).await?
     {
         return Ok(Some(pending));
     }
-    require_tool_runs_in_tx(cp, tx, context.lease_id, &outputs).await?;
     let publication = StagingPublication {
         context: &context,
         operation: payload.operation,
         audio: admitted_audio.as_ref(),
     };
+    if payload.operation == OperationKind::TranscodeVideo && is_original_kept(&input.result) {
+        let (_, raw) =
+            validate_owner_evidence_in_tx(cp, tx, &publication, &dispatch, &[], encoded, now)
+                .await?;
+        let step = KeptStep {
+            job: context.job_id,
+            branch: &payload.branch_id,
+            node: &payload.node_id,
+            ticket: ticket.id,
+            file_version: context.source_file_version_id,
+        };
+        cp.remember_kept_original_in_tx(tx, &step, &raw, now)
+            .await?;
+        return Ok(None);
+    }
+    require_tool_runs_in_tx(cp, tx, context.lease_id, &outputs).await?;
     let (observed, raw) =
         validate_owner_evidence_in_tx(cp, tx, &publication, &dispatch, &outputs, encoded, now)
             .await?;
@@ -1437,7 +1454,7 @@ async fn validate_owner_evidence_in_tx(
             .ok_or_else(|| malformed("missing owner output observations"))?,
     )
     .map_err(|e| malformed(&format!("owner observations: {e}")))?;
-    if outputs.is_empty() || outputs.len() != observed.outputs.len() {
+    if outputs.len() != observed.outputs.len() {
         return Err(malformed("owner output count differs from dispatch"));
     }
     for key in [

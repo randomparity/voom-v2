@@ -296,7 +296,7 @@ fn chaos_contract_validation_rejects_incompatible_artifacts() {
             .validate_contract("scenario", &serde_json::Value::String(incompatible))
             .is_err()
     );
-    assert_eq!(run.report["schema_version"], 17);
+    assert_eq!(run.report["schema_version"], 18);
     assert_eq!(replay["schema_version"], 15);
     let mut contracts = vec![("materialization", run.report.clone()), ("replay", replay)];
     let reports = std::fs::read_dir(run.run_dir.join("reports/assets")).unwrap();

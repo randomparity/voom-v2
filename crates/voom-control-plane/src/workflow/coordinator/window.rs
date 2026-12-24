@@ -289,9 +289,15 @@ impl ControlPlane {
                 .iter()
                 .map(|observation| observation.gate_admitted)
                 .collect::<Vec<_>>();
+            let versions = refreshed
+                .iter()
+                .map(|(_, snapshot)| snapshot.file_version_id)
+                .collect::<Vec<_>>();
+            let mut context = inputs.context.clone();
+            context.kept_originals = self.kept_originals_for_planning(&versions).await?;
             let report = regenerate_phase_report(
                 &inputs.policy,
-                &inputs.context,
+                &context,
                 &inputs.base_draft,
                 &phase_name,
                 &refreshed,

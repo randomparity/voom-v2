@@ -605,6 +605,8 @@ pub struct ComplianceExecutionOptions {
     /// that durable safety policy and enforce it fail-closed before any dispatch
     /// (ADR 0028); `None` leaves the manual execute path unchanged.
     pub safety_policy_slug: Option<String>,
+    /// Do video steps again that kept the original in an earlier run (`--retest`, ADR 0174).
+    pub retest: bool,
 }
 
 impl Default for ComplianceExecutionOptions {
@@ -620,6 +622,7 @@ impl Default for ComplianceExecutionOptions {
             // operator opt-in for the ADR 0025 safety gate.
             backup_root: None,
             safety_policy_slug: None,
+            retest: false,
         }
     }
 }
@@ -656,6 +659,7 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
             output_dir: _,
             backup_root,
             safety_policy_slug,
+            retest: _,
         } = options;
         let _ = max_in_flight_files;
         // The safety policy slug is consumed by the pre-dispatch fail-closed gate
@@ -728,6 +732,7 @@ impl ControlPlane {
         let input = self
             .resolve_stored_planning_input(&policy, inputs.input)
             .await?;
+        let kept_originals = self.kept_originals_of_input(&input).await?;
         let plan = super::plans::plan_compiled_policy_with_input(
             policy,
             input.draft,
@@ -735,6 +740,7 @@ impl ControlPlane {
                 policy_document_id: Some(inputs.version.policy_document_id),
                 policy_version_id: Some(inputs.version.id),
                 policy_input_set_id: Some(input_set_id),
+                kept_originals,
                 ..voom_plan::PlanningContext::default()
             },
         )?;
@@ -1008,7 +1014,7 @@ impl ControlPlane {
             )));
         }
         let (plan, inputs) = self
-            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id)
+            .prepare_phase_barrier_run_inputs(policy_version_id, input_set_id, options.retest)
             .await?;
         let Some(prior_job_id) = options.prior_job_id else {
             return Ok((plan, PreparedComplianceRun::Fresh(inputs)));

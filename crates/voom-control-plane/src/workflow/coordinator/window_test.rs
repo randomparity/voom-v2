@@ -31,7 +31,7 @@ async fn cancelled_sliding_job_admits_no_pending_files() {
         .await
         .unwrap();
     let (_, prepared) = cp
-        .prepare_phase_barrier_run_inputs(policy.version.id, input.id)
+        .prepare_phase_barrier_run_inputs(policy.version.id, input.id, false)
         .await
         .unwrap();
     let starts = run_starts_for_files(&prepared.files);

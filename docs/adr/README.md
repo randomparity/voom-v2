@@ -154,3 +154,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0171](0171-encoder-options-from-a-tested-list.md) | Options of one encoder come from a tested list | Accepted |
 | [0172](0172-one-more-attempt-after-a-crash.md) | Try a step once more after a crash | Accepted |
 | [0173](0173-a-failed-audio-step-starts-over.md) | A failed audio step starts over in a new folder | Accepted |
+| [0174](0174-a-video-step-can-keep-the-original.md) | A video step can keep the original | Accepted |
