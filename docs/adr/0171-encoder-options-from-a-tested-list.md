@@ -47,7 +47,8 @@ line in their log. Others change nothing and write nothing. Some options read or
    about. An unknown one of that kind always counts. The job then fails for good with the line of the
    encoder, and the output is discarded.
 6. A test encode that fails is permanent only when the encoder names a parameter that it does not take.
-   Any other failure, such as a missing or busy GPU, is retried like any failed encode.
+   Any other failure, such as a missing or busy GPU or an encoder that crashes, is retried like any
+   failed encode.
 7. Options are part of the ID of an inline profile. A profile without options keeps its ID and its
    command.
 

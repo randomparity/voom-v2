@@ -67,12 +67,15 @@ pub(super) async fn check(
             "the test encode with encoder_options failed: {}",
             command_error(&output)
         );
-        // Anything else may be a passing fault of this machine, such as a busy GPU.
-        return Err(if refused(&output.stderr) {
-            FfmpegError::RequestRejected(message)
-        } else {
-            FfmpegError::FfmpegFailed(message)
-        });
+        // Anything else may be a passing fault of this machine, such as a busy GPU. An encoder that
+        // crashes, for example without memory, has no exit code and refused nothing.
+        return Err(
+            if output.status.code().is_some() && refused(&output.stderr) {
+                FfmpegError::RequestRejected(message)
+            } else {
+                FfmpegError::FfmpegFailed(message)
+            },
+        );
     }
     config.checked_options.insert(args);
     Ok(())

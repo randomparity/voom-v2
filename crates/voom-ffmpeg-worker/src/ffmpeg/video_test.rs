@@ -1574,31 +1574,49 @@ async fn an_option_the_encoder_ignores_never_gives_a_result() {
 
 #[tokio::test]
 async fn a_failed_test_encode_is_permanent_only_when_the_encoder_refused_the_options() {
-    for (message, permanent) in [
+    for (message, end, permanent) in [
         (
             "[libsvtav1 @ 0x1] Error setting encoder parameters: bad parameter (0x80001005)",
+            "exit 1",
             true,
         ),
-        ("x265 [error]: max cu size must be 16, 32, or 64", true),
-        ("[libaom-av1 @ 0x1] aq-mode: Invalid parameter", true),
+        (
+            "x265 [error]: max cu size must be 16, 32, or 64",
+            "exit 1",
+            true,
+        ),
+        (
+            "[libaom-av1 @ 0x1] aq-mode: Invalid parameter",
+            "exit 1",
+            true,
+        ),
         (
             "[hevc_nvenc @ 0x1] Error setting option b_ref_mode to value 9.",
+            "exit 1",
             true,
         ),
         (
             "[hevc_nvenc @ 0x1] InitializeEncoder failed: invalid param (8): Invalid Level.",
+            "exit 1",
             true,
         ),
         (
             "[hevc_nvenc @ 0x1] OpenEncodeSessionEx failed: out of memory (10)",
+            "exit 1",
             false,
         ),
         (
             "[hevc_nvenc @ 0x1] dl_fn->cuda_dl->cuInit(0) failed -> CUDA_ERROR_NO_DEVICE",
+            "exit 1",
             false,
         ),
-        ("x265 [error]: malloc of size 100 failed", false),
-        ("Svt[error]: Instance 1: allocation failed", false),
+        ("x265 [error]: malloc of size 100 failed", "exit 1", false),
+        ("Svt[error]: Instance 1: allocation failed", "exit 1", false),
+        (
+            "x265 [error]: Unable to initialize encoder",
+            "kill -SEGV $$",
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let config = FfmpegConfig::new(
@@ -1606,7 +1624,7 @@ async fn a_failed_test_encode_is_permanent_only_when_the_encoder_refused_the_opt
                 dir.path(),
                 // `FFmpeg` adds the second line whatever the cause is.
                 &format!(
-                    "echo '{message}\nTask finished with error code: -22 (Invalid argument)' >&2; exit 1"
+                    "echo '{message}\nTask finished with error code: -22 (Invalid argument)' >&2; {end}"
                 ),
             ),
             hevc_mkv_ffprobe(dir.path()),
