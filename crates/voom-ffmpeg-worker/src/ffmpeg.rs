@@ -370,6 +370,7 @@ pub struct OutputProbe {
 /// Facts probed from the input file before transcoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputProbe {
+    pub video_stream_index: u64,
     pub width: u32,
     pub height: u32,
     pub codec: String,

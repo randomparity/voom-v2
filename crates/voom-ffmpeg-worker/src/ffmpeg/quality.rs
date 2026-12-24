@@ -15,7 +15,7 @@ use voom_worker_protocol::{
 
 use super::args::cpu_filters;
 use super::options;
-use super::probe::video_bytes;
+use super::probe::other_bytes;
 use super::video::{check_options, codec_args, run_ffmpeg_transcode, sample_command};
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, VideoTranscodeInput};
 use score::Scoring;
@@ -82,7 +82,7 @@ struct Job<'a> {
     /// Removed with everything in it when the job ends.
     folder: tempfile::TempDir,
     source_path: PathBuf,
-    /// Everything in the source but its video.
+    /// The size of the source's other tracks.
     other_bytes: u64,
     duration_ms: u64,
     report: QualityReport,
@@ -116,8 +116,12 @@ impl<'a> Job<'a> {
         })?;
         let source_path = std::path::absolute(&request.input.path).map_err(file_error)?;
         config.progress.set("measuring the source video".to_owned());
-        let video_bytes = video_bytes(config, &source_path).await?;
-        let (width, height) = output_size(input, profile.max_width, profile.max_height);
+        let other_bytes = other_bytes(config, &source_path, input, source_bytes).await?;
+        let (width, height) = output_size(
+            (input.width, input.height),
+            profile.max_width,
+            profile.max_height,
+        );
         let pixel_format = voom_core::expected_output_pixel_format(profile)
             .map_err(FfmpegError::OutputFactsMismatch)?
             .unwrap_or(&input.pixel_format)
@@ -149,7 +153,7 @@ impl<'a> Job<'a> {
             scoring,
             folder: private_folder(Path::new(&request.output.staging_root))?,
             source_path,
-            other_bytes: source_bytes.saturating_sub(video_bytes),
+            other_bytes,
             duration_ms,
             report,
         })
@@ -314,11 +318,26 @@ impl<'a> Job<'a> {
     }
 }
 
-/// The size of the picture after the scaling of the job, as far as the choice of a model needs it.
-fn output_size(input: &InputProbe, max_width: Option<u32>, max_height: Option<u32>) -> (u32, u32) {
+/// The size of the picture after the scaling of the job, which keeps its shape.
+fn output_size(
+    (width, height): (u32, u32),
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> (u32, u32) {
+    let capped_width = width.min(max_width.unwrap_or(u32::MAX));
+    let capped_height = height.min(max_height.unwrap_or(u32::MAX));
+    if (capped_width, capped_height) == (width, height) {
+        return (width, height);
+    }
+    // The scale filter rounds to the nearest pixel, and then down to an even number.
+    let scaled = |side: u32, by: u32, of: u32| {
+        let of = u64::from(of.max(1));
+        let rounded = (u64::from(side) * u64::from(by) + of / 2) / of;
+        u32::try_from(rounded).unwrap_or(u32::MAX)
+    };
     (
-        input.width.min(max_width.unwrap_or(u32::MAX)),
-        input.height.min(max_height.unwrap_or(u32::MAX)),
+        capped_width.min(scaled(width, capped_height, height)) / 2 * 2,
+        capped_height.min(scaled(height, capped_width, width)) / 2 * 2,
     )
 }
 

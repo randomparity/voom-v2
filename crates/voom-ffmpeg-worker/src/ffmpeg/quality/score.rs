@@ -91,12 +91,13 @@ impl Scoring {
             .unwrap_or_default();
         let compare = match self.metric {
             QualityMetric::Vmaf => format!(
-                "libvmaf=log_fmt=csv:log_path={log_name}:model=version={}:n_threads={}",
+                "[new][old]libvmaf=log_fmt=csv:log_path={log_name}:model=version={}:n_threads={}",
                 self.model, self.threads
             ),
-            QualityMetric::Xpsnr => format!("xpsnr=stats_file={log_name}"),
+            // This filter weighs the errors by its first video, which must be the source.
+            QualityMetric::Xpsnr => format!("[old][new]xpsnr=stats_file={log_name}"),
         };
-        format!("[0:v:0]{same}[new];[1:V:0]{filters}{same}[old];[new][old]{compare}")
+        format!("[0:v:0]{same}[new];[1:V:0]{filters}{same}[old];{compare}")
     }
 
     /// The model behind the score, for the record.

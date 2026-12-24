@@ -585,3 +585,36 @@ async fn tool_requirements_fail_before_fresh_or_resume_jobs_open() {
         .unwrap();
     assert_eq!(jobs, 1, "resume preflight failure opened a new job");
 }
+
+#[tokio::test]
+async fn only_a_run_with_work_needs_a_worker_for_its_video_settings() {
+    for (codec, succeeds) in [("hevc", true), ("h264", false)] {
+        let (cp, _tmp) = cp().await;
+        let created = cp
+            .create_policy_document(
+                "video",
+                "policy \"video\" {\n  phase video {\n    transcode video to hevc \
+                 { encoder: hevc_nvenc preset: p5 cq: 28 }\n  }\n}\n",
+            )
+            .await
+            .unwrap();
+        let mut facts = reprobe_payload(codec);
+        facts["container"]["format_name"] = "matroska,webm".into();
+        let version = seed_version(&cp, "/lib/work/movie.mkv", "hash-work", facts).await;
+        let snapshot = latest_snapshot(&cp, version).await;
+        let input = cp
+            .create_policy_input_set(file_draft("video", &[snapshot]))
+            .await
+            .unwrap();
+
+        let ran = cp
+            .run_phase_barrier_with_runtimes(
+                created.version.id,
+                input.id,
+                ComplianceExecutionOptions::default(),
+                crate::workflow::WorkerRuntimeRegistry::new(),
+            )
+            .await;
+        assert_eq!(ran.is_ok(), succeeds, "{codec}: {ran:?}");
+    }
+}

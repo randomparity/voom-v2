@@ -53,7 +53,11 @@ each file. Nothing measured a result. The design has the measurements this decis
 - XPSNR needs FFmpeg 7.1 or newer, VMAF a build with `libvmaf`. A worker without them starts normally
   and takes only work without a target.
 - A worker that is offline still counts as able to measure what it last proved, so a file waits for
-  it, as for a GPU ([ADR 0159](0159-owner-node-hardware-assignment.md)).
+  it, as for a GPU ([ADR 0159](0159-owner-node-hardware-assignment.md)). Only the last start of the
+  agent that reported metrics counts, because FFmpeg can be replaced between two starts.
+- A run whose plan has no work no longer needs a ready worker, unless its policy has `requires_tools`
+  ([ADR 0076](0076-owner-node-policy-tool-readiness.md) checked the workers before the plan). So a
+  repeated run ends as successful also when the GPU worker is stopped.
 
 ## Considered & rejected
 

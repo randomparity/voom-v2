@@ -81,7 +81,7 @@ transcode video to hevc {
   spoils the score. `maxrate_kbps` is allowed; if it makes the target unreachable, section 4
   applies.
 - **XPSNR** is a second measure in decibels. Its values differ much between files: videos with a
-  VMAF near 95 had 34 to 43. There is no general target value, so the goals use VMAF only. The
+  VMAF near 95 had 35 to 43. There is no general target value, so the goals use VMAF only. The
   brightness part of the picture counts, and a frame without any difference counts as 60.
 
 ## 2. How a setting is found

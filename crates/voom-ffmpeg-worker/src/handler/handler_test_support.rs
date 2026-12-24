@@ -136,6 +136,7 @@ pub(super) fn stub_bin(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
     InputProbe {
+        video_stream_index: 0,
         duration_ms: Some(1000),
         width: 1920,
         height: 1080,

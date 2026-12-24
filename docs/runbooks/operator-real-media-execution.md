@@ -625,8 +625,9 @@ transcode video to hevc {
   VideoToolbox, and only in a policy with its video settings inline.
 - VOOM encodes samples with up to eight settings, encodes the whole file with the best one, then
   scores every frame. A result that is more than 0.5 below the average, or whose worst scenes miss
-  their score, is encoded once more. For one hour of 1080p video, the search took 3 to 6 minutes and
-  the check 13 minutes on the test machine.
+  their score, is encoded once more. If the second one misses too, the original stays. `favor_size`
+  uses the result of the first encode even if it misses. For one hour of 1080p video, the search
+  took 3 to 6 minutes and the check 13 minutes on the test machine.
 - `keep_original` keeps the original when target and size limit cannot both be met. `favor_quality`
   ignores the size limit. `favor_size` takes the best quality that fits the size limit, also below
   the target.

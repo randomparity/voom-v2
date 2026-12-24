@@ -34,6 +34,15 @@ fn plan_for(
     .unwrap()
 }
 
+#[test]
+fn the_search_never_uses_zero_with_svt_av1() {
+    for (encoder, lowest) in [("libsvtav1", 1), ("libaom-av1", 0)] {
+        let plan = plan_for(encoder, 94, OnConflict::KeepOriginal, None);
+        let (tries, _) = HOPELESS.search(&plan);
+        assert_eq!(tries.iter().map(|t| t.setting).min(), Some(lowest));
+    }
+}
+
 /// A film whose score falls faster at higher settings and whose size halves every six settings.
 struct Film {
     at_18: f64,

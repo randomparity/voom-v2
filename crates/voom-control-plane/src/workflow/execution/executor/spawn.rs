@@ -12,7 +12,7 @@ use voom_core::{FailureClass, StorageRootId, TicketId, TicketOperation, VoomErro
 use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::leases::{LeaseAcquireOutcome, NewLease};
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
-use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerStatus};
+use voom_store::repo::execution::workers::WorkerOperationCandidate;
 use voom_worker_protocol::{
     VideoAcceleratorDescriptor, VideoHardwareAssignment, VideoHardwareRequirement,
 };
@@ -20,10 +20,11 @@ use voom_worker_protocol::{
 use crate::cases::execution::tickets::PreLeaseFailureOutcome;
 use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 use crate::video_hardware::{
-    CandidateCompatibility, MetricProof, candidate_accelerator_descriptor, compatible_assignment,
-    historical_accelerator_descriptor, metric_proof, nvidia_encode_format_proven,
-    owner_node_requirement, requires_accelerator, vaapi_encode_format_proven,
-    video_hardware_requirement, videotoolbox_decoder_matches, wanted_quality_metric,
+    CandidateCompatibility, MetricProof, can_measure, candidate_accelerator_descriptor,
+    compatible_assignment, historical_accelerator_descriptor, metric_proof,
+    nvidia_encode_format_proven, owner_node_requirement, requires_accelerator,
+    vaapi_encode_format_proven, video_hardware_requirement, videotoolbox_decoder_matches,
+    wanted_quality_metric,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::{
@@ -284,9 +285,9 @@ impl WorkflowExecutor {
     /// when one could run it.
     ///
     /// Retired workers count: a suitable worker that is only offline can come back, and
-    /// the ticket waits for it (ADR 0159). Which quality metrics a worker has is known once it
-    /// was ready, so a current one that is still starting counts too (ADR 0176). Any other ticket, and one whose requirement or
-    /// owner cannot be derived, is left to the path that already reports its failure.
+    /// the ticket waits for it (ADR 0159). For a quality metric see [`can_measure`]. Any other
+    /// ticket, and one whose requirement or owner cannot be derived, is left to the path that
+    /// already reports its failure.
     async fn owner_node_lack(&self, ticket: &Ticket) -> Result<Option<String>, VoomError> {
         let Some(requirement) = owner_node_requirement(&ticket.kind, &ticket.payload) else {
             return Ok(None);
@@ -312,7 +313,7 @@ impl WorkflowExecutor {
             .list_by_node(owner)
             .await?
             .into_iter()
-            .map(|worker| (worker.id, worker.status))
+            .map(|worker| (worker.id, worker))
             .collect::<HashMap<_, _>>();
         let history = workers
             .operation_capability_history(&TicketOperation::from(OperationKind::TranscodeVideo))
@@ -343,16 +344,14 @@ impl WorkflowExecutor {
         else {
             return Ok(None);
         };
-        let measurable = suitable.iter().any(|candidate| {
-            match metric_proof(&candidate.capability_extra, metric) {
-                MetricProof::Proven => true,
-                MetricProof::Missing => false,
-                MetricProof::Unknown => {
-                    owned.get(&candidate.worker_id) != Some(&WorkerStatus::Retired)
-                }
-            }
-        });
-        Ok((!measurable).then(|| {
+        let reports = suitable
+            .iter()
+            .filter_map(|candidate| {
+                let worker = owned.get(&candidate.worker_id)?;
+                Some((worker, metric_proof(&candidate.capability_extra, metric)))
+            })
+            .collect::<Vec<_>>();
+        Ok((!can_measure(&reports)).then(|| {
             format!(
                 "run this transcode and measure its quality target with {}",
                 metric.as_str()

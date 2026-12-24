@@ -70,6 +70,8 @@ impl Plan {
             | QualityDomain::Qp { min, max } => (min, max),
             QualityDomain::BitrateKbps { .. } => return None,
         };
+        // FFmpeg ignores 0 for this encoder and uses its default setting instead.
+        let lowest = lowest.max(u8::from(descriptor.encoder == "libsvtav1"));
         // Settings that gave a VMAF near 94 in trials, and the usual loss per setting there.
         let (middle, vmaf_slope) = match descriptor.encoder {
             "hevc_nvenc" => (31.0, 75.0),

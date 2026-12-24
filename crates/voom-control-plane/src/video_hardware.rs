@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use voom_core::quality_target::QualityMetric;
 use voom_core::{OperationKind, TicketOperation, VideoEncoderBackend, VoomError};
-use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerOperationCapability};
+use voom_store::repo::execution::workers::{
+    Worker, WorkerOperationCandidate, WorkerOperationCapability, WorkerStatus,
+};
 use voom_worker_protocol::{
     NvidiaVideoAcceleratorDescriptor, NvidiaVideoHardwareRequirement, TranscodeVideoProfile,
     VaapiVideoAcceleratorDescriptor, VaapiVideoHardwareRequirement, VideoAcceleratorDescriptor,
@@ -83,6 +85,23 @@ pub(crate) fn metric_proof(
     } else {
         MetricProof::Missing
     }
+}
+
+/// Whether one of these workers of a node can measure a metric, or may still report that it can.
+///
+/// The tools of a node can change between two starts of its agent, so only the last start whose
+/// workers reported their metrics counts. The metrics of a worker are known once it was ready.
+pub(crate) fn can_measure(workers: &[(&Worker, MetricProof)]) -> bool {
+    let last_report = workers
+        .iter()
+        .filter(|(_, proof)| *proof != MetricProof::Unknown)
+        .max_by_key(|(worker, _)| worker.id)
+        .map(|(worker, _)| &worker.node_incarnation_id);
+    workers.iter().any(|(worker, proof)| match proof {
+        MetricProof::Proven => last_report == Some(&worker.node_incarnation_id),
+        MetricProof::Missing => false,
+        MetricProof::Unknown => worker.status != WorkerStatus::Retired,
+    })
 }
 
 /// Every stored descriptor is `backend`-tagged: migration 0031 backfilled `nvidia`
@@ -486,3 +505,7 @@ pub(crate) fn videotoolbox_decoder_matches(
             && capability.pixel_formats.contains(&required.pixel_format)
     })
 }
+
+#[cfg(test)]
+#[path = "video_hardware_test.rs"]
+mod tests;

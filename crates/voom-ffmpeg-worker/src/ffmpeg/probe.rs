@@ -79,12 +79,17 @@ fn video_duration_ms(probe: &Value, video_stream: &Value) -> Option<u64> {
     u64::try_from(milliseconds).ok().filter(|ms| *ms > 0)
 }
 
-/// Adds up the sizes of the video's packets.
-pub(super) async fn video_bytes(config: &FfmpegConfig, path: &Path) -> Result<u64, FfmpegError> {
+/// The size of every track but the video.
+pub(super) async fn other_bytes(
+    config: &FfmpegConfig,
+    path: &Path,
+    input: &InputProbe,
+    source_bytes: u64,
+) -> Result<u64, FfmpegError> {
     let mut command = Command::new(&config.ffprobe_path);
     command
-        .args(["-v", "error", "-select_streams", "V:0"])
-        .args(["-show_entries", "packet=size", "-of", "csv=p=0"])
+        .args(["-v", "error", "-show_entries", "packet=stream_index,size"])
+        .args(["-of", "csv=p=0"])
         .arg(path)
         .kill_on_drop(true);
     let output = recorded_output(
@@ -102,12 +107,34 @@ pub(super) async fn video_bytes(config: &FfmpegConfig, path: &Path) -> Result<u6
             FfmpegError::FfprobeFailed,
         ));
     }
-    String::from_utf8_lossy(&output.stdout)
+    let (video, other) = packet_bytes(
+        &String::from_utf8_lossy(&output.stdout),
+        input.video_stream_index,
+    )
+    .ok_or_else(|| FfmpegError::FfprobeFailed("ffprobe gave no packet sizes".to_owned()))?;
+    // Attachments have no packets. Only Matroska has them, and it adds little to its tracks.
+    Ok(if input.attachment_count > 0 {
+        source_bytes.saturating_sub(video)
+    } else {
+        other
+    })
+}
+
+/// Adds up the packets of the video, and those of all other tracks.
+fn packet_bytes(packets: &str, video_stream_index: u64) -> Option<(u64, u64)> {
+    packets
         .lines()
-        .map(|line| line.trim_end_matches(','))
-        .filter(|size| !size.is_empty())
-        .try_fold(0_u64, |sum, size| Some(sum + size.parse::<u64>().ok()?))
-        .ok_or_else(|| FfmpegError::FfprobeFailed("ffprobe gave no packet sizes".to_owned()))
+        .filter(|line| !line.is_empty())
+        .try_fold((0, 0), |(video, other), line| {
+            let mut fields = line.split(',');
+            let index = fields.next()?.parse::<u64>().ok()?;
+            let size = fields.next()?.parse::<u64>().ok()?;
+            Some(if index == video_stream_index {
+                (video + size, other)
+            } else {
+                (video, other + size)
+            })
+        })
 }
 
 /// Probes the input file and returns key video stream facts needed for
@@ -178,6 +205,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         .unwrap_or_default();
 
     Ok(InputProbe {
+        video_stream_index: video_stream["index"].as_u64().unwrap_or(0),
         width,
         height,
         codec,

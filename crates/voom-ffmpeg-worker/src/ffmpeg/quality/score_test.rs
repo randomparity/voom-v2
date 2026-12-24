@@ -98,6 +98,17 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
          [new][old]libvmaf=log_fmt=csv:log_path=x.scores:model=version=vmaf_4k_v0.6.1:n_threads=6"
     );
     assert_eq!(scoring.model_name().as_deref(), Some("vmaf_4k_v0.6.1"));
+    let scoring = Scoring {
+        metric: QualityMetric::Xpsnr,
+        source_filters: None,
+        ..scoring
+    };
+    assert_eq!(
+        scoring.graph("x.scores"),
+        "[0:v:0]settb=1/25,setpts=N,format=yuv420p10le[new];\
+         [1:V:0]settb=1/25,setpts=N,format=yuv420p10le[old];\
+         [old][new]xpsnr=stats_file=x.scores"
+    );
     for (width, height, model) in [
         (1920, 1080, "vmaf_v0.6.1"),
         (1922, 800, "vmaf_4k_v0.6.1"),
