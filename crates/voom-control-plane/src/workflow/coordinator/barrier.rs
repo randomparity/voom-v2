@@ -254,7 +254,9 @@ impl ControlPlane {
         let has_work = initial_plan
             .nodes
             .iter()
-            .any(|node| node.status == voom_plan::NodeStatus::Planned);
+            .any(|node| node.status == voom_plan::NodeStatus::Planned)
+            // Whether these phases have work is known only after the phase they depend on.
+            || policy.phases.iter().any(|phase| phase.run_if.is_some());
         // A run without work needs no worker (ADR 0176), unless its policy states the tools.
         if !stored.files.is_empty() && (has_work || !stated_tools.is_empty()) {
             let targets = stored

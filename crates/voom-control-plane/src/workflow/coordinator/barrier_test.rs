@@ -588,13 +588,21 @@ async fn tool_requirements_fail_before_fresh_or_resume_jobs_open() {
 
 #[tokio::test]
 async fn only_a_run_with_work_needs_a_worker_for_its_video_settings() {
-    for (codec, succeeds) in [("hevc", true), ("h264", false)] {
+    let conditional = "  phase first {\n    container mkv\n  }\n  phase video {\n    \
+                       depends_on: [first]\n    run_if completed first\n";
+    for (codec, start, succeeds) in [
+        ("hevc", "  phase video {\n", true),
+        ("h264", "  phase video {\n", false),
+        ("h264", conditional, false),
+    ] {
         let (cp, _tmp) = cp().await;
         let created = cp
             .create_policy_document(
                 "video",
-                "policy \"video\" {\n  phase video {\n    transcode video to hevc \
-                 { encoder: hevc_nvenc preset: p5 cq: 28 }\n  }\n}\n",
+                &format!(
+                    "policy \"video\" {{\n{start}    transcode video to hevc \
+                     {{ encoder: hevc_nvenc preset: p5 cq: 28 }}\n  }}\n}}\n"
+                ),
             )
             .await
             .unwrap();
@@ -616,5 +624,14 @@ async fn only_a_run_with_work_needs_a_worker_for_its_video_settings() {
             )
             .await;
         assert_eq!(ran.is_ok(), succeeds, "{codec}: {ran:?}");
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(
+            jobs,
+            i64::from(succeeds),
+            "{codec}: a refused run opens no job"
+        );
     }
 }

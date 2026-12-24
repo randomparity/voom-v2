@@ -9,8 +9,9 @@ use voom_core::quality_target::QualityMetric;
 
 /// Per-process deadline for one `VideoToolbox` preflight stage.
 pub const VIDEOTOOLBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Maximum sequential process stages in the `VideoToolbox` preflight graph.
-pub const VIDEOTOOLBOX_PREFLIGHT_MAX_STAGES: u64 = 4 + 4 + 3 + 5 + 5 + 3 + 5;
+/// Maximum sequential process stages in the `VideoToolbox` preflight graph. The tests of the quality
+/// metrics run at the same time and count as one.
+pub const VIDEOTOOLBOX_PREFLIGHT_MAX_STAGES: u64 = 4 + 1 + 4 + 3 + 5 + 5 + 3 + 5;
 /// Allowance for process coordination outside the sequential stage deadlines.
 pub const VIDEOTOOLBOX_PREFLIGHT_COORDINATION_SECONDS: u64 = 30;
 /// Supervisor deadline covering the complete `VideoToolbox` preflight graph.

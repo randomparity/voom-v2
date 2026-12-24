@@ -9,9 +9,9 @@ use voom_worker_protocol::{VIDEOTOOLBOX_PREFLIGHT_BUDGET, VIDEOTOOLBOX_PREFLIGHT
 
 #[test]
 fn videotoolbox_stage_budget_matches_supervisor_deadline() {
-    assert_eq!(VIDEOTOOLBOX_PREFLIGHT_MAX_STAGES, 29);
+    assert_eq!(VIDEOTOOLBOX_PREFLIGHT_MAX_STAGES, 30);
     assert_eq!(PROBE_TIMEOUT, Duration::from_secs(15));
-    assert_eq!(VIDEOTOOLBOX_PREFLIGHT_BUDGET, Duration::from_secs(465));
+    assert_eq!(VIDEOTOOLBOX_PREFLIGHT_BUDGET, Duration::from_mins(8));
 }
 
 #[test]
