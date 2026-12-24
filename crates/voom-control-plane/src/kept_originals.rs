@@ -12,7 +12,7 @@ use voom_worker_protocol::{OriginalKeptReason, TranscodeVideoResult};
 
 use crate::ControlPlane;
 use crate::cases::policy::plans::StoredPlanningInput;
-use crate::workflow::plan::policy_bridge::policy_workflow_node_id;
+use crate::workflow::plan::policy_bridge::policy_plan_node_id;
 
 /// Whether a worker reports that a video step kept the original.
 pub(crate) fn is_original_kept(result: &Value) -> bool {
@@ -22,7 +22,6 @@ pub(crate) fn is_original_kept(result: &Value) -> bool {
 /// The step that kept its original.
 pub(crate) struct KeptStep<'a> {
     pub(crate) job: JobId,
-    pub(crate) branch: &'a str,
     pub(crate) node: &'a str,
     pub(crate) ticket: TicketId,
     pub(crate) file_version: FileVersionId,
@@ -106,19 +105,11 @@ impl ControlPlane {
                 step.ticket
             ))
         };
+        let node = policy_plan_node_id(step.node).ok_or_else(missing)?;
         let decision = self
             .policy_decisions()
-            .list_for_branch_in_tx(tx, step.job, step.branch)
+            .find_for_node_in_tx(tx, step.job, step.file_version, node)
             .await?
-            .into_iter()
-            .find(|row| {
-                row.subject.file_version_id == step.file_version
-                    && row
-                        .decision
-                        .node_id
-                        .as_deref()
-                        .is_some_and(|node| policy_workflow_node_id(node) == step.node)
-            })
             .ok_or_else(missing)?;
         let statement: CompiledOperation = serde_json::from_value(decision.decision.statement)
             .map_err(|error| VoomError::database_context("policy decision statement", error))?;

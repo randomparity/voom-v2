@@ -209,7 +209,6 @@ pub(crate) async fn stage_in_tx(
                 .await?;
         let step = KeptStep {
             job: context.job_id,
-            branch: &payload.branch_id,
             node: &payload.node_id,
             ticket: ticket.id,
             file_version: context.source_file_version_id,

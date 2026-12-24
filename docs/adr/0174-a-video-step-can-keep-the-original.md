@@ -37,6 +37,8 @@ The same test would also run again in every later run and end the same way, afte
 - Control plane, node agents and workers are upgraded together, as for every protocol version.
 - An upgrade of the encoder does not lead to a new test by itself. `--retest` does.
 - `--retest` applies to all files of the run.
+- When a later phase changes the file, for example its audio, the file has a new version. The next
+  run tests its video once more.
 - No worker reports `original_kept` yet. The size limit, which is built next, is the first to use it.
 
 ## Considered & rejected

@@ -188,6 +188,32 @@ impl SqlitePolicyDecisionRepo {
         .map(decode)
         .collect()
     }
+
+    /// The decision that led a job to one plan node for a file version.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn find_for_node_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        job_id: JobId,
+        file_version_id: FileVersionId,
+        node_id: &str,
+    ) -> Result<Option<RecordedDecision>, VoomError> {
+        sqlx::query(
+            "SELECT * FROM policy_decisions \
+             WHERE job_id = ? AND file_version_id = ? AND node_id = ? ORDER BY id LIMIT 1",
+        )
+        .bind(id(job_id.0)?)
+        .bind(id(file_version_id.0)?)
+        .bind(node_id)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("policy_decisions by node", error))?
+        .as_ref()
+        .map(decode)
+        .transpose()
+    }
 }
 
 fn id(value: u64) -> Result<i64, VoomError> {

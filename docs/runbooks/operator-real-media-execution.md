@@ -805,8 +805,8 @@ wrote are removed separately; see "Worker output in staging" below.
   a concurrent executor. Omitting the flag starts fresh execution.
 - **A video step can end with the original kept.** That is not a failure: the phase is recorded as
   `skipped`, and later phases go on with the original. `voom file explain` shows the reason and the
-  numbers. Later runs skip the step for the same file and video settings. To convert these videos
-  again, start a run with `--retest`; it applies to all files of the run. No setting leads to a kept
+  numbers. Later runs skip the step while the file and the video settings are the same. To convert
+  these videos again, start a run with `--retest`; it applies to all files of the run. No setting leads to a kept
   original yet ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
 - **`verify artifact` is a durable read-only phase.** A successful phase reports
   `outcome: "verified"` without advancing the file version. Both

@@ -1944,7 +1944,7 @@ async fn owner_video() -> WaitFixture {
         "workflow",
         "plan",
         "policy-node_video",
-        "branch",
+        "root",
         OperationKind::TranscodeVideo,
         json!({"source_file_version_id": 9_000_001, "source_location_id": 9_000_001,
             "source_storage_root_id": 9_000_001, "media_dispatch": dispatch}),
@@ -1970,7 +1970,7 @@ async fn owner_video() -> WaitFixture {
         "INSERT INTO policy_decisions (job_id, branch_id, phase_ordinal, phase_name, \
              statement_ordinal, file_version_id, media_snapshot_id, location, kind, statement, \
              conditions, outcome, reason, settings, node_id, created_at) VALUES \
-         (1, 'branch', 0, 'video', 0, 9000001, 1, 'operations[0]', 'transcode_video', ?, '[]', \
+         (1, 'movie', 0, 'video', 0, 9000001, 1, 'operations[0]', 'transcode_video', ?, '[]', \
           'run', 'codec differs', '{}', 'video', '1970-01-01T00:00:00Z')",
     )
     .bind(serde_json::to_string(&statement).unwrap())

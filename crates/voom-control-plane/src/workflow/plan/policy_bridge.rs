@@ -140,8 +140,13 @@ pub(crate) fn policy_workflow_node_id(plan_node_id: &str) -> String {
     format!("{POLICY_WORKFLOW_NODE_ID_PREFIX}{plan_node_id}")
 }
 
+/// The plan node behind a workflow node, or `None` for a node no policy made.
+pub(crate) fn policy_plan_node_id(node_id: &str) -> Option<&str> {
+    node_id.strip_prefix(POLICY_WORKFLOW_NODE_ID_PREFIX)
+}
+
 pub(crate) fn is_policy_workflow_node_id(node_id: &str) -> bool {
-    node_id.starts_with(POLICY_WORKFLOW_NODE_ID_PREFIX)
+    policy_plan_node_id(node_id).is_some()
 }
 
 #[cfg(test)]
