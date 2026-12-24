@@ -918,7 +918,6 @@ async fn provider_failure_on_corrupt_input_is_malformed_media() {
         "expected MalformedMedia for corrupt input, got: {err}"
     );
     assert_eq!(err.failure_class(), voom_core::FailureClass::MalformedMedia);
-    assert!(!err.failure_class().is_retriable());
 }
 
 #[tokio::test]

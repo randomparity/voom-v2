@@ -314,10 +314,12 @@ pub(crate) async fn open_worker_stream_with_key(
     }
 }
 
-/// A worker that went away crashed; one that answered against the protocol sent a bad result.
+/// A worker that went away crashed, one that never answered timed out, and one that answered
+/// against the protocol sent a bad result.
 pub(crate) const fn stream_failure_class(error: &ProtocolError) -> FailureClass {
     match error {
         ProtocolError::ConnectionLost { .. } => FailureClass::WorkerCrash,
+        ProtocolError::Timeout { .. } => FailureClass::WorkerTimeout,
         _ => FailureClass::MalformedWorkerResult,
     }
 }

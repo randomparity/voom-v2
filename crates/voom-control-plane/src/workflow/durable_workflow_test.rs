@@ -390,20 +390,17 @@ async fn stress_durable_workflow_respects_dispatch_and_worker_parallel_limits() 
 }
 
 #[tokio::test]
-async fn pre_lease_no_worker_retries_then_terminal_fails_without_dispatch() -> TestResult<()> {
+async fn pre_lease_no_worker_fails_without_dispatch_or_retry() -> TestResult<()> {
     let fixture = DurableWorkflowFixture::without_fake_providers().await?;
-    let mut options = WorkflowExecutorOptions::for_tests();
-    options.queue.max_attempts = 2;
-
     let err = fixture
-        .executor_with_options(options)
+        .executor_with_options(WorkflowExecutorOptions::for_tests())
         .submit_and_run(WorkflowPlan::default_ci(fixture.source_location_id))
         .await
         .unwrap_err();
 
     assert_eq!(err.source.error_code(), ErrorCode::NoEligibleWorker);
     assert_eq!(err.summary.dispatch_count, 0);
-    assert_eq!(err.summary.retry_count, 1);
+    assert_eq!(err.summary.retry_count, 0);
     assert_eq!(err.summary.failure_count, 1);
     assert_eq!(err.summary.peak_active_workflow_leases, 0);
     fixture.assert_job_failed(err.summary.job_id).await?;

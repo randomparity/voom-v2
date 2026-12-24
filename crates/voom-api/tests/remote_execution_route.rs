@@ -888,7 +888,8 @@ async fn fail_route_fails_ticket_rejects_plan_and_replays() {
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(replay.status(), StatusCode::OK);
     assert_eq!(response_json(first).await, response_json(replay).await);
-    assert_eq!(fixture.ticket_state(ticket_id).await, TicketState::Ready);
+    // One attempt is left, but only a crash uses it (ADR 0172).
+    assert_eq!(fixture.ticket_state(ticket_id).await, TicketState::Failed);
 }
 
 #[tokio::test]

@@ -11,3 +11,15 @@ fn every_failure_class_maps_to_its_error_code() {
         );
     }
 }
+
+#[test]
+fn a_worker_that_never_answers_timed_out_and_did_not_crash() {
+    let error = super::map_protocol_error(&voom_worker_protocol::ProtocolError::Timeout {
+        elapsed: std::time::Duration::from_secs(30),
+        detail: "dispatch: worker did not send a response line".to_owned(),
+    });
+    assert!(
+        matches!(error, voom_core::VoomError::WorkerTimeout(_)),
+        "{error}"
+    );
+}

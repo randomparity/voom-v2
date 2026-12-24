@@ -112,18 +112,9 @@ impl ControlPlane {
         let reason = format!(
             "workflow ticket payload could not be decoded before lease acquisition: {detail}"
         );
-        let failed = self
-            .transition_pre_lease_failure_ticket(tx, &ticket, next_attempt, true, now)
+        let (failed, issue_id) = self
+            .fail_ticket_before_lease_in_tx(tx, &ticket, next_attempt, &reason, CLASS, now)
             .await?;
-        let issue_id = self
-            .emit_pre_lease_failure_event(tx, &failed, true, &reason, CLASS, now)
-            .await?
-            .ok_or_else(|| {
-                VoomError::Internal(format!(
-                    "undecodable-ticket failure: ticket {} opened no terminal issue",
-                    failed.id
-                ))
-            })?;
         Ok(UndecodableTicketOutcome::Failed {
             ticket: failed,
             issue_id,

@@ -1513,7 +1513,7 @@ async fn fail_lease_retriable_emits_lease_released_and_ticket_failed_retriable()
     cp.fail_lease(
         lease.id,
         "transient".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         T0 + TDuration::seconds(5),
     )
     .await
@@ -1545,7 +1545,7 @@ async fn fail_lease_terminal_emits_lease_released_and_ticket_failed_terminal() {
     cp.fail_lease(
         lease.id,
         "fatal".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         T0 + TDuration::seconds(5),
     )
     .await
@@ -1579,7 +1579,7 @@ async fn fail_lease_retriable_reserves_writer_before_reading_held_state() {
         .fail_lease(
             lease.id,
             "contended retriable failure".to_owned(),
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + TDuration::seconds(1),
         )
         .await
@@ -1642,7 +1642,7 @@ async fn fail_lease_terminal_reserves_writer_before_reading_held_state() {
         .fail_lease(
             lease.id,
             "contended terminal failure".to_owned(),
-            FailureClass::WorkerTimeout,
+            FailureClass::WorkerCrash,
             T0 + TDuration::seconds(1),
         )
         .await
@@ -2294,7 +2294,7 @@ async fn fail_lease_terminal_opens_retriable_exhausted_issue_linked_to_ticket_an
     cp.fail_lease(
         lease.id,
         "fatal".to_owned(),
-        FailureClass::WorkerTimeout,
+        FailureClass::WorkerCrash,
         T0 + TDuration::seconds(5),
     )
     .await

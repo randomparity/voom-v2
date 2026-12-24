@@ -135,12 +135,6 @@ pub struct WorkflowPhaseScope<'a> {
     pub file_workflow_pattern: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreLeaseFailureTransition {
-    Terminal,
-    RetryAt(OffsetDateTime),
-}
-
 #[derive(Debug, Clone)]
 pub struct SqliteTicketRepo {
     pool: SqlitePool,
@@ -1072,30 +1066,23 @@ impl SqliteTicketRepo {
         }
     }
 
-    /// Transition a ready ticket after failure before any lease exists.
+    /// Fail a ready ticket before any lease exists.
     ///
     /// # Errors
     ///
     /// Returns [`VoomError::Conflict`] when the ready-state, prior-attempt, or
     /// eligibility predicate no longer holds, and [`VoomError::Database`] or
     /// [`VoomError::Internal`] when the mutation cannot be completed or decoded.
-    pub async fn transition_ready_before_lease_failure_in_tx(
+    pub async fn fail_ready_before_lease_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         ticket_id: TicketId,
         previous_attempt: u32,
         next_attempt: u32,
-        transition: PreLeaseFailureTransition,
         now: OffsetDateTime,
     ) -> Result<Ticket, VoomError> {
         let now_instant = now;
         let now = iso8601(now)?;
-        let (state, next_eligible_at) = match transition {
-            PreLeaseFailureTransition::Terminal => (TicketState::Failed.as_str(), None),
-            PreLeaseFailureTransition::RetryAt(at) => {
-                (TicketState::Ready.as_str(), Some(iso8601(at)?))
-            }
-        };
         let current = self.get_in_tx(tx, ticket_id).await?.ok_or_else(|| {
             VoomError::Conflict(format!(
                 "pre-lease failure rejected: ticket {ticket_id} changed concurrently"
@@ -1110,15 +1097,13 @@ impl SqliteTicketRepo {
             )));
         }
         let row = sqlx::query(&format!(
-            "UPDATE tickets SET state = ?, state_changed_at = ?, attempt = ?, \
-             next_eligible_at = COALESCE(?, next_eligible_at), epoch = epoch + 1 \
+            "UPDATE tickets SET state = 'failed', state_changed_at = ?, attempt = ?, \
+             epoch = epoch + 1 \
              WHERE id = ? AND state = 'ready' AND attempt = ? \
              RETURNING {TICKET_RETURNING_COLS}"
         ))
-        .bind(state)
         .bind(&now)
         .bind(i64::from(next_attempt))
-        .bind(next_eligible_at)
         .bind(i64_from_u64(
             ticket_id.0,
             concat!(module_path!(), ": ", stringify!(ticket_id.0)),

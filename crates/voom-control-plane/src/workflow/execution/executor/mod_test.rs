@@ -1371,12 +1371,21 @@ async fn progress_timeout_fails_terminally() {
 }
 
 #[tokio::test]
-async fn retriable_dispatch_failure_retries_before_terminal_failure() {
-    let fixture = ExecutorFixture::single_worker_with_behavior(FakeBehavior::Crash).await;
-    let mut options = WorkflowExecutorOptions::for_tests();
-    options.queue.max_attempts = 2;
+async fn a_step_that_crashes_once_succeeds() {
+    let fixture = ExecutorFixture::single_worker_with_behavior(FakeBehavior::CrashOnce).await;
 
-    let err = fixture.run_with_options(options).await.unwrap_err();
+    let summary = fixture.run().await.unwrap();
+
+    assert_eq!(summary.dispatch_count, 2);
+    assert_eq!(summary.retry_count, 1);
+    assert_eq!(summary.failure_count, 0);
+}
+
+#[tokio::test]
+async fn crash_is_retried_once_before_terminal_failure() {
+    let fixture = ExecutorFixture::single_worker_with_behavior(FakeBehavior::Crash).await;
+
+    let err = fixture.run().await.unwrap_err();
 
     assert_eq!(err.source.error_code(), ErrorCode::WorkerCrash);
     assert_eq!(err.summary.dispatch_count, 2);
@@ -1385,16 +1394,14 @@ async fn retriable_dispatch_failure_retries_before_terminal_failure() {
 }
 
 #[tokio::test]
-async fn retriable_pre_lease_failure_retries_before_terminal_failure() {
+async fn failure_without_a_worker_is_final_while_attempts_remain() {
     let fixture = ExecutorFixture::without_workers(1).await;
-    let mut options = WorkflowExecutorOptions::for_tests();
-    options.queue.max_attempts = 2;
 
-    let err = fixture.run_with_options(options).await.unwrap_err();
+    let err = fixture.run().await.unwrap_err();
 
     assert_eq!(err.source.error_code(), ErrorCode::NoEligibleWorker);
     assert_eq!(err.summary.dispatch_count, 0);
-    assert_eq!(err.summary.retry_count, 1);
+    assert_eq!(err.summary.retry_count, 0);
     assert_eq!(err.summary.failure_count, 1);
     assert_eq!(fixture.lease_count().await, 0);
 }
@@ -1443,16 +1450,6 @@ async fn heartbeat_watchdog_is_not_starved_by_progress_frames() {
     assert_eq!(err.source.error_code(), ErrorCode::WorkerTimeout);
     let failed_class = fixture.first_ticket_failed_class().await;
     assert_eq!(failed_class, "worker_timeout");
-}
-
-#[tokio::test]
-async fn worker_crash_fails_terminally() {
-    let fixture = ExecutorFixture::single_worker_with_behavior(FakeBehavior::Crash).await;
-    let err = fixture.run().await.unwrap_err();
-
-    assert_eq!(err.source.error_code(), ErrorCode::WorkerCrash);
-    assert_eq!(err.summary.dispatch_count, 1);
-    assert_eq!(err.summary.failure_count, 1);
 }
 
 #[tokio::test]
@@ -1813,7 +1810,7 @@ async fn dispatch_setup_error_fails_acquired_lease() {
     let err = fixture.run().await.unwrap_err();
 
     assert_eq!(err.source.error_code(), ErrorCode::WorkerCrash);
-    assert_eq!(err.summary.dispatch_count, 1);
+    assert_eq!(err.summary.dispatch_count, 2);
     assert_eq!(err.summary.failure_count, 1);
     assert_eq!(fixture.held_lease_count().await, 0);
 }
@@ -2484,7 +2481,7 @@ async fn continued_invocation_dispatches_every_independent_branch_and_leaves_job
         .await
         .unwrap_err();
 
-    assert_eq!(error.summary.dispatch_count, 3);
+    assert_eq!(error.summary.dispatch_count, 6, "each crash is tried twice");
     assert!(!error.job_failed);
     assert_eq!(
         error.disposition,
@@ -2535,7 +2532,7 @@ async fn continued_invocation_returns_isolated_error_with_blocked_descendant() {
 
     assert_eq!(error.source.error_code(), ErrorCode::WorkerCrash);
     assert!(!error.job_failed);
-    assert_eq!(error.summary.dispatch_count, 2);
+    assert_eq!(error.summary.dispatch_count, 3, "the crash is tried twice");
     assert_eq!(fixture.job_state(job_id).await, "open");
 }
 
@@ -2582,8 +2579,8 @@ async fn later_invocation_ignores_a_continued_prior_failure() {
     assert_eq!(summary.failure_count, 1);
     assert_eq!(summary.ticket_count, 2);
     assert_eq!(
-        summary.dispatch_count, 2,
-        "dispatches are counted for the job, like tickets"
+        summary.dispatch_count, 3,
+        "dispatches are counted for the job, like tickets, and the crash is tried twice"
     );
     assert_eq!(fixture.job_state(job_id).await, "open");
 }
@@ -4155,6 +4152,7 @@ enum FakeBehavior {
     Hang,
     ProgressFlood,
     Crash,
+    CrashOnce,
     DispatchError,
 }
 
@@ -4178,13 +4176,17 @@ impl ClientHandle for FakeClient {
         request: OperationRequest,
     ) -> Result<DispatchStream, ProtocolError> {
         assert_eq!(_creds.worker_id, self.worker_id);
-        self.dispatches.fetch_add(1, Ordering::SeqCst);
+        let earlier = self.dispatches.fetch_add(1, Ordering::SeqCst);
         if matches!(self.behavior, FakeBehavior::DispatchError) {
             return Err(ProtocolError::InternalServerError);
         }
         self.enter_active();
         let (reader, writer) = tokio::io::duplex(16 * 1024);
-        let behavior = self.behavior;
+        let behavior = match self.behavior {
+            FakeBehavior::CrashOnce if earlier == 0 => FakeBehavior::Crash,
+            FakeBehavior::CrashOnce => FakeBehavior::Success,
+            behavior => behavior,
+        };
         let lease_id = request.lease_id;
         let active = self.active.clone();
         tokio::spawn(async move {
@@ -4230,7 +4232,10 @@ async fn write_behavior(
             }
             std::future::pending::<()>().await;
         }
-        FakeBehavior::Crash | FakeBehavior::ConnectionLost | FakeBehavior::DispatchError => {}
+        FakeBehavior::Crash
+        | FakeBehavior::CrashOnce
+        | FakeBehavior::ConnectionLost
+        | FakeBehavior::DispatchError => {}
     }
 }
 

@@ -114,6 +114,15 @@ can resume them. Capacity saturation uses the shorter one-minute capacity wait.
 If the 15-minute device-recovery window expires, the job fails with the hardware
 token in the error while unrelated in-flight work is drained.
 
+A step is tried once more in the same run when its worker or its media tool crashed
+(`worker_crash`), or when its node went away and its lease expired. Any other failure is final at
+once, and so is a second crash. To try such a file again, resume the job. The second attempt starts
+the step again from the beginning; `voom file explain` shows both attempts.
+
+A crash is final when the finished output was already being published, and for an audio extraction or
+an added audio track. Such an audio step is refused in a later run too, because VOOM cannot tell
+whether its first encoder still writes.
+
 These windows apply to workers the control plane dispatches to itself. Work that runs
 through a storage owner's node agent waits for that agent with no time limit. If its GPU
 has been removed for good, cancel the job. A transcode that no worker declared by the
@@ -846,8 +855,10 @@ read-only while the run is in flight — reads never block the running writer.
   The same `progress` object is in the `execute` command's own output.
 
   `summary.dispatch_count` is how many times work was handed to a worker, on any node.
-  Each retry counts again, and so does an audio extraction or synthesis that reuses an
+  A second attempt after a crash counts again, and so does an audio extraction or synthesis that reuses an
   earlier result. `summary.per_operation` has the same count for each operation.
+  Its `failure_count` counts failed attempts, so a step that succeeds at its second attempt
+  adds one there and none to `summary.failure_count`.
 
   This is a **recorded-run breakdown, not a live ticker**: the workflow summary
   and per-file-phase rows are written once, when the run finalizes (or when a

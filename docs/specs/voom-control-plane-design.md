@@ -1821,7 +1821,8 @@ Each error category maps to one of three retry classes. The mapping is
 normative: it is the source the `FailureClass` enum compiles against,
 the input the retry-policy decision uses, and the basis on which a
 terminal-failure transition is surfaced as an `Issue` (see Issue
-Model). `retriable` re-queues with backoff up to `max_attempts`;
+Model). `retriable` says that a new attempt can help; only `worker_crash`
+is re-queued automatically, with backoff up to `max_attempts` (ADR 0172);
 `non_retriable` transitions the ticket to `failed` immediately and is
 not unblocked by re-attempting the same input; `operator_required`
 also transitions to `failed`, but the diagnostic names a concrete

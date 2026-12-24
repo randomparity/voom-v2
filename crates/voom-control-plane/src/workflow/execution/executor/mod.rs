@@ -745,10 +745,6 @@ impl WorkflowExecutor {
                         batch_made_progress = true;
                         outcome.recovered_accelerators.extend(hardware_tokens);
                     }
-                    Ok(SpawnOutcome::PreLeaseRetriable) => {
-                        outcome.made_progress = true;
-                        batch_made_progress = true;
-                    }
                     Ok(SpawnOutcome::CapacityDeferred) => {
                         outcome.capacity_deferred = true;
                     }
