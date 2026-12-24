@@ -1089,6 +1089,50 @@ impl SqliteAudioSynthesisOperationRepo {
         )
     }
 
+    /// Move a planned operation past generation `generation`, whose encoder was started by a
+    /// lease that has ended, and return the generation a new encoder may use (ADR 0173).
+    ///
+    /// Clearing the claim is what keeps the old encoder out: its completion finds no operation.
+    /// Returns `None`, and changes nothing, when that lease is still held or the operation is no
+    /// longer planned.
+    pub async fn supersede_ended_attempt_in_tx(
+        tx: &mut StoreTx<'_>,
+        operation_id: AudioSynthesisOperationId,
+        generation: u32,
+    ) -> Result<Option<u32>, VoomError> {
+        let id = i64_from_u64(operation_id.0, "superseded audio synthesis operation")?;
+        let advanced = sqlx::query(
+            "UPDATE audio_synthesis_operations \
+             SET dispatch_generation = dispatch_generation + 1, claim_lease_id = NULL, \
+                 claim_token = NULL, claim_expires_at = NULL \
+             WHERE id = ? AND state = 'planned' AND dispatch_generation = ? \
+             AND NOT EXISTS (SELECT 1 FROM leases \
+                 WHERE leases.id = claim_lease_id AND leases.state = 'held')",
+        )
+        .bind(id)
+        .bind(i64::from(generation))
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| {
+            VoomError::database_context("supersede audio synthesis generation", error)
+        })?;
+        if advanced.rows_affected() == 0 {
+            return Ok(None);
+        }
+        sqlx::query(
+            "UPDATE audio_synthesis_dispatch_attempts SET status = 'quarantined' \
+             WHERE operation_id = ? AND generation = ? AND status = 'active'",
+        )
+        .bind(id)
+        .bind(i64::from(generation))
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| {
+            VoomError::database_context("quarantine audio synthesis attempt", error)
+        })?;
+        Ok(Some(generation + 1))
+    }
+
     pub async fn quarantine_and_advance_generation(
         &self,
         claim: &NewAudioSynthesisClaim,

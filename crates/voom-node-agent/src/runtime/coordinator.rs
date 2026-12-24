@@ -275,7 +275,6 @@ pub(super) async fn restart_after_child_exit(
     };
     readiness.map_err(|error| CoordinatorExit::Fatal(RuntimeFatal::ControlPlane(error)))?;
     publish_child_endpoint(context, &restarted);
-    cancel_tx.send_replace(LeaseCancellation::Running);
     Ok(restarted)
 }
 

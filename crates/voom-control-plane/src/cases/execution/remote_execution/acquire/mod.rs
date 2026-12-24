@@ -117,7 +117,7 @@ impl ControlPlane {
 
         // Every reuse releases a distinct existing ticket. No ticket is
         // created here, so this loop is bounded by the finite persisted queue.
-        let mut reused = std::collections::BTreeSet::new();
+        let mut settled = std::collections::BTreeSet::new();
         let outcome = loop {
             let prepared = match self
                 .remote_acquire_preflight_in_tx(&mut tx, &input, now)
@@ -178,9 +178,9 @@ impl ControlPlane {
                         )
                         .await?;
                     let Some(outcome) = next else {
-                        if !reused.insert(ticket_id) {
+                        if !settled.insert(ticket_id) {
                             return Err(VoomError::database(
-                                "audio reuse did not retire its selected ticket".to_owned(),
+                                "audio admission did not retire its selected ticket".to_owned(),
                             ));
                         }
                         continue;
@@ -674,6 +674,17 @@ impl ControlPlane {
                 crate::artifact::publication::AudioAdmission::Dispatch(payload) => payload,
                 crate::artifact::publication::AudioAdmission::Committed(result) => {
                     self.release_lease_in_tx(tx, lease.id, result, now).await?;
+                    return Ok(None);
+                }
+                crate::artifact::publication::AudioAdmission::Refused(reason) => {
+                    self.fail_lease_in_tx(
+                        tx,
+                        lease.id,
+                        reason,
+                        voom_core::FailureClass::CommitFailure,
+                        now,
+                    )
+                    .await?;
                     return Ok(None);
                 }
             };

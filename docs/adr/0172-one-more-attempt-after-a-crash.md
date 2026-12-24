@@ -52,3 +52,13 @@ There is no setting for the number of attempts.
   same step points to the file or the setup.
 - **Repeat a step for which no worker can be chosen.** judgment: a full worker and a missing GPU
   already have waits of their own, and what is left is a worker that does not exist.
+
+## Later decision: audio steps start over too
+
+[ADR 0173](0173-a-failed-audio-step-starts-over.md) replaces the second case of point 4. A crash of
+an audio extraction or an added audio track is tried once more, unless its output is already being
+published.
+
+The review of this change also settled two cases. When the job is already closed, a crash is final,
+because nothing would run the second attempt. When the node of the step never comes back, the step
+waits for it until the job is cancelled, like every other step of that node.

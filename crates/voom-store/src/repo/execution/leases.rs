@@ -1551,20 +1551,25 @@ async fn process_expired_lease(
 /// Whether a new attempt of this ticket can start from the beginning (ADR 0172).
 ///
 /// It cannot once an output of the ticket has a commit, because the owner may still apply it. A
-/// verification without a commit is the work of a verify step, which publishes nothing. Nor can it when the ticket started an audio extraction or synthesis:
-/// their ledger admits no second encoder until the first is reconciled (ADR 0042, ADR 0043).
+/// verification without a commit is the work of a verify step, which publishes nothing. The
+/// verification of an audio output does not name its ticket, so the state of the audio operation
+/// shows this instead (ADR 0173). Nor can it when its job is closed: nothing would run it.
 async fn step_can_start_again_in_tx(
     tx: &mut StoreTx<'_>,
     ticket_id: i64,
 ) -> Result<bool, VoomError> {
     sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM artifact_verifications verification \
+        "SELECT NOT EXISTS (SELECT 1 FROM tickets ticket JOIN jobs job ON job.id = ticket.job_id \
+             WHERE ticket.id = ?1 AND job.state != 'open') \
+         AND NOT EXISTS (SELECT 1 FROM artifact_verifications verification \
              JOIN artifact_commit_records record ON record.verification_id = verification.id \
              WHERE verification.workflow_ticket_id = ?1) \
          AND NOT EXISTS (SELECT 1 FROM audio_extract_operations operation \
-             JOIN leases lease ON lease.id = operation.claim_lease_id WHERE lease.ticket_id = ?1) \
+             JOIN leases lease ON lease.id = operation.claim_lease_id \
+             WHERE lease.ticket_id = ?1 AND operation.state != 'planned') \
          AND NOT EXISTS (SELECT 1 FROM audio_synthesis_operations operation \
-             JOIN leases lease ON lease.id = operation.claim_lease_id WHERE lease.ticket_id = ?1)",
+             JOIN leases lease ON lease.id = operation.claim_lease_id \
+             WHERE lease.ticket_id = ?1 AND operation.state != 'planned')",
     )
     .bind(ticket_id)
     .fetch_one(tx.raw_conn())

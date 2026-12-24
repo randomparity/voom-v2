@@ -272,3 +272,9 @@ ADR 0019 accepts the small window in which a blocking use lease can appear
 after the prepare-time gate check and before additive filesystem promotion.
 This change rechecks the same gate on recovery and does not broaden that
 accepted window.
+
+## Later decision: a new attempt needs no quiescence proof
+
+[ADR 0173](0173-a-failed-audio-step-starts-over.md) replaces the rule that an unproven attempt
+blocks a new generation. The next step starts a new generation as soon as the lease of the old
+attempt has ended. All other rules of this record stay.
