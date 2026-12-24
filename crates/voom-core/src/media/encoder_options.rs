@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::encoder_tuning::{AdaptiveQuantization, EncoderTuning};
+use crate::encoder_tuning::EncoderTuning;
 
 /// Option names and values, sorted by name. Absent options leave the choice to the encoder.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,24 +108,19 @@ const fn dependent(
     }
 }
 
-// Real encodes with both ends of every range below had no complaint from the encoder, and at least one
-// of them changed the video. An option is added only after the same test (ADR 0171).
+// An option is added only after the measurements that ADR 0171 describes. An option that another
+// option or setting can switch off in silence stays out, unless a rule below refuses that case.
 
 const LIBX265: &[EncoderOption] = &[
     dependent("amp", Values::Flag, "rect", &["1"]),
-    option("aq-motion", Values::Flag),
     option("b-adapt", Values::Whole(0, 2)),
-    option("b-intra", Values::Flag),
-    option("b-pyramid", Values::Flag),
     option("cbqpoffs", Values::Whole(-12, 12)),
     option("crqpoffs", Values::Whole(-12, 12)),
     option("ctu", Values::OneOf(&["32", "64"])),
     option("cutree", Values::Flag),
     option("deblock", Values::Pair(-6, 6)),
     option("early-skip", Values::Flag),
-    option("fast-intra", Values::Flag),
     dependent("limit-modes", Values::Flag, "rect", &["1"]),
-    option("limit-refs", Values::Whole(0, 3)),
     option("max-merge", Values::Whole(1, 5)),
     option(
         "me",
@@ -134,7 +129,6 @@ const LIBX265: &[EncoderOption] = &[
     option("merange", Values::Whole(0, 256)),
     option("nr-inter", Values::Whole(0, 2000)),
     option("nr-intra", Values::Whole(0, 2000)),
-    option("pbratio", Values::Decimal(1.0, 2.0)),
     option("psy-rd", Values::Decimal(0.0, 5.0)),
     dependent(
         "psy-rdoq",
@@ -142,10 +136,8 @@ const LIBX265: &[EncoderOption] = &[
         "rdoq-level",
         &["1", "2"],
     ),
-    option("qcomp", Values::Decimal(0.5, 1.0)),
-    option("qg-size", Values::OneOf(&["8", "16", "32", "64"])),
-    option("rc-grain", Values::Flag),
-    option("rd", Values::Whole(1, 6)),
+    option("qcomp", Values::Decimal(0.5, 0.9)),
+    option("rd", Values::Whole(2, 6)),
     option("rdoq-level", Values::Whole(0, 2)),
     option("rect", Values::Flag),
     option("ref", Values::Whole(1, 6)),
@@ -158,31 +150,24 @@ const LIBX265: &[EncoderOption] = &[
     option("tskip", Values::Flag),
     option("tu-inter-depth", Values::Whole(1, 4)),
     option("tu-intra-depth", Values::Whole(1, 4)),
-    option("weightb", Values::Flag),
     option("weightp", Values::Flag),
 ];
 
 const LIBSVTAV1: &[EncoderOption] = &[
-    option("enable-cdef", Values::Flag),
     option("enable-dlf", Values::Flag),
-    option("enable-overlays", Values::Flag),
     option("enable-qm", Values::Flag),
-    option("enable-restoration", Values::Flag),
     option("enable-tf", Values::Whole(0, 2)),
     option("enable-variance-boost", Values::Flag),
-    option("fast-decode", Values::Whole(0, 2)),
     option("film-grain", Values::Whole(0, 50)),
     dependent("film-grain-denoise", Values::Flag, "film-grain", &[]),
     option("hierarchical-levels", Values::Whole(2, 5)),
     option("luminance-qp-bias", Values::Whole(0, 100)),
     dependent("qm-max", Values::Whole(0, 15), "enable-qm", &["1"]),
-    dependent("qm-min", Values::Whole(0, 15), "enable-qm", &["1"]),
+    dependent("qm-min", Values::Whole(0, 14), "enable-qm", &["1"]),
     option("scm", Values::Whole(0, 2)),
     option("sharpness", Values::Whole(-7, 7)),
-    option("startup-mg-size", Values::OneOf(&["0", "2", "3", "4"])),
-    option("tf-strength", Values::Whole(0, 4)),
     option("tile-columns", Values::Whole(0, 4)),
-    option("tile-rows", Values::Whole(0, 5)),
+    option("tile-rows", Values::Whole(0, 3)),
     dependent(
         "variance-boost-strength",
         Values::Whole(1, 4),
@@ -200,15 +185,13 @@ const LIBSVTAV1: &[EncoderOption] = &[
 const LIBAOM_AV1: &[EncoderOption] = &[
     option("aq-mode", Values::Whole(0, 3)),
     option("arnr-maxframes", Values::Whole(0, 15)),
-    option("arnr-strength", Values::Whole(0, 6)),
-    option("deltaq-mode", Values::Flag),
     option("denoise-noise-level", Values::Whole(0, 50)),
     option("enable-cdef", Values::Flag),
     option("enable-chroma-deltaq", Values::Flag),
     option("enable-keyframe-filtering", Values::Whole(0, 2)),
     option("enable-qm", Values::Flag),
     dependent("qm-max", Values::Whole(0, 15), "enable-qm", &["1"]),
-    dependent("qm-min", Values::Whole(0, 15), "enable-qm", &["1"]),
+    dependent("qm-min", Values::Whole(0, 14), "enable-qm", &["1"]),
     option("quant-b-adapt", Values::Flag),
     option("sharpness", Values::Whole(0, 7)),
     option("tile-columns", Values::Whole(0, 4)),
@@ -342,7 +325,26 @@ impl EncoderOptions {
             }
             self.validate_needs(option)?;
         }
+        self.validate_matrix_levels(encoder)?;
         self.validate_effect(encoder, context)
+    }
+
+    /// SVT-AV1 stops on a lowest level above the highest one, and libaom accepts it in silence.
+    fn validate_matrix_levels(&self, encoder: &str) -> Result<(), String> {
+        let (least, most) = match encoder {
+            "libsvtav1" => (8, 15),
+            "libaom-av1" => (5, 9),
+            _ => return Ok(()),
+        };
+        let level = |name, default| self.get(name).and_then(whole).unwrap_or(default);
+        let (chosen_least, chosen_most) = (level("qm-min", least), level("qm-max", most));
+        if chosen_least <= chosen_most {
+            return Ok(());
+        }
+        Err(format!(
+            "encoder option `qm-min` ({chosen_least}) is above `qm-max` ({chosen_most}); \
+             `{encoder}` uses {least} and {most} unless they are set"
+        ))
     }
 
     /// Refuses options that change nothing with the other settings of the profile. The encoders
@@ -359,39 +361,11 @@ impl EncoderOptions {
         } = context;
         let (names, reason): (&[&str], &str) = match encoder {
             "libx265" if tune == Some("zerolatency") => (
-                &[
-                    "aq-motion",
-                    "b-adapt",
-                    "b-intra",
-                    "b-pyramid",
-                    "cutree",
-                    "pbratio",
-                    "scenecut",
-                ],
+                &["b-adapt", "cutree", "scenecut"],
                 "with tune `zerolatency`",
             ),
-            "libx265" if tuning.b_frames == Some(0) => (
-                &["b-adapt", "b-intra", "b-pyramid", "pbratio", "scenecut"],
-                "with b_frames `0`",
-            ),
-            "libx265"
-                if tune == Some("grain")
-                    && self.get("cutree") != Some("1")
-                    && !tuning
-                        .adaptive_quantization
-                        .is_some_and(AdaptiveQuantization::is_spatial) =>
-            {
-                (
-                    &["qg-size"],
-                    "with tune `grain`, unless adaptive_quantization is `spatial` or `cutree` is `1`",
-                )
-            }
-            "libsvtav1"
-                if preset
-                    .and_then(|preset| preset.parse::<u8>().ok())
-                    .is_some_and(|preset| preset >= 9) =>
-            {
-                (&["fast-decode"], "with a preset above `8`")
+            "libx265" if tuning.b_frames == Some(0) => {
+                (&["b-adapt", "scenecut"], "with b_frames `0`")
             }
             "hevc_nvenc" if tuning.b_frames == Some(0) => (&["b_ref_mode"], "with b_frames `0`"),
             "hevc_nvenc"

@@ -87,7 +87,7 @@ fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
     // tune and level go via -svtav1-params for libsvtav1
     let mut svt_params: Vec<String> = Vec::new();
     if let Some(tune) = &profile.tune {
-        svt_params.push(format!("tune={tune}"));
+        svt_params.push(format!("tune={}", svtav1_tune(tune)?));
     }
     if let Some(level) = &profile.codec_level {
         // SVT-AV1 takes 5.1 as 51 and ignores the dotted form.
@@ -101,6 +101,17 @@ fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
     append_rate_and_frame_args(&mut args, &profile.tuning);
     append_pixel_format_arg(&mut args, profile);
     Ok(args)
+}
+
+/// SVT-AV1 takes a number and ignores the name.
+fn svtav1_tune(tune: &str) -> Result<u8, FfmpegError> {
+    match tune {
+        "vq" => Ok(0),
+        "psnr" => Ok(1),
+        other => Err(FfmpegError::RequestRejected(format!(
+            "unknown tune `{other}` for `libsvtav1`"
+        ))),
+    }
 }
 
 /// `codec_level` is not passed: libaom-av1 ignores it in every form, so the output check applies

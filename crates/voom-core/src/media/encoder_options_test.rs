@@ -115,7 +115,7 @@ fn every_refusal_says_what_to_do_instead() {
         ("libsvtav1", "fgs-table", "reads or writes files"),
         ("libaom-av1", "film-grain-table", "reads or writes files"),
         ("libx265", "psy-rd:csv", "has no encoder option"),
-        ("libx265", "PSY-RD", "it has `amp`, `aq-motion`"),
+        ("libx265", "PSY-RD", "it has `amp`, `b-adapt`"),
         ("hevc_nvenc", "psy-rd", "it has `b_ref_mode`"),
         (
             "hevc_vaapi",
@@ -195,10 +195,6 @@ fn an_option_that_changes_nothing_with_the_other_settings_is_refused() {
         b_frames: Some(count),
         ..none
     };
-    let spatial = EncoderTuning {
-        adaptive_quantization: Some(crate::AdaptiveQuantization::Spatial),
-        ..none
-    };
     for (encoder, option, idle, useful) in [
         (
             "libx265",
@@ -214,15 +210,9 @@ fn an_option_that_changes_nothing_with_the_other_settings_is_refused() {
         ),
         (
             "libx265",
-            ("qg-size", "8"),
-            context("medium", Some("grain"), none),
-            context("medium", Some("grain"), spatial),
-        ),
-        (
-            "libsvtav1",
-            ("fast-decode", "1"),
-            context("10", None, none),
-            context("8", None, none),
+            ("cutree", "0"),
+            context("medium", Some("zerolatency"), none),
+            context("medium", None, b_frames(0)),
         ),
         (
             "hevc_nvenc",
@@ -254,11 +244,27 @@ fn an_option_that_changes_nothing_with_the_other_settings_is_refused() {
             "{encoder} {option:?}"
         );
     }
-    let grain = context("medium", Some("grain"), none);
-    assert_eq!(
-        check("libx265", grain, &[("qg-size", "8"), ("cutree", "1")]),
-        Ok(())
-    );
+}
+
+#[test]
+fn matrix_levels_are_compared_with_the_defaults_of_the_encoder() {
+    let on = ("enable-qm", "1");
+    for (encoder, levels, valid) in [
+        ("libsvtav1", &[("qm-max", "7")][..], false),
+        ("libsvtav1", &[("qm-max", "8")], true),
+        ("libsvtav1", &[("qm-min", "2"), ("qm-max", "7")], true),
+        ("libsvtav1", &[("qm-min", "12"), ("qm-max", "3")], false),
+        ("libaom-av1", &[("qm-min", "10")], false),
+        ("libaom-av1", &[("qm-min", "9")], true),
+        ("libaom-av1", &[("qm-max", "4")], false),
+        ("libaom-av1", &[("qm-min", "10"), ("qm-max", "12")], true),
+    ] {
+        let options: Vec<_> = std::iter::once(on).chain(levels.iter().copied()).collect();
+        let result = check_plain(encoder, &options);
+        assert_eq!(result.is_ok(), valid, "{encoder} {levels:?}: {result:?}");
+    }
+    // Level 15 for both would switch the matrices off.
+    assert!(check_plain("libsvtav1", &[on, ("qm-min", "15")]).is_err());
 }
 
 #[test]

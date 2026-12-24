@@ -570,19 +570,19 @@ For a stored profile, repeat `--encoder-option psy-rd=1.5` in `voom profile crea
 
 | Encoder | On or off, `1` or `0` | Other values |
 |---|---|---|
-| `libx265` | `amp`¹, `aq-motion`, `b-intra`, `b-pyramid`, `cutree`, `early-skip`, `fast-intra`, `limit-modes`¹, `rc-grain`, `rect`, `sao`, `ssim-rd`, `strong-intra-smoothing`, `tskip`, `weightb`, `weightp` | `b-adapt` 0–2, `cbqpoffs` and `crqpoffs` −12–12, `ctu` 32 or 64, `deblock` two numbers from −6 to 6, `limit-refs` 0–3, `max-merge` 1–5, `me` `dia` `hex` `umh` `star` `sea` `full`, `merange` 0–256, `nr-inter` and `nr-intra` 0–2000, `pbratio` 1.0–2.0, `psy-rd` 0–5.0, `psy-rdoq`² 0–50, `qcomp` 0.5–1.0, `qg-size` 8 16 32 64, `rd` 1–6, `rdoq-level` 0–2, `ref` 1–6, `rskip` 0–2, `scenecut` 0–100, `subme` 0–7, `tu-inter-depth` and `tu-intra-depth` 1–4 |
-| `libsvtav1` | `enable-cdef`, `enable-dlf`, `enable-overlays`, `enable-qm`, `enable-restoration`, `enable-variance-boost`, `film-grain-denoise`³ | `enable-tf` 0–2, `fast-decode` 0–2, `film-grain` 0–50, `hierarchical-levels` 2–5, `luminance-qp-bias` 0–100, `qm-min` and `qm-max`⁴ 0–15, `scm` 0–2, `sharpness` −7–7, `startup-mg-size` 0 2 3 4, `tf-strength` 0–4, `tile-columns` 0–4, `tile-rows` 0–5, `variance-boost-strength`⁵ 1–4, `variance-octile`⁵ 1–8 |
-| `libaom-av1` | `deltaq-mode`, `enable-cdef`, `enable-chroma-deltaq`, `enable-qm`, `quant-b-adapt` | `aq-mode` 0–3, `arnr-maxframes` 0–15, `arnr-strength` 0–6, `denoise-noise-level` 0–50, `enable-keyframe-filtering` 0–2, `qm-min` and `qm-max`⁴ 0–15, `sharpness` 0–7, `tile-columns` and `tile-rows` 0–4 |
+| `libx265` | `amp`¹, `cutree`, `early-skip`, `limit-modes`¹, `rect`, `sao`, `ssim-rd`, `strong-intra-smoothing`, `tskip`, `weightp` | `b-adapt` 0–2, `cbqpoffs` and `crqpoffs` −12–12, `ctu` 32 or 64, `deblock` two numbers from −6 to 6, `max-merge` 1–5, `me` `dia` `hex` `umh` `star` `sea` `full`, `merange` 0–256, `nr-inter` and `nr-intra` 0–2000, `psy-rd` 0–5.0, `psy-rdoq`² 0–50, `qcomp` 0.5–0.9, `rd` 2–6, `rdoq-level` 0–2, `ref` 1–6, `rskip` 0–2, `scenecut` 0–100, `subme` 0–7, `tu-inter-depth` and `tu-intra-depth` 1–4 |
+| `libsvtav1` | `enable-dlf`, `enable-qm`, `enable-variance-boost`, `film-grain-denoise`³ | `enable-tf` 0–2, `film-grain` 0–50, `hierarchical-levels` 2–5, `luminance-qp-bias` 0–100, `qm-min`⁴ 0–14 and `qm-max`⁴ 0–15, `scm` 0–2, `sharpness` −7–7, `tile-columns` 0–4, `tile-rows` 0–3, `variance-boost-strength`⁵ 1–4, `variance-octile`⁵ 1–8 |
+| `libaom-av1` | `enable-cdef`, `enable-chroma-deltaq`, `enable-qm`, `quant-b-adapt` | `aq-mode` 0–3, `arnr-maxframes` 0–15, `denoise-noise-level` 0–50, `enable-keyframe-filtering` 0–2, `qm-min`⁴ 0–14 and `qm-max`⁴ 0–15, `sharpness` 0–7, `tile-columns` and `tile-rows` 0–4 |
 | `hevc_nvenc` | `unidir_b` | `b_ref_mode` `disabled` `each` `middle`, `dpb_size` 1–16, `multipass` `disabled` `qres` `fullres`, `refs` 1–4 |
 
-Needs also: ¹ `rect` 1; ² `rdoq-level` 1 or 2; ³ `film-grain` above 0; ⁴ `enable-qm` 1;
+Needs also: ¹ `rect` 1; ² `rdoq-level` 1 or 2; ³ `film-grain` above 0; ⁴ `enable-qm` 1, and `qm-min`
+not above `qm-max` (unless set they are 8 and 15 in `libsvtav1`, 5 and 9 in `libaom-av1`);
 ⁵ `enable-variance-boost` 1.
 
 - Anything else is refused when the policy is uploaded, with the reason. That includes options that
   read or write files, and options that a setting above already controls.
 - An option that does nothing with the other settings is refused too, such as `b-adapt` with
-  `b_frames: 0`, `fast-decode` with an SVT-AV1 preset above 8, or `qg-size` with tune `grain` and no
-  adaptive quantization.
+  `b_frames: 0`, `cutree` with tune `zerolatency`, or `b_ref_mode` with the NVENC preset `p1`.
 - Before the first file, each worker encodes ten test frames with the same arguments. `voom file
   explain` shows that run as `settings_check`.
 - When the encoder refuses or ignores an option, in the test or in the real encode, the file fails

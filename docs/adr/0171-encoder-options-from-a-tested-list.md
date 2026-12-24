@@ -21,16 +21,22 @@ line in their log. Others change nothing and write nothing. Some options read or
    ```
 
 2. `voom-core` has a list of options for `libx265`, `libsvtav1`, `libaom-av1` and `hevc_nvenc`, with
-   the values that each takes. An option gets on the list when real encodes at both ends of its range
-   had no complaint from the encoder and at least one of them changed the video. VAAPI and
-   VideoToolbox have no list.
+   the values that each takes. An option gets on the list when, in real encodes:
+   - both ends of its range had no complaint from the encoder;
+   - it changed the decoded picture of at least one of three clips with each preset and tune, with
+     named settings at their limits, and next to every other option on the list.
+
+   An option that fails the second test for a few plain cases stays, and those cases are refused. An
+   option with more such cases is left out. VAAPI and VideoToolbox have no list.
 3. Everything else is refused when the policy is uploaded or the profile is stored:
    - a name that is not on the list. The message names the profile setting that already controls it,
      or says that it reads or writes files, or lists the names on offer;
    - a value outside the tested ones. Numbers have digits, an optional minus sign and an optional
      fraction only. No value can hold `:` or `=`, which separate options in the argument;
    - an option that needs another one, such as `variance-octile` without `enable-variance-boost`;
-   - an option that measurably did nothing with the preset, tune or named settings of the profile.
+   - an option that did nothing in those encodes with the preset, tune or named settings of the
+     profile;
+   - a lowest matrix level above the highest one.
 4. Before a worker first uses a set of encoder arguments that has options, it encodes ten frames of a
    test picture with them. That run is recorded as `settings_check` (ADR 0167). A pass is remembered
    until the worker stops. A failure is not remembered.
@@ -48,9 +54,11 @@ line in their log. Others change nothing and write nothing. Some options read or
 - The worker protocol is version 11. Control plane, node agents and workers are upgraded together,
   after unfinished media work is drained.
 - A new option, a wider range or a newer encoder needs the measurements again. A test encodes with
-  every software option at once, so an encoder that drops one fails the test suite.
-- A problem that only the real file causes is found after its whole encode. Restoration filtering in
-  SVT-AV1, for example, depends on the picture size.
+  every software option at once and fails when the encoder reports that it dropped one. An option
+  that a new encoder drops in silence is found only by the measurements.
+- A problem that only the real file causes is found after its whole encode.
+- `tune` of SVT-AV1 now works. VOOM passed its name, which the encoder ignores, so `vq` gave the same
+  file as `psnr`. It is passed as a number, and `vq` now changes the video.
 - An option can still change nothing in one file: its value may be what the preset chooses anyway, or
   the content may not need it. VOOM does not detect that.
 - libaom and NVENC refuse a wrong option with an error and write no warnings. Where NVENC silently
@@ -65,7 +73,12 @@ line in their log. Others change nothing and write nothing. Some options read or
 - **Fail on every warning.** verified: x265 4.1 warns about its rate control for every profile with a
   `codec_level`, whatever the options.
 - **Check only in the test encode.** judgment: warnings that depend on the picture size would be missed.
-- **NVENC `refs` above 4 and SVT-AV1 `tile-rows` 6.** verified: with FFmpeg 8.1.3 on an RTX A6000 and
-  SVT-AV1 3.1.2 they gave the same video as 4 and 5, and no message.
+- **NVENC `refs` above 4.** verified: with FFmpeg 8.1.3 on an RTX A6000 it gave the same video as 4, and
+  no message.
+- **SVT-AV1 `tile-rows` above 3.** verified: with `tile-columns` 4 SVT-AV1 3.1.2 refuses more than 128
+  tiles.
+- **`qg-size`, `rc-grain`, `b-pyramid`, `tf-strength`, `fast-decode` and others.** verified: other
+  options, tunes or presets switch them off without a message. For example, x265 4.1 gives the same
+  picture for every `qg-size` with preset `ultrafast` and tune `zerolatency`.
 - **`dynamic-rd`, `hme`, `selective-sao`, `ipratio` and others.** verified: they changed nothing in the
   measured encodes, or the encoder turned them off.

@@ -3549,22 +3549,22 @@ async fn software_encoders_use_every_offered_option() {
             "hevc",
             24,
             "medium",
-            "amp=1 aq-motion=1 b-adapt=1 b-intra=1 b-pyramid=1 cbqpoffs=-2 crqpoffs=2 ctu=32 \
-             cutree=1 deblock=-1,-1 early-skip=0 fast-intra=1 limit-modes=1 limit-refs=1 \
-             max-merge=4 me=umh merange=40 nr-inter=10 nr-intra=10 pbratio=1.2 psy-rd=1.5 \
-             psy-rdoq=1.0 qcomp=0.7 qg-size=16 rc-grain=1 rd=4 rdoq-level=2 rect=1 ref=4 rskip=1 \
+            "amp=1 b-adapt=1 cbqpoffs=-2 crqpoffs=2 ctu=32 \
+             cutree=1 deblock=-1,-1 early-skip=0 limit-modes=1 \
+             max-merge=4 me=umh merange=40 nr-inter=10 nr-intra=10 psy-rd=1.5 \
+             psy-rdoq=1.0 qcomp=0.7 rd=4 rdoq-level=2 rect=1 ref=4 rskip=1 \
              sao=0 scenecut=30 ssim-rd=0 strong-intra-smoothing=0 subme=3 tskip=1 \
-             tu-inter-depth=2 tu-intra-depth=2 weightb=1 weightp=1",
+             tu-inter-depth=2 tu-intra-depth=2 weightp=1",
         ),
         (
             "libsvtav1",
             "av1",
             35,
             "8",
-            "enable-cdef=1 enable-dlf=1 enable-overlays=1 enable-qm=1 enable-restoration=1 \
-             enable-tf=1 enable-variance-boost=1 fast-decode=1 film-grain=4 film-grain-denoise=1 \
+            "enable-dlf=1 enable-qm=1 \
+             enable-tf=1 enable-variance-boost=1 film-grain=4 film-grain-denoise=1 \
              hierarchical-levels=4 luminance-qp-bias=10 qm-max=12 qm-min=2 scm=0 sharpness=1 \
-             startup-mg-size=3 tf-strength=1 tile-columns=1 tile-rows=1 variance-boost-strength=2 \
+             tile-columns=1 tile-rows=1 variance-boost-strength=2 \
              variance-octile=5",
         ),
         (
@@ -3572,7 +3572,7 @@ async fn software_encoders_use_every_offered_option() {
             "av1",
             35,
             "8",
-            "aq-mode=1 arnr-maxframes=5 arnr-strength=3 deltaq-mode=1 denoise-noise-level=5 \
+            "aq-mode=1 arnr-maxframes=5 denoise-noise-level=5 \
              enable-cdef=1 enable-chroma-deltaq=1 enable-keyframe-filtering=1 enable-qm=1 \
              qm-max=12 qm-min=2 quant-b-adapt=1 sharpness=1 tile-columns=1 tile-rows=1",
         ),
@@ -3604,4 +3604,85 @@ async fn software_encoders_use_every_offered_option() {
         }
         assert_ne!(seen[0], seen[1], "{encoder}");
     }
+}
+
+/// A warning about a setting that VOOM offers must not make a good file fail (ADR 0171).
+#[tokio::test]
+async fn an_option_works_with_every_other_setting_of_libx265() {
+    encode_with_every_setting("libx265", "ultrafast", ("sao", "1")).await;
+}
+
+#[tokio::test]
+async fn an_option_works_with_every_other_setting_of_libsvtav1() {
+    let tunes = encode_with_every_setting("libsvtav1", "10", ("enable-qm", "1")).await;
+    assert_ne!(tunes["vq"], tunes["psnr"]);
+}
+
+#[tokio::test]
+async fn an_option_works_with_every_other_setting_of_libaom() {
+    encode_with_every_setting("libaom-av1", "8", ("aq-mode", "2")).await;
+}
+
+/// Encodes with each tune, level and pixel format on offer, without and with the option. Returns the
+/// packets of the encodes without it by tune.
+#[expect(
+    clippy::print_stderr,
+    reason = "libaom-av1 is optional, so its absence is a logged skip"
+)]
+async fn encode_with_every_setting(
+    encoder: &str,
+    preset: &str,
+    option: (&str, &str),
+) -> std::collections::BTreeMap<String, String> {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.mkv");
+    let mut tunes = std::collections::BTreeMap::new();
+    if !preflight.has_encoder(encoder) {
+        eprintln!("SKIP {encoder}: not available in this FFmpeg");
+        return tunes;
+    }
+    generate_h264_fixture(&preflight.ffmpeg_path, &input);
+    let caps = voom_core::encoder_descriptor(encoder).unwrap();
+    let mut base = TranscodeVideoProfile::default_hevc();
+    base.encoder = encoder.to_owned();
+    base.target_codec = caps.target_codec.to_owned();
+    base.crf = Some(30);
+    base.preset = Some(preset.to_owned());
+    let mut profiles = vec![base.clone()];
+    for tune in caps.tunes {
+        let mut profile = base.clone();
+        profile.tune = Some((*tune).to_owned());
+        profiles.push(profile);
+    }
+    for level in caps.codec_levels {
+        let mut profile = base.clone();
+        profile.codec_level = Some((*level).to_owned());
+        profiles.push(profile);
+    }
+    for format in caps.pixel_formats {
+        let mut profile = base.clone();
+        profile.pixel_format = Some((*format).to_owned());
+        profiles.push(profile);
+    }
+    let (name, value) = option;
+    let option = voom_core::EncoderOptions::from_pairs([(name.into(), value.into())]).unwrap();
+    for (index, plain) in profiles.into_iter().enumerate() {
+        let mut with_option = plain.clone();
+        with_option.encoder_options = option.clone();
+        for (label, profile) in [("plain", plain), ("option", with_option)] {
+            voom_core::validate_profile_against_descriptor(&profile).unwrap();
+            let output = dir.path().join(format!("{index}.{label}.mkv"));
+            let codec = caps.target_codec;
+            let request = basic_request(&input, &output, dir.path(), "mkv", codec, profile.clone());
+            let request = with_real_expected(request, &input).await;
+            let result = handle_transcode_video(&request, &config).await;
+            assert!(result.is_ok(), "{profile:?}: {result:?}");
+            if let ("plain", Some(tune)) = (label, profile.tune) {
+                tunes.insert(tune, video_packets(&preflight, &output).0);
+            }
+        }
+    }
+    tunes
 }

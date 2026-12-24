@@ -43,8 +43,22 @@ const LINES: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "libx265",
-        "qg-size",
+        "ctu",
         "x265 [warning]: QGSize should be less than or equal to maxCUSize, setting QGSize = 32",
+        false,
+    ),
+    (
+        "libx265",
+        "sao",
+        "x265 [warning]: halving the quality when psy-rd is enabled for 444 input. Setting \
+             cbQpOffset = 6 and crQpOffset = 6",
+        false,
+    ),
+    (
+        "libx265",
+        "cbqpoffs",
+        "x265 [warning]: halving the quality when psy-rd is enabled for 444 input. Setting \
+             cbQpOffset = 6 and crQpOffset = 6",
         true,
     ),
     (
@@ -110,10 +124,10 @@ const LINES: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "libsvtav1",
-        "enable-restoration",
+        "scm",
         "Svt[warn]: Instance 1: Restoration Filtering is unsupported with source dimensions \
              (64 / 64), disabling Restoration Filtering",
-        true,
+        false,
     ),
     (
         "libsvtav1",

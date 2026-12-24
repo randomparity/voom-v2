@@ -418,3 +418,18 @@ fn encoder_options_become_the_arguments_each_encoder_reads() {
         assert!(args.contains(expected), "{args}");
     }
 }
+
+/// SVT-AV1 3.1.2 ignores the names of its tunes.
+#[test]
+fn svtav1_gets_its_tune_as_a_number() {
+    for (tune, expected) in [("vq", "tune=0"), ("psnr", "tune=1")] {
+        let mut profile = profile_svtav1();
+        profile.tune = Some(tune.to_owned());
+        let args = video_codec_args(&profile, false).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-svtav1-params", expected]),
+            "{args:?}"
+        );
+    }
+}
