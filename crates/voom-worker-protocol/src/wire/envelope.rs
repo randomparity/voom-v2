@@ -203,6 +203,12 @@ pub enum ProtocolError {
     /// than a terminal result. Never sent over the wire by a server.
     #[error("request timed out after {elapsed:?}: {detail}")]
     Timeout { elapsed: Duration, detail: String },
+    /// Client-side: the connection to the worker failed or ended before the
+    /// answer did, as it does when the worker process dies. Nothing the worker
+    /// said is wrong, so this is not a malformed frame. Never sent over the
+    /// wire by a server.
+    #[error("connection to the worker lost: {detail}")]
+    ConnectionLost { detail: String },
 }
 
 #[cfg(test)]

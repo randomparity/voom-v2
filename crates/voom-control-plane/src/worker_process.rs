@@ -15,7 +15,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::timeout;
 use voom_core::{ErrorCode, FailureClass, LeaseId, VoomError, WorkerId};
 use voom_worker_protocol::{
-    DispatchStream, HttpClient, NdjsonOutcome, PercentBps, ProgressFrame, WorkerCredentials,
+    DispatchStream, HttpClient, NdjsonOutcome, PercentBps, ProgressFrame, ProtocolError,
+    WorkerCredentials,
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -322,8 +323,13 @@ where
             .map_err(|_| WorkerStreamError::ProgressIdleTimeout {
                 message: labels.progress_idle_timeout.to_owned(),
             })?
-            .map_err(|err| WorkerStreamError::StreamProtocol {
-                message: format!("{}: {err}", labels.stream_protocol),
+            .map_err(|err| {
+                let message = format!("{}: {err}", labels.stream_protocol);
+                if matches!(err, ProtocolError::ConnectionLost { .. }) {
+                    WorkerStreamError::StreamEnded { message }
+                } else {
+                    WorkerStreamError::StreamProtocol { message }
+                }
             })?;
         match outcome {
             NdjsonOutcome::Frame(ProgressFrame::Progress {
@@ -438,3 +444,7 @@ fn random_hex_bytes(len: usize) -> String {
     rng.fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
+
+#[cfg(test)]
+#[path = "worker_process_test.rs"]
+mod tests;

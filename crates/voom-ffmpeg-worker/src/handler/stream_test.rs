@@ -22,19 +22,19 @@ async fn bounded_command_error_preserves_classification_and_terminal_frame() {
             "Invalid data found when processing input",
             FailureClass::MalformedMedia,
             "exit 42",
-            "42",
+            "status 42",
         ),
         (
             "transient dependency failure",
             FailureClass::ExternalSystemUnavailable,
             "exit 42",
-            "42",
+            "status 42",
         ),
         (
             "Invalid data found when processing input",
-            FailureClass::ExternalSystemUnavailable,
+            FailureClass::WorkerCrash,
             "kill -TERM $$",
-            "signal",
+            "ffprobe was ended by signal 15",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -71,10 +71,7 @@ async fn bounded_command_error_preserves_classification_and_terminal_frame() {
             .await
             .unwrap();
         assert_eq!(outcome, NdjsonOutcome::Terminated(frame));
-        assert!(
-            err.to_string()
-                .contains(&format!("status {status}: [truncated "))
-        );
+        assert!(err.to_string().contains(&format!("{status}: [truncated ")));
         assert!(
             !err.to_string().contains(prefix),
             "classify before bounding"

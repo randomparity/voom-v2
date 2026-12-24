@@ -21,6 +21,17 @@ fn sh(script: &str) -> Command {
 }
 
 #[test]
+fn an_exit_text_names_the_tool_and_the_signal_that_ended_it() {
+    for (script, expected) in [
+        ("exit 3", "status 3"),
+        ("kill -KILL $$", "mkvmerge was ended by signal 9"),
+    ] {
+        let status = sh(script).status().unwrap();
+        assert_eq!(MediaTool::Mkvmerge.exit_text(status), expected);
+    }
+}
+
+#[test]
 fn a_run_reports_the_command_first_and_then_its_result() {
     let (recorder, mut reports) = ToolRunRecorder::channel();
     let mut command = sh("echo oops >&2; exit 3");

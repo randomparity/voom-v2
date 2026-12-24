@@ -216,7 +216,7 @@ impl<R: AsyncRead + Unpin> NdjsonReader<R> {
                 self.reader
                     .fill_buf()
                     .await
-                    .map_err(|e| ProtocolError::MalformedFrame {
+                    .map_err(|e| ProtocolError::ConnectionLost {
                         detail: format!("read error: {e}"),
                     })?;
 

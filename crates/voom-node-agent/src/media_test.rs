@@ -517,6 +517,95 @@ async fn mutation_requires_attributed_matching_probe() {
     );
 }
 
+/// Run a transcode whose staged output is probed by `probe`; it must fail.
+async fn failed_output_probe(probe: Option<Arc<dyn ClientHandle>>) -> (FailureClass, String) {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    let output = ensure_output_parent(&root);
+    let outcome = run(
+        &root,
+        ScriptedMediaWorker::new(transcode_script(output)),
+        registry_with(probe),
+        media_payload(&transcode_audio_envelope(
+            SOURCE_BYTES.len() as u64,
+            &hash_of(SOURCE_BYTES),
+        )),
+    )
+    .await;
+    let super::LeaseOutcome::Failure(class, reason, _) = outcome else {
+        unreachable!("an output without a probe cannot be published: {outcome:?}");
+    };
+    (class, reason)
+}
+
+/// A probe worker that goes away: before it answers, or during its answer.
+#[derive(Debug)]
+struct VanishingProbe {
+    answers: bool,
+}
+
+#[async_trait::async_trait]
+impl ClientHandle for VanishingProbe {
+    async fn handshake(&self, offered: u32) -> Result<HandshakeResponse, ProtocolError> {
+        Ok(HandshakeResponse { agreed: offered })
+    }
+
+    async fn identity(
+        &self,
+        _credentials: &WorkerCredentials,
+    ) -> Result<voom_worker_protocol::WorkerIdentityResponse, ProtocolError> {
+        unreachable!("the media executor does not ask for the identity")
+    }
+
+    async fn dispatch(
+        &self,
+        _credentials: &WorkerCredentials,
+        _idempotency_key: &str,
+        request: OperationRequest,
+    ) -> Result<DispatchStream, ProtocolError> {
+        if self.answers {
+            let (_, reader) = tokio::io::duplex(64);
+            return Ok(stream_for(&request, reader));
+        }
+        Err(ProtocolError::ConnectionLost {
+            detail: "request: reset".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_crash_while_probing_a_staged_output_is_a_crash() {
+    let tool_crash = ScriptedMediaWorker::new(Box::new(|request| ProgressFrame::Error {
+        lease_id: request.lease_id,
+        seq: 0,
+        emitted_at: time::OffsetDateTime::UNIX_EPOCH,
+        class: FailureClass::WorkerCrash,
+        code: voom_core::ErrorCode::WorkerCrash,
+        message: "ffprobe was ended by signal 11".to_owned(),
+        payload: None,
+    }));
+    let cases: [(Arc<dyn ClientHandle>, &str); 3] = [
+        (tool_crash, "ffprobe was ended by signal 11"),
+        (Arc::new(VanishingProbe { answers: false }), "reset"),
+        (
+            Arc::new(VanishingProbe { answers: true }),
+            "ended before a terminal frame",
+        ),
+    ];
+    for (probe, text) in cases {
+        let (class, reason) = failed_output_probe(Some(probe)).await;
+        assert_eq!(class, FailureClass::WorkerCrash, "{reason}");
+        assert!(reason.starts_with("staged output probe: "), "{reason}");
+        assert!(reason.contains(text), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_staged_output_without_a_probe_worker_names_the_missing_worker() {
+    let (class, reason) = failed_output_probe(None).await;
+    assert_eq!(class, FailureClass::NoEligibleWorker, "{reason}");
+}
+
 async fn run(
     root: &TempDir,
     worker: Arc<dyn ClientHandle>,

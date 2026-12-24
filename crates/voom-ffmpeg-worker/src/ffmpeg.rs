@@ -282,6 +282,9 @@ pub enum FfmpegError {
     FfmpegFailed(String),
     #[error("ffprobe failed: {0}")]
     FfprobeFailed(String),
+    /// The system ended the tool by a signal, so it neither finished nor refused anything.
+    #[error("{0}")]
+    Crashed(String),
     #[error("malformed media: {0}")]
     MalformedMedia(String),
     #[error("output facts mismatch: {0}")]

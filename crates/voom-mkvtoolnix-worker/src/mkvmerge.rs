@@ -438,7 +438,7 @@ pub async fn run_mkvmerge_remux(
     if output.status.success() {
         Ok(())
     } else {
-        Err(MkvtoolnixError::MkvmergeFailed(command_error(&output)))
+        Err(command_error(&output, MkvtoolnixError::MkvmergeFailed))
     }
 }
 
@@ -753,7 +753,7 @@ async fn identify_json(config: &MkvmergeConfig, path: &Path) -> Result<Value, Mk
         .await
         .map_err(MkvtoolnixError::IdentifyFailed)?;
     if !output.status.success() {
-        return Err(MkvtoolnixError::IdentifyFailed(command_error(&output)));
+        return Err(command_error(&output, MkvtoolnixError::IdentifyFailed));
     }
     serde_json::from_slice(&output.stdout).map_err(|err| {
         MkvtoolnixError::IdentifyFailed(format!(
@@ -766,19 +766,24 @@ async fn identify_json(config: &MkvmergeConfig, path: &Path) -> Result<Value, Mk
     })
 }
 
-fn command_error(output: &std::process::Output) -> String {
-    format!(
-        "status {}: {}",
-        output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+fn command_error(
+    output: &std::process::Output,
+    failed: impl Fn(String) -> MkvtoolnixError,
+) -> MkvtoolnixError {
+    let message = format!(
+        "{}: {}",
+        MediaTool::Mkvmerge.exit_text(output.status),
         bounded_error_diagnostic(&format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ))
-    )
+    );
+    if output.status.code().is_none() {
+        MkvtoolnixError::Crashed(message)
+    } else {
+        failed(message)
+    }
 }
 
 /// Runs `mkvmerge` under the process timeout and reports it (ADR 0167).

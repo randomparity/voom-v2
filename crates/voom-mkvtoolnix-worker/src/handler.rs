@@ -51,6 +51,11 @@ pub enum MkvtoolnixWorkerError {
         message: String,
         payload: serde_json::Value,
     },
+    /// The system ended a tool of this step by a signal.
+    WorkerCrash {
+        message: String,
+        payload: serde_json::Value,
+    },
 }
 
 impl MkvtoolnixWorkerError {
@@ -63,6 +68,7 @@ impl MkvtoolnixWorkerError {
             Self::ArtifactChecksumMismatch { .. } => FailureClass::ArtifactChecksumMismatch,
             Self::ExternalSystemUnavailable { .. } => FailureClass::ExternalSystemUnavailable,
             Self::MalformedMedia { .. } => FailureClass::MalformedMedia,
+            Self::WorkerCrash { .. } => FailureClass::WorkerCrash,
         }
     }
 
@@ -79,7 +85,8 @@ impl MkvtoolnixWorkerError {
             | Self::ArtifactChecksumMismatch { payload, .. }
             | Self::ExternalSystemUnavailable { payload, .. }
             | Self::MalformedMedia { payload, .. }
-            | Self::MalformedWorkerResult { payload, .. } => payload.clone(),
+            | Self::MalformedWorkerResult { payload, .. }
+            | Self::WorkerCrash { payload, .. } => payload.clone(),
         }
     }
 }
@@ -101,6 +108,7 @@ impl Display for MkvtoolnixWorkerError {
             Self::MalformedWorkerResult { message, .. } => {
                 write!(f, "malformed worker result: {message}")
             }
+            Self::WorkerCrash { message, .. } => f.write_str(message),
         }
     }
 }
@@ -925,6 +933,10 @@ impl From<MkvtoolnixError> for MkvtoolnixWorkerError {
             MkvtoolnixError::OutputFactsMismatch(message) => {
                 malformed_worker_result("output_probe", message)
             }
+            MkvtoolnixError::Crashed(message) => Self::WorkerCrash {
+                payload: serde_json::json!({"stage": "mkvmerge", "message": message}),
+                message,
+            },
             MkvtoolnixError::Preflight(message)
             | MkvtoolnixError::MkvmergeFailed(message)
             | MkvtoolnixError::IdentifyFailed(message) => Self::ExternalSystemUnavailable {

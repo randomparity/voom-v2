@@ -267,7 +267,11 @@ Node heartbeats run independently from child startup and lease dispatch. Every h
 also has its own heartbeat, which stays active until completion/failure is acknowledged.
 `progress_idle_timeout_seconds` starts when a worker is dispatched and resets only after a
 valid NDJSON progress frame. Silence, malformed frames, a child exit, or a protocol failure
-settles the lease with the corresponding failure class.
+settles the lease with the corresponding failure class: `WORKER_CRASH` when the worker or
+the tool it ran was killed or crashed, and `MALFORMED_WORKER_RESULT` when the worker sent
+wrong data. The message of a crashed tool starts with its name and the signal. With
+the media container profile a killed tool ends with exit status 128 plus the signal number
+instead, so it is reported as `EXTERNAL_SYSTEM_UNAVAILABLE`.
 
 After a child exits, the agent stops every tool the child left running, such as FFmpeg.
 It then persists not-ready, cancels and

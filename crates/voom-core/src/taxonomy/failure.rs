@@ -20,6 +20,8 @@ pub enum FailureClass {
     // Retriable — a fresh attempt against the same input could
     // plausibly succeed without operator intervention.
     WorkerTimeout,
+    // The worker process went away during the step, or a signal ended the
+    // tool it ran.
     WorkerCrash,
     NoEligibleWorker,
     ArtifactUnavailable,
