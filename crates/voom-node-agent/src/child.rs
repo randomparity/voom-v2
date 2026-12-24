@@ -172,7 +172,6 @@ pub struct RunningChild {
     client: Arc<HttpClient>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    /// Declared after `child`, so a dropped worker ends before its tools do.
     tools: Option<ToolGroup>,
     reaped: bool,
 }
