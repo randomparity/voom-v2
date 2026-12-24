@@ -128,8 +128,10 @@ The second attempt of a step on a storage owner's node waits for that node, also
 ended after too many crashes. Start the agent again. If the node is gone for good, cancel the job.
 
 A crash is final when the finished output was already being published. An audio extraction or an added
-audio track starts over in a new folder, `operation-…/generation-…` in the staging root. If the node
-agent was killed, the folder of the first attempt stays there and can be deleted once no job runs.
+audio track starts over in a new folder, `operation-…/generation-…` in the staging root. The folder
+of the first attempt stays there when the node agent was killed or lost its lease. Once no job runs,
+you can delete a `generation-…` folder that has a sibling with a higher number. Keep the highest one:
+VOOM may still need it to finish publishing.
 
 Such an audio step fails with `commit_failure` and "already dispatched and unfinished" when another
 job is still working on the same output, or when an earlier job was stopped while it published it.

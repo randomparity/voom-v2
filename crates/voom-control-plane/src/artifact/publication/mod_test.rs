@@ -8,6 +8,8 @@ use std::sync::{
 use tokio::sync::Notify;
 use voom_core::{AudioExtractOperationId, AudioSynthesisOperationId};
 use voom_store::StorePool;
+use voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo;
+use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
 
 use crate::workflow::plan::binding::media_dispatch::ticket_output_dir;
 
@@ -1144,6 +1146,13 @@ async fn extraction_operations(
     .unwrap()
 }
 
+/// A completion is matched by the lease that sent it, as [`audio::resolve_in_tx`] does.
+async fn begin_read(cp: &ControlPlane) -> voom_store::tx::StoreTx<'static> {
+    voom_store::tx::begin_read_only(&StorePool::wrap(cp.pool_for_test()), "test: find claim")
+        .await
+        .unwrap()
+}
+
 /// #1264: a new attempt starts over in its own folder, but only once the lease of the attempt
 /// before it has ended.
 #[tokio::test]
@@ -1184,36 +1193,67 @@ async fn an_extraction_starts_over_once_the_lease_of_its_attempt_has_ended() {
     .await
     .unwrap();
     assert_eq!(statuses, ["quarantined", "active"]);
+    let mut tx = begin_read(cp).await;
+    let claimed = SqliteAudioExtractOperationRepo::claimed_for_lease_in_tx;
+    assert!(claimed(&mut tx, LeaseId(1)).await.unwrap().is_none());
+    assert!(claimed(&mut tx, LeaseId(2)).await.unwrap().is_some());
 }
 
 #[tokio::test]
 async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
-    let owned = owner_commit().await;
-    synthesis_ticket(&owned).await;
-    let cp = &owned.fixture.cp;
-    admit_synthesis(cp, LeaseId(1)).await.unwrap();
-    admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
+    for rescanned in [false, true] {
+        let owned = owner_commit().await;
+        synthesis_ticket(&owned).await;
+        let cp = &owned.fixture.cp;
+        admit_synthesis(cp, LeaseId(1)).await.unwrap();
+        admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
 
-    owned.fixture.sql_release_lease_and_hold(2).await;
-    admit_synthesis(cp, LeaseId(2)).await.unwrap();
-    let attempts: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT dispatch_lease_id, status, attempt_directory \
-         FROM audio_synthesis_dispatch_attempts ORDER BY generation",
-    )
-    .fetch_all(&owned.fixture.publisher)
-    .await
-    .unwrap();
-    let [first, second] = attempts.as_slice() else {
-        unreachable!("one attempt for each lease: {attempts:?}");
-    };
-    assert_eq!((first.0, first.1.as_str()), (1, "quarantined"));
-    assert_eq!((second.0, second.1.as_str()), (2, "active"));
-    assert!(second.2.ends_with("/generation-1"), "{second:?}");
-    let claim: i64 = sqlx::query_scalar("SELECT claim_lease_id FROM audio_synthesis_operations")
-        .fetch_one(&owned.fixture.publisher)
+        if rescanned {
+            // Every scan makes a new snapshot, and the next plan names that one.
+            owned
+                .sql(
+                    "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+                     SELECT 9100002, file_version_id, '1970-01-02T00:00:00Z', payload \
+                     FROM media_snapshots WHERE id = 9100001; \
+                     UPDATE tickets SET payload = replace(payload, '9100001', '9100002')",
+                )
+                .await;
+            let refused = admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("already dispatched"),
+                "{refused}"
+            );
+            let snapshot: i64 = sqlx::query_scalar(
+                "SELECT source_media_snapshot_id FROM audio_synthesis_operations",
+            )
+            .fetch_one(&owned.fixture.publisher)
+            .await
+            .unwrap();
+            assert_eq!(snapshot, 9_100_001, "a refused step changes nothing");
+        }
+        owned.fixture.sql_release_lease_and_hold(2).await;
+        admit_synthesis(cp, LeaseId(2)).await.unwrap();
+        let attempts: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT dispatch_lease_id, status, attempt_directory \
+             FROM audio_synthesis_dispatch_attempts ORDER BY generation",
+        )
+        .fetch_all(&owned.fixture.publisher)
         .await
         .unwrap();
-    assert_eq!(claim, 2, "the old lease can no longer publish");
+        let [first, second] = attempts.as_slice() else {
+            unreachable!("one attempt for each lease: {attempts:?}");
+        };
+        assert_eq!((first.0, first.1.as_str()), (1, "quarantined"));
+        assert_eq!((second.0, second.1.as_str()), (2, "active"));
+        assert!(second.2.ends_with("/generation-1"), "{second:?}");
+
+        let mut tx = begin_read(cp).await;
+        let claimed = SqliteAudioSynthesisOperationRepo::claimed_for_lease_in_tx;
+        assert!(claimed(&mut tx, LeaseId(1)).await.unwrap().is_none());
+        let (record, _) = claimed(&mut tx, LeaseId(2)).await.unwrap().unwrap();
+        let snapshot = if rescanned { 9_100_002 } else { 9_100_001 };
+        assert_eq!(record.operation.source_media_snapshot_id.0, snapshot);
+    }
 }
 
 /// #1264: a refused audio step fails alone. As an error of the request it stopped the node agent.

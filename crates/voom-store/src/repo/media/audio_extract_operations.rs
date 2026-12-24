@@ -2652,7 +2652,7 @@ fn require_exact_replay(
     if operation_matches && outputs_match {
         return Ok(());
     }
-    Err(VoomError::Config(format!(
+    Err(VoomError::Conflict(format!(
         "audio extraction operation {} does not match persisted descriptor",
         input.operation_key
     )))

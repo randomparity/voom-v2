@@ -403,7 +403,14 @@ impl SqliteAudioSynthesisOperationRepo {
         now: OffsetDateTime,
     ) -> Result<AudioSynthesisOperationRecord, VoomError> {
         validate_new_operation(input, companions)?;
-        if let Some(existing) = load_record_by_key(tx, &input.operation_key).await? {
+        if let Some(mut existing) = load_record_by_key(tx, &input.operation_key).await? {
+            let snapshot = input.source_media_snapshot_id;
+            if existing.operation.source_media_snapshot_id != snapshot
+                && existing.operation.state == AudioSynthesisOperationState::Planned
+            {
+                follow_newer_scan_in_tx(tx, existing.operation.id, snapshot).await?;
+                existing.operation.source_media_snapshot_id = snapshot;
+            }
             require_exact_replay(&existing, input, companions)?;
             return Ok(existing);
         }
@@ -1660,6 +1667,28 @@ fn validate_dispatch_attempt(attempt: &NewAudioSynthesisDispatchAttempt) -> Resu
             "audio synthesis dispatch requires key and exact paths".to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Point a planned operation at a newer scan of the same file version (ADR 0173).
+///
+/// Every scan makes a new snapshot, so without this a rescan after a failed attempt would refuse
+/// the step for good. When an encoder still holds the operation, admission refuses the step and
+/// rolls this back.
+async fn follow_newer_scan_in_tx(
+    tx: &mut StoreTx<'_>,
+    operation_id: AudioSynthesisOperationId,
+    snapshot: MediaSnapshotId,
+) -> Result<(), VoomError> {
+    sqlx::query("UPDATE audio_synthesis_operations SET source_media_snapshot_id = ? WHERE id = ?")
+        .bind(i64_from_u64(snapshot.0, "newer audio synthesis snapshot")?)
+        .bind(i64_from_u64(
+            operation_id.0,
+            "rescanned audio synthesis operation",
+        )?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("audio synthesis newer scan", error))?;
     Ok(())
 }
 

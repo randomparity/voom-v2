@@ -24,6 +24,8 @@ holds the claim of the operation.
    step for the same output starts a new generation. The same transaction marks the old attempt as
    `quarantined`, clears its claim, and claims the operation for the new lease. No proof is needed
    that the old encoder has stopped. ADR 0043 already allows this for an added track.
+   An added track also follows a newer scan of the same file version, because its operation names
+   the scan it was planned from.
 2. While the lease of the attempt is held, a second encoder is refused.
 3. An operation that is already being published keeps its rules. It is finished, recovered or
    abandoned, and no new encoder starts before that.
@@ -36,7 +38,8 @@ holds the claim of the operation.
 - An encoder that outlives its lease can still use CPU and disk for a while. It can neither change
   nor publish the new output.
 - The node agent removes the unfinished files of an attempt that it reports as failed. When the
-  agent itself was killed, the old folder `operation-…/generation-…` stays in the staging root.
+  agent itself was killed or lost its lease, the old folder `operation-…/generation-…` stays in the
+  staging root.
 - Steps that were stuck by the old rule run again without any repair of the database.
 - The recorded quiescence acknowledgement of ADR 0042 is no longer needed to go on.
 
