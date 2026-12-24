@@ -329,6 +329,8 @@ pub struct InputProbe {
     pub unmarked_field_order: Option<&'static str>,
     /// Average frames per second as a fraction, when the file states it.
     pub frame_rate: Option<(u64, u64)>,
+    /// Unit of the video's frame times in seconds, as a fraction.
+    pub time_base: Option<(u64, u64)>,
     pub tags: SourceTags,
 }
 
@@ -347,6 +349,8 @@ pub struct VideoTranscodeInput<'a> {
     pub unmarked_field_order: Option<&'static str>,
     /// Average frames per second as a fraction, when the file states it.
     pub frame_rate: Option<(u64, u64)>,
+    /// Unit of the video's frame times in seconds, as a fraction.
+    pub time_base: Option<(u64, u64)>,
     pub tags: &'a SourceTags,
 }
 

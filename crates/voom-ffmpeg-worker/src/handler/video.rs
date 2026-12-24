@@ -103,6 +103,7 @@ pub async fn handle_transcode_video(
             unstated_colour: &input_probe.unstated_colour,
             unmarked_field_order: input_probe.unmarked_field_order,
             frame_rate: input_probe.frame_rate,
+            time_base: input_probe.time_base,
             tags: &input_probe.tags,
         },
     )

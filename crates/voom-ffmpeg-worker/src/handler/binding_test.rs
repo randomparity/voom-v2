@@ -56,6 +56,7 @@ async fn one_shot_nvenc_request_requires_configured_run_local_worker() {
         unstated_colour: Vec::new(),
         unmarked_field_order: None,
         frame_rate: None,
+        time_base: None,
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,

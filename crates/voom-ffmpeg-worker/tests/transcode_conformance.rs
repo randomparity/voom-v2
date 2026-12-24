@@ -236,6 +236,92 @@ async fn libx265_hevc_mkv_transcode_succeeds_with_correct_codec_and_container() 
     assert!(!result.copied_video);
 }
 
+/// Four seconds at 24 and then two seconds at 60 frames per second. `FFmpeg` takes 24 as the rate of
+/// the whole file.
+fn generate_changing_rate_fixture(ffmpeg: &Path, path: &Path) {
+    let status = Command::new(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=24:duration=4",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=60:duration=2",
+        ])
+        .args([
+            "-filter_complex",
+            "[0]settb=1/90000[a];[1]settb=1/90000[b];[a][b]concat[v]",
+        ])
+        .args([
+            "-map",
+            "[v]",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1:90000",
+        ])
+        .args(["-video_track_timescale", "90000", "-c:v", "libx264"])
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "changing rate fixture failed: {status}");
+}
+
+fn frame_times(ffprobe: &Path, path: &Path) -> Vec<f64> {
+    let output = Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "frame=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim_end_matches(',').parse().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_changing_frame_rate_keeps_every_frame_at_its_time() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let av1 = TranscodeVideoProfile {
+        target_codec: "av1".to_owned(),
+        encoder: "libsvtav1".to_owned(),
+        preset: Some("10".to_owned()),
+        ..TranscodeVideoProfile::default_hevc()
+    };
+    for (encoder, codec, profile) in [
+        ("libx265", "hevc", TranscodeVideoProfile::default_hevc()),
+        ("libsvtav1", "av1", av1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.mp4");
+        generate_changing_rate_fixture(&preflight.ffmpeg_path, &input);
+        let output = dir.path().join("out.mkv");
+        let request = basic_request(&input, &output, dir.path(), "mkv", codec, profile);
+        let request = with_real_expected(request, &input).await;
+        handle_transcode_video(&request, &config).await.unwrap();
+
+        let source = frame_times(&preflight.ffprobe_path, &input);
+        let result = frame_times(&preflight.ffprobe_path, &output);
+        assert_eq!(source.len(), 216, "{encoder}");
+        assert_eq!(result.len(), source.len(), "{encoder}");
+        for (expected, actual) in source.iter().zip(&result) {
+            assert!(
+                (expected - actual).abs() < 0.001,
+                "{encoder}: {expected} became {actual}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn libsvtav1_av1_mkv_transcode_succeeds() {
     let preflight = preflight_from_process_env()
