@@ -70,9 +70,8 @@ pub enum FailureClass {
 }
 
 /// Coarse-grained retriability class. Used by the terminal-failure
-/// auto-open path (§10.2) to derive issue priority and severity, and
-/// by the lease-fail path to decide whether to requeue vs. transition
-/// to terminal failure.
+/// auto-open path (§10.2) to derive issue priority and severity. Whether
+/// a failed lease is requeued is [`FailureClass::is_retried_automatically`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureRetryClass {
     Retriable,

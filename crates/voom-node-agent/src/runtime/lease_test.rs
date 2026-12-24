@@ -704,3 +704,15 @@ async fn tool_runs_reach_the_control_plane_before_the_job_is_settled() {
     assert_eq!(runs[0].worker_id, credentials().worker_id);
     task.abort();
 }
+
+#[test]
+fn a_worker_that_never_answers_timed_out() {
+    let error = voom_worker_protocol::ProtocolError::Timeout {
+        elapsed: Duration::from_secs(30),
+        detail: "dispatch: worker did not send a response line".to_owned(),
+    };
+    assert_eq!(
+        super::stream_failure_class(&error),
+        FailureClass::WorkerTimeout
+    );
+}

@@ -19,7 +19,12 @@ ordinary error exit of FFmpeg gets, so a file that FFmpeg cannot convert would b
    other failure is final at once. `FailureClass::is_retried_automatically` holds this rule for
    every ticket.
 3. A step for which no worker can be chosen fails at once. It never ran, so nothing crashed.
-4. `FailureRetryClass` stays. It says whether a new attempt could help, and sets the severity and
+4. A crash is final when a new attempt cannot start from the beginning:
+   - an output of the step is already being published, since the owner may still apply that commit;
+   - the step is an audio extraction or an added audio track. Their ledger admits no second encoder
+     until the first one is reconciled ([ADR 0042](0042-atomic-audio-extraction-publication.md),
+     [ADR 0043](0043-recoverable-audio-synthesis-lineage.md)).
+5. `FailureRetryClass` stays. It says whether a new attempt could help, and sets the severity and
    priority of the issue that a failure opens.
 
 There is no setting for the number of attempts.
@@ -41,6 +46,8 @@ There is no setting for the number of attempts.
 
 - **Repeat every class that a new attempt might help.** verified: `FfmpegError::FfmpegFailed`, the
   error of an ordinary FFmpeg exit, maps to `external_system_unavailable`, which is in that group.
+- **Start a new generation of a crashed audio step.** verified: ADR 0042 allows a new generation of
+  an extraction only with proof that the old encoder stopped writing. That is a change of its own.
 - **A setting for the number of attempts.** judgment: nobody asked for it, and a second crash of the
   same step points to the file or the setup.
 - **Repeat a step for which no worker can be chosen.** judgment: a full worker and a missing GPU

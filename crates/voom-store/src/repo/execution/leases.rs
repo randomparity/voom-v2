@@ -755,17 +755,18 @@ impl SqliteLeaseRepo {
             ticket_id_i,
             concat!(module_path!(), ": ", stringify!(ticket_id_i)),
         )?);
-        let attempts_remain = attempt < max_attempts;
-        let retriable = class.is_retried_automatically();
+        let retried = class.is_retried_automatically()
+            && attempt < max_attempts
+            && step_can_start_again_in_tx(tx, ticket_id_i).await?;
         let now_str = iso8601(now)?;
-        let release_reason = if retriable && attempts_remain {
+        let release_reason = if retried {
             ReleaseReason::FailedRetriable
         } else {
             ReleaseReason::FailedTerminal
         };
         let lease = release_lease_for_failure_in_tx(tx, lease_id, release_reason, &now_str).await?;
         // Transition ticket: ready (with backoff) or failed.
-        if retriable && attempts_remain {
+        if retried {
             // attempt is already incremented to reflect "this dispatch"; backoff
             // factor is the current attempt number per §7.5.
             let attempt_u32 = u32_from_i64(attempt)?;
@@ -1490,7 +1491,7 @@ async fn process_expired_lease(
             "expire_due: ticket {ticket_id} missing from pre-fetch"
         ))
     })?;
-    if attempt < max_attempts {
+    if attempt < max_attempts && step_can_start_again_in_tx(tx, ticket_id_i).await? {
         // Reset next_eligible_at to now so the requeued ticket is immediately
         // eligible, matching force_release and fail_retriable. Omitting it
         // leaves a stale backoff timestamp from a prior fail_retriable.
@@ -1545,6 +1546,28 @@ async fn process_expired_lease(
     report.expired_leases.push(lease_id);
     report.pairs.push((lease_id, ticket_id));
     Ok(())
+}
+
+/// Whether a new attempt of this ticket can start from the beginning (ADR 0172).
+///
+/// It cannot once an output of the ticket went into publication, because the owner may still
+/// apply that commit. Nor can it when the ticket started an audio extraction or synthesis:
+/// their ledger admits no second encoder until the first is reconciled (ADR 0042, ADR 0043).
+async fn step_can_start_again_in_tx(
+    tx: &mut StoreTx<'_>,
+    ticket_id: i64,
+) -> Result<bool, VoomError> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM artifact_verifications WHERE workflow_ticket_id = ?1) \
+         AND NOT EXISTS (SELECT 1 FROM audio_extract_operations operation \
+             JOIN leases lease ON lease.id = operation.claim_lease_id WHERE lease.ticket_id = ?1) \
+         AND NOT EXISTS (SELECT 1 FROM audio_synthesis_operations operation \
+             JOIN leases lease ON lease.id = operation.claim_lease_id WHERE lease.ticket_id = ?1)",
+    )
+    .bind(ticket_id)
+    .fetch_one(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("ticket restart check", e))
 }
 
 fn decode_expired_lease_row(

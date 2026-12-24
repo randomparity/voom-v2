@@ -313,6 +313,7 @@ fn map_protocol_error(err: &ProtocolError) -> VoomError {
         | ProtocolError::FrameTooLarge { .. }
         | ProtocolError::UnexpectedFrameAfterTerminal
         | ProtocolError::InvalidPayload { .. } => VoomError::MalformedWorkerResult(err.to_string()),
+        ProtocolError::Timeout { .. } => VoomError::WorkerTimeout(err.to_string()),
         _ => VoomError::WorkerCrash(err.to_string()),
     }
 }
