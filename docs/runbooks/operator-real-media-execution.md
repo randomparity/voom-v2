@@ -832,7 +832,8 @@ wrote are removed separately; see "Worker output in staging" below.
   `skipped`, and later phases go on with the original. `voom file explain` shows the reason and the
   numbers. Later runs skip the step while the file and the video settings are the same. When a later
   phase of the policy changes the file, such as its audio, the next run tests the video once more. To convert
-  these videos again, start a run with `--retest`; it applies to all files of the run. The setting
+  these videos again, start a run with `--retest`; it applies to all files of the run. Together
+  with `--resume-job-id` it does not repeat phases that the failed run finished. The setting
   `max_size_percent` can lead to this; see "Size limit"
   ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
 - **`verify artifact` is a durable read-only phase.** A successful phase reports
