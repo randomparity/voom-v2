@@ -8,6 +8,8 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, kill_process_group};
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -134,12 +136,43 @@ impl ChildSpec {
     }
 }
 
+/// The process group a worker leads. It holds the tools the worker started, which outlive a
+/// worker that was killed. Dropping this kills what is left of the group.
+///
+/// Drop it as soon as the worker has ended: the system may reuse the ID of an empty group.
+struct ToolGroup(Pid);
+
+impl ToolGroup {
+    fn of(child: &Child) -> Option<Self> {
+        let id = i32::try_from(child.id()?).ok()?;
+        Pid::from_raw(id).map(Self)
+    }
+}
+
+impl Drop for ToolGroup {
+    fn drop(&mut self) {
+        match kill_process_group(self.0, Signal::KILL) {
+            // No process is left in the group. macOS answers PERM when only an ended one is.
+            Ok(()) | Err(Errno::SRCH | Errno::PERM) => {}
+            Err(error) => {
+                tracing::warn!(
+                    event = "worker_tools_not_stopped",
+                    process_group = self.0.as_raw_pid(),
+                    %error,
+                    "could not stop the tools of an ended worker"
+                );
+            }
+        }
+    }
+}
+
 pub struct RunningChild {
     spec: ChildSpec,
     endpoint: SocketAddrV4,
     client: Arc<HttpClient>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    tools: Option<ToolGroup>,
     reaped: bool,
 }
 
@@ -175,7 +208,7 @@ impl RunningChild {
         self.child.as_ref().and_then(Child::id)
     }
 
-    /// Observe a child exit without closing its parent-death pipe.
+    /// Observe a child exit without closing its parent-death pipe, then stop the tools it left.
     ///
     /// # Errors
     ///
@@ -191,6 +224,7 @@ impl RunningChild {
             .await
             .map_err(|error| ChildError::shutdown(&name, format!("wait for exit: {error}")))?;
         self.reaped = true;
+        self.tools.take();
         self.child.take();
         self.stdin.take();
         Ok(status)
@@ -202,6 +236,8 @@ impl RunningChild {
         reap_after_kill: Duration,
     ) -> Result<(), ChildError> {
         drop(self.stdin.take());
+        // Ends with this call on every path, also when the caller abandons it.
+        let _tools = self.tools.take();
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
@@ -445,17 +481,7 @@ impl ChildSupervisor {
     }
 }
 
-async fn launch(
-    spec: ChildSpec,
-    startup_timeout: Duration,
-    tool_runs: Option<ToolRunQueue>,
-) -> Result<RunningChild, ChildError> {
-    if !spec.program.is_absolute() {
-        return Err(ChildError::startup(
-            &spec.logical_name,
-            format!("program must be absolute: {}", spec.program.display()),
-        ));
-    }
+fn worker_command(spec: &ChildSpec, reports_startup: bool) -> Command {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -475,19 +501,36 @@ async fn launch(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        .process_group(0)
         .kill_on_drop(true);
-    if tool_runs.is_some() {
+    if reports_startup {
         command.env(STARTUP_REPORTS_ENV, "1");
     }
-    let tool_runs = tool_runs.map(|queue| queue.scope(spec.credentials.worker_id, None));
     apply_dependency_environment(&mut command, &spec.dependencies);
     apply_accelerator_environment(&mut command, spec.accelerator.as_ref());
+    command
+}
+
+async fn launch(
+    spec: ChildSpec,
+    startup_timeout: Duration,
+    tool_runs: Option<ToolRunQueue>,
+) -> Result<RunningChild, ChildError> {
+    if !spec.program.is_absolute() {
+        return Err(ChildError::startup(
+            &spec.logical_name,
+            format!("program must be absolute: {}", spec.program.display()),
+        ));
+    }
+    let mut command = worker_command(&spec, tool_runs.is_some());
+    let tool_runs = tool_runs.map(|queue| queue.scope(spec.credentials.worker_id, None));
     let mut child = command.spawn().map_err(|error| {
         ChildError::startup(
             &spec.logical_name,
             format!("spawn {}: {error}", spec.program.display()),
         )
     })?;
+    let tools = ToolGroup::of(&child);
     let Some(stdin) = child.stdin.take() else {
         kill_and_wait(&mut child).await;
         return Err(ChildError::startup(
@@ -547,6 +590,7 @@ async fn launch(
         client,
         child: Some(child),
         stdin: Some(stdin),
+        tools,
         reaped: false,
     })
 }

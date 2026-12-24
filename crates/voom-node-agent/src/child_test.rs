@@ -437,6 +437,89 @@ async fn shutdown_kills_and_reaps_a_child_that_ignores_stdin_eof() {
 }
 
 #[tokio::test]
+async fn a_killed_worker_takes_only_its_own_tools_with_it() {
+    let credentials = credentials(6, 2, "killed-secret");
+    let server = identity_server(credentials.clone()).await;
+    let (killed, sibling) = (ChildFixture::new(), ChildFixture::new());
+    for fixture in [&killed, &sibling] {
+        fixture.write(&format!("BOUND addr={}", server.bound()), 0, true, false);
+    }
+    let supervisor = ChildSupervisor::new(Duration::from_secs(5), Duration::from_secs(5));
+    let mut children = supervisor
+        .start_all(vec![
+            killed.spec("killed", credentials.clone(), &[START_TOOL]),
+            sibling.spec("sibling", credentials, &[START_TOOL]),
+        ])
+        .await
+        .unwrap();
+    let worker = Pid::from_raw(i32::try_from(killed.record().pid).unwrap()).unwrap();
+
+    rustix::process::kill_process(worker, Signal::KILL).unwrap();
+    children[0].wait_for_exit().await.unwrap();
+
+    assert_stopped(killed.record().tool.unwrap()).await;
+    let sibling_tool = sibling.record().tool.unwrap();
+    assert!(is_running(sibling_tool));
+
+    // A worker that ends by itself can leave a tool behind too.
+    supervisor.shutdown_all(children).await.unwrap();
+    assert!(sibling.exited.exists());
+    assert_stopped(sibling_tool).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_worker_killed_at_shutdown_or_dropped_takes_its_tools_with_it() {
+    let credentials = credentials(6, 2, "stubborn-secret");
+    let server = identity_server(credentials.clone()).await;
+    let supervisor = ChildSupervisor::with_timeouts(
+        Duration::from_secs(5),
+        Duration::from_millis(30),
+        Duration::from_secs(1),
+    );
+    for dropped in [false, true] {
+        let fixture = ChildFixture::new();
+        fixture.write(&format!("BOUND addr={}", server.bound()), 0, true, true);
+        let children = supervisor
+            .start_all(vec![fixture.spec(
+                "stubborn",
+                credentials.clone(),
+                &[START_TOOL],
+            )])
+            .await
+            .unwrap();
+        let tool = fixture.record().tool.unwrap();
+        assert!(is_running(tool));
+
+        if dropped {
+            drop(children);
+        } else {
+            supervisor.shutdown_all(children).await.unwrap();
+        }
+
+        assert_stopped(tool).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_fails_to_start_takes_its_tools_with_it() {
+    let fixture = ChildFixture::new();
+    fixture.write("not readiness", 0, true, true);
+
+    let result = ChildSupervisor::new(Duration::from_secs(5), Duration::from_secs(5))
+        .start_all(vec![fixture.spec(
+            "invalid",
+            credentials(5, 0, "invalid-secret"),
+            &[START_TOOL],
+        )])
+        .await;
+
+    assert!(result.is_err());
+    assert_stopped(fixture.record().tool.unwrap()).await;
+}
+
+#[tokio::test]
 async fn restart_preserves_identity_and_resets_only_after_full_startup() {
     let credentials = credentials(8, 9, "restart-secret");
     let server = identity_server(credentials.clone()).await;
@@ -556,6 +639,9 @@ async fn wrong_protocol_server() -> WrongProtocolServer {
     let task = tokio::spawn(async move { axum::serve(listener, app).await });
     WrongProtocolServer { address, task }
 }
+
+/// Argument that makes a [`ChildFixture`] worker start a tool that runs for a minute.
+const START_TOOL: &str = "--start-tool";
 
 struct ChildFixture {
     temp: TempDir,
@@ -689,6 +775,7 @@ fn main() {
             argv,
             env,
             pid: pid.unwrap(),
+            tool: None,
         }
     }
 }
@@ -716,12 +803,16 @@ impl ChildFixture {
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import time
 
 record = pathlib.Path(sys.argv[1])
 exited = pathlib.Path(sys.argv[2])
-record.write_text(json.dumps({{"argv": sys.argv[3:], "env": dict(os.environ), "pid": os.getpid()}}), encoding="utf-8")
+tool = None
+if "{START_TOOL}" in sys.argv:
+    tool = subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL).pid
+record.write_text(json.dumps({{"argv": sys.argv[3:], "env": dict(os.environ), "pid": os.getpid(), "tool": tool}}), encoding="utf-8")
 time.sleep({delay_ms} / 1000)
 sys.stdout.write({line})
 if {}:
@@ -832,6 +923,7 @@ struct ChildRecord {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     pid: u32,
+    tool: Option<i32>,
 }
 
 fn vaapi_descriptor() -> VideoAcceleratorDescriptor {
@@ -887,6 +979,21 @@ fn make_executable(path: &Path) {
 
 fn assert_reaped(pid: u32) {
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "pid {pid}");
+}
+
+fn is_running(pid: i32) -> bool {
+    rustix::process::test_kill_process(Pid::from_raw(pid).unwrap()).is_ok()
+}
+
+/// An orphaned tool stays visible until init collects it, shortly after it was killed.
+async fn assert_stopped(tool: i32) {
+    for _ in 0..500 {
+        if !is_running(tool) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    unreachable!("tool {tool} still runs");
 }
 
 #[tokio::test(start_paused = true)]

@@ -269,7 +269,8 @@ also has its own heartbeat, which stays active until completion/failure is ackno
 valid NDJSON progress frame. Silence, malformed frames, a child exit, or a protocol failure
 settles the lease with the corresponding failure class.
 
-After a child exits, the agent first persists not-ready, then cancels and
+After a child exits, the agent stops every tool the child left running, such as FFmpeg.
+It then persists not-ready, cancels and
 settles that child's held leases before attempting a restart. Three consecutive
 startup failures exhaust the restart budget, retire the incarnation with
 `child_restart_exhausted`, and make the agent exit unsuccessfully. A child that
@@ -310,11 +311,15 @@ SIGINT or SIGTERM stops acquisition, fails held leases as `user_cancellation`, c
 reaps every child (killing one after `shutdown_grace_seconds` if necessary), and deactivates
 the incarnation.
 
-**This bound covers the shutdown sequence, not agent startup.** A `SIGTERM` arriving while the
-agent is still starting children — an accelerator worker's probe alone can take five minutes — is
+**This bound covers the shutdown sequence, not agent startup.** A SIGINT or SIGTERM arriving while
+the agent is still starting children — an accelerator worker's probe alone can take five minutes — is
 queued and acted on once startup finishes, and the sum below starts from there. Size the stop
 timeout for a stop issued during steady state, and expect a stop issued seconds after a start to
 need longer.
+
+Each child and its tools run in a process group of their own, so the keys of a terminal reach only
+the agent. Ctrl-C during startup therefore waits as described above. Ctrl-Z pauses only the agent:
+its children keep running while its leases expire, so do not use it.
 
 A worker using both container media tools can spend up to 455 seconds in its initial
 preflight before readiness; a standalone container ffprobe worker has 95 seconds. A queued
