@@ -169,6 +169,7 @@ async fn unavailable_encoder_is_config_invalid_before_ffmpeg() {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     };
     request.output.video_codec = "av1".to_owned();
     let config = config(dir.path())

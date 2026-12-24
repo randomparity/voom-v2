@@ -389,3 +389,32 @@ fn keyframe_distance_needs_the_frame_rate_only_when_it_is_set() {
     let error = keyframe_args(&profile, None).unwrap_err();
     assert!(error.to_string().contains("frame rate"), "{error}");
 }
+
+#[test]
+fn encoder_options_become_the_arguments_each_encoder_reads() {
+    for (mut profile, name, value, expected) in [
+        (
+            profile_svtav1(),
+            "enable-qm",
+            "1",
+            "-svtav1-params enable-qm=1",
+        ),
+        (profile_libaom(), "aq-mode", "2", "-aom-params aq-mode=2"),
+        (
+            profile_nvenc(voom_core::VideoDecodeMode::default()),
+            "multipass",
+            "fullres",
+            "-multipass fullres",
+        ),
+    ] {
+        profile.encoder_options =
+            voom_core::EncoderOptions::from_pairs([(name.to_owned(), value.to_owned())]).unwrap();
+        let args: Vec<_> = video_codec_args(&profile, false)
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        let args = args.join(" ");
+        assert!(args.contains(expected), "{args}");
+    }
+}

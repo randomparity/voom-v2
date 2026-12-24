@@ -133,6 +133,13 @@ agent and every bundled worker together. Migration 0054 only adds a column to `v
 existing profiles set none of the new settings. An older binary refuses the migrated database with
 `DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot.
 
+**Encoder options / protocol 11 (ADR 0171).** Persisted `media_dispatch.schema` advances from 10 to
+11 with the worker protocol, so let running jobs finish, then drain or operator-disposition
+unfinished schema-10 media work exactly as for protocol 5 above. Upgrade the control plane, every
+node agent and every bundled worker together. Migration 0055 only adds a column to `video_profiles`;
+existing profiles have no options. An older binary refuses the migrated database with
+`DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

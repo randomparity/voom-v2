@@ -2365,6 +2365,7 @@ fn profile_videotoolbox_main10() -> voom_core::TranscodeVideoProfile {
         decode: voom_core::VideoDecodeMode::video_toolbox(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 

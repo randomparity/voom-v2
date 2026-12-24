@@ -184,6 +184,7 @@ fn profile_videotoolbox(
         decode,
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -1460,4 +1461,186 @@ fn every_encoder_deinterlaces_before_scaling_and_upload() {
         let filters = args.get(1).map(|arg| arg.to_string_lossy().into_owned());
         assert!(!filters.unwrap_or_default().contains("setfield"));
     }
+}
+
+/// Writes the arguments of each run to `runs`, one run per line, and then does what `script` says.
+/// `$check` is `yes` in the test encode.
+fn logging_ffmpeg(dir: &Path, script: &str) -> PathBuf {
+    let runs = dir.join("runs");
+    stub_bin(
+        dir,
+        "ffmpeg",
+        &format!(
+            "#!/bin/sh\nprintf '%s ' \"$@\" >>{runs}\necho >>{runs}\ncheck=no\n\
+             case \"$*\" in *testsrc2*) check=yes ;; esac\n{script}\n\
+             for last; do :; done\n[ \"$last\" = - ] || : >\"$last\"\n",
+            runs = runs.display()
+        ),
+    )
+}
+
+fn runs(dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(dir.join("runs")).unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
+}
+
+fn options(options: &[(&str, &str)]) -> voom_core::EncoderOptions {
+    voom_core::EncoderOptions::from_pairs(
+        options
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn encoder_options_are_tried_once_before_the_first_encode_that_needs_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = FfmpegConfig::new(
+        logging_ffmpeg(dir.path(), ""),
+        hevc_mkv_ffprobe(dir.path()),
+        "test".to_owned(),
+        DEFAULT_PROCESS_TIMEOUT,
+    );
+    let mut request = basic_request(dir.path(), "mkv", "hevc", profile_x265());
+    request.profile.max_width = Some(1920);
+    let source = video_source(3840, 2160, &[]);
+
+    run_ffmpeg_transcode(&config, &request, source)
+        .await
+        .unwrap();
+    assert_eq!(runs(dir.path()).len(), 1, "no options, no test");
+
+    request.profile.encoder_options = options(&[("sao", "0"), ("deblock", "-1,-1")]);
+    run_ffmpeg_transcode(&config, &request, source)
+        .await
+        .unwrap();
+    // Another file, in a copy of the configuration.
+    run_ffmpeg_transcode(&config.clone(), &request, source)
+        .await
+        .unwrap();
+    request.profile.encoder_options = options(&[("sao", "1")]);
+    run_ffmpeg_transcode(&config, &request, source)
+        .await
+        .unwrap();
+    request.copy_video = true;
+    run_ffmpeg_transcode(&config, &request, source)
+        .await
+        .unwrap();
+
+    let runs = runs(dir.path());
+    let checks: Vec<bool> = runs.iter().map(|run| run.contains("testsrc2")).collect();
+    assert_eq!(checks, [false, true, false, false, true, false, false]);
+    assert_eq!(
+        runs[1],
+        "-hide_banner -nostdin -f lavfi -i testsrc2=size=640x360:rate=25 -c:v libx265 -crf 23 \
+         -preset medium -x265-params deblock=-1,-1:sao=0 -frames:v 10 -f null - "
+    );
+    assert!(
+        runs[2].contains("-x265-params deblock=-1,-1:sao=0"),
+        "{}",
+        runs[2]
+    );
+}
+
+#[tokio::test]
+async fn an_option_the_encoder_ignores_never_gives_a_result() {
+    let ignored = "echo 'x265 [warning]: --tskip disabled, requires --rdlevel 3 or higher' >&2";
+    for (script, encodes) in [
+        (format!("[ $check = no ] || {ignored}"), 0),
+        (format!("[ $check = yes ] || {ignored}"), 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = FfmpegConfig::new(
+            logging_ffmpeg(dir.path(), &script),
+            hevc_mkv_ffprobe(dir.path()),
+            "test".to_owned(),
+            DEFAULT_PROCESS_TIMEOUT,
+        );
+        let mut request = basic_request(dir.path(), "mkv", "hevc", profile_x265());
+        request.profile.encoder_options = options(&[("tskip", "1")]);
+
+        let error = run_ffmpeg_transcode(&config, &request, video_source(1920, 1080, &[]))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, FfmpegError::RequestRejected(text) if text.contains("--tskip disabled")),
+            "{error}"
+        );
+        assert_eq!(runs(dir.path()).len(), 1 + encodes, "{script}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_test_encode_is_permanent_only_when_the_encoder_refused_the_options() {
+    for (message, permanent) in [
+        (
+            "Svt[error]: Instance 1: Min quant matrix level is above the max",
+            true,
+        ),
+        ("[libaom-av1 @ 0x1] sharpness: Invalid parameter", true),
+        (
+            "[hevc_nvenc @ 0x1] OpenEncodeSessionEx failed: out of memory (10)",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = FfmpegConfig::new(
+            logging_ffmpeg(dir.path(), &format!("echo '{message}' >&2; exit 1")),
+            hevc_mkv_ffprobe(dir.path()),
+            "test".to_owned(),
+            DEFAULT_PROCESS_TIMEOUT,
+        );
+        let mut request = basic_request(dir.path(), "mkv", "hevc", profile_x265());
+        request.profile.encoder_options = options(&[("sao", "1")]);
+        for attempt in 1..=2 {
+            let error = run_ffmpeg_transcode(&config, &request, video_source(1920, 1080, &[]))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                matches!(error, FfmpegError::RequestRejected(_)),
+                permanent,
+                "{error}"
+            );
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(runs(dir.path()).len(), attempt, "a failure is tried again");
+        }
+    }
+}
+
+/// The test picture needs no hardware decoder, scaling or deinterlacing.
+#[test]
+fn the_nvenc_test_encode_reads_a_generated_picture_on_the_assigned_gpu() {
+    let mut profile = profile_nvenc(voom_core::VideoDecodeMode::nvidia());
+    profile.max_width = Some(1280);
+    profile.deinterlace = voom_core::DeinterlaceMode::Auto;
+    profile.encoder_options = options(&[("multipass", "fullres")]);
+    let config = FfmpegConfig::new(
+        "ffmpeg".into(),
+        "ffprobe".into(),
+        "8".to_owned(),
+        DEFAULT_PROCESS_TIMEOUT,
+    )
+    .with_accelerator(nvidia_descriptor());
+    let source = video_source(1920, 1080, &[]);
+    let codec_args = codec_args(&profile, source, false).unwrap();
+
+    let command = settings_check_command(&config, &profile, source, &codec_args).unwrap();
+
+    let command = command.as_std();
+    let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+    let args = args.join(" ");
+    assert!(
+        args.starts_with("-hide_banner -nostdin -f lavfi -i testsrc2"),
+        "{args}"
+    );
+    assert!(args.contains(" -multipass fullres "), "{args}");
+    assert!(!args.contains("scale") && !args.contains("bwdif"), "{args}");
+    assert!(args.contains(" -vf format="), "{args}");
+    assert!(
+        command
+            .get_envs()
+            .any(|(name, _)| name == "CUDA_VISIBLE_DEVICES")
+    );
 }

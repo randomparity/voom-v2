@@ -96,6 +96,15 @@ fn expr_json(expr: &ExprAst) -> serde_json::Value {
         ExprAst::List { values, .. } => {
             serde_json::Value::Array(values.iter().map(expr_json).collect())
         }
+        ExprAst::Map { entries, .. } => entries
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.value.clone(),
+                    serde_json::Value::from(value.value.clone()),
+                )
+            })
+            .collect(),
     }
 }
 

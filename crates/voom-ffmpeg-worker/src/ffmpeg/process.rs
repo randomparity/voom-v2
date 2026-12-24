@@ -97,7 +97,7 @@ pub(super) async fn run_ffmpeg_command(
     config: &FfmpegConfig,
     mut command: Command,
     purpose: ToolRunPurpose,
-) -> Result<(), FfmpegError> {
+) -> Result<std::process::Output, FfmpegError> {
     let process_output = recorded_output(
         config,
         &mut command,
@@ -112,10 +112,10 @@ pub(super) async fn run_ffmpeg_command(
             FfmpegError::FfmpegFailed,
         ));
     }
-    Ok(())
+    Ok(process_output)
 }
 
-fn command_error(output: &std::process::Output) -> String {
+pub(super) fn command_error(output: &std::process::Output) -> String {
     format!(
         "status {}: {}",
         output

@@ -93,6 +93,7 @@ fn video_codec_args_svtav1(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
         // SVT-AV1 takes 5.1 as 51 and ignores the dotted form.
         svt_params.push(format!("level={}", level.replace('.', "")));
     }
+    svt_params.extend(option_params(profile));
     if !svt_params.is_empty() {
         args.push(OsString::from("-svtav1-params"));
         args.push(OsString::from(svt_params.join(":")));
@@ -125,6 +126,13 @@ fn video_codec_args_libaom(profile: &TranscodeVideoProfile) -> Result<Vec<OsStri
     if let Some(codec_profile) = &profile.codec_profile {
         args.push(OsString::from("-profile:v"));
         args.push(OsString::from(codec_profile));
+    }
+    if !profile.encoder_options.is_empty() {
+        push_option(
+            &mut args,
+            "-aom-params",
+            &option_params(profile).collect::<Vec<_>>().join(":"),
+        );
     }
     append_pixel_format_arg(&mut args, profile);
     Ok(args)
@@ -166,6 +174,9 @@ fn video_codec_args_nvenc(profile: &TranscodeVideoProfile) -> Result<Vec<OsStrin
             push_option(&mut args, "-aq-strength", &strength(&profile.tuning));
         }
     }
+    for (name, value) in profile.encoder_options.iter() {
+        push_option(&mut args, &format!("-{name}"), &value);
+    }
     Ok(args)
 }
 
@@ -190,7 +201,16 @@ fn x265_params(profile: &TranscodeVideoProfile) -> Vec<String> {
         Some(_) => params.push("aq-mode=0".to_owned()),
         None => {}
     }
+    params.extend(option_params(profile));
     params
+}
+
+/// The encoder options (ADR 0171) as `name=value`, for the encoders that take them in one argument.
+fn option_params(profile: &TranscodeVideoProfile) -> impl Iterator<Item = String> {
+    profile
+        .encoder_options
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
 }
 
 fn strength(tuning: &EncoderTuning) -> u32 {

@@ -47,6 +47,8 @@ pub enum ToolRunPurpose {
     ExtractSubtitles,
     /// A worker proves its tools and hardware before it becomes ready.
     StartupCheck,
+    /// `FFmpeg` tries a profile's encoder options on a short test picture (ADR 0171).
+    SettingsCheck,
 }
 
 impl ToolRunPurpose {
@@ -62,6 +64,7 @@ impl ToolRunPurpose {
             Self::ExtractCover => "extract_cover",
             Self::ExtractSubtitles => "extract_subtitles",
             Self::StartupCheck => "startup_check",
+            Self::SettingsCheck => "settings_check",
         }
     }
 }

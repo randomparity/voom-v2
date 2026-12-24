@@ -350,6 +350,10 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
             .and_then(|value| voom_core::DeinterlaceMode::parse(&value).ok())
             .unwrap_or_default(),
         tuning: voom_core::EncoderTuning::from_text(str_at).unwrap_or_default(),
+        encoder_options: by_key
+            .get(crate::syntax::ast::ENCODER_OPTIONS)
+            .and_then(|expr| expr.encoder_options().ok())
+            .unwrap_or_default(),
     }
 }
 
@@ -360,7 +364,7 @@ fn expr_scalar_string(expr: &ExprAst) -> String {
         | ExprAst::Number(value)
         | ExprAst::FieldPath(value) => value.value.clone(),
         ExprAst::Boolean(value) => value.value.to_string(),
-        ExprAst::List { .. } => String::new(),
+        ExprAst::List { .. } | ExprAst::Map { .. } => String::new(),
     }
 }
 

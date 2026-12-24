@@ -86,6 +86,7 @@ fn canonical_form(s: &VideoProfileSettings) -> String {
         parts.push(format!("deinterlace={}", s.deinterlace.as_str()));
     }
     parts.extend(s.tuning.parts());
+    parts.extend(s.encoder_options.parts());
     parts.join(";")
 }
 

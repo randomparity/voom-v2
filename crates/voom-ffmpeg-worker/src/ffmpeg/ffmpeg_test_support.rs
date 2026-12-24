@@ -41,6 +41,7 @@ pub(super) fn profile_x265_main10() -> TranscodeVideoProfile {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -64,6 +65,7 @@ pub(super) fn profile_svtav1() -> TranscodeVideoProfile {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -87,6 +89,7 @@ pub(super) fn profile_libaom() -> TranscodeVideoProfile {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -110,6 +113,7 @@ pub(super) fn profile_1080p() -> TranscodeVideoProfile {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
     }
 }
 
@@ -252,6 +256,7 @@ pub(super) fn profile_vaapi(
         decode,
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
         copy_compatible: false,
     }
 }
@@ -308,6 +313,7 @@ pub(super) fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVide
         decode,
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
         copy_compatible: false,
     }
 }

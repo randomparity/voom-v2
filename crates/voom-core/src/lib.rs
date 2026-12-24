@@ -42,6 +42,10 @@ pub mod config {
     pub use crate::runtime::config::{Config, EnvSource, LogFormat, MapEnv, ProcessEnv};
 }
 
+pub mod encoder_options {
+    pub use crate::media::encoder_options::{EncoderOptionContext, EncoderOptions};
+}
+
 pub mod encoder_tuning {
     pub use crate::media::encoder_tuning::{
         AdaptiveQuantization, DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, EncoderTuning, TuningSupport,
@@ -137,6 +141,7 @@ pub use encoder_caps::{
     VideoEncoderBackend, codec_level_tenths, encoder_descriptor, nvidia_decoder_for_video_codec,
     pixel_format_bit_depth, vaapi_video_decode_codec, video_pixel_format_depth,
 };
+pub use encoder_options::{EncoderOptionContext, EncoderOptions};
 pub use encoder_tuning::{
     AdaptiveQuantization, DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, EncoderTuning, TuningSupport,
 };
@@ -205,4 +210,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;

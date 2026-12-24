@@ -1109,3 +1109,41 @@ fn inline_encoder_tuning_is_checked_against_the_encoder() {
         ["invalid_video_profile_setting"]
     );
 }
+
+#[test]
+fn inline_encoder_options_are_checked_against_the_list_of_the_encoder() {
+    let inline = |settings: &str| {
+        format!("policy \"p\" {{ phase a {{ transcode video to hevc {{ {settings} }} }} }}")
+    };
+    let x265 = "encoder: libx265 crf: 23 preset: medium";
+    for settings in [
+        r#"encoder_options { "psy-rd": "2.0"  "rskip": "1" }"#,
+        "encoder_options {\n  // softer\n  \"deblock\": \"-1,-1\"\n}",
+        "encoder_options { }",
+        r#"encoder_options { "sao": "0" } b_frames: 4"#,
+    ] {
+        let found = codes(&inline(&format!("{x265} {settings}")));
+        assert!(found.is_empty(), "{settings}: {found:?}");
+    }
+    for settings in [
+        r#"encoder_options { "psy-rd": "9" }"#,
+        r#"encoder_options { "csv": "/tmp/x" }"#,
+        r#"encoder_options { "bframes": "4" }"#,
+        r#"encoder_options { "made-up": "4" }"#,
+        r#"encoder_options { "sao": "0" "sao": "1" }"#,
+        r#"encoder_options { "sao": "0" } encoder_options { "rect": "1" }"#,
+        r#"b_frames: 0 encoder_options { "b-adapt": "2" }"#,
+    ] {
+        assert_eq!(
+            codes(&inline(&format!("{x265} {settings}"))),
+            ["invalid_video_profile_setting"],
+            "{settings}"
+        );
+    }
+    assert_eq!(
+        codes(&inline(
+            r#"encoder: hevc_vaapi qp: 23 encoder_options { "sao": "0" }"#
+        )),
+        ["invalid_video_profile_setting"]
+    );
+}

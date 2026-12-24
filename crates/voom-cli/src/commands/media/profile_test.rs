@@ -27,6 +27,7 @@ fn profile_data_maps_every_field_from_video_profile() {
         decode: voom_core::VideoDecodeMode::default(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
         retired_at: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()),
     };
 
@@ -80,9 +81,10 @@ fn vaapi_fields_convert_to_a_qp_profile_with_no_preset() {
         decode: VideoDecodeBackendArg::Vaapi,
         deinterlace: DeinterlaceArg::Off,
         tuning: crate::cli::EncoderTuningFields::default(),
+        encoder_options: Vec::new(),
     };
 
-    let new = NewVideoProfile::from(fields);
+    let new = NewVideoProfile::try_from(fields).unwrap();
 
     assert_eq!(new.qp, Some(23));
     assert!(new.preset.is_none());
@@ -125,15 +127,17 @@ fn a_supplied_preset_survives_the_conversion() {
             adaptive_quantization: Some(crate::cli::AdaptiveQuantizationArg::Both),
             adaptive_quantization_strength: Some(12),
         },
+        encoder_options: vec![("sao".to_owned(), "0".to_owned())],
     };
 
-    let new = NewVideoProfile::from(fields);
+    let new = NewVideoProfile::try_from(fields).unwrap();
 
     assert_eq!(new.preset.as_deref(), Some("slow"));
     assert_eq!(new.crf, Some(20));
     assert!(new.qp.is_none());
     assert!(new.decode.is_software());
     assert_eq!(new.deinterlace, voom_core::DeinterlaceMode::Auto);
+    assert_eq!(new.encoder_options.get("sao"), Some("0"));
     assert_eq!(
         new.tuning.parts().join(";"),
         "lookahead_frames=40;b_frames=3;keyframe_seconds=5;maxrate_kbps=8000;bufsize_kbps=16000;\
@@ -167,6 +171,7 @@ fn profile_data_reports_a_vaapi_profiles_qp_and_omits_its_preset() {
         decode: voom_core::VideoDecodeMode::vaapi(),
         deinterlace: voom_core::DeinterlaceMode::Off,
         tuning: voom_core::EncoderTuning::default(),
+        encoder_options: voom_core::EncoderOptions::default(),
         retired_at: None,
     };
 

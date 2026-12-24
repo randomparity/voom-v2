@@ -38,7 +38,32 @@ pub enum ExprAst {
         span: crate::SourceSpan,
     },
     FieldPath(Spanned<String>),
+    /// `{ "name": "value" … }`, only as the value of [`ENCODER_OPTIONS`].
+    Map {
+        entries: Vec<(Spanned<String>, Spanned<String>)>,
+        span: crate::SourceSpan,
+    },
 }
+
+impl ExprAst {
+    /// The options of an [`ENCODER_OPTIONS`] block.
+    ///
+    /// # Errors
+    /// Returns `Err` when this is not a block, or when it sets an option twice.
+    pub(crate) fn encoder_options(&self) -> Result<voom_core::EncoderOptions, String> {
+        let Self::Map { entries, .. } = self else {
+            return Err(format!("{ENCODER_OPTIONS} must be a block"));
+        };
+        voom_core::EncoderOptions::from_pairs(
+            entries
+                .iter()
+                .map(|(name, value)| (name.value.clone(), value.value.clone())),
+        )
+    }
+}
+
+/// The one setting whose value is a block.
+pub(crate) const ENCODER_OPTIONS: &str = "encoder_options";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatementAst {

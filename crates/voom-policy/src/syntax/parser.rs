@@ -1,3 +1,4 @@
+use super::ast::ENCODER_OPTIONS;
 use crate::{
     DiagnosticCode, DiagnosticStage, ExprAst, PhaseAst, PolicyAst, PolicyDiagnostic, SettingAst,
     SourceSpan, Spanned, StatementAst, line_column,
@@ -137,12 +138,13 @@ impl<'a> Parser<'a> {
     fn parse_setting_block(&mut self) -> Result<Vec<SettingAst>, ParseError> {
         self.skip_ws_and_comments();
         self.expect_byte(b'{')?;
-        self.parse_setting_list()
+        self.parse_setting_list(false)
     }
 
     /// Parses a `key: value` setting list up to and through the closing `}`.
-    /// Assumes the opening `{` has already been consumed.
-    fn parse_setting_list(&mut self) -> Result<Vec<SettingAst>, ParseError> {
+    /// Assumes the opening `{` has already been consumed. `encoder_options` tells whether the
+    /// list may hold that block.
+    fn parse_setting_list(&mut self, encoder_options: bool) -> Result<Vec<SettingAst>, ParseError> {
         let mut settings = Vec::new();
         loop {
             self.skip_ws_and_comments();
@@ -155,11 +157,52 @@ impl<'a> Parser<'a> {
 
             let key = self.parse_identifier()?;
             self.skip_ws_and_comments();
-            self.expect_byte(b':')?;
-            let value = self.parse_expr()?;
+            let value = if encoder_options && key.value == ENCODER_OPTIONS {
+                self.parse_encoder_options()?
+            } else {
+                self.expect_byte(b':')?;
+                self.parse_expr()?
+            };
             settings.push(SettingAst { key, value });
         }
         Ok(settings)
+    }
+
+    /// Parses `{ "name": "value" … }`.
+    fn parse_encoder_options(&mut self) -> Result<ExprAst, ParseError> {
+        let start = self.cursor;
+        self.expect_byte(b'{')?;
+        let mut entries = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.consume_byte(b'}') {
+                break;
+            }
+            if self.peek_byte() != Some(b'"') {
+                return Err(self.error_at(
+                    self.cursor,
+                    "encoder_options takes quoted names and values, such as `\"psy-rd\": \"2.0\"`",
+                ));
+            }
+            let name = self.parse_string()?;
+            self.skip_ws_and_comments();
+            self.expect_byte(b':')?;
+            self.skip_ws_and_comments();
+            if self.peek_byte() != Some(b'"') {
+                return Err(self.error_at(
+                    self.cursor,
+                    format!(
+                        "the value of encoder option `{}` must be quoted",
+                        name.value
+                    ),
+                ));
+            }
+            entries.push((name, self.parse_string()?));
+        }
+        Ok(ExprAst::Map {
+            entries,
+            span: SourceSpan::new(start, self.cursor),
+        })
     }
 
     /// Handle the two brace-body statements whose bodies are settings, not
@@ -187,7 +230,7 @@ impl<'a> Parser<'a> {
             StatementAst::TranscodeInline {
                 keyword: keyword.clone(),
                 header,
-                settings: inner.parse_setting_list()?,
+                settings: inner.parse_setting_list(true)?,
                 span,
             }
         } else {
