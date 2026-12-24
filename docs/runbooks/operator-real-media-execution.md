@@ -592,7 +592,6 @@ transcode video to hevc {
 - The value is a whole number from 1 to 1000. `none` means no limit, the same as leaving it out.
 - The size is known only when the file is finished, so a kept original takes as long as a
   converted one. Later runs do not try it again; see "Output, re-runs, and partial failure".
-- The limit does not apply when the video is only copied into another container.
 - Only a policy with its video settings inline can have a limit. Stored profiles have none.
 - Leave the limit out when size is not the reason for the conversion, such as for a device that
   plays only HEVC.

@@ -17,7 +17,8 @@ with the original kept ([ADR 0174](0174-a-video-step-can-keep-the-original.md)),
 2. The ffmpeg worker compares the finished file with the file it replaces, both as whole files. A
    result above the limit ends as `original_kept` with both sizes and the limit. A result exactly at
    the limit is accepted.
-3. A video that is only copied into another container is not measured.
+3. The worker does not measure a request that only copies the video into another container. The
+   control plane makes no such request today: every planned video step encodes and is measured.
 4. Stored profiles have no limit. The worker protocol becomes version 13.
 
 ## Consequences
