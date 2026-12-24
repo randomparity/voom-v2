@@ -598,6 +598,52 @@ transcode video to hevc {
 
 See [ADR 0175](../adr/0175-size-limit-for-converted-files.md).
 
+#### Quality target
+
+With `quality_target` you state the wanted quality, and VOOM finds the encoder setting for each file:
+
+```
+transcode video to hevc {
+  encoder: hevc_nvenc
+  preset: p5
+  quality_target { metric: vmaf  average: 94  worst_scenes: 88 }
+  max_size_percent: 80
+  on_conflict: keep_original
+}
+```
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `metric` | `vmaf`, from 1 to 100, or `xpsnr`, from 1 to 60 decibels | `vmaf` |
+| `average` | the average score of all frames | required |
+| `worst_scenes` | 95 percent of all 4-second scenes must reach this score | not checked |
+| `max_size_percent` | see "Size limit" | `100` with a target |
+| `on_conflict` | what to do when target and size limit exclude each other | `keep_original` |
+
+- Scores are whole numbers.
+- A target replaces `crf`, `cq`, `qp` and `bitrate_kbps`. It works with every encoder but
+  VideoToolbox, and only in a policy with its video settings inline.
+- VOOM encodes samples with up to eight settings, encodes the whole file with the best one, then
+  scores every frame. A result that is more than 0.5 below the average, or whose worst scenes miss
+  their score, is encoded once more. If the second one misses too, the original stays. `favor_size`
+  uses the result of the first encode even if it misses. For one hour of 1080p video, the search
+  took 3 to 6 minutes and the check 13 minutes on the test machine.
+- `keep_original` keeps the original when target and size limit cannot both be met. `favor_quality`
+  ignores the size limit. `favor_size` takes the best quality that fits the size limit, also below
+  the target.
+- `voom file explain` shows under `quality` each setting tried, its score and the scores of the
+  finished file. Of the many similar commands for the samples it shows one encode and one score for
+  each setting; `details` has the positions of the others.
+- VMAF needs an FFmpeg built with `libvmaf`, XPSNR needs FFmpeg 7.1 or newer. A worker tests both when
+  it starts. If no worker on the file's node has the metric, the file fails and the message names it.
+- While a job runs, its samples and encodes are in a folder `voom-quality-…` in the staging folder.
+  Plan space there for one more copy of each file being converted. If a worker or the node agent is
+  killed, the agent removes the folder when the step ends or at its next start.
+- With several jobs at once (`max_parallel_jobs`), each one uses its share of the processors for
+  scoring.
+
+See [ADR 0176](../adr/0176-find-the-setting-for-a-wanted-quality.md).
+
 #### Encoder options
 
 These are options of one encoder, under the encoder's own names. Both names and values are quoted:
@@ -832,8 +878,8 @@ wrote are removed separately; see "Worker output in staging" below.
   numbers. Later runs skip the step while the file and the video settings are the same. When a later
   phase of the policy changes the file, such as its audio, the next run tests the video once more. To convert
   these videos again, start a run with `--retest`; it applies to all files of the run. Together
-  with `--resume-job-id` it does not repeat phases that the failed run finished. The setting
-  `max_size_percent` can lead to this; see "Size limit"
+  with `--resume-job-id` it does not repeat phases that the failed run finished. The settings
+  `max_size_percent` and `quality_target` can lead to this; see "Size limit" and "Quality target"
   ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
 - **`verify artifact` is a durable read-only phase.** A successful phase reports
   `outcome: "verified"` without advancing the file version. Both

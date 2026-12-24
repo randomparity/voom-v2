@@ -9,7 +9,7 @@ mod video;
 #[cfg(test)]
 mod handler_test_support;
 
-use crate::ffmpeg::{FfmpegConfig, FfmpegError};
+use crate::ffmpeg::{FfmpegConfig, FfmpegError, Progress};
 use crate::observe::ObserveError;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
@@ -171,6 +171,7 @@ fn handle_operation_with_config(
         };
         let (recorder, tool_runs) = ToolRunRecorder::channel();
         config.tool_runs = recorder;
+        config.progress = Progress::default();
 
         match operation {
             OperationKind::TranscodeVideo => {
@@ -192,6 +193,7 @@ fn handle_operation_with_config(
                         active_message: "video transcode in progress",
                     },
                     tool_runs,
+                    config.progress.clone(),
                     async move { handle_transcode_video(&payload, &config).await },
                 )
             }
@@ -214,6 +216,7 @@ fn handle_operation_with_config(
                         active_message: "audio transcode in progress",
                     },
                     tool_runs,
+                    config.progress.clone(),
                     async move { handle_transcode_audio(&payload, &config).await },
                 )
             }
@@ -236,6 +239,7 @@ fn handle_operation_with_config(
                         active_message: "audio extraction in progress",
                     },
                     tool_runs,
+                    config.progress.clone(),
                     async move { handle_extract_audio(&payload, &config).await },
                 )
             }

@@ -28,6 +28,19 @@ pub enum QualityDomain {
     BitrateKbps { min: u32, max: u32 },
 }
 
+impl QualityDomain {
+    /// The name of the setting in a policy and in an `FFmpeg` command.
+    #[must_use]
+    pub const fn setting_name(self) -> &'static str {
+        match self {
+            Self::Crf { .. } => "crf",
+            Self::Cq { .. } => "cq",
+            Self::Qp { .. } => "qp",
+            Self::BitrateKbps { .. } => "bitrate_kbps",
+        }
+    }
+}
+
 /// Whether an encoder executes in software or on a named accelerator backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VideoEncoderBackend {

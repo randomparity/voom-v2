@@ -81,7 +81,7 @@ transcode video to hevc {
   spoils the score. `maxrate_kbps` is allowed; if it makes the target unreachable, section 4
   applies.
 - **XPSNR** is a second measure in decibels. Its values differ much between files: videos with a
-  VMAF near 95 had 34 to 43. There is no general target value, so the goals use VMAF only. The
+  VMAF near 95 had 35 to 43. There is no general target value, so the goals use VMAF only. The
   brightness part of the picture counts, and a frame without any difference counts as 60.
 
 ## 2. How a setting is found
@@ -170,8 +170,9 @@ limit. The finished file can also miss, although the samples looked good.
 **A step without a new file.** Today each finished video step must deliver a file. A new result,
 `original_kept`, carries the reason and numbers instead:
 
-- The worker removes its files; the node agent and the control plane accept no output for this
-  result only, and nothing is published.
+- The worker removes its files, and the node agent removes the planned output and what a killed
+  worker left. The node agent and the control plane accept no output for this result only, and
+  nothing is published.
 - The rule "no record, no change" stays: without a change, no encode record is required.
 - The file's phase counts as `skipped`. That result exists today, and later phases go on with the
   original. The run ends as successful.

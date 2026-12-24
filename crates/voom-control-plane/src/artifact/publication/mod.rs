@@ -30,8 +30,8 @@ use voom_store::repo::media::artifacts::{
 };
 use voom_store::repo::media::identity::NewMediaSnapshot;
 use voom_worker_protocol::{
-    MediaDispatch, MediaPlannedOutput, OwnerObservedEvidence, OwnerProbeEvidence, ToolRunPurpose,
-    decode_media_dispatch,
+    MediaDispatch, MediaPlannedOutput, OwnerObservedEvidence, OwnerProbeEvidence, QualityReport,
+    ToolRunPurpose, decode_media_dispatch,
 };
 
 mod audio;
@@ -217,7 +217,7 @@ pub(crate) async fn stage_in_tx(
             .await?;
         return Ok(None);
     }
-    require_tool_runs_in_tx(cp, tx, context.lease_id, &outputs).await?;
+    require_tool_runs_in_tx(cp, tx, context.lease_id, &outputs, &input.result).await?;
     let (observed, raw) =
         validate_owner_evidence_in_tx(cp, tx, &publication, &dispatch, &outputs, encoded, now)
             .await?;
@@ -238,13 +238,28 @@ pub(crate) async fn stage_in_tx(
     Ok(Some(PendingMedia { context, commits }))
 }
 
-/// Every output must have the record of the finished run that wrote it (ADR 0167).
+/// Every output must have the record of the finished run that wrote it (ADR 0167). An encode for a
+/// quality target writes to a name of its own, which the result states (ADR 0176).
 async fn require_tool_runs_in_tx(
     cp: &ControlPlane,
     tx: &mut StoreTx<'_>,
     lease_id: LeaseId,
     outputs: &[MediaPlannedOutput],
+    result: &Value,
 ) -> Result<(), VoomError> {
+    let quality = result
+        .get("quality")
+        .map(QualityReport::deserialize)
+        .transpose()
+        .map_err(|error| malformed(&format!("quality report: {error}")))?;
+    let written_as = quality
+        .as_ref()
+        .map(|report| {
+            let last = report.encodes.last().map(|encode| &encode.written_as);
+            last.filter(|name| !name.is_empty())
+                .ok_or_else(|| malformed("a new file without its encode"))
+        })
+        .transpose()?;
     let writes = [ToolRunPurpose::Encode, ToolRunPurpose::Remux].map(ToolRunPurpose::as_str);
     let mut runs = cp.tool_runs().list_for_lease_in_tx(tx, lease_id).await?;
     runs.retain(|run| {
@@ -255,7 +270,7 @@ async fn require_tool_runs_in_tx(
                 .is_some_and(|result| result.exit_code == Some(0))
     });
     for output in outputs {
-        let locator = output.provider_relative_locator.as_str();
+        let locator = written_as.map_or(output.provider_relative_locator.as_str(), String::as_str);
         if !runs.iter().any(|run| {
             run.command
                 .args

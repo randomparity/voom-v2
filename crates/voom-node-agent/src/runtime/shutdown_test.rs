@@ -684,7 +684,8 @@ async fn a_crashed_worker_release_does_not_wait_out_the_retry_budget() {
     let (children, server) = tokio::join!(
         supervisor.start_all(vec![ChildSpec::from_worker(
             &fixture.worker(1),
-            credentials()
+            credentials(),
+            1,
         )]),
         fixture.start_pending_server(),
     );

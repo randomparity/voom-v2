@@ -42,6 +42,7 @@ fn readiness_parser_accepts_strict_structured_accelerator_metadata() {
     let bound = LocalWorkerBound {
         addr: SocketAddr::V4("127.0.0.1:4321".parse().unwrap()),
         accelerator: Some(vaapi_descriptor()),
+        quality_metrics: Vec::new(),
     };
     let line = format!("BOUND {}", serde_json::to_string(&bound).unwrap());
     assert_eq!(parse_bound_line(&line).unwrap(), bound);
@@ -99,7 +100,7 @@ async fn child_receives_direct_argv_and_exact_environment_then_exits_on_eof() {
         record.argv,
         ["literal arg", "$(must-not-execute)", "semi;colon"]
     );
-    assert_eq!(record.env.len(), 4, "unexpected child environment size");
+    assert_eq!(record.env.len(), 5, "unexpected child environment size");
     for (name, value) in [
         ("VOOM_WORKER_BIND", "127.0.0.1:0"),
         ("VOOM_WORKER_EPOCH", "3"),
@@ -159,7 +160,7 @@ async fn remux_child_receives_only_its_explicit_mkvmerge_dependency() {
     assert!(!record.env.contains_key("VOOM_FFMPEG_BIN"));
     assert!(!record.env.contains_key("VOOM_FFPROBE_BIN"));
     assert!(!record.env.contains_key("VOOM_NVIDIA_SMI_BIN"));
-    assert_eq!(record.env.len(), 5, "unexpected child environment size");
+    assert_eq!(record.env.len(), 6, "unexpected child environment size");
 }
 
 #[tokio::test]
@@ -198,7 +199,7 @@ async fn probe_child_receives_only_its_explicit_ffprobe_dependency() {
         Some("native")
     );
     assert!(!record.env.contains_key(FFMPEG_PROFILE_ENV));
-    assert_eq!(record.env.len(), 6, "unexpected child environment size");
+    assert_eq!(record.env.len(), 7, "unexpected child environment size");
 
     supervisor.shutdown_all(children).await.unwrap();
     server.stop().await;
@@ -213,6 +214,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
     let bound = LocalWorkerBound {
         addr: SocketAddr::V4(server.bound()),
         accelerator: Some(descriptor.clone()),
+        quality_metrics: Vec::new(),
     };
     fixture.write(
         &format!("BOUND {}", serde_json::to_string(&bound).unwrap()),
@@ -243,16 +245,12 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
         .await
         .unwrap();
     let record = fixture.record();
+    let device = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     for (name, expected) in [
-        (
-            "VOOM_NVIDIA_DEVICE",
-            "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-        ),
+        ("VOOM_NVIDIA_DEVICE", device),
         ("VOOM_NVIDIA_MAX_SESSIONS", "2"),
-        (
-            "CUDA_VISIBLE_DEVICES",
-            "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-        ),
+        ("CUDA_VISIBLE_DEVICES", device),
+        ("VOOM_PARALLEL_JOBS", "1"),
     ] {
         assert_eq!(record.env.get(name).map(String::as_str), Some(expected));
     }
@@ -282,6 +280,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
     let bound = LocalWorkerBound {
         addr: SocketAddr::V4(server.bound()),
         accelerator: Some(VideoAcceleratorDescriptor::Nvidia(mismatched)),
+        quality_metrics: Vec::new(),
     };
     fixture.write(
         &format!("BOUND {}", serde_json::to_string(&bound).unwrap()),
@@ -744,6 +743,7 @@ fn main() {
                 max_parallel: 1,
             },
             credentials,
+            1,
         )
     }
 
@@ -873,6 +873,7 @@ sys.stdout.flush()
                 max_parallel: 1,
             },
             credentials,
+            1,
         )
     }
 
@@ -1061,7 +1062,7 @@ async fn mixed_workers_receive_independent_explicit_profiles() {
             Some(expected)
         );
         assert!(!environment.contains_key(FFMPEG_PROFILE_ENV));
-        assert_eq!(environment.len(), 6);
+        assert_eq!(environment.len(), 7);
     }
     supervisor.shutdown_all(children).await.unwrap();
     native_server.stop().await;

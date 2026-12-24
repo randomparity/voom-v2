@@ -219,3 +219,10 @@ async fn deinterlaced_output_that_is_still_marked_interlaced_is_refused() {
         }
     }
 }
+
+#[test]
+fn packets_are_added_up_for_the_video_and_for_the_rest() {
+    assert_eq!(packet_bytes("0,10\n1,3\n\n0,5,\n2,4\n", 0), Some((15, 7)));
+    assert_eq!(packet_bytes("0,10\n1,3\n", 1), Some((3, 10)));
+    assert_eq!(packet_bytes("0,N/A\n", 0), None);
+}

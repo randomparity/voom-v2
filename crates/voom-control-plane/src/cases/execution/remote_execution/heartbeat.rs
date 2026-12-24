@@ -1,7 +1,7 @@
 //! Remote node and lease heartbeat refresh.
 
 use time::Duration;
-use voom_core::VoomError;
+use voom_core::{VoomError, WorkerReadiness};
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 
@@ -149,6 +149,11 @@ impl ControlPlane {
                 input.readiness,
             )
             .await?;
+        if input.readiness == WorkerReadiness::Ready {
+            self.workers()
+                .set_quality_metrics_in_tx(&mut tx, worker.id, &input.quality_metrics)
+                .await?;
+        }
         let outcome = RemoteWorkerReadinessOutcome {
             node_id: input.node_id,
             incarnation_id: input.incarnation_id,

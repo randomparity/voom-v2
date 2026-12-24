@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use voom_core::ids::{ArtifactCommitIntentId, ArtifactCommitRecordId};
+use voom_core::quality_target::QualityMetric;
 use voom_core::{
     ArtifactAccessMode, ArtifactHandleId, FailureClass, FileLocationId, FileVersionId, LeaseId,
     NodeId, NodeIncarnationEndReason, NodeIncarnationId, NodeIncarnationStatus, StorageRootId,
@@ -792,6 +793,9 @@ pub struct ActivateOutcome {
 pub struct WorkerReadinessRequest {
     pub incarnation_id: NodeIncarnationId,
     pub readiness: WorkerReadiness,
+    /// What a ready worker has proven; nothing for one that is not ready.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quality_metrics: Vec<QualityMetric>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

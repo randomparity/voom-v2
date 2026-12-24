@@ -52,6 +52,7 @@ fn transcode_video_result_status_serializes_as_transcoded() {
         output_height: 1080,
         output_pixel_format: "yuv420p".to_owned(),
         hardware_assignment: None,
+        quality: None,
         copied_video: false,
     });
 
@@ -359,4 +360,50 @@ fn a_kept_original_states_its_reason_and_numbers_and_names_no_output() {
     with_output["output"] = serde_json::json!({"size_bytes": 2, "content_hash": "blake3:b"});
     let error = serde_json::from_value::<TranscodeVideoResult>(with_output).unwrap_err();
     assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
+fn each_reason_for_a_kept_original_states_its_numbers() {
+    let missed = |wanted_worst_scenes| {
+        OriginalKeptReason::MissedTarget(MissedTarget {
+            average: Score(9012),
+            wanted_average: 94,
+            worst_scenes: Score(8001),
+            wanted_worst_scenes,
+        })
+    };
+    for (reason, text) in [
+        (
+            OriginalKeptReason::EstimateOverSizeLimit(EstimateOverSizeLimit {
+                source_bytes: 1000,
+                estimated_bytes: 990,
+                max_size_percent: 80,
+            }),
+            "the new file would have had about 990 bytes and the original has 1000; the limit is \
+             80 %",
+        ),
+        (
+            OriginalKeptReason::TargetOutOfReach(TargetOutOfReach {
+                best_average: Score(8731),
+                wanted_average: 94,
+            }),
+            "no setting reached the wanted average of 94; the best was 87.31",
+        ),
+        (
+            missed(Some(88)),
+            "the new file scored 90.12 of the wanted 94 on average and 80.01 of the wanted 88 in \
+             its worst scenes",
+        ),
+        (
+            missed(None),
+            "the new file scored 90.12 of the wanted 94 on average and 80.01 in its worst scenes",
+        ),
+    ] {
+        assert_eq!(reason.to_string(), text);
+        let json = serde_json::to_value(&reason).unwrap();
+        assert_eq!(
+            serde_json::from_value::<OriginalKeptReason>(json).unwrap(),
+            reason
+        );
+    }
 }

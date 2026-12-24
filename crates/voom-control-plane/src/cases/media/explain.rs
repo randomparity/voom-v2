@@ -15,7 +15,7 @@ use voom_store::repo::execution::policy_decisions::RecordedDecision;
 use voom_store::repo::execution::tool_runs::ToolRun;
 use voom_store::tx::begin_read_only;
 
-use voom_worker_protocol::OriginalKeptReason;
+use voom_worker_protocol::{OriginalKeptReason, QualityReport};
 
 use crate::ControlPlane;
 use crate::kept_originals::is_original_kept;
@@ -124,6 +124,8 @@ pub struct ExplainedWork {
     pub reused_commands: Vec<ExplainedCommand>,
     /// Set when this work ended with the original kept.
     pub original_kept: Option<ExplainedKept>,
+    /// Set when this work had a quality target.
+    pub quality: Option<ExplainedQuality>,
     pub note: Option<&'static str>,
 }
 
@@ -131,6 +133,13 @@ pub struct ExplainedWork {
 pub struct ExplainedKept {
     pub summary: String,
     /// The reason and the numbers it was decided on.
+    pub details: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExplainedQuality {
+    pub summary: String,
+    /// Every try and every encode of the whole file, with the positions of the samples.
     pub details: Value,
 }
 
@@ -363,6 +372,7 @@ impl ControlPlane {
             failures,
             reused_commands: reused.into_iter().map(ExplainedCommand::from).collect(),
             original_kept: explain_kept(work.result.as_ref())?,
+            quality: explain_quality(work.result.as_ref())?,
             note: unrecorded.then_some(NOT_RECORDED),
         })
     }
@@ -429,6 +439,23 @@ fn explain_kept(result: Option<&Value>) -> Result<Option<ExplainedKept>, VoomErr
     Ok(Some(ExplainedKept {
         summary: kept.to_string(),
         details: result["kept"].clone(),
+    }))
+}
+
+fn explain_quality(result: Option<&Value>) -> Result<Option<ExplainedQuality>, VoomError> {
+    let Some((result, details)) = result.and_then(|result| Some((result, result.get("quality")?)))
+    else {
+        return Ok(None);
+    };
+    let report = QualityReport::deserialize(details)
+        .map_err(|error| VoomError::database_context("quality report of a ticket", error))?;
+    let original = result
+        .pointer("/input_pre/size_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| VoomError::database("a quality report without its source size"))?;
+    Ok(Some(ExplainedQuality {
+        summary: report.summary(original),
+        details: details.clone(),
     }))
 }
 

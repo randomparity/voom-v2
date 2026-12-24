@@ -2808,6 +2808,7 @@ async fn fixture_with_options(
             incarnation_id,
             worker_id: worker.id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap();
@@ -3920,6 +3921,7 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
             incarnation_id,
             worker_id: worker.id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap();
@@ -4426,6 +4428,7 @@ async fn add_transcode_worker(
             incarnation_id: fixture.incarnation_id,
             worker_id: worker.id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await
         .unwrap();
@@ -4509,6 +4512,47 @@ async fn owner_node_transcode_is_not_leased_to_a_worker_that_cannot_run_it() {
         let (fixture, root, location) = transcode_fixture(accelerator).await;
         ready_transcode_ticket(&fixture, root, location, 0, profile).await;
         assert_missing_capability(&fixture, name).await;
+    }
+}
+
+#[tokio::test]
+async fn owner_node_transcode_with_a_quality_target_needs_a_worker_with_its_metric() {
+    let mut profile = software_profile();
+    profile.as_object_mut().unwrap().remove("crf");
+    profile["quality_target"] = json!({
+        "metric": "vmaf", "average": 94, "on_conflict": "keep_original"
+    });
+    for (name, extra, leased) in [
+        (
+            "proven",
+            json!({"quality_metrics": ["xpsnr", "vmaf"]}),
+            true,
+        ),
+        (
+            "another-metric",
+            json!({"quality_metrics": ["xpsnr"]}),
+            false,
+        ),
+        ("none", json!({"quality_metrics": []}), false),
+        ("not-reported", json!({}), false),
+    ] {
+        let (fixture, root, location) = transcode_fixture(None).await;
+        sqlx::query("UPDATE worker_capabilities SET extra = ? WHERE operation = 'transcode_video'")
+            .bind(extra.to_string())
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+        ready_transcode_ticket(&fixture, root, location, 0, profile.clone()).await;
+        if leased {
+            let outcome = fixture
+                .cp
+                .remote_acquire(fixture.acquire_input(name, name))
+                .await
+                .unwrap();
+            leased_dispatch(&outcome);
+        } else {
+            assert_missing_capability(&fixture, name).await;
+        }
     }
 }
 

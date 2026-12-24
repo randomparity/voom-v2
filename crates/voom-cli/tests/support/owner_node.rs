@@ -307,6 +307,7 @@ async fn activate_owner_media_workers(
             incarnation_id,
             worker_id: worker.worker_id,
             readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
         })
         .await?;
     }

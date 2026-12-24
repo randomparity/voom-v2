@@ -43,6 +43,7 @@ pub(super) fn profile_x265_main10() -> TranscodeVideoProfile {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 
@@ -68,6 +69,7 @@ pub(super) fn profile_svtav1() -> TranscodeVideoProfile {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 
@@ -93,6 +95,7 @@ pub(super) fn profile_libaom() -> TranscodeVideoProfile {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 
@@ -118,6 +121,7 @@ pub(super) fn profile_1080p() -> TranscodeVideoProfile {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 
@@ -262,6 +266,7 @@ pub(super) fn profile_vaapi(
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
         copy_compatible: false,
     }
 }
@@ -320,6 +325,7 @@ pub(super) fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVide
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
         copy_compatible: false,
     }
 }

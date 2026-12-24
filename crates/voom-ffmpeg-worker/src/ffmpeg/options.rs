@@ -86,7 +86,7 @@ pub(super) async fn check(
     Ok(())
 }
 
-/// Runs the encode of a job.
+/// Runs an encode with the settings of a job.
 ///
 /// # Errors
 /// Fails like any `FFmpeg` run, and also when the encoder ignored an option.
@@ -94,8 +94,9 @@ pub(super) async fn encode(
     config: &FfmpegConfig,
     command: Command,
     profile: &TranscodeVideoProfile,
+    purpose: ToolRunPurpose,
 ) -> Result<(), FfmpegError> {
-    let output = run_ffmpeg_command(config, command, ToolRunPurpose::Encode).await?;
+    let output = run_ffmpeg_command(config, command, purpose).await?;
     refuse_ignored(profile, &output.stderr)
 }
 

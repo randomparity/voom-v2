@@ -1,4 +1,4 @@
-use super::ast::ENCODER_OPTIONS;
+use super::ast::{ENCODER_OPTIONS, QUALITY_TARGET};
 use crate::{
     DiagnosticCode, DiagnosticStage, ExprAst, PhaseAst, PolicyAst, PolicyDiagnostic, SettingAst,
     SourceSpan, Spanned, StatementAst, line_column,
@@ -142,9 +142,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a `key: value` setting list up to and through the closing `}`.
-    /// Assumes the opening `{` has already been consumed. `encoder_options` tells whether the
-    /// list may hold that block.
-    fn parse_setting_list(&mut self, encoder_options: bool) -> Result<Vec<SettingAst>, ParseError> {
+    /// Assumes the opening `{` has already been consumed. `blocks` tells whether the list may hold
+    /// the settings whose value is a block.
+    fn parse_setting_list(&mut self, blocks: bool) -> Result<Vec<SettingAst>, ParseError> {
         let mut settings = Vec::new();
         loop {
             self.skip_ws_and_comments();
@@ -157,8 +157,10 @@ impl<'a> Parser<'a> {
 
             let key = self.parse_identifier()?;
             self.skip_ws_and_comments();
-            let value = if encoder_options && key.value == ENCODER_OPTIONS {
+            let value = if blocks && key.value == ENCODER_OPTIONS {
                 self.parse_encoder_options()?
+            } else if blocks && key.value == QUALITY_TARGET {
+                self.parse_quality_target()?
             } else {
                 self.expect_byte(b':')?;
                 self.parse_expr()?
@@ -198,6 +200,29 @@ impl<'a> Parser<'a> {
                 ));
             }
             entries.push((name, self.parse_string()?));
+        }
+        Ok(ExprAst::Map {
+            entries,
+            span: SourceSpan::new(start, self.cursor),
+        })
+    }
+
+    /// Parses `{ name: value … }`.
+    fn parse_quality_target(&mut self) -> Result<ExprAst, ParseError> {
+        let start = self.cursor;
+        self.expect_byte(b'{')?;
+        let mut entries = Vec::new();
+        for setting in self.parse_setting_list(false)? {
+            let (ExprAst::Identifier(value) | ExprAst::Number(value)) = setting.value else {
+                return Err(self.error_at(
+                    setting.key.span.start,
+                    format!(
+                        "`{}` must be a word or a whole number without quotes",
+                        setting.key.value
+                    ),
+                ));
+            };
+            entries.push((setting.key, value));
         }
         Ok(ExprAst::Map {
             entries,

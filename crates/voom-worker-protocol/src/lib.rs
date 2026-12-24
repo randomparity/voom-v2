@@ -68,6 +68,10 @@ pub use operations::publication::{
     CommitGroupResult, MAX_COMMIT_GROUP_OUTPUTS, OpenCommitGroupMember, OwnerObservedEvidence,
     OwnerObservedOutput, OwnerProbeEvidence, owner_dispatch_idempotency_key,
 };
+pub use operations::quality_report::{
+    QUALITY_FOLDER_PREFIX, QualityEncode, QualityReport, QualitySamples, QualityScores, QualityTry,
+    Score,
+};
 pub use operations::remux::{
     REMUX_CONTAINER_MKV, RemuxExpectedFacts, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult,
     RemuxSelection, RemuxStatus, RemuxStreamRef, RemuxTrackGroup, is_supported_remux_container,
@@ -78,22 +82,23 @@ pub use operations::scan_library::{
     encode_candidate_progress,
 };
 pub use operations::transcode_video::{
-    KeptOriginal, OriginalKeptReason, OverSizeLimit, TRANSCODE_VIDEO_CODEC,
-    TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CONTAINER,
-    TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE, TranscodeVideoExpectedFacts,
-    TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoProfile, TranscodeVideoRequest,
-    TranscodeVideoResult, TranscodedVideo, canonical_video_codec,
-    is_supported_transcode_video_codec, is_supported_transcode_video_container,
-    normalize_codec_token, validate_profile_against_descriptor,
+    EstimateOverSizeLimit, KeptOriginal, MissedTarget, OriginalKeptReason, OverSizeLimit,
+    TRANSCODE_VIDEO_CODEC, TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1,
+    TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
+    TargetOutOfReach, TranscodeVideoExpectedFacts, TranscodeVideoInput, TranscodeVideoOutput,
+    TranscodeVideoProfile, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
+    canonical_video_codec, is_supported_transcode_video_codec,
+    is_supported_transcode_video_container, normalize_codec_token,
+    validate_profile_against_descriptor,
 };
 pub use operations::verify_artifact::{
     VerifyArtifactExpectedFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
 pub use startup::{
     DEFAULT_WORKER_BIND, FFPROBE_STARTUP_COORDINATION_SECONDS, FFPROBE_STARTUP_TIMEOUT,
-    FFPROBE_VERSION_TIMEOUT, WORKER_BIND_ENV, WORKER_EPOCH_ENV, WORKER_ID_ENV, WORKER_SECRET_ENV,
-    WorkerStartupError, load_worker_bind_addr_from_env, load_worker_credentials_from_env,
-    serve_worker_http,
+    FFPROBE_VERSION_TIMEOUT, PARALLEL_JOBS_ENV, WORKER_BIND_ENV, WORKER_EPOCH_ENV, WORKER_ID_ENV,
+    WORKER_SECRET_ENV, WorkerStartupError, load_worker_bind_addr_from_env,
+    load_worker_credentials_from_env, serve_worker_http,
 };
 pub use tool_run::{
     ActiveToolRun, MAX_TOOL_RUN_LOG_BYTES, MediaTool, NodeToolRun, STARTUP_REPORTS_ENV,

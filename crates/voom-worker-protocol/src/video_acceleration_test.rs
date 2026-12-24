@@ -479,6 +479,7 @@ fn local_worker_bound_carries_a_tagged_accelerator_descriptor() {
     let bound = LocalWorkerBound {
         addr: "127.0.0.1:9000".parse().unwrap(),
         accelerator: Some(VideoAcceleratorDescriptor::Vaapi(vaapi_descriptor())),
+        quality_metrics: Vec::new(),
     };
     let value = serde_json::to_value(&bound).unwrap();
     assert_eq!(value["accelerator"]["backend"], "vaapi");
@@ -490,6 +491,7 @@ fn local_worker_bound_carries_a_tagged_accelerator_descriptor() {
     let software = LocalWorkerBound {
         addr: "127.0.0.1:9000".parse().unwrap(),
         accelerator: None,
+        quality_metrics: Vec::new(),
     };
     assert_eq!(
         serde_json::to_string(&software).unwrap(),

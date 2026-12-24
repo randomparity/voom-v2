@@ -50,6 +50,10 @@ pub enum ToolRunPurpose {
     StartupCheck,
     /// `FFmpeg` tries a profile's encoder options on a short test picture (ADR 0171).
     SettingsCheck,
+    /// `FFmpeg` encodes a sample of the video to find the setting for a quality target.
+    Sample,
+    /// `FFmpeg` compares an encode with its source.
+    Score,
 }
 
 impl ToolRunPurpose {
@@ -66,6 +70,8 @@ impl ToolRunPurpose {
             Self::ExtractSubtitles => "extract_subtitles",
             Self::StartupCheck => "startup_check",
             Self::SettingsCheck => "settings_check",
+            Self::Sample => "sample",
+            Self::Score => "score",
         }
     }
 }
@@ -179,7 +185,11 @@ pub struct ToolRunBatchOutcome {
 
 /// Where a worker sends its reports. The default sends them nowhere.
 #[derive(Clone, Default)]
-pub struct ToolRunRecorder(Option<Sink>);
+pub struct ToolRunRecorder {
+    sink: Option<Sink>,
+    /// Report a run only when it does not succeed.
+    only_failures: bool,
+}
 
 #[derive(Clone)]
 enum Sink {
@@ -189,7 +199,7 @@ enum Sink {
 
 impl fmt::Debug for ToolRunRecorder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.0 {
+        f.write_str(match &self.sink {
             None => "ToolRunRecorder(off)",
             Some(Sink::Channel(_)) => "ToolRunRecorder(channel)",
             Some(Sink::Stdout) => "ToolRunRecorder(stdout)",
@@ -211,7 +221,21 @@ impl ToolRunRecorder {
     #[must_use]
     pub fn channel() -> (Self, ToolRunReports) {
         let (sender, receiver) = unbounded_channel();
-        (Self(Some(Sink::Channel(sender))), ToolRunReports(receiver))
+        let recorder = Self {
+            sink: Some(Sink::Channel(sender)),
+            only_failures: false,
+        };
+        (recorder, ToolRunReports(receiver))
+    }
+
+    /// The same recorder for runs that repeat a reported one with another position in the file.
+    /// It reports such a run only when it does not succeed.
+    #[must_use]
+    pub fn only_failures(&self) -> Self {
+        Self {
+            sink: self.sink.clone(),
+            only_failures: true,
+        }
     }
 
     /// Report that `command` is about to start.
@@ -232,7 +256,8 @@ impl ToolRunRecorder {
             .try_fill_bytes(&mut run_id)
             .map_err(io::Error::other)?;
         let run_id = hex::encode(run_id);
-        if self.0.is_some() {
+        let mut unreported = None;
+        if self.sink.is_some() {
             let start = ToolRunStart {
                 run_id: run_id.clone(),
                 purpose,
@@ -257,10 +282,15 @@ impl ToolRunRecorder {
                     ),
                 ));
             }
-            self.send(ToolRunReport::Started(start));
+            if self.only_failures {
+                unreported = Some(start);
+            } else {
+                self.send(ToolRunReport::Started(start));
+            }
         }
         Ok(ActiveToolRun {
             recorder: self.clone(),
+            unreported,
             run_id,
             started: Instant::now(),
             ended: false,
@@ -272,7 +302,7 @@ impl ToolRunRecorder {
         reason = "stdout carries a worker's startup messages to its supervisor"
     )]
     fn send(&self, report: ToolRunReport) {
-        match &self.0 {
+        match &self.sink {
             None => {}
             // The reader is gone only when the caller has dropped the operation.
             Some(Sink::Channel(sender)) => drop(sender.send(report)),
@@ -299,8 +329,9 @@ fn cuda_visible_devices(command: &Command) -> Option<String> {
 #[must_use]
 pub fn startup_recorder() -> &'static ToolRunRecorder {
     static RECORDER: OnceLock<ToolRunRecorder> = OnceLock::new();
-    RECORDER.get_or_init(|| {
-        ToolRunRecorder(std::env::var_os(STARTUP_REPORTS_ENV).map(|_| Sink::Stdout))
+    RECORDER.get_or_init(|| ToolRunRecorder {
+        sink: std::env::var_os(STARTUP_REPORTS_ENV).map(|_| Sink::Stdout),
+        only_failures: false,
     })
 }
 
@@ -320,6 +351,8 @@ pub fn parse_startup_report(line: &str) -> Result<Option<ToolRunReport>, serde_j
 #[must_use = "dropping it reports the run as stopped"]
 pub struct ActiveToolRun {
     recorder: ToolRunRecorder,
+    /// The start of a run that is reported only when it does not succeed.
+    unreported: Option<ToolRunStart>,
     run_id: String,
     started: Instant,
     ended: bool,
@@ -361,6 +394,14 @@ impl ActiveToolRun {
         log: &[u8],
     ) {
         self.ended = true;
+        if self.recorder.only_failures {
+            if exit_code == Some(0) {
+                return;
+            }
+            if let Some(start) = self.unreported.take() {
+                self.recorder.send(ToolRunReport::Started(start));
+            }
+        }
         self.recorder.send(ToolRunReport::Ended(ToolRunEnd {
             run_id: self.run_id.clone(),
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),

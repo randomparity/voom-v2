@@ -21,6 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::timeout;
+use voom_core::quality_target::QualityMetric;
 use voom_core::{OperationKind, TicketOperation, VoomError, WorkerId, WorkerKind, WorkerStatus};
 use voom_store::repo::execution::accelerator_claims::{
     NewAcceleratorClaim, SqliteAcceleratorClaimRepo,
@@ -618,6 +619,7 @@ impl ControlPlane {
                 secret,
                 bound.addr,
                 bound.accelerator.as_ref(),
+                &bound.quality_metrics,
             )
             .await?;
             Ok::<_, VoomError>((stdin, bound))
@@ -648,6 +650,7 @@ impl ControlPlane {
         secret: &str,
         endpoint: SocketAddr,
         accelerator: Option<&VideoAcceleratorDescriptor>,
+        quality_metrics: &[QualityMetric],
     ) -> Result<(), VoomError> {
         let mut grant_ops = Vec::with_capacity(kind.operations().len());
         let mut max_parallel = serde_json::Map::new();
@@ -666,6 +669,9 @@ impl ControlPlane {
                 extra["accelerator"] = serde_json::to_value(accelerator).map_err(|error| {
                     VoomError::Internal(format!("serialize local accelerator descriptor: {error}"))
                 })?;
+            }
+            if op == OperationKind::TranscodeVideo {
+                extra["quality_metrics"] = serde_json::json!(quality_metrics);
             }
             self.record_capability(NewCapability {
                 worker_id,
@@ -860,32 +866,8 @@ fn parse_bound_line(bytes: &[u8]) -> Result<LocalWorkerBound, VoomError> {
     let line = std::str::from_utf8(bytes).map_err(|error| {
         VoomError::WorkerCrash(format!("local worker readiness line is not UTF-8: {error}"))
     })?;
-    let payload = line.strip_prefix("BOUND ").ok_or_else(|| {
-        VoomError::WorkerCrash("unexpected local worker stdout readiness prefix".to_owned())
-    })?;
-    let bound = if let Some(addr) = payload.strip_prefix("addr=") {
-        let addr = addr.trim().parse::<SocketAddr>().map_err(|error| {
-            VoomError::WorkerCrash(format!(
-                "local worker printed invalid bound address: {error}"
-            ))
-        })?;
-        LocalWorkerBound {
-            addr,
-            accelerator: None,
-        }
-    } else {
-        serde_json::from_str(payload).map_err(|error| {
-            VoomError::WorkerCrash(format!(
-                "local worker printed invalid bound metadata: {error}"
-            ))
-        })?
-    };
-    if let Some(accelerator) = bound.accelerator.as_ref() {
-        accelerator.validate_declaration().map_err(|message| {
-            VoomError::WorkerCrash(format!("invalid accelerator readiness metadata: {message}"))
-        })?;
-    }
-    Ok(bound)
+    LocalWorkerBound::parse(line)
+        .map_err(|message| VoomError::WorkerCrash(format!("local worker: {message}")))
 }
 
 fn validate_local_worker_config(

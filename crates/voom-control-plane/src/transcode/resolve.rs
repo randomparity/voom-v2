@@ -81,6 +81,7 @@ fn inline_to_worker_profile(s: &VideoProfileSettings) -> Result<TranscodeVideoPr
         tuning: s.tuning,
         encoder_options: s.encoder_options.clone(),
         max_size_percent: s.max_size_percent,
+        quality_target: s.quality_target,
     })
 }
 

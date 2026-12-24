@@ -1,10 +1,11 @@
 use crate::ffmpeg::{
-    FfmpegConfig, FfmpegError, InputProbe, VideoTranscodeInput, probe_input, run_ffmpeg_transcode,
+    FfmpegConfig, FfmpegError, InputProbe, OutputProbe, convert_to_target, probe_input,
+    run_ffmpeg_transcode,
 };
 use crate::observe::observe_file_facts;
 use std::path::{Path, PathBuf};
 use voom_worker_protocol::{
-    KeptOriginal, ObservedFileFacts, OriginalKeptReason, OverSizeLimit,
+    KeptOriginal, ObservedFileFacts, OriginalKeptReason, OverSizeLimit, QualityReport,
     TranscodeVideoExpectedFacts, TranscodeVideoRequest, TranscodeVideoResult, TranscodedVideo,
 };
 
@@ -67,39 +68,27 @@ pub async fn handle_transcode_video(
     }
     validate_video_hardware_binding(request, config, &input_probe)?;
 
-    let probe = run_ffmpeg_transcode(
-        config,
-        request,
-        VideoTranscodeInput {
-            width: input_probe.width,
-            height: input_probe.height,
-            codec: &input_probe.codec,
-            forced_subtitle_ordinals: &input_probe.forced_subtitle_ordinals,
-            has_unnamed_subtitles: input_probe.has_unnamed_subtitles,
-            cover_art: &input_probe.cover_art,
-            attachment_count: input_probe.attachment_count,
-            statistics_tags: &input_probe.statistics_tags,
-            unstated_colour: &input_probe.unstated_colour,
-            unmarked_field_order: input_probe.unmarked_field_order,
-            frame_rate: input_probe.frame_rate,
-            time_base: input_probe.time_base,
-            tags: &input_probe.tags,
-        },
-    )
-    .await
-    .map_err(TranscodeVideoError::from)?;
-    let (input_post, output) =
-        finalize_video_operation(&input_path, &output_path, &input_pre).await?;
-    if let Some(over) = over_size_limit(request, input_pre.size_bytes, output.size_bytes) {
-        return Ok(TranscodeVideoResult::OriginalKept(KeptOriginal {
-            provider: PROVIDER.to_owned(),
-            provider_version: config.provider_version.clone(),
-            input_pre,
-            input_post,
-            kept: OriginalKeptReason::OverSizeLimit(over),
-            hardware_assignment: request.hardware_assignment.clone(),
-        }));
-    }
+    let (converted, quality) = convert(config, request, &input_probe, input_pre.size_bytes)
+        .await
+        .map_err(TranscodeVideoError::from)?;
+    let input_post = observe_unchanged_input(&input_path, &input_pre).await?;
+    let probe = match converted {
+        Ok(probe) => probe,
+        Err(kept) => {
+            return Ok(TranscodeVideoResult::OriginalKept(KeptOriginal {
+                provider: PROVIDER.to_owned(),
+                provider_version: config.provider_version.clone(),
+                input_pre,
+                input_post,
+                kept,
+                quality,
+                hardware_assignment: request.hardware_assignment.clone(),
+            }));
+        }
+    };
+    let output = observe_file_facts(&output_path)
+        .await
+        .map_err(TranscodeVideoError::from)?;
 
     Ok(TranscodeVideoResult::Transcoded(TranscodedVideo {
         provider: PROVIDER.to_owned(),
@@ -112,9 +101,40 @@ pub async fn handle_transcode_video(
         output_width: probe.width,
         output_height: probe.height,
         output_pixel_format: probe.pixel_format,
+        quality,
         hardware_assignment: request.hardware_assignment.clone(),
         copied_video: request.copy_video,
     }))
+}
+
+/// Makes the new file, or says why the original stays.
+async fn convert(
+    config: &FfmpegConfig,
+    request: &TranscodeVideoRequest,
+    input: &InputProbe,
+    source_bytes: u64,
+) -> Result<
+    (
+        Result<OutputProbe, OriginalKeptReason>,
+        Option<QualityReport>,
+    ),
+    FfmpegError,
+> {
+    if let Some(target) = request.profile.quality_target
+        && !request.copy_video
+    {
+        let outcome = convert_to_target(config, request, target, input, source_bytes).await?;
+        return Ok((outcome.result, Some(outcome.report)));
+    }
+    let probe = run_ffmpeg_transcode(config, request, input.into()).await?;
+    let output = tokio::fs::metadata(&request.output.path)
+        .await
+        .map_err(|err| FfmpegError::FfmpegFailed(format!("reading the new file: {err}")))?;
+    let result = match over_size_limit(request, source_bytes, output.len()) {
+        Some(over) => Err(OriginalKeptReason::OverSizeLimit(over)),
+        None => Ok(probe),
+    };
+    Ok((result, None))
 }
 
 /// The source must still have the codec and pixel format that the plan was made for.
@@ -185,22 +205,16 @@ async fn prepare_video_operation(
     Ok(input_pre)
 }
 
-/// Shared post-ffmpeg flow for video transcode: re-observe the input and
-/// confirm it was untouched while the operation ran, then observe the output.
-/// Returns `(input_post, output)`.
-async fn finalize_video_operation(
+/// Confirms that the input was untouched while the operation ran.
+async fn observe_unchanged_input(
     input_path: &Path,
-    output_path: &Path,
     input_pre: &ObservedFileFacts,
-) -> Result<(ObservedFileFacts, ObservedFileFacts), TranscodeVideoError> {
+) -> Result<ObservedFileFacts, TranscodeVideoError> {
     let input_post = observe_file_facts(input_path)
         .await
         .map_err(TranscodeVideoError::from)?;
     verify_observed_match("input_post", input_pre, &input_post)?;
-    let output = observe_file_facts(output_path)
-        .await
-        .map_err(TranscodeVideoError::from)?;
-    Ok((input_post, output))
+    Ok(input_post)
 }
 
 #[cfg(test)]

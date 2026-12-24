@@ -585,3 +585,53 @@ async fn tool_requirements_fail_before_fresh_or_resume_jobs_open() {
         .unwrap();
     assert_eq!(jobs, 1, "resume preflight failure opened a new job");
 }
+
+#[tokio::test]
+async fn only_a_run_with_work_needs_a_worker_for_its_video_settings() {
+    let conditional = "  phase first {\n    container mkv\n  }\n  phase video {\n    \
+                       depends_on: [first]\n    run_if completed first\n";
+    for (codec, start, succeeds) in [
+        ("hevc", "  phase video {\n", true),
+        ("h264", "  phase video {\n", false),
+        ("h264", conditional, false),
+    ] {
+        let (cp, _tmp) = cp().await;
+        let created = cp
+            .create_policy_document(
+                "video",
+                &format!(
+                    "policy \"video\" {{\n{start}    transcode video to hevc \
+                     {{ encoder: hevc_nvenc preset: p5 cq: 28 }}\n  }}\n}}\n"
+                ),
+            )
+            .await
+            .unwrap();
+        let mut facts = reprobe_payload(codec);
+        facts["container"]["format_name"] = "matroska,webm".into();
+        let version = seed_version(&cp, "/lib/work/movie.mkv", "hash-work", facts).await;
+        let snapshot = latest_snapshot(&cp, version).await;
+        let input = cp
+            .create_policy_input_set(file_draft("video", &[snapshot]))
+            .await
+            .unwrap();
+
+        let ran = cp
+            .run_phase_barrier_with_runtimes(
+                created.version.id,
+                input.id,
+                ComplianceExecutionOptions::default(),
+                crate::workflow::WorkerRuntimeRegistry::new(),
+            )
+            .await;
+        assert_eq!(ran.is_ok(), succeeds, "{codec}: {ran:?}");
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(
+            jobs,
+            i64::from(succeeds),
+            "{codec}: a refused run opens no job"
+        );
+    }
+}

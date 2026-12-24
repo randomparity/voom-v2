@@ -138,7 +138,7 @@ async fn restart_child_reports_exhausted_startup_budget() {
     let mut failing_worker = worker();
     failing_worker.program = PathBuf::from("/bin/sh");
     failing_worker.args = vec![script.display().to_string(), starts.display().to_string()];
-    let spec = ChildSpec::from_worker(&failing_worker, credentials());
+    let spec = ChildSpec::from_worker(&failing_worker, credentials(), 1);
 
     let error = restart_child(&context(Arc::new(FakeControlPlane::default())), spec)
         .await

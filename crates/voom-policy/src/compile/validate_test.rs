@@ -1168,3 +1168,47 @@ fn an_inline_size_limit_is_a_percentage_or_none() {
         );
     }
 }
+
+#[test]
+fn an_inline_quality_target_is_checked_with_the_other_settings() {
+    let inline = |settings: &str| {
+        format!(
+            "policy \"p\" {{ phase a {{ transcode video to hevc {{ preset: medium \
+             encoder: libx265 {settings} }} }} }}"
+        )
+    };
+    for settings in [
+        "quality_target { average: 94 }",
+        "quality_target { metric: vmaf average: 94 worst_scenes: 88 } max_size_percent: 80",
+        "quality_target { metric: xpsnr average: 40 } max_size_percent: none",
+        "quality_target { average: 94 } on_conflict: favor_quality",
+        "quality_target { average: 94 } on_conflict: favor_size",
+        "quality_target { average: 94 } maxrate_kbps: 9000 bufsize_kbps: 18000",
+        "crf: 23 on_conflict: keep_original",
+    ] {
+        let found = codes(&inline(settings));
+        assert!(found.is_empty(), "{settings}: {found:?}");
+    }
+    for settings in [
+        "quality_target { }",
+        "quality_target { average: 94 } crf: 23",
+        "quality_target { average: 94 average: 95 }",
+        "quality_target { average: 94 median: 95 }",
+        "quality_target { average: 94 } on_conflict: favor_size max_size_percent: none",
+        "quality_target { average: 94 } on_conflict: whatever",
+        "quality_target { average: 94 } max_size_percent: 0",
+        "crf: 23 on_conflict: favor_quality",
+    ] {
+        assert_eq!(
+            codes(&inline(settings)),
+            ["invalid_video_profile_setting"],
+            "{settings}"
+        );
+    }
+    for unreadable in ["quality_target: 94", "quality_target { average: \"94\" }"] {
+        assert!(
+            parse_policy_source(&inline(unreadable)).is_err(),
+            "{unreadable}"
+        );
+    }
+}

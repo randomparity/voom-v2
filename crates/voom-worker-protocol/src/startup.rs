@@ -17,6 +17,8 @@ pub const WORKER_BIND_ENV: &str = "VOOM_WORKER_BIND";
 pub const WORKER_EPOCH_ENV: &str = "VOOM_WORKER_EPOCH";
 pub const WORKER_ID_ENV: &str = "VOOM_WORKER_ID";
 pub const WORKER_SECRET_ENV: &str = "VOOM_WORKER_SECRET";
+/// How many jobs the supervisor may run at the same time on this machine.
+pub const PARALLEL_JOBS_ENV: &str = "VOOM_PARALLEL_JOBS";
 /// Deadline for the ffprobe worker's dependency version probe.
 pub const FFPROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// Allowance around the version probe for worker startup, scheduling, and binding.
@@ -81,7 +83,8 @@ impl MediaToolProfile {
     }
 }
 
-/// Container-selected startup encloses four `FFmpeg` probes and one ffprobe probe.
+/// Container-selected startup encloses four `FFmpeg` probes, the quality metric tests, which run
+/// at the same time, and one ffprobe probe.
 /// Keep the native-only caller's existing readiness contract intact.
 #[must_use]
 pub const fn ffmpeg_startup_timeout(
@@ -96,7 +99,7 @@ pub const fn ffmpeg_startup_timeout(
         return native;
     }
     Duration::from_secs(
-        4 * ffmpeg
+        5 * ffmpeg
             .command_timeout(crate::VIDEOTOOLBOX_PROBE_TIMEOUT)
             .as_secs()
             + ffprobe

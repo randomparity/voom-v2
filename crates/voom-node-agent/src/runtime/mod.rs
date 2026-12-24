@@ -262,6 +262,8 @@ impl AgentRuntime {
             )
             .await?;
 
+        crate::quality_folders::remove_after_crash(&storage_root_bindings(&self.config.config)?)
+            .await;
         let specs = self.child_specs(&activation)?;
         let startup_supervisor =
             ChildSupervisor::new(self.shutdown_grace(), self.budgets.reap_after_kill)
@@ -473,6 +475,7 @@ impl AgentRuntime {
                 incarnation_id,
                 child.spec().credentials().worker_id,
                 WorkerReadiness::Ready,
+                child.quality_metrics(),
             )
             .await?;
         }
@@ -541,7 +544,11 @@ impl AgentRuntime {
                     worker_epoch: descriptor.worker_epoch,
                     secret: SecretString::from(random_hex(32)),
                 };
-                Ok(ChildSpec::from_worker(worker, credentials))
+                Ok(ChildSpec::from_worker(
+                    worker,
+                    credentials,
+                    self.config.config.max_parallel_jobs,
+                ))
             })
             .collect()
     }

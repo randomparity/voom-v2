@@ -367,6 +367,7 @@ async fn libsvtav1_av1_mkv_transcode_succeeds() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -424,6 +425,7 @@ async fn libaom_av1_mkv_transcode_succeeds() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -519,6 +521,7 @@ async fn av1_mp4_output_uses_av01_tag() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mp4", "av1", profile),
@@ -566,6 +569,7 @@ async fn downscale_applied_when_source_exceeds_cap() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -621,6 +625,7 @@ async fn copy_video_path_uses_stream_copy() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let mut request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -916,6 +921,7 @@ async fn pixel_format_constraint_is_honored_in_output() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
@@ -966,6 +972,7 @@ async fn output_codec_mismatch_is_malformed_result() {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     };
     let request = with_real_expected(
         basic_request(&input, &output, dir.path(), "mkv", "av1", profile),
@@ -1460,11 +1467,9 @@ async fn synthesize_through_worker(request: &TranscodeAudioRequest) -> Transcode
     .expect("worker readiness exceeded WORKER_PREFLIGHT_TIMEOUT")
     .unwrap()
     .unwrap();
-    let bound = ready
-        .strip_prefix("BOUND addr=")
+    let bound = voom_worker_protocol::LocalWorkerBound::parse(&ready)
         .expect("worker readiness")
-        .parse()
-        .unwrap();
+        .addr;
     let credentials = WorkerCredentials {
         worker_id: voom_core::WorkerId(737),
         worker_epoch: 1,

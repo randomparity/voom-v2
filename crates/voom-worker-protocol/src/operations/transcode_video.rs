@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::probe_file::ObservedFileFacts;
+use super::quality_report::{QualityReport, Score};
 use crate::conversion_tag::ConversionTag;
 
 use crate::VideoHardwareAssignment;
@@ -95,6 +96,8 @@ pub struct KeptOriginal {
     pub input_pre: ObservedFileFacts,
     pub input_post: ObservedFileFacts,
     pub kept: OriginalKeptReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware_assignment: Option<VideoHardwareAssignment>,
 }
@@ -105,6 +108,37 @@ pub struct KeptOriginal {
 pub enum OriginalKeptReason {
     /// The finished file was larger than the policy allows.
     OverSizeLimit(OverSizeLimit),
+    /// The samples showed that a file with the wanted quality would be larger than allowed.
+    EstimateOverSizeLimit(EstimateOverSizeLimit),
+    /// No setting of the encoder reached the wanted quality.
+    TargetOutOfReach(TargetOutOfReach),
+    /// The finished file did not have the wanted quality.
+    MissedTarget(MissedTarget),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstimateOverSizeLimit {
+    pub source_bytes: u64,
+    pub estimated_bytes: u64,
+    pub max_size_percent: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetOutOfReach {
+    pub best_average: Score,
+    pub wanted_average: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissedTarget {
+    pub average: Score,
+    pub wanted_average: u8,
+    pub worst_scenes: Score,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted_worst_scenes: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +161,39 @@ impl std::fmt::Display for OriginalKeptReason {
                 "the new file had {result_bytes} bytes and the original {source_bytes}; the limit \
                  is {max_size_percent} %"
             ),
+            Self::EstimateOverSizeLimit(EstimateOverSizeLimit {
+                source_bytes,
+                estimated_bytes,
+                max_size_percent,
+            }) => write!(
+                f,
+                "the new file would have had about {estimated_bytes} bytes and the original has \
+                 {source_bytes}; the limit is {max_size_percent} %"
+            ),
+            Self::TargetOutOfReach(TargetOutOfReach {
+                best_average,
+                wanted_average,
+            }) => write!(
+                f,
+                "no setting reached the wanted average of {wanted_average}; the best was \
+                 {best_average}"
+            ),
+            Self::MissedTarget(MissedTarget {
+                average,
+                wanted_average,
+                worst_scenes,
+                wanted_worst_scenes,
+            }) => {
+                write!(
+                    f,
+                    "the new file scored {average} of the wanted {wanted_average} on average and \
+                     {worst_scenes}"
+                )?;
+                if let Some(wanted) = wanted_worst_scenes {
+                    write!(f, " of the wanted {wanted}")?;
+                }
+                f.write_str(" in its worst scenes")
+            }
         }
     }
 }
@@ -144,6 +211,8 @@ pub struct TranscodedVideo {
     pub output_width: u32,
     pub output_height: u32,
     pub output_pixel_format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware_assignment: Option<VideoHardwareAssignment>,
     #[serde(default, skip_serializing_if = "is_false")]

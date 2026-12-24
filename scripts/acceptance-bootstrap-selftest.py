@@ -163,7 +163,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("ffprobe_profile", workers["remux"]["dependencies"])
 
     def test_container_readiness_receives_a_fresh_phase_after_provisioning(self):
-        for profile, override, expected in [("native", None, 500), ("container", None, 696), ("container", "500", 600), ("container", "10", 15)]:
+        for profile, override, expected in [("native", None, 500), ("container", None, 711), ("container", "500", 600), ("container", "10", 15)]:
             with self.subTest(profile=profile, override=override):
                 arguments = ["serve", "--workdir", str(Path(self.temp.name) / f"{profile}-{override}"), "--ffprobe-profile", profile]
                 if override is not None:
@@ -213,7 +213,7 @@ class BootstrapTests(unittest.TestCase):
             self.stack.start()
         self.assertTrue(self.stack.ready)
         self.assertEqual(len(self.stack.receipt["worker_ids"]), 6)
-        self.assertEqual(self.stack.startup_deadline, 896)
+        self.assertEqual(self.stack.startup_deadline, 986)
 
     def test_default_container_readiness_encloses_a_stale_in_flight_worker_snapshot(self):
         self.args.ffmpeg_profile = self.args.ffprobe_profile = "container"
@@ -258,7 +258,7 @@ class BootstrapTests(unittest.TestCase):
 
     def test_pre_ready_container_close_encloses_queued_startup(self):
         from unittest.mock import Mock
-        for profile, probe, ready, expected in [("native", "native", False, 45), ("container", "native", True, 45), ("container", "native", False, 655), ("container", "container", False, 730)]:
+        for profile, probe, ready, expected in [("native", "native", False, 45), ("container", "native", True, 45), ("container", "native", False, 745), ("container", "container", False, 820)]:
             with self.subTest(profile=profile, probe=probe, ready=ready):
                 args = bootstrap.parser().parse_args(["serve", "--workdir", str(Path(self.temp.name) / f"close-{profile}-{probe}-{ready}"), "--ffmpeg-profile", profile, "--ffprobe-profile", probe])
                 stack = bootstrap.Bootstrap(args)

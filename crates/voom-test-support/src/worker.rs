@@ -541,8 +541,7 @@ fn read_bound_addr(
     let line = lines.next().transpose()?.ok_or_else(|| {
         io::Error::other(format!("{} exited before bind line", binary_path.display()))
     })?;
-    Ok(line
-        .strip_prefix("BOUND addr=")
-        .ok_or_else(|| io::Error::other(format!("malformed bind line: {line}")))?
-        .parse::<std::net::SocketAddr>()?)
+    Ok(voom_worker_protocol::LocalWorkerBound::parse(&line)
+        .map_err(|error| io::Error::other(format!("malformed bind line {line}: {error}")))?
+        .addr)
 }

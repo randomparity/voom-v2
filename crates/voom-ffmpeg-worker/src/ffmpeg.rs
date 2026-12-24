@@ -8,6 +8,7 @@ pub(crate) mod cover_art;
 mod options;
 mod probe;
 mod process;
+mod quality;
 mod tag;
 mod video;
 mod webvtt;
@@ -20,13 +21,16 @@ pub use audio::{run_ffmpeg_extract_audio, run_ffmpeg_transcode_audio};
 pub(crate) use audio_args::{audio_encoder, pcm_precision};
 pub use cover_art::CoverArt;
 pub use probe::probe_input;
+pub(crate) use quality::{convert_to_target, quality_test_graphs};
 pub use tag::SourceTags;
 pub use video::run_ffmpeg_transcode;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 use tokio::time::Duration;
+use voom_core::QualityMetric;
 use voom_worker_protocol::{
     AudioDispositionFact, AudioOutputStreamFact, NvidiaVideoAcceleratorDescriptor, ToolRunRecorder,
     VaapiVideoAcceleratorDescriptor, VideoToolboxVideoAcceleratorDescriptor,
@@ -83,6 +87,32 @@ pub enum AcceleratorBinding {
     VideoToolbox(VideoToolboxVideoAcceleratorDescriptor),
 }
 
+/// What a running job does at the moment, for its progress messages.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Progress(Arc<Mutex<Option<String>>>);
+
+impl Progress {
+    pub(crate) fn set(&self, message: String) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(message);
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// What a job does is not part of a worker's configuration.
+impl PartialEq for Progress {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Progress {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfmpegConfig {
     pub ffmpeg_path: PathBuf,
@@ -97,6 +127,10 @@ pub struct FfmpegConfig {
     deinterlace_filter: bool,
     pub(crate) ffprobe_version: Option<String>,
     pub(crate) tool_runs: ToolRunRecorder,
+    pub(crate) progress: Progress,
+    /// Processor threads that one job uses to calculate scores.
+    scoring_threads: usize,
+    quality_metrics: BTreeSet<QualityMetric>,
     checked_options: options::CheckedOptions,
 }
 
@@ -125,6 +159,9 @@ impl FfmpegConfig {
             deinterlace_filter: false,
             ffprobe_version: None,
             tool_runs: ToolRunRecorder::default(),
+            progress: Progress::default(),
+            scoring_threads: 1,
+            quality_metrics: QualityMetric::ALL.into(),
             checked_options: options::CheckedOptions::default(),
             available_audio_encoders: ALL_AUDIO_ENCODERS
                 .iter()
@@ -213,6 +250,28 @@ impl FfmpegConfig {
     #[must_use]
     pub const fn has_deinterlace_filter(&self) -> bool {
         self.deinterlace_filter
+    }
+
+    /// Restricts the config to the quality metrics that this build proved.
+    #[must_use]
+    pub fn with_quality_metrics(
+        mut self,
+        metrics: impl IntoIterator<Item = QualityMetric>,
+    ) -> Self {
+        self.quality_metrics = metrics.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub fn has_quality_metric(&self, metric: QualityMetric) -> bool {
+        self.quality_metrics.contains(&metric)
+    }
+
+    /// Sets how many processor threads one job uses to calculate scores.
+    #[must_use]
+    pub fn with_scoring_threads(mut self, threads: usize) -> Self {
+        self.scoring_threads = threads.max(1);
+        self
     }
 
     /// Binds this worker configuration to one accelerator descriptor.
@@ -311,6 +370,7 @@ pub struct OutputProbe {
 /// Facts probed from the input file before transcoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputProbe {
+    pub video_stream_index: u64,
     pub width: u32,
     pub height: u32,
     pub codec: String,
@@ -331,6 +391,7 @@ pub struct InputProbe {
     pub frame_rate: Option<(u64, u64)>,
     /// Unit of the video's frame times in seconds, as a fraction.
     pub time_base: Option<(u64, u64)>,
+    pub duration_ms: Option<u64>,
     pub tags: SourceTags,
 }
 
@@ -352,6 +413,26 @@ pub struct VideoTranscodeInput<'a> {
     /// Unit of the video's frame times in seconds, as a fraction.
     pub time_base: Option<(u64, u64)>,
     pub tags: &'a SourceTags,
+}
+
+impl<'a> From<&'a InputProbe> for VideoTranscodeInput<'a> {
+    fn from(probe: &'a InputProbe) -> Self {
+        Self {
+            width: probe.width,
+            height: probe.height,
+            codec: &probe.codec,
+            forced_subtitle_ordinals: &probe.forced_subtitle_ordinals,
+            has_unnamed_subtitles: probe.has_unnamed_subtitles,
+            cover_art: &probe.cover_art,
+            attachment_count: probe.attachment_count,
+            statistics_tags: &probe.statistics_tags,
+            unstated_colour: &probe.unstated_colour,
+            unmarked_field_order: probe.unmarked_field_order,
+            frame_rate: probe.frame_rate,
+            time_base: probe.time_base,
+            tags: &probe.tags,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

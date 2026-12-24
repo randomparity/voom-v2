@@ -23,6 +23,18 @@ pub(super) fn validate_encoder_available(
                 .to_owned(),
         ));
     }
+    if let Some(target) = request.profile.quality_target
+        && !config.has_quality_metric(target.metric)
+    {
+        return Err(config_invalid(
+            "transcode_video",
+            format!(
+                "this worker cannot measure `{}` for a quality target; use a worker with an \
+                 FFmpeg build that can",
+                target.metric.as_str()
+            ),
+        ));
+    }
     let encoder = &request.profile.encoder;
     if config.has_video_encoder(encoder) {
         return Ok(());

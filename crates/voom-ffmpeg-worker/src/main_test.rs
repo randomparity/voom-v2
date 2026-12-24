@@ -99,6 +99,7 @@ fn preflight_with(
         pcm_wavex: false,
         audio_duration: false,
         deinterlace_filter: false,
+        quality_metrics: Vec::new(),
         matroska_muxer: "matroska".to_owned(),
         mp4_muxer: "mp4".to_owned(),
         ogg_muxer: "ogg".to_owned(),
@@ -162,7 +163,7 @@ fn the_bound_render_node_reaches_the_ffmpeg_config() {
     let preflight = preflight_with(None, Some(vaapi_preflight()));
     let binding = bound_accelerator(&preflight).unwrap();
 
-    let config = ffmpeg_config_from_preflight(preflight, binding);
+    let config = ffmpeg_config_from_preflight(preflight, binding, 1);
 
     assert_eq!(
         config.vaapi().map(|vaapi| vaapi.render_node.clone()),
@@ -180,14 +181,14 @@ fn a_bound_device_with_no_proven_encoder_does_not_advertise_hevc_vaapi() {
     let preflight = preflight_with(None, Some(vaapi));
     let binding = bound_accelerator(&preflight).unwrap();
 
-    let config = ffmpeg_config_from_preflight(preflight, binding);
+    let config = ffmpeg_config_from_preflight(preflight, binding, 1);
 
     assert!(!config.has_video_encoder("hevc_vaapi"));
 }
 
 #[test]
 fn ffmpeg_config_from_preflight_advertises_only_detected_video_encoders() {
-    let config = ffmpeg_config_from_preflight(preflight_with(None, None), None);
+    let config = ffmpeg_config_from_preflight(preflight_with(None, None), None, 1);
 
     assert_eq!(config.ffmpeg_path, PathBuf::from("/bin/ffmpeg-test"));
     assert_eq!(config.ffprobe_path, PathBuf::from("/bin/ffprobe-test"));
@@ -220,6 +221,7 @@ fn videotoolbox_preflight_becomes_tagged_readiness_descriptor() {
         pcm_wavex: false,
         audio_duration: false,
         deinterlace_filter: false,
+        quality_metrics: Vec::new(),
         matroska_muxer: "matroska".to_owned(),
         mp4_muxer: "mp4".to_owned(),
         ogg_muxer: "ogg".to_owned(),
@@ -262,7 +264,7 @@ fn audio_encoder_availability_comes_from_preflight() {
     let mut preflight = preflight_with(None, None);
     preflight.ac3_encoder.clear();
     preflight.opus_encoder.clear();
-    let config = ffmpeg_config_from_preflight(preflight, None);
+    let config = ffmpeg_config_from_preflight(preflight, None, 1);
     assert!(!config.has_audio_encoder("ac3"));
     assert!(!config.has_audio_encoder("libopus"));
     assert!(config.has_audio_encoder("aac"));
@@ -343,4 +345,11 @@ fn backends_without_diagnostics_report_nothing() {
     preflight.videotoolbox = Some(videotoolbox_preflight(Vec::new()));
     assert!(unproven_decoder_lines(&preflight).is_empty());
     assert!(unproven_decoder_lines(&preflight_with(None, None)).is_empty());
+}
+
+#[test]
+fn jobs_on_the_same_machine_share_its_threads_for_scoring() {
+    for (processors, jobs, threads) in [(48, 1, 16), (48, 4, 12), (8, 3, 2), (4, 9, 1)] {
+        assert_eq!(scoring_threads(processors, jobs), threads);
+    }
 }

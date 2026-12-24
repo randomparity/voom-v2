@@ -46,6 +46,12 @@ pub mod encoder_options {
     pub use crate::media::encoder_options::{EncoderOptionContext, EncoderOptions};
 }
 
+pub mod quality_target {
+    pub use crate::media::quality_target::{
+        DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityMetric, QualityTarget,
+    };
+}
+
 pub mod encoder_tuning {
     pub use crate::media::encoder_tuning::{
         AdaptiveQuantization, DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, EncoderTuning, TuningSupport,
@@ -162,6 +168,9 @@ pub use owner_access_evidence::{
     AccessReferenceReason, AccessReferenceRejection, AccessRejectionEvidence,
     DecisionAccessEvidence, OwnerAccessEvidence, RootEpoch,
 };
+pub use quality_target::{
+    DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityMetric, QualityTarget,
+};
 pub use remux::{
     REMUX_CONTAINER_MKV, RemuxTrackGroup, is_font_attachment_mime_type,
     is_supported_remux_container,
@@ -210,4 +219,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;

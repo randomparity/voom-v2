@@ -38,7 +38,7 @@ pub enum ExprAst {
         span: crate::SourceSpan,
     },
     FieldPath(Spanned<String>),
-    /// `{ "name": "value" … }`, only as the value of `encoder_options`.
+    /// `{ "name": "value" … }`, only as the value of `encoder_options` and `quality_target`.
     Map {
         entries: Vec<(Spanned<String>, Spanned<String>)>,
         span: crate::SourceSpan,
@@ -60,10 +60,38 @@ impl ExprAst {
                 .map(|(name, value)| (name.value.clone(), value.value.clone())),
         )
     }
+
+    /// The target of a [`QUALITY_TARGET`] block.
+    ///
+    /// # Errors
+    /// Returns `Err` when this is not a block, or when its settings make no target.
+    pub(crate) fn quality_target(
+        &self,
+        on_conflict: voom_core::OnConflict,
+    ) -> Result<voom_core::QualityTarget, String> {
+        let Self::Map { entries, .. } = self else {
+            return Err(format!("{QUALITY_TARGET} must be a block"));
+        };
+        let mut values = std::collections::BTreeMap::new();
+        for (name, value) in entries {
+            let name = name.value.as_str();
+            if !voom_core::QualityTarget::KEYS.contains(&name) {
+                return Err(format!("unknown {QUALITY_TARGET} setting `{name}`"));
+            }
+            if values.insert(name, &value.value).is_some() {
+                return Err(format!("duplicate {QUALITY_TARGET} setting `{name}`"));
+            }
+        }
+        voom_core::QualityTarget::from_text(
+            |name| values.get(name).map(|value| (*value).clone()),
+            on_conflict,
+        )
+    }
 }
 
-/// The one setting whose value is a block.
+/// The settings whose value is a block.
 pub(crate) const ENCODER_OPTIONS: &str = "encoder_options";
+pub(crate) const QUALITY_TARGET: &str = "quality_target";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatementAst {

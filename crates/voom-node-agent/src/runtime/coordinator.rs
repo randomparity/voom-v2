@@ -232,6 +232,7 @@ pub(super) async fn restart_after_child_exit(
             context.incarnation_id,
             context.worker_id,
             WorkerReadiness::NotReady,
+            &[],
         ),
     )
     .await;
@@ -267,6 +268,7 @@ pub(super) async fn restart_after_child_exit(
             context.incarnation_id,
             context.worker_id,
             WorkerReadiness::Ready,
+            restarted.quality_metrics(),
         ),
     )
     .await;

@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 
+use voom_core::quality_target::QualityMetric;
 use voom_core::{OperationKind, TicketOperation, VideoEncoderBackend, VoomError};
-use voom_store::repo::execution::workers::{WorkerOperationCandidate, WorkerOperationCapability};
+use voom_store::repo::execution::workers::{
+    Worker, WorkerOperationCandidate, WorkerOperationCapability, WorkerStatus,
+};
 use voom_worker_protocol::{
     NvidiaVideoAcceleratorDescriptor, NvidiaVideoHardwareRequirement, TranscodeVideoProfile,
     VaapiVideoAcceleratorDescriptor, VaapiVideoHardwareRequirement, VideoAcceleratorDescriptor,
@@ -42,6 +45,63 @@ pub(crate) fn historical_accelerator_descriptor(
         return Ok(None);
     };
     parse_descriptor(value, "historical worker capability").map(Some)
+}
+
+/// What the history of a worker says about one quality metric (ADR 0176).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetricProof {
+    Proven,
+    Missing,
+    /// The worker has never been ready, so nothing is known yet.
+    Unknown,
+}
+
+/// The metric a transcode with a quality target is measured with.
+pub(crate) fn wanted_quality_metric(payload: &serde_json::Value) -> Option<QualityMetric> {
+    payload
+        .get("resolved_profile")
+        .or_else(|| payload.get("profile"))?
+        .pointer("/quality_target/metric")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|metric| QualityMetric::parse(metric).ok())
+}
+
+/// Whether a worker with these capability facts can measure `metric`.
+pub(crate) fn metric_proof(
+    capability_extra: &[serde_json::Value],
+    metric: QualityMetric,
+) -> MetricProof {
+    let mut reported = capability_extra
+        .iter()
+        .filter_map(|extra| extra.get("quality_metrics")?.as_array())
+        .peekable();
+    if reported.peek().is_none() {
+        MetricProof::Unknown
+    } else if reported
+        .flatten()
+        .any(|name| name.as_str() == Some(metric.as_str()))
+    {
+        MetricProof::Proven
+    } else {
+        MetricProof::Missing
+    }
+}
+
+/// Whether one of these workers of a node can measure a metric, or may still report that it can.
+///
+/// The tools of a node can change between two starts of its agent, so only the last start whose
+/// workers reported their metrics counts. The metrics of a worker are known once it was ready.
+pub(crate) fn can_measure(workers: &[(&Worker, MetricProof)]) -> bool {
+    let last_report = workers
+        .iter()
+        .filter(|(_, proof)| *proof != MetricProof::Unknown)
+        .max_by_key(|(worker, _)| worker.id)
+        .map(|(worker, _)| &worker.node_incarnation_id);
+    workers.iter().any(|(worker, proof)| match proof {
+        MetricProof::Proven => last_report == Some(&worker.node_incarnation_id),
+        MetricProof::Missing => false,
+        MetricProof::Unknown => worker.status != WorkerStatus::Retired,
+    })
 }
 
 /// Every stored descriptor is `backend`-tagged: migration 0031 backfilled `nvidia`
@@ -445,3 +505,7 @@ pub(crate) fn videotoolbox_decoder_matches(
             && capability.pixel_formats.contains(&required.pixel_format)
     })
 }
+
+#[cfg(test)]
+#[path = "video_hardware_test.rs"]
+mod tests;

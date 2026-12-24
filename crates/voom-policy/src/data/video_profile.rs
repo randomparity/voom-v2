@@ -2,10 +2,10 @@ use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use voom_core::{DeinterlaceMode, EncoderOptions, EncoderTuning, VideoDecodeMode};
+use voom_core::{DeinterlaceMode, EncoderOptions, EncoderTuning, QualityTarget, VideoDecodeMode};
 
-/// Typed inline encode settings. `encoder` and exactly one quality field are
-/// mandatory in an inline body; `preset` is mandatory for every encoder whose
+/// Typed inline encode settings. `encoder` and exactly one quality field or a
+/// `quality_target` are mandatory in an inline body; `preset` is mandatory for every encoder whose
 /// `PresetDomain` has one and absent for an encoder with no speed knob at all
 /// (`hevc_vaapi`). The remaining fields are optional. Validation against per-encoder
 /// capability descriptors happens in the compiler.
@@ -52,6 +52,9 @@ pub struct VideoProfileSettings {
     /// Largest size of the new file in percent of the file it replaces; `None` for no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size_percent: Option<u32>,
+    /// A wanted quality in place of `crf`, `cq`, `qp` and `bitrate_kbps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_target: Option<QualityTarget>,
 }
 
 /// A policy reference to a video encode profile: a registry name or inline

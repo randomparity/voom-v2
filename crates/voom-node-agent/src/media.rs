@@ -261,7 +261,12 @@ pub(crate) async fn remove_worker_outputs(
     for output in outputs {
         let locator = output.provider_relative_locator.as_str();
         let removed = match rooted_path(storage_roots, output.storage_root_id, locator).await {
-            Ok(path) => remove_file_if_exists(&path).await,
+            Ok(path) => {
+                if let Some(step) = path.parent() {
+                    crate::quality_folders::remove_from_step(step).await;
+                }
+                remove_file_if_exists(&path).await
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = removed {
@@ -335,6 +340,9 @@ async fn resolve_plan(
         },
     };
     for output in &plan.outputs {
+        if let (MediaDispatch::TranscodeVideo(_), Some(step)) = (envelope, output.path.parent()) {
+            crate::quality_folders::remove_from_step(step).await;
+        }
         remove_file_if_exists(&output.path).await?;
     }
     Ok(plan)

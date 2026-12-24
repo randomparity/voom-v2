@@ -238,20 +238,8 @@ impl ControlPlane {
         let stored = self
             .resolve_stored_planning_input(&policy, inputs.input)
             .await?;
-        if stored.files.is_empty() {
+        let stated_tools =
             crate::cases::policy::tool_preflight::normalize_policy_tool_requirements(&mut policy)?;
-        } else {
-            let targets = stored
-                .files
-                .iter()
-                .map(|file| PolicyToolTarget {
-                    ordinal: file.ordinal,
-                    file_version_id: file.selected_version_id,
-                })
-                .collect::<Vec<_>>();
-            self.preflight_policy_tools(&mut policy, &targets).await?;
-            self.ensure_policy_verifier(&policy).await?;
-        }
         let mut context = PlanningContext {
             policy_document_id: Some(inputs.version.policy_document_id),
             policy_version_id: Some(policy_version_id),
@@ -263,6 +251,25 @@ impl ControlPlane {
         }
         let initial_plan =
             plan_compiled_policy_with_input(policy.clone(), stored.draft.clone(), context.clone())?;
+        let has_work = initial_plan
+            .nodes
+            .iter()
+            .any(|node| node.status == voom_plan::NodeStatus::Planned)
+            // Whether these phases have work is known only after the phase they depend on.
+            || policy.phases.iter().any(|phase| phase.run_if.is_some());
+        // A run without work needs no worker (ADR 0176), unless its policy states the tools.
+        if !stored.files.is_empty() && (has_work || !stated_tools.is_empty()) {
+            let targets = stored
+                .files
+                .iter()
+                .map(|file| PolicyToolTarget {
+                    ordinal: file.ordinal,
+                    file_version_id: file.selected_version_id,
+                })
+                .collect::<Vec<_>>();
+            self.preflight_policy_tools(&mut policy, &targets).await?;
+            self.ensure_policy_verifier(&policy).await?;
+        }
         // Each phase looks them up again for the version it plans.
         context.kept_originals.clear();
         let selected = stored

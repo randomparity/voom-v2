@@ -29,6 +29,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 
@@ -173,5 +174,41 @@ fn an_inline_size_limit_reaches_the_profile_that_the_worker_gets() {
         };
         let resolved = operation.resolved_profile.as_ref().unwrap();
         assert_eq!(resolved.max_size_percent, expected, "{setting}");
+    }
+}
+
+#[test]
+fn an_inline_quality_target_reaches_the_worker_with_a_size_limit() {
+    for (limit, expected) in [
+        ("", Some(100)),
+        ("max_size_percent: 80", Some(80)),
+        ("max_size_percent: none", None),
+    ] {
+        let mut policy = voom_policy::compile_policy(&format!(
+            "policy \"p\" {{ phase v {{ transcode video to hevc {{ \
+             encoder: libx265 preset: medium on_conflict: favor_quality {limit} \
+             quality_target {{ metric: xpsnr average: 40 worst_scenes: 36 }} }} }} }}"
+        ))
+        .unwrap()
+        .policy;
+        resolve_inline_profiles_in_policy(&mut policy).unwrap();
+
+        let voom_policy::CompiledOperation::TranscodeVideo(operation) =
+            &policy.phases[0].operations[0]
+        else {
+            unreachable!("the phase transcodes video");
+        };
+        let resolved = operation.resolved_profile.as_ref().unwrap();
+        assert_eq!(resolved.max_size_percent, expected, "{limit}");
+        assert_eq!(
+            resolved.quality_target,
+            Some(voom_core::QualityTarget {
+                metric: voom_core::QualityMetric::Xpsnr,
+                average: 40,
+                worst_scenes: Some(36),
+                on_conflict: voom_core::OnConflict::FavorQuality,
+            })
+        );
+        assert_eq!(resolved.crf, None);
     }
 }

@@ -4,7 +4,7 @@ use tokio::process::Command;
 use voom_core::{
     DeinterlaceMode, VideoDecodeMode, VideoEncoderBackend, nvidia_decoder_for_video_codec,
 };
-use voom_worker_protocol::{TranscodeVideoProfile, TranscodeVideoRequest};
+use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
 use super::args::{container_args, cpu_filter_args, cpu_filters, keyframe_args, video_codec_args};
 use super::cover_art;
@@ -103,7 +103,7 @@ pub async fn run_ffmpeg_transcode(
     }
     command.arg(output).kill_on_drop(true);
 
-    options::encode(config, command, profile).await?;
+    options::encode(config, command, profile, ToolRunPurpose::Encode).await?;
     if let Some(subtitles) = subtitles {
         subtitles.close()?;
     }
@@ -119,7 +119,7 @@ pub async fn run_ffmpeg_transcode(
 }
 
 /// Tries the encoder options of the job before its long encode.
-async fn check_options(
+pub(super) async fn check_options(
     config: &FfmpegConfig,
     request: &TranscodeVideoRequest,
     source: VideoTranscodeInput<'_>,
@@ -159,6 +159,38 @@ fn settings_check_command(
     Ok(command)
 }
 
+/// Encodes only the video, from `sample` or from the whole input, as the job would encode it.
+pub(super) fn sample_command(
+    config: &FfmpegConfig,
+    request: &TranscodeVideoRequest,
+    source: VideoTranscodeInput<'_>,
+    sample: &[OsString],
+    output: &Path,
+) -> Result<Command, FfmpegError> {
+    // The decoder does not change the picture, and only software decoders give exactly the frames
+    // that the score is calculated from.
+    let request = TranscodeVideoRequest {
+        profile: TranscodeVideoProfile {
+            decode: VideoDecodeMode::default(),
+            ..request.profile.clone()
+        },
+        ..request.clone()
+    };
+    let mut command = Command::new(&config.ffmpeg_path);
+    command.args(["-hide_banner", "-nostdin", "-n"]);
+    append_hardware_input_args(&mut command, config, &request.profile, source.codec, false)?;
+    command.args(sample).arg("-i").arg(&request.input.path);
+    command.args(["-map", "0:V:0"]);
+    let codec_args = codec_args(&request.profile, source, false)?;
+    append_video_options(&mut command, &request, source, &codec_args, false)?;
+    command.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
+    command
+        .args(["-f", "matroska"])
+        .arg(output)
+        .kill_on_drop(true);
+    Ok(command)
+}
+
 fn conversion_tag_args(
     request: &TranscodeVideoRequest,
     source: &SourceTags,
@@ -188,7 +220,7 @@ fn append_maps(command: &mut Command, subtitles: Option<&PreparedSubtitles>) {
     command.args(["-map", "0:t?"]);
 }
 
-fn codec_args(
+pub(super) fn codec_args(
     profile: &TranscodeVideoProfile,
     source: VideoTranscodeInput<'_>,
     copy_video: bool,
@@ -210,6 +242,7 @@ fn append_video_options(
     append_primary_options(command, codec_args.to_vec(), scoped);
     if !request.copy_video {
         command.args(frame_time_args(source.time_base));
+        command.args(frame_pass_args(&request.profile));
     }
     let filters = video_filter_args(&request.profile, source, request.copy_video)?;
     append_primary_options(command, filters, scoped);
@@ -230,6 +263,14 @@ fn frame_time_args(time_base: Option<(u64, u64)>) -> Vec<String> {
         format!("{numerator}:{denominator}")
     };
     vec!["-enc_time_base:v:0".to_owned(), unit]
+}
+
+/// A score pairs the frames of both videos by their position, so none may be dropped or repeated.
+fn frame_pass_args(profile: &TranscodeVideoProfile) -> &'static [&'static str] {
+    match profile.quality_target {
+        Some(_) => &["-fps_mode:v:0", "passthrough"],
+        None => &[],
+    }
 }
 
 fn append_primary_options(command: &mut Command, args: Vec<OsString>, scoped: bool) {

@@ -779,6 +779,28 @@ async fn root_activation_forwards_owner_filesystem_identity_and_configured_locat
 }
 
 #[tokio::test]
+async fn an_agent_start_removes_what_a_crash_left_of_a_quality_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let left = directory
+        .path()
+        .join("workflow-1/step/root/voom-quality-a1b2c3");
+    std::fs::create_dir_all(&left).unwrap();
+    let mut config = loaded_config();
+    config.config.storage_roots = vec![crate::config::StorageRootBinding {
+        storage_root_id: 7,
+        provider_locator: directory.path().to_path_buf(),
+    }];
+    let runtime = AgentRuntime::with_client(config, Arc::new(FakeControlPlane::default()));
+
+    let (_signal_tx, signal_rx) = mpsc::unbounded_channel();
+    // The configured worker program does not exist, so the start ends after the cleanup.
+    let started = runtime.run_with_shutdowns(signal_rx).await;
+
+    assert!(started.is_err());
+    assert!(!left.exists());
+}
+
+#[tokio::test]
 async fn root_activation_missing_or_non_directory_binding_prevents_remote_activation() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("file");

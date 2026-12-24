@@ -5544,6 +5544,59 @@ async fn owner_node_transcode_waits_for_a_retired_but_suitable_worker() {
     assert!(matches!(outcome, SpawnOutcome::NodeLocalDispatched));
 }
 
+/// A worker reports its metrics when it is ready, so one that is still starting may have them.
+#[tokio::test]
+async fn owner_node_transcode_fails_when_no_worker_can_measure_its_target() {
+    for (name, metrics, status, held) in [
+        ("proven", Some(json!(["vmaf"])), "active", true),
+        ("offline", Some(json!(["vmaf"])), "retired", true),
+        ("missing", Some(json!(["xpsnr"])), "active", false),
+        ("starting", None, "registered", true),
+        ("never-ready", None, "retired", false),
+    ] {
+        let (mut fixture, job_id, ticket_id) = owner_transcode_fixture("libx265").await;
+        let worker = declare_owner_worker(&mut fixture, "cpu", 9_000_001, None).await;
+        let pool = fixture.cp.pool_for_test();
+        let extra = metrics.map_or(json!({}), |metrics| json!({"quality_metrics": metrics}));
+        let id = i64::try_from(worker.0).unwrap();
+        sqlx::query("UPDATE worker_capabilities SET extra = ? WHERE worker_id = ?")
+            .bind(extra.to_string())
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE workers SET status = ?1, retired_at = IIF(?1 = 'retired', ?2, NULL) \
+                     WHERE id = ?3",
+        )
+        .bind(status)
+        .bind("1970-01-01T00:00:00Z")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE tickets SET payload = json_set(json_remove(payload, \
+             '$.rendered_payload.resolved_profile.crf'), \
+             '$.rendered_payload.resolved_profile.quality_target', \
+             json('{\"metric\":\"vmaf\",\"average\":94,\"on_conflict\":\"keep_original\"}')) WHERE id = ?",
+        )
+        .bind(i64::try_from(ticket_id.0).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+        let ticket = fixture.cp.tickets().get(ticket_id).await.unwrap().unwrap();
+
+        match spawn_owner_transcode(&fixture, job_id, ticket).await {
+            SpawnOutcome::NodeLocalDispatched => assert!(held, "{name}"),
+            SpawnOutcome::PreLeaseTerminal(VoomError::NoEligibleWorker(message)) => {
+                assert!(!held && message.contains("vmaf"), "{name}: {message}");
+            }
+            _ => unreachable!("{name}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn owner_node_transcode_that_changed_during_the_check_is_held() {
     let (fixture, job_id, ticket_id) = owner_transcode_fixture("hevc_nvenc").await;

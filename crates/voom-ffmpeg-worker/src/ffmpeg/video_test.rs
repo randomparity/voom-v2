@@ -187,6 +187,7 @@ fn profile_videotoolbox(
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
     }
 }
 

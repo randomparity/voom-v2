@@ -29,6 +29,7 @@ fn vaapi_profile(decode: voom_core::VideoDecodeMode) -> TranscodeVideoProfile {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        quality_target: None,
         copy_compatible: false,
     }
 }
@@ -44,6 +45,8 @@ async fn one_shot_nvenc_request_requires_configured_run_local_worker() {
     request.profile.preset = Some("p5".to_owned());
 
     let source = InputProbe {
+        video_stream_index: 0,
+        duration_ms: Some(1000),
         width: 1920,
         height: 1080,
         codec: "h264".to_owned(),

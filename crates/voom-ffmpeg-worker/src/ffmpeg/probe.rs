@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 use tokio::process::Command;
 use voom_worker_protocol::{MediaTool, ToolRunPurpose, TranscodeVideoProfile};
 
@@ -56,6 +57,84 @@ fn fraction(video_stream: &Value, field: &str) -> Option<(u64, u64)> {
         .split_once('/')?;
     let value = (numerator.parse().ok()?, denominator.parse().ok()?);
     (value.0 > 0 && value.1 > 0).then_some(value)
+}
+
+/// How long the video lasts. Other tracks can be longer.
+fn video_duration_ms(probe: &Value, video_stream: &Value) -> Option<u64> {
+    let seconds = |value: Option<&Value>| value.and_then(Value::as_str)?.parse::<f64>().ok();
+    // Matroska states it in a tag, as hours, minutes and seconds.
+    let tagged = || {
+        let tag = video_stream.pointer("/tags/DURATION")?.as_str()?;
+        tag.split(':').try_fold(0.0, |sum, part| {
+            Some(sum * 60.0 + part.parse::<f64>().ok()?)
+        })
+    };
+    let whole_file = seconds(probe.pointer("/format/duration"));
+    let video = seconds(video_stream.get("duration")).or_else(tagged);
+    let shortest = match (video, whole_file) {
+        (Some(video), Some(whole)) => video.min(whole),
+        (video, whole) => video.or(whole)?,
+    };
+    let milliseconds = Duration::try_from_secs_f64(shortest).ok()?.as_millis();
+    u64::try_from(milliseconds).ok().filter(|ms| *ms > 0)
+}
+
+/// The size of every track but the video.
+pub(super) async fn other_bytes(
+    config: &FfmpegConfig,
+    path: &Path,
+    input: &InputProbe,
+    source_bytes: u64,
+) -> Result<u64, FfmpegError> {
+    let mut command = Command::new(&config.ffprobe_path);
+    command
+        .args(["-v", "error", "-show_entries", "packet=stream_index,size"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .kill_on_drop(true);
+    let output = recorded_output(
+        config,
+        &mut command,
+        ToolRunPurpose::MeasureBitrate,
+        MediaTool::Ffprobe,
+        FfmpegError::FfprobeFailed,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(classify_process_failure(
+            MediaTool::Ffprobe,
+            &output,
+            FfmpegError::FfprobeFailed,
+        ));
+    }
+    let (video, other) = packet_bytes(
+        &String::from_utf8_lossy(&output.stdout),
+        input.video_stream_index,
+    )
+    .ok_or_else(|| FfmpegError::FfprobeFailed("ffprobe gave no packet sizes".to_owned()))?;
+    // Attachments have no packets. Only Matroska has them, and it adds little to its tracks.
+    Ok(if input.attachment_count > 0 {
+        source_bytes.saturating_sub(video)
+    } else {
+        other
+    })
+}
+
+/// Adds up the packets of the video, and those of all other tracks.
+fn packet_bytes(packets: &str, video_stream_index: u64) -> Option<(u64, u64)> {
+    packets
+        .lines()
+        .filter(|line| !line.is_empty())
+        .try_fold((0, 0), |(video, other), line| {
+            let mut fields = line.split(',');
+            let index = fields.next()?.parse::<u64>().ok()?;
+            let size = fields.next()?.parse::<u64>().ok()?;
+            Some(if index == video_stream_index {
+                (video + size, other)
+            } else {
+                (video, other + size)
+            })
+        })
 }
 
 /// Probes the input file and returns key video stream facts needed for
@@ -126,6 +205,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         .unwrap_or_default();
 
     Ok(InputProbe {
+        video_stream_index: video_stream["index"].as_u64().unwrap_or(0),
         width,
         height,
         codec,
@@ -139,6 +219,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         unmarked_field_order: unmarked_field_order(video_stream),
         frame_rate: fraction(video_stream, "avg_frame_rate"),
         time_base: fraction(video_stream, "time_base"),
+        duration_ms: video_duration_ms(&json, video_stream),
         tags: SourceTags::from_probe(&json),
         attachment_count: json["streams"].as_array().map_or(0, |streams| {
             streams
