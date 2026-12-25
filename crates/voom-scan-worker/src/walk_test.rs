@@ -59,6 +59,38 @@ fn discovery_order_is_deterministic_across_runs() {
 }
 
 #[test]
+fn only_the_holding_folder_at_the_top_is_left_out() {
+    let Ok(dir) = TempDir::new() else {
+        return;
+    };
+    for file in [
+        ".voom-held/film.mkv",
+        ".voom-held/shows/film.srt",
+        ".hidden/a.mkv",
+        "film.mkv",
+        "shows/.voom-held/b.mkv",
+    ] {
+        write_file(dir.path(), file, b"x");
+    }
+
+    let Some(outcome) = scan(dir.path(), &[]) else {
+        return;
+    };
+
+    assert_eq!(
+        primary_locators(&outcome),
+        [".hidden/a.mkv", "film.mkv", "shows/.voom-held/b.mkv"]
+    );
+    assert_eq!(outcome.skipped_count, 0);
+    assert!(
+        outcome
+            .candidates
+            .iter()
+            .all(|file| file.sidecars.is_empty())
+    );
+}
+
+#[test]
 fn symlinks_inside_root_are_skipped_and_counted_without_being_followed() {
     let Ok(dir) = TempDir::new() else {
         return;

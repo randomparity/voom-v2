@@ -91,6 +91,7 @@ pub struct SafetyPolicyFields {
     /// e.g. `remux`, `transcode_video`.
     #[arg(long = "auto-execute-operation")]
     pub auto_execute_operations: Vec<String>,
+    /// Block every run: VOOM makes no backups yet.
     #[arg(long)]
     pub backup_required: bool,
     #[arg(long)]
@@ -231,10 +232,6 @@ pub enum ComplianceCommand {
         /// omitted the manual execute path is unchanged.
         #[arg(long)]
         safety_policy: Option<String>,
-        /// Backup-before-mutation destination root. Required when the safety
-        /// policy sets `backup_required`.
-        #[arg(long)]
-        backup_root: Option<std::path::PathBuf>,
         /// Convert videos again whose original an earlier run kept.
         #[arg(long)]
         retest: bool,
