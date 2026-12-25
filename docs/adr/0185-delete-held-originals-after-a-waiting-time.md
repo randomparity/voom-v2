@@ -23,10 +23,13 @@ Free space is known only on the node that owns the storage (ADR 0050).
    and compares both hashes with the recorded ones. If one is missing or different, or cannot be
    read, it deletes nothing and the replacement keeps the reason. It gets one file at a time, and
    none while files wait to be moved.
-4. A lock on the file refuses the deletion. While a file is being deleted, a new lock and an undo are
-   refused.
+4. The other due files wait with `deletion_requested`. Whether a file may be deleted is decided when
+   the agent gets it: its holding time must still be over, and a lock on it refuses the deletion.
+   Until then it can be locked or put back. Only for the one file that the agent has are a new lock
+   and an undo refused.
 5. `compliance execute --replace-originals` replaces each original after all phases of its file, as
-   `voom original replace` does, with the same conditions. The file keeps its place in the file
+   `voom original replace` does, with the same conditions. It does so only if this run, or the
+   interrupted run that it resumes, made the converted file. The file keeps its place in the file
    window until that is done. The result lists every original under `replacements`, with the reason
    if it was not replaced. Such a file does not fail the run. The run does not start if a library
    root of its files has no holding time.
@@ -56,11 +59,15 @@ Free space is known only on the node that owns the storage (ADR 0050).
   their results.
 - A run without `--replace-originals` is allowed by `backup_required` too, because it changes no
   original.
-- Files that finished before a run was interrupted are not replaced when it is resumed.
-  `voom original replace --job` does it.
+- Files that finished before a run was interrupted are not replaced when it is resumed, and neither
+  are originals that an earlier job converted. `voom original replace --job` does it.
+- If the storage of one root does not answer, the agent reports no free space for any root until it
+  does. After an hour a run then no longer stops for low storage.
 
 ## Considered & rejected
 
+- **Take all due files out of the user's reach at once.** judgment: hundreds of films can wait for
+  hours, and somebody who sees the mistake could not stop it with a longer holding time.
 - **Delete due files in the background.** judgment: files would be deleted at a time nobody chose.
 - **Compare only the size of the held file.** judgment: undo can hold a file that somebody edited, and
   its size can be the same.

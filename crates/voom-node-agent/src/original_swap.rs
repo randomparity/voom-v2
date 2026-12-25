@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rand::rngs::StdRng;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use voom_core::ids::OriginalSwapId;
 use voom_core::{StorageRootId, VoomError};
 use voom_worker_protocol::{
@@ -27,14 +28,18 @@ use crate::runtime::{
     CoordinatorExit, RuntimeFatal, ShutdownKind, centered_jitter, new_key, until_shutdown,
 };
 
+/// How long an answer about the free space is waited for.
+const SPACE_LIMIT: Duration = Duration::from_secs(5);
+
 /// Replace originals, put them back and delete held files until shutdown.
 pub(crate) async fn run_original_swap_coordinator(
     context: CommitCoordinatorContext,
     mut shutdown: watch::Receiver<ShutdownKind>,
     mut schedule_rng: StdRng,
 ) -> CoordinatorExit {
+    let mut space = SpaceReader::default();
     loop {
-        if let Err(error) = run_open_tasks(&context, &shutdown).await {
+        if let Err(error) = run_open_tasks(&context, &shutdown, &mut space).await {
             return CoordinatorExit::Fatal(RuntimeFatal::ControlPlane(error));
         }
         let delay = centered_jitter(context.poll_interval, &mut schedule_rng);
@@ -52,8 +57,11 @@ pub(crate) async fn run_original_swap_coordinator(
 async fn run_open_tasks(
     context: &CommitCoordinatorContext,
     shutdown: &watch::Receiver<ShutdownKind>,
+    space: &mut SpaceReader,
 ) -> Result<(), VoomError> {
-    let Some(storage) = until_shutdown(shutdown, free_space(&context.storage_roots)).await else {
+    let roots = context.storage_roots.clone();
+    let measured = space.read(SPACE_LIMIT, move || free_space(roots));
+    let Some(storage) = until_shutdown(shutdown, measured).await else {
         return Ok(());
     };
     let request = RetryRequest::new(
@@ -116,24 +124,52 @@ async fn report(
         .map(|_| ())
 }
 
-/// The storage roots that answer. A file system that does not know its size is left out.
-async fn free_space(roots: &HashMap<u64, PathBuf>) -> Vec<StorageSpaceReport> {
-    let roots = roots.clone();
-    let measured = tokio::task::spawn_blocking(move || {
-        let measure = |(id, path): (u64, PathBuf)| {
-            let space = rustix::fs::statvfs(&path).ok()?;
-            (space.f_blocks > 0).then(|| StorageSpaceReport {
-                storage_root_id: StorageRootId(id),
-                total_bytes: space.f_blocks.saturating_mul(space.f_frsize),
-                free_bytes: space.f_bavail.saturating_mul(space.f_frsize),
-            })
+/// Reads how much storage is free. The storage of one root can take forever to answer, and the other
+/// work must go on.
+#[derive(Default)]
+struct SpaceReader {
+    unanswered: Option<JoinHandle<Vec<StorageSpaceReport>>>,
+}
+
+impl SpaceReader {
+    /// What `measure` finds, or nothing when it takes longer than `limit`. A late answer is dropped,
+    /// because it can be from before a file was deleted.
+    async fn read(
+        &mut self,
+        limit: Duration,
+        measure: impl FnOnce() -> Vec<StorageSpaceReport> + Send + 'static,
+    ) -> Vec<StorageSpaceReport> {
+        if self
+            .unanswered
+            .as_ref()
+            .is_some_and(|old| !old.is_finished())
+        {
+            return Vec::new();
+        }
+        let running = self.unanswered.insert(tokio::task::spawn_blocking(measure));
+        let Ok(measured) = tokio::time::timeout(limit, running).await else {
+            tracing::warn!("a storage root does not answer, so no free space is reported");
+            return Vec::new();
         };
-        roots.into_iter().filter_map(measure).collect()
-    });
-    measured.await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "the free space could not be read");
-        Vec::new()
-    })
+        self.unanswered = None;
+        measured.unwrap_or_else(|error| {
+            tracing::warn!(%error, "the free space could not be read");
+            Vec::new()
+        })
+    }
+}
+
+/// The storage roots that answer. A file system that does not know its size is left out.
+fn free_space(roots: HashMap<u64, PathBuf>) -> Vec<StorageSpaceReport> {
+    let measure = |(id, path): (u64, PathBuf)| {
+        let space = rustix::fs::statvfs(&path).ok()?;
+        (space.f_blocks > 0).then(|| StorageSpaceReport {
+            storage_root_id: StorageRootId(id),
+            total_bytes: space.f_blocks.saturating_mul(space.f_frsize),
+            free_bytes: space.f_bavail.saturating_mul(space.f_frsize),
+        })
+    };
+    roots.into_iter().filter_map(measure).collect()
 }
 
 /// `None` when the agent stops before the file was deleted.

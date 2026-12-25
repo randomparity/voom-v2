@@ -689,14 +689,44 @@ async fn an_undo_without_any_file_does_not_say_that_nothing_changed() {
     assert!(matches!(library.undo().await, Err(Failure::Stuck(_))));
 }
 
+/// A share that is gone can keep the question without an answer.
 #[tokio::test]
-async fn the_space_of_every_root_that_answers_is_reported() {
+async fn an_answer_about_space_is_not_waited_for_long() {
+    let answer = |free_bytes| {
+        vec![StorageSpaceReport {
+            storage_root_id: StorageRootId(3),
+            total_bytes: 9,
+            free_bytes,
+        }]
+    };
+    let short = Duration::from_millis(20);
+    let long = Duration::from_mins(1);
+    let mut space = SpaceReader::default();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let hangs = move || {
+        wait.recv().unwrap();
+        answer(1)
+    };
+    let first = tokio::time::timeout(Duration::from_secs(5), space.read(short, hangs));
+    assert_eq!(first.await.unwrap(), []);
+    // Only one question is open at a time.
+    assert_eq!(space.read(long, move || answer(2)).await, []);
+    release.send(()).unwrap();
+    while !space.unanswered.as_ref().unwrap().is_finished() {
+        tokio::time::sleep(short).await;
+    }
+    assert_eq!(space.read(long, move || answer(3)).await, answer(3));
+    assert_eq!(space.read(long, move || answer(4)).await, answer(4));
+}
+
+#[test]
+fn the_space_of_every_root_that_answers_is_reported() {
     let folder = TempDir::new().unwrap();
     let roots = HashMap::from([
         (3, folder.path().to_owned()),
         (4, folder.path().join("missing")),
     ]);
-    let space = free_space(&roots).await;
+    let space = free_space(roots);
     assert_eq!(space.len(), 1);
     assert_eq!(space[0].storage_root_id, StorageRootId(3));
     assert!(space[0].total_bytes > 0 && space[0].free_bytes <= space[0].total_bytes);

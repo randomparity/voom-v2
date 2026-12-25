@@ -210,6 +210,7 @@ async fn a_held_file_is_due_when_the_days_of_its_root_are_over() {
         (3, OriginalSwapState::Undone, start, Some(start + day)),
         (4, OriginalSwapState::Deleting, start + day * 9, None),
     ] {
+        let deletion_requested = asset == 2;
         let new = NewOriginalSwap {
             storage_root_id: root,
             original_version_id: FileVersionId(asset),
@@ -220,6 +221,7 @@ async fn a_held_file_is_due_when_the_days_of_its_root_are_over() {
             state,
             held_at: Some(held_at),
             undone_at,
+            deletion_requested,
             ..repo.insert_in_tx(&mut tx, &new, start).await.unwrap()
         };
         repo.update_in_tx(&mut tx, &swap).await.unwrap();
@@ -236,7 +238,7 @@ async fn a_held_file_is_due_when_the_days_of_its_root_are_over() {
 
     // The originals of 1, 2 and 4, and the converted file of 3.
     let held = repo.held_in_root_in_tx(&mut tx, root).await.unwrap();
-    assert_eq!((held.bytes, held.deleting), (100 + 200 + 100 + 400, 1));
+    assert_eq!((held.bytes, held.deleting), (100 + 200 + 100 + 400, 2));
     assert_eq!(repo.last_deletion_in_tx(&mut tx, root).await.unwrap(), None);
     let deleted = OriginalSwap {
         state: OriginalSwapState::Deleted,
@@ -247,7 +249,7 @@ async fn a_held_file_is_due_when_the_days_of_its_root_are_over() {
     let last = repo.last_deletion_in_tx(&mut tx, root).await.unwrap();
     assert_eq!(last, Some(start + day * 5));
     let held = repo.held_in_root_in_tx(&mut tx, root).await.unwrap();
-    assert_eq!((held.bytes, held.deleting), (400, 0));
+    assert_eq!((held.bytes, held.deleting), (400, 1));
     let elsewhere = repo.held_in_root_in_tx(&mut tx, StorageRootId(8)).await;
     assert_eq!(
         elsewhere.unwrap(),

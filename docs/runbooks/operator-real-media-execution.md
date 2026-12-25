@@ -1169,8 +1169,9 @@ result lists them under `replacements`. One with an `error` was not replaced, or
 this does not fail the run. Every library root of the files needs a holding time, or the run does not
 start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 
-If the run is interrupted, files that were already finished are not replaced when you resume it. Use
-`voom original replace --job <job_id>` for them.
+The run replaces only originals that it converted itself. If it is interrupted, files that were
+already finished are not replaced when you resume it. Use `voom original replace --job <job_id>` for
+these, and for files that an earlier job converted.
 
 ### Delete held originals
 
@@ -1185,6 +1186,10 @@ voom original purge
 Before each deletion the node agent reads the held file and the file that stays, and compares both
 with what VOOM recorded. If one is missing or different, nothing is deleted. The command lists
 every file with its state. One that was not deleted has the `reason`, and the exit code is 2.
+
+Files are deleted one after the other. Those that still wait have `deletion_requested: true` in
+`voom original list`. To keep them, make the holding time longer, or use `undo` or a lock for single
+files. That works for every file but the one with the state `deleting`.
 
 Held files use as much space as before. `voom original list` shows under `storage` how many bytes they
 have in each library root, and how much is free. To have them deleted sooner, make the holding time

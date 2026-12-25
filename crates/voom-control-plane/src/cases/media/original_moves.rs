@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use voom_core::ids::OriginalSwapId;
-use voom_core::{FileAssetId, JobId, StorageRootId, VoomError};
+use voom_core::{FileAssetId, FileVersionId, JobId, StorageRootId, VoomError};
 use voom_store::repo::execution::jobs::JobState;
 use voom_store::tx::begin_read_only;
 use voom_worker_protocol::CheckFinishedFileResult;
@@ -176,7 +176,8 @@ impl ControlPlane {
     async fn swap_at_rest(&self, id: OriginalSwapId) -> Result<OriginalSwapInfo, VoomError> {
         loop {
             let info = self.original_swap(id).await?;
-            if info.stuck || !matches!(info.state, "replacing" | "undoing" | "deleting") {
+            let is_moving = matches!(info.state, "replacing" | "undoing" | "deleting");
+            if info.stuck || !(is_moving || info.deletion_requested) {
                 return Ok(info);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -196,15 +197,19 @@ impl ControlPlane {
         Ok(files)
     }
 
-    /// Replace the original of a file that a run has finished. `None` when it has no converted file,
-    /// or was replaced before.
+    /// Replace the original of a file that a run has finished by the converted file that it `made`.
+    /// `None` when the newest converted file is not from this run, or the original was replaced
+    /// before.
     pub(crate) async fn replace_original_in_run(
         &self,
         job: JobId,
         asset: FileAssetId,
+        made: &[FileVersionId],
     ) -> Result<Option<MovedOriginal>, VoomError> {
         let mut tx = begin_read_only(&self.pool, "file to replace").await?;
-        let file = self.file_to_replace_in_tx(&mut tx, asset).await?;
+        let file = self
+            .file_to_replace_in_tx(&mut tx, asset, Some(made))
+            .await?;
         drop(tx);
         let Some((path, root)) = file else {
             return Ok(None);

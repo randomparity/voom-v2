@@ -15,6 +15,7 @@ use crate::cases::media::check_original::tests::{checking_worker, converted_file
 use crate::cases::media::explain::ExplainSubject;
 use crate::file::OriginalMove;
 use crate::scan::publish::publish_evidence_in_tx;
+use time::Duration;
 
 pub(crate) const ORIGINAL: FileVersionId = FileVersionId(1);
 pub(crate) const CONVERTED: FileVersionId = FileVersionId(2);
@@ -579,6 +580,22 @@ async fn a_refusal_of_the_agent_is_kept_and_another_try_is_allowed() {
         .unwrap();
     assert_eq!(library.open().await.len(), 1);
     assert_eq!(library.live(ORIGINAL).await, ["Film.avi"]);
+}
+
+#[tokio::test]
+async fn a_run_leaves_a_stuck_replacement_of_another_job_alone() {
+    let library = Library::new().await;
+    library.replacing().await;
+    library.report(stuck()).await;
+    let mut tx = begin_read_only(&library.cp.pool, "file").await.unwrap();
+    for (made, is_found) in [(&[ORIGINAL], false), (&[CONVERTED], true)] {
+        let file = library
+            .cp
+            .file_to_replace_in_tx(&mut tx, ASSET, Some(made))
+            .await
+            .unwrap();
+        assert_eq!(file.is_some(), is_found);
+    }
 }
 
 #[tokio::test]

@@ -51,8 +51,8 @@ pub(crate) struct LowStorage {
 
 impl ControlPlane {
     /// Ask the agents to delete every held file whose holding time is over. One that was tried
-    /// within `retry_after` is left out. Returns the replacements that are tried now, also those
-    /// whose file cannot be deleted; they have the reason.
+    /// within `retry_after` is left out. Returns the replacements that are tried now. Whether a file
+    /// can be deleted is decided when its turn comes; one that stays has the reason then.
     ///
     /// # Errors
     /// Returns database errors.
@@ -61,43 +61,34 @@ impl ControlPlane {
         retry_after: Duration,
     ) -> Result<Vec<OriginalSwapId>, VoomError> {
         let now = self.clock().now();
-        let is_due = |swap: &OriginalSwap| {
-            swap.state == OriginalSwapState::Deleting
+        let is_asked = |swap: &OriginalSwap| {
+            swap.state == OriginalSwapState::Deleting || swap.deletion_requested
+        };
+        let is_wanted = |swap: &OriginalSwap| {
+            is_asked(swap)
                 || swap
                     .deletion_tried_at
                     .is_none_or(|tried| tried + retry_after <= now)
         };
         // A run asks often, and mostly there is nothing to write.
         let mut tx = begin_read_only(&self.pool, "due held files").await?;
-        let due = self.original_swaps().due_in_tx(&mut tx, now).await?;
+        let mut due = self.original_swaps().due_in_tx(&mut tx, now).await?;
         drop(tx);
-        if !due.iter().any(is_due) {
-            return Ok(Vec::new());
+        due.retain(is_wanted);
+        if due.iter().all(is_asked) {
+            return Ok(due.iter().map(|swap| swap.id).collect());
         }
         let mut tx = begin_read_then_write(&self.pool, "delete held files").await?;
-        let mut requested = Vec::new();
-        for mut swap in self.original_swaps().due_in_tx(&mut tx, now).await? {
-            if !is_due(&swap) {
-                continue;
-            }
-            requested.push(swap.id);
-            if swap.state == OriginalSwapState::Deleting {
-                continue;
-            }
+        let mut due = self.original_swaps().due_in_tx(&mut tx, now).await?;
+        due.retain(is_wanted);
+        for swap in due.iter_mut().filter(|swap| !is_asked(swap)) {
             swap.deletion_tried_at = Some(now);
-            match self.why_not_deleted_in_tx(&mut tx, &swap, now).await? {
-                None => {
-                    self.start_moving_in_tx(&mut tx, swap, OriginalSwapState::Deleting)
-                        .await?;
-                }
-                reason => {
-                    swap.reason = reason;
-                    self.original_swaps().update_in_tx(&mut tx, &swap).await?;
-                }
-            }
+            swap.deletion_requested = true;
+            swap.reason = None;
+            self.original_swaps().update_in_tx(&mut tx, swap).await?;
         }
         commit_tx(tx).await?;
-        Ok(requested)
+        Ok(due.iter().map(|swap| swap.id).collect())
     }
 
     async fn why_not_deleted_in_tx(
@@ -106,6 +97,14 @@ impl ControlPlane {
         swap: &OriginalSwap,
         now: OffsetDateTime,
     ) -> Result<Option<String>, VoomError> {
+        let root = self.root_in_tx(tx, swap.storage_root_id).await?;
+        let until = swap.held_until(root.hold_originals_days);
+        if until.is_none_or(|until| until > now) {
+            return Ok(Some(
+                "the held file was not deleted: its holding time was changed and is not over"
+                    .to_owned(),
+            ));
+        }
         let asset = swap.file_asset_id;
         let newest = self.original_swaps().latest_in_tx(tx, asset).await?;
         if let Some(newest) = newest.filter(|newest| newest.state.is_moving()) {
@@ -126,18 +125,32 @@ impl ControlPlane {
         Ok(None)
     }
 
-    /// The next held file that the agent of `node` is to delete.
+    /// The held file that the agent of `node` is to delete now. Until then its owner can change the
+    /// holding time, lock the file or put it back, so all that is looked at here.
     pub(super) async fn next_deletion_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         node: NodeId,
     ) -> Result<Option<HeldFileDeletion>, VoomError> {
-        let Some(swap) = self
-            .original_swaps()
-            .deleting_for_owner_in_tx(tx, node)
-            .await?
-        else {
-            return Ok(None);
+        let now = self.clock().now();
+        let swaps = self.original_swaps();
+        let swap = loop {
+            let Some(mut swap) = swaps.deleting_for_owner_in_tx(tx, node).await? else {
+                return Ok(None);
+            };
+            // The agent was stopped while it deleted this file.
+            if swap.state == OriginalSwapState::Deleting {
+                break swap;
+            }
+            let reason = self.why_not_deleted_in_tx(tx, &swap, now).await?;
+            if reason.is_none() {
+                break self
+                    .start_moving_in_tx(tx, swap, OriginalSwapState::Deleting)
+                    .await?;
+            }
+            swap.deletion_requested = false;
+            swap.reason = reason;
+            swaps.update_in_tx(tx, &swap).await?;
         };
         let kept = self.kept_file_in_tx(tx, &swap).await?;
         let (version, locator) = match swap.undone_at {

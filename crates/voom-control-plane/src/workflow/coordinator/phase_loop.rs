@@ -386,11 +386,16 @@ impl<'a> PhaseLoop<'a> {
             .mark_file_terminal(self.job_id, &branch_id, self.control_plane.clock().now())
             .await
             .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
+        let made = self
+            .file_phases
+            .iter()
+            .filter_map(|phase| phase.produced_file_version_id)
+            .collect::<Vec<_>>();
         // The file is finished: whatever becomes of its original does not fail the run (ADR 0185).
         let replacement = match self.asset_id {
             Some(asset) if self.replace_originals && self.is_complete(&branch_id) => self
                 .control_plane
-                .replace_original_in_run(self.job_id, asset)
+                .replace_original_in_run(self.job_id, asset, &made)
                 .await
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?,
             _ => None,

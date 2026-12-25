@@ -8,6 +8,7 @@ use voom_store::repo::library::library_roots::LibraryRoot;
 
 use super::PhaseLoopInputs;
 use crate::ControlPlane;
+use crate::artifact::fs::canonical_missing_promotion_path;
 use crate::cases::media::held_files::LowStorage;
 
 /// A held file that could not be deleted is tried again by a run after this time.
@@ -24,7 +25,8 @@ impl ControlPlane {
         let mut roots = self.roots_of_originals(&versions).await?.all;
         if let Some(output_dir) = &inputs.options.output_dir {
             let all = self.libraries().list_library_roots(None).await?;
-            roots.extend(root_of_path(&all, output_dir).filter(|root| !roots.contains(root)));
+            let root = root_of_folder(&all, output_dir).await;
+            roots.extend(root.filter(|root| !roots.contains(root)));
         }
         Ok(roots)
     }
@@ -84,7 +86,18 @@ fn gigabytes(bytes: u64) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
-/// The innermost root that has the folder.
+/// The root of a folder that may be named by a relative path or through a link, and that may not
+/// exist yet.
+async fn root_of_folder(roots: &[LibraryRoot], folder: &Path) -> Option<StorageRootId> {
+    let absolute = std::path::absolute(folder).ok()?;
+    let real = canonical_missing_promotion_path(&absolute).await;
+    real.ok()
+        .flatten()
+        .and_then(|real| root_of_path(roots, &real))
+        .or_else(|| root_of_path(roots, &absolute))
+}
+
+/// The innermost root that has the path.
 fn root_of_path(roots: &[LibraryRoot], path: &Path) -> Option<StorageRootId> {
     roots
         .iter()

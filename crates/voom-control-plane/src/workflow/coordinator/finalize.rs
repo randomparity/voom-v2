@@ -1252,4 +1252,4 @@ impl ControlPlane {
 
 #[cfg(test)]
 #[path = "finalize_test.rs"]
-mod tests;
+pub(super) mod tests;

@@ -80,8 +80,14 @@ async fn a_held_original_is_deleted_when_its_time_is_over() {
 
     run(cp, "UPDATE library_roots SET hold_originals_days = 1").await;
     assert_eq!(cp.request_due_deletions(DAY).await.unwrap(), [id]);
+    let waiting = cp.original_swap(id).await.unwrap();
+    assert_eq!((waiting.state, waiting.deletion_requested), ("held", true));
     let task = library.deletion().await.unwrap();
     assert_eq!((task.swap_id, task.epoch), (id, 1));
+    let begun = cp.original_swap(id).await.unwrap();
+    assert_eq!((begun.state, begun.deletion_requested), ("deleting", false));
+    // An agent that was stopped gets the same file again.
+    assert_eq!(library.deletion().await.unwrap(), task);
     assert_eq!(task.storage_root_id, TEST_STORAGE_ROOT_ID);
     assert_eq!(
         task.held.locator.as_str(),
@@ -113,10 +119,12 @@ async fn a_held_file_that_cannot_be_deleted_is_tried_again_later() {
     let id = OriginalSwapId(library.replaced().await.replacement);
     let info = || async { cp.original_swap(id).await.unwrap() };
 
-    let lock = library.lock().await.unwrap();
+    // A file that waits for its turn can still be locked.
     assert_eq!(cp.request_due_deletions(DAY).await.unwrap(), [id]);
+    let lock = library.lock().await.unwrap();
+    assert_eq!(library.deletion().await, None);
     let locked = info().await;
-    assert_eq!(locked.state, "held");
+    assert_eq!((locked.state, locked.deletion_requested), ("held", false));
     assert!(locked.reason.unwrap().contains("use lease"));
     cp.release_use_lease(lock, UseLeaseReleaseReason::Released, cp.clock().now())
         .await
@@ -180,7 +188,7 @@ async fn a_converted_file_is_deleted_after_an_undo() {
         "INSERT INTO original_swaps SELECT 2, 'held', 0, NULL, 1, file_asset_id, \
              original_version_id, 3, check_ticket_id, storage_root_id, original_locator, \
              '.voom-held/Film.avi.2.voom-held', converted_root_id, 'out/Film-2.mkv', \
-             title_locator, 'x', requested_at, '2099-01-01T00:00:00Z', NULL, NULL, changed_at \
+             title_locator, 'x', requested_at, '2099-01-01T00:00:00Z', NULL, NULL, 0, changed_at \
              FROM original_swaps",
         "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 1",
         "UPDATE file_locations SET provider_relative_locator = 'Film.mkv' WHERE id = 3",
@@ -220,10 +228,16 @@ async fn nothing_is_deleted_while_files_are_moved() {
         "INSERT INTO original_swaps SELECT 2, 'replacing', 0, NULL, 0, file_asset_id, \
              original_version_id, converted_version_id, check_ticket_id, storage_root_id, \
              original_locator, 'a', converted_root_id, converted_locator, title_locator, 'b', \
-             requested_at, NULL, NULL, NULL, changed_at FROM original_swaps",
+             requested_at, NULL, NULL, NULL, 0, changed_at FROM original_swaps",
     )
     .await;
     assert_eq!(cp.request_due_deletions(DAY).await.unwrap(), [id]);
+    run(
+        cp,
+        "UPDATE original_swaps SET stuck = 1, reason = 'x' WHERE id = 2",
+    )
+    .await;
+    assert_eq!(library.deletion().await, None);
     let info = cp.original_swap(id).await.unwrap();
     assert_eq!(info.state, "undone");
     assert!(info.reason.unwrap().contains("replacement 2 is moving"));
@@ -231,12 +245,85 @@ async fn nothing_is_deleted_while_files_are_moved() {
     // One of another file is not in the way, and still the agent moves files first.
     run(
         cp,
-        "UPDATE original_swaps SET file_asset_id = 2 WHERE id = 2",
+        "UPDATE original_swaps SET file_asset_id = 2, stuck = 0 WHERE id = 2",
     )
     .await;
     cp.request_due_deletions(Duration::ZERO).await.unwrap();
     let work = library.poll(Vec::new()).await;
     assert_eq!((work.swaps.len(), work.deletion), (1, None));
+}
+
+#[tokio::test]
+async fn a_file_that_waits_to_be_deleted_can_be_kept() {
+    let library = Library::new().await;
+    let cp = &library.cp;
+    let id = OriginalSwapId(library.replaced().await.replacement);
+    for days in ["36500", "NULL"] {
+        run(cp, "UPDATE library_roots SET hold_originals_days = 1").await;
+        cp.request_due_deletions(Duration::ZERO).await.unwrap();
+        let sql = format!("UPDATE library_roots SET hold_originals_days = {days}");
+        sqlx::raw_sql(&sql)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(library.deletion().await, None);
+        let info = cp.original_swap(id).await.unwrap();
+        assert_eq!((info.state, info.deletion_requested), ("held", false));
+        assert!(info.reason.unwrap().contains("holding time was changed"));
+    }
+
+    run(cp, "UPDATE library_roots SET hold_originals_days = 1").await;
+    cp.request_due_deletions(Duration::ZERO).await.unwrap();
+    cp.request_original_undo("/Film.avi", None).await.unwrap();
+    let undone = library.report(OriginalSwapResult::Done).await;
+    assert_eq!((undone.state, undone.deletion_requested), ("undone", false));
+    assert_eq!(library.deletion().await, None);
+}
+
+/// Only the file that the agent begins with is out of reach.
+#[tokio::test]
+async fn files_are_deleted_one_after_the_other() {
+    let library = Library::new().await;
+    let cp = &library.cp;
+    let id = OriginalSwapId(library.replaced().await.replacement);
+    run(
+        cp,
+        "INSERT INTO original_swaps SELECT 2, state, 0, NULL, 0, 2, original_version_id, \
+             converted_version_id, check_ticket_id, storage_root_id, original_locator, 'a', \
+             converted_root_id, converted_locator, title_locator, 'b', requested_at, held_at, \
+             NULL, NULL, 0, changed_at FROM original_swaps",
+    )
+    .await;
+    let second = OriginalSwapId(2);
+    let requested = cp.request_due_deletions(DAY).await.unwrap();
+    assert_eq!(requested, [id, second]);
+    assert_eq!(library.deletion().await.unwrap().swap_id, id);
+    let waiting = cp.original_swap(second).await.unwrap();
+    assert_eq!((waiting.state, waiting.deletion_requested), ("held", true));
+    // Both are waited for.
+    assert_eq!(cp.request_due_deletions(DAY).await.unwrap(), [id, second]);
+    library.report_deletion(OriginalSwapResult::Done).await;
+    assert_eq!(library.deletion().await.unwrap().swap_id, second);
+}
+
+#[tokio::test]
+async fn a_purge_waits_for_a_file_that_the_agent_has_not_begun() {
+    let library = Library::new().await;
+    let cp = &library.cp;
+    let id = OriginalSwapId(library.replaced().await.replacement);
+    run(cp, "UPDATE library_roots SET hold_originals_days = 1").await;
+    let agent = async {
+        while !cp.original_swap(id).await.unwrap().deletion_requested {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        library.report_deletion(OriginalSwapResult::Done).await
+    };
+
+    let (purged, _) = tokio::join!(cp.purge_held_files(), agent);
+
+    let states: Vec<_> = purged.unwrap().iter().map(|info| info.state).collect();
+    assert_eq!(states, ["deleted"]);
 }
 
 /// Somebody renamed the converted file, and a scan found it.

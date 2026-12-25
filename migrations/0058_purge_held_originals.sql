@@ -37,6 +37,11 @@ CREATE TABLE original_swaps_new (
     undone_at            TEXT,
     -- The last request to delete the held file.
     deletion_tried_at    TEXT,
+    -- 1: the held file waits to be deleted. Its state changes only when the agent
+    -- begins with it, so until then the file can be locked or put back.
+    deletion_requested   INTEGER NOT NULL DEFAULT 0
+        CHECK (deletion_requested = 0
+               OR (deletion_requested = 1 AND state IN ('held', 'undone'))),
     changed_at           TEXT NOT NULL,
     CHECK (state != 'held' OR held_at IS NOT NULL),
     CHECK (state != 'undone' OR undone_at IS NOT NULL),

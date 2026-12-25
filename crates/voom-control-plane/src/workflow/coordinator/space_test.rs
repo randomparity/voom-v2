@@ -33,6 +33,30 @@ async fn an_output_folder_belongs_to_the_innermost_root() {
 }
 
 #[tokio::test]
+async fn an_output_folder_is_found_through_a_link_and_a_relative_path() {
+    let library = Library::new().await;
+    let folder = tempfile::tempdir().unwrap();
+    let real = folder.path().canonicalize().unwrap().join("films");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, folder.path().join("link")).unwrap();
+    let mut roots = library.cp.list_library_roots(None).await.unwrap();
+    let up = std::env::current_dir().unwrap().components().count() - 1;
+    let relative = Path::new(&"../".repeat(up)).join(real.strip_prefix("/").unwrap());
+    for (root, path) in [
+        (&real, folder.path().join("link/new/out")),
+        (&real, relative.join("new")),
+        // The root itself is known by the name of the link.
+        (&folder.path().join("link"), folder.path().join("link/out")),
+    ] {
+        let locator = root.to_str().unwrap().to_owned();
+        roots[0].provider_locator = voom_core::ProviderLocator::new(locator).unwrap();
+        let found = root_of_folder(&roots, &path).await;
+        assert_eq!(found, Some(TEST_STORAGE_ROOT_ID), "{}", path.display());
+    }
+    assert_eq!(root_of_folder(&roots, folder.path()).await, None);
+}
+
+#[tokio::test]
 async fn a_file_waits_for_active_ones_when_storage_is_low() {
     let library = Library::new().await;
     let roots = [TEST_STORAGE_ROOT_ID];

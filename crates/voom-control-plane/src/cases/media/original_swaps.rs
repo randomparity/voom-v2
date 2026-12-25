@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use secrecy::SecretString;
 use serde::Serialize;
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use voom_core::ids::OriginalSwapId;
 use voom_core::{
     FileAssetId, FileVersionId, JobId, NodeId, NodeIncarnationId, ProviderRelativeLocator,
@@ -53,6 +53,8 @@ pub struct OriginalSwapInfo {
     pub state: &'static str,
     /// The files were left neither here nor there. None is lost.
     pub stuck: bool,
+    /// The held file waits to be deleted. Until its turn comes it can be locked or put back.
+    pub deletion_requested: bool,
     /// Why the files were left as they are.
     pub reason: Option<String>,
     pub original: PathBuf,
@@ -329,33 +331,36 @@ impl ControlPlane {
         let mut tx = begin_read_only(&self.pool, "files to replace").await?;
         let mut files = Vec::new();
         for asset in self.files_of_job_in_tx(&mut tx, job).await? {
-            files.extend(self.file_to_replace_in_tx(&mut tx, asset).await?);
+            files.extend(self.file_to_replace_in_tx(&mut tx, asset, None).await?);
         }
         Ok(files)
     }
 
     /// A path of the file, when it has a converted file and an original that can still be replaced.
+    /// With `made_by_run`, the converted file must be one of these.
     pub(super) async fn file_to_replace_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         asset: FileAssetId,
+        made_by_run: Option<&[FileVersionId]>,
     ) -> Result<Option<RootedPath>, VoomError> {
+        let is_wanted = |version| made_by_run.is_none_or(|made| made.contains(&version));
         match self.original_swaps().latest_in_tx(tx, asset).await? {
-            Some(swap) if swap.state.is_moving() => {
+            Some(swap) if swap.state.is_moving() && is_wanted(swap.converted_version_id) => {
                 let root = swap.storage_root_id;
                 return self
                     .path_in_tx(tx, root, &swap.original_locator)
                     .await
                     .map(Some);
             }
-            Some(swap) if swap.is_replaced() => return Ok(None),
+            Some(swap) if swap.is_replaced() || swap.state.is_moving() => return Ok(None),
             _ => {}
         }
         let versions = self.identity().list_file_versions_by_asset(asset).await?;
         let converted = versions.iter().rev().find(|version| {
             version.retired_at.is_none() && version.produced_from_version_id.is_some()
         });
-        let Some(converted) = converted else {
+        let Some(converted) = converted.filter(|version| is_wanted(version.id)) else {
             return Ok(None);
         };
         // A file that is no longer there is left out.
@@ -749,13 +754,15 @@ impl ControlPlane {
         tx: &mut StoreTx<'_>,
         mut swap: OriginalSwap,
         state: OriginalSwapState,
-    ) -> Result<(), VoomError> {
+    ) -> Result<OriginalSwap, VoomError> {
         swap.state = state;
         swap.stuck = false;
         swap.reason = None;
+        swap.deletion_requested = false;
         swap.epoch += 1;
         swap.changed_at = self.clock().now();
-        self.original_swaps().update_in_tx(tx, &swap).await
+        self.original_swaps().update_in_tx(tx, &swap).await?;
+        Ok(swap)
     }
 
     /// The newest replacement of the file at `path`, or of a file that was there when none is now.
@@ -909,9 +916,8 @@ impl ControlPlane {
         let root = self.root_in_tx(tx, swap.storage_root_id).await?;
         let folder = PathBuf::from(root.provider_locator.as_str());
         let held_until = swap
-            .holding_since()
-            .zip(root.hold_originals_days)
-            .map(|(since, days)| format_iso8601(since + Duration::days(i64::from(days))));
+            .held_until(root.hold_originals_days)
+            .map(format_iso8601);
         let original = self
             .file_version_in_tx(tx, swap.original_version_id)
             .await?;
@@ -922,6 +928,7 @@ impl ControlPlane {
             replacement: swap.id.0,
             state: swap.state.as_str(),
             stuck: swap.stuck,
+            deletion_requested: swap.deletion_requested,
             reason: swap.reason,
             original: folder.join(swap.original_locator.as_str()),
             held_original: folder.join(swap.held_locator.as_str()),

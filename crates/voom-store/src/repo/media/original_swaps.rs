@@ -114,6 +114,8 @@ pub struct OriginalSwap {
     pub undone_at: Option<OffsetDateTime>,
     /// The last request to delete the held file.
     pub deletion_tried_at: Option<OffsetDateTime>,
+    /// The held file waits to be deleted. `state` changes only when the agent begins with it.
+    pub deletion_requested: bool,
     pub changed_at: OffsetDateTime,
 }
 
@@ -142,13 +144,21 @@ impl OriginalSwap {
             _ => None,
         }
     }
+
+    /// Until when the file that is held now stays at least, when originals of its storage root are
+    /// held for `days`.
+    #[must_use]
+    pub fn held_until(&self, days: Option<u32>) -> Option<OffsetDateTime> {
+        let (since, days) = self.holding_since().zip(days)?;
+        Some(since + Duration::days(i64::from(days)))
+    }
 }
 
 /// The held files of a storage root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldFiles {
     pub bytes: u64,
-    /// How many files are being deleted.
+    /// How many files are being deleted or wait for it.
     pub deleting: u64,
 }
 
@@ -215,7 +225,8 @@ impl SqliteOriginalSwapRepo {
         decode(&row)
     }
 
-    /// Write what can change of `swap`: state, stuck, reason, epoch and the times.
+    /// Write what can change of `swap`: state, stuck, reason, epoch, the request to delete and the
+    /// times.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the row cannot be written or is gone.
@@ -226,7 +237,8 @@ impl SqliteOriginalSwapRepo {
     ) -> Result<(), VoomError> {
         let result = sqlx::query(
             "UPDATE original_swaps SET state = ?, stuck = ?, reason = ?, epoch = ?, held_at = ?, \
-             undone_at = ?, deletion_tried_at = ?, changed_at = ? WHERE id = ?",
+             undone_at = ?, deletion_tried_at = ?, deletion_requested = ?, changed_at = ? \
+             WHERE id = ?",
         )
         .bind(swap.state.as_str())
         .bind(i64::from(swap.stuck))
@@ -235,6 +247,7 @@ impl SqliteOriginalSwapRepo {
         .bind(swap.held_at.map(iso8601).transpose()?)
         .bind(swap.undone_at.map(iso8601).transpose()?)
         .bind(swap.deletion_tried_at.map(iso8601).transpose()?)
+        .bind(i64::from(swap.deletion_requested))
         .bind(iso8601(swap.changed_at)?)
         .bind(number(swap.id.0)?)
         .execute(tx.raw_conn())
@@ -322,7 +335,7 @@ impl SqliteOriginalSwapRepo {
         .collect()
     }
 
-    /// The oldest request to delete a held file of this node.
+    /// The held file of this node that is being deleted, or else the one that waits longest for it.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the row cannot be read.
@@ -333,8 +346,8 @@ impl SqliteOriginalSwapRepo {
     ) -> Result<Option<OriginalSwap>, VoomError> {
         sqlx::query(
             "SELECT s.* FROM original_swaps s JOIN library_roots r ON r.id = s.storage_root_id \
-             WHERE s.state = 'deleting' AND r.owner_node_id = ? \
-             ORDER BY s.deletion_tried_at, s.id LIMIT 1",
+             WHERE (s.state = 'deleting' OR s.deletion_requested = 1) AND r.owner_node_id = ? \
+             ORDER BY s.deletion_requested, s.deletion_tried_at, s.id LIMIT 1",
         )
         .bind(number(owner.0)?)
         .fetch_optional(tx.raw_conn())
@@ -367,11 +380,8 @@ impl SqliteOriginalSwapRepo {
         let mut due = Vec::new();
         for row in &rows {
             let swap = decode(row)?;
-            let days: Option<i64> = row.try_get("days").map_err(row_err)?;
-            let is_over = swap
-                .holding_since()
-                .zip(days)
-                .is_some_and(|(since, days)| since + Duration::days(days) <= now);
+            let days: Option<u32> = row.try_get("days").map_err(row_err)?;
+            let is_over = swap.held_until(days).is_some_and(|until| until <= now);
             if swap.state == OriginalSwapState::Deleting || is_over {
                 due.push(swap);
             }
@@ -400,7 +410,7 @@ impl SqliteOriginalSwapRepo {
     }
 
     /// How many bytes the held files of a storage root have, and how many of them are being
-    /// deleted now.
+    /// deleted or wait for it.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
@@ -411,7 +421,7 @@ impl SqliteOriginalSwapRepo {
     ) -> Result<HeldFiles, VoomError> {
         let (bytes, deleting): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(versions.size_bytes), 0), \
-                    COUNT(*) FILTER (WHERE s.state = 'deleting') \
+                    COUNT(*) FILTER (WHERE s.state = 'deleting' OR s.deletion_requested = 1) \
              FROM original_swaps s JOIN file_versions versions ON versions.id = \
                  CASE WHEN s.undone_at IS NULL THEN s.original_version_id \
                       ELSE s.converted_version_id END \
@@ -718,6 +728,7 @@ fn decode(row: &SqliteRow) -> Result<OriginalSwap, VoomError> {
         held_at: time("held_at")?,
         undone_at: time("undone_at")?,
         deletion_tried_at: time("deletion_tried_at")?,
+        deletion_requested: number("deletion_requested")? == 1,
         changed_at: parse_iso8601(&text("changed_at")?)?,
     })
 }

@@ -1,5 +1,4 @@
 use voom_core::{JobId, StorageRootId};
-use voom_policy::load_policy_fixture;
 use voom_worker_protocol::{OriginalSwapResult, StorageSpaceReport};
 
 use crate::cases::cp;
@@ -10,6 +9,7 @@ use crate::cases::policy::compliance::{
 };
 
 use crate::workflow::coordinator::PhaseLoopInputs;
+use crate::workflow::coordinator::finalize::tests::seed_committed_ticket_evidence;
 use crate::workflow::coordinator::run_starts_for_files;
 use crate::workflow::coordinator::tests::*;
 
@@ -144,6 +144,48 @@ impl Run {
         }
     }
 
+    /// Options that resume a job. It was interrupted after its first phase had made a converted file.
+    async fn resuming(&self) -> ComplianceExecutionOptions {
+        let cp = &self.library.cp;
+        let job = self
+            .execute(ComplianceExecutionOptions::default())
+            .await
+            .unwrap()
+            .summary
+            .job_id;
+        run(cp, "UPDATE jobs SET state = 'open' WHERE id > 90").await;
+        let made = seed_committed_ticket_evidence(cp, JobId(job), ORIGINAL, "Film").await;
+        let [converted] = &self.library.live(made.version_id).await[..] else {
+            unreachable!("one location");
+        };
+        let converted = self.folder.path().join(converted);
+        std::fs::create_dir_all(converted.parent().unwrap()).unwrap();
+        std::fs::write(converted, "converted").unwrap();
+        let interrupted = format!(
+            "DELETE FROM workflow_file_phase_summaries WHERE job_id = {job} AND phase_ordinal > 0; \
+             UPDATE workflow_file_phase_summaries SET outcome = 'committed', \
+                 produced_file_version_id = {}, produced_file_location_id = {}, \
+                 reprobe_snapshot_id = {}, artifact_handle_id = {}, \
+                 ticket_ids = '[{}]' WHERE job_id = {job}; \
+             UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL, \
+                 next_phase_ordinal = 1 WHERE job_id = {job}; \
+             UPDATE jobs SET state = 'failed' WHERE id > 90",
+            made.version_id,
+            made.location_id,
+            made.snapshot_id,
+            made.artifact_handle_id,
+            made.ticket_id
+        );
+        sqlx::raw_sql(&interrupted)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        ComplianceExecutionOptions {
+            prior_job_id: Some(JobId(job)),
+            ..replacing()
+        }
+    }
+
     async fn execute(
         &self,
         options: ComplianceExecutionOptions,
@@ -168,10 +210,14 @@ async fn a_run_replaces_the_original_of_each_finished_file_once() {
     let library = &run_.library;
     let unasked = run_.execute(ComplianceExecutionOptions::default()).await;
     assert_eq!(unasked.unwrap().replacements, []);
+    // An earlier job made the converted file, and this run does not.
+    let other = run_.execute(replacing()).await;
+    assert_eq!(other.unwrap().replacements, []);
     assert_eq!(library.cp.list_original_swaps().await.unwrap(), []);
 
+    let interrupted = run_.resuming().await;
     let runs = async {
-        let first = run_.execute(replacing()).await.unwrap();
+        let first = run_.execute(interrupted).await.unwrap();
         // The input still names the original, which is not in the library any more.
         let second = run_.execute(replacing()).await.unwrap();
         let resumed = run_
@@ -189,12 +235,14 @@ async fn a_run_replaces_the_original_of_each_finished_file_once() {
     };
     assert_eq!(first.replacements.len(), 1);
     let moved = &first.replacements[0];
-    let converted = run_.folder.path().canonicalize().unwrap();
-    let converted = converted.join("out/Film-1.mkv");
-    assert_eq!(moved.path, converted.to_str().unwrap());
     assert_eq!(moved.error, None);
     assert_eq!(moved.replacement.as_ref().unwrap().state, "held");
-    assert_eq!(library.live(CONVERTED).await, ["Film.mkv"]);
+    // The converted file of the earlier job stays where it was.
+    assert_eq!(library.live(CONVERTED).await, ["out/Film-1.mkv"]);
+    let made = first.file_phases[0].produced_file_version_id.unwrap();
+    let title = library.live(voom_core::FileVersionId(made)).await;
+    assert_eq!(title.len(), 1);
+    assert!(title[0].starts_with("Film"), "{title:?}");
     assert_eq!(second.replacements, []);
     assert_eq!(resumed.replacements, []);
     let branches = [&first, &second].map(|data| data.file_phases[0].branch_id.clone());
@@ -205,7 +253,7 @@ async fn a_run_replaces_the_original_of_each_finished_file_once() {
 async fn an_original_that_cannot_be_replaced_does_not_fail_the_run() {
     let run_ = Run::new().await;
     run_.library.lock().await.unwrap();
-    let data = run_.execute(replacing()).await.unwrap();
+    let data = run_.execute(run_.resuming().await).await.unwrap();
     let [moved] = data.replacements.as_slice() else {
         unreachable!("{:?}", data.replacements);
     };
@@ -215,16 +263,18 @@ async fn an_original_that_cannot_be_replaced_does_not_fail_the_run() {
 
 #[tokio::test]
 async fn an_original_stays_when_a_phase_of_its_file_was_blocked() {
-    let policy = load_policy_fixture("fixtures/policies/container-metadata.voom").unwrap();
+    let policy = "policy \"blocked later\" { phase inspect {} \
+                  phase container { container mkv } }";
     let library = Library::new().await;
     let run_ = Run::with(
         library,
-        ("container-metadata", &policy),
+        ("blocked-later", policy),
         &payload_without_container(),
     )
     .await;
-    let data = run_.execute(replacing()).await.unwrap();
-    assert_eq!(data.file_phases[0].outcome, "blocked");
+    let data = run_.execute(run_.resuming().await).await.unwrap();
+    let outcomes = data.file_phases.iter().map(|phase| phase.outcome);
+    assert_eq!(outcomes.collect::<Vec<_>>(), ["committed", "blocked"]);
     assert_eq!(data.replacements, []);
     assert_eq!(run_.library.cp.list_original_swaps().await.unwrap(), []);
 }
@@ -267,6 +317,7 @@ async fn a_run_stops_when_the_storage_of_its_output_folder_is_low() {
 async fn a_run_does_not_wait_for_a_replacement_after_its_job_ended() {
     let run_ = Run::new().await;
     let cp = &run_.library.cp;
+    let interrupted = run_.resuming().await;
     let cancel = async {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -284,7 +335,7 @@ async fn a_run_does_not_wait_for_a_replacement_after_its_job_ended() {
         }
     };
     let result = tokio::select! {
-        result = run_.execute(replacing()) => result,
+        result = run_.execute(interrupted) => result,
         () = cancel => unreachable!(),
     };
     let error = result.unwrap_err();

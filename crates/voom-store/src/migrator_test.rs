@@ -921,9 +921,13 @@ async fn migration_0058_keeps_every_replacement() {
     let after: String = sqlx::query_scalar(old).fetch_one(&pool).await.unwrap();
     assert_eq!(after, before);
 
-    let new = "SELECT undone_at, deletion_tried_at FROM original_swaps ORDER BY id";
-    let new: Vec<(Option<String>, Option<String>)> =
+    let new = "SELECT undone_at, deletion_tried_at, deletion_requested \
+               FROM original_swaps ORDER BY id";
+    let new: Vec<(Option<String>, Option<String>, i64)> =
         sqlx::query_as(new).fetch_all(&pool).await.unwrap();
     let undone_at = Some("2026-01-03T00:00:00Z".to_owned());
-    assert_eq!(new, [(undone_at, None), (None, None), (None, None)]);
+    assert_eq!(
+        new,
+        [(undone_at, None, 0), (None, None, 0), (None, None, 0)]
+    );
 }
