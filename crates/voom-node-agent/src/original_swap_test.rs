@@ -81,6 +81,7 @@ impl Library {
             undone: self.path(UNDONE),
             original_bytes: bytes(ORIGINAL),
             converted_bytes: bytes(CONVERTED),
+            rename: rename_to_free_name,
             stop,
         }
     }
@@ -92,19 +93,17 @@ impl Library {
         };
         let stopped = Arc::clone(&stop.stopped);
         let files = self.task(stop);
-        let run = async {
-            match action {
-                OriginalSwapAction::Replace => match files.prepare().await {
-                    Ok(ready) => files.replace(ready).await,
-                    Err(failure) => Err(failure),
-                },
-                OriginalSwapAction::Undo => files.undo().await,
-            }
-        };
         tokio::select! {
-            result = run => Some(result),
+            result = carry_out(&files, action) => Some(result),
             () = stopped.notified() => None,
         }
+    }
+
+    /// Runs a task on a storage that moves files with `rename`.
+    async fn run_with(&self, action: OriginalSwapAction, rename: Rename) -> Result<(), Failure> {
+        let mut files = self.task(Stop::default());
+        files.rename = rename;
+        carry_out(&files, action).await
     }
 
     async fn replace(&self) -> Result<(), Failure> {
@@ -145,6 +144,21 @@ impl Library {
             .collect();
         assert_eq!(self.files(), expected);
     }
+}
+
+async fn carry_out(files: &Files, action: OriginalSwapAction) -> Result<(), Failure> {
+    match action {
+        OriginalSwapAction::Replace => {
+            let ready = files.prepare().await?;
+            files.replace(ready).await
+        }
+        OriginalSwapAction::Undo => files.undo().await,
+    }
+}
+
+fn is_between(from: &Path, to: &Path, ends: [&str; 2]) -> bool {
+    let has = |path: &Path, end: &str| path.to_string_lossy().ends_with(end);
+    has(from, ends[0]) && has(to, ends[1])
 }
 
 /// Another ending, the same title, and a converted file already beside its original.
@@ -443,4 +457,141 @@ async fn a_delivered_file_that_somebody_edited_meanwhile_is_not_removed() {
         ("films/Film.mkv", CONVERTED),
         ("output/Film.mkv", "edited"),
     ]);
+}
+
+#[tokio::test]
+async fn a_move_that_reports_an_error_but_was_made_counts() {
+    for (original, converted) in LAYOUTS {
+        let library = Library::new(original, converted);
+        let rename: Rename = |from, to| {
+            rename_to_free_name(from, to)?;
+            Err(Error::other("no answer"))
+        };
+        let replaced = library.run_with(OriginalSwapAction::Replace, rename).await;
+        assert_eq!(replaced, Ok(()));
+        library.assert_files(&[(HELD, ORIGINAL), ("films/Film.mkv", CONVERTED)]);
+        let undone = library.run_with(OriginalSwapAction::Undo, rename).await;
+        assert_eq!(undone, Ok(()));
+        library.assert_files(&[(UNDONE, CONVERTED), (original, ORIGINAL)]);
+    }
+
+    // A file that is gone while another one has the new name was not moved.
+    let library = Library::new("a", "b");
+    let rename: Rename = |from, _| {
+        std::fs::remove_file(from)?;
+        Err(Error::other("no answer"))
+    };
+    let moved = move_file(rename, &library.path("a"), &library.path("b")).await;
+    assert!(moved.is_err());
+}
+
+#[tokio::test]
+async fn a_file_that_kept_both_names_is_never_removed() {
+    // The new name was given, and the answer to the removal of the old one is an error.
+    let cases: [(OriginalSwapAction, Rename); 4] = [
+        (OriginalSwapAction::Replace, |from, to| {
+            link_only(from, to, [".mp4", ".mp4.7.voom-held"])
+        }),
+        (OriginalSwapAction::Replace, |from, to| {
+            link_only(from, to, [".partial", ".mkv"])
+        }),
+        (OriginalSwapAction::Undo, |from, to| {
+            link_only(from, to, [".mkv", ".new.voom-held"])
+        }),
+        (OriginalSwapAction::Undo, |from, to| {
+            link_only(from, to, [".mp4.7.voom-held", ".mp4"])
+        }),
+    ];
+    for (index, (action, rename)) in cases.into_iter().enumerate() {
+        let library = Library::new("films/Film.mp4", "output/Film.mkv");
+        if action == OriginalSwapAction::Undo {
+            library.replace().await.unwrap();
+        }
+        let result = library.run_with(action, rename).await;
+        assert!(
+            matches!(result, Err(Failure::Stuck(_))),
+            "{index}: {result:?}"
+        );
+        assert!(library.has(ORIGINAL) && library.has(CONVERTED), "{index}");
+
+        library.run(action, None).await.unwrap().unwrap();
+        match action {
+            OriginalSwapAction::Replace => {
+                library.assert_files(&[(HELD, ORIGINAL), ("films/Film.mkv", CONVERTED)]);
+            }
+            OriginalSwapAction::Undo => {
+                library.assert_files(&[(UNDONE, CONVERTED), ("films/Film.mp4", ORIGINAL)]);
+            }
+        }
+    }
+}
+
+fn link_only(from: &Path, to: &Path, ends: [&str; 2]) -> Result<(), Error> {
+    if !is_between(from, to, ends) {
+        return rename_to_free_name(from, to);
+    }
+    std::fs::hard_link(from, to)?;
+    Err(Error::other("cannot remove the first name"))
+}
+
+#[tokio::test]
+async fn an_undo_that_cannot_move_the_original_brings_the_converted_file_back() {
+    let library = Library::new("films/Film.mp4", "output/Film.mkv");
+    library.replace().await.unwrap();
+    let before = library.files();
+    let original_stays: Rename = |from, to| {
+        if is_between(from, to, [".mp4.7.voom-held", ".mp4"]) {
+            return Err(Error::other("refused"));
+        }
+        rename_to_free_name(from, to)
+    };
+    let result = library
+        .run_with(OriginalSwapAction::Undo, original_stays)
+        .await;
+    assert!(matches!(result, Err(Failure::Unchanged(_))), "{result:?}");
+    assert_eq!(library.files(), before);
+
+    let nothing_leaves: Rename = |from, to| {
+        if is_between(from, to, [".voom-held", ""]) {
+            return Err(Error::other("refused"));
+        }
+        rename_to_free_name(from, to)
+    };
+    let result = library
+        .run_with(OriginalSwapAction::Undo, nothing_leaves)
+        .await;
+    assert!(matches!(result, Err(Failure::Stuck(_))), "{result:?}");
+    library.assert_files(&[(HELD, ORIGINAL), (UNDONE, CONVERTED)]);
+    library.undo().await.unwrap();
+    library.assert_files(&[(UNDONE, CONVERTED), ("films/Film.mp4", ORIGINAL)]);
+}
+
+#[tokio::test]
+async fn a_name_without_room_for_the_holding_folder_is_refused() {
+    let library = Library::new("films/Film.mp4", "output/Film.mkv");
+    let before = library.files();
+    let long = library.path(&format!(".voom-held/{}.7.voom-held", "x".repeat(250)));
+    let changes: [fn(&mut Files, PathBuf); 2] = [
+        |files, long| files.held = long,
+        |files, long| files.undone = long,
+    ];
+    for change in changes {
+        let mut files = library.task(Stop::default());
+        change(&mut files, long.clone());
+        let result = files.prepare().await;
+        assert!(matches!(result, Err(Failure::Unchanged(_))), "{result:?}");
+        assert_eq!(library.files(), before);
+    }
+}
+
+#[tokio::test]
+async fn an_undo_before_anything_moved_holds_a_file_delivered_beside_its_original() {
+    let library = Library::new("films/Film.mp4", "films/Film.mkv");
+    for _ in 0..2 {
+        library.undo().await.unwrap();
+        library.assert_files(&[(UNDONE, CONVERTED), ("films/Film.mp4", ORIGINAL)]);
+    }
+    let library = Library::new("films/Film.mp4", "output/Film.mkv");
+    library.undo().await.unwrap();
+    library.assert_files(&[("films/Film.mp4", ORIGINAL), ("output/Film.mkv", CONVERTED)]);
 }

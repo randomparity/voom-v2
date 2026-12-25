@@ -149,6 +149,9 @@ enum Ready {
     Moved,
 }
 
+/// Gives a file a name that no file has.
+type Rename = fn(&Path, &Path) -> Result<(), Error>;
+
 #[derive(Debug)]
 struct Files {
     original: PathBuf,
@@ -161,6 +164,7 @@ struct Files {
     undone: PathBuf,
     original_bytes: CommitObservedFacts,
     converted_bytes: CommitObservedFacts,
+    rename: Rename,
     #[cfg(test)]
     stop: tests::Stop,
 }
@@ -186,6 +190,7 @@ impl Files {
             undone: at(root, task.undone_locator.as_str()).await?,
             original_bytes: facts(&task.original),
             converted_bytes: facts(&task.converted),
+            rename: rename_to_free_name,
             #[cfg(test)]
             stop: tests::Stop::default(),
         })
@@ -210,6 +215,7 @@ impl Files {
 
     /// Check the original and copy the converted file beside it.
     async fn prepare(&self) -> Result<Ready, Failure> {
+        self.require_room_in_names().await?;
         if stamp(&self.held).await.map_err(stuck)?.is_some() {
             return Ok(Ready::Moved);
         }
@@ -225,6 +231,24 @@ impl Files {
             self.discard_partial().await;
         }
         prepared.map(|()| Ready::Prepared)
+    }
+
+    /// The names in the holding folder are longer than the titles. That folder may not be there yet,
+    /// and only a folder that is there tells which names it takes.
+    async fn require_room_in_names(&self) -> Result<(), Failure> {
+        for path in [&self.held, &self.undone] {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            if let Err(error) = stamp(&self.original.with_file_name(name)).await
+                && error.kind() == ErrorKind::InvalidFilename
+            {
+                return Err(unchanged(format!(
+                    "the title is too long for the holding folder: {error}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn prepare_beside(&self, before: &Stamp) -> Result<(), Failure> {
@@ -304,7 +328,7 @@ impl Files {
                 self.require(&self.partial, &self.converted_bytes).await?;
             }
             self.step().await;
-            if let Err(error) = move_file(&self.partial, &self.title).await {
+            if let Err(error) = move_file(self.rename, &self.partial, &self.title).await {
                 return Err(self.put_original_back(&error).await);
             }
         } else {
@@ -318,7 +342,7 @@ impl Files {
         self.step().await;
         let moved = async {
             create_folders(&self.held).await?;
-            move_file(&self.original, &self.held).await
+            move_file(self.rename, &self.original, &self.held).await
         }
         .await;
         let Err(error) = moved else {
@@ -356,8 +380,11 @@ impl Files {
             "cannot give the converted file the title {}: {cause}",
             self.title.display()
         );
+        if may_have_both_names(&self.partial, &self.title).await {
+            return Failure::Stuck(reason);
+        }
         self.step().await;
-        match move_file(&self.held, &self.original).await {
+        match move_file(self.rename, &self.held, &self.original).await {
             Ok(()) => {
                 self.discard_partial().await;
                 Failure::Unchanged(reason)
@@ -395,14 +422,18 @@ impl Files {
         finish_move(&self.held, &self.original)
             .await
             .map_err(stuck)?;
-        if stamp(&self.held).await.map_err(stuck)?.is_none() {
-            self.require(&self.original, &self.original_bytes).await?;
-            self.discard_partial().await;
-            return Ok(());
-        }
         finish_move(&self.title, &self.undone)
             .await
             .map_err(stuck)?;
+        if stamp(&self.held).await.map_err(stuck)?.is_none() {
+            self.require(&self.original, &self.original_bytes).await?;
+            self.discard_partial().await;
+            // A replacement can get stuck before it moves a file that was delivered here.
+            if self.is_in_place() {
+                self.set_converted_aside().await?;
+            }
+            return Ok(());
+        }
         let mut aside = stamp(&self.undone).await.map_err(stuck)?.is_some();
         let failure = |reason: String| {
             if aside {
@@ -427,18 +458,11 @@ impl Files {
                 self.original.display()
             )));
         }
-        if !aside && stamp(&self.title).await.map_err(unchanged)?.is_some() {
-            self.step().await;
-            if let Err(error) = move_file(&self.title, &self.undone).await {
-                return Err(unchanged(format!(
-                    "cannot move the converted file {}: {error}",
-                    self.title.display()
-                )));
-            }
-            aside = true;
+        if !aside {
+            aside = self.set_converted_aside().await?;
         }
         self.step().await;
-        let Err(error) = move_file(&self.held, &self.original).await else {
+        let Err(error) = move_file(self.rename, &self.held, &self.original).await else {
             // A replacement that got stuck can have left it.
             self.discard_partial().await;
             return Ok(());
@@ -447,9 +471,12 @@ impl Files {
             "cannot move the original back to {}: {error}",
             self.original.display()
         );
+        if may_have_both_names(&self.held, &self.original).await {
+            return Err(stuck(reason));
+        }
         if aside {
             self.step().await;
-            if let Err(error) = move_file(&self.undone, &self.title).await {
+            if let Err(error) = move_file(self.rename, &self.undone, &self.title).await {
                 return Err(stuck(format!(
                     "{reason}; the converted file stays at {}: {error}",
                     self.undone.display()
@@ -457,6 +484,32 @@ impl Files {
             }
         }
         Err(unchanged(reason))
+    }
+
+    /// Returns whether there was a file to move.
+    async fn set_converted_aside(&self) -> Result<bool, Failure> {
+        if stamp(&self.title).await.map_err(unchanged)?.is_none()
+            || stamp(&self.undone).await.map_err(unchanged)?.is_some()
+        {
+            return Ok(false);
+        }
+        self.step().await;
+        let moved = async {
+            create_folders(&self.undone).await?;
+            move_file(self.rename, &self.title, &self.undone).await
+        };
+        let Err(error) = moved.await else {
+            return Ok(true);
+        };
+        let reason = format!(
+            "cannot move the converted file {}: {error}",
+            self.title.display()
+        );
+        Err(if may_have_both_names(&self.title, &self.undone).await {
+            stuck(reason)
+        } else {
+            unchanged(reason)
+        })
     }
 
     async fn is_other_file_at_original(&self) -> Result<bool, Error> {
@@ -508,12 +561,31 @@ async fn stamp(path: &Path) -> Result<Option<Stamp>, Error> {
     }))
 }
 
+/// After an error: whether the file may have its new name beside the old one. Neither name may
+/// be removed then, because an error does not say what a share did.
+async fn may_have_both_names(from: &Path, to: &Path) -> bool {
+    match (stamp(from).await, stamp(to).await) {
+        (Ok(old), Ok(new)) => new.is_some() && new == old,
+        _ => true,
+    }
+}
+
 /// Move a file to a name that no file has, and write the change out.
-async fn move_file(from: &Path, to: &Path) -> Result<(), Error> {
+async fn move_file(rename: Rename, from: &Path, to: &Path) -> Result<(), Error> {
+    let before = stamp(from).await?;
     let (source, target) = (from.to_owned(), to.to_owned());
-    tokio::task::spawn_blocking(move || rename_to_free_name(&source, &target))
+    let moved = tokio::task::spawn_blocking(move || rename(&source, &target))
         .await
-        .map_err(Error::other)??;
+        .map_err(Error::other)?;
+    if let Err(error) = moved {
+        // A share can report an error for a change that it made.
+        let bytes = |stamp: Option<Stamp>| stamp.map(|stamp| (stamp.size, stamp.modified));
+        let old_is_gone = matches!(stamp(from).await, Ok(None));
+        let new = bytes(stamp(to).await.ok().flatten());
+        if !old_is_gone || new.is_none() || new != bytes(before) {
+            return Err(error);
+        }
+    }
     sync_folder(to).await;
     sync_folder(from).await;
     Ok(())
@@ -530,13 +602,11 @@ fn rename_to_free_name(from: &Path, to: &Path) -> Result<(), Error> {
     }
 }
 
-/// For a moment the file has both names. [`finish_move`] completes a move that stopped there.
+/// For a moment the file has both names, and after an error it can keep them. [`finish_move`]
+/// completes such a move.
 fn link_to_free_name(from: &Path, to: &Path) -> Result<(), Error> {
     std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from).inspect_err(|_| {
-        // The first name stays, so the second one has to go again.
-        let _ = std::fs::remove_file(to);
-    })
+    std::fs::remove_file(from)
 }
 
 /// Complete a move that stopped while the file had both names.

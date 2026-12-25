@@ -316,22 +316,60 @@ impl SqliteOriginalSwapRepo {
         .map_err(|error| VoomError::database_context("work on a file", error))
     }
 
-    /// Whether a step chose the tracks of a version of this file.
+    /// Whether a job got through all phases of its policy with this version as the result.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn is_result_of_job_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+    ) -> Result<bool, VoomError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workflow_file_run_starts run \
+             JOIN workflow_file_progress progress \
+                 ON progress.job_id = run.job_id AND progress.branch_id = run.branch_id \
+             WHERE progress.state = 'terminal' \
+               AND NOT EXISTS (SELECT 1 FROM workflow_file_phase_summaries phase \
+                   WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
+                     AND phase.outcome = 'blocked') \
+               AND ?1 = COALESCE( \
+                   (SELECT phase.produced_file_version_id \
+                    FROM workflow_file_phase_summaries phase \
+                    WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
+                      AND phase.produced_file_version_id IS NOT NULL \
+                    ORDER BY phase.phase_ordinal DESC LIMIT 1), \
+                   run.starting_file_version_id))",
+        )
+        .bind(number(version.0)?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("result of a job", error))
+    }
+
+    /// Whether a step on the way from the original to this version chose its tracks.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
     pub async fn was_remuxed_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
-        asset: FileAssetId,
+        version: FileVersionId,
     ) -> Result<bool, VoomError> {
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM tickets \
-             WHERE kind = 'synthetic.workflow.operation.remux' AND state = 'succeeded' \
-               AND json_extract(payload, '$.rendered_payload.source_file_version_id') \
-                   IN (SELECT id FROM file_versions WHERE file_asset_id = ?))",
+            "WITH RECURSIVE made(id) AS ( \
+                 SELECT ?1 UNION \
+                 SELECT versions.produced_from_version_id FROM file_versions versions \
+                 JOIN made ON made.id = versions.id \
+                 WHERE versions.produced_from_version_id IS NOT NULL) \
+             SELECT EXISTS (SELECT 1 FROM workflow_file_phase_summaries phase \
+                 JOIN made ON made.id = phase.produced_file_version_id \
+                 JOIN json_each(phase.ticket_ids) step \
+                 JOIN tickets ON tickets.id = step.value \
+                 WHERE tickets.kind = 'synthetic.workflow.operation.remux' \
+                   AND tickets.state = 'succeeded')",
         )
-        .bind(number(asset.0)?)
+        .bind(number(version.0)?)
         .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("remuxes of a file", error))

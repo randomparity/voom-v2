@@ -15,6 +15,21 @@ const ORIGINAL: FileVersionId = FileVersionId(1);
 const CONVERTED: FileVersionId = FileVersionId(2);
 const ASSET: FileAssetId = FileAssetId(1);
 
+/// Job 90 made version 2 from version 1 in the only phase of its policy, with ticket 90.
+const CONVERSION: [&str; 5] = [
+    "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
+     VALUES (90, 'k', 'succeeded', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    "INSERT INTO workflow_file_run_starts VALUES (90, 'film', 1, 0)",
+    "INSERT INTO workflow_file_progress VALUES (90, 'film', 1, 1, 'terminal', 1, \
+     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    "INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+     VALUES (90, 2, '2026-01-01T00:00:00Z', '{}')",
+    "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, ticket_ids, \
+         produced_file_version_id, produced_file_location_id, reprobe_snapshot_id, outcome, \
+         created_at) \
+     VALUES (90, 90, 0, 'film', '[90]', 2, 2, 90, 'committed', '2026-01-01T00:00:00Z')",
+];
+
 struct Library {
     cp: ControlPlane,
     node: SimulatedOwnerNode,
@@ -32,6 +47,9 @@ impl Library {
             "UPDATE file_locations SET provider_relative_locator = 'out/Film-1.mkv' WHERE id = 2",
             "UPDATE library_roots SET hold_originals_days = 30",
         ] {
+            run(&cp, sql).await;
+        }
+        for sql in CONVERSION {
             run(&cp, sql).await;
         }
         let node = SimulatedOwnerNode::new().unwrap();
@@ -201,13 +219,19 @@ async fn an_original_is_replaced_and_put_back() {
         .await;
     assert_refused(again, ErrorCode::Conflict, "was replaced already");
 
-    // The conversion had two steps, and the file between them is still in staging.
+    // The conversion had two steps, and the file between them is still in staging. A later run
+    // converted the result again.
     for sql in [
         "UPDATE file_versions SET file_asset_id = 1 WHERE id = 3",
         "UPDATE file_versions SET produced_from_version_id = 3 WHERE id = 2",
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at) \
+         VALUES (4, 1, 'blake3:4', 4, 'staged_commit', 2, '2026-01-01T00:00:00Z'), \
+             (5, 2, 'blake3:5', 5, 'staged_commit', 2, '2026-01-01T00:00:00Z')",
     ] {
         run(&library.cp, sql).await;
     }
+    assert_eq!(library.newest().await, FileVersionId(4));
     for path in ["/Film.avi", "/Film.mkv"] {
         let id = library.cp.request_original_undo(path, None).await.unwrap();
         let task = library.open().await.pop().unwrap();
@@ -220,6 +244,10 @@ async fn an_original_is_replaced_and_put_back() {
     assert_eq!(library.live(CONVERTED).await, [""; 0]);
     assert_eq!(library.newest().await, ORIGINAL);
     assert_eq!(library.title().await, "Film.avi");
+    // Version 5 is audio that was extracted from the converted file.
+    let audio = library.cp.list_file_versions_by_asset(FileAssetId(2));
+    let audio = audio.await.unwrap();
+    assert_eq!((audio[0].id.0, audio[0].retired_at), (5, None));
 
     let versions = [ORIGINAL, CONVERTED];
     let planned = library.cp.kept_originals_for_planning(&versions, None);
@@ -254,7 +282,7 @@ async fn files_in_use_are_not_moved() {
         (
             "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
              VALUES (5, 'k', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-            "UPDATE jobs SET state = 'succeeded'",
+            "UPDATE jobs SET state = 'succeeded' WHERE id = 5",
             ErrorCode::Conflict,
             "job 5 still works",
         ),
@@ -349,16 +377,81 @@ async fn a_converted_file_with_a_fault_does_not_replace_its_original() {
     assert_refused(refused, ErrorCode::Conflict, "has not finished");
     finish(&library.cp, unfinished, "failed", None).await;
 
+    // A step of another conversion chose tracks. That says nothing about this file.
     let record = library.checked(fewer, &[]).await;
     run(
         &library.cp,
-        "INSERT INTO tickets (kind, state, payload, next_eligible_at, created_at, \
+        "INSERT INTO tickets (id, kind, state, payload, next_eligible_at, created_at, \
              state_changed_at) \
-         VALUES ('synthetic.workflow.operation.remux', 'succeeded', \
+         VALUES (90, 'synthetic.workflow.operation.remux', 'succeeded', \
              '{\"rendered_payload\": {\"source_file_version_id\": 1}}', \
              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
     .await;
+    let other = "UPDATE workflow_file_phase_summaries SET ticket_ids = '[91]'";
+    run(&library.cp, other).await;
+    let row = "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
+             ticket_ids, produced_file_version_id, produced_file_location_id, \
+             reprobe_snapshot_id, outcome, created_at) \
+         VALUES (91, 90, 1, 'other', '[90]', 3, 3, 90, 'committed', '2026-01-01T00:00:00Z')";
+    run(&library.cp, row).await;
+    let refused = library.cp.replace_checked_original(record).await;
+    assert_refused(refused, ErrorCode::Conflict, "no step chose which tracks");
+
+    // The first of two steps chose the tracks.
+    for sql in [
+        "UPDATE file_versions SET file_asset_id = 1 WHERE id = 3",
+        "UPDATE file_versions SET produced_from_version_id = 3 WHERE id = 2",
+    ] {
+        run(&library.cp, sql).await;
+    }
+    library.cp.replace_checked_original(record).await.unwrap();
+}
+
+/// A phase that failed leaves the file that the phases before it made.
+#[tokio::test]
+async fn only_the_result_of_a_whole_job_replaces_an_original() {
+    let library = Library::new().await;
+    let record = library.checked([&["video"], &["video"]], &[]).await;
+    let blocked = "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, \
+             branch_id, ticket_ids, outcome, created_at) \
+         VALUES (91, 90, 1, 'film', '[]', 'blocked', '2026-01-01T00:00:00Z')";
+    for (sql, revert) in [
+        (
+            blocked,
+            "DELETE FROM workflow_file_phase_summaries WHERE id = 91",
+        ),
+        (
+            "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL",
+            "UPDATE workflow_file_progress SET state = 'terminal', terminal_at = admitted_at",
+        ),
+        (
+            "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 3",
+            "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 2",
+        ),
+    ] {
+        run(&library.cp, sql).await;
+        assert_refused(
+            library.request().await,
+            ErrorCode::Conflict,
+            "is not a finished file",
+        );
+        let refused = library.cp.replace_checked_original(record).await;
+        assert_refused(refused, ErrorCode::Conflict, "is not a finished file");
+        run(&library.cp, revert).await;
+    }
+
+    // Another job went on from there and had nothing left to do.
+    for sql in [
+        blocked,
+        "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
+         VALUES (91, 'k', 'succeeded', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO workflow_file_run_starts VALUES (91, 'film', 2, 1)",
+        "INSERT INTO workflow_file_progress VALUES (91, 'film', 1, 1, 'terminal', 2, \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    ] {
+        run(&library.cp, sql).await;
+    }
     library.cp.replace_checked_original(record).await.unwrap();
 }
 
@@ -429,6 +522,33 @@ async fn a_stuck_replacement_waits_until_somebody_asks() {
     assert_eq!((info.state, info.stuck), ("undone", false));
     assert_eq!(library.live(ORIGINAL).await, ["Film.avi"]);
     assert_eq!(library.live(CONVERTED).await, ["out/Film-1.mkv"]);
+    // Later runs work on the original, and the converted file takes no place any more.
+    assert_eq!(library.newest().await, ORIGINAL);
+    let again = library.request().await;
+    assert_refused(again, ErrorCode::NotFound, "no file made from");
+}
+
+#[tokio::test]
+async fn a_stuck_replacement_is_not_repeated_when_a_new_one_would_be_refused() {
+    let library = Library::new().await;
+    library.replacing().await;
+    library.report(stuck()).await;
+    let repeat = || library.cp.request_original_replacement("/Film.avi", None);
+    let off = "UPDATE library_roots SET hold_originals_days = NULL";
+    run(&library.cp, off).await;
+    let refused = repeat().await;
+    assert_refused(refused, ErrorCode::ConfigInvalid, "--hold-originals-days");
+    let on = "UPDATE library_roots SET hold_originals_days = 30";
+    run(&library.cp, on).await;
+    library
+        .cp
+        .request_scan_session(TEST_STORAGE_ROOT_ID, 60)
+        .await
+        .unwrap();
+    assert_refused(repeat().await, ErrorCode::Conflict, "is being scanned");
+    let undo = library.cp.request_original_undo("/Film.avi", None).await;
+    assert_refused(undo, ErrorCode::Conflict, "is being scanned");
+    assert_eq!(library.open().await, []);
 }
 
 #[tokio::test]

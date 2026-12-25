@@ -99,6 +99,9 @@ impl ControlPlane {
                 )));
             }
             if swap.stuck {
+                self.require_replacing_allowed_in_tx(&mut tx, swap.storage_root_id)
+                    .await?;
+                self.require_swap_unused_in_tx(&mut tx, &swap).await?;
                 self.start_moving_in_tx(&mut tx, swap.clone(), OriginalSwapState::Replacing)
                     .await?;
                 commit_tx(tx).await?;
@@ -165,7 +168,7 @@ impl ControlPlane {
         if let Some(lost) = lost_tracks(&result)
             && !self
                 .original_swaps()
-                .was_remuxed_in_tx(&mut tx, asset)
+                .was_remuxed_in_tx(&mut tx, converted.version.id)
                 .await?
         {
             return Err(VoomError::Conflict(format!(
@@ -220,13 +223,7 @@ impl ControlPlane {
                 swap.id
             )));
         }
-        self.require_unused_in_tx(
-            &mut tx,
-            swap.file_asset_id,
-            &[swap.original_version_id, swap.converted_version_id],
-            [swap.storage_root_id, swap.converted_root_id],
-        )
-        .await?;
+        self.require_swap_unused_in_tx(&mut tx, &swap).await?;
         let id = swap.id;
         self.start_moving_in_tx(&mut tx, swap, OriginalSwapState::Undoing)
             .await?;
@@ -479,13 +476,7 @@ impl ControlPlane {
                     .await?;
             }
         }
-        if self
-            .live_in_tx(tx, swap.converted_version_id)
-            .await?
-            .is_empty()
-        {
-            self.retire_conversion_in_tx(tx, swap, now).await?;
-        }
+        self.retire_conversions_in_tx(tx, swap, now).await?;
         let known = self.live_in_tx(tx, swap.original_version_id).await?;
         if known.is_empty() {
             self.add_location_in_tx(tx, swap.original_version_id, original, now)
@@ -495,22 +486,28 @@ impl ControlPlane {
     }
 
     /// The newest version that is not retired is the one that later runs work on. Every step of the
-    /// conversion made one.
-    async fn retire_conversion_in_tx(
+    /// conversion made one, and a later run may have converted the converted file again.
+    async fn retire_conversions_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         swap: &OriginalSwap,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
-        let mut made = Some(swap.converted_version_id);
-        while let Some(id) = made.filter(|id| *id != swap.original_version_id) {
-            let version = self.file_version_in_tx(tx, id).await?;
-            if version.retired_at.is_none() {
+        let history = self.file_history();
+        let made = history
+            .versions_in_tx(tx, &[swap.original_version_id], true)
+            .await?;
+        for record in made {
+            let version = self.file_version_in_tx(tx, record.id).await?;
+            // Extracted audio is made from the file too, but is a file of its own.
+            if version.file_asset_id == swap.file_asset_id
+                && version.id != swap.original_version_id
+                && version.retired_at.is_none()
+            {
                 self.identity()
-                    .retire_file_version_in_tx(tx, id, now, version.epoch)
+                    .retire_file_version_in_tx(tx, version.id, now, version.epoch)
                     .await?;
             }
-            made = version.produced_from_version_id;
         }
         Ok(())
     }
@@ -561,12 +558,16 @@ impl ControlPlane {
     ) -> Result<ProviderRelativeLocator, VoomError> {
         let (root_id, original_locator) = original.location.rooted_address()?;
         let (converted_root, converted_locator) = converted.location.rooted_address()?;
-        let root = self.root_in_tx(tx, root_id).await?;
-        if root.hold_originals_days.is_none() {
-            return Err(VoomError::Config(format!(
-                "originals of library root {root_id} are not replaced; `voom library root update \
-                 --root-id {root_id} --hold-originals-days` allows it and holds every replaced \
-                 original for 30 days, or for the number of days you add"
+        self.require_replacing_allowed_in_tx(tx, root_id).await?;
+        let swaps = self.original_swaps();
+        if !swaps
+            .is_result_of_job_in_tx(tx, converted.version.id)
+            .await?
+        {
+            return Err(VoomError::Conflict(format!(
+                "{} is not a finished file: the job that made it did not get through all phases \
+                 of its policy",
+                converted.path
             )));
         }
         let asset = original.version.file_asset_id;
@@ -578,6 +579,33 @@ impl ControlPlane {
             return Err(VoomError::Conflict(reason));
         }
         Ok(title)
+    }
+
+    async fn require_replacing_allowed_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: StorageRootId,
+    ) -> Result<(), VoomError> {
+        let root = self.root_in_tx(tx, id).await?;
+        if root.hold_originals_days.is_some() {
+            return Ok(());
+        }
+        Err(VoomError::Config(format!(
+            "originals of library root {id} are not replaced; `voom library root update \
+             --root-id {id} --hold-originals-days` allows it and holds every replaced original \
+             for 30 days, or for the number of days you add"
+        )))
+    }
+
+    async fn require_swap_unused_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        swap: &OriginalSwap,
+    ) -> Result<(), VoomError> {
+        let versions = [swap.original_version_id, swap.converted_version_id];
+        let roots = [swap.storage_root_id, swap.converted_root_id];
+        self.require_unused_in_tx(tx, swap.file_asset_id, &versions, roots)
+            .await
     }
 
     async fn require_unused_in_tx(

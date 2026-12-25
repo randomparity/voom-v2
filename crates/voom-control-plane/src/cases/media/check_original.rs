@@ -162,7 +162,9 @@ impl ControlPlane {
         let mut family = Vec::new();
         for record in &versions {
             let version = self.file_version_in_tx(tx, record.id).await?;
+            // Undoing a replacement retires what was made from the original.
             if version.file_asset_id == named.file_asset_id
+                && version.retired_at.is_none()
                 && let Some(path) = live_path(record)
             {
                 family.push((version, path.to_owned()));

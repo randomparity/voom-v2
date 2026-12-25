@@ -1136,16 +1136,17 @@ library root, and gives the converted file the original's name, date and permiss
 converted file in the output folder is removed. No step overwrites a file.
 
 A file stays as it is, with a reason, when the check finds a problem, the converted file has fewer
-audio or subtitle tracks and no remux step chose them, the new name is taken, the original was changed
-or has several hard links, or the file is locked, scanned or still worked on. The exit code is 2 when a
-file was not replaced; the other files of the job are.
+audio or subtitle tracks and no remux step chose them, a later phase of its job failed, the new name
+is taken, the original was changed or has several hard links, or the file is locked, scanned or
+still worked on. The exit code is 2 when a file was not replaced; the other files of the job are.
 
 `voom original undo "<path>"` or `voom original undo --job <job_id>` puts the original back and moves the
 converted file to `.voom-held`. Later runs leave that original alone unless they get `--retest`.
 
 `voom original list` shows every replacement: where the original is held, and until when. With
 `stuck: true` the files were left half way, for example because the storage went away. Both files are
-still there. Put the `reason` right and repeat `replace`, or use `undo`.
+still there. Put the `reason` right and repeat `replace`, or use `undo`. If an undo got stuck, repeat
+`undo`.
 
 Do not move or delete files in `.voom-held` yourself. Held originals use as much space as before;
 this version does not delete them ([ADR 0184](../adr/0184-replace-originals-with-a-holding-folder.md)).
