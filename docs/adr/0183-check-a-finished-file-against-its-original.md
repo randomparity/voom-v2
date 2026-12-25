@@ -20,21 +20,28 @@ with a changing frame rate and with tracks that begin late.
    file. The FFmpeg worker of the node that owns both files runs it.
 2. The original must still have the size and hash of its scan. All its packets are listed without
    decoding. An error, a missing length, or content that ends more than 0.5 seconds before the stated
-   length is a problem of the original, and the check ends there.
+   end is a problem of the original, and the check ends there. Packets that an MP4 edit list hides do
+   not count.
 3. Every video and audio stream of the converted file is decoded to its end. These are problems: an
    error message of FFmpeg, another number of video streams, a video that ends more than 0.5 seconds
-   earlier or later, more missing frames than are shown in 0.5 seconds, no audio although the
-   original has some, and an audio track that ends within 0.5 seconds of no audio track of the
-   original.
+   earlier or later, more missing pictures than are shown in 0.5 seconds, no audio although the
+   original has some, and an audio track that is like no audio track of the original. Like means:
+   its end is within 0.5 seconds, and it starts no more than 0.5 seconds later and has no more than
+   0.5 seconds more of pauses.
 4. The result is the list of problems and the numbers behind it. No problems means passed. A file or
    tool that could not be used is a failure of the check and not a problem found.
 5. `voom original check <path>` requests a check of either file and waits for it. It is a ticket
-   without a job and is tried once. `voom file explain` shows all checks with their commands.
+   without a job and is tried once. The command exits with 2 when there are problems. `voom file
+   explain` shows all checks with their commands.
 6. The worker protocol goes to version 15.
 
 ## Consequences
 
-- A cut or damaged original is never a reason to accept a damaged result.
+- The check does not find everything. FFmpeg decodes some damaged pictures without a message. A
+  transport stream states no length of its own, so a cut one looks complete. A track that was cut
+  just where another, shorter track of the original ends looks like that track.
+- A recording that begins between two key frames counts as damaged, so it is not replaced.
+- FFmpeg may read one file for two hours, as in every other operation. A longer check fails.
 - Decoding takes time: measured at 9 to 11 times playback speed with four threads. Reading the
   original takes as long as a copy of it.
 - An FFmpeg worker needs `check_finished_file` in its configured operations. Without such a worker
@@ -49,5 +56,7 @@ with a changing frame rate and with tracks that begin late.
   worker without FFmpeg.
 - **Trust the exit status of FFmpeg.** verified: it is zero for a file with overwritten data in its
   middle (FFmpeg 8.1.3).
+- **Give each audio track an original track of its own.** judgment: a policy can make two tracks
+  from one, for example stereo from surround sound, and often leaves out others of another length.
 - **Compare the lengths that both files state.** judgment: a cut file still states its full length.
 - **Decode the original too.** judgment: it doubles the time. Its packets already show where it ends.

@@ -26,7 +26,7 @@ pub struct CheckFinishedFileResult {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileContent {
-    /// The length in the file's header.
+    /// The time at which the content ends by the file's header.
     pub stated_ms: Option<i64>,
     /// How many error messages `FFmpeg` wrote, and the first of them.
     pub errors: u64,
@@ -42,6 +42,8 @@ pub struct StreamContent {
     pub frames: u64,
     pub start_ms: i64,
     pub end_ms: i64,
+    /// How long an audio track has nothing between its frames, in pauses of more than 50 ms.
+    pub pauses_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -67,6 +67,27 @@ impl Files {
         );
     }
 
+    /// Twenty seconds of H.264 with few key frames and AAC, a picture, and subtitles that go on
+    /// after the video.
+    fn long(&self) {
+        let video = "testsrc2=size=160x120:rate=25:duration=20";
+        let inputs = [
+            "-f",
+            "lavfi",
+            "-i",
+            video,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=20",
+        ];
+        let codecs = ["-c:v", "libx264", "-g", "250", "-c:a", "aac"];
+        self.ffmpeg(&[&inputs[..], &codecs].concat(), "long.mp4");
+        self.ffmpeg(&["-i", "long.mp4", "-frames:v", "1"], "cover.png");
+        let text = "1\n00:00:01,000 --> 00:00:30,000\ntext\n";
+        std::fs::write(self.path("text.srt"), text).unwrap();
+    }
+
     async fn check(&self) -> Result<CheckFinishedFileResult, TranscodeVideoError> {
         let original = self.path("original.mkv");
         let facts = observe_file_facts(&original).await.unwrap();
@@ -133,6 +154,120 @@ async fn a_complete_conversion_passes() {
     }
 }
 
+/// What an original can be made of, without being cut or damaged.
+#[tokio::test]
+async fn unusual_originals_pass_when_converted_completely() {
+    let mp4 = ["-c", "copy", "-f", "mp4"];
+    let copy = ["-map", "0", "-c", "copy"];
+    let sources: [(&str, Vec<&str>); 6] = [
+        (
+            "hidden start",
+            [&["-ss", "3", "-i", "long.mp4"][..], &mp4].concat(),
+        ),
+        (
+            "later start",
+            [&["-i", "long.mp4", "-output_ts_offset", "30"][..], &mp4].concat(),
+        ),
+        (
+            "late audio",
+            [
+                &["-i", "long.mp4", "-itsoffset", "3", "-i", "long.mp4"][..],
+                &["-map", "0:v", "-map", "1:a"],
+                &mp4,
+            ]
+            .concat(),
+        ),
+        (
+            "changing frame rate",
+            [
+                "-i",
+                "long.mp4",
+                "-vf",
+                "select='lt(mod(n,50),20)'",
+                "-fps_mode",
+                "vfr",
+            ]
+            .to_vec(),
+        ),
+        (
+            "cover picture",
+            [
+                &[
+                    "-i",
+                    "long.mp4",
+                    "-i",
+                    "cover.png",
+                    "-map",
+                    "0",
+                    "-map",
+                    "1",
+                ][..],
+                &["-disposition:v:1", "attached_pic"],
+                &mp4,
+            ]
+            .concat(),
+        ),
+        (
+            "long subtitles",
+            [
+                &["-i", "long.mp4", "-i", "text.srt", "-map", "1"][..],
+                &copy,
+            ]
+            .concat(),
+        ),
+    ];
+    for (name, source) in sources {
+        let files = Files::new();
+        files.long();
+        files.ffmpeg(&source, "original.mkv");
+        let maps = ["-i", "original.mkv", "-map", "0:V", "-map", "0:a"];
+        let codecs = ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "aac"];
+        files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
+
+        let result = files.check().await.unwrap();
+
+        assert_eq!(result.problems, Vec::<String>::new(), "{name}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_mp4_that_starts_late_is_found_when_cut() {
+    let files = Files::new();
+    files.long();
+    let start = ["-i", "long.mp4", "-output_ts_offset", "30", "-c", "copy"];
+    let format = ["-movflags", "+faststart", "-f", "mp4"];
+    files.ffmpeg(&[&start[..], &format].concat(), "original.mkv");
+    cut(&files.path("original.mkv"));
+
+    let problems = files.check().await.unwrap().problems;
+
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("the original is cut")),
+        "{problems:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_audio_is_found() {
+    for kept in ["not(between(t,4,7))", "gte(t,10)"] {
+        let files = Files::new();
+        files.original();
+        let filter = format!("aselect='{kept}'");
+        let maps = ["-i", "original.mkv", "-map", "0:v", "-map", "0:a:0"];
+        let codecs = ["-c:v", "copy", "-c:a", "aac", "-af", &filter];
+        files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
+
+        let problems = files.check().await.unwrap().problems;
+
+        assert!(
+            problems.len() == 1 && problems[0].starts_with("audio track 1 has sound"),
+            "{kept}: {problems:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_shorter_finished_file_is_found() {
     let files = Files::new();
@@ -149,7 +284,7 @@ async fn a_shorter_finished_file_is_found() {
         "{problems:?}"
     );
     assert!(problems[1].ends_with("video frames are missing"));
-    assert!(problems[2].starts_with("audio track 1 ends at"));
+    assert!(problems[2].starts_with("audio track 1 has sound"));
 }
 
 /// `FFmpeg` ends without a failure for such a file.
@@ -183,7 +318,8 @@ async fn a_cut_original_is_found_and_ends_the_check() {
         result
             .problems
             .iter()
-            .any(|problem| problem.starts_with("the original is cut: it states a length of 12.0")),
+            .any(|problem| problem
+                .starts_with("the original is cut: it states that it ends at 12.0")),
         "{:?}",
         result.problems
     );

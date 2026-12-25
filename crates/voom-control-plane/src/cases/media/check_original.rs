@@ -236,8 +236,8 @@ impl ControlPlane {
             }
         }
         Err(VoomError::Config(format!(
-            "node {node} has no running worker that can compare files: add check_finished_file to \
-             the operations of its FFmpeg worker and start its agent again"
+            "node {node} has no running worker that can compare files: start its agent, and add \
+             check_finished_file to the operations of its FFmpeg worker if it is not there"
         )))
     }
 }

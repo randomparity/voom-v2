@@ -12,6 +12,19 @@ use super::{FfmpegConfig, FfmpegError};
 /// 44 finished files differed by at most 0.06 seconds from their originals.
 const TOLERANCE_MS: i64 = 500;
 
+/// Times are rounded to milliseconds, and some audio frames last longer than their packets say.
+const PAUSE_MS: i64 = 50;
+
+/// `FFmpeg` marks packets with this that an edit list hides.
+const HIDDEN_PACKET: u32 = 4;
+
+/// What a file has, and when each picture of its first videos is shown.
+pub(crate) struct ReadContent {
+    pub(crate) content: FileContent,
+    /// For each video stream, sorted, in milliseconds.
+    pub(crate) pictures: Vec<Vec<i64>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reading {
     /// Lists the stored packets.
@@ -20,30 +33,31 @@ enum Reading {
     Decode,
 }
 
-/// Lists all packets of the original and the length that its header states.
+/// Lists all packets of the original and the end that its header states.
 pub(crate) async fn original_content(
     config: &FfmpegConfig,
     path: &Path,
-) -> Result<FileContent, FfmpegError> {
-    let stated_ms = stated_length(config, path).await?;
-    let mut content = read_to_end(config, path, Reading::Packets).await?;
-    content.stated_ms = stated_ms;
-    Ok(content)
+) -> Result<ReadContent, FfmpegError> {
+    let stated_ms = stated_end(config, path).await?;
+    let mut read = read_to_end(config, path, Reading::Packets).await?;
+    read.content.stated_ms = stated_ms;
+    Ok(read)
 }
 
 /// Decodes the finished file.
 pub(crate) async fn finished_content(
     config: &FfmpegConfig,
     path: &Path,
-) -> Result<FileContent, FfmpegError> {
+) -> Result<ReadContent, FfmpegError> {
     read_to_end(config, path, Reading::Decode).await
 }
 
-async fn stated_length(config: &FfmpegConfig, path: &Path) -> Result<Option<i64>, FfmpegError> {
+async fn stated_end(config: &FfmpegConfig, path: &Path) -> Result<Option<i64>, FfmpegError> {
     let mut command = Command::new(&config.ffprobe_path);
     command
-        .args(["-v", "error", "-show_entries", "format=duration"])
-        .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+        .args(["-v", "error", "-show_entries"])
+        .args(["format=format_name,start_time,duration"])
+        .args(["-of", "default=noprint_wrappers=1"])
         .arg(path)
         .kill_on_drop(true);
     let failed = FfmpegError::FfprobeFailed;
@@ -62,23 +76,39 @@ async fn stated_length(config: &FfmpegConfig, path: &Path) -> Result<Option<i64>
             failed,
         ));
     }
-    Ok(milliseconds(&String::from_utf8_lossy(&output.stdout)))
+    Ok(end_in_header(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Whole milliseconds of a positive number of seconds, such as `1291.250000`.
+/// Matroska states its length from the time zero, other formats from the start of the content.
+fn end_in_header(probe: &str) -> Option<i64> {
+    let value = |name: &str| {
+        let mut lines = probe.lines().filter_map(|line| line.split_once('='));
+        lines.find(|(key, _)| *key == name).map(|(_, value)| value)
+    };
+    let length = milliseconds(value("duration")?).filter(|length| *length > 0)?;
+    if value("format_name")?.starts_with("matroska") {
+        return Some(length);
+    }
+    let start = value("start_time").and_then(milliseconds).unwrap_or(0);
+    length.checked_add(start)
+}
+
+/// Whole milliseconds of a number of seconds, such as `1291.250000`.
 fn milliseconds(seconds: &str) -> Option<i64> {
+    if let Some(positive) = seconds.strip_prefix('-') {
+        return milliseconds(positive).map(|value| -value);
+    }
     let (whole, fraction) = seconds.trim().split_once('.')?;
     let whole: i64 = whole.parse().ok()?;
     let fraction: i64 = fraction.get(..3)?.parse().ok()?;
-    let total = whole.checked_mul(1000)?.checked_add(fraction)?;
-    (total > 0).then_some(total)
+    whole.checked_mul(1000)?.checked_add(fraction)
 }
 
 async fn read_to_end(
     config: &FfmpegConfig,
     path: &Path,
     reading: Reading,
-) -> Result<FileContent, FfmpegError> {
+) -> Result<ReadContent, FfmpegError> {
     let mut command = Command::new(&config.ffmpeg_path);
     command
         .args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"])
@@ -111,13 +141,27 @@ async fn read_to_end(
     }
     let messages = String::from_utf8_lossy(&output.stderr);
     let mut errors = messages.lines().filter(|line| !line.trim().is_empty());
-    let first_error = errors.next().map(str::to_owned);
-    Ok(FileContent {
-        stated_ms: None,
-        errors: errors.count() as u64 + u64::from(first_error.is_some()),
-        first_error,
-        streams: listing.streams(),
+    let first_error = errors.next().map(without_address);
+    let errors = errors.count() as u64 + u64::from(first_error.is_some());
+    let (streams, pictures) = listing.finish();
+    Ok(ReadContent {
+        content: FileContent {
+            stated_ms: None,
+            errors,
+            first_error,
+            streams,
+        },
+        pictures,
     })
+}
+
+/// `[h264 @ 0x55d0c8]` becomes `[h264]`: the address is another one in every run.
+fn without_address(message: &str) -> String {
+    let Some((before, after)) = message.split_once(" @ 0x") else {
+        return message.to_owned();
+    };
+    let after = after.trim_start_matches(|digit: char| digit.is_ascii_hexdigit());
+    format!("{before}{after}")
 }
 
 /// The `framecrc` output of `FFmpeg`: a header, then one line per packet or frame.
@@ -132,6 +176,19 @@ struct Track {
     frames: u64,
     start: Option<i64>,
     end: Option<i64>,
+    /// The pauses of an audio track.
+    pauses_ms: i64,
+    /// When the pictures of a video are shown.
+    pictures: Vec<i64>,
+}
+
+impl Track {
+    fn milliseconds(&self, time: i64) -> Option<i64> {
+        let (numerator, denominator) = self.unit;
+        let time = (i128::from(time) * 1000 * i128::from(numerator))
+            .checked_div(i128::from(denominator))?;
+        i64::try_from(time).ok()
+    }
 }
 
 impl Listing {
@@ -143,6 +200,11 @@ impl Listing {
         let mut fields = line.split(',').map(str::trim);
         let mut number = || fields.next().and_then(|field| field.parse::<i64>().ok());
         let (stream, dts, pts, duration) = (number(), number(), number(), number());
+        let flags = fields.find_map(|field| field.strip_prefix("F=0x"));
+        let flags = flags.and_then(|flags| u32::from_str_radix(flags, 16).ok());
+        if flags.is_some_and(|flags| flags & HIDDEN_PACKET != 0) {
+            return;
+        }
         let Some(track) = stream
             .and_then(|stream| usize::try_from(stream).ok())
             .and_then(|stream| self.0.get_mut(&stream))
@@ -156,6 +218,14 @@ impl Listing {
             return;
         };
         let end = time.saturating_add(duration.unwrap_or(0));
+        match (track.kind, track.end) {
+            (Some(StreamKind::Video), _) => track.pictures.extend(track.milliseconds(time)),
+            (Some(StreamKind::Audio), Some(last)) => {
+                let pause = track.milliseconds(time.saturating_sub(last));
+                track.pauses_ms += pause.filter(|pause| *pause > PAUSE_MS).unwrap_or(0);
+            }
+            _ => {}
+        }
         track.start = Some(track.start.map_or(time, |start| start.min(time)));
         track.end = Some(track.end.map_or(end, |last| last.max(end)));
     }
@@ -193,25 +263,29 @@ impl Listing {
         }
     }
 
-    fn streams(self) -> Vec<StreamContent> {
-        self.0
-            .into_values()
-            .filter_map(|track| {
-                let (numerator, denominator) = track.unit;
-                let time = |value: Option<i64>| {
-                    let value = i128::from(value.unwrap_or(0));
-                    let time = (value * 1000 * i128::from(numerator))
-                        .checked_div(i128::from(denominator))?;
-                    i64::try_from(time).ok()
-                };
-                Some(StreamContent {
-                    kind: track.kind?,
-                    frames: track.frames,
-                    start_ms: time(track.start)?,
-                    end_ms: time(track.end)?,
-                })
-            })
-            .collect()
+    fn finish(self) -> (Vec<StreamContent>, Vec<Vec<i64>>) {
+        let mut streams = Vec::new();
+        let mut pictures = Vec::new();
+        for mut track in self.0.into_values() {
+            let time = |value: Option<i64>| track.milliseconds(value.unwrap_or(0));
+            let (Some(kind), Some(start_ms), Some(end_ms)) =
+                (track.kind, time(track.start), time(track.end))
+            else {
+                continue;
+            };
+            streams.push(StreamContent {
+                kind,
+                frames: track.frames,
+                start_ms,
+                end_ms,
+                pauses_ms: track.pauses_ms,
+            });
+            if kind == StreamKind::Video {
+                track.pictures.sort_unstable();
+                pictures.push(track.pictures);
+            }
+        }
+        (streams, pictures)
     }
 }
 
@@ -220,7 +294,7 @@ pub(crate) fn original_problems(original: &FileContent) -> Vec<String> {
     let mut problems = Vec::new();
     if let Some(error) = &original.first_error {
         problems.push(format!(
-            "the original is damaged: reading it gave {} errors, the first is: {error}",
+            "the original is damaged: reading it gave errors ({}), the first is: {error}",
             original.errors
         ));
     }
@@ -229,7 +303,7 @@ pub(crate) fn original_problems(original: &FileContent) -> Vec<String> {
         (None, _) => problems.push("the original does not state its length".to_owned()),
         (_, None) => problems.push("the original has no video, audio or subtitles".to_owned()),
         (Some(stated), Some(end)) if stated > end + TOLERANCE_MS => problems.push(format!(
-            "the original is cut: it states a length of {}, but its content ends at {}",
+            "the original is cut: it states that it ends at {}, but its content ends at {}",
             seconds(stated),
             seconds(end)
         )),
@@ -239,45 +313,50 @@ pub(crate) fn original_problems(original: &FileContent) -> Vec<String> {
 }
 
 /// How the finished file falls short of its original.
-pub(crate) fn finished_problems(finished: &FileContent, original: &FileContent) -> Vec<String> {
+pub(crate) fn finished_problems(finished: &ReadContent, original: &ReadContent) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Some(error) = &finished.first_error {
+    if let Some(error) = &finished.content.first_error {
         problems.push(format!(
-            "decoding the finished file gave {} errors, the first is: {error}",
-            finished.errors
+            "decoding the finished file gave errors ({}), the first is: {error}",
+            finished.content.errors
         ));
     }
-    let of = |content: &FileContent, kind| -> Vec<StreamContent> {
-        let same = content.streams.iter().filter(|stream| stream.kind == kind);
-        same.cloned().collect()
-    };
-    let videos = (
-        of(finished, StreamKind::Video),
-        of(original, StreamKind::Video),
-    );
-    let audios = (
-        of(finished, StreamKind::Audio),
-        of(original, StreamKind::Audio),
-    );
-    // A file can begin at any time, so lengths count from its first picture.
-    let bases = (base(finished), base(original));
-    if videos.0.len() != videos.1.len() {
+    // A file can begin at any time, so times count from its first picture.
+    let bases = (base(&finished.content), base(&original.content));
+    problems.extend(video_problems(finished, original, bases));
+    problems.extend(audio_problems(&finished.content, &original.content, bases));
+    problems
+}
+
+fn video_problems(
+    finished: &ReadContent,
+    original: &ReadContent,
+    bases: (i64, i64),
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let new = of_kind(&finished.content, StreamKind::Video, bases.0);
+    let old = of_kind(&original.content, StreamKind::Video, bases.1);
+    if new.len() != old.len() {
         problems.push(format!(
             "the finished file has {} video streams, the original {}",
-            videos.0.len(),
-            videos.1.len()
+            new.len(),
+            old.len()
         ));
     }
-    for (new, old) in videos.0.iter().zip(&videos.1) {
-        let (new_end, old_end) = (new.end_ms - bases.0, old.end_ms - bases.1);
-        if (new_end - old_end).abs() > TOLERANCE_MS {
+    let pictures = finished.pictures.iter().zip(&original.pictures);
+    for ((new, old), pictures) in new.iter().zip(&old).zip(pictures) {
+        if (new.end_ms - old.end_ms).abs() > TOLERANCE_MS {
             problems.push(format!(
                 "the video ends at {}, in the original at {}",
-                seconds(new_end),
-                seconds(old_end)
+                seconds(new.end_ms),
+                seconds(old.end_ms)
             ));
         }
-        let missing = old.frames.saturating_sub(new.frames);
+        // In video of two fields, a packet can be half a picture. Its time tells.
+        let missing = old
+            .frames
+            .saturating_sub(new.frames)
+            .min(not_shown(pictures, bases));
         if missing > frames_in_tolerance(old) {
             problems.push(format!(
                 "{missing} of the original's {} video frames are missing",
@@ -285,23 +364,74 @@ pub(crate) fn finished_problems(finished: &FileContent, original: &FileContent) 
             ));
         }
     }
-    if audios.0.is_empty() && !audios.1.is_empty() {
-        problems.push("the finished file has no audio, the original has".to_owned());
+    problems
+}
+
+/// How many times of the original's pictures have no picture near them in the finished file.
+fn not_shown((new, old): (&Vec<i64>, &Vec<i64>), bases: (i64, i64)) -> u64 {
+    let length = new
+        .last()
+        .zip(new.first())
+        .map_or(0, |(end, start)| end - start);
+    let spacing = length / i64::try_from(new.len()).unwrap_or(i64::MAX).max(1);
+    let near = spacing * 3 / 4;
+    let missing = old.iter().filter(|time| {
+        let time = *time - bases.1 + bases.0;
+        let next = new.partition_point(|shown| *shown < time - near);
+        new.get(next).is_none_or(|shown| *shown > time + near)
+    });
+    missing.count() as u64
+}
+
+fn audio_problems(
+    finished: &FileContent,
+    original: &FileContent,
+    bases: (i64, i64),
+) -> Vec<String> {
+    let new = of_kind(finished, StreamKind::Audio, bases.0);
+    let old = of_kind(original, StreamKind::Audio, bases.1);
+    if new.is_empty() && !old.is_empty() {
+        return vec!["the finished file has no audio, the original has".to_owned()];
     }
-    for (position, new) in audios.0.iter().enumerate() {
-        let end = new.end_ms - bases.0;
-        let old_ends = || audios.1.iter().map(|old| old.end_ms - bases.1);
-        if !old_ends().any(|old| (end - old).abs() <= TOLERANCE_MS) {
-            let ends: Vec<String> = old_ends().map(seconds).collect();
+    let mut problems = Vec::new();
+    for (position, new) in new.iter().enumerate() {
+        let complete = old.iter().any(|old| {
+            (new.end_ms - old.end_ms).abs() <= TOLERANCE_MS
+                && new.start_ms <= old.start_ms + TOLERANCE_MS
+                && new.pauses_ms <= old.pauses_ms + TOLERANCE_MS
+        });
+        if !complete {
+            let old: Vec<String> = old.iter().map(times).collect();
             problems.push(format!(
-                "audio track {} ends at {}, those of the original at {}",
+                "audio track {} has sound {}, those of the original {}",
                 position + 1,
-                seconds(end),
-                ends.join(", ")
+                times(new),
+                old.join(", ")
             ));
         }
     }
     problems
+}
+
+/// `from 0.000 s to 60.020 s with pauses of 2.000 s`
+fn times(track: &StreamContent) -> String {
+    let pauses = match track.pauses_ms {
+        0 => String::new(),
+        pauses => format!(" with pauses of {}", seconds(pauses)),
+    };
+    let (start, end) = (seconds(track.start_ms), seconds(track.end_ms));
+    format!("from {start} to {end}{pauses}")
+}
+
+/// The streams of one kind, with times counted from `base`.
+fn of_kind(content: &FileContent, kind: StreamKind, base: i64) -> Vec<StreamContent> {
+    let same = content.streams.iter().filter(|stream| stream.kind == kind);
+    same.map(|stream| StreamContent {
+        start_ms: stream.start_ms - base,
+        end_ms: stream.end_ms - base,
+        ..stream.clone()
+    })
+    .collect()
 }
 
 fn base(content: &FileContent) -> i64 {

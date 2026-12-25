@@ -1098,13 +1098,14 @@ otherwise the newest is taken. The command changes no file.
 
 It lists everything in the original, decodes the converted file to its end and compares the two. The
 answer has `passed` and, under `result`, the `problems` with the numbers behind them: a cut or damaged
-original, decoding errors, missing pictures, missing audio, or a track that ends at another time. The
+original, decoding errors, missing pictures, missing audio, or a track with other times. The
 exit code is 0 if the file passed and 2 if not. A film takes minutes. With `--no-wait` the command
 ends at once, and `voom file explain` shows the result later.
 
 The FFmpeg worker of the node that owns the files needs `check_finished_file` in its `operations`.
 Add it, start the agent again and repeat the command if it says that no worker can compare files.
-The check does not judge picture quality ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
+The check does not judge picture quality and cannot find all damage. For example, a cut `.ts` file
+looks complete ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
 
 ### Before you share output
 
