@@ -1,5 +1,6 @@
-use voom_core::JobId;
-use voom_worker_protocol::OriginalSwapResult;
+use voom_core::{JobId, StorageRootId};
+use voom_policy::load_policy_fixture;
+use voom_worker_protocol::{OriginalSwapResult, StorageSpaceReport};
 
 use crate::cases::cp;
 use crate::cases::media::check_original::tests::run;
@@ -101,6 +102,15 @@ impl Run {
     }
 
     async fn over(library: Library) -> Self {
+        let policy = "policy \"nothing to do\" { phase inspect {} }";
+        Self::with(library, ("nothing-to-do", policy), &reprobe_payload("h264")).await
+    }
+
+    async fn with(
+        library: Library,
+        (slug, policy): (&str, &str),
+        facts: &serde_json::Value,
+    ) -> Self {
         let cp = &library.cp;
         let folder = tempfile::tempdir().unwrap();
         std::fs::create_dir(folder.path().join("out")).unwrap();
@@ -116,15 +126,11 @@ impl Run {
                          VALUES (91, 1, '2026-01-01T00:00:00Z', '{}')";
         run(cp, snapshots).await;
         sqlx::query("UPDATE media_snapshots SET payload = ?")
-            .bind(reprobe_payload("h264").to_string())
+            .bind(facts.to_string())
             .execute(cp.pool_for_test())
             .await
             .unwrap();
-        let policy = "policy \"nothing to do\" { phase inspect {} }";
-        let policy = cp
-            .create_policy_document("nothing-to-do", policy)
-            .await
-            .unwrap();
+        let policy = cp.create_policy_document(slug, policy).await.unwrap();
         let original = latest_snapshot(cp, ORIGINAL).await;
         let input = cp
             .create_policy_input_set(file_draft("film", &[original]))
@@ -205,6 +211,56 @@ async fn an_original_that_cannot_be_replaced_does_not_fail_the_run() {
     };
     assert_eq!(moved.replacement, None);
     assert_eq!(moved.error.as_ref().unwrap().code, "BLOCKED_BY_USE_LEASE");
+}
+
+#[tokio::test]
+async fn an_original_stays_when_a_phase_of_its_file_was_blocked() {
+    let policy = load_policy_fixture("fixtures/policies/container-metadata.voom").unwrap();
+    let library = Library::new().await;
+    let run_ = Run::with(
+        library,
+        ("container-metadata", &policy),
+        &payload_without_container(),
+    )
+    .await;
+    let data = run_.execute(replacing()).await.unwrap();
+    assert_eq!(data.file_phases[0].outcome, "blocked");
+    assert_eq!(data.replacements, []);
+    assert_eq!(run_.library.cp.list_original_swaps().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_run_stops_when_the_storage_of_its_output_folder_is_low() {
+    let run_ = Run::new().await;
+    let library = &run_.library;
+    let output = tempfile::tempdir().unwrap();
+    let locator = output.path().canonicalize().unwrap();
+    let locator = locator.to_str().unwrap();
+    let copy = format!(
+        "CREATE TEMP TABLE copied AS SELECT * FROM library_roots; \
+         UPDATE copied SET id = 5, provider_locator = '{locator}', display_locator = '{locator}'; \
+         INSERT INTO library_roots SELECT * FROM copied; DROP TABLE copied"
+    );
+    sqlx::raw_sql(&copy)
+        .execute(library.cp.pool_for_test())
+        .await
+        .unwrap();
+    let full = StorageSpaceReport {
+        storage_root_id: StorageRootId(5),
+        total_bytes: 1000,
+        free_bytes: 0,
+    };
+    library.poll(vec![full]).await;
+    run_.execute(ComplianceExecutionOptions::default())
+        .await
+        .unwrap();
+    let options = ComplianceExecutionOptions {
+        output_dir: Some(output.path().join("films")),
+        ..ComplianceExecutionOptions::default()
+    };
+    let error = run_.execute(options).await.unwrap_err();
+    let why = error.source.to_string();
+    assert!(why.contains(locator), "{why}");
 }
 
 #[tokio::test]

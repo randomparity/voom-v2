@@ -258,6 +258,8 @@ async fn the_space_of_a_storage_root_is_what_its_owner_said_last() {
     let roots = [TEST_STORAGE_ROOT_ID];
     assert_eq!(cp.low_storage(&roots).await.unwrap(), None);
     library.poll(vec![space(StorageRootId(77), 1)]).await;
+    let foreign = cp.low_storage(&[StorageRootId(77)]).await;
+    assert_eq!(foreign.unwrap(), None);
     library.has_free(50).await;
     assert_eq!(cp.low_storage(&roots).await.unwrap(), None);
     let first = library.known_space().await.unwrap();
