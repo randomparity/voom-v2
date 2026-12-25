@@ -27,7 +27,9 @@ with a changing frame rate and with tracks that begin late.
    earlier or later, more missing pictures than are shown in 0.5 seconds, no audio although the
    original has some, and an audio track that is like no audio track of the original. Like means:
    its end is within 0.5 seconds, and it starts no more than 0.5 seconds later and has no more than
-   0.5 seconds more of pauses.
+   0.5 seconds more of pauses. A packet can be a part of a picture, so if pictures seem to be missing,
+   the video of the original is decoded too and its pictures are counted. An error there is a problem of
+   the original.
 4. The result is the list of problems and the numbers behind it. No problems means passed. A file or
    tool that could not be used is a failure of the check and not a problem found.
 5. `voom original check <path>` requests a check of either file and waits for it. It is a ticket
@@ -37,8 +39,9 @@ with a changing frame rate and with tracks that begin late.
 
 ## Consequences
 
-- The check does not find everything. FFmpeg decodes some damaged pictures without a message. A
-  transport stream states no length of its own, so a cut one looks complete. A track that was cut
+- The check does not find everything. FFmpeg decodes some damaged pictures without a message. Some
+  formats state no length of their own, so a cut file looks complete: transport streams (`.ts`),
+  program streams (`.mpg`, `.vob`), Ogg, and MP4 in fragments. A track that was cut
   just where another, shorter track of the original ends looks like that track.
 - A recording that begins between two key frames counts as damaged, so it is not replaced.
 - FFmpeg may read one file for two hours, as in every other operation. A longer check fails.
@@ -59,4 +62,4 @@ with a changing frame rate and with tracks that begin late.
 - **Give each audio track an original track of its own.** judgment: a policy can make two tracks
   from one, for example stereo from surround sound, and often leaves out others of another length.
 - **Compare the lengths that both files state.** judgment: a cut file still states its full length.
-- **Decode the original too.** judgment: it doubles the time. Its packets already show where it ends.
+- **Always decode the original too.** judgment: it doubles the time. Its packets already show where it ends.

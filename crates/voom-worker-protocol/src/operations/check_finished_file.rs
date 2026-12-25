@@ -38,7 +38,7 @@ pub struct FileContent {
 #[serde(deny_unknown_fields)]
 pub struct StreamContent {
     pub kind: StreamKind,
-    /// Packets of an original, decoded frames of a finished file.
+    /// Decoded frames, or packets of an original whose video was not decoded.
     pub frames: u64,
     pub start_ms: i64,
     pub end_ms: i64,
