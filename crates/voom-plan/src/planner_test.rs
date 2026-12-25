@@ -2914,6 +2914,26 @@ fn synthesize_audio_plans_stable_companions_in_source_stream_order() {
 }
 
 #[test]
+fn synthesize_audio_says_that_the_track_already_exists() {
+    let mut source = audio_stream(1, "eac3", "eng", Some(false));
+    source["channels"] = serde_json::json!(6);
+    let mut existing = audio_stream(2, "aac", "eng", Some(false));
+    existing["channels"] = serde_json::json!(2);
+    let plan = generate_plan(request_with_synthesize_audio(snapshot_with_audio_streams(
+        Some("mkv"),
+        &[source, existing],
+    )))
+    .unwrap();
+
+    assert_eq!(plan.nodes[0].status, NodeStatus::NoOp);
+    assert_eq!(
+        plan.nodes[0].status_reason,
+        "every selected audio track already has a 2-channel aac track"
+    );
+    assert!(plan.diagnostics.is_empty());
+}
+
+#[test]
 fn synthesize_audio_without_a_matching_source_is_a_no_op_without_an_error() {
     let mut stereo = audio_stream(1, "eac3", "eng", Some(false));
     stereo["channels"] = serde_json::json!(2);

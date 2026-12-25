@@ -56,7 +56,7 @@ filtered head-order operation has exactly one match.
 
 ### A1 — multi-audio source
 
-An MKV containing H.264 video, default English 5.1 E-AC-3, English stereo AAC,
+An MKV containing H.264 video, default English 5.1 E-AC-3, French stereo AAC,
 untagged stereo AAC, and Japanese commentary AAC.
 
 - Expected mutation: exercise all three transcode targets, add stereo AAC,
