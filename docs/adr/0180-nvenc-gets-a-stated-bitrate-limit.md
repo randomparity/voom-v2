@@ -16,21 +16,24 @@ reported as out of reach.
 
 1. The ffmpeg worker passes `-maxrate` to `hevc_nvenc` when the policy states neither `maxrate_kbps`
    nor `codec_level`: `30M` for an encoded picture of at most 2,228,224 pixels, the largest of
-   Level 4, and `100M` for a larger one. Tune `lossless` gets none, because NVENC ignores it there.
+   Level 4, `100M` up to 8,912,896 pixels, the largest of Level 5, and `240M` above.
+   Tune `lossless` gets none, because NVENC ignores it there.
 2. The size counts after scaling. The test encodes of a quality target get the same limit.
 
 ## Consequences
 
 - Measured with FFmpeg 8.1.3 on 480p to 8K, 8-bit and 10-bit, tunes `ull` and `uhq`: 1080p film stays
   at Level 4.0, 1080p at 60 pictures per second at 4.1, 4K film at 5.0 and 8K film at 6.0. Pictures
-  below about 720p get Level 4.0 instead of a lower one.
-- The stream carries the High tier up to Level 5.0, also when it needs far less than the limit. A
+  of 720p and smaller get Level 4.0 instead of a lower one.
+- The stream usually carries the High tier, also when it needs far less than the limit. A
   player that accepts only the Main tier needs a policy with `codec_level` or `maxrate_kbps`.
 - With an ordinary quality number (`cq` 30) the size of the file is practically the same as before.
   Videos that hit the old limit become larger and better.
 - A 1080p video that would need more than 30 Mbit/s, or a 4K video above 100, is still limited. A
-  policy can state up to 100 Mbit/s.
+  policy can state up to 100 Mbit/s for both.
 - The recorded command shows the limit. Files that count as done are not converted again.
+- An original that was kept because the old limit made its target impossible stays kept, because only
+  the video settings of the policy are compared. A run with `--retest` tries it again.
 
 ## Considered & rejected
 

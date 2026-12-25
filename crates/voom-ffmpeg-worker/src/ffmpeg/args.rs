@@ -257,8 +257,9 @@ pub fn bit_rate_limit_args(
     profile: &TranscodeVideoProfile,
     (width, height): (u32, u32),
 ) -> Vec<OsString> {
-    /// The largest picture of HEVC level 4.
+    /// The largest pictures of the HEVC levels 4 and 5.
     const LEVEL_4_PIXELS: u64 = 2_228_224;
+    const LEVEL_5_PIXELS: u64 = 8_912_896;
     let mut args = Vec::new();
     if profile.encoder != "hevc_nvenc"
         || profile.codec_level.is_some()
@@ -267,10 +268,13 @@ pub fn bit_rate_limit_args(
     {
         return args;
     }
-    let limit = if u64::from(width) * u64::from(height) <= LEVEL_4_PIXELS {
+    let pixels = u64::from(width) * u64::from(height);
+    let limit = if pixels <= LEVEL_4_PIXELS {
         "30M"
-    } else {
+    } else if pixels <= LEVEL_5_PIXELS {
         "100M"
+    } else {
+        "240M"
     };
     push_option(&mut args, "-maxrate", &limit);
     args

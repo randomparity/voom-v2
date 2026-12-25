@@ -1730,7 +1730,9 @@ fn nvenc_gets_a_bit_rate_limit_for_the_size_of_the_encoded_picture() {
         ((1080, 1920), "30M"),
         ((2048, 1088), "30M"),
         ((2050, 1088), "100M"),
-        ((7680, 4320), "100M"),
+        ((4096, 2176), "100M"),
+        ((4098, 2176), "240M"),
+        ((7680, 4320), "240M"),
     ] {
         assert_eq!(
             limit(&nvenc, picture).as_deref(),
