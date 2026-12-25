@@ -20,11 +20,10 @@ use voom_worker_protocol::{
 use crate::cases::execution::tickets::PreLeaseFailureOutcome;
 use crate::cases::execution::undecodable_tickets::UndecodableTicketOutcome;
 use crate::video_hardware::{
-    CandidateCompatibility, MetricProof, can_measure, candidate_accelerator_descriptor,
-    compatible_assignment, historical_accelerator_descriptor, metric_proof,
-    nvidia_encode_format_proven, owner_node_requirement, requires_accelerator,
-    vaapi_encode_format_proven, video_hardware_requirement, videotoolbox_decoder_matches,
-    wanted_quality_metric,
+    CandidateCompatibility, MetricProof, candidate_accelerator_descriptor, compatible_assignment,
+    historical_accelerator_descriptor, metric_proof, nvidia_encode_format_proven,
+    owner_node_requirement, requires_accelerator, vaapi_encode_format_proven,
+    video_hardware_requirement, videotoolbox_decoder_matches, wanted_quality_metric,
 };
 use crate::workflow::execution::dispatch::{DispatchOutcome, DispatchTerminal, dispatch_ticket};
 use crate::workflow::execution::executor::errors::{
@@ -285,7 +284,7 @@ impl WorkflowExecutor {
     /// when one could run it.
     ///
     /// Retired workers count: a suitable worker that is only offline can come back, and
-    /// the ticket waits for it (ADR 0159). For a quality metric see [`can_measure`]. Any other
+    /// the ticket waits for it (ADR 0159). Any other
     /// ticket, and one whose requirement or owner cannot be derived, is left to the path that
     /// already reports its failure.
     async fn owner_node_lack(&self, ticket: &Ticket) -> Result<Option<String>, VoomError> {
@@ -308,55 +307,12 @@ impl WorkflowExecutor {
         else {
             return Ok(None);
         };
-        let workers = self.control_plane.workers();
-        let owned = workers
-            .list_by_node(owner)
-            .await?
-            .into_iter()
-            .map(|worker| (worker.id, worker))
-            .collect::<HashMap<_, _>>();
-        let history = workers
-            .operation_capability_history(&TicketOperation::from(OperationKind::TranscodeVideo))
-            .await?;
-        let suitable = history
-            .into_iter()
-            .filter(|capability| owned.contains_key(&capability.worker_id))
-            .filter_map(|capability| {
-                let candidate = WorkerOperationCandidate {
-                    worker_id: capability.worker_id,
-                    active_leases: 0,
-                    max_parallel: 0,
-                    hardware: capability.hardware,
-                    capability_extra: vec![capability.extra],
-                };
-                (compatible_assignment(&candidate, Some(&requirement), &HashSet::new())
-                    != CandidateCompatibility::Incompatible)
-                    .then_some(candidate)
-            })
-            .collect::<Vec<_>>();
-        if suitable.is_empty() {
-            return Ok(Some("run this transcode".to_owned()));
-        }
-        let Some(metric) = ticket
+        let metric = ticket
             .payload
             .get("rendered_payload")
-            .and_then(wanted_quality_metric)
-        else {
-            return Ok(None);
-        };
-        let reports = suitable
-            .iter()
-            .filter_map(|candidate| {
-                let worker = owned.get(&candidate.worker_id)?;
-                Some((worker, metric_proof(&candidate.capability_extra, metric)))
-            })
-            .collect::<Vec<_>>();
-        Ok((!can_measure(&reports)).then(|| {
-            format!(
-                "run this transcode and measure its quality target with {}",
-                metric.as_str()
-            )
-        }))
+            .and_then(wanted_quality_metric);
+        let workers = self.control_plane.node_video_workers(owner).await?;
+        Ok(workers.lack(&requirement, metric))
     }
 
     /// Record a worker-selection failure on its still-unleased ticket and map

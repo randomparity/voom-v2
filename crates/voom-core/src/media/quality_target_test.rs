@@ -81,3 +81,33 @@ fn a_target_is_checked_against_the_other_settings() {
         );
     }
 }
+
+#[test]
+fn each_goal_makes_a_valid_target() {
+    for (name, average, worst_scenes, limit) in [
+        ("archive", 96, 92, 90),
+        ("balanced", 94, 88, 80),
+        ("compact", 91, 84, 70),
+    ] {
+        let values = QualityGoal::parse(name).unwrap().values();
+        assert_eq!(
+            (values.average, values.worst_scenes, values.max_size_percent),
+            (average, worst_scenes, limit),
+            "{name}"
+        );
+        let target = read(&[
+            ("average", &average.to_string()),
+            ("worst_scenes", &worst_scenes.to_string()),
+        ])
+        .unwrap();
+        assert_eq!(target.metric, QualityMetric::Vmaf);
+        for encoder in ["libx265", "hevc_nvenc"] {
+            let descriptor = encoder_descriptor(encoder).unwrap();
+            target
+                .validate(descriptor, Some(limit), None, &EncoderOptions::default())
+                .unwrap();
+        }
+    }
+    let error = QualityGoal::parse("Balanced").unwrap_err();
+    assert!(error.contains("archive, balanced or compact"), "{error}");
+}

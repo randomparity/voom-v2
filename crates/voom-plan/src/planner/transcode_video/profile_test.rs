@@ -21,6 +21,7 @@ fn sample_settings() -> voom_policy::VideoProfileSettings {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        gpu_first: false,
         quality_target: None,
     }
 }
@@ -217,4 +218,12 @@ fn inline_hash_covers_each_part_of_a_quality_target() {
         settings.quality_target = Some(changed);
         assert!(ids.insert(inline_profile_id(&settings)), "{changed:?}");
     }
+}
+
+#[test]
+fn inline_hash_tells_an_open_encoder_from_a_stated_one() {
+    let stated = sample_settings();
+    let mut open = stated.clone();
+    open.gpu_first = true;
+    assert_ne!(inline_profile_id(&stated), inline_profile_id(&open));
 }

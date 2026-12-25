@@ -1212,3 +1212,59 @@ fn an_inline_quality_target_is_checked_with_the_other_settings() {
         );
     }
 }
+
+#[test]
+fn settings_that_do_not_fit_a_goal_are_rejected() {
+    let message = |codec: &str, settings: &str| {
+        let source =
+            format!("policy \"p\" {{ phase a {{ transcode video to {codec} {{ {settings} }} }} }}");
+        assert_eq!(
+            codes(&source),
+            ["invalid_video_profile_setting"],
+            "{settings}"
+        );
+        let ast = parse_policy_source(&source).unwrap();
+        validate_policy_ast(&source, &ast)
+            .diagnostics
+            .remove(0)
+            .message
+    };
+    for (codec, settings, expected) in [
+        ("hevc", "goal: tiny", "archive, balanced or compact"),
+        ("hevc", "goal: 3", "archive, balanced or compact"),
+        ("av1", "goal: balanced", "transcode video to hevc"),
+        ("hevc", "goal: balanced crf: 20", "not both"),
+        ("hevc", "goal: balanced cq: 20", "not both"),
+        ("hevc", "goal: balanced preset: slow", "state `encoder` too"),
+        ("hevc", "goal: balanced tune: grain", "state `encoder` too"),
+        (
+            "hevc",
+            "goal: balanced decode: nvidia",
+            "state `encoder` too",
+        ),
+        (
+            "hevc",
+            "goal: balanced encoder_options { \"sao\": \"0\" }",
+            "state `encoder` too",
+        ),
+        (
+            "hevc",
+            "goal: balanced maxrate_kbps: 8000",
+            "state `encoder` too",
+        ),
+        (
+            "hevc",
+            "goal: balanced bufsize_kbps: 8000",
+            "state `encoder` too",
+        ),
+        ("hevc", "goal: balanced b_frames: 6", "hevc_nvenc"),
+        (
+            "hevc",
+            "goal: balanced max_size_percent: none on_conflict: favor_size",
+            "max_size_percent",
+        ),
+    ] {
+        let found = message(codec, settings);
+        assert!(found.contains(expected), "{settings}: {found}");
+    }
+}

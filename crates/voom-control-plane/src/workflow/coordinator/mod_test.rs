@@ -385,11 +385,8 @@ pub(super) async fn remember_kept(
     };
     let record = voom_store::repo::execution::kept_originals::KeptOriginalRecord {
         file_version_id: version,
-        settings: voom_plan::kept_video_settings(
-            step.resolved_profile.as_ref().unwrap(),
-            &step.container,
-        )
-        .unwrap(),
+        settings: voom_plan::kept_video_settings(step.resolved_profile.as_ref().unwrap(), step)
+            .unwrap(),
         kept: json!({"reason": "over_size_limit", "source_bytes": 1000, "result_bytes": 1100,
             "max_size_percent": 100}),
         ticket_id,

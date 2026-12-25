@@ -733,6 +733,9 @@ impl ControlPlane {
             .resolve_stored_planning_input(&policy, inputs.input)
             .await?;
         let kept_originals = self.kept_originals_of_input(&input).await?;
+        let nvenc = self
+            .proven_nvenc_for_planning(&policy, &input.active_versions())
+            .await?;
         let plan = super::plans::plan_compiled_policy_with_input(
             policy,
             input.draft,
@@ -741,6 +744,7 @@ impl ControlPlane {
                 policy_version_id: Some(inputs.version.id),
                 policy_input_set_id: Some(input_set_id),
                 kept_originals,
+                nvenc,
                 ..voom_plan::PlanningContext::default()
             },
         )?;

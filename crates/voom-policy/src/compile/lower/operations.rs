@@ -11,6 +11,7 @@ use crate::{
 use super::super::compiled::{
     CompiledOperation, CompiledRule, DefaultStrategy, RuleMatchMode, TrackFilter, TrackTarget,
 };
+use super::super::goal;
 use super::super::track_filter::{parse_optional_filter, parse_required_filter};
 use super::conditions::{compiled_value, condition_from_text, strip_quotes, track_target};
 
@@ -315,8 +316,10 @@ fn validated_filter_error(source: &str, span: SourceSpan) -> Vec<PolicyDiagnosti
 }
 
 fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSettings {
+    let gpu_first = goal::leaves_encoder_open(settings);
     let mut by_key = BTreeMap::new();
-    for setting in settings {
+    let settings = goal::expand(settings, goal::SOFTWARE_ENCODER);
+    for setting in settings.iter() {
         by_key.insert(setting.key.value.as_str(), &setting.value);
     }
     let str_at = |key: &str| by_key.get(key).map(|expr| expr_scalar_string(expr));
@@ -366,6 +369,7 @@ fn inline_settings_from(settings: &[crate::SettingAst]) -> crate::VideoProfileSe
             None => quality_target.map(|_| voom_core::DEFAULT_TARGET_MAX_SIZE_PERCENT),
         },
         quality_target,
+        gpu_first,
     }
 }
 
