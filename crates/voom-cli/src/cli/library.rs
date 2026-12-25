@@ -249,7 +249,11 @@ pub enum OriginalCommand {
     /// Put a held original back, and hold the converted file instead. Later runs leave the
     /// original alone unless they get `--retest`.
     Undo(OriginalSelection),
-    /// List every replacement with its state, where the original is held and until when.
+    /// Delete the held files whose holding time is over. The file that stays is read to its end
+    /// before each one. Runs delete them too.
+    Purge,
+    /// List every replacement with its state, where the original is held and until when, and what
+    /// held files take of each library root.
     List,
 }
 

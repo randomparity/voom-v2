@@ -235,5 +235,9 @@ pub enum ComplianceCommand {
         /// Convert videos again whose original an earlier run kept.
         #[arg(long)]
         retest: bool,
+        /// Replace each original after its file is finished and compared with it, like `voom
+        /// original replace`. Every library root of the files needs a holding time.
+        #[arg(long)]
+        replace_originals: bool,
     },
 }

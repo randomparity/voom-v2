@@ -6,6 +6,8 @@ use voom_store::repo::policy::safety_policies::{CommitMode, NewSafetyPolicy, Ver
 
 use super::*;
 use crate::cases::cp;
+use crate::cases::media::check_original::tests::run;
+use crate::cases::media::original_swaps::tests::{Library, ORIGINAL};
 
 const AT0: &str = "1970-01-01T00:00:00Z";
 
@@ -233,7 +235,10 @@ async fn safety_blocked_issues(cp: &ControlPlane) -> Vec<(String, String)> {
 async fn missing_policy_blocks() {
     let (cp, _tmp) = cp().await;
     let (plan, _pv, _is) = transcode_plan(&cp).await;
-    let blocks = cp.evaluate_safety_policy("nope", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("nope", &plan, false)
+        .await
+        .unwrap();
     assert_eq!(blocks, vec![SafetyBlock::PolicyNotFound]);
 }
 
@@ -249,7 +254,10 @@ async fn stale_schema_version_is_the_sole_block() {
     .execute(cp.pool_for_test())
     .await
     .unwrap();
-    let blocks = cp.evaluate_safety_policy("stale", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("stale", &plan, false)
+        .await
+        .unwrap();
     assert!(
         matches!(blocks.as_slice(), [SafetyBlock::PolicyStale { .. }]),
         "got {blocks:?}"
@@ -263,7 +271,10 @@ async fn approval_required_blocks() {
     let mut policy = permissive("appr");
     policy.approval_required = true;
     cp.create_safety_policy(policy).await.unwrap();
-    let blocks = cp.evaluate_safety_policy("appr", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("appr", &plan, false)
+        .await
+        .unwrap();
     assert!(
         blocks.contains(&SafetyBlock::ApprovalRequired),
         "got {blocks:?}"
@@ -277,7 +288,10 @@ async fn add_only_not_allowed_blocks() {
     let mut policy = permissive("mode");
     policy.allowed_commit_modes = vec![CommitMode::Replace];
     cp.create_safety_policy(policy).await.unwrap();
-    let blocks = cp.evaluate_safety_policy("mode", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("mode", &plan, false)
+        .await
+        .unwrap();
     assert!(
         blocks.contains(&SafetyBlock::CommitModeNotAllowed { needed: "add_only" }),
         "got {blocks:?}"
@@ -292,9 +306,48 @@ async fn a_required_backup_blocks_every_run() {
     policy.backup_required = true;
     cp.create_safety_policy(policy).await.unwrap();
 
-    let blocks = cp.evaluate_safety_policy("bkp", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("bkp", &plan, false)
+        .await
+        .unwrap();
 
     assert_eq!(blocks, [SafetyBlock::BackupRequired]);
+}
+
+#[tokio::test]
+async fn a_holding_time_for_the_originals_satisfies_a_required_backup() {
+    let library = Library::new().await;
+    let cp = &library.cp;
+    let plan = plan_with_file_version(ORIGINAL, PlanOperationKind::TranscodeVideo);
+    let mut policy = permissive("held");
+    policy.backup_required = true;
+    cp.create_safety_policy(policy).await.unwrap();
+
+    let blocks = cp.evaluate_safety_policy("held", &plan, false).await;
+    assert_eq!(blocks.unwrap(), []);
+
+    run(cp, "UPDATE library_roots SET hold_originals_days = NULL").await;
+    let blocks = cp.evaluate_safety_policy("held", &plan, false).await;
+    assert_eq!(blocks.unwrap(), [SafetyBlock::BackupRequired]);
+}
+
+#[tokio::test]
+async fn a_run_that_replaces_originals_needs_both_commit_modes() {
+    let (cp, _tmp) = cp().await;
+    let (plan, _pv, _is) = transcode_plan(&cp).await;
+    let mut policy = permissive("add-only");
+    cp.create_safety_policy(policy.clone()).await.unwrap();
+    let blocks = cp.evaluate_safety_policy("add-only", &plan, true).await;
+    assert_eq!(
+        blocks.unwrap(),
+        [SafetyBlock::CommitModeNotAllowed { needed: "replace" }]
+    );
+
+    policy.slug = "both".to_owned();
+    policy.allowed_commit_modes.push(CommitMode::Replace);
+    cp.create_safety_policy(policy).await.unwrap();
+    let blocks = cp.evaluate_safety_policy("both", &plan, true).await;
+    assert_eq!(blocks.unwrap(), []);
 }
 
 #[tokio::test]
@@ -304,7 +357,10 @@ async fn verification_required_without_verify_node_blocks() {
     let mut policy = permissive("ver");
     policy.verification_level = VerificationLevel::Full;
     cp.create_safety_policy(policy).await.unwrap();
-    let blocks = cp.evaluate_safety_policy("ver", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("ver", &plan, false)
+        .await
+        .unwrap();
     assert!(
         blocks.contains(&SafetyBlock::VerificationRequiredButAbsent { required: "full" }),
         "got {blocks:?}"
@@ -318,7 +374,10 @@ async fn operation_not_in_allowlist_blocks() {
     let mut policy = permissive("ops");
     policy.auto_execute_operations = Vec::new();
     cp.create_safety_policy(policy).await.unwrap();
-    let blocks = cp.evaluate_safety_policy("ops", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("ops", &plan, false)
+        .await
+        .unwrap();
     assert!(
         blocks.contains(&SafetyBlock::OperationNotAutoExecutable {
             operation: "transcode_video"
@@ -332,7 +391,7 @@ async fn permissive_policy_produces_no_blocks() {
     let (cp, _tmp) = cp().await;
     let (plan, _pv, _is) = transcode_plan(&cp).await;
     cp.create_safety_policy(permissive("ok")).await.unwrap();
-    let blocks = cp.evaluate_safety_policy("ok", &plan).await.unwrap();
+    let blocks = cp.evaluate_safety_policy("ok", &plan, false).await.unwrap();
     assert!(blocks.is_empty(), "got {blocks:?}");
 }
 
@@ -370,7 +429,7 @@ async fn latest_failed_backup_blocks_and_a_later_verified_clears_it() {
     policy.block_on_failed_records = true;
     cp.create_safety_policy(policy).await.unwrap();
 
-    let blocked = cp.evaluate_safety_policy("fr", &plan).await.unwrap();
+    let blocked = cp.evaluate_safety_policy("fr", &plan, false).await.unwrap();
     assert_eq!(
         blocked,
         vec![SafetyBlock::BlockedByFailedRecord {
@@ -388,7 +447,7 @@ async fn latest_failed_backup_blocks_and_a_later_verified_clears_it() {
         .mark_verified(retried.id, 1, "blake3:1", at(3))
         .await
         .unwrap();
-    let cleared = cp.evaluate_safety_policy("fr", &plan).await.unwrap();
+    let cleared = cp.evaluate_safety_policy("fr", &plan, false).await.unwrap();
     assert!(cleared.is_empty(), "got {cleared:?}");
 }
 
@@ -401,7 +460,7 @@ async fn recovery_required_record_blocks_when_policy_sets_flag() {
     // With the flag off, the recovery-required record does not block.
     cp.create_safety_policy(permissive("rr-off")).await.unwrap();
     assert!(
-        cp.evaluate_safety_policy("rr-off", &plan)
+        cp.evaluate_safety_policy("rr-off", &plan, false)
             .await
             .unwrap()
             .is_empty()
@@ -411,7 +470,10 @@ async fn recovery_required_record_blocks_when_policy_sets_flag() {
     let mut policy = permissive("rr-on");
     policy.block_on_recovery_required_records = true;
     cp.create_safety_policy(policy).await.unwrap();
-    let blocks = cp.evaluate_safety_policy("rr-on", &plan).await.unwrap();
+    let blocks = cp
+        .evaluate_safety_policy("rr-on", &plan, false)
+        .await
+        .unwrap();
     assert_eq!(
         blocks,
         vec![SafetyBlock::BlockedByRecoveryRequiredRecord {
@@ -429,7 +491,7 @@ async fn enforce_opens_a_blocked_issue_and_errors() {
     cp.create_safety_policy(policy).await.unwrap();
 
     let err = cp
-        .enforce_safety_policy("blk", &plan, pv, is)
+        .enforce_safety_policy("blk", &plan, pv, is, false)
         .await
         .unwrap_err();
     assert_eq!(err.code(), "POLICY_VALIDATION_ERROR");
@@ -446,13 +508,13 @@ async fn enforce_resolves_the_blocked_issue_once_the_policy_permits() {
     let mut policy = permissive("fixme");
     policy.approval_required = true;
     cp.create_safety_policy(policy).await.unwrap();
-    cp.enforce_safety_policy("fixme", &plan, pv, is)
+    cp.enforce_safety_policy("fixme", &plan, pv, is, false)
         .await
         .unwrap_err();
 
     // Operator relaxes the policy; a clean gate resolves the prior open issue.
     cp.update_safety_policy(permissive("fixme")).await.unwrap();
-    cp.enforce_safety_policy("fixme", &plan, pv, is)
+    cp.enforce_safety_policy("fixme", &plan, pv, is, false)
         .await
         .unwrap();
 

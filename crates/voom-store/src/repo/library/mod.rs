@@ -38,6 +38,7 @@ macro_rules! str_enum {
 
 pub mod libraries;
 pub mod library_roots;
+pub mod storage_space;
 
 #[derive(Debug, Clone)]
 pub struct SqliteLibraryRepo {

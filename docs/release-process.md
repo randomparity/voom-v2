@@ -158,14 +158,16 @@ unfinished schema-13 media work exactly as for protocol 5 above. Upgrade the con
 node agent and every bundled worker together. There is no database migration. A worker now also runs
 short scoring tests when it starts.
 
-**Replaced originals / protocols 15 and 16 (ADR 0183, ADR 0184).** Persisted
-`media_dispatch.schema` advances from 14 to 16 with the worker protocol, so let running jobs finish,
+**Replaced originals / protocols 15 to 17 (ADR 0183, ADR 0184, ADR 0185).** Persisted
+`media_dispatch.schema` advances from 14 to 17 with the worker protocol, so let running jobs finish,
 then drain or operator-disposition unfinished media work of older schemas exactly as for protocol 5
 above. Upgrade the control plane, every node agent and every bundled worker together. Migration 0057
 adds the empty table `original_swaps` and a column to `library_roots`; no library root allows
-replacing originals after the upgrade. An older binary refuses the migrated database with
+replacing originals after the upgrade. Migration 0058 rebuilds `original_swaps` with its rows and adds
+the empty table `storage_space`. An older binary refuses the migrated database with
 `DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot. Before you roll back,
-put every held original back with `voom original undo`: an older binary does not know where it is.
+put every held original back with `voom original undo`: an older binary does not know where it is. A
+deleted original cannot be put back.
 
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a

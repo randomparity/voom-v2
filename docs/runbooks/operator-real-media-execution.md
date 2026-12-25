@@ -434,7 +434,8 @@ exits after the request). The bytes are read by the storage-owner node's
 agent, so that node's config must declare `scan_library`, `hash_file`, and
 `probe_file` workers (see `operator-node-agent.md`). Non-media files
 (unsupported extensions) are excluded at discovery. Folders with the
-name `.voom-held` are reserved for VOOM and are not scanned.
+name `.voom-held`, in capital or small letters, are reserved for VOOM and are not scanned. Files in
+such a folder that VOOM knew before are marked as absent by the next successful scan.
 
 Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
@@ -909,8 +910,8 @@ wrote are removed separately; see "Worker output in staging" below.
   `Film.mkv`. If another file has that name in `--output-dir`, it becomes `Film.2.mkv`. This also
   happens when a later run converts the same file again into the same folder, and when
   `--output-dir` is the library folder itself. Extracted audio keeps the name of its step. If a file
-  with that name already exists, the run fails. A file with exactly the bytes of the result that VOOM
-  has not recorded is taken as an interrupted delivery of it and used.
+  with that name already exists, the run fails. A file that has the name VOOM tries, has exactly the
+  bytes of the result and is not recorded is taken as an interrupted delivery of it and used.
 - **A real-library run can partially succeed** (some files committed, some
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
@@ -1150,8 +1151,59 @@ a scan that covers that folder takes it in as a new file.
 still there. Put the `reason` right and repeat `replace`, or use `undo`. If an undo got stuck, repeat
 `undo`.
 
-Do not move or delete files in `.voom-held` yourself. Held originals use as much space as before;
-this version does not delete them ([ADR 0184](../adr/0184-replace-originals-with-a-holding-folder.md)).
+An undo is refused while a new file is at the path you name, or at the place of the converted file.
+Move the new file away, scan the library root and repeat the undo.
+
+Do not move or delete files in `.voom-held` yourself
+([ADR 0184](../adr/0184-replace-originals-with-a-holding-folder.md)).
+
+### Replace originals during a run
+
+```
+voom compliance execute --policy-version-id <id> --input-set-id <id> \
+  --output-dir <dir> --replace-originals
+```
+
+Each original is replaced after its file is finished and compared with it, as described above. The
+result lists those it tried to replace under `replacements`. One with an `error` was not replaced, or was left half way;
+this does not fail the run. Every library root of the files needs a holding time, or the run does not
+start. With `--safety-policy`, the policy must allow the commit mode `replace`.
+
+The run replaces only originals that it converted itself. If it is interrupted, files that were
+already finished are not replaced when you resume it. Use `voom original replace --job <job_id>` for
+these, and for files that an earlier job converted.
+
+### Delete held originals
+
+A held original can be deleted when the holding time of its library root is over, and so can a
+converted file that an undo moved to `.voom-held`. After that the replacement cannot be undone. Every
+`compliance execute` has such files deleted while it runs. To do it without a run:
+
+```
+voom original purge
+```
+
+Before each deletion the node agent reads the held file and the file that stays, and compares both
+with what VOOM recorded. If one is missing or different, nothing is deleted. The command lists
+every file with its state. One that was not deleted has the `reason`, and the exit code is 2.
+
+Files are deleted one after the other. Those that still wait have `deletion_requested: true` in
+`voom original list`. To keep them, make the holding time longer, or use `undo` or a lock for single
+files. That works for every file but the one with the state `deleting`.
+
+An undo that is refused or fails does not keep the original: if its holding time is over, it can be
+deleted before you try again. Make the holding time longer first, then repeat the undo.
+
+Held files use as much space as before. `voom original list` shows under `storage` how many bytes they
+have in each library root, and how much is free. To have them deleted sooner, make the holding time
+shorter with `voom library root update --root-id <root_id> --hold-originals-days <days>`. It also applies
+to files that are held already.
+
+A run starts no more files when the library root of an original, or the one that contains
+`--output-dir`, has less than 5 % free space. It waits for active files and for deletions in that
+library root. If there is still too little space, the run fails and says how much is free and how much held files
+use. Free some space, then go on with `--resume-job-id`
+([ADR 0185](../adr/0185-delete-held-originals-after-a-waiting-time.md)).
 
 ### Before you share output
 

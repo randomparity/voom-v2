@@ -17,9 +17,10 @@
 //! - [`dispositions`] — per-file phase dispositions and continued-phase resolution.
 //! - [`phase_loop`] — the per-file phase pipeline (`PhaseLoop`).
 //! - [`barrier`] — `run_phase_barrier*` entry points and owning-job lifecycle.
+//! - [`space`] — deleting due held files, and the stop when storage is nearly full.
 //! - [`window`] — the sliding file window and phase-summary persistence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use voom_core::{FileAssetId, FileVersionId, JobId, VoomError};
 use voom_plan::{ExecutionPlan, PlanningContext};
@@ -30,6 +31,7 @@ use voom_store::repo::execution::workflow_summaries::{
 };
 use voom_store::repo::media::identity::MediaSnapshot;
 
+use crate::cases::media::original_moves::MovedOriginal;
 use crate::cases::policy::compliance::ComplianceExecutionOptions;
 
 use super::execution::WorkerRuntimeRegistry;
@@ -44,6 +46,7 @@ mod phase_loop;
 mod planning;
 mod promotion;
 mod resume;
+mod space;
 mod window;
 
 use dispositions::Disposition;
@@ -87,6 +90,8 @@ pub struct CoordinatorOutcome {
     pub summary: WorkflowSummary,
     pub phases: Vec<PhaseSummary>,
     pub file_phases: Vec<FilePhaseSummary>,
+    /// What became of the originals with `--replace-originals`.
+    pub replacements: Vec<MovedOriginal>,
 }
 
 /// A phase-barrier run that failed after the job opened. `partial` carries the
@@ -156,6 +161,20 @@ pub(crate) struct PreparedResumeRunInputs {
     preparation: ResumePreparation,
 }
 
+impl PhaseBarrierRunInputs {
+    /// The versions that the run starts from.
+    pub(crate) fn file_versions(&self) -> BTreeSet<FileVersionId> {
+        self.files.iter().map(|file| file.version_id).collect()
+    }
+}
+
+impl PreparedResumeRunInputs {
+    pub(crate) fn file_versions(&self) -> BTreeSet<FileVersionId> {
+        let files = &self.preparation.files;
+        files.iter().map(|file| file.version_id).collect()
+    }
+}
+
 /// Everything the phase-loop runner owns once an in-job run starts.
 struct PhaseLoopInputs {
     job_id: JobId,
@@ -203,6 +222,7 @@ struct FilePhaseObservation {
 struct FilePipelineOutcome {
     last_run: Option<crate::workflow::WorkflowRunSummary>,
     continued_error: Option<VoomError>,
+    replacement: Option<MovedOriginal>,
 }
 
 struct FilePipelineFailure {

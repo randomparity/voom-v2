@@ -154,6 +154,7 @@ pub struct ExecuteArgs {
     pub output_dir: Option<std::path::PathBuf>,
     pub safety_policy: Option<String>,
     pub retest: bool,
+    pub replace_originals: bool,
 }
 
 pub async fn execute(database_url: &str, local: Local, args: ExecuteArgs) -> io::Result<i32> {
@@ -170,6 +171,7 @@ pub async fn execute(database_url: &str, local: Local, args: ExecuteArgs) -> io:
         safety_policy_slug: args.safety_policy,
         output_dir: args.output_dir,
         retest: args.retest,
+        replace_originals: args.replace_originals,
     };
     match cp
         .execute_compliance_policy_with_options(

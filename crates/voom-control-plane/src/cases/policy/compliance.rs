@@ -21,6 +21,8 @@ use voom_store::repo::issues::{
 use voom_worker_protocol::{HttpClient, WorkerCredentials};
 
 use crate::ControlPlane;
+use crate::cases::media::original_moves::MovedOriginal;
+use crate::cases::media::original_swaps::originals_are_not_replaced;
 use crate::cases::{append_event, commit_tx};
 use crate::local_worker::NVIDIA_STARTUP_TIMEOUT;
 use crate::workflow::WorkerRuntimeRegistry;
@@ -348,6 +350,9 @@ pub struct ComplianceExecuteData {
     pub audio_synthesis_companions: Vec<ComplianceAudioSynthesisCompanion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_phase_index: Option<usize>,
+    /// What became of the originals with `--replace-originals`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replacements: Vec<MovedOriginal>,
 }
 
 impl ComplianceExecuteData {
@@ -376,6 +381,7 @@ impl ComplianceExecuteData {
             audio_extract_outputs,
             audio_synthesis_companions,
             latest_phase_index,
+            replacements: outcome.replacements.clone(),
         }
     }
 }
@@ -601,6 +607,8 @@ pub struct ComplianceExecutionOptions {
     pub safety_policy_slug: Option<String>,
     /// Do video steps again that kept the original in an earlier run (`--retest`, ADR 0174).
     pub retest: bool,
+    /// Replace each original after its file is finished (`--replace-originals`, ADR 0185).
+    pub replace_originals: bool,
 }
 
 impl Default for ComplianceExecutionOptions {
@@ -613,6 +621,7 @@ impl Default for ComplianceExecutionOptions {
             output_dir: None,
             safety_policy_slug: None,
             retest: false,
+            replace_originals: false,
         }
     }
 }
@@ -649,6 +658,7 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
             output_dir: _,
             safety_policy_slug,
             retest: _,
+            replace_originals: _,
         } = options;
         let _ = max_in_flight_files;
         // The safety policy slug is consumed by the pre-dispatch fail-closed gate
@@ -938,10 +948,21 @@ impl ControlPlane {
             .compliance_report_for_plan(initial_plan)
             .await
             .map_err(no_partial)?;
-        if let Some(slug) = options.safety_policy_slug.clone() {
-            self.enforce_safety_policy(&slug, &report_data.plan, policy_version_id, input_set_id)
+        if options.replace_originals {
+            self.require_holding_times(&prepared)
                 .await
                 .map_err(no_partial)?;
+        }
+        if let Some(slug) = options.safety_policy_slug.clone() {
+            self.enforce_safety_policy(
+                &slug,
+                &report_data.plan,
+                policy_version_id,
+                input_set_id,
+                options.replace_originals,
+            )
+            .await
+            .map_err(no_partial)?;
         }
         self.reject_dead_endpoint_operations(&report_data.plan, &registered, &live)
             .await
@@ -984,6 +1005,23 @@ impl ControlPlane {
             prepared,
         )
         .await
+    }
+
+    /// Without a holding time an original cannot be replaced, which must not show only after the
+    /// first file is converted.
+    async fn require_holding_times(
+        &self,
+        prepared: &PreparedComplianceRun,
+    ) -> Result<(), VoomError> {
+        let versions = match prepared {
+            PreparedComplianceRun::Fresh(inputs) => inputs.file_versions(),
+            PreparedComplianceRun::Resume(inputs) => inputs.file_versions(),
+        };
+        let roots = self.roots_of_originals(&versions).await?;
+        match roots.without_holding.first() {
+            Some(&root) => Err(originals_are_not_replaced(root)),
+            None => Ok(()),
+        }
     }
 
     async fn prepare_compliance_execution(

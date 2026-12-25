@@ -147,7 +147,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 15);
+    assert_eq!(report.migrations_applied, 16);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -157,7 +157,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     assert_eq!(
         applied,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
         ]
     );
 }
@@ -284,7 +284,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 13);
+    assert_eq!(report.migrations_applied, 14);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -351,7 +351,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 12);
+    assert_eq!(upgrade.migrations_applied, 13);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     let legacy: (String, String, i64) = sqlx::query_as(
@@ -656,7 +656,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 10);
+    assert_eq!(upgrade.migrations_applied, 11);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -752,7 +752,7 @@ async fn migration_0048_drops_empty_destructive_commit_tables() {
     apply_through_version(&pool, 10).await;
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 9);
+    assert_eq!(upgrade.migrations_applied, 10);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
          ('commit_intents', 'commit_intent_scope_members')",
@@ -866,7 +866,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
     );
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 8);
+    assert_eq!(upgrade.migrations_applied, 9);
     let after = unindexed(probe_plans(pool.clone(), "after").await);
     assert!(after.is_empty(), "FK probes still scan: {after:?}");
 
@@ -883,4 +883,51 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
         .unwrap();
         assert_eq!(tbl, "artifact_commit_intents");
     }
+}
+
+/// Migration 0058 rebuilds the table of replaced originals and learns when an undo happened.
+#[tokio::test]
+async fn migration_0058_keeps_every_replacement() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 19).await;
+    for (id, values) in [
+        (1, "'undone', 0, NULL, 4, 1, '2026-01-01T00:00:00Z'"),
+        (2, "'held', 0, 'a new file', 3, 1, '2026-01-02T00:00:00Z'"),
+        (3, "'replacing', 1, 'the share is gone', 2, 2, NULL"),
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO original_swaps (id, state, stuck, reason, epoch, file_asset_id, held_at, \
+                 original_version_id, converted_version_id, check_ticket_id, storage_root_id, \
+                 original_locator, held_locator, converted_root_id, converted_locator, \
+                 title_locator, undone_locator, requested_at, changed_at) \
+             VALUES ({id}, {values}, 11, 12, 13, 14, 'a', 'b', 15, 'c', 'd', 'e', \
+                 '2026-01-01T00:00:00Z', '2026-01-03T00:00:00Z')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let old = "SELECT json_group_array(json_array(id, state, stuck, reason, epoch, \
+               file_asset_id, held_at, original_version_id, converted_version_id, \
+               check_ticket_id, storage_root_id, original_locator, held_locator, \
+               converted_root_id, converted_locator, title_locator, undone_locator, \
+               requested_at, changed_at)) FROM original_swaps";
+    let before: String = sqlx::query_scalar(old).fetch_one(&pool).await.unwrap();
+    crate::init::init_on(&pool).await.unwrap();
+    let after: String = sqlx::query_scalar(old).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+
+    let new = "SELECT undone_at, deletion_tried_at, deletion_requested \
+               FROM original_swaps ORDER BY id";
+    let new: Vec<(Option<String>, Option<String>, i64)> =
+        sqlx::query_as(new).fetch_all(&pool).await.unwrap();
+    let undone_at = Some("2026-01-03T00:00:00Z".to_owned());
+    assert_eq!(
+        new,
+        [(undone_at, None, 0), (None, None, 0), (None, None, 0)]
+    );
 }

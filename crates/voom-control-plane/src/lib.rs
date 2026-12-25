@@ -149,6 +149,8 @@ pub mod file {
         ExplainedFailure, ExplainedPath, ExplainedPhase, ExplainedRun, ExplainedVersion,
         ExplainedWork, FileExplanation, PlannedFile,
     };
+    pub use crate::cases::media::held_files::HeldStorage;
+    pub use crate::cases::media::original_moves::{MoveError, MovedOriginal, OriginalMove};
     pub use crate::cases::media::original_swaps::{
         OriginalSwapInfo, ReplacementRequested, RootedPath,
     };

@@ -7,16 +7,19 @@ use voom_store::repo::media::use_leases::{
 use voom_store::repo::scan::sessions::ScanObservation;
 use voom_store::test_support::TEST_STORAGE_ROOT_ID;
 use voom_test_support::commit_node::SimulatedOwnerNode;
+use voom_worker_protocol::StorageSpaceReport;
 
 use super::*;
 use crate::cases::cp;
 use crate::cases::media::check_original::tests::{checking_worker, converted_file, finish, run};
 use crate::cases::media::explain::ExplainSubject;
+use crate::file::OriginalMove;
 use crate::scan::publish::publish_evidence_in_tx;
+use time::Duration;
 
-const ORIGINAL: FileVersionId = FileVersionId(1);
-const CONVERTED: FileVersionId = FileVersionId(2);
-const ASSET: FileAssetId = FileAssetId(1);
+pub(crate) const ORIGINAL: FileVersionId = FileVersionId(1);
+pub(crate) const CONVERTED: FileVersionId = FileVersionId(2);
+pub(crate) const ASSET: FileAssetId = FileAssetId(1);
 
 /// Job 90 made version 2 from version 1 in the only phase of its policy, with ticket 90.
 const CONVERSION: [&str; 5] = [
@@ -33,15 +36,15 @@ const CONVERSION: [&str; 5] = [
      VALUES (90, 90, 0, 'film', '[90]', 2, 2, 90, 'committed', '2026-01-01T00:00:00Z')",
 ];
 
-struct Library {
-    cp: ControlPlane,
-    node: SimulatedOwnerNode,
+pub(crate) struct Library {
+    pub(crate) cp: ControlPlane,
+    pub(crate) node: SimulatedOwnerNode,
     _tmp: voom_test_support::TempDatabase,
 }
 
 impl Library {
     /// `/Film.avi` was converted to `/out/Film-1.mkv`, and its originals may be replaced.
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let (cp, tmp) = cp().await;
         converted_file(&cp).await;
         checking_worker(&cp).await;
@@ -64,7 +67,7 @@ impl Library {
         }
     }
 
-    async fn request(&self) -> Result<u64, VoomError> {
+    pub(crate) async fn request(&self) -> Result<u64, VoomError> {
         match self
             .cp
             .request_original_replacement("/Film.avi", None)
@@ -76,8 +79,13 @@ impl Library {
     }
 
     /// A finished check that found these tracks and problems.
-    async fn checked(&self, tracks: [&[&str]; 2], problems: &[&str]) -> u64 {
+    pub(crate) async fn checked(&self, tracks: [&[&str]; 2], problems: &[&str]) -> u64 {
         let record = self.request().await.unwrap();
+        self.finish_check(record, tracks, problems).await;
+        record
+    }
+
+    async fn finish_check(&self, record: u64, tracks: [&[&str]; 2], problems: &[&str]) {
         let content = |kinds: &[&str]| {
             let streams: Vec<Value> = kinds
                 .iter()
@@ -89,27 +97,67 @@ impl Library {
             "problems": problems, "original": content(tracks[0]), "finished": content(tracks[1]),
         });
         finish(&self.cp, record, "succeeded", Some(result)).await;
-        record
     }
 
-    async fn replacing(&self) -> OriginalSwapId {
+    /// An agent that finds nothing wrong, and moves and deletes what it is asked to.
+    pub(crate) async fn obliging_agent(&self) {
+        loop {
+            let waiting: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(id) FROM tickets WHERE kind LIKE '%check%' AND state = 'ready'",
+            )
+            .fetch_one(self.cp.pool_for_test())
+            .await
+            .unwrap();
+            if let Some(record) = waiting {
+                self.finish_check(record.unsigned_abs(), [&["video"], &["video"]], &[])
+                    .await;
+            }
+            let open = self.poll(Vec::new()).await;
+            let swaps = open.swaps.iter().map(|task| (task.swap_id, task.epoch));
+            let deletions = open.deletion.iter().map(|task| (task.swap_id, task.epoch));
+            for (id, epoch) in swaps.chain(deletions) {
+                self.report_for(id, epoch, OriginalSwapResult::Done)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    pub(crate) async fn replacing(&self) -> OriginalSwapId {
         let record = self.checked([&["video"], &["video"]], &[]).await;
         self.cp.replace_checked_original(record).await.unwrap()
     }
 
-    async fn open(&self) -> Vec<OriginalSwapTask> {
+    pub(crate) async fn open(&self) -> Vec<OriginalSwapTask> {
+        self.poll(Vec::new()).await.swaps
+    }
+
+    /// The agent asks for work, and says how much space there is.
+    pub(crate) async fn poll(&self, storage: Vec<StorageSpaceReport>) -> OriginalSwapsOpenOutcome {
         let request = OriginalSwapsOpenRequest {
             node_id: self.node.node_id,
             incarnation_id: self.node.incarnation_id,
+            storage,
         };
-        let open = self
-            .cp
-            .remote_open_original_swaps(&self.node.token, &request);
-        open.await.unwrap().swaps
+        self.cp
+            .remote_open_original_swaps(&self.node.token, &request)
+            .await
+            .unwrap()
+    }
+
+    /// `/Film.avi` was replaced on the first day of 2026.
+    pub(crate) async fn replaced(&self) -> OriginalSwapInfo {
+        self.replacing().await;
+        let held = self.report(OriginalSwapResult::Done).await;
+        assert_eq!(held.state, "held");
+        let long_ago = "UPDATE original_swaps SET held_at = '2026-01-01T00:00:00Z'";
+        run(&self.cp, long_ago).await;
+        held
     }
 
     /// Reports for the only open task.
-    async fn report(&self, result: OriginalSwapResult) -> OriginalSwapInfo {
+    pub(crate) async fn report(&self, result: OriginalSwapResult) -> OriginalSwapInfo {
         let task = self.open().await.pop().unwrap();
         self.report_for(task.swap_id, task.epoch, result)
             .await
@@ -117,7 +165,7 @@ impl Library {
         self.cp.original_swap(task.swap_id).await.unwrap()
     }
 
-    async fn report_for(
+    pub(crate) async fn report_for(
         &self,
         id: OriginalSwapId,
         epoch: u64,
@@ -134,7 +182,7 @@ impl Library {
             .await
     }
 
-    async fn live(&self, version: FileVersionId) -> Vec<String> {
+    pub(crate) async fn live(&self, version: FileVersionId) -> Vec<String> {
         let locations = self
             .cp
             .list_live_file_locations_by_version(version)
@@ -155,7 +203,7 @@ impl Library {
     }
 
     /// The version that a later run works on.
-    async fn newest(&self) -> FileVersionId {
+    pub(crate) async fn newest(&self) -> FileVersionId {
         let versions = self.cp.list_file_versions_by_asset(ASSET).await.unwrap();
         let live = versions
             .iter()
@@ -164,7 +212,7 @@ impl Library {
     }
 
     /// A scan finds a file with this content.
-    async fn scan(&self, locator: &str, content_hash: &str) {
+    pub(crate) async fn scan(&self, locator: &str, content_hash: &str) {
         let now = OffsetDateTime::UNIX_EPOCH;
         let observation = ScanObservation {
             provider_relative_locator: ProviderRelativeLocator::new(locator.to_owned()).unwrap(),
@@ -201,7 +249,7 @@ impl Library {
             .map(|found| found.file_asset_id)
     }
 
-    async fn lock(&self) -> Result<voom_core::UseLeaseId, VoomError> {
+    pub(crate) async fn lock(&self) -> Result<voom_core::UseLeaseId, VoomError> {
         let lease = NewUseLease {
             kind: UseLeaseKind::ManualLock,
             scope: LeaseScope::Asset(ASSET),
@@ -219,7 +267,11 @@ fn stuck() -> OriginalSwapResult {
     OriginalSwapResult::Stuck("the share is gone".to_owned())
 }
 
-fn assert_refused<T: std::fmt::Debug>(result: Result<T, VoomError>, code: ErrorCode, why: &str) {
+pub(crate) fn assert_refused<T: std::fmt::Debug>(
+    result: Result<T, VoomError>,
+    code: ErrorCode,
+    why: &str,
+) {
     let error = result.unwrap_err();
     assert_eq!(error.error_code(), code, "{error}");
     assert!(error.to_string().contains(why), "{error}");
@@ -282,7 +334,12 @@ async fn an_original_is_replaced_and_put_back() {
         assert_eq!(task.action, OriginalSwapAction::Undo);
     }
     let undone = library.report(OriginalSwapResult::Done).await;
-    assert_eq!((undone.state, &undone.held_until), ("undone", &None));
+    assert_eq!(undone.state, "undone");
+    let held = PathBuf::from("/.voom-held/Film.mkv.1.new.voom-held");
+    assert_eq!(undone.held_converted, Some(held));
+    let swap = library.cp.original_swaps().latest(ASSET).await.unwrap();
+    let until = swap.unwrap().undone_at.unwrap() + Duration::days(30);
+    assert_eq!(undone.held_until, Some(format_iso8601(until)));
     assert_eq!(library.live(ORIGINAL).await, ["Film.avi"]);
     assert_eq!(library.live(CONVERTED).await, [""; 0]);
     assert_eq!(library.live(FileVersionId(4)).await, [""; 0]);
@@ -526,6 +583,22 @@ async fn a_refusal_of_the_agent_is_kept_and_another_try_is_allowed() {
 }
 
 #[tokio::test]
+async fn a_run_leaves_a_stuck_replacement_of_another_job_alone() {
+    let library = Library::new().await;
+    library.replacing().await;
+    library.report(stuck()).await;
+    let mut tx = begin_read_only(&library.cp.pool, "file").await.unwrap();
+    for (made, is_found) in [(&[ORIGINAL], false), (&[CONVERTED], true)] {
+        let file = library
+            .cp
+            .file_to_replace_in_tx(&mut tx, ASSET, Some(made))
+            .await
+            .unwrap();
+        assert_eq!(file.is_some(), is_found);
+    }
+}
+
+#[tokio::test]
 async fn a_stuck_replacement_waits_until_somebody_asks() {
     let library = Library::new().await;
     let id = library.replacing().await;
@@ -611,7 +684,7 @@ async fn a_new_file_at_the_place_of_a_replaced_one_is_a_file_of_its_own() {
     let new = request("/Film.avi").await;
     assert_refused(new, ErrorCode::NotFound, "no file made from");
     let undo = library.cp.request_original_undo("/Film.avi", None).await;
-    assert_refused(undo, ErrorCode::NotFound, "no original is held");
+    assert_refused(undo, ErrorCode::Conflict, "move the new file away");
     let old = request("/Film.mkv").await;
     assert_refused(old, ErrorCode::Conflict, "was replaced already");
     let undo = library.cp.request_original_undo("/Film.mkv", None).await;
@@ -671,6 +744,7 @@ async fn only_the_owner_of_the_files_reports() {
     let request = OriginalSwapsOpenRequest {
         node_id: library.node.node_id,
         incarnation_id: library.node.incarnation_id,
+        storage: Vec::new(),
     };
     let opened = library.cp.remote_open_original_swaps(&foreign, &request);
     assert!(opened.await.is_err());
@@ -721,4 +795,45 @@ async fn a_job_names_the_files_to_replace_and_to_put_back() {
     assert_eq!(to_undo().await.unwrap(), [file("/Film.avi")]);
     let unknown = library.cp.job_files_to_undo(JobId(6)).await;
     assert_refused(unknown, ErrorCode::NotFound, "job 6");
+}
+
+#[tokio::test]
+async fn one_file_that_cannot_be_moved_does_not_stop_the_others() {
+    let library = Library::new().await;
+    let files = ["/absent.mkv", "/Film.avi"].map(|path| (path.to_owned(), TEST_STORAGE_ROOT_ID));
+
+    for (action, state) in [
+        (OriginalMove::Replace, "held"),
+        (OriginalMove::Undo, "undone"),
+    ] {
+        let moved = tokio::select! {
+            moved = library.cp.move_originals(files.to_vec(), action) => moved,
+            () = library.obliging_agent() => unreachable!("the agent never stops"),
+        };
+        let [absent, film] = moved.as_slice() else {
+            unreachable!("two files were given: {moved:?}");
+        };
+        assert_eq!(absent.error.as_ref().unwrap().code, "NOT_FOUND");
+        assert_eq!(absent.replacement, None);
+        assert_eq!(film.error, None);
+        assert_eq!(film.replacement.as_ref().unwrap().state, state);
+    }
+}
+
+#[tokio::test]
+async fn an_undo_is_refused_while_another_file_has_the_title() {
+    let library = Library::new().await;
+    library.replacing().await;
+    library.report(OriginalSwapResult::Done).await;
+    // Somebody deleted the converted file, and put another one there.
+    let gone = "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 2";
+    run(&library.cp, gone).await;
+    library.scan("Film.mkv", "blake3:new").await;
+    assert_ne!(library.asset_at("Film.mkv").await, Some(ASSET));
+    let undo = library.cp.request_original_undo("/Film.avi", None).await;
+    assert_refused(
+        undo,
+        ErrorCode::Conflict,
+        "another file is already at Film.mkv",
+    );
 }

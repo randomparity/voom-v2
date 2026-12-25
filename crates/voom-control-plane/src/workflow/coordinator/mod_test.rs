@@ -94,6 +94,7 @@ where
                     summary,
                     phases: Vec::new(),
                     file_phases: Vec::new(),
+                    replacements: Vec::new(),
                 }),
             })
         }
@@ -173,6 +174,7 @@ where
                     summary,
                     phases: Vec::new(),
                     file_phases: seed_file_phases,
+                    replacements: Vec::new(),
                 }),
             })
         }

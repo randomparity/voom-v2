@@ -44,8 +44,8 @@ A converted file can be compared with its original (ADR 0183), and scans leave o
 
 ## Consequences
 
-- Held originals use space until part 5 of the design (#1291) deletes the ones that are due.
-  This version deletes no original.
+- Held originals use as much space as before. ADR 0185 has the ones deleted whose holding time is
+  over.
 - The agent holds the only copy of an original, now under another name. A backup that skips hidden
   folders does not have it.
 - If a remux step ran, VOOM does not compare the number of tracks.
@@ -53,15 +53,17 @@ A converted file can be compared with its original (ADR 0183), and scans leave o
   stays held, and the second conversion is refused as a replacement until the first is undone.
 - Work of a job that is still open refuses the replacement, also when nothing runs that job. Cancel
   such a job first.
-- Undo holds whatever file it finds at the converted file's place, also one that somebody edited. The
-  purge of part 5 must compare the bytes before it deletes such a file.
+- Undo holds whatever file it finds at the converted file's place, also one that somebody edited.
 - A new job is not refused while files are moved. Its step for that file can fail because the file is
   not at its place then; no file is lost.
 - Undoing a replacement that got stuck before the converted file was moved leaves that file in the
   output folder, and so does the result of a run after the replacement. The database forgets where
   such a file is, so a scan that covers that folder takes it in as a new file.
 - An undo whose held original is missing changes nothing, and the replacement stays `held` with the
-  reason.
+  reason. If the converted file is missing too, for example because the storage is not mounted, or if
+  an earlier undo had already moved it, the replacement is stuck.
+- An undo is refused while another file has the title of the converted file, or a new file is at the
+  path that the command names.
 - Files whose names leave no room for the addition of the holding folder are refused.
 - An original with more than one hard link is refused, because its other names would keep it.
 

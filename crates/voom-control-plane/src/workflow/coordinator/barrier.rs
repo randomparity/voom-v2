@@ -262,14 +262,16 @@ impl ControlPlane {
             || policy.phases.iter().any(|phase| phase.run_if.is_some());
         // A run without work needs no worker (ADR 0176), unless its policy states the tools.
         if !stored.files.is_empty() && (has_work || !stated_tools.is_empty()) {
-            let targets = stored
-                .files
-                .iter()
-                .map(|file| PolicyToolTarget {
+            let mut targets = Vec::with_capacity(stored.files.len());
+            for file in &stored.files {
+                // A replaced original is held and has no location any more (ADR 0184).
+                let selected = file.selected_version_id;
+                let replaced = self.replacement_of_original(selected).await?;
+                targets.push(PolicyToolTarget {
                     ordinal: file.ordinal,
-                    file_version_id: file.selected_version_id,
-                })
-                .collect::<Vec<_>>();
+                    file_version_id: replaced.map_or(selected, |swap| swap.converted_version_id),
+                });
+            }
             self.preflight_policy_tools(&mut policy, &targets).await?;
             self.ensure_policy_verifier(&policy).await?;
         }
@@ -539,7 +541,14 @@ impl ControlPlane {
             } = inputs;
             if let Some(source) = self.blocked_file_error(&seed_file_phases).await? {
                 return self
-                    .finish_sliding_failure(job_id, None, Vec::new(), seed_file_phases, source)
+                    .finish_sliding_failure(
+                        job_id,
+                        None,
+                        Vec::new(),
+                        seed_file_phases,
+                        Vec::new(),
+                        source,
+                    )
                     .await;
             }
             return Ok(self

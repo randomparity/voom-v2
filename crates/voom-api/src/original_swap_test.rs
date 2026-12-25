@@ -62,7 +62,10 @@ async fn an_agent_gets_its_moves_and_reports_them() {
         ControlPlane::open(&url).await.unwrap(),
     );
     let token = node.token.expose_secret();
-    let who = json!({"node_id": node.node_id, "incarnation_id": node.incarnation_id});
+    let who = json!({
+        "node_id": node.node_id, "incarnation_id": node.incarnation_id,
+        "storage": [{"storage_root_id": 1, "total_bytes": 9, "free_bytes": 1}],
+    });
     let report = json!({
         "node_id": node.node_id, "incarnation_id": node.incarnation_id, "epoch": 0,
         "result": "done",
@@ -80,6 +83,7 @@ async fn an_agent_gets_its_moves_and_reports_them() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["swaps"][0]["swap_id"], 1);
     assert_eq!(body["data"]["swaps"][0]["action"], "replace");
+    assert_eq!(body["data"]["deletion"], Value::Null);
     let (status, body) = post(&app, REPORT, token, &report).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["swap_id"], 1);

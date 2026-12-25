@@ -5,7 +5,7 @@ use super::*;
 use crate::cases::cp;
 use crate::cases::media::explain::ExplainSubject;
 
-pub(in crate::cases::media) async fn run(cp: &ControlPlane, sql: &'static str) {
+pub(crate) async fn run(cp: &ControlPlane, sql: &'static str) {
     sqlx::query(sql).execute(cp.pool_for_test()).await.unwrap();
 }
 

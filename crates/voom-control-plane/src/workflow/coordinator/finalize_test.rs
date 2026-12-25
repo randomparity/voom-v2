@@ -792,13 +792,13 @@ async fn failed_phase_reports_only_exact_job_commit_evidence() {
     clippy::struct_field_names,
     reason = "test fixture fields preserve the durable evidence entity names"
 )]
-struct CommittedEvidence {
-    ticket_id: voom_core::TicketId,
-    artifact_handle_id: voom_core::ArtifactHandleId,
-    verification_id: voom_core::ids::ArtifactVerificationId,
-    version_id: FileVersionId,
-    location_id: FileLocationId,
-    snapshot_id: MediaSnapshotId,
+pub(crate) struct CommittedEvidence {
+    pub(crate) ticket_id: voom_core::TicketId,
+    pub(crate) artifact_handle_id: voom_core::ArtifactHandleId,
+    pub(crate) verification_id: voom_core::ids::ArtifactVerificationId,
+    pub(crate) version_id: FileVersionId,
+    pub(crate) location_id: FileLocationId,
+    pub(crate) snapshot_id: MediaSnapshotId,
 }
 
 fn phase_summary(
@@ -946,7 +946,7 @@ async fn seed_succeeded_ticket_without_commit(
         .unwrap();
 }
 
-async fn seed_committed_ticket_evidence(
+pub(crate) async fn seed_committed_ticket_evidence(
     cp: &crate::ControlPlane,
     job_id: voom_core::JobId,
     source_version_id: FileVersionId,
