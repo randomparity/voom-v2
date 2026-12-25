@@ -1,6 +1,6 @@
 //! Reads a finished file and its original to their ends and compares them (ADR 0183).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tokio::process::Command;
@@ -194,6 +194,8 @@ struct Track {
     end: Option<i64>,
     /// The time of the line before, and its duration without a pause.
     last: Option<(i64, i64)>,
+    /// The packet durations that were taken for one with a pause.
+    longer: BTreeSet<i64>,
     /// The pauses of an audio track.
     pauses_ms: i64,
 }
@@ -259,6 +261,8 @@ impl Listing {
                 };
                 let pause = |time| track.milliseconds(time).filter(|time| *time > PAUSE_MS);
                 let (gap, longer) = (pause(gap), pause(longer));
+                // A duration that comes back is how the sound is stored, and not a pause.
+                let longer = longer.filter(|_| track.longer.insert(duration));
                 track.pauses_ms += gap.unwrap_or(0) + longer.unwrap_or(0);
                 if longer.is_some() {
                     track.last = Some((time, usual));

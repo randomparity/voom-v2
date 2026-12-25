@@ -354,6 +354,20 @@ fn a_pause_that_is_stored_as_a_longer_packet_is_measured() {
          0, 0, 0, 100, 100, 0x12345678\n0, 100, 100, 1100, 100, 0x12345678\n\
          0, 1200, 1200, 900, 100, 0x12345678\n0, 2100, 2100, 100, 100, 0x12345678\n";
     assert_eq!(listing_of(Reading::Packets, two)[0].pauses_ms, 1800);
+    // Packets that are longer from now on, or now and then, are no pauses.
+    let mut steps = vec![
+        "#tb 0: 1/1000".to_owned(),
+        "#media_type 0: audio".to_owned(),
+    ];
+    let mut time = 0;
+    for duration in [20, 20, 120, 120, 120, 20, 120, 1120, 120] {
+        steps.push(format!("0, {time}, {time}, {duration}, 100, 0x12345678"));
+        time += duration;
+    }
+    assert_eq!(
+        listing_of(Reading::Packets, &steps.join("\n"))[0].pauses_ms,
+        1100
+    );
     // Decoded sound lasts as long as it says.
     assert_eq!(listing_of(Reading::Decode, lines)[0].pauses_ms, 0);
 }
