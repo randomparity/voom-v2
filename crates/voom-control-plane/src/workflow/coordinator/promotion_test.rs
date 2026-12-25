@@ -786,7 +786,7 @@ async fn promotion_marks_a_staged_result_placed() {
     let dest_dir = tmp.path().join("output");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
 
-    cp.promote_artifact(&artifact, &path, &dest_dir, None)
+    cp.promote_artifact(&artifact, &path, &dest_dir, None, None)
         .await
         .unwrap();
 
@@ -807,7 +807,7 @@ async fn promotion_refuses_a_retained_result_before_moving_bytes() {
     let before = locator_of(&cp, artifact.location_id).await;
 
     let error = cp
-        .promote_artifact(&artifact, &path, &dest_dir, None)
+        .promote_artifact(&artifact, &path, &dest_dir, None, None)
         .await
         .unwrap_err();
 
@@ -874,7 +874,7 @@ async fn promotion_of_a_result_without_a_commit_record_writes_no_placement() {
     let dest_dir = tmp.path().join("output");
     let artifact = recordless_result(&cp, &path).await;
 
-    cp.promote_artifact(&artifact, &path, &dest_dir, None)
+    cp.promote_artifact(&artifact, &path, &dest_dir, None, None)
         .await
         .unwrap();
 
@@ -905,7 +905,7 @@ async fn placement_failure_rolls_back_the_address_repoint() {
     .await
     .unwrap();
 
-    cp.promote_artifact(&artifact, &path, &dest_dir, None)
+    cp.promote_artifact(&artifact, &path, &dest_dir, None, None)
         .await
         .unwrap_err();
 
@@ -1295,7 +1295,7 @@ async fn promotion_refuses_same_source_and_destination() {
     let (cp, _db, tmp) = placement_fixture().await;
     let path = tmp.path().join(".committed/transcode/out.mkv");
     let artifact = committed_result(&cp, &path, CommitPlacementIntent::Staged).await;
-    cp.promote_artifact(&artifact, &path, path.parent().unwrap(), None)
+    cp.promote_artifact(&artifact, &path, path.parent().unwrap(), None, None)
         .await
         .unwrap_err();
     assert_eq!(tokio::fs::read(&path).await.unwrap(), b"terminal bytes");
@@ -1315,7 +1315,7 @@ async fn promotion_rejects_raw_output_directory_symlink_before_creating_children
     let outside = tempfile::tempdir().unwrap();
     let alias = tmp.path().join("alias");
     std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
-    cp.promote_artifact(&artifact, &path, &alias.join("new-child"), None)
+    cp.promote_artifact(&artifact, &path, &alias.join("new-child"), None, None)
         .await
         .unwrap_err();
     assert!(!outside.path().join("new-child").exists());
@@ -1448,7 +1448,7 @@ async fn historical_promotion_checks_legacy_layout_and_refuses_ambiguous_proof()
         let second_path = working.join("two/b.mka");
         let second = committed_result(&cp, &second_path, CommitPlacementIntent::Staged).await;
         let output = tmp.path().join("output");
-        cp.promote_artifact(&first, &first_path, &output.join("one"), None)
+        cp.promote_artifact(&first, &first_path, &output.join("one"), None, None)
             .await
             .unwrap();
         // Old run 1 committed `one`, then stopped. Old run 2 skipped `one`,
@@ -1553,7 +1553,10 @@ async fn historical_recovery_does_not_unlink_a_reused_source_path() {
         let cp = cp.clone();
         let path = path.clone();
         let dest_dir = dest.parent().unwrap().to_path_buf();
-        async move { cp.promote_artifact(&artifact, &path, &dest_dir, None).await }
+        async move {
+            cp.promote_artifact(&artifact, &path, &dest_dir, None, None)
+                .await
+        }
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while tokio::fs::try_exists(&temp).await.unwrap() {
@@ -1579,7 +1582,7 @@ async fn promotion_rejects_same_parent_identity_across_distinct_path_spellings()
     // guard without privileged bind mounts. Public canonicalization erases `..`
     // aliases, but cannot erase the equivalent two-spelling bind-mount case.
     let alias = tmp.path().join(".committed/transcode/../transcode/out.mkv");
-    cp.promote_artifact(&artifact, &alias, path.parent().unwrap(), None)
+    cp.promote_artifact(&artifact, &alias, path.parent().unwrap(), None, None)
         .await
         .unwrap_err();
     assert_eq!(tokio::fs::read(path).await.unwrap(), b"terminal bytes");
@@ -1714,7 +1717,7 @@ async fn promotion_refuses_a_missing_already_placed_scoped_sibling() {
     let first = committed_result(&cp, &first_path, CommitPlacementIntent::Staged).await;
     let second = committed_result(&cp, &working.join("b.mka"), CommitPlacementIntent::Staged).await;
     let output = tmp.path().join("output");
-    cp.promote_artifact(&first, &first_path, &output, None)
+    cp.promote_artifact(&first, &first_path, &output, None, None)
         .await
         .unwrap();
     tokio::fs::remove_file(output.join("a.mka")).await.unwrap();
@@ -1756,7 +1759,7 @@ async fn historical_promotion_preserves_a_busy_associated_partial() {
     reader.lock_shared().unwrap();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        cp.promote_artifact(&artifact, &source, &output, None),
+        cp.promote_artifact(&artifact, &source, &output, None, None),
     )
     .await;
     drop(reader);
@@ -1886,7 +1889,7 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
     artifact.provider_relative_locator =
         ProviderRelativeLocator::new("out.mka".to_owned()).unwrap();
     let output = tmp.path().join("output");
-    cp.promote_artifact(&artifact, &source, &output, None)
+    cp.promote_artifact(&artifact, &source, &output, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1918,7 +1921,7 @@ async fn ordinary_promotion_input_uses_its_placed_location_after_staging_retirem
         .await
         .unwrap();
     assert_eq!(
-        tokio::fs::read(next_output.join("next.mka")).await.unwrap(),
+        tokio::fs::read(next_output.join("out.mka")).await.unwrap(),
         b"terminal bytes",
         "later batch output must use the current input and never reopen its earlier staging root"
     );
@@ -1999,8 +2002,10 @@ async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candida
             .as_str(),
             "both historical candidates must agree on the base destination"
         );
+        // An old interrupted delivery is found under the name it had then.
+        let name = if historical { "video.mkv" } else { "input.mkv" };
         assert_eq!(
-            tokio::fs::read(output.join("video.mkv")).await.unwrap(),
+            tokio::fs::read(output.join(name)).await.unwrap(),
             b"terminal bytes"
         );
         if historical {
@@ -2096,4 +2101,115 @@ async fn scoped_promotion_preserves_source_io_error_classification() {
         "an inspection I/O failure remains an unavailable source, not invalid configuration"
     );
     assert!(!tmp.path().join("output/out.mkv").exists());
+}
+
+/// A result with ticket numbers in its name, made from `library/<original>`.
+async fn converted(cp: &ControlPlane, tmp: &Path, original: &str) -> (WorkingDirArtifact, PathBuf) {
+    let library = tmp.join("library");
+    tokio::fs::create_dir_all(&library).await.unwrap();
+    let source = recordless_result(cp, &library.join(original)).await;
+    let result = tmp.join(format!(
+        ".committed/transcode/t9-t4-{original}.slow.hevc.mkv"
+    ));
+    (derived_result(cp, &source, &result).await, result)
+}
+
+#[tokio::test]
+async fn a_converted_file_gets_the_title_of_its_original() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let (result, _) = converted(&cp, tmp.path(), "Film No. 2 (2010) x264.mp4").await;
+
+    promote_scoped(&cp, tmp.path(), &result).await.0.unwrap();
+
+    let delivered = tmp.path().join("output/library/Film No. 2 (2010) x264.mkv");
+    assert_eq!(
+        tokio::fs::read(&delivered).await.unwrap(),
+        b"terminal bytes"
+    );
+    assert_eq!(
+        locator_of(&cp, result.location_id).await,
+        voom_store::test_support::test_relative_locator(&delivered.display().to_string()).as_str()
+    );
+}
+
+#[tokio::test]
+async fn a_taken_title_gets_a_number_and_an_interrupted_delivery_is_found_again() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output/library");
+    tokio::fs::create_dir_all(&output).await.unwrap();
+    write(&output.join("Film.mkv"), b"another film").await;
+    write(&output.join("Film.2.mkv"), b"terminal bytes").await;
+    let (result, _) = converted(&cp, tmp.path(), "Film.mp4").await;
+
+    promote_scoped(&cp, tmp.path(), &result).await.0.unwrap();
+
+    assert!(
+        locator_of(&cp, result.location_id)
+            .await
+            .ends_with("/Film.2.mkv")
+    );
+    assert_eq!(
+        tokio::fs::read(output.join("Film.mkv")).await.unwrap(),
+        b"another film"
+    );
+    assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn a_delivered_file_is_not_taken_for_an_interrupted_delivery_of_another() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let (first, _) = converted(&cp, tmp.path(), "Film.mp4").await;
+    let (second, _) = converted(&cp, tmp.path(), "Film.avi").await;
+
+    // Both results have the same bytes.
+    promote_scoped(&cp, tmp.path(), &first).await.0.unwrap();
+    promote_scoped(&cp, tmp.path(), &second).await.0.unwrap();
+
+    assert!(
+        locator_of(&cp, first.location_id)
+            .await
+            .ends_with("/Film.mkv")
+    );
+    assert!(
+        locator_of(&cp, second.location_id)
+            .await
+            .ends_with("/Film.2.mkv")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_with_one_title_that_finish_together_get_different_names() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output");
+    let mut results = Vec::new();
+    for ending in ["mp4", "avi", "mov", "ts"] {
+        let (result, path) = converted(&cp, tmp.path(), &format!("Film.{ending}")).await;
+        write(&path, ending.as_bytes()).await;
+        results.push((ending, result, path));
+    }
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(results.len()));
+    let mut deliveries = tokio::task::JoinSet::new();
+    for (ending, result, path) in results {
+        let (cp, output, start) = (cp.clone(), output.clone(), start.clone());
+        deliveries.spawn(async move {
+            let title = Some(OsStr::new("Film"));
+            start.wait().await;
+            cp.promote_artifact(&result, &path, &output, None, title)
+                .await
+                .unwrap();
+            let locator = locator_of(&cp, result.location_id).await;
+            let name = locator.rsplit('/').next().unwrap().to_owned();
+            let delivered = tokio::fs::read(output.join(&name)).await.unwrap();
+            assert_eq!(delivered, ending.as_bytes());
+            name
+        });
+    }
+
+    let mut names = deliveries.join_all().await;
+
+    names.sort();
+    assert_eq!(
+        names,
+        ["Film.2.mkv", "Film.3.mkv", "Film.4.mkv", "Film.mkv"]
+    );
 }
