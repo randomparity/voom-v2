@@ -406,13 +406,17 @@ impl<'a> PhaseLoop<'a> {
 
     async fn phase_context(&self, entering: &[PhaseFile]) -> Result<PlanningContext, VoomError> {
         let mut context = self.context.clone();
+        let versions = entering
+            .iter()
+            .map(|file| file.version_id)
+            .collect::<Vec<_>>();
+        context.nvenc = self
+            .control_plane
+            .proven_nvenc_for_planning(&self.policy, &versions)
+            .await?;
         context.kept_originals = if self.retest {
             Vec::new()
         } else {
-            let versions = entering
-                .iter()
-                .map(|file| file.version_id)
-                .collect::<Vec<_>>();
             self.control_plane
                 .kept_originals_for_planning(&versions, None)
                 .await?

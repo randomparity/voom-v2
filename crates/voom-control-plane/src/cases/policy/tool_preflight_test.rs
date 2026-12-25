@@ -27,6 +27,7 @@ use crate::cases::cp;
 use crate::cases::execution::remote_execution::{
     RemoteActivateInput, RemoteWorkerDeclaration, RemoteWorkerReadinessInput,
 };
+use crate::cases::policy::policy_inputs::PolicyInputFromScanInput;
 use crate::cases::workers::nodes::RegisterNodeInput;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
@@ -334,6 +335,164 @@ async fn activation_descriptors_satisfy_owner_preflight_for_every_video_backend(
         cp.preflight_policy_tools(&mut policy, &one_target(file_version_id))
             .await
             .unwrap();
+    }
+}
+
+fn goal_policy(settings: &str) -> CompiledPolicy {
+    compile_policy(&format!(
+        "policy \"goal\" {{ phase encode {{ \
+         transcode video to hevc {{ goal: balanced {settings} }} }} }}"
+    ))
+    .unwrap()
+    .policy
+}
+
+fn nvenc_descriptor(encode_pixel_formats: &[&str]) -> VideoAcceleratorDescriptor {
+    VideoAcceleratorDescriptor::Nvidia(NvidiaVideoAcceleratorDescriptor {
+        hardware_token: "nvidia:GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+        device_uuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+        device_name: "RTX A6000".to_owned(),
+        driver_version: "595.80".to_owned(),
+        encoders: vec!["hevc_nvenc".to_owned()],
+        decoders: Vec::new(),
+        max_sessions: 2,
+        encode_pixel_formats: encode_pixel_formats
+            .iter()
+            .map(|format| (*format).to_owned())
+            .collect(),
+    })
+}
+
+/// Either worker can serve some files, so a node with one of them may start.
+#[tokio::test]
+async fn a_goal_needs_a_software_or_an_nvidia_worker() {
+    let (cp, _tmp) = cp().await;
+    let on_gpu =
+        activate_accelerated_owner_with_file(&cp, "gpu", nvenc_descriptor(&["yuv420p"])).await;
+    let transcode: &[OperationKind] = &[OperationKind::TranscodeVideo];
+    let software = activate_owner_node(&cp, "cpu", &[("ffmpeg", transcode)]).await;
+    let on_cpu = owned_root_with_file(&cp, software.node_id).await;
+    for file in [on_gpu, on_cpu] {
+        cp.preflight_policy_tools(&mut goal_policy(""), &one_target(file))
+            .await
+            .unwrap();
+    }
+
+    let vaapi = VideoAcceleratorDescriptor::Vaapi(VaapiVideoAcceleratorDescriptor {
+        pci_address: "0000:f4:00.0".to_owned(),
+        device_name: "Radeon Pro".to_owned(),
+        driver_version: "Mesa 26.1".to_owned(),
+        encoders: vec!["hevc_vaapi".to_owned()],
+        decoders: Vec::new(),
+        max_sessions: 2,
+        encode_pixel_formats: vec!["nv12".to_owned()],
+    });
+    let on_vaapi = activate_accelerated_owner_with_file(&cp, "vaapi", vaapi).await;
+    let error = cp
+        .preflight_policy_tools(&mut goal_policy(""), &one_target(on_vaapi))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a goal requires"), "{error}");
+}
+
+#[tokio::test]
+async fn each_file_gets_the_jobs_that_its_own_node_has_proven() {
+    let (cp, _tmp) = cp().await;
+    let on_gpu = activate_accelerated_owner_with_file(
+        &cp,
+        "gpu",
+        nvenc_descriptor(&["yuv420p", "yuv420p10le"]),
+    )
+    .await;
+    let on_old_gpu =
+        activate_accelerated_owner_with_file(&cp, "old-gpu", nvenc_descriptor(&["yuv420p"])).await;
+    let transcode: &[OperationKind] = &[OperationKind::TranscodeVideo];
+    let software = activate_owner_node(&cp, "cpu", &[("ffmpeg", transcode)]).await;
+    let on_cpu = owned_root_with_file(&cp, software.node_id).await;
+    sqlx::query(
+        "UPDATE worker_capabilities SET extra = json_set(extra, '$.quality_metrics', \
+         json('[\"vmaf\"]'))",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    let versions = [on_cpu, on_gpu, on_old_gpu];
+    let job = |file_version_id, ten_bit| voom_plan::ProvenNvenc {
+        file_version_id,
+        metric: voom_core::QualityMetric::Vmaf,
+        ten_bit,
+    };
+
+    let proven = cp
+        .proven_nvenc_for_planning(&goal_policy(""), &versions)
+        .await
+        .unwrap();
+    assert_eq!(
+        proven,
+        [
+            job(on_gpu, false),
+            job(on_gpu, true),
+            job(on_old_gpu, false)
+        ]
+    );
+    let stated = cp
+        .proven_nvenc_for_planning(&goal_policy("encoder: hevc_nvenc"), &versions)
+        .await
+        .unwrap();
+    assert!(stated.is_empty(), "the policy names its encoder");
+}
+
+/// The plan that a user sees before a run names the encoder that the run will use.
+#[tokio::test]
+async fn every_plan_before_a_run_names_the_encoder_of_the_run() {
+    let (cp, _tmp) = cp().await;
+    let file_version_id =
+        activate_accelerated_owner_with_file(&cp, "gpu", nvenc_descriptor(&["yuv420p"])).await;
+    let payload = json!({
+        "container": {"format_name": "matroska,webm"},
+        "streams": [{
+            "id": "video-0", "index": 0, "kind": "video", "codec_name": "h264", "width": 1920,
+            "height": 1080, "pixel_format": "yuv420p", "interlaced": false
+        }]
+    });
+    let snapshot = cp
+        .record_media_snapshot(file_version_id, None, payload, T0)
+        .await
+        .unwrap();
+    let source = "policy \"goal\" { phase video { transcode video to hevc { goal: balanced } } }";
+    let policy = cp.create_policy_document("goal", source).await.unwrap();
+    let input = cp
+        .create_policy_input_set_from_scan(PolicyInputFromScanInput {
+            slug: "goal".to_owned(),
+            file_version_id,
+            media_snapshot_id: snapshot.id,
+            container: "mkv".to_owned(),
+            video_codec: "h264".to_owned(),
+        })
+        .await
+        .unwrap();
+    let (version, input) = (policy.version.id, input.input_set_id);
+
+    sqlx::query(
+        "UPDATE worker_capabilities SET extra = json_set(extra, '$.quality_metrics', json(?))",
+    )
+    .bind("[\"vmaf\"]")
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    let plan = cp
+        .plan_accepted_policy_version_with_input_set(version, input)
+        .await
+        .unwrap();
+    let report = cp.generate_compliance_report(version, input).await.unwrap();
+    let (first, _) = cp
+        .prepare_phase_barrier_run_inputs(version, input, false)
+        .await
+        .unwrap();
+    for (name, plan) in [("plan", plan), ("report", report.plan), ("run", first)] {
+        let profile = &plan.nodes[0].operation_payload["resolved_profile"];
+        assert_eq!(profile["encoder"], "hevc_nvenc", "{name}");
     }
 }
 

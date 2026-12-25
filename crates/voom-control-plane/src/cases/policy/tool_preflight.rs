@@ -27,7 +27,7 @@ pub(crate) struct PolicyToolTarget {
     pub(crate) file_version_id: FileVersionId,
 }
 
-struct UnavailableTool {
+pub(super) struct UnavailableTool {
     subject: String,
     reason: String,
     guidance: &'static str,
@@ -42,7 +42,7 @@ enum EligibilityFinding {
 }
 
 /// Where one stored target's storage lives, or why it cannot dispatch.
-enum TargetOwner {
+pub(super) enum TargetOwner {
     Owned(NodeId),
     Unavailable(UnavailableTool),
 }
@@ -149,7 +149,7 @@ impl ControlPlane {
     /// A target that can never dispatch — no live rooted location, or a root
     /// nobody owns — is an unavailable observation rather than a host guess
     /// (ADR 0076 §1). Database failures propagate and abort observation.
-    async fn resolve_target_owners(
+    pub(super) async fn resolve_target_owners(
         &self,
         targets: &[PolicyToolTarget],
     ) -> Result<Vec<TargetOwner>, VoomError> {
@@ -438,6 +438,7 @@ fn backend_availability(
                     .iter()
                     .any(|encoder| encoder == "hevc_nvenc") =>
             {
+                availability.available.insert(VideoEncoderBackend::Nvidia);
                 availability.missing_nvidia.retain(|required| {
                     !required.met_by(&device.decoders, &device.encode_pixel_formats)
                 });
@@ -492,6 +493,16 @@ fn missing_backend_workers(
         missing.push(format!(
             "software transcode profiles require an unbound ffmpeg worker; {}",
             guidance("an unbound ffmpeg worker")
+        ));
+    }
+    if requirements.gpu_first
+        && ![VideoEncoderBackend::Software, VideoEncoderBackend::Nvidia]
+            .iter()
+            .any(|backend| availability.available.contains(backend))
+    {
+        missing.push(format!(
+            "a goal requires an unbound or NVIDIA-bound ffmpeg worker; {}",
+            guidance("one of them")
         ));
     }
     for required in &availability.missing_nvidia {
@@ -593,6 +604,8 @@ impl DeviceRequirement {
 #[derive(Default)]
 struct VideoBackendRequirements {
     software: bool,
+    /// Software or NVIDIA, as each file needs (ADR 0177).
+    gpu_first: bool,
     nvidia: BTreeSet<DeviceRequirement>,
     vaapi: BTreeSet<DeviceRequirement>,
     videotoolbox: BackendRequirement,
@@ -605,10 +618,16 @@ struct VideoBackendRequirements {
 impl VideoBackendRequirements {
     fn any(&self) -> bool {
         self.software
+            || self.gpu_first
             || !self.nvidia.is_empty()
             || !self.vaapi.is_empty()
             || self.videotoolbox.required
     }
+}
+
+/// Whether a video step of the policy leaves the encoder open.
+pub(super) fn is_gpu_first(policy: &CompiledPolicy) -> Result<bool, VoomError> {
+    Ok(policy_video_backend_requirements(policy)?.gpu_first)
 }
 
 fn policy_video_backend_requirements(
@@ -654,6 +673,10 @@ fn record_transcode_video_requirement(
     operation: &CompiledTranscodeVideoOperation,
     requirements: &mut VideoBackendRequirements,
 ) -> Result<(), VoomError> {
+    if operation.is_gpu_first() {
+        requirements.gpu_first = true;
+        return Ok(());
+    }
     let (encoder, decode, pixel_format) = transcode_video_settings(operation)?;
     let descriptor = voom_core::encoder_descriptor(encoder).ok_or_else(|| {
         VoomError::PolicyExecution(format!(

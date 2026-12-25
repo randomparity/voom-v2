@@ -1,9 +1,9 @@
 //! Matching video work to the device a worker declares.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use voom_core::quality_target::QualityMetric;
-use voom_core::{OperationKind, TicketOperation, VideoEncoderBackend, VoomError};
+use voom_core::{NodeId, OperationKind, TicketOperation, VideoEncoderBackend, VoomError, WorkerId};
 use voom_store::repo::execution::workers::{
     Worker, WorkerOperationCandidate, WorkerOperationCapability, WorkerStatus,
 };
@@ -14,6 +14,8 @@ use voom_worker_protocol::{
     VideoToolboxVideoAcceleratorDescriptor, VideoToolboxVideoHardwareRequirement,
     vaapi_hardware_token,
 };
+
+use crate::ControlPlane;
 
 pub(crate) fn candidate_accelerator_descriptor(
     candidate: &WorkerOperationCandidate,
@@ -87,21 +89,107 @@ pub(crate) fn metric_proof(
     }
 }
 
-/// Whether one of these workers of a node can measure a metric, or may still report that it can.
-///
-/// The tools of a node can change between two starts of its agent, so only the last start whose
-/// workers reported their metrics counts. The metrics of a worker are known once it was ready.
-pub(crate) fn can_measure(workers: &[(&Worker, MetricProof)]) -> bool {
-    let last_report = workers
-        .iter()
-        .filter(|(_, proof)| *proof != MetricProof::Unknown)
-        .max_by_key(|(worker, _)| worker.id)
-        .map(|(worker, _)| &worker.node_incarnation_id);
-    workers.iter().any(|(worker, proof)| match proof {
-        MetricProof::Proven => last_report == Some(&worker.node_incarnation_id),
-        MetricProof::Missing => false,
-        MetricProof::Unknown => worker.status != WorkerStatus::Retired,
-    })
+/// The workers a node has ever declared for video, with what each one stated and proved.
+pub(crate) struct NodeVideoWorkers {
+    workers: HashMap<WorkerId, Worker>,
+    capabilities: Vec<WorkerOperationCapability>,
+}
+
+impl ControlPlane {
+    pub(crate) async fn node_video_workers(
+        &self,
+        node: NodeId,
+    ) -> Result<NodeVideoWorkers, VoomError> {
+        let workers = self
+            .workers()
+            .list_by_node(node)
+            .await?
+            .into_iter()
+            .map(|worker| (worker.id, worker))
+            .collect::<HashMap<_, _>>();
+        let mut capabilities = self
+            .workers()
+            .operation_capability_history(&TicketOperation::from(OperationKind::TranscodeVideo))
+            .await?;
+        capabilities.retain(|capability| workers.contains_key(&capability.worker_id));
+        Ok(NodeVideoWorkers {
+            workers,
+            capabilities,
+        })
+    }
+}
+
+impl NodeVideoWorkers {
+    /// The workers whose device suits the requirement, with what they stated.
+    fn suitable(
+        &self,
+        requirement: &VideoHardwareRequirement,
+    ) -> Vec<(&Worker, &WorkerOperationCapability)> {
+        self.capabilities
+            .iter()
+            .filter_map(|capability| {
+                let worker = self.workers.get(&capability.worker_id)?;
+                let candidate = WorkerOperationCandidate {
+                    worker_id: capability.worker_id,
+                    active_leases: 0,
+                    max_parallel: 0,
+                    hardware: capability.hardware.clone(),
+                    capability_extra: vec![capability.extra.clone()],
+                };
+                let suits = compatible_assignment(&candidate, Some(requirement), &HashSet::new())
+                    != CandidateCompatibility::Incompatible;
+                suits.then_some((worker, capability))
+            })
+            .collect()
+    }
+
+    /// What none of these workers can do, or `None` when one could run the transcode.
+    pub(crate) fn lack(
+        &self,
+        requirement: &VideoHardwareRequirement,
+        metric: Option<QualityMetric>,
+    ) -> Option<String> {
+        if self.suitable(requirement).is_empty() {
+            return Some("run this transcode".to_owned());
+        }
+        let metric = metric?;
+        (!self.have_proven(requirement, metric)).then(|| {
+            format!(
+                "run this transcode and measure its quality target with {}",
+                metric.as_str()
+            )
+        })
+    }
+
+    /// Whether a worker suits the requirement and can measure the metric, or may still report that
+    /// it can.
+    ///
+    /// The devices and tools of a node can change between two starts of its agent, so only the last
+    /// start whose workers reported their metrics counts. The metrics of a worker are known once it
+    /// was ready.
+    pub(crate) fn have_proven(
+        &self,
+        requirement: &VideoHardwareRequirement,
+        metric: QualityMetric,
+    ) -> bool {
+        let proof = |capability: &WorkerOperationCapability| {
+            metric_proof(std::slice::from_ref(&capability.extra), metric)
+        };
+        let last_start = self
+            .capabilities
+            .iter()
+            .filter(|capability| proof(capability) != MetricProof::Unknown)
+            .max_by_key(|capability| capability.worker_id)
+            .and_then(|capability| self.workers.get(&capability.worker_id))
+            .map(|worker| &worker.node_incarnation_id);
+        self.suitable(requirement)
+            .into_iter()
+            .any(|(worker, capability)| match proof(capability) {
+                MetricProof::Proven => last_start == Some(&worker.node_incarnation_id),
+                MetricProof::Unknown => worker.status != WorkerStatus::Retired,
+                MetricProof::Missing => false,
+            })
+    }
 }
 
 /// Every stored descriptor is `backend`-tagged: migration 0031 backfilled `nvidia`

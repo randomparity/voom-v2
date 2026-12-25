@@ -25,6 +25,15 @@ pub(crate) struct StoredPlanningInput {
     pub(crate) files: Vec<ResolvedFileInput>,
 }
 
+impl StoredPlanningInput {
+    pub(crate) fn active_versions(&self) -> Vec<FileVersionId> {
+        self.files
+            .iter()
+            .map(|file| file.active_version.id)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SelectedFileInput {
     index: usize,
@@ -251,6 +260,9 @@ impl ControlPlane {
             })?;
         let input = self.resolve_stored_planning_input(&policy, input).await?;
         let kept_originals = self.kept_originals_of_input(&input).await?;
+        let nvenc = self
+            .proven_nvenc_for_planning(&policy, &input.active_versions())
+            .await?;
         plan_compiled_policy_with_input(
             policy,
             input.draft,
@@ -259,6 +271,7 @@ impl ControlPlane {
                 policy_version_id: Some(version.id),
                 policy_input_set_id: Some(input_set_id),
                 kept_originals,
+                nvenc,
                 ..voom_plan::PlanningContext::default()
             },
         )

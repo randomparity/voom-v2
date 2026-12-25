@@ -409,16 +409,18 @@ fn request(policy: CompiledPolicy, snapshot: MediaSnapshotInput) -> PlanningRequ
     }
 }
 
+fn default_hevc_operation() -> voom_policy::compiled::CompiledTranscodeVideoOperation {
+    voom_policy::compiled::CompiledTranscodeVideoOperation {
+        target_codec: "hevc".to_owned(),
+        container: "mkv".to_owned(),
+        profile: voom_policy::VideoProfileRef::Named("default-hevc".to_owned()),
+        resolved_profile: Some(voom_core::TranscodeVideoProfile::default_hevc()),
+    }
+}
+
 fn request_with_transcode(snapshot: MediaSnapshotInput) -> PlanningRequest {
     PlanningRequest {
-        policy: policy(CompiledOperation::TranscodeVideo(
-            voom_policy::compiled::CompiledTranscodeVideoOperation {
-                target_codec: "hevc".to_owned(),
-                container: "mkv".to_owned(),
-                profile: voom_policy::VideoProfileRef::Named("default-hevc".to_owned()),
-                resolved_profile: Some(voom_core::TranscodeVideoProfile::default_hevc()),
-            },
-        )),
+        policy: policy(CompiledOperation::TranscodeVideo(default_hevc_operation())),
         input: input_with_snapshot(snapshot),
         context: PlanningContext::default(),
     }
@@ -5032,7 +5034,7 @@ fn a_keyframe_distance_needs_the_frame_rate_of_the_file() {
 fn kept_with(profile: &voom_core::TranscodeVideoProfile, version: u64) -> crate::KeptOriginalVideo {
     crate::KeptOriginalVideo {
         file_version_id: voom_core::FileVersionId(version),
-        settings: crate::kept_video_settings(profile, "mkv").unwrap(),
+        settings: crate::kept_video_settings(profile, &default_hevc_operation()).unwrap(),
         reason: "original kept on 2026-01-02: too big".to_owned(),
     }
 }
@@ -5087,4 +5089,203 @@ fn a_blocked_video_stays_blocked_when_it_was_kept_before() {
     let plan = generate_plan(request).unwrap();
 
     assert_eq!(node_status(&plan), NodeStatus::Blocked);
+}
+
+/// `goal: balanced` as the control plane hands it to the planner.
+fn request_with_goal(source: MediaSnapshotInput, settings: &str) -> PlanningRequest {
+    let mut policy = voom_policy::compile_policy(&format!(
+        "policy \"p\" {{ phase a {{ transcode video to hevc {{ goal: balanced {settings} }} }} }}"
+    ))
+    .unwrap()
+    .policy;
+    let CompiledOperation::TranscodeVideo(step) = &mut policy.phases[0].operations[0] else {
+        unreachable!("the policy has a video step")
+    };
+    let mut resolved = voom_core::TranscodeVideoProfile::default_hevc();
+    resolved.crf = None;
+    resolved.preset = Some("medium".to_owned());
+    resolved.max_size_percent = Some(80);
+    resolved.quality_target = Some(voom_core::QualityTarget {
+        metric: voom_core::QualityMetric::Vmaf,
+        average: 94,
+        worst_scenes: Some(88),
+        on_conflict: voom_core::OnConflict::KeepOriginal,
+    });
+    if !step.is_gpu_first() {
+        resolved.encoder = "hevc_nvenc".to_owned();
+        resolved.preset = Some("p5".to_owned());
+    }
+    step.resolved_profile = Some(resolved);
+    request(policy, source)
+}
+
+#[test]
+fn a_goal_uses_the_gpu_that_has_proven_the_job() {
+    let id = voom_core::FileVersionId(7);
+    let gpu = |version: u64, metric, ten_bit| crate::ProvenNvenc {
+        file_version_id: voom_core::FileVersionId(version),
+        metric,
+        ten_bit,
+    };
+    let vmaf = voom_core::QualityMetric::Vmaf;
+    let xpsnr = voom_core::QualityMetric::Xpsnr;
+    for (name, pixel_format, proven, encoder) in [
+        ("no GPU", "yuv420p", vec![], "libx265"),
+        ("8-bit", "yuv420p", vec![gpu(7, vmaf, false)], "hevc_nvenc"),
+        (
+            "10-bit",
+            "yuv420p10le",
+            vec![gpu(7, vmaf, true)],
+            "hevc_nvenc",
+        ),
+        (
+            "10-bit not proven",
+            "yuv420p10le",
+            vec![gpu(7, vmaf, false)],
+            "libx265",
+        ),
+        (
+            "8-bit not proven",
+            "yuv420p",
+            vec![gpu(7, vmaf, true)],
+            "libx265",
+        ),
+        (
+            "cannot measure the score",
+            "yuv420p",
+            vec![gpu(7, xpsnr, false)],
+            "libx265",
+        ),
+        (
+            "GPU of another file's node",
+            "yuv420p",
+            vec![gpu(8, vmaf, false)],
+            "libx265",
+        ),
+    ] {
+        let mut source = h264_source(pixel_format, Some("none"));
+        source.target = TargetRef::FileVersion { id };
+        let mut request = request_with_goal(source, "");
+        request.context.nvenc = proven;
+        let plan = generate_plan(request).unwrap();
+
+        assert_eq!(node_status(&plan), NodeStatus::Planned, "{name}");
+        let node = &plan.nodes[0];
+        let profile = &node.operation_payload["resolved_profile"];
+        assert_eq!(profile["encoder"], encoder, "{name}");
+        let preset = if encoder == "libx265" { "medium" } else { "p5" };
+        assert_eq!(profile["preset"], preset, "{name}");
+        assert_eq!(profile["pixel_format"], pixel_format, "{name}");
+        assert_eq!(profile["quality_target"]["average"], 94, "{name}");
+        assert!(node.status_reason.contains(encoder), "{name}");
+    }
+}
+
+#[test]
+fn a_goal_uses_the_gpu_only_for_picture_sizes_it_can_encode() {
+    let id = voom_core::FileVersionId(7);
+    for (size, cap, encoder) in [
+        ((130, 34), None, "hevc_nvenc"),
+        ((128, 96), None, "libx265"),
+        ((160, 32), None, "libx265"),
+        ((8192, 4320), None, "hevc_nvenc"),
+        ((8194, 4320), None, "libx265"),
+        ((4320, 8194), None, "libx265"),
+        ((8320, 4320), Some((3840, 2160)), "hevc_nvenc"),
+        ((3840, 100), Some((1920, 1080)), "hevc_nvenc"),
+        ((3840, 67), Some((1920, 1080)), "hevc_nvenc"),
+        ((3840, 66), Some((1920, 1080)), "libx265"),
+        ((140, 1080), Some((1920, 540)), "libx265"),
+    ] {
+        let mut source = h264_source("yuv420p", Some("none"));
+        source.target = TargetRef::FileVersion { id };
+        (source.width, source.height) = (Some(size.0), Some(size.1));
+        let mut request = request_with_goal(source, "");
+        request.context.nvenc = vec![crate::ProvenNvenc {
+            file_version_id: id,
+            metric: voom_core::QualityMetric::Vmaf,
+            ten_bit: false,
+        }];
+        let CompiledOperation::TranscodeVideo(step) = &mut request.policy.phases[0].operations[0]
+        else {
+            unreachable!("the policy has a video step")
+        };
+        let resolved = step.resolved_profile.as_mut().unwrap();
+        (resolved.max_width, resolved.max_height) = cap.unzip();
+        let plan = generate_plan(request).unwrap();
+
+        let node = &plan.nodes[0];
+        assert_eq!(
+            node.operation_payload["resolved_profile"]["encoder"], encoder,
+            "{size:?} {cap:?}"
+        );
+        assert_eq!(
+            node.status_reason.contains("picture size"),
+            encoder == "libx265",
+            "{size:?} {cap:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stated_encoder_is_kept_whatever_the_node_has_proven() {
+    let mut source = h264_source("yuv420p", Some("none"));
+    source.target = TargetRef::FileVersion {
+        id: voom_core::FileVersionId(7),
+    };
+    let plan = generate_plan(request_with_goal(source, "encoder: hevc_nvenc")).unwrap();
+
+    let node = &plan.nodes[0];
+    assert_eq!(
+        node.operation_payload["resolved_profile"]["encoder"],
+        "hevc_nvenc"
+    );
+    assert_eq!(
+        node.status_reason,
+        "video will be transcoded to hevc in mkv"
+    );
+}
+
+/// A GPU that is added or removed later does not bring back a file that the goal already kept.
+#[test]
+fn an_original_kept_for_a_goal_stays_kept_with_and_without_a_gpu() {
+    let id = voom_core::FileVersionId(7);
+    let mut source = h264_source("yuv420p", Some("none"));
+    source.target = TargetRef::FileVersion { id };
+    let kept_for = |request: &PlanningRequest| {
+        let CompiledOperation::TranscodeVideo(step) = &request.policy.phases[0].operations[0]
+        else {
+            unreachable!("the policy has a video step")
+        };
+        crate::KeptOriginalVideo {
+            file_version_id: id,
+            settings: crate::kept_video_settings(step.resolved_profile.as_ref().unwrap(), step)
+                .unwrap(),
+            reason: "original kept on 2026-01-02: too big".to_owned(),
+        }
+    };
+    let goal = request_with_goal(source.clone(), "");
+    let mut stated = goal.clone();
+    let CompiledOperation::TranscodeVideo(step) = &mut stated.policy.phases[0].operations[0] else {
+        unreachable!("the policy has a video step")
+    };
+    step.profile = voom_policy::VideoProfileRef::Named("default-hevc".to_owned());
+    for (kept, expected) in [
+        (kept_for(&goal), NodeStatus::NoOp),
+        (kept_for(&stated), NodeStatus::Planned),
+    ] {
+        for has_gpu in [false, true] {
+            let mut request = goal.clone();
+            request.context.kept_originals = vec![kept.clone()];
+            if has_gpu {
+                request.context.nvenc = vec![crate::ProvenNvenc {
+                    file_version_id: id,
+                    metric: voom_core::QualityMetric::Vmaf,
+                    ten_bit: false,
+                }];
+            }
+            let plan = generate_plan(request).unwrap();
+            assert_eq!(node_status(&plan), expected, "GPU: {has_gpu}");
+        }
+    }
 }
