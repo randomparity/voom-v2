@@ -27,9 +27,10 @@ with a changing frame rate and with tracks that begin late.
    earlier or later, more missing pictures than are shown in 0.5 seconds, no audio although the
    original has some, and an audio track that is like no audio track of the original. Like means:
    its end is within 0.5 seconds, and it starts no more than 0.5 seconds later and has no more than
-   0.5 seconds more of pauses. A packet can be a part of a picture, so if pictures seem to be missing,
-   the video of the original is decoded too and its pictures are counted. An error there is a problem of
-   the original.
+   0.5 seconds more of pauses. A packet can be a part of a picture, and packets do not show every
+   pause. So if pictures seem to be missing, or an audio track of the converted file has more than 0.5
+   seconds of pauses, the original is decoded too and its pictures and pauses are measured. An error
+   there is a problem of the original.
 4. The result is the list of problems and the numbers behind it. No problems means passed. A file or
    tool that could not be used is a failure of the check and not a problem found.
 5. `voom original check <path>` requests a check of either file and waits for it. It is a ticket

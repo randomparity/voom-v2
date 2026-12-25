@@ -38,9 +38,10 @@ pub(crate) async fn original_content(
     Ok(original)
 }
 
-/// Decodes the original too, when the finished file seems to lack pictures. A packet can be a part
-/// of a picture, such as one of its two fields, so packets alone do not prove it.
-pub(crate) async fn count_pictures(
+/// Decodes the original too, when the finished file seems to lack pictures or has pauses in its
+/// sound. A packet can be a part of a picture, such as one of its two fields, and packets do not
+/// show every pause, so packets alone do not prove a loss.
+pub(crate) async fn decode_original(
     config: &FfmpegConfig,
     path: &Path,
     original: &mut FileContent,
@@ -48,10 +49,15 @@ pub(crate) async fn count_pictures(
     let decoded = read_to_end(config, path, Reading::Decode).await?;
     original.errors = decoded.errors;
     original.first_error = decoded.first_error;
-    let is_video = |stream: &StreamContent| stream.kind == StreamKind::Video;
-    let videos = original.streams.iter_mut().filter(|s| is_video(s));
-    for (video, decoded) in videos.zip(decoded.streams.iter().filter(|s| is_video(s))) {
-        video.frames = decoded.frames;
+    for kind in [StreamKind::Video, StreamKind::Audio] {
+        let stored = original.streams.iter_mut().filter(|s| s.kind == kind);
+        let decoded = decoded.streams.iter().filter(|s| s.kind == kind);
+        for (stored, decoded) in stored.zip(decoded) {
+            if kind == StreamKind::Video {
+                stored.frames = decoded.frames;
+            }
+            stored.pauses_ms = decoded.pauses_ms;
+        }
     }
     Ok(())
 }
@@ -192,9 +198,9 @@ struct Track {
     frames: u64,
     start: Option<i64>,
     end: Option<i64>,
-    /// The time of the line before, and its duration without a pause.
-    last: Option<(i64, i64)>,
-    /// The pauses of an audio track.
+    /// The time of the line before.
+    last: Option<i64>,
+    /// The pauses of a decoded audio track.
     pauses_ms: i64,
 }
 
@@ -241,28 +247,20 @@ impl Listing {
             return;
         };
         let duration = duration.unwrap_or(0);
-        let last = track.last.replace((time, duration));
+        let last = track.last.replace(time);
         let end = time.saturating_add(duration);
         match (track.kind, last) {
             // Of two pictures for the same time, one is shown.
-            (Some(StreamKind::Video), Some((last, _)))
+            (Some(StreamKind::Video), Some(last))
                 if self.reading == Reading::Decode && last == time =>
             {
                 return;
             }
-            (Some(StreamKind::Audio), Some((_, usual))) => {
+            // Packets do not show pauses reliably: MP4 stores one as a longer packet before it.
+            (Some(StreamKind::Audio), Some(_)) if self.reading == Reading::Decode => {
                 let gap = time.saturating_sub(track.end.unwrap_or(time));
-                // MP4 stores a pause as a longer packet before it.
-                let longer = match self.reading {
-                    Reading::Packets => duration.saturating_sub(usual),
-                    Reading::Decode => 0,
-                };
-                let pause = |time| track.milliseconds(time).filter(|time| *time > PAUSE_MS);
-                let (gap, longer) = (pause(gap), pause(longer));
-                track.pauses_ms += gap.unwrap_or(0) + longer.unwrap_or(0);
-                if longer.is_some() {
-                    track.last = Some((time, usual));
-                }
+                let gap = track.milliseconds(gap).filter(|gap| *gap > PAUSE_MS);
+                track.pauses_ms += gap.unwrap_or(0);
             }
             _ => {}
         }
@@ -396,12 +394,14 @@ fn missing_pictures(new: &StreamContent, old: &StreamContent) -> Option<u64> {
     (missing > frames_in_tolerance(old)).then_some(missing)
 }
 
-pub(crate) fn seems_to_lack_pictures(finished: &FileContent, original: &FileContent) -> bool {
+/// Whether the packets of the original are not enough to compare the finished file with it.
+pub(crate) fn needs_decoded_original(finished: &FileContent, original: &FileContent) -> bool {
     let videos = |content| of_kind(content, StreamKind::Video, 0);
     let (new, old) = (videos(finished), videos(original));
     new.iter()
         .zip(&old)
         .any(|(new, old)| missing_pictures(new, old).is_some())
+        || finished.streams.iter().any(|s| s.pauses_ms > TOLERANCE_MS)
 }
 
 fn audio_problems(

@@ -10,8 +10,8 @@ use super::stream::{decode_payload, stream_operation};
 use super::{StreamingOperation, TranscodeVideoError};
 use crate::ffmpeg::FfmpegConfig;
 use crate::ffmpeg::content::{
-    count_pictures, finished_content, finished_problems, original_content, original_problems,
-    seems_to_lack_pictures,
+    decode_original, finished_content, finished_problems, needs_decoded_original, original_content,
+    original_problems,
 };
 use crate::observe::observe_file_facts;
 
@@ -73,8 +73,8 @@ pub async fn handle_check_finished_file(
     result.problems = original_problems(&original);
     if result.problems.is_empty() {
         let finished = finished_content(config, Path::new(&request.finished_path)).await?;
-        if seems_to_lack_pictures(&finished, &original) {
-            count_pictures(config, path, &mut original).await?;
+        if needs_decoded_original(&finished, &original) {
+            decode_original(config, path, &mut original).await?;
             result.problems = original_problems(&original);
         }
         let problems = finished_problems(&finished, &original);

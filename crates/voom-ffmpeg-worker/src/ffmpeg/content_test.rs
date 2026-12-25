@@ -86,15 +86,15 @@ fn a_packet_that_an_edit_list_hides_does_not_count() {
 }
 
 #[test]
-fn a_pause_in_an_audio_track_is_measured() {
-    let streams = listing(
-        "#tb 0: 1/1000\n#media_type 0: audio\n\
+fn a_pause_in_a_decoded_audio_track_is_measured() {
+    let lines = "#tb 0: 1/1000\n#media_type 0: audio\n\
          0, 0, 0, 100, 100, 0x12345678\n0, 150, 150, 100, 100, 0x12345678\n\
-         0, 1250, 1250, 100, 100, 0x12345678\n",
-    );
+         0, 1250, 1250, 100, 100, 0x12345678\n";
 
     // 50 ms are not counted.
-    assert_eq!(streams[0].pauses_ms, 1000);
+    assert_eq!(listing_of(Reading::Decode, lines)[0].pauses_ms, 1000);
+    // Packets do not show every pause, so none is measured.
+    assert_eq!(listing_of(Reading::Packets, lines)[0].pauses_ms, 0);
 }
 
 #[test]
@@ -341,19 +341,4 @@ fn of_two_decoded_pictures_for_the_same_time_one_counts() {
 
     assert_eq!(listing_of(Reading::Decode, lines)[0].frames, 2);
     assert_eq!(listing_of(Reading::Packets, lines)[0].frames, 3);
-}
-
-#[test]
-fn a_pause_that_is_stored_as_a_longer_packet_is_measured() {
-    let lines = "#tb 0: 1/1000\n#media_type 0: audio\n\
-         0, 0, 0, 100, 100, 0x12345678\n0, 100, 100, 1100, 100, 0x12345678\n\
-         0, 1200, 1200, 100, 100, 0x12345678\n0, 1300, 1300, 150, 100, 0x12345678\n";
-
-    assert_eq!(listing_of(Reading::Packets, lines)[0].pauses_ms, 1000);
-    let two = "#tb 0: 1/1000\n#media_type 0: audio\n\
-         0, 0, 0, 100, 100, 0x12345678\n0, 100, 100, 1100, 100, 0x12345678\n\
-         0, 1200, 1200, 900, 100, 0x12345678\n0, 2100, 2100, 100, 100, 0x12345678\n";
-    assert_eq!(listing_of(Reading::Packets, two)[0].pauses_ms, 1800);
-    // Decoded sound lasts as long as it says.
-    assert_eq!(listing_of(Reading::Decode, lines)[0].pauses_ms, 0);
 }
