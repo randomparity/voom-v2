@@ -22,7 +22,7 @@ pub(crate) const DESTINATION_KEY: &str = "destination_storage_root_id";
 
 /// The storage a ticket was rendered against.
 ///
-/// Two variants rather than one struct with an optional location: a single struct
+/// Variants rather than one struct with an optional location: a single struct
 /// with both fields required cannot express a root-addressed ticket without a
 /// fabricated `file_location_id`, and a fabricated ID is a live reference to
 /// somebody else's location.
@@ -35,6 +35,11 @@ pub(crate) enum TicketStorageSource {
         storage_root_id: StorageRootId,
         file_location_id: FileLocationId,
     },
+    /// The two files that `check_finished_file` compares.
+    Pair {
+        finished: (StorageRootId, FileLocationId),
+        original: (StorageRootId, FileLocationId),
+    },
 }
 
 impl TicketStorageSource {
@@ -44,6 +49,7 @@ impl TicketStorageSource {
             | Self::Location {
                 storage_root_id, ..
             } => storage_root_id,
+            Self::Pair { finished, .. } => finished.0,
         }
     }
 }
@@ -67,6 +73,7 @@ pub(crate) const fn destination_role(operation: OperationKind) -> Option<Destina
         | OperationKind::ProbeFile
         | OperationKind::HashFile
         | OperationKind::VerifyArtifact
+        | OperationKind::CheckFinishedFile
         | OperationKind::DeleteArtifact
         | OperationKind::IdentifyMedia
         | OperationKind::ScoreQuality
@@ -103,8 +110,8 @@ pub(crate) fn declare(
 
 /// The canonical declaration for an operation rendered against a source.
 ///
-/// Total over `OperationKind` × source variant: no operation rejects a variant.
-/// The three non-byte-touching operations yield `Ok(None)`; a byte-touching one
+/// Total over `OperationKind` × source variant, except that `check_finished_file` and
+/// [`TicketStorageSource::Pair`] go only with each other. The three non-byte-touching operations yield `Ok(None)`; a byte-touching one
 /// reached with no source at all is a configuration error, because a ticket that
 /// opens bytes without saying which is exactly what this change forbids.
 ///
@@ -153,11 +160,21 @@ fn entries_for(
 ) -> Option<Vec<ArtifactAccessEntry>> {
     use ArtifactAccessRight::{Delete, Read, Write};
 
+    if let TicketStorageSource::Pair { finished, original } = source {
+        if operation != OperationKind::CheckFinishedFile {
+            return None;
+        }
+        let read = |(root, location)| entry(location_target(root, location), &[Read]);
+        let mut entries = vec![read(finished), read(original)];
+        entries.sort();
+        return Some(entries);
+    }
     let root = source.storage_root_id();
     // A scan enumerates a root by definition, so it projects a location source to
     // that location's root — the location is not what the scan addresses.
     let location = match (operation, source) {
-        (OperationKind::ScanLibrary, _) | (_, TicketStorageSource::Root { .. }) => None,
+        (OperationKind::ScanLibrary, _)
+        | (_, TicketStorageSource::Root { .. } | TicketStorageSource::Pair { .. }) => None,
         (
             _,
             TicketStorageSource::Location {
@@ -203,7 +220,8 @@ fn entries_for(
             })
         }
         OperationKind::DeleteArtifact => Some(vec![entry(target(root, location), &[Read, Delete])]),
-        OperationKind::IdentifyMedia
+        OperationKind::CheckFinishedFile
+        | OperationKind::IdentifyMedia
         | OperationKind::ScoreQuality
         | OperationKind::SyncExternalSystem => None,
     }

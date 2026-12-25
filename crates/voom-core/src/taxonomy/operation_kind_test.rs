@@ -5,7 +5,7 @@ fn all_contains_every_operation_kind_once() {
     use std::collections::HashSet;
 
     let all = OperationKind::ALL;
-    assert_eq!(all.len(), 15);
+    assert_eq!(all.len(), 16);
     let unique = all.iter().copied().collect::<HashSet<_>>();
     assert_eq!(unique.len(), all.len());
     assert!(unique.contains(&OperationKind::ScanLibrary));
@@ -21,6 +21,7 @@ fn all_contains_every_operation_kind_once() {
     assert!(unique.contains(&OperationKind::EditTracks));
     assert!(unique.contains(&OperationKind::ExtractAudio));
     assert!(unique.contains(&OperationKind::VerifyArtifact));
+    assert!(unique.contains(&OperationKind::CheckFinishedFile));
     assert!(unique.contains(&OperationKind::CommitArtifact));
     assert!(unique.contains(&OperationKind::DeleteArtifact));
 }
@@ -50,6 +51,7 @@ fn every_variant_round_trips_snake_case() {
         (OperationKind::EditTracks, "edit_tracks"),
         (OperationKind::ExtractAudio, "extract_audio"),
         (OperationKind::VerifyArtifact, "verify_artifact"),
+        (OperationKind::CheckFinishedFile, "check_finished_file"),
         (OperationKind::CommitArtifact, "commit_artifact"),
         (OperationKind::DeleteArtifact, "delete_artifact"),
     ];
@@ -109,7 +111,7 @@ fn byte_touching_classification_is_the_documented_split() {
             .iter()
             .filter(|operation| operation.is_byte_touching())
             .count(),
-        12
+        13
     );
 }
 
@@ -123,7 +125,7 @@ fn scan_library_is_byte_touching_and_identify_media_is_not() {
 
 #[test]
 fn node_local_media_dispatch_classification_is_the_envelope_family() {
-    // ADR 0075: exactly the seven byte-touching operations whose payloads
+    // ADR 0075: exactly the eight byte-touching operations whose payloads
     // carry a `media_dispatch` envelope and whose leases a node agent
     // executes. ScanLibrary keeps its scan-session pump; hash/edit/commit/
     // delete stay control-plane or non-media operations.
@@ -135,6 +137,7 @@ fn node_local_media_dispatch_classification_is_the_envelope_family() {
         OperationKind::Remux,
         OperationKind::BackUpFile,
         OperationKind::VerifyArtifact,
+        OperationKind::CheckFinishedFile,
     ];
     for operation in OperationKind::ALL {
         let expected = envelope_operations.contains(operation);
@@ -152,7 +155,7 @@ fn node_local_media_dispatch_classification_is_the_envelope_family() {
             );
         }
     }
-    assert_eq!(envelope_operations.len(), 7);
+    assert_eq!(envelope_operations.len(), 8);
 }
 
 #[test]

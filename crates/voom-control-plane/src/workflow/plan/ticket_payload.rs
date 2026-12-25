@@ -9,6 +9,7 @@ use crate::workflow::execution::timing::EffectiveTiming;
 use crate::workflow::plan::access_declaration::{
     DESTINATION_KEY, TicketStorageSource, declaration_for, declare, destination_role,
 };
+use crate::workflow::plan::binding::insert_storage_source;
 use crate::workflow::plan::envelope::parent_envelope_output;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,10 +82,17 @@ impl WorkflowTicketPayload {
                         .unwrap_or(root),
                 )
             });
-            let source = TicketStorageSource::Location {
+            let mut source = TicketStorageSource::Location {
                 storage_root_id: StorageRootId(root),
                 file_location_id: FileLocationId(location),
             };
+            if operation == OperationKind::CheckFinishedFile {
+                source = TicketStorageSource::Pair {
+                    finished: (StorageRootId(root), FileLocationId(location)),
+                    original: (StorageRootId(root), FileLocationId(location + 1)),
+                };
+                insert_storage_source(object, &source);
+            }
             declared_artifact_access =
                 declare(operation, Some(&source), destination, &mut rendered_payload)
                     .ok()
@@ -205,35 +213,7 @@ impl WorkflowTicketPayload {
             )));
         };
 
-        let root = self
-            .rendered_source_id("source_storage_root_id")
-            .filter(|id| *id != 0)
-            .ok_or_else(|| {
-                WorkflowTicketPayloadError::new(format!(
-                    "byte-touching payload for {operation} requires a non-zero \
-                     rendered_payload.source_storage_root_id"
-                ))
-            })?;
-        // Absent means the ticket addresses its root. Present-but-unreadable is
-        // rejected rather than read as absent: a string, float, or negative id would
-        // otherwise fall through to the whole-root shape, which is a legitimate
-        // declaration for the operation and so passes every remaining rule.
-        let source = match self.rendered_payload.get("source_location_id") {
-            None => TicketStorageSource::Root {
-                storage_root_id: StorageRootId(root),
-            },
-            Some(raw) => {
-                let location = raw.as_u64().filter(|id| *id != 0).ok_or_else(|| {
-                    WorkflowTicketPayloadError::new(
-                        "rendered_payload.source_location_id must be a non-zero integer",
-                    )
-                })?;
-                TicketStorageSource::Location {
-                    storage_root_id: StorageRootId(root),
-                    file_location_id: FileLocationId(location),
-                }
-            }
-        };
+        let source = self.rendered_source()?;
 
         // The envelope is what the agent actually writes into; a key that
         // disagrees with it would make the declaration name the wrong root while
@@ -280,8 +260,64 @@ impl WorkflowTicketPayload {
             .transpose()
     }
 
-    fn rendered_source_id(&self, field: &str) -> Option<u64> {
-        self.rendered_payload.get(field)?.as_u64()
+    /// The source the payload itself names.
+    fn rendered_source(&self) -> Result<TicketStorageSource, WorkflowTicketPayloadError> {
+        let storage_root_id = self.rendered_root("source_storage_root_id")?;
+        let location = self.rendered_location("source_location_id")?;
+        if self.operation == OperationKind::CheckFinishedFile {
+            let original_root = self.rendered_root("original_storage_root_id")?;
+            let original = self.rendered_location("original_location_id")?;
+            let (Some(location), Some(original)) = (location, original) else {
+                return Err(WorkflowTicketPayloadError::new(
+                    "check_finished_file requires rendered_payload.source_location_id and \
+                     original_location_id",
+                ));
+            };
+            return Ok(TicketStorageSource::Pair {
+                finished: (storage_root_id, location),
+                original: (original_root, original),
+            });
+        }
+        // Absent means the ticket addresses its root.
+        Ok(match location {
+            None => TicketStorageSource::Root { storage_root_id },
+            Some(file_location_id) => TicketStorageSource::Location {
+                storage_root_id,
+                file_location_id,
+            },
+        })
+    }
+
+    fn rendered_root(&self, field: &str) -> Result<StorageRootId, WorkflowTicketPayloadError> {
+        self.rendered_payload
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0)
+            .map(StorageRootId)
+            .ok_or_else(|| {
+                WorkflowTicketPayloadError::new(format!(
+                    "byte-touching payload for {} requires a non-zero rendered_payload.{field}",
+                    self.operation.as_str()
+                ))
+            })
+    }
+
+    /// Present-but-unreadable is rejected rather than read as absent: a string, float, or
+    /// negative id would otherwise fall through to the whole-root shape, which is a legitimate
+    /// declaration for the operation and so passes every remaining rule.
+    fn rendered_location(
+        &self,
+        field: &str,
+    ) -> Result<Option<FileLocationId>, WorkflowTicketPayloadError> {
+        let Some(raw) = self.rendered_payload.get(field) else {
+            return Ok(None);
+        };
+        let location = raw.as_u64().filter(|id| *id != 0).ok_or_else(|| {
+            WorkflowTicketPayloadError::new(format!(
+                "rendered_payload.{field} must be a non-zero integer"
+            ))
+        })?;
+        Ok(Some(FileLocationId(location)))
     }
 }
 

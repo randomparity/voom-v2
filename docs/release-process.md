@@ -190,6 +190,7 @@ WHERE state NOT IN ('succeeded', 'failed', 'cancelled')
     'synthetic.workflow.operation.edit_tracks',
     'synthetic.workflow.operation.extract_audio',
     'synthetic.workflow.operation.verify_artifact',
+    'synthetic.workflow.operation.check_finished_file',
     'synthetic.workflow.operation.commit_artifact',
     'synthetic.workflow.operation.delete_artifact'
   )

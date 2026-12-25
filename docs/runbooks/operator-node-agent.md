@@ -105,7 +105,7 @@ max_sessions = 2
 
 The same tagged contract accepts `nvidia` and `video_toolbox` descriptors with
 their backend-specific identity and probe results. Workers declaring any FFmpeg operation
-(`transcode_video`, `transcode_audio`, or `extract_audio`) require both `ffmpeg_bin` and
+(`transcode_video`, `transcode_audio`, `extract_audio`, or `check_finished_file`) require both `ffmpeg_bin` and
 `ffprobe_bin`; a standalone `probe_file` worker requires only `ffprobe_bin`. An NVIDIA
 worker also requires `nvidia_smi_bin = "/usr/bin/nvidia-smi"`. The agent clears the child
 environment, does not supply `PATH`, and injects only the absolute dependency paths needed

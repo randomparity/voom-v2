@@ -141,11 +141,15 @@ pub mod workers {
 }
 
 pub mod file {
-    pub use crate::cases::media::explain::{
-        ExplainSubject, ExplainedAttempt, ExplainedCommand, ExplainedDecision, ExplainedFailure,
-        ExplainedPath, ExplainedPhase, ExplainedRun, ExplainedVersion, ExplainedWork,
-        FileExplanation, PlannedFile,
+    pub use crate::cases::media::check_original::{
+        CheckedFile, OriginalCheckRequested, OriginalCheckState,
     };
+    pub use crate::cases::media::explain::{
+        ExplainSubject, ExplainedAttempt, ExplainedCheck, ExplainedCommand, ExplainedDecision,
+        ExplainedFailure, ExplainedPath, ExplainedPhase, ExplainedRun, ExplainedVersion,
+        ExplainedWork, FileExplanation, PlannedFile,
+    };
+    pub use voom_worker_protocol::CheckFinishedFileResult;
 }
 
 pub mod external {

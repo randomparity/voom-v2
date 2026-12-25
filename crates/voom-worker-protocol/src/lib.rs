@@ -52,11 +52,14 @@ pub use operations::audio::{
     validate_extract_audio_result,
 };
 pub use operations::backup::{BackUpFileRequest, BackUpFileResult, BackUpFileStatus};
+pub use operations::check_finished_file::{
+    CheckFinishedFileRequest, CheckFinishedFileResult, FileContent, StreamContent, StreamKind,
+};
 pub use operations::dispatch::{
-    MediaBackUpFileDispatch, MediaDispatch, MediaExtractAudioDispatch, MediaExtractOutput,
-    MediaPlannedOutput, MediaProbeDispatch, MediaRemuxDispatch, MediaSourceRef,
-    MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, MediaVerifyArtifactDispatch,
-    decode_media_dispatch,
+    MediaBackUpFileDispatch, MediaCheckFinishedFileDispatch, MediaDispatch,
+    MediaExtractAudioDispatch, MediaExtractOutput, MediaPlannedOutput, MediaProbeDispatch,
+    MediaRemuxDispatch, MediaSourceRef, MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch,
+    MediaVerifyArtifactDispatch, decode_media_dispatch,
 };
 pub use operations::hash_file::{HashFileRequest, HashFileResult, HashedSidecar};
 pub use operations::probe_file::{

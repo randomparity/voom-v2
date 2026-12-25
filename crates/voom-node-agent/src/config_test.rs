@@ -329,7 +329,7 @@ fn config_requires_ffmpeg_and_ffprobe_paths_for_every_ffmpeg_operation() {
     let fixture = ConfigFixture::new("token");
     let ffmpeg = fixture.write_dependency("ffmpeg", true);
     let ffprobe = fixture.write_dependency("ffprobe", true);
-    for operation in ["transcode_audio", "extract_audio"] {
+    for operation in ["transcode_audio", "extract_audio", "check_finished_file"] {
         let document = fixture.document.replace(
             "operations = [\"hash_file\"]",
             &format!("operations = [\"{operation}\"]"),

@@ -285,7 +285,7 @@ fn provider_cases() -> Vec<ProviderCase> {
             bin_env: "CARGO_BIN_EXE_fake-health-checker",
             name: "fake-health-checker",
             primary: OperationKind::VerifyArtifact,
-            secondary: &[],
+            secondary: &[OperationKind::CheckFinishedFile],
             valid_payload: serde_json::json!({"path": "/library/movie.mkv", "scenario": "default"}),
             invalid_payload: serde_json::json!({"scenario": "missing_path"}),
             expected_field: "status",

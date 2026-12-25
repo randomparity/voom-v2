@@ -2,17 +2,17 @@ use super::*;
 use crate::ProtocolError;
 
 #[test]
-fn protocol_version_is_fourteen_for_quality_targets() {
-    assert_eq!(voom_core::PROTOCOL_VERSION, 14);
+fn protocol_version_is_fifteen_for_the_check_of_finished_files() {
+    assert_eq!(voom_core::PROTOCOL_VERSION, 15);
 }
 
 #[test]
-fn previous_worker_cannot_negotiate_without_quality_targets() {
+fn previous_worker_cannot_negotiate_without_the_check_of_finished_files() {
     assert!(matches!(
-        negotiate(13),
+        negotiate(14),
         Err(ProtocolError::UnsupportedProtocolVersion {
-            offered: 13,
-            expected: 14
+            offered: 14,
+            expected: 15
         })
     ));
 }

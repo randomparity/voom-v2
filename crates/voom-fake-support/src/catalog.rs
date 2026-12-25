@@ -33,6 +33,7 @@ const PROBER_SECONDARY: &[OperationKind] = &[OperationKind::HashFile];
 const TRANSCODER_SECONDARY: &[OperationKind] =
     &[OperationKind::TranscodeAudio, OperationKind::ExtractAudio];
 const BACKUP_SECONDARY: &[OperationKind] = &[OperationKind::DeleteArtifact];
+const HEALTH_SECONDARY: &[OperationKind] = &[OperationKind::CheckFinishedFile];
 
 const PROVIDERS: &[ProviderCatalogEntry] = &[
     ProviderCatalogEntry {
@@ -85,7 +86,7 @@ const PROVIDERS: &[ProviderCatalogEntry] = &[
             binary_name: "fake-health-checker",
             provider: "fake-health-checker",
             primary: OperationKind::VerifyArtifact,
-            secondary: &[],
+            secondary: HEALTH_SECONDARY,
         },
         kind: ProviderKind::HealthChecker,
     },

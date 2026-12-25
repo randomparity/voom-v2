@@ -29,15 +29,15 @@ use crate::runtime::{
 use voom_core::{FailureClass, OperationKind, ProviderRelativeLocator, VoomError};
 use voom_worker_protocol::conversion_tag::CONVERSION_TAG_KEY;
 use voom_worker_protocol::{
-    BackUpFileRequest, BackUpFileResult, ClientHandle, ConversionTag, ExpectedFileFacts,
-    ExtractAudioInput, ExtractAudioOutput, ExtractAudioOutputDescriptor, ExtractAudioRequest,
-    ExtractAudioResult, MediaDispatch, MediaExtractAudioDispatch, MediaPlannedOutput,
-    MediaSourceRef, MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, ObservedFileFacts,
-    OperationRequest, ProbeFileRequest, ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest,
-    RemuxResult, TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest,
-    TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoRequest,
-    TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult, WorkerCredentials,
-    decode_media_dispatch,
+    BackUpFileRequest, BackUpFileResult, CheckFinishedFileRequest, CheckFinishedFileResult,
+    ClientHandle, ConversionTag, ExpectedFileFacts, ExtractAudioInput, ExtractAudioOutput,
+    ExtractAudioOutputDescriptor, ExtractAudioRequest, ExtractAudioResult, MediaDispatch,
+    MediaExtractAudioDispatch, MediaPlannedOutput, MediaSourceRef, MediaTranscodeAudioDispatch,
+    MediaTranscodeVideoDispatch, ObservedFileFacts, OperationRequest, ProbeFileRequest,
+    ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult, TranscodeAudioInput,
+    TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult, TranscodeVideoInput,
+    TranscodeVideoOutput, TranscodeVideoRequest, TranscodeVideoResult, VerifyArtifactRequest,
+    VerifyArtifactResult, WorkerCredentials, decode_media_dispatch,
 };
 use voom_worker_protocol::{
     OwnerObservedEvidence as AgentObservedEvidence, OwnerObservedOutput as AgentObservedOutput,
@@ -64,6 +64,7 @@ pub(crate) fn is_media_dispatch_operation(operation: &str) -> bool {
                 | OperationKind::TranscodeAudio
                 | OperationKind::TranscodeVideo
                 | OperationKind::VerifyArtifact
+                | OperationKind::CheckFinishedFile
         )
     )
 }
@@ -88,6 +89,8 @@ struct ResolvedPlan {
     /// Canonical containment root for `verify_artifact` requests; the worker
     /// rejects any path whose parent escapes it.
     verify_staging_root: Option<String>,
+    /// What `check_finished_file` compares the source with.
+    original: Option<PathBuf>,
 }
 
 /// Worker-reported output facts the agent verifies byte-for-byte.
@@ -256,6 +259,7 @@ pub(crate) async fn remove_worker_outputs(
             .collect(),
         MediaDispatch::Probe(_)
         | MediaDispatch::VerifyArtifact(_)
+        | MediaDispatch::CheckFinishedFile(_)
         | MediaDispatch::BackUpFile(_) => return,
     };
     for output in outputs {
@@ -295,6 +299,7 @@ async fn resolve_plan(
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: Vec::new(),
             verify_staging_root: None,
+            original: None,
         },
         MediaDispatch::VerifyArtifact(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.target).await?,
@@ -305,11 +310,19 @@ async fn resolve_plan(
                     .to_string_lossy()
                     .into_owned(),
             ),
+            original: None,
+        },
+        MediaDispatch::CheckFinishedFile(dispatch) => ResolvedPlan {
+            source: resolve_source(storage_roots, &dispatch.source).await?,
+            outputs: Vec::new(),
+            verify_staging_root: None,
+            original: Some(resolve_source(storage_roots, &dispatch.original).await?),
         },
         MediaDispatch::TranscodeAudio(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: planned_outputs(storage_roots, [&dispatch.output]).await?,
             verify_staging_root: None,
+            original: None,
         },
         MediaDispatch::ExtractAudio(dispatch) => {
             let locators: Vec<&MediaPlannedOutput> = dispatch
@@ -321,22 +334,26 @@ async fn resolve_plan(
                 source: resolve_source(storage_roots, &dispatch.source).await?,
                 outputs: planned_outputs(storage_roots, locators).await?,
                 verify_staging_root: None,
+                original: None,
             }
         }
         MediaDispatch::TranscodeVideo(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: planned_outputs(storage_roots, [&dispatch.output]).await?,
             verify_staging_root: None,
+            original: None,
         },
         MediaDispatch::Remux(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: planned_outputs(storage_roots, [&dispatch.output]).await?,
             verify_staging_root: None,
+            original: None,
         },
         MediaDispatch::BackUpFile(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: planned_outputs(storage_roots, [&dispatch.destination]).await?,
             verify_staging_root: None,
+            original: None,
         },
     };
     for output in &plan.outputs {
@@ -431,6 +448,10 @@ fn expected_source_facts(envelope: &MediaDispatch) -> Option<(u64, &str)> {
             dispatch.expected.size_bytes,
             dispatch.expected.content_hash.as_str(),
         )),
+        MediaDispatch::CheckFinishedFile(dispatch) => Some((
+            dispatch.expected.size_bytes,
+            dispatch.expected.content_hash.as_str(),
+        )),
         MediaDispatch::BackUpFile(_) => None,
     }
 }
@@ -516,6 +537,18 @@ fn child_request(
                     )
                 })?,
                 expected: dispatch.expected.clone(),
+            }),
+        ),
+        MediaDispatch::CheckFinishedFile(dispatch) => (
+            OperationKind::CheckFinishedFile,
+            json!(CheckFinishedFileRequest {
+                finished_path: source,
+                original_path: plan.original.as_deref().map(text).ok_or_else(|| {
+                    VoomError::Internal(
+                        "check_finished_file plan resolved without an original".to_owned(),
+                    )
+                })?,
+                original_expected: dispatch.original_expected.clone(),
             }),
         ),
     })
@@ -753,6 +786,7 @@ fn envelope_operation(envelope: &MediaDispatch) -> OperationKind {
         MediaDispatch::Remux(_) => OperationKind::Remux,
         MediaDispatch::BackUpFile(_) => OperationKind::BackUpFile,
         MediaDispatch::VerifyArtifact(_) => OperationKind::VerifyArtifact,
+        MediaDispatch::CheckFinishedFile(_) => OperationKind::CheckFinishedFile,
     }
 }
 
@@ -881,6 +915,11 @@ fn parse_worker_result(
                 size_bytes: result.observed.size_bytes,
                 content_hash: result.observed.content_hash,
             }]))
+        }
+        MediaDispatch::CheckFinishedFile(_) => {
+            serde_json::from_value::<CheckFinishedFileResult>(payload.clone())
+                .map_err(|error| format!("decode check_finished_file result: {error}"))?;
+            Ok(ParsedResult::Outputs(Vec::new()))
         }
         MediaDispatch::Probe(_) => {
             let result: ProbeFileResult = serde_json::from_value(payload.clone())
