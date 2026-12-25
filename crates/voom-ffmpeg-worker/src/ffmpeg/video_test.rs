@@ -1714,6 +1714,46 @@ async fn a_failed_test_encode_is_permanent_only_when_the_encoder_refused_the_opt
     }
 }
 
+#[test]
+fn nvenc_gets_a_bit_rate_limit_for_the_size_of_the_encoded_picture() {
+    let limit = |profile: &TranscodeVideoProfile, (width, height)| {
+        let args = codec_args(profile, video_source(width, height, &[]), false).unwrap();
+        let at = args.iter().position(|arg| arg == "-maxrate")?;
+        assert_eq!(args.iter().filter(|arg| *arg == "-maxrate").count(), 1);
+        Some(args[at + 1].to_str().unwrap().to_owned())
+    };
+    let mut nvenc = profile_nvenc(voom_core::VideoDecodeMode::default());
+    nvenc.codec_level = None;
+    for (picture, expected) in [
+        ((320, 240), "30M"),
+        ((1920, 1088), "30M"),
+        ((1080, 1920), "30M"),
+        ((2048, 1088), "30M"),
+        ((2050, 1088), "100M"),
+        ((7680, 4320), "100M"),
+    ] {
+        assert_eq!(
+            limit(&nvenc, picture).as_deref(),
+            Some(expected),
+            "{picture:?}"
+        );
+    }
+    let mut scaled = nvenc.clone();
+    scaled.max_height = Some(1080);
+    assert_eq!(limit(&scaled, (3840, 2160)).as_deref(), Some("30M"));
+
+    let mut stated = nvenc.clone();
+    stated.tuning.maxrate_kbps = Some(8_000);
+    assert_eq!(limit(&stated, (3840, 2160)).as_deref(), Some("8000k"));
+    let mut lossless = nvenc.clone();
+    lossless.tune = Some("lossless".to_owned());
+    assert_eq!(limit(&lossless, (1920, 1080)), None);
+    let mut level = nvenc;
+    level.codec_level = Some("4.1".to_owned());
+    assert_eq!(limit(&level, (1920, 1080)), None);
+    assert_eq!(limit(&profile_x265(), (1920, 1080)), None);
+}
+
 /// The test picture needs no hardware decoder, scaling or deinterlacing.
 #[test]
 fn the_nvenc_test_encode_reads_a_generated_picture_on_the_assigned_gpu() {

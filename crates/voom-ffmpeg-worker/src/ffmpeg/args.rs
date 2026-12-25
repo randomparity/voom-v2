@@ -248,6 +248,34 @@ fn push_option(args: &mut Vec<OsString>, option: &str, value: &impl ToString) {
     args.push(OsString::from(value.to_string()));
 }
 
+/// The highest bit rate that NVENC may use, for a picture of `width` by `height`.
+///
+/// Without one, NVENC picks the lowest level that fits the picture and keeps to the bit rate of
+/// that level, whatever quality is asked for (ADR 0180). A lossless encode has no limit.
+#[must_use]
+pub fn bit_rate_limit_args(
+    profile: &TranscodeVideoProfile,
+    (width, height): (u32, u32),
+) -> Vec<OsString> {
+    /// The largest picture of HEVC level 4.
+    const LEVEL_4_PIXELS: u64 = 2_228_224;
+    let mut args = Vec::new();
+    if profile.encoder != "hevc_nvenc"
+        || profile.codec_level.is_some()
+        || profile.tuning.maxrate_kbps.is_some()
+        || profile.tune.as_deref() == Some("lossless")
+    {
+        return args;
+    }
+    let limit = if u64::from(width) * u64::from(height) <= LEVEL_4_PIXELS {
+        "30M"
+    } else {
+        "100M"
+    };
+    push_option(&mut args, "-maxrate", &limit);
+    args
+}
+
 /// The longest keyframe distance in frames of this source.
 ///
 /// # Errors

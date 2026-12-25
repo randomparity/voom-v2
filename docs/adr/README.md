@@ -158,3 +158,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0175](0175-size-limit-for-converted-files.md) | A size limit for converted files | Accepted |
 | [0176](0176-find-the-setting-for-a-wanted-quality.md) | Find the encoder setting for a wanted quality | Accepted |
 | [0177](0177-goals-and-gpu-first.md) | Goals, and the GPU first | Accepted |
+| [0180](0180-nvenc-gets-a-stated-bitrate-limit.md) | NVENC gets a stated bitrate limit | Accepted |
