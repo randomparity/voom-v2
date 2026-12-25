@@ -59,6 +59,19 @@ fn fraction(video_stream: &Value, field: &str) -> Option<(u64, u64)> {
     (value.0 > 0 && value.1 > 0).then_some(value)
 }
 
+/// The choice of `av_guess_frame_rate` in `FFmpeg`: the lowest rate that fits all frame times, unless
+/// that is much higher than the average.
+fn encoder_frame_rate(video_stream: &Value) -> Option<(u64, u64)> {
+    let average = fraction(video_stream, "avg_frame_rate");
+    let exact = fraction(video_stream, "r_frame_rate");
+    match (average, exact) {
+        (Some(average), Some(exact)) if average.0 < 70 * average.1 && exact.0 > 210 * exact.1 => {
+            Some(average)
+        }
+        _ => exact.or(average),
+    }
+}
+
 /// How long the video lasts. Other tracks can be longer.
 fn video_duration_ms(probe: &Value, video_stream: &Value) -> Option<u64> {
     let seconds = |value: Option<&Value>| value.and_then(Value::as_str)?.parse::<f64>().ok();
@@ -218,6 +231,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         unstated_colour: unstated_colour(video_stream),
         unmarked_field_order: unmarked_field_order(video_stream),
         frame_rate: fraction(video_stream, "avg_frame_rate"),
+        encoder_frame_rate: encoder_frame_rate(video_stream),
         time_base: fraction(video_stream, "time_base"),
         duration_ms: video_duration_ms(&json, video_stream),
         tags: SourceTags::from_probe(&json),

@@ -6,7 +6,10 @@ use voom_core::{
 };
 use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
-use super::args::{container_args, cpu_filter_args, cpu_filters, keyframe_args, video_codec_args};
+use super::args::{
+    bit_rate_limit_args, container_args, cpu_filter_args, cpu_filters, keyframe_args,
+    video_codec_args,
+};
 use super::cover_art;
 use super::options;
 use super::probe::probe_output;
@@ -227,6 +230,16 @@ pub(super) fn codec_args(
 ) -> Result<Vec<OsString>, FfmpegError> {
     let mut args = video_codec_args(profile, copy_video)?;
     if !copy_video {
+        let picture = voom_core::capped_video_size(
+            (source.width, source.height),
+            profile.max_width,
+            profile.max_height,
+        );
+        args.extend(bit_rate_limit_args(
+            profile,
+            picture,
+            source.encoder_frame_rate,
+        ));
         args.extend(keyframe_args(profile, source.frame_rate)?);
     }
     Ok(args)

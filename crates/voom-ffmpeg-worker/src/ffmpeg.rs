@@ -393,6 +393,8 @@ pub struct InputProbe {
     pub unmarked_field_order: Option<&'static str>,
     /// Average frames per second as a fraction, when the file states it.
     pub frame_rate: Option<(u64, u64)>,
+    /// The rate that `FFmpeg` gives to the encoder. It differs when the frame rate changes.
+    pub encoder_frame_rate: Option<(u64, u64)>,
     /// Unit of the video's frame times in seconds, as a fraction.
     pub time_base: Option<(u64, u64)>,
     pub duration_ms: Option<u64>,
@@ -414,6 +416,8 @@ pub struct VideoTranscodeInput<'a> {
     pub unmarked_field_order: Option<&'static str>,
     /// Average frames per second as a fraction, when the file states it.
     pub frame_rate: Option<(u64, u64)>,
+    /// The rate that `FFmpeg` gives to the encoder. It differs when the frame rate changes.
+    pub encoder_frame_rate: Option<(u64, u64)>,
     /// Unit of the video's frame times in seconds, as a fraction.
     pub time_base: Option<(u64, u64)>,
     pub tags: &'a SourceTags,
@@ -433,6 +437,7 @@ impl<'a> From<&'a InputProbe> for VideoTranscodeInput<'a> {
             unstated_colour: &probe.unstated_colour,
             unmarked_field_order: probe.unmarked_field_order,
             frame_rate: probe.frame_rate,
+            encoder_frame_rate: probe.encoder_frame_rate,
             time_base: probe.time_base,
             tags: &probe.tags,
         }
