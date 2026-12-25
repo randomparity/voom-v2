@@ -234,7 +234,7 @@ async fn move_terminal_artifact(
     match tokio::fs::symlink_metadata(dest).await {
         Ok(dest_meta) => {
             let destination = resolve_existing_destination(current, dest, &dest_meta).await?;
-            let temp_path = source_present_temp_path(dest, location_id).await?;
+            let temp_path = copy_temp_path(dest, location_id);
             remove_existing_promotion_temp(&temp_path).await?;
             return Ok(destination);
         }
@@ -246,7 +246,7 @@ async fn move_terminal_artifact(
             )));
         }
     }
-    let temp_path = source_present_temp_path(dest, location_id).await?;
+    let temp_path = copy_temp_path(dest, location_id);
     copy_terminal_artifact(current, dest, &temp_path).await
 }
 
@@ -376,11 +376,8 @@ async fn files_have_equal_contents(a: &Path, b: &Path) -> Result<bool, VoomError
     Ok(true)
 }
 
-/// Durable hidden temp sibling for publication. The location id makes the
-/// name stable across retries and distinct across artifacts, so resume reclaims
-/// an interrupted copy instead of allocating another full-size partial. The
-/// file also carries the exclusive lock that prevents concurrent resumes from
-/// unlinking or republishing each other's partial copy.
+/// The temporary name that old versions used. Only the search for their
+/// interrupted deliveries (ADR 0143) needs it.
 fn promotion_temp_path(dest: &Path, location_id: FileLocationId) -> Result<PathBuf, VoomError> {
     let file_name = dest.file_name().ok_or_else(|| {
         VoomError::Internal(format!(
@@ -394,16 +391,14 @@ fn promotion_temp_path(dest: &Path, location_id: FileLocationId) -> Result<PathB
     Ok(dest.with_file_name(temp_name))
 }
 
-/// Keep the established reserved name whenever the filesystem can represent it.
-async fn source_present_temp_path(dest: &Path, id: FileLocationId) -> Result<PathBuf, VoomError> {
-    let path = promotion_temp_path(dest, id)?;
-    #[cfg(unix)]
-    if let Err(error) = tokio::fs::symlink_metadata(&path).await
-        && error.raw_os_error() == Some(libc::ENAMETOOLONG)
-    {
-        return Ok(dest.with_file_name(format!(".voom-promote.location-{}.partial", id.0)));
-    }
-    Ok(path)
+/// Durable hidden temp sibling for publication. The location id makes the
+/// name stable across retries, also when the destination gets another number,
+/// and distinct across artifacts. So resume reclaims an interrupted copy instead
+/// of allocating another full-size partial. The file also carries the exclusive
+/// lock that prevents concurrent resumes from unlinking or republishing each
+/// other's partial copy.
+fn copy_temp_path(dest: &Path, id: FileLocationId) -> PathBuf {
+    dest.with_file_name(format!(".voom-promote.location-{}.partial", id.0))
 }
 
 struct PromotionTempOwnership {
@@ -1255,11 +1250,20 @@ impl ControlPlane {
                 || file_name.to_owned(),
                 |title| delivered_name(title, number, current.extension()),
             );
+            let dest = dest_dir.join(name);
+            // A symlink or a folder takes the name too, but is refused as a target.
+            if title.is_some()
+                && tokio::fs::symlink_metadata(&dest)
+                    .await
+                    .is_ok_and(|entry| !entry.is_file())
+            {
+                continue;
+            }
             let target = crate::operation_source::resolve_output_target(
                 self,
                 "workflow promotion",
                 artifact.storage_root_id,
-                &dest_dir.join(name),
+                &dest,
                 true,
             )
             .await?;

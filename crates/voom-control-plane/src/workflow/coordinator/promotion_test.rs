@@ -207,7 +207,7 @@ async fn copying_private_source_reclaims_old_partial_without_reusing_its_inode()
     let source = tmp.path().join("source");
     let dest = tmp.path().join("output");
     let id = FileLocationId(41);
-    let temp = promotion_temp_path(&dest, id).unwrap();
+    let temp = copy_temp_path(&dest, id);
     write(&source, b"terminal bytes").await;
     std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
     write(&temp, b"stale partial").await;
@@ -235,7 +235,7 @@ fn reserved_partial_fifo_is_rejected_without_blocking() {
     let source = tmp.path().join("source");
     let dest = tmp.path().join("output");
     let id = FileLocationId(44);
-    let temp = promotion_temp_path(&dest, id).unwrap();
+    let temp = copy_temp_path(&dest, id);
     std::fs::write(&source, b"terminal bytes").unwrap();
     let status = std::process::Command::new("mkfifo")
         .arg(&temp)
@@ -361,7 +361,7 @@ async fn interrupted_copy_temp_is_reclaimed_before_retry() {
     let current = tmp.path().join("Movie.work.mkv");
     let dest = tmp.path().join("Movie.mkv");
     let location_id = FileLocationId(41);
-    let temp = promotion_temp_path(&dest, location_id).unwrap();
+    let temp = copy_temp_path(&dest, location_id);
     write(&current, b"terminal-bytes").await;
     write(&temp, b"interrupted").await;
 
@@ -2153,6 +2153,45 @@ async fn a_taken_title_gets_a_number_and_an_interrupted_delivery_is_found_again(
         b"another film"
     );
     assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2);
+}
+
+/// The other film was copying to the same name, was faster, and left this name taken.
+#[tokio::test]
+async fn an_interrupted_copy_is_removed_when_the_result_gets_another_number() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output/library");
+    tokio::fs::create_dir_all(&output).await.unwrap();
+    let (result, _) = converted(&cp, tmp.path(), "Film.mp4").await;
+    let partial = copy_temp_path(&output.join("Film.mkv"), result.location_id);
+    write(&partial, b"termi").await;
+    write(&output.join("Film.mkv"), b"another film").await;
+
+    promote_scoped(&cp, tmp.path(), &result).await.0.unwrap();
+
+    assert!(output.join("Film.2.mkv").exists());
+    assert!(!partial.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_or_a_folder_takes_a_title() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let output = tmp.path().join("output/library");
+    tokio::fs::create_dir_all(output.join("Film.mkv"))
+        .await
+        .unwrap();
+    std::os::unix::fs::symlink("missing", output.join("Film.2.mkv")).unwrap();
+    write(&tmp.path().join("elsewhere"), b"terminal bytes").await;
+    std::os::unix::fs::symlink(tmp.path().join("elsewhere"), output.join("Film.3.mkv")).unwrap();
+    let (result, _) = converted(&cp, tmp.path(), "Film.mp4").await;
+
+    promote_scoped(&cp, tmp.path(), &result).await.0.unwrap();
+
+    assert!(
+        locator_of(&cp, result.location_id)
+            .await
+            .ends_with("/Film.4.mkv")
+    );
 }
 
 #[tokio::test]

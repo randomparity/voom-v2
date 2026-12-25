@@ -15,7 +15,8 @@ match it. The approved design for replacing originals needs the exact title.
 
 1. A converted file is delivered under the title of the first version of the file, with the ending
    of the result. The title is not changed, also when it names the old codec.
-2. If the name is taken, the next free one of `Film.2.mkv`, `Film.3.mkv` and so on is used.
+2. If the name is taken, the next free one of `Film.2.mkv`, `Film.3.mkv` and so on is used. A
+   folder or a symlink takes a name too.
 3. A name is not taken when a file with exactly the bytes of the result is there and no other result
    is recorded under it. That file is left from an interrupted delivery of the same result.
 4. Results without an earlier version, such as extracted audio, keep their own names and still fail
@@ -28,6 +29,11 @@ match it. The approved design for replacing originals needs the exact title.
 - Converting a file again into the same folder adds `Film.2.mkv` beside the first result.
 - If someone removes `Film.mkv` between an interrupted delivery as `Film.2.mkv` and its repetition,
   the result is delivered as `Film.mkv` and `Film.2.mkv` stays as an unrecorded copy.
+- A second copy also appears when a scan records a delivered file before the interrupted run is
+  resumed, and when an old version of VOOM delivered the file, was interrupted before the address was
+  recorded, and the source is still there.
+- With `Film.mp4`, `Film.avi` and `Film.2.mp4` in one folder, the numbered name of one film can be the
+  title of another. No file is overwritten, but files beside `Film.2` can match the wrong one.
 - Two files with the same title, folder and result bytes that finish at the same moment can choose
   the same name. One of them then fails when its address is recorded, and a resumed run delivers it.
 

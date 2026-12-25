@@ -1149,10 +1149,9 @@ or produce library-wide before/after reports.
   italic, bold and underline. Other styling, positioning, speaker names, cue names and
   cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
-- Same-stem, different-extension siblings in one directory can still collide at
-  output promotion if their final operation renders the same destination
-  basename. Scope the run to one sibling or choose an output directory that does
-  not already contain the rendered artifact name.
+- Extracted audio of same-stem, different-extension siblings in one directory can
+  still collide at output promotion. Scope the run to one sibling or choose an
+  output directory that does not already contain the rendered artifact name.
 
 ## Teardown
 
