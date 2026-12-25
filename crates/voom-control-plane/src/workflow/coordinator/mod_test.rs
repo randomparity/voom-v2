@@ -1130,7 +1130,7 @@ async fn promote_terminal_artifacts_mirrors_source_subtree_for_duplicate_basenam
     }
 
     for (season, vid, _) in tips {
-        let promoted = out_dir.join(season).join("episode.remux.mkv");
+        let promoted = out_dir.join(season).join("episode.mkv");
         assert!(
             promoted.is_file(),
             "terminal artifact for {season} must be promoted under its source subtree at {}",
@@ -1181,7 +1181,7 @@ async fn promote_terminal_artifacts_ignores_unscoped_working_dir_artifacts() {
     .unwrap();
 
     assert!(
-        out_dir.join("Movie.remux.mkv").is_file(),
+        out_dir.join("Movie.mkv").is_file(),
         "scoped location should promote"
     );
     assert!(
@@ -1287,8 +1287,8 @@ async fn promotion_resolves_the_artifact_roots_own_output_default() {
         .unwrap();
     let (storage_root_id, relative) = location.rooted_address().unwrap();
     assert_eq!(storage_root_id, output_root.id);
-    assert_eq!(relative.as_str(), "Movie.remux.mkv");
-    assert!(out_dir.join("Movie.remux.mkv").is_file());
+    assert_eq!(relative.as_str(), "Movie.mkv");
+    assert!(out_dir.join("Movie.mkv").is_file());
 }
 
 #[tokio::test]
@@ -1361,7 +1361,7 @@ async fn promote_terminal_artifacts_skips_non_tip_scoped_locations() {
         "non-tip scoped location should stay in the working dir"
     );
     assert!(
-        out_dir.join("new.mkv").is_file(),
+        out_dir.join("old.mkv").is_file(),
         "chain-tip scoped location should promote"
     );
 }

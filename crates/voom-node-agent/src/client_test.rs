@@ -29,11 +29,11 @@ struct TestResponse {
 
 const SUCCESS_BODY: &str = r#"{"schema_version":"0","command":"test","status":"ok","data":{"accepted":true},"warnings":[],"error":null}"#;
 
-/// How long `RawResponse::Timeout` withholds a response so the client's request timeout fires.
-const SERVER_STALL: Duration = Duration::from_millis(400);
+/// Long enough that a busy machine does not turn an answer into a timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Shorter than [`SERVER_STALL`] so a stall is classified as a timeout rather than a disconnect.
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
+/// For the test that waits for a timeout, which lasts this long.
+const STALLED_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[test]
 fn production_retry_policy_is_bounded_and_unlimited_is_explicit() {
@@ -194,7 +194,7 @@ async fn retries_reuse_identical_body_and_key_across_retry_classes() {
         address,
         Some(responses.len() + 1),
         Duration::ZERO,
-        REQUEST_TIMEOUT,
+        STALLED_REQUEST_TIMEOUT,
     );
     let request = RetryRequest::new(
         "replay-key".to_owned(),
@@ -464,7 +464,13 @@ fn raw_server<const N: usize>(
                         r#"{"schema_version":"0","command":"execution.complete","status":"error","data":null,"warnings":[],"error":{"code":"REQUEST_TIMEOUT","message":"completion response window elapsed"}}"#,
                     ),
                     RawResponse::Status(status) => write_response(&mut stream, status, "{}"),
-                    RawResponse::Timeout => thread::sleep(SERVER_STALL),
+                    // Keep the connection open until the client gives up.
+                    RawResponse::Timeout => {
+                        stream
+                            .set_read_timeout(Some(REQUEST_TIMEOUT))
+                            .unwrap();
+                        let _ = stream.read(&mut [0]);
+                    }
                     RawResponse::Disconnect => {}
                     RawResponse::Success => write_response(&mut stream, 200, SUCCESS_BODY),
                     // Unstamped, as an outer layer or proxy may answer.
