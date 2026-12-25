@@ -1,4 +1,4 @@
-//! `voom original replace`, `undo` and `list` (ADR 0184).
+//! `voom original replace`, `undo` and `list` (ADR 0184). See `held_files` for deleting.
 //!
 //! The control plane decides whether files may be moved and records where they belong. The agent
 //! of the node that owns them moves them and reports what became of it.
@@ -57,6 +57,9 @@ pub struct OriginalSwapInfo {
     pub reason: Option<String>,
     pub original: PathBuf,
     pub held_original: PathBuf,
+    /// Where the converted file is held since the original was put back. The states `deleting` and
+    /// `deleted` speak of this file then, and otherwise of the original.
+    pub held_converted: Option<PathBuf>,
     /// Where the converted file belongs after the replacement.
     pub title: PathBuf,
     pub original_size_bytes: u64,
@@ -65,8 +68,8 @@ pub struct OriginalSwapInfo {
     pub check_record: u64,
     pub requested_at: String,
     pub changed_at: String,
-    /// Until when the original is held at least. Absent when it is not held, or when originals of
-    /// its library root are not replaced any more.
+    /// Until when the original, or the converted file after an undo, is held at least. Absent when
+    /// neither is held, or when originals of its library root are not replaced any more.
     pub held_until: Option<String>,
 }
 
@@ -84,9 +87,9 @@ impl ControlPlane {
     ) -> Result<ReplacementRequested, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "request replacement").await?;
         if let Some(swap) = self.latest_swap_at_path_in_tx(&mut tx, path, root).await?
-            && swap.state.is_open()
+            && (swap.state.is_moving() || swap.is_replaced())
         {
-            if swap.state == OriginalSwapState::Held {
+            if swap.is_replaced() {
                 return Err(VoomError::Conflict(format!(
                     "the original of {path} was replaced already (replacement {})",
                     swap.id
@@ -165,7 +168,7 @@ impl ControlPlane {
             .file_asset_id;
         // Two commands can wait for the same check.
         if let Some(swap) = self.original_swaps().latest_in_tx(&mut tx, asset).await?
-            && swap.state.is_open()
+            && (swap.state.is_moving() || swap.is_replaced())
         {
             if swap.check_ticket_id == ticket.id {
                 return Ok(swap.id);
@@ -215,6 +218,7 @@ impl ControlPlane {
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] when no original is held for the path,
+    /// [`VoomError::Conflict`] when the original was deleted or another file is in the way,
     /// [`VoomError::Conflict`] and [`VoomError::BlockedByUseLease`] when the files are in use, and
     /// database errors.
     pub async fn request_original_undo(
@@ -223,11 +227,7 @@ impl ControlPlane {
         root: Option<StorageRootId>,
     ) -> Result<OriginalSwapId, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "undo replacement").await?;
-        let swap = self
-            .latest_swap_at_path_in_tx(&mut tx, path, root)
-            .await?
-            .filter(|swap| swap.state.is_open())
-            .ok_or_else(|| VoomError::NotFound(format!("no original is held for {path}")))?;
+        let swap = self.swap_to_undo_in_tx(&mut tx, path, root).await?;
         if swap.state.is_moving() && !swap.stuck {
             if swap.state == OriginalSwapState::Undoing {
                 return Ok(swap.id);
@@ -238,12 +238,68 @@ impl ControlPlane {
                 swap.id
             )));
         }
+        if swap.state == OriginalSwapState::Held {
+            let versions = [swap.original_version_id, swap.converted_version_id];
+            let title = (swap.storage_root_id, &swap.title_locator);
+            if let Some(reason) = taken_by_other_in_tx(&mut tx, title, &versions).await? {
+                return Err(VoomError::Conflict(format!(
+                    "{reason}, where the converted file of replacement {} was; move it away, scan \
+                     the library root and try again",
+                    swap.id
+                )));
+            }
+        }
         self.require_swap_unused_in_tx(&mut tx, &swap).await?;
         let id = swap.id;
         self.start_moving_in_tx(&mut tx, swap, OriginalSwapState::Undoing)
             .await?;
         commit_tx(tx).await?;
         Ok(id)
+    }
+
+    async fn swap_to_undo_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        path: &str,
+        root: Option<StorageRootId>,
+    ) -> Result<OriginalSwap, VoomError> {
+        let swap = self.latest_swap_at_path_in_tx(tx, path, root).await?;
+        if let Some(swap) = swap.filter(|swap| swap.state.is_moving() || swap.is_replaced()) {
+            let what = match swap.state {
+                OriginalSwapState::Deleting => "is being deleted".to_owned(),
+                OriginalSwapState::Deleted => {
+                    format!("was deleted on {}", swap.changed_at.date())
+                }
+                _ => return Ok(swap),
+            };
+            return Err(VoomError::Conflict(format!(
+                "the original of {path} {what}: its holding time was over (replacement {})",
+                swap.id
+            )));
+        }
+        // The path can have a new file, while the one that was there is held.
+        for file in self
+            .file_history()
+            .files_at_path_in_tx(tx, path, root)
+            .await?
+        {
+            let asset = self
+                .file_version_in_tx(tx, file.file_version_id)
+                .await?
+                .file_asset_id;
+            if let Some(swap) = self.original_swaps().latest_in_tx(tx, asset).await?
+                && (swap.state.is_moving() || swap.state == OriginalSwapState::Held)
+            {
+                return Err(VoomError::Conflict(format!(
+                    "a new file is at {path}, and replacement {} holds the original of the file \
+                     that was there; move the new file away, scan the library root and try again",
+                    swap.id
+                )));
+            }
+        }
+        Err(VoomError::NotFound(format!(
+            "no original is held for {path}"
+        )))
     }
 
     /// # Errors
@@ -273,34 +329,41 @@ impl ControlPlane {
         let mut tx = begin_read_only(&self.pool, "files to replace").await?;
         let mut files = Vec::new();
         for asset in self.files_of_job_in_tx(&mut tx, job).await? {
-            let latest = self.original_swaps().latest_in_tx(&mut tx, asset).await?;
-            let path = match latest {
-                Some(swap) if swap.state.is_moving() => {
-                    let root = swap.storage_root_id;
-                    self.path_in_tx(&mut tx, root, &swap.original_locator)
-                        .await?
-                }
-                Some(swap) if swap.state.is_open() => continue,
-                _ => {
-                    let versions = self.identity().list_file_versions_by_asset(asset).await?;
-                    let converted = versions.iter().rev().find(|version| {
-                        version.retired_at.is_none() && version.produced_from_version_id.is_some()
-                    });
-                    let Some(converted) = converted else {
-                        continue;
-                    };
-                    // A file that is no longer there is left out.
-                    let Ok(location) = select_location_in_tx(self, &mut tx, converted.id).await
-                    else {
-                        continue;
-                    };
-                    let (root, locator) = location.rooted_address()?;
-                    self.path_in_tx(&mut tx, root, locator).await?
-                }
-            };
-            files.push(path);
+            files.extend(self.file_to_replace_in_tx(&mut tx, asset).await?);
         }
         Ok(files)
+    }
+
+    /// A path of the file, when it has a converted file and an original that can still be replaced.
+    pub(super) async fn file_to_replace_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+    ) -> Result<Option<RootedPath>, VoomError> {
+        match self.original_swaps().latest_in_tx(tx, asset).await? {
+            Some(swap) if swap.state.is_moving() => {
+                let root = swap.storage_root_id;
+                return self
+                    .path_in_tx(tx, root, &swap.original_locator)
+                    .await
+                    .map(Some);
+            }
+            Some(swap) if swap.is_replaced() => return Ok(None),
+            _ => {}
+        }
+        let versions = self.identity().list_file_versions_by_asset(asset).await?;
+        let converted = versions.iter().rev().find(|version| {
+            version.retired_at.is_none() && version.produced_from_version_id.is_some()
+        });
+        let Some(converted) = converted else {
+            return Ok(None);
+        };
+        // A file that is no longer there is left out.
+        let Ok(location) = select_location_in_tx(self, tx, converted.id).await else {
+            return Ok(None);
+        };
+        let (root, locator) = location.rooted_address()?;
+        self.path_in_tx(tx, root, locator).await.map(Some)
     }
 
     /// The files of a job whose original is held or whose replacement got stuck.
@@ -312,7 +375,7 @@ impl ControlPlane {
         let mut files = Vec::new();
         for asset in self.files_of_job_in_tx(&mut tx, job).await? {
             if let Some(swap) = self.original_swaps().latest_in_tx(&mut tx, asset).await?
-                && swap.state.is_open()
+                && (swap.state.is_moving() || swap.state == OriginalSwapState::Held)
             {
                 let root = swap.storage_root_id;
                 files.push(
@@ -324,7 +387,7 @@ impl ControlPlane {
         Ok(files)
     }
 
-    /// The files that a node's agent is to move.
+    /// The files that a node's agent is to move, or to delete when there is nothing to move.
     ///
     /// # Errors
     /// Returns an authentication error, and database errors.
@@ -341,6 +404,7 @@ impl ControlPlane {
                 request.incarnation_id,
             )
             .await?;
+        self.record_storage_space_in_tx(&mut tx, request).await?;
         let open = self
             .original_swaps()
             .moving_for_owner_in_tx(&mut tx, request.node_id)
@@ -349,7 +413,13 @@ impl ControlPlane {
         for swap in open {
             swaps.push(self.swap_task_in_tx(&mut tx, swap).await?);
         }
-        Ok(OriginalSwapsOpenOutcome { swaps })
+        let deletion = if swaps.is_empty() {
+            self.next_deletion_in_tx(&mut tx, request.node_id).await?
+        } else {
+            None
+        };
+        commit_tx(tx).await?;
+        Ok(OriginalSwapsOpenOutcome { swaps, deletion })
     }
 
     /// Record what an agent did. A report for something that is no longer asked for changes
@@ -382,12 +452,26 @@ impl ControlPlane {
             )));
         }
         let outcome = OriginalSwapReportOutcome { swap_id: id };
-        if swap.epoch != report.epoch || !swap.state.is_moving() || swap.stuck {
+        let is_deleting = swap.state == OriginalSwapState::Deleting;
+        if swap.epoch != report.epoch || !(swap.state.is_moving() || is_deleting) || swap.stuck {
             return Ok(outcome);
         }
         let now = self.clock().now();
         let was_held = swap.held_at.is_some();
         (swap.state, swap.stuck, swap.reason) = match (swap.state, report.result) {
+            (OriginalSwapState::Deleting, OriginalSwapResult::Done) => {
+                (OriginalSwapState::Deleted, false, None)
+            }
+            (
+                OriginalSwapState::Deleting,
+                OriginalSwapResult::Unchanged(reason) | OriginalSwapResult::Stuck(reason),
+            ) => {
+                let state = match swap.undone_at {
+                    None => OriginalSwapState::Held,
+                    Some(_) => OriginalSwapState::Undone,
+                };
+                (state, false, Some(reason))
+            }
             (state, OriginalSwapResult::Stuck(reason)) => (state, true, Some(reason)),
             (OriginalSwapState::Replacing, OriginalSwapResult::Unchanged(reason)) => {
                 (OriginalSwapState::Refused, false, Some(reason))
@@ -412,7 +496,10 @@ impl ControlPlane {
             (_, OriginalSwapResult::Done) => {
                 let failure = self.record_undone_in_tx(&mut tx, &swap, now).await?;
                 match failure {
-                    None => (OriginalSwapState::Undone, false, None),
+                    None => {
+                        swap.undone_at = Some(now);
+                        (OriginalSwapState::Undone, false, None)
+                    }
                     Some(reason) => (OriginalSwapState::Undoing, true, Some(reason)),
                 }
             }
@@ -545,7 +632,7 @@ impl ControlPlane {
             .map(|_| ())
     }
 
-    async fn live_in_tx(
+    pub(super) async fn live_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
@@ -603,11 +690,7 @@ impl ControlPlane {
         if root.hold_originals_days.is_some() {
             return Ok(());
         }
-        Err(VoomError::Config(format!(
-            "originals of library root {id} are not replaced; `voom library root update \
-             --root-id {id} --hold-originals-days` allows it and holds every replaced original \
-             for 30 days, or for the number of days you add"
-        )))
+        Err(originals_are_not_replaced(id))
     }
 
     async fn require_swap_unused_in_tx(
@@ -661,7 +744,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    async fn start_moving_in_tx(
+    pub(super) async fn start_moving_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         mut swap: OriginalSwap,
@@ -725,7 +808,7 @@ impl ControlPlane {
         self.original_swaps().files_of_job_in_tx(tx, job).await
     }
 
-    async fn root_in_tx(
+    pub(super) async fn root_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         id: StorageRootId,
@@ -793,7 +876,7 @@ impl ControlPlane {
         })
     }
 
-    async fn swapped_file_in_tx(
+    pub(super) async fn swapped_file_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
@@ -826,8 +909,7 @@ impl ControlPlane {
         let root = self.root_in_tx(tx, swap.storage_root_id).await?;
         let folder = PathBuf::from(root.provider_locator.as_str());
         let held_until = swap
-            .held_at
-            .filter(|_| swap.state == OriginalSwapState::Held)
+            .holding_since()
             .zip(root.hold_originals_days)
             .map(|(since, days)| format_iso8601(since + Duration::days(i64::from(days))));
         let original = self
@@ -843,6 +925,9 @@ impl ControlPlane {
             reason: swap.reason,
             original: folder.join(swap.original_locator.as_str()),
             held_original: folder.join(swap.held_locator.as_str()),
+            held_converted: swap
+                .undone_at
+                .map(|_| folder.join(swap.undone_locator.as_str())),
             title: folder.join(swap.title_locator.as_str()),
             original_size_bytes: original.size_bytes,
             converted_size_bytes: converted.size_bytes,
@@ -902,6 +987,14 @@ fn lost_tracks(check: &CheckFinishedFileResult) -> Option<String> {
     })
 }
 
+pub(crate) fn originals_are_not_replaced(root: StorageRootId) -> VoomError {
+    VoomError::Config(format!(
+        "originals of library root {root} are not replaced; `voom library root update --root-id \
+         {root} --hold-originals-days` allows it and holds every replaced original for 30 days, or \
+         for the number of days you add"
+    ))
+}
+
 #[cfg(test)]
 #[path = "original_swaps_test.rs"]
-mod tests;
+pub(crate) mod tests;

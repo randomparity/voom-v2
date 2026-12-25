@@ -3,8 +3,8 @@
 Status: draft
 Related: ADR 0028, parent #269 (Workstream C), spec
 `docs/specs/voom-control-plane-design.md` → *Security And Safety*, *Policy Model*.
-Depends on: T9 backup worker (#278, merged — supplies the backup-before-mutation
-execute hook this spec drives).
+Depends on: T9 backup worker (#278, merged; no run uses it since
+[ADR 0181](../adr/0181-no-backup-option-and-a-holding-folder.md)).
 
 ## Problem
 
@@ -37,8 +37,8 @@ guessing." No synthesized defaults.
    the standard JSON envelope.
 4. `compliance execute` **reads** a named safety policy (opt-in
    `--safety-policy <slug>`) and enforces it fail-closed at the hooks that
-   already exist: the #278 backup-before-mutation gate, the plan's verify step,
-   the add-only commit path, and durable failed / recovery-required records.
+   already exist: the plan's verify step, the add-only commit path, and durable
+   failed / recovery-required records.
 5. Fail-closed tests: a missing or stale safety policy, or one that forbids the
    run, produces a blocked issue and a non-zero exit — never a synthesized
    default and never a dispatch.
@@ -121,9 +121,11 @@ generated plan and options and collects **blocks**. It fail-closes on:
 2. **Stale** — `row.schema_version != SAFETY_POLICY_SCHEMA_VERSION` ⇒ block.
 3. **Approval required** — `approval_required` ⇒ block (no approval path exists).
 4. **Commit mode** — `add_only ∉ allowed_commit_modes` ⇒ block (the execute path
-   commits add-only; a policy that does not permit `add_only` forbids it).
-5. **Backup required** — `backup_required` ⇒ block, because no run makes a backup
-   ([ADR 0181](../adr/0181-no-backup-option-and-a-holding-folder.md)).
+   commits add-only; a policy that does not permit `add_only` forbids it). With
+   `--replace-originals` also `replace ∉ allowed_commit_modes` ⇒ block.
+5. **Backup required** — `backup_required` and a library root of the originals holds no replaced
+   originals ⇒ block, because no run makes a backup
+   ([ADR 0185](../adr/0185-delete-held-originals-after-a-waiting-time.md)).
 6. **Verification** — `verification_level != none` and the plan contains no
    `verify_artifact` node ⇒ block (reason `verification_required_but_absent`).
    V1 enforces *presence only*: plan verify nodes do not yet carry a level, so
@@ -152,8 +154,7 @@ whose body enumerates the block reasons, then returns
 `VoomError::PolicyValidationError`. `execute` surfaces exit code 2 and emits the
 error envelope. Nothing is dispatched. When there are **zero** blocks the gate
 first resolves any live `safety_blocked` issue for that same dedupe key (so a
-fixed policy clears its prior blocked issue), then the run proceeds exactly as
-today with `backup_root` threaded through.
+fixed policy clears its prior blocked issue), then the run proceeds.
 
 The gate reads only media/policy state: it opens or resolves the tracking issue
 in its own transaction (mirroring the existing issue-application transaction

@@ -117,6 +117,7 @@ fn compliance_options_convert_keeps_the_accelerator_wait_and_rest_default() {
         output_dir: Some(PathBuf::from("/srv/out")),
         safety_policy_slug: None,
         retest: false,
+        replace_originals: true,
     };
 
     let converted = WorkflowExecutorOptions::from(options);

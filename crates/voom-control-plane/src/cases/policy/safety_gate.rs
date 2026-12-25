@@ -39,9 +39,10 @@ pub enum SafetyBlock {
     },
     /// The policy requires approval, for which no grant path exists pre-daemon.
     ApprovalRequired,
-    /// The execute path commits add-only, which the policy does not permit.
+    /// The run needs a commit mode that the policy does not permit.
     CommitModeNotAllowed { needed: &'static str },
-    /// Backup is required, and no run makes one (ADR 0181).
+    /// Backup is required, no run makes one (ADR 0181), and not every original is held after it is
+    /// replaced (ADR 0185).
     BackupRequired,
     /// A non-`none` verification level is required but the plan has no verify step.
     VerificationRequiredButAbsent { required: &'static str },
@@ -72,7 +73,9 @@ impl SafetyBlock {
                 format!("safety policy does not allow the required commit mode {needed:?}")
             }
             Self::BackupRequired => {
-                "safety policy requires a backup, but VOOM makes no backups".to_owned()
+                "safety policy requires a backup, but VOOM makes none, and a library root of the \
+                 files has no holding time for replaced originals"
+                    .to_owned()
             }
             Self::VerificationRequiredButAbsent { required } => format!(
                 "safety policy requires verification level {required:?} but the plan has no \
@@ -147,7 +150,11 @@ fn plan_has_verify(plan: &ExecutionPlan) -> bool {
 }
 
 /// Blocks decided from the plan and run options alone (no extra DB reads).
-fn static_blocks(policy: &SafetyPolicy, plan: &ExecutionPlan) -> Vec<SafetyBlock> {
+fn static_blocks(
+    policy: &SafetyPolicy,
+    plan: &ExecutionPlan,
+    replaces_originals: bool,
+) -> Vec<SafetyBlock> {
     let mut blocks = Vec::new();
     if policy.approval_required {
         blocks.push(SafetyBlock::ApprovalRequired);
@@ -157,8 +164,10 @@ fn static_blocks(policy: &SafetyPolicy, plan: &ExecutionPlan) -> Vec<SafetyBlock
             needed: CommitMode::AddOnly.as_str(),
         });
     }
-    if policy.backup_required {
-        blocks.push(SafetyBlock::BackupRequired);
+    if replaces_originals && !policy.allows_commit_mode(CommitMode::Replace) {
+        blocks.push(SafetyBlock::CommitModeNotAllowed {
+            needed: CommitMode::Replace.as_str(),
+        });
     }
     if policy.verification_level != VerificationLevel::None && !plan_has_verify(plan) {
         blocks.push(SafetyBlock::VerificationRequiredButAbsent {
@@ -184,6 +193,7 @@ impl ControlPlane {
         &self,
         slug: &str,
         plan: &ExecutionPlan,
+        replaces_originals: bool,
     ) -> Result<Vec<SafetyBlock>, VoomError> {
         let Some(policy) = self.safety_policies().get_by_slug(slug).await? else {
             return Ok(vec![SafetyBlock::PolicyNotFound]);
@@ -194,7 +204,15 @@ impl ControlPlane {
                 required_schema_version: SAFETY_POLICY_SCHEMA_VERSION,
             }]);
         }
-        let mut blocks = static_blocks(&policy, plan);
+        let mut blocks = static_blocks(&policy, plan, replaces_originals);
+        if policy.backup_required {
+            let roots = self
+                .roots_of_originals(&plan_file_version_targets(plan))
+                .await?;
+            if roots.all.is_empty() || !roots.without_holding.is_empty() {
+                blocks.push(SafetyBlock::BackupRequired);
+            }
+        }
         self.append_prior_failure_blocks(&policy, plan, &mut blocks)
             .await?;
         Ok(blocks)
@@ -247,8 +265,11 @@ impl ControlPlane {
         plan: &ExecutionPlan,
         policy_version_id: PolicyVersionId,
         input_set_id: PolicyInputSetId,
+        replaces_originals: bool,
     ) -> Result<(), VoomError> {
-        let blocks = self.evaluate_safety_policy(slug, plan).await?;
+        let blocks = self
+            .evaluate_safety_policy(slug, plan, replaces_originals)
+            .await?;
         let dedupe_key = safety_blocked_dedupe_key(slug, policy_version_id, input_set_id);
         let now = self.clock().now();
         let mut tx =

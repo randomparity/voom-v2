@@ -37,6 +37,13 @@ struct Library {
     converted: &'static str,
 }
 
+fn bytes(content: &str) -> CommitObservedFacts {
+    CommitObservedFacts {
+        size_bytes: content.len() as u64,
+        content_hash: format!("blake3:{}", blake3::hash(content.as_bytes()).to_hex()),
+    }
+}
+
 /// How a task ended: `None` when it was stopped.
 type Ended = Option<Result<(), Failure>>;
 
@@ -68,10 +75,6 @@ impl Library {
     }
 
     fn task(&self, stop: Stop) -> Files {
-        let bytes = |content: &str| CommitObservedFacts {
-            size_bytes: content.len() as u64,
-            content_hash: format!("blake3:{}", blake3::hash(content.as_bytes()).to_hex()),
-        };
         Files {
             original: self.path(self.original),
             held: self.path(HELD),
@@ -615,4 +618,86 @@ async fn an_undo_before_anything_moved_holds_a_file_delivered_beside_its_origina
     let library = Library::new("films/Film.mp4", "output/Film.mkv");
     library.undo().await.unwrap();
     library.assert_files(&[("films/Film.mp4", ORIGINAL), ("output/Film.mkv", CONVERTED)]);
+}
+
+impl Library {
+    /// Deletes the held file `held` while `kept` stays, which are to have these contents.
+    async fn delete(
+        &self,
+        (held, held_content): (&str, &str),
+        (kept, kept_content): (&str, &str),
+    ) -> Result<bool, String> {
+        let (held, kept) = (self.path(held), self.path(kept));
+        let files = [(&held, bytes(held_content)), (&kept, bytes(kept_content))];
+        let is_there = check_deletion(&files).await?;
+        if is_there {
+            delete_held(&held)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(is_there)
+    }
+}
+
+const TITLE: &str = "films/Film.mkv";
+
+#[tokio::test]
+async fn a_held_original_is_deleted_while_its_converted_file_is_whole() {
+    let library = Library::new("films/Film.mp4", "output/Film.mkv");
+    library.replace().await.unwrap();
+    library.write(".voom-held/other/Else.mp4.8.voom-held", "else");
+    let (held, kept) = ((HELD, ORIGINAL), (TITLE, CONVERTED));
+
+    let refused = [
+        ((HELD, "another"), kept, "Film.mp4.7.voom-held has other"),
+        (held, (TITLE, "Converted"), "Film.mkv has other content"),
+        (held, ("films/No.mkv", CONVERTED), "No.mkv is missing"),
+        (kept, held, "is not in a holding folder"),
+    ];
+    let before = library.files();
+    for (held, kept, why) in refused {
+        let reason = library.delete(held, kept).await.unwrap_err();
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(library.files(), before);
+    }
+
+    assert_eq!(library.delete(held, kept).await, Ok(true));
+    library.assert_files(&[
+        (TITLE, CONVERTED),
+        (".voom-held/other/Else.mp4.8.voom-held", "else"),
+    ]);
+    assert!(!library.path(".voom-held/films").exists());
+    // Somebody else, or an earlier try, deleted it.
+    assert_eq!(library.delete(held, kept).await, Ok(false));
+    let reason = library.delete(held, ("films/No.mkv", CONVERTED)).await;
+    assert!(reason.is_err());
+
+    library
+        .delete((".voom-held/other/Else.mp4.8.voom-held", "else"), kept)
+        .await
+        .unwrap();
+    assert!(library.path(".voom-held").exists());
+}
+
+#[tokio::test]
+async fn an_undo_without_any_file_does_not_say_that_nothing_changed() {
+    let library = Library::new("films/Film.mp4", "output/Film.mkv");
+    library.replace().await.unwrap();
+    std::fs::remove_file(library.path(HELD)).unwrap();
+    assert!(matches!(library.undo().await, Err(Failure::Unchanged(_))));
+    std::fs::remove_file(library.path(TITLE)).unwrap();
+    assert!(matches!(library.undo().await, Err(Failure::Stuck(_))));
+}
+
+#[tokio::test]
+async fn the_space_of_every_root_that_answers_is_reported() {
+    let folder = TempDir::new().unwrap();
+    let roots = HashMap::from([
+        (3, folder.path().to_owned()),
+        (4, folder.path().join("missing")),
+    ]);
+    let space = free_space(&roots).await;
+    assert_eq!(space.len(), 1);
+    assert_eq!(space[0].storage_root_id, StorageRootId(3));
+    assert!(space[0].total_bytes > 0 && space[0].free_bytes <= space[0].total_bytes);
 }

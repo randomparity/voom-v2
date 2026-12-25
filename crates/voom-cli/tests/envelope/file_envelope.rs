@@ -108,6 +108,10 @@ async fn originals_that_cannot_be_moved_are_refused_and_named() {
     let (exit, json) = command(&url, &["original", "list"], &[]);
     assert_eq!(exit, Some(0), "{json}");
     assert_eq!(json["data"]["replacements"], serde_json::json!([]));
+    let (exit, json) = command(&url, &["original", "purge"], &[]);
+    assert_eq!(exit, Some(0), "{json}");
+    let nothing = serde_json::json!({"deleted": 0, "not_deleted": 0, "files": []});
+    assert_eq!(json["data"], nothing);
 }
 
 #[tokio::test]
@@ -124,6 +128,9 @@ async fn a_library_root_allows_to_replace_originals_for_a_number_of_days() {
         let (exit, json) = command(&url, &update, args);
         assert_eq!(exit, Some(0), "{json}");
         assert_eq!(json["data"]["hold_originals_days"], serde_json::json!(days));
+        let (_, json) = command(&url, &["original", "list"], &[]);
+        let storage = &json["data"]["storage"][0];
+        assert_eq!(storage["hold_originals_days"], serde_json::json!(days));
     }
     let (exit, json) = command(&url, &update, &["--hold-originals-days", "0"]);
     assert_eq!(exit, Some(1), "{json}");

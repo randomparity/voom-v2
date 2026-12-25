@@ -371,4 +371,4 @@ impl From<Located> for CheckedFile {
 
 #[cfg(test)]
 #[path = "check_original_test.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

@@ -16,7 +16,6 @@ use voom_policy::{PolicyInputSetDraft, TargetRef};
 use voom_store::repo::execution::workflow_summaries::FilePhaseSummary;
 use voom_store::repo::media::artifacts::CommitPlacementState;
 use voom_store::repo::media::identity::{FileLocation, FileLocationAddress, SqliteIdentityRepo};
-use voom_store::repo::media::original_swaps::OriginalSwapState;
 
 use crate::ControlPlane;
 use crate::artifact::fs::{canonical_existing_file_no_symlink, observe_regular_file};
@@ -1116,7 +1115,7 @@ impl ControlPlane {
     ) -> Result<Option<FileLocation>, VoomError> {
         // A converted file that replaced the original has its title (ADR 0184).
         let version = match self.original_swaps().latest(asset_id).await? {
-            Some(swap) if swap.state == OriginalSwapState::Held => swap.converted_version_id,
+            Some(swap) if swap.is_replaced() => swap.converted_version_id,
             _ => {
                 let versions = self
                     .identity()

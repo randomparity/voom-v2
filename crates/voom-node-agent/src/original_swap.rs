@@ -1,18 +1,21 @@
-//! Moves the files when an original is replaced or put back (ADR 0184).
+//! Moves the files when an original is replaced or put back (ADR 0184), and deletes held files
+//! (ADR 0185).
 //!
 //! Which steps are done is read from the files themselves: a task that was stopped at any point
 //! is run again from its start and goes on where it was. No step overwrites a file.
 
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use rand::rngs::StdRng;
 use tokio::sync::watch;
+use voom_core::ids::OriginalSwapId;
 use voom_core::{StorageRootId, VoomError};
 use voom_worker_protocol::{
-    OriginalSwapAction, OriginalSwapReport, OriginalSwapResult, OriginalSwapTask,
-    OriginalSwapsOpenRequest, SwappedFile,
+    HeldFileDeletion, OriginalSwapAction, OriginalSwapReport, OriginalSwapResult, OriginalSwapTask,
+    OriginalSwapsOpenRequest, StorageSpaceReport, SwappedFile,
 };
 
 use crate::client::{CommitObservedFacts, RetryRequest};
@@ -24,7 +27,7 @@ use crate::runtime::{
     CoordinatorExit, RuntimeFatal, ShutdownKind, centered_jitter, new_key, until_shutdown,
 };
 
-/// Replace originals and put them back until shutdown.
+/// Replace originals, put them back and delete held files until shutdown.
 pub(crate) async fn run_original_swap_coordinator(
     context: CommitCoordinatorContext,
     mut shutdown: watch::Receiver<ShutdownKind>,
@@ -50,18 +53,23 @@ async fn run_open_tasks(
     context: &CommitCoordinatorContext,
     shutdown: &watch::Receiver<ShutdownKind>,
 ) -> Result<(), VoomError> {
+    let Some(storage) = until_shutdown(shutdown, free_space(&context.storage_roots)).await else {
+        return Ok(());
+    };
     let request = RetryRequest::new(
         new_key("original-swaps-open"),
         &OriginalSwapsOpenRequest {
             node_id: context.node_id,
             incarnation_id: context.incarnation_id,
+            storage,
         },
     )?;
     let Some(open) = until_shutdown(shutdown, context.api.open_original_swaps(&request)).await
     else {
         return Ok(());
     };
-    for task in open?.swaps {
+    let open = open?;
+    for task in open.swaps {
         if *shutdown.borrow() != ShutdownKind::Running {
             return Ok(());
         }
@@ -75,21 +83,158 @@ async fn run_open_tasks(
                 "replacing an original is stuck"
             );
         }
-        let report = RetryRequest::new(
-            new_key("original-swap-report"),
-            &OriginalSwapReport {
-                node_id: context.node_id,
-                incarnation_id: context.incarnation_id,
-                epoch: task.epoch,
-                result,
-            },
-        )?;
-        context
-            .api
-            .report_original_swap(task.swap_id, &report)
-            .await?;
+        report(context, task.swap_id, task.epoch, result).await?;
+    }
+    if let Some(task) = open.deletion
+        && *shutdown.borrow() == ShutdownKind::Running
+        && let Some(result) = run_deletion(context, shutdown, &task).await
+    {
+        report(context, task.swap_id, task.epoch, result).await?;
     }
     Ok(())
+}
+
+async fn report(
+    context: &CommitCoordinatorContext,
+    id: OriginalSwapId,
+    epoch: u64,
+    result: OriginalSwapResult,
+) -> Result<(), VoomError> {
+    let report = RetryRequest::new(
+        new_key("original-swap-report"),
+        &OriginalSwapReport {
+            node_id: context.node_id,
+            incarnation_id: context.incarnation_id,
+            epoch,
+            result,
+        },
+    )?;
+    context
+        .api
+        .report_original_swap(id, &report)
+        .await
+        .map(|_| ())
+}
+
+/// The storage roots that answer. A file system that does not know its size is left out.
+async fn free_space(roots: &HashMap<u64, PathBuf>) -> Vec<StorageSpaceReport> {
+    let roots = roots.clone();
+    let measured = tokio::task::spawn_blocking(move || {
+        let measure = |(id, path): (u64, PathBuf)| {
+            let space = rustix::fs::statvfs(&path).ok()?;
+            (space.f_blocks > 0).then(|| StorageSpaceReport {
+                storage_root_id: StorageRootId(id),
+                total_bytes: space.f_blocks.saturating_mul(space.f_frsize),
+                free_bytes: space.f_bavail.saturating_mul(space.f_frsize),
+            })
+        };
+        roots.into_iter().filter_map(measure).collect()
+    });
+    measured.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the free space could not be read");
+        Vec::new()
+    })
+}
+
+/// `None` when the agent stops before the file was deleted.
+async fn run_deletion(
+    context: &CommitCoordinatorContext,
+    shutdown: &watch::Receiver<ShutdownKind>,
+    task: &HeldFileDeletion,
+) -> Option<OriginalSwapResult> {
+    let resolved = async {
+        let at = |locator| rooted_path(&context.storage_roots, task.storage_root_id, locator);
+        Ok::<_, VoomError>((
+            at(task.held.locator.as_str()).await?,
+            at(task.kept.locator.as_str()).await?,
+        ))
+    };
+    let (held, kept) = match resolved.await {
+        Ok(paths) => paths,
+        Err(error) => return Some(OriginalSwapResult::Unchanged(error.to_string())),
+    };
+    let files = [
+        (&held, facts(&task.held.file)),
+        (&kept, facts(&task.kept.file)),
+    ];
+    // Reading both files takes long and can be done again.
+    let checked = until_shutdown(shutdown, check_deletion(&files)).await?;
+    let deleted = match checked {
+        Ok(true) => delete_held(&held).await.map_err(|error| error.to_string()),
+        Ok(false) => Ok(()),
+        Err(reason) => Err(reason),
+    };
+    Some(match deleted {
+        Ok(()) => OriginalSwapResult::Done,
+        Err(reason) => OriginalSwapResult::Unchanged(reason),
+    })
+}
+
+/// Whether there is a held file to delete. An error says why it must stay.
+async fn check_deletion(
+    [(held, held_bytes), (kept, kept_bytes)]: &[(&PathBuf, CommitObservedFacts); 2],
+) -> Result<bool, String> {
+    if !held
+        .components()
+        .any(|part| part.as_os_str() == HOLDING_FOLDER)
+    {
+        return Err(format!("{} is not in a holding folder", held.display()));
+    }
+    let look = async |path: &Path| stamp(path).await.map_err(|error| error.to_string());
+    let before = (look(held).await?, look(kept).await?);
+    if before.1.is_none() {
+        return Err(format!("{} is missing", kept.display()));
+    }
+    for (path, bytes) in [(*held, held_bytes), (*kept, kept_bytes)] {
+        if path == *held && before.0.is_none() {
+            continue;
+        }
+        let found = observe(path).await.map_err(|error| error.to_string())?;
+        if found.as_ref() != Some(bytes) {
+            return Err(format!(
+                "{} has other content than recorded",
+                path.display()
+            ));
+        }
+    }
+    if (look(held).await?, look(kept).await?) != before {
+        return Err(format!(
+            "{} or {} was changed while they were compared",
+            held.display(),
+            kept.display()
+        ));
+    }
+    Ok(before.0.is_some())
+}
+
+/// Delete a held file and the folders that are empty then.
+async fn delete_held(held: &Path) -> Result<(), Error> {
+    if let Err(error) = tokio::fs::remove_file(held).await
+        // A share can report an error for a change that it made.
+        && !matches!(stamp(held).await, Ok(None))
+    {
+        return Err(Error::new(
+            error.kind(),
+            format!("cannot delete {}: {error}", held.display()),
+        ));
+    }
+    sync_folder(held).await;
+    for folder in held.ancestors().skip(1) {
+        // A folder that is not empty is not removed.
+        if folder.file_name().is_none_or(|name| name == HOLDING_FOLDER)
+            || tokio::fs::remove_dir(folder).await.is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn facts(file: &SwappedFile) -> CommitObservedFacts {
+    CommitObservedFacts {
+        size_bytes: file.size_bytes,
+        content_hash: file.content_hash.clone(),
+    }
 }
 
 /// `None` when the agent stops before a file was moved.
@@ -117,6 +262,9 @@ async fn run_task(
         Err(Failure::Stuck(reason)) => OriginalSwapResult::Stuck(reason),
     })
 }
+
+/// Scans leave this folder out.
+const HOLDING_FOLDER: &str = ".voom-held";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
@@ -177,10 +325,6 @@ impl Files {
         let at = |root: StorageRootId, locator| rooted_path(&context.storage_roots, root, locator);
         let root = task.storage_root_id;
         let title = at(root, task.title_locator.as_str()).await?;
-        let facts = |file: &SwappedFile| CommitObservedFacts {
-            size_bytes: file.size_bytes,
-            content_hash: file.content_hash.clone(),
-        };
         Ok(Self {
             original: at(root, task.original_locator.as_str()).await?,
             held: at(root, task.held_locator.as_str()).await?,
@@ -431,7 +575,9 @@ impl Files {
                 let reason = format!("the held original {} is missing", self.held.display());
                 let is_undone = stamp(&self.undone).await.map_err(stuck)?.is_some();
                 let is_other = found.is_some() && self.original != self.title;
-                return Err(if is_undone || is_other {
+                // Without any of the files the storage may not be there.
+                let is_gone = found.is_none() && stamp(&self.title).await.map_err(stuck)?.is_none();
+                return Err(if is_undone || is_other || is_gone {
                     stuck(reason)
                 } else {
                     unchanged(reason)

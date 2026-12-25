@@ -137,7 +137,10 @@ pub(crate) trait ControlPlaneApi: ToolRunReceiver + std::fmt::Debug + Send + Syn
         &self,
         _request: &RetryRequest<OriginalSwapsOpenRequest>,
     ) -> Result<OriginalSwapsOpenOutcome, VoomError> {
-        Ok(OriginalSwapsOpenOutcome { swaps: Vec::new() })
+        Ok(OriginalSwapsOpenOutcome {
+            swaps: Vec::new(),
+            deletion: None,
+        })
     }
 
     async fn report_original_swap(

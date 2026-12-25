@@ -13,13 +13,14 @@ use std::path::Path;
 use std::time::Instant;
 use tokio::task::JoinSet;
 
-use voom_core::{JobId, VoomError};
+use voom_core::{JobId, StorageRootId, VoomError};
 use voom_store::repo::execution::jobs::JobState;
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, FilePhaseSummary, NewPhaseSummary, PhaseSummary,
 };
 
 use crate::ControlPlane;
+use crate::cases::media::original_moves::MovedOriginal;
 
 use crate::workflow::execution::executor::{
     RunFailureMode, WorkflowExecutor, WorkflowFailureDisposition, keep_first_failure,
@@ -32,6 +33,7 @@ struct FileWindowRefill<'a> {
     active: &'a mut JoinSet<Result<FilePipelineOutcome, FilePipelineFailure>>,
     promotion_source_root: &'a Path,
     admission_gate: &'a FileAdmissionGate,
+    storage_roots: &'a [StorageRootId],
 }
 
 fn first_failure(errors: [Option<VoomError>; 3]) -> Option<VoomError> {
@@ -72,6 +74,8 @@ impl ControlPlane {
         let started = Instant::now();
         let promotion_source_root = self.promotion_source_root(&inputs.base_draft).await?;
         inputs.base_draft.media_snapshots.clear();
+        let storage_roots = self.storage_roots_of_run(&inputs).await?;
+        let mut replacements = Vec::new();
         let max_in_flight_files = inputs.options.file_window_limit()? as usize;
         let (mut pending, mut seeds_by_branch) = prepare_file_window_queues(&mut inputs);
         let mut active = JoinSet::new();
@@ -99,6 +103,7 @@ impl ControlPlane {
                             active: &mut active,
                             promotion_source_root: &promotion_source_root,
                             admission_gate: &admission_gate,
+                            storage_roots: &storage_roots,
                         },
                     )
                     .await
@@ -111,6 +116,7 @@ impl ControlPlane {
             match joined {
                 Ok(Ok(outcome)) => {
                     merge_run_summary(&mut last_run, outcome.last_run);
+                    replacements.extend(outcome.replacement);
                     if let Some(source) = outcome.continued_error {
                         keep_first_failure(&mut continued_error, source);
                     }
@@ -144,9 +150,24 @@ impl ControlPlane {
                 started.elapsed(),
             )
             .await?;
-        let last_run = Some(job_run);
-        let (phases, file_phases) = self.persist_sliding_phase_summaries(&inputs).await?;
-        let mut failure = first_failure([pipeline_error, supervisor_error, continued_error]);
+        self.finish_sliding_run(
+            &inputs,
+            job_run,
+            replacements,
+            [pipeline_error, supervisor_error, continued_error],
+        )
+        .await
+    }
+
+    async fn finish_sliding_run(
+        &self,
+        inputs: &PhaseLoopInputs,
+        job_run: crate::workflow::WorkflowRunSummary,
+        replacements: Vec<MovedOriginal>,
+        errors: [Option<VoomError>; 3],
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let (phases, file_phases) = self.persist_sliding_phase_summaries(inputs).await?;
+        let mut failure = first_failure(errors);
         if failure.is_none() {
             failure = self.blocked_file_error(&file_phases).await?;
         }
@@ -154,19 +175,29 @@ impl ControlPlane {
             return self
                 .finish_sliding_failure(
                     inputs.job_id,
-                    last_run.as_ref(),
+                    Some(&job_run),
                     phases,
                     file_phases,
+                    replacements,
                     source,
                 )
                 .await;
         }
-        self.finalize_succeeded_run(inputs.job_id, last_run.as_ref(), phases, file_phases)
-            .await
-            .map_err(CoordinatorError::from)
+        self.finalize_succeeded_run(
+            inputs.job_id,
+            Some(&job_run),
+            phases,
+            file_phases,
+            replacements,
+        )
+        .await
+        .map_err(CoordinatorError::from)
     }
 
-    async fn file_window_job_error(&self, job_id: JobId) -> Result<Option<VoomError>, VoomError> {
+    pub(super) async fn file_window_job_error(
+        &self,
+        job_id: JobId,
+    ) -> Result<Option<VoomError>, VoomError> {
         let job = self
             .jobs()
             .get(job_id)
@@ -192,6 +223,18 @@ impl ControlPlane {
         max_in_flight_files: usize,
         refill: FileWindowRefill<'_>,
     ) -> Result<(), VoomError> {
+        if refill.pending.is_empty() || refill.active.len() >= max_in_flight_files {
+            return Ok(());
+        }
+        let has_space = self.has_space_for_more_files(
+            inputs.job_id,
+            refill.storage_roots,
+            !refill.active.is_empty(),
+            refill.pending.len(),
+        );
+        if !has_space.await? {
+            return Ok(());
+        }
         while refill.active.len() < max_in_flight_files {
             let Some(progress) = refill
                 .admission_gate
@@ -412,6 +455,7 @@ impl ControlPlane {
         last_run: Option<&crate::workflow::WorkflowRunSummary>,
         phases: Vec<PhaseSummary>,
         file_phases: Vec<FilePhaseSummary>,
+        replacements: Vec<MovedOriginal>,
         source: VoomError,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let now = self.clock().now();
@@ -426,6 +470,7 @@ impl ControlPlane {
                 summary,
                 phases,
                 file_phases,
+                replacements,
             }),
         })
     }

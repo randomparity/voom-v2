@@ -92,6 +92,11 @@ impl ControlPlane {
             .identity()
             .list_live_file_locations_by_version(file_version_id)
             .await?;
+        if locations.is_empty()
+            && let Some(swap) = self.replacement_of_original(file_version_id).await?
+        {
+            return Ok(swap.original_locator.as_str().to_owned());
+        }
         let path = locations
             .iter()
             .find_map(|location| match &location.address {

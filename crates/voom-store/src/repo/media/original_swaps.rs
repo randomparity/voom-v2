@@ -3,7 +3,7 @@
 use serde_json::Value;
 use sqlx::sqlite::{SqlitePool, SqliteRow};
 use sqlx::{Row, Sqlite};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use voom_core::ids::OriginalSwapId;
 use voom_core::{
     FileAssetId, FileVersionId, JobId, NodeId, ProviderRelativeLocator, StorageRootId, TicketId,
@@ -25,8 +25,12 @@ pub enum OriginalSwapState {
     Refused,
     /// The agent is to put the original back.
     Undoing,
-    /// The original is back.
+    /// The original is back, and the converted file is held.
     Undone,
+    /// The agent is to delete the held file.
+    Deleting,
+    /// The held file was deleted.
+    Deleted,
 }
 
 impl OriginalSwapState {
@@ -38,6 +42,8 @@ impl OriginalSwapState {
             Self::Refused => "refused",
             Self::Undoing => "undoing",
             Self::Undone => "undone",
+            Self::Deleting => "deleting",
+            Self::Deleted => "deleted",
         }
     }
 
@@ -48,6 +54,8 @@ impl OriginalSwapState {
             Self::Refused,
             Self::Undoing,
             Self::Undone,
+            Self::Deleting,
+            Self::Deleted,
         ]
         .into_iter()
         .find(|state| state.as_str() == value)
@@ -58,12 +66,6 @@ impl OriginalSwapState {
     #[must_use]
     pub const fn is_moving(self) -> bool {
         matches!(self, Self::Replacing | Self::Undoing)
-    }
-
-    /// Whether another replacement of the same file has to wait for this one.
-    #[must_use]
-    pub const fn is_open(self) -> bool {
-        self.is_moving() || matches!(self, Self::Held)
     }
 }
 
@@ -108,7 +110,46 @@ pub struct OriginalSwap {
     pub undone_locator: ProviderRelativeLocator,
     pub requested_at: OffsetDateTime,
     pub held_at: Option<OffsetDateTime>,
+    /// Since when the original is back and the converted file is held instead.
+    pub undone_at: Option<OffsetDateTime>,
+    /// The last request to delete the held file.
+    pub deletion_tried_at: Option<OffsetDateTime>,
     pub changed_at: OffsetDateTime,
+}
+
+impl OriginalSwap {
+    /// Whether the converted file has the original's place.
+    #[must_use]
+    pub const fn is_replaced(&self) -> bool {
+        matches!(self.state, OriginalSwapState::Held) || self.is_original_going()
+    }
+
+    /// Whether the held original is being deleted or was deleted.
+    #[must_use]
+    pub const fn is_original_going(&self) -> bool {
+        matches!(
+            self.state,
+            OriginalSwapState::Deleting | OriginalSwapState::Deleted
+        ) && self.undone_at.is_none()
+    }
+
+    /// When the holding time began of the file that is held now.
+    #[must_use]
+    pub const fn holding_since(&self) -> Option<OffsetDateTime> {
+        match self.state {
+            OriginalSwapState::Held => self.held_at,
+            OriginalSwapState::Undone => self.undone_at,
+            _ => None,
+        }
+    }
+}
+
+/// The held files of a storage root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldFiles {
+    pub bytes: u64,
+    /// How many files are being deleted.
+    pub deleting: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -185,13 +226,15 @@ impl SqliteOriginalSwapRepo {
     ) -> Result<(), VoomError> {
         let result = sqlx::query(
             "UPDATE original_swaps SET state = ?, stuck = ?, reason = ?, epoch = ?, held_at = ?, \
-             changed_at = ? WHERE id = ?",
+             undone_at = ?, deletion_tried_at = ?, changed_at = ? WHERE id = ?",
         )
         .bind(swap.state.as_str())
         .bind(i64::from(swap.stuck))
         .bind(&swap.reason)
         .bind(number(swap.epoch)?)
         .bind(swap.held_at.map(iso8601).transpose()?)
+        .bind(swap.undone_at.map(iso8601).transpose()?)
+        .bind(swap.deletion_tried_at.map(iso8601).transpose()?)
         .bind(iso8601(swap.changed_at)?)
         .bind(number(swap.id.0)?)
         .execute(tx.raw_conn())
@@ -276,6 +319,144 @@ impl SqliteOriginalSwapRepo {
         .map_err(|error| VoomError::database_context("original_swaps of a node", error))?
         .iter()
         .map(decode)
+        .collect()
+    }
+
+    /// The oldest request to delete a held file of this node.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn deleting_for_owner_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        owner: NodeId,
+    ) -> Result<Option<OriginalSwap>, VoomError> {
+        sqlx::query(
+            "SELECT s.* FROM original_swaps s JOIN library_roots r ON r.id = s.storage_root_id \
+             WHERE s.state = 'deleting' AND r.owner_node_id = ? \
+             ORDER BY s.deletion_tried_at, s.id LIMIT 1",
+        )
+        .bind(number(owner.0)?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps to delete", error))?
+        .as_ref()
+        .map(decode)
+        .transpose()
+    }
+
+    /// The held files whose holding time is over, or being deleted, oldest first.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn due_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Vec<OriginalSwap>, VoomError> {
+        let rows = sqlx::query(
+            "SELECT s.*, r.hold_originals_days AS days \
+             FROM original_swaps s JOIN library_roots r ON r.id = s.storage_root_id \
+             WHERE s.state = 'deleting' \
+                OR (s.state IN ('held', 'undone') AND r.hold_originals_days IS NOT NULL) \
+             ORDER BY s.id",
+        )
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps due", error))?;
+        let mut due = Vec::new();
+        for row in &rows {
+            let swap = decode(row)?;
+            let days: Option<i64> = row.try_get("days").map_err(row_err)?;
+            let is_over = swap
+                .holding_since()
+                .zip(days)
+                .is_some_and(|(since, days)| since + Duration::days(days) <= now);
+            if swap.state == OriginalSwapState::Deleting || is_over {
+                due.push(swap);
+            }
+        }
+        Ok(due)
+    }
+
+    /// When a held file was deleted last in this storage root.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn last_deletion_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+    ) -> Result<Option<OffsetDateTime>, VoomError> {
+        let last: Option<String> = sqlx::query_scalar(
+            "SELECT MAX(changed_at) FROM original_swaps \
+             WHERE state = 'deleted' AND storage_root_id = ?",
+        )
+        .bind(number(root.0)?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps deleted", error))?;
+        last.as_deref().map(parse_iso8601).transpose()
+    }
+
+    /// How many bytes the held files of a storage root have, and how many of them are being
+    /// deleted now.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn held_in_root_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+    ) -> Result<HeldFiles, VoomError> {
+        let (bytes, deleting): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(versions.size_bytes), 0), \
+                    COUNT(*) FILTER (WHERE s.state = 'deleting') \
+             FROM original_swaps s JOIN file_versions versions ON versions.id = \
+                 CASE WHEN s.undone_at IS NULL THEN s.original_version_id \
+                      ELSE s.converted_version_id END \
+             WHERE s.state IN ('held', 'undone', 'deleting') AND s.storage_root_id = ?",
+        )
+        .bind(number(root.0)?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("held files of a root", error))?;
+        Ok(HeldFiles {
+            bytes: u64_from_i64(bytes, module_path!())?,
+            deleting: u64_from_i64(deleting, module_path!())?,
+        })
+    }
+
+    /// The storage roots with the originals of the files that these versions are of.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn roots_of_originals_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        versions: &[FileVersionId],
+    ) -> Result<Vec<StorageRootId>, VoomError> {
+        let ids = Value::from(versions.iter().map(|id| id.0).collect::<Vec<_>>()).to_string();
+        sqlx::query_scalar(
+            "WITH assets(id) AS (SELECT DISTINCT file_asset_id FROM file_versions \
+                 WHERE id IN (SELECT value FROM json_each(?))) \
+             SELECT locations.storage_root_id FROM file_locations locations \
+             JOIN file_versions versions ON versions.id = locations.file_version_id \
+             WHERE versions.file_asset_id IN (SELECT id FROM assets) \
+               AND versions.produced_from_version_id IS NULL \
+               AND locations.retired_at IS NULL AND locations.storage_root_id IS NOT NULL \
+             UNION \
+             SELECT storage_root_id FROM original_swaps \
+             WHERE file_asset_id IN (SELECT id FROM assets) AND undone_at IS NULL \
+               AND state != 'refused' \
+             ORDER BY 1",
+        )
+        .bind(ids)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("roots of originals", error))?
+        .into_iter()
+        .map(|id| u64_from_i64(id, module_path!()).map(StorageRootId))
         .collect()
     }
 
@@ -408,7 +589,7 @@ impl SqliteOriginalSwapRepo {
     ) -> Result<Vec<OriginalSwap>, VoomError> {
         let ids = Value::from(originals.iter().map(|id| id.0).collect::<Vec<_>>()).to_string();
         sqlx::query(
-            "SELECT * FROM original_swaps WHERE state = 'undone' \
+            "SELECT * FROM original_swaps WHERE undone_at IS NOT NULL \
              AND original_version_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
         )
         .bind(ids)
@@ -446,7 +627,7 @@ impl SqliteOriginalSwapRepo {
 }
 
 /// Why no new use lease can be given on `scope`: its files are being moved, or were left neither
-/// here nor there.
+/// here nor there, or the held one is being deleted.
 pub(crate) async fn consult_original_swap_in_tx(
     tx: &mut StoreTx<'_>,
     scope: &LeaseScope,
@@ -470,7 +651,7 @@ pub(crate) async fn consult_original_swap_in_tx(
     };
     let swap = one(
         tx.raw_conn(),
-        &format!("state IN ('replacing', 'undoing') AND file_asset_id IN ({assets})"),
+        &format!("state IN ('replacing', 'undoing', 'deleting') AND file_asset_id IN ({assets})"),
         number(id)?,
     )
     .await?;
@@ -512,7 +693,10 @@ fn decode(row: &SqliteRow) -> Result<OriginalSwap, VoomError> {
     let text = |column: &str| row.try_get::<String, _>(column).map_err(row_err);
     let locator =
         |column: &'static str| ProviderRelativeLocator::parse_database(column, &text(column)?);
-    let held_at: Option<String> = row.try_get("held_at").map_err(row_err)?;
+    let time = |column: &str| -> Result<Option<OffsetDateTime>, VoomError> {
+        let value: Option<String> = row.try_get(column).map_err(row_err)?;
+        value.as_deref().map(parse_iso8601).transpose()
+    };
     Ok(OriginalSwap {
         id: OriginalSwapId(number("id")?),
         state: OriginalSwapState::parse(&text("state")?)?,
@@ -531,7 +715,9 @@ fn decode(row: &SqliteRow) -> Result<OriginalSwap, VoomError> {
         title_locator: locator("title_locator")?,
         undone_locator: locator("undone_locator")?,
         requested_at: parse_iso8601(&text("requested_at")?)?,
-        held_at: held_at.as_deref().map(parse_iso8601).transpose()?,
+        held_at: time("held_at")?,
+        undone_at: time("undone_at")?,
+        deletion_tried_at: time("deletion_tried_at")?,
         changed_at: parse_iso8601(&text("changed_at")?)?,
     })
 }

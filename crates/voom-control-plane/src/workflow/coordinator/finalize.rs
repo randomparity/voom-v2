@@ -24,6 +24,7 @@ use voom_store::repo::media::identity::MediaSnapshot;
 use voom_worker_protocol::{MediaDispatch, decode_media_dispatch};
 
 use crate::ControlPlane;
+use crate::cases::media::original_moves::MovedOriginal;
 use crate::kept_originals::is_original_kept;
 use crate::workflow::coordinator::planning::{job_grain_summary, zero_phase_summary};
 use crate::workflow::coordinator::{CoordinatorOutcome, Disposition, PhaseFile};
@@ -515,6 +516,7 @@ impl ControlPlane {
         last_run: Option<&crate::workflow::WorkflowRunSummary>,
         phases: Vec<PhaseSummary>,
         file_phases: Vec<FilePhaseSummary>,
+        replacements: Vec<MovedOriginal>,
     ) -> Result<CoordinatorOutcome, VoomError> {
         let now = self.clock().now();
         self.succeed_job(job_id, now).await?;
@@ -527,6 +529,7 @@ impl ControlPlane {
             summary,
             phases,
             file_phases,
+            replacements,
         })
     }
 
@@ -1242,6 +1245,7 @@ impl ControlPlane {
             summary,
             phases: Vec::new(),
             file_phases: seed_file_phases,
+            replacements: Vec::new(),
         })
     }
 }

@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 
-use voom_core::{JobId, VoomError};
+use voom_core::{FileAssetId, JobId, VoomError};
 use voom_plan::{PlanningContext, PlanningRequest};
 use voom_policy::PolicyInputSetDraft;
 use voom_store::repo::execution::policy_decisions::DecisionSubject;
@@ -56,11 +56,13 @@ pub(super) struct PhaseLoop<'a> {
     output_dir: Option<PathBuf>,
     /// Do steps again that kept the original before.
     retest: bool,
+    replace_originals: bool,
     file_phases: Vec<FilePhaseSummary>,
     last_run: Option<crate::workflow::WorkflowRunSummary>,
     continued_error: Option<VoomError>,
     promotable_branches: BTreeSet<String>,
     branch_id: Option<String>,
+    asset_id: Option<FileAssetId>,
     promotion_source_root: PathBuf,
     promotion_source_dir: Option<PathBuf>,
     admission_gate: FileAdmissionGate,
@@ -77,6 +79,8 @@ impl<'a> PhaseLoop<'a> {
         // The conversion below drops the output dir: only promotion uses it.
         let output_dir = inputs.options.output_dir.clone();
         let retest = inputs.options.retest;
+        let replace_originals = inputs.options.replace_originals;
+        let asset_id = inputs.files.first().map(|file| file.asset_id);
         let mut base_draft = inputs.base_draft;
         base_draft.media_snapshots.clear();
         let executor = WorkflowExecutor::with_options(
@@ -106,11 +110,13 @@ impl<'a> PhaseLoop<'a> {
             files: inputs.files,
             output_dir,
             retest,
+            replace_originals,
             file_phases: inputs.seed_file_phases,
             last_run: None,
             continued_error: None,
             promotable_branches,
             branch_id,
+            asset_id,
             promotion_source_root,
             promotion_source_dir,
             admission_gate,
@@ -380,10 +386,25 @@ impl<'a> PhaseLoop<'a> {
             .mark_file_terminal(self.job_id, &branch_id, self.control_plane.clock().now())
             .await
             .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
+        // The file is finished: whatever becomes of its original does not fail the run (ADR 0185).
+        let replacement = match self.asset_id {
+            Some(asset) if self.replace_originals && self.is_complete(&branch_id) => self
+                .control_plane
+                .replace_original_in_run(self.job_id, asset)
+                .await
+                .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?,
+            _ => None,
+        };
         Ok(FilePipelineOutcome {
             last_run: self.last_run,
             continued_error: self.continued_error,
+            replacement,
         })
+    }
+
+    /// Whether no phase of the file was blocked or failed.
+    fn is_complete(&self, branch_id: &str) -> bool {
+        self.promotable_branches.contains(branch_id) && self.continued_error.is_none()
     }
 
     fn enter_phase(&mut self, phase_ordinal: u32) -> Option<PhaseEntry> {
