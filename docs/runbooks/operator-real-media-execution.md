@@ -1076,6 +1076,7 @@ command names them and asks for `--root <ROOT_ID>`. The output has:
 - `runs`, newest first. Each phase lists its `decisions`, with the facts, conditions and values that
   were seen, and its `work`, with every attempt, failure and command.
 - `checks`, newest first: each `voom original check` of the file, with its result and commands.
+- `replacements`, oldest first: each `voom original replace` of the file, and what became of it.
 - `scan_commands`: the FFprobe commands of the scans that found the file.
 
 If VOOM refuses to run a phase as planned, its decisions can say `run` although nothing ran. The
@@ -1111,6 +1112,46 @@ The FFmpeg worker of the node that owns the files needs `check_finished_file` in
 Add it, start the agent again and repeat the command if it says that no worker can compare files.
 The check does not judge picture quality and cannot find all damage. For example, a cut `.ts`,
 `.mpg`, `.vob` or `.ogv` file looks complete ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
+
+### Replace an original with its converted file
+
+VOOM adds converted files and leaves originals alone until you ask for more. To let converted files
+take the place of their originals, allow it for the library root first:
+
+```
+voom library root update --root-id <root_id> --hold-originals-days 30
+```
+
+This is the number of days that a replaced original is held at least. Then:
+
+```
+voom original replace "<path>"
+voom original replace --job <job_id>
+```
+
+The first form takes the path of the original or the converted file. The second takes every file of a
+job that has a converted file. For each file, VOOM checks the converted file against its original as
+described above, copies it beside the original, moves the original to the folder `.voom-held` of the
+library root, and gives the converted file the original's name, date and permissions. The former
+converted file in the output folder is removed. No step overwrites a file.
+
+A file stays as it is, with a reason, when the check finds a problem, the converted file has fewer
+audio or subtitle tracks and no remux step chose them, a later phase of its job failed, the new name
+is taken, the original was changed or has several hard links, or the file is locked, scanned or
+still worked on. The exit code is 2 when a file was not replaced; the other files of the job are.
+
+`voom original undo "<path>"` or `voom original undo --job <job_id>` puts the original back and moves the
+converted file to `.voom-held`. Later runs leave that original alone unless they get `--retest`.
+A converted file that is still in the output folder stays there: delete it if you do not want it, since
+a scan that covers that folder takes it in as a new file.
+
+`voom original list` shows every replacement: where the original is held, and until when. With
+`stuck: true` the files were left half way, for example because the storage went away. Both files are
+still there. Put the `reason` right and repeat `replace`, or use `undo`. If an undo got stuck, repeat
+`undo`.
+
+Do not move or delete files in `.voom-held` yourself. Held originals use as much space as before;
+this version does not delete them ([ADR 0184](../adr/0184-replace-originals-with-a-holding-folder.md)).
 
 ### Before you share output
 

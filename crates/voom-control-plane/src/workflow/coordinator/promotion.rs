@@ -16,6 +16,7 @@ use voom_policy::{PolicyInputSetDraft, TargetRef};
 use voom_store::repo::execution::workflow_summaries::FilePhaseSummary;
 use voom_store::repo::media::artifacts::CommitPlacementState;
 use voom_store::repo::media::identity::{FileLocation, FileLocationAddress, SqliteIdentityRepo};
+use voom_store::repo::media::original_swaps::OriginalSwapState;
 
 use crate::ControlPlane;
 use crate::artifact::fs::{canonical_existing_file_no_symlink, observe_regular_file};
@@ -1109,24 +1110,36 @@ impl ControlPlane {
             .map(|path| Some(PromotionSource::Original(path)))
     }
 
-    async fn first_rooted_asset_location(
+    pub(crate) async fn first_rooted_asset_location(
         &self,
         asset_id: FileAssetId,
     ) -> Result<Option<FileLocation>, VoomError> {
-        let versions = self
-            .identity()
-            .list_file_versions_by_asset(asset_id)
-            .await?;
-        let Some(first) = versions.first() else {
-            return Ok(None);
+        // A converted file that replaced the original has its title (ADR 0184).
+        let version = match self.original_swaps().latest(asset_id).await? {
+            Some(swap) if swap.state == OriginalSwapState::Held => swap.converted_version_id,
+            _ => {
+                let versions = self
+                    .identity()
+                    .list_file_versions_by_asset(asset_id)
+                    .await?;
+                let Some(first) = versions.first() else {
+                    return Ok(None);
+                };
+                first.id
+            }
         };
-        let locations = self
+        let mut locations = self
             .identity()
-            .list_file_locations_by_version(first.id)
+            .list_file_locations_by_version(version)
             .await?;
-        Ok(locations
-            .into_iter()
-            .find(|location| matches!(location.address, FileLocationAddress::Rooted { .. })))
+        locations.retain(|location| matches!(location.address, FileLocationAddress::Rooted { .. }));
+        let live = locations
+            .iter()
+            .position(|location| location.retired_at.is_none());
+        Ok(match live {
+            Some(live) => Some(locations.swap_remove(live)),
+            None => locations.into_iter().next(),
+        })
     }
 
     /// Move a terminal artifact into `dest_dir`, repoint its location, and mark

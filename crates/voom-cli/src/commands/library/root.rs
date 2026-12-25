@@ -42,6 +42,7 @@ pub struct LibraryRootData {
     pub default_output_root_id: Option<u64>,
     pub default_staging_root_id: Option<u64>,
     pub default_backup_root_id: Option<u64>,
+    pub hold_originals_days: Option<u32>,
     pub enabled: bool,
     pub effectively_available: bool,
     pub availability_reason: String,
@@ -74,6 +75,7 @@ impl From<EffectiveLibraryRoot> for LibraryRootData {
             default_output_root_id: root.default_output_root_id.map(|id| id.0),
             default_staging_root_id: root.default_staging_root_id.map(|id| id.0),
             default_backup_root_id: root.default_backup_root_id.map(|id| id.0),
+            hold_originals_days: root.hold_originals_days,
             enabled: root.enabled,
             effectively_available: effective.available,
             availability_reason: effective.reason.as_str().to_owned(),
@@ -189,6 +191,10 @@ async fn update(cp: &ControlPlane, local: Local, args: LibraryRootUpdateArgs) ->
             .backup_root
             .map(|id| Some(StorageRootId(id)))
             .or(args.clear_backup_root.then_some(None)),
+        hold_originals_days: args
+            .hold_originals_days
+            .map(Some)
+            .or(args.clear_hold_originals_days.then_some(None)),
     };
     emit_root(
         cp,

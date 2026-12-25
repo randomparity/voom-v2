@@ -54,10 +54,10 @@ pub enum OriginalCheckState {
 }
 
 /// A file version and where it is now.
-struct Located {
-    version: FileVersion,
-    location: FileLocation,
-    path: String,
+pub(super) struct Located {
+    pub(super) version: FileVersion,
+    pub(super) location: FileLocation,
+    pub(super) path: String,
 }
 
 impl ControlPlane {
@@ -75,8 +75,8 @@ impl ControlPlane {
         let (original, finished) = self
             .original_and_finished_in_tx(&mut tx, path, root)
             .await?;
-        let owner = self.owner_in_tx(&mut tx, &finished).await?;
-        if self.owner_in_tx(&mut tx, &original).await? != owner {
+        let owner = self.owner_in_tx(&mut tx, finished.root()?).await?;
+        if self.owner_in_tx(&mut tx, original.root()?).await? != owner {
             return Err(VoomError::Config(format!(
                 "{} and {} belong to different nodes, so no node can compare them",
                 original.path, finished.path
@@ -143,7 +143,7 @@ impl ControlPlane {
         }
     }
 
-    async fn original_and_finished_in_tx(
+    pub(super) async fn original_and_finished_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         path: &str,
@@ -164,7 +164,9 @@ impl ControlPlane {
         let mut family = Vec::new();
         for record in &versions {
             let version = self.file_version_in_tx(tx, record.id).await?;
+            // Undoing a replacement retires what was made from the original.
             if version.file_asset_id == named.file_asset_id
+                && version.retired_at.is_none()
                 && let Some(path) = live_paths(record).next()
             {
                 family.push((version, path.to_owned()));
@@ -187,7 +189,7 @@ impl ControlPlane {
         ))
     }
 
-    async fn file_version_in_tx(
+    pub(super) async fn file_version_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         id: FileVersionId,
@@ -211,8 +213,12 @@ impl ControlPlane {
         })
     }
 
-    async fn owner_in_tx(&self, tx: &mut StoreTx<'_>, file: &Located) -> Result<NodeId, VoomError> {
-        let (root_id, _) = file.location.rooted_address()?;
+    /// The owner of a storage root that can be used now.
+    pub(super) async fn owner_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        root_id: StorageRootId,
+    ) -> Result<NodeId, VoomError> {
         let root = self
             .libraries()
             .effective_library_root_in_tx(tx, root_id)
@@ -264,7 +270,7 @@ fn live_paths(version: &VersionRecord) -> impl Iterator<Item = &str> {
     live.map(|path| path.path.as_str())
 }
 
-fn ticket_kind() -> Result<TicketOperation, VoomError> {
+pub(super) fn ticket_kind() -> Result<TicketOperation, VoomError> {
     TicketOperation::new(format!(
         "{WORKFLOW_OPERATION_NAMESPACE}{}",
         OPERATION.as_str()
@@ -332,6 +338,10 @@ fn ticket_payload(
 }
 
 impl Located {
+    fn root(&self) -> Result<StorageRootId, VoomError> {
+        Ok(self.location.rooted_address()?.0)
+    }
+
     fn source(&self) -> Result<MediaSourceRef, VoomError> {
         let (storage_root_id, locator) = self.location.rooted_address()?;
         Ok(MediaSourceRef {
@@ -361,4 +371,4 @@ impl From<Located> for CheckedFile {
 
 #[cfg(test)]
 #[path = "check_original_test.rs"]
-mod tests;
+pub(super) mod tests;

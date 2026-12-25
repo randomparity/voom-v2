@@ -21,6 +21,7 @@ use super::artifact_commit_intents::consult_artifact_intent_lock_in_tx;
 use super::common::{
     checked_expiry, i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64,
 };
+use super::original_swaps::consult_original_swap_in_tx;
 use crate::tx::{begin_read_then_write, begin_write_first};
 
 // ============================================================================
@@ -602,6 +603,14 @@ impl SqliteUseLeaseRepo {
                 input.scope.type_str(),
                 input.scope.id_u64(),
                 reason,
+            )));
+        }
+
+        if let Some(reason) = consult_original_swap_in_tx(tx, &input.scope).await? {
+            return Err(VoomError::Conflict(format!(
+                "use_lease scope {} {} blocked by {reason}",
+                input.scope.type_str(),
+                input.scope.id_u64(),
             )));
         }
 

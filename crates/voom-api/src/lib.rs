@@ -23,6 +23,7 @@ pub const SCHEMA_VERSION: &str = "0";
 mod commit;
 pub mod config;
 mod execution;
+mod original_swap;
 mod protocol;
 pub mod recovery;
 mod scan;
@@ -64,6 +65,7 @@ fn base_router(state: AppState) -> axum::Router {
     let node_routes = axum::Router::new()
         .merge(commit::routes())
         .merge(execution::routes())
+        .merge(original_swap::routes())
         .merge(scan::routes())
         .route_layer(axum::middleware::from_fn(protocol::gate));
     axum::Router::new()

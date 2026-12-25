@@ -5,13 +5,13 @@ use super::*;
 use crate::cases::cp;
 use crate::cases::media::explain::ExplainSubject;
 
-async fn run(cp: &ControlPlane, sql: &'static str) {
+pub(in crate::cases::media) async fn run(cp: &ControlPlane, sql: &'static str) {
     sqlx::query(sql).execute(cp.pool_for_test()).await.unwrap();
 }
 
 /// `/synthetic-2.mkv` was made from `/synthetic-1.mkv`, and `/synthetic-3.mkv` is audio extracted
 /// from it.
-async fn converted_file(cp: &ControlPlane) {
+pub(in crate::cases::media) async fn converted_file(cp: &ControlPlane) {
     seed_synthetic_rooted_locations(cp.pool_for_test(), 1, 3)
         .await
         .unwrap();
@@ -25,7 +25,7 @@ async fn converted_file(cp: &ControlPlane) {
     }
 }
 
-async fn checking_worker(cp: &ControlPlane) {
+pub(in crate::cases::media) async fn checking_worker(cp: &ControlPlane) {
     for sql in [
         "INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at, node_id) \
          VALUES (4, 'w', 'local', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
@@ -40,7 +40,12 @@ async fn checking_worker(cp: &ControlPlane) {
     }
 }
 
-async fn finish(cp: &ControlPlane, record: u64, state: &str, result: Option<Value>) {
+pub(in crate::cases::media) async fn finish(
+    cp: &ControlPlane,
+    record: u64,
+    state: &str,
+    result: Option<Value>,
+) {
     sqlx::query("UPDATE tickets SET state = ?, result = ? WHERE id = ?")
         .bind(state)
         .bind(result.map(|result| result.to_string()))

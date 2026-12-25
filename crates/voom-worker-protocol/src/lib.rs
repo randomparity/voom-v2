@@ -62,6 +62,10 @@ pub use operations::dispatch::{
     MediaVerifyArtifactDispatch, decode_media_dispatch,
 };
 pub use operations::hash_file::{HashFileRequest, HashFileResult, HashedSidecar};
+pub use operations::original_swap::{
+    OriginalSwapAction, OriginalSwapReport, OriginalSwapReportOutcome, OriginalSwapResult,
+    OriginalSwapTask, OriginalSwapsOpenOutcome, OriginalSwapsOpenRequest, SwappedFile,
+};
 pub use operations::probe_file::{
     ExpectedFileFacts, MAX_PROBE_SNAPSHOT_BYTES, ObservedFileFacts, ProbeFileRequest,
     ProbeFileResult, ProbeFileStatus, ProbeGuard,

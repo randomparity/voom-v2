@@ -80,9 +80,9 @@ pub mod ids {
         AudioSynthesisDispatchAttemptId, AudioSynthesisOperationId, BackupId, BundleId, EventId,
         EvidenceId, ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId,
         FileLocationId, FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId,
-        MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
-        PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId, TicketId,
-        UseLeaseId, WorkerId,
+        MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, OriginalSwapId, PolicyDocumentId,
+        PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId,
+        TicketId, UseLeaseId, WorkerId,
     };
 }
 
@@ -220,4 +220,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;

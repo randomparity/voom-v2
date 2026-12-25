@@ -11,6 +11,7 @@ pub mod client;
 pub mod commit;
 pub mod config;
 pub mod media;
+mod original_swap;
 mod quality_folders;
 pub mod runtime;
 pub mod scan_client;

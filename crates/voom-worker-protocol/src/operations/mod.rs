@@ -3,6 +3,7 @@ pub(crate) mod backup;
 pub(crate) mod check_finished_file;
 pub(crate) mod dispatch;
 pub(crate) mod hash_file;
+pub(crate) mod original_swap;
 pub(crate) mod probe_file;
 pub(crate) mod publication;
 pub(crate) mod quality_report;

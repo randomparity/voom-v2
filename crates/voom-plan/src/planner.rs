@@ -301,8 +301,17 @@ impl<'a> PlanBuilder<'a> {
                 }
                 _ => Vec::new(),
             };
+            let left_alone = self.context.kept_originals.iter().find(|kept| {
+                kept.settings.is_none()
+                    && snapshot.target
+                        == TargetRef::FileVersion {
+                            id: kept.file_version_id,
+                        }
+            });
             let mut walk = StatementWalk::new(snapshot, &mut self.decisions, conditions);
-            if has_unresolved_run_if {
+            if let Some(kept) = left_alone {
+                walk.skip(operations, "operations", &kept.reason);
+            } else if has_unresolved_run_if {
                 let reason = insufficient_facts_reason(None, snapshot);
                 walk.block(operations, "operations", &reason);
             } else {

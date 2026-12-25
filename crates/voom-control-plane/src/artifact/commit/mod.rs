@@ -29,7 +29,8 @@ mod pipeline;
 pub(crate) mod commit_test_support;
 
 mod prepare;
-pub(crate) use prepare::prepare_owner_media_in_tx;
+
+pub(crate) use prepare::{evaluate_commit_safety_gate, prepare_owner_media_in_tx};
 pub use voom_worker_protocol::{
     CommitGroupCompleteOutcome, CommitGroupProof, OpenCommitGroupMember,
 };

@@ -1,0 +1,675 @@
+//! Moves the files when an original is replaced or put back (ADR 0184).
+//!
+//! Which steps are done is read from the files themselves: a task that was stopped at any point
+//! is run again from its start and goes on where it was. No step overwrites a file.
+
+use std::io::{Error, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use rand::rngs::StdRng;
+use tokio::sync::watch;
+use voom_core::{StorageRootId, VoomError};
+use voom_worker_protocol::{
+    OriginalSwapAction, OriginalSwapReport, OriginalSwapResult, OriginalSwapTask,
+    OriginalSwapsOpenRequest, SwappedFile,
+};
+
+use crate::client::{CommitObservedFacts, RetryRequest};
+use crate::commit::{
+    CommitCoordinatorContext, remove_file_if_exists, rooted_path, shutdown_settlement,
+    stream_copy_with_hash, try_observe_regular_file,
+};
+use crate::runtime::{
+    CoordinatorExit, RuntimeFatal, ShutdownKind, centered_jitter, new_key, until_shutdown,
+};
+
+/// Replace originals and put them back until shutdown.
+pub(crate) async fn run_original_swap_coordinator(
+    context: CommitCoordinatorContext,
+    mut shutdown: watch::Receiver<ShutdownKind>,
+    mut schedule_rng: StdRng,
+) -> CoordinatorExit {
+    loop {
+        if let Err(error) = run_open_tasks(&context, &shutdown).await {
+            return CoordinatorExit::Fatal(RuntimeFatal::ControlPlane(error));
+        }
+        let delay = centered_jitter(context.poll_interval, &mut schedule_rng);
+        if *shutdown.borrow() == ShutdownKind::Running {
+            tokio::select! {
+                _ = shutdown.changed() => {}
+                () = tokio::time::sleep(delay) => continue,
+            }
+        }
+        let kind = *shutdown.borrow();
+        return CoordinatorExit::Shutdown(shutdown_settlement(kind));
+    }
+}
+
+async fn run_open_tasks(
+    context: &CommitCoordinatorContext,
+    shutdown: &watch::Receiver<ShutdownKind>,
+) -> Result<(), VoomError> {
+    let request = RetryRequest::new(
+        new_key("original-swaps-open"),
+        &OriginalSwapsOpenRequest {
+            node_id: context.node_id,
+            incarnation_id: context.incarnation_id,
+        },
+    )?;
+    let Some(open) = until_shutdown(shutdown, context.api.open_original_swaps(&request)).await
+    else {
+        return Ok(());
+    };
+    for task in open?.swaps {
+        if *shutdown.borrow() != ShutdownKind::Running {
+            return Ok(());
+        }
+        let Some(result) = run_task(context, shutdown, &task).await else {
+            return Ok(());
+        };
+        if let OriginalSwapResult::Stuck(reason) = &result {
+            tracing::warn!(
+                swap_id = task.swap_id.0,
+                reason,
+                "replacing an original is stuck"
+            );
+        }
+        let report = RetryRequest::new(
+            new_key("original-swap-report"),
+            &OriginalSwapReport {
+                node_id: context.node_id,
+                incarnation_id: context.incarnation_id,
+                epoch: task.epoch,
+                result,
+            },
+        )?;
+        context
+            .api
+            .report_original_swap(task.swap_id, &report)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `None` when the agent stops before a file was moved.
+async fn run_task(
+    context: &CommitCoordinatorContext,
+    shutdown: &watch::Receiver<ShutdownKind>,
+    task: &OriginalSwapTask,
+) -> Option<OriginalSwapResult> {
+    let files = match Files::resolve(context, task).await {
+        Ok(files) => files,
+        // Where the files are is not known.
+        Err(error) => return Some(OriginalSwapResult::Stuck(error.to_string())),
+    };
+    let result = match task.action {
+        // The copy takes long and can be made again. The moves are quick and are not interrupted.
+        OriginalSwapAction::Replace => match until_shutdown(shutdown, files.prepare()).await? {
+            Ok(ready) => files.replace(ready).await,
+            Err(failure) => Err(failure),
+        },
+        OriginalSwapAction::Undo => files.undo().await,
+    };
+    Some(match result {
+        Ok(()) => OriginalSwapResult::Done,
+        Err(Failure::Unchanged(reason)) => OriginalSwapResult::Unchanged(reason),
+        Err(Failure::Stuck(reason)) => OriginalSwapResult::Stuck(reason),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// Every file is where it was before the task.
+    Unchanged(String),
+    Stuck(String),
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "map_err gives the error by value"
+)]
+fn unchanged(reason: impl ToString) -> Failure {
+    Failure::Unchanged(reason.to_string())
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "map_err gives the error by value"
+)]
+fn stuck(reason: impl ToString) -> Failure {
+    Failure::Stuck(reason.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ready {
+    /// The converted file is complete beside the original.
+    Prepared,
+    /// The original was moved by an earlier try.
+    Moved,
+}
+
+/// Gives a file a name that no file has.
+type Rename = fn(&Path, &Path) -> Result<(), Error>;
+
+#[derive(Debug)]
+struct Files {
+    original: PathBuf,
+    held: PathBuf,
+    /// The converted file before the replacement.
+    converted: PathBuf,
+    /// The copy of the converted file until it gets its title.
+    partial: PathBuf,
+    title: PathBuf,
+    undone: PathBuf,
+    original_bytes: CommitObservedFacts,
+    converted_bytes: CommitObservedFacts,
+    rename: Rename,
+    #[cfg(test)]
+    stop: tests::Stop,
+}
+
+impl Files {
+    async fn resolve(
+        context: &CommitCoordinatorContext,
+        task: &OriginalSwapTask,
+    ) -> Result<Self, VoomError> {
+        let at = |root: StorageRootId, locator| rooted_path(&context.storage_roots, root, locator);
+        let root = task.storage_root_id;
+        let title = at(root, task.title_locator.as_str()).await?;
+        let facts = |file: &SwappedFile| CommitObservedFacts {
+            size_bytes: file.size_bytes,
+            content_hash: file.content_hash.clone(),
+        };
+        Ok(Self {
+            original: at(root, task.original_locator.as_str()).await?,
+            held: at(root, task.held_locator.as_str()).await?,
+            converted: at(task.converted_root_id, task.converted_locator.as_str()).await?,
+            partial: title.with_file_name(format!(".voom-swap.{}.partial", task.swap_id.0)),
+            title,
+            undone: at(root, task.undone_locator.as_str()).await?,
+            original_bytes: facts(&task.original),
+            converted_bytes: facts(&task.converted),
+            rename: rename_to_free_name,
+            #[cfg(test)]
+            stop: tests::Stop::default(),
+        })
+    }
+
+    /// Called before every change of a file, so that a test can stop there.
+    #[cfg(not(test))]
+    #[expect(clippy::unused_self, reason = "a test stops here")]
+    fn step(&self) -> std::future::Ready<()> {
+        std::future::ready(())
+    }
+
+    #[cfg(test)]
+    async fn step(&self) {
+        self.stop.reached().await;
+    }
+
+    /// The converted file was delivered into the original's folder under the title it keeps.
+    fn is_in_place(&self) -> bool {
+        self.converted == self.title
+    }
+
+    /// Check the original and copy the converted file beside it.
+    async fn prepare(&self) -> Result<Ready, Failure> {
+        self.require_room_in_names().await?;
+        if stamp(&self.held).await.map_err(stuck)?.is_some() {
+            return Ok(Ready::Moved);
+        }
+        let Some(before) = stamp(&self.original).await.map_err(stuck)? else {
+            // It may be on a storage that is not there.
+            return Err(stuck(format!(
+                "neither the original {} nor its held file is there",
+                self.original.display()
+            )));
+        };
+        let prepared = self.prepare_beside(&before).await;
+        if prepared.is_err() {
+            self.discard_partial().await;
+        }
+        prepared.map(|()| Ready::Prepared)
+    }
+
+    /// The names in the holding folder are longer than the titles. That folder may not be there yet,
+    /// and only a folder that is there tells which names it takes.
+    async fn require_room_in_names(&self) -> Result<(), Failure> {
+        for path in [&self.held, &self.undone] {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            if let Err(error) = stamp(&self.original.with_file_name(name)).await
+                && error.kind() == ErrorKind::InvalidFilename
+            {
+                return Err(unchanged(format!(
+                    "the title is too long for the holding folder: {error}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_beside(&self, before: &Stamp) -> Result<(), Failure> {
+        let original = self.original.display();
+        if before.links > 1 {
+            return Err(unchanged(format!(
+                "the original {original} has {} names (hard links)",
+                before.links
+            )));
+        }
+        if self.title != self.original
+            && !self.is_in_place()
+            && let Some(other) = stamp(&self.title).await.map_err(unchanged)?
+            // `Film.MKV` and `Film.mkv` are one file where the case of letters does not count.
+            && other != *before
+        {
+            return Err(unchanged(format!(
+                "another file is already at {}",
+                self.title.display()
+            )));
+        }
+        let bytes = observe(&self.original).await.map_err(unchanged)?;
+        if bytes.as_ref() != Some(&self.original_bytes) {
+            return Err(unchanged(format!(
+                "the original {original} has changed since it was scanned"
+            )));
+        }
+        let new = if self.is_in_place() {
+            &self.title
+        } else {
+            self.step().await;
+            remove_file_if_exists(&self.partial)
+                .await
+                .map_err(unchanged)?;
+            stream_copy_with_hash(&self.converted, &self.partial)
+                .await
+                .map_err(unchanged)?;
+            &self.partial
+        };
+        self.step().await;
+        take_over_date_and_mode(&self.original, new)
+            .await
+            .map_err(|error| {
+                unchanged(format!("cannot set the date of {}: {error}", new.display()))
+            })?;
+        if observe(new).await.map_err(unchanged)?.as_ref() != Some(&self.converted_bytes) {
+            return Err(unchanged(format!(
+                "{} does not have the bytes of the converted file",
+                new.display()
+            )));
+        }
+        sync_folder(new).await;
+        if stamp(&self.original).await.map_err(unchanged)?.as_ref() != Some(before) {
+            return Err(unchanged(format!(
+                "the original {original} was changed while the converted file was copied"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn replace(&self, ready: Ready) -> Result<(), Failure> {
+        match ready {
+            Ready::Prepared => self.hold_original().await?,
+            Ready::Moved => self.check_held().await?,
+        }
+        if self.is_in_place() {
+            return match ready {
+                Ready::Prepared => Ok(()),
+                Ready::Moved => self.require(&self.title, &self.converted_bytes).await,
+            };
+        }
+        finish_move(&self.partial, &self.title)
+            .await
+            .map_err(stuck)?;
+        if stamp(&self.partial).await.map_err(stuck)?.is_some() {
+            if ready == Ready::Moved {
+                self.require(&self.partial, &self.converted_bytes).await?;
+            }
+            self.step().await;
+            if let Err(error) = move_file(self.rename, &self.partial, &self.title).await {
+                return Err(self.put_original_back(&error).await);
+            }
+        } else {
+            self.require(&self.title, &self.converted_bytes).await?;
+        }
+        self.remove_converted().await;
+        Ok(())
+    }
+
+    async fn hold_original(&self) -> Result<(), Failure> {
+        self.step().await;
+        let moved = async {
+            create_folders(&self.held).await?;
+            move_file(self.rename, &self.original, &self.held).await
+        }
+        .await;
+        let Err(error) = moved else {
+            return Ok(());
+        };
+        let reason = format!(
+            "cannot move the original {} to the holding folder: {error}",
+            self.original.display()
+        );
+        if !matches!(stamp(&self.held).await, Ok(None)) {
+            return Err(stuck(reason));
+        }
+        self.discard_partial().await;
+        Err(unchanged(reason))
+    }
+
+    /// The original was moved by an earlier try.
+    async fn check_held(&self) -> Result<(), Failure> {
+        finish_move(&self.original, &self.held)
+            .await
+            .map_err(stuck)?;
+        self.require(&self.held, &self.original_bytes).await?;
+        if self.is_other_file_at_original().await.map_err(stuck)? {
+            return Err(stuck(format!(
+                "a new file is at {}, the original is at {}",
+                self.original.display(),
+                self.held.display()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn put_original_back(&self, cause: &Error) -> Failure {
+        let reason = format!(
+            "cannot give the converted file the title {}: {cause}",
+            self.title.display()
+        );
+        if may_have_both_names(&self.partial, &self.title).await {
+            return Failure::Stuck(reason);
+        }
+        self.step().await;
+        match move_file(self.rename, &self.held, &self.original).await {
+            Ok(()) => {
+                self.discard_partial().await;
+                Failure::Unchanged(reason)
+            }
+            Err(error) => Failure::Stuck(format!(
+                "{reason}; the original stays at {}: {error}",
+                self.held.display()
+            )),
+        }
+    }
+
+    /// The converted file has its place now. Its former copy goes, unless it was changed.
+    async fn remove_converted(&self) {
+        self.step().await;
+        let removed = async {
+            if observe(&self.converted).await?.as_ref() == Some(&self.converted_bytes) {
+                remove_file_if_exists(&self.converted).await?;
+            }
+            Ok::<_, VoomError>(())
+        };
+        if let Err(error) = removed.await {
+            tracing::warn!(path = %self.converted.display(), %error, "a converted file stays");
+        }
+    }
+
+    async fn discard_partial(&self) {
+        self.step().await;
+        if let Err(error) = remove_file_if_exists(&self.partial).await {
+            tracing::warn!(path = %self.partial.display(), %error, "a partial copy stays");
+        }
+    }
+
+    /// Put the original back. The converted file is held instead, whatever happened to it.
+    async fn undo(&self) -> Result<(), Failure> {
+        finish_move(&self.held, &self.original)
+            .await
+            .map_err(stuck)?;
+        finish_move(&self.title, &self.undone)
+            .await
+            .map_err(stuck)?;
+        if stamp(&self.held).await.map_err(stuck)?.is_none() {
+            let found = observe(&self.original).await.map_err(stuck)?;
+            if found.as_ref() != Some(&self.original_bytes) {
+                let reason = format!("the held original {} is missing", self.held.display());
+                let is_undone = stamp(&self.undone).await.map_err(stuck)?.is_some();
+                let is_other = found.is_some() && self.original != self.title;
+                return Err(if is_undone || is_other {
+                    stuck(reason)
+                } else {
+                    unchanged(reason)
+                });
+            }
+            self.discard_partial().await;
+            // A replacement can get stuck before it moves a file that was delivered here.
+            if self.is_in_place() {
+                self.set_converted_aside().await?;
+            }
+            return Ok(());
+        }
+        let mut aside = stamp(&self.undone).await.map_err(stuck)?.is_some();
+        let failure = |reason: String| {
+            if aside {
+                stuck(reason)
+            } else {
+                unchanged(reason)
+            }
+        };
+        match observe(&self.held).await {
+            Ok(Some(bytes)) if bytes == self.original_bytes => {}
+            Ok(_) => {
+                return Err(failure(format!(
+                    "the held original {} has changed",
+                    self.held.display()
+                )));
+            }
+            Err(error) => return Err(failure(error.to_string())),
+        }
+        if self.is_other_file_at_original().await.map_err(stuck)? {
+            return Err(failure(format!(
+                "another file is already at {}",
+                self.original.display()
+            )));
+        }
+        if !aside {
+            aside = self.set_converted_aside().await?;
+        }
+        self.step().await;
+        let Err(error) = move_file(self.rename, &self.held, &self.original).await else {
+            // A replacement that got stuck can have left it.
+            self.discard_partial().await;
+            return Ok(());
+        };
+        let reason = format!(
+            "cannot move the original back to {}: {error}",
+            self.original.display()
+        );
+        if may_have_both_names(&self.held, &self.original).await {
+            return Err(stuck(reason));
+        }
+        if aside {
+            self.step().await;
+            if let Err(error) = move_file(self.rename, &self.undone, &self.title).await {
+                return Err(stuck(format!(
+                    "{reason}; the converted file stays at {}: {error}",
+                    self.undone.display()
+                )));
+            }
+        }
+        Err(unchanged(reason))
+    }
+
+    /// Returns whether there was a file to move.
+    async fn set_converted_aside(&self) -> Result<bool, Failure> {
+        if stamp(&self.title).await.map_err(unchanged)?.is_none()
+            || stamp(&self.undone).await.map_err(unchanged)?.is_some()
+        {
+            return Ok(false);
+        }
+        self.step().await;
+        let moved = async {
+            create_folders(&self.undone).await?;
+            move_file(self.rename, &self.title, &self.undone).await
+        };
+        let Err(error) = moved.await else {
+            return Ok(true);
+        };
+        let reason = format!(
+            "cannot move the converted file {}: {error}",
+            self.title.display()
+        );
+        Err(if may_have_both_names(&self.title, &self.undone).await {
+            stuck(reason)
+        } else {
+            unchanged(reason)
+        })
+    }
+
+    async fn is_other_file_at_original(&self) -> Result<bool, Error> {
+        let found = stamp(&self.original).await?;
+        Ok(found.is_some() && self.original != self.title && found != stamp(&self.title).await?)
+    }
+
+    async fn require(&self, path: &Path, bytes: &CommitObservedFacts) -> Result<(), Failure> {
+        match observe(path).await {
+            Ok(Some(found)) if found == *bytes => Ok(()),
+            Ok(Some(_)) => Err(stuck(format!("{} has other content", path.display()))),
+            Ok(None) => Err(stuck(format!("{} is missing", path.display()))),
+            Err(error) => Err(stuck(error)),
+        }
+    }
+}
+
+async fn observe(path: &Path) -> Result<Option<CommitObservedFacts>, VoomError> {
+    try_observe_regular_file(path).await
+}
+
+/// What shows that a file is still the same one without reading it.
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    links: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+async fn stamp(path: &Path) -> Result<Option<Stamp>, Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let named = |error: Error| Error::new(error.kind(), format!("{}: {error}", path.display()));
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(named(error)),
+    };
+    Ok(Some(Stamp {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        links: metadata.nlink(),
+        size: metadata.len(),
+        modified: metadata.modified().map_err(named)?,
+    }))
+}
+
+/// After an error: whether the file may have its new name beside the old one. Neither name may
+/// be removed then, because an error does not say what a share did.
+async fn may_have_both_names(from: &Path, to: &Path) -> bool {
+    match (stamp(from).await, stamp(to).await) {
+        (Ok(old), Ok(new)) => new.is_some() && new == old,
+        _ => true,
+    }
+}
+
+/// Move a file to a name that no file has, and write the change out.
+async fn move_file(rename: Rename, from: &Path, to: &Path) -> Result<(), Error> {
+    let before = stamp(from).await?;
+    let (source, target) = (from.to_owned(), to.to_owned());
+    let moved = tokio::task::spawn_blocking(move || rename(&source, &target))
+        .await
+        .map_err(Error::other)?;
+    if let Err(error) = moved {
+        // A share can report an error for a change that it made.
+        let bytes = |stamp: Option<Stamp>| stamp.map(|stamp| (stamp.size, stamp.modified));
+        let old_is_gone = matches!(stamp(from).await, Ok(None));
+        let new = bytes(stamp(to).await.ok().flatten());
+        if !old_is_gone || new.is_none() || new != bytes(before) {
+            return Err(error);
+        }
+    }
+    sync_folder(to).await;
+    sync_folder(from).await;
+    Ok(())
+}
+
+fn rename_to_free_name(from: &Path, to: &Path) -> Result<(), Error> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        // Not every file system can do it.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => link_to_free_name(from, to),
+        renamed => Ok(renamed?),
+    }
+}
+
+/// For a moment the file has both names, and after an error it can keep them. [`finish_move`]
+/// completes such a move.
+fn link_to_free_name(from: &Path, to: &Path) -> Result<(), Error> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
+/// Complete a move that stopped while the file had both names.
+async fn finish_move(from: &Path, to: &Path) -> Result<(), Error> {
+    if let (Some(old), Some(new)) = (stamp(from).await?, stamp(to).await?)
+        && from != to
+        && old == new
+        && old.links > 1
+    {
+        tokio::fs::remove_file(from).await?;
+        sync_folder(from).await;
+    }
+    Ok(())
+}
+
+async fn create_folders(file: &Path) -> Result<(), Error> {
+    let Some(folder) = file.parent() else {
+        return Ok(());
+    };
+    let new = folder.ancestors().take_while(|path| !path.exists());
+    let new: Vec<_> = new.map(Path::to_path_buf).collect();
+    tokio::fs::create_dir_all(folder).await?;
+    for folder in &new {
+        sync_folder(folder).await;
+    }
+    Ok(())
+}
+
+/// Write out the folder of `path`. Not every file system can do it; the files themselves are
+/// written out before they are moved, so none is lost.
+async fn sync_folder(path: &Path) {
+    let Some(folder) = path.parent() else {
+        return;
+    };
+    let synced = async { tokio::fs::File::open(folder).await?.sync_all().await };
+    if let Err(error) = synced.await {
+        tracing::debug!(folder = %folder.display(), %error, "a folder was not written out");
+    }
+}
+
+async fn take_over_date_and_mode(from: &Path, to: &Path) -> Result<(), Error> {
+    let metadata = tokio::fs::metadata(from).await?;
+    let modified = metadata.modified()?;
+    let file = tokio::fs::File::open(to).await?.into_std().await;
+    tokio::task::spawn_blocking(move || {
+        file.set_permissions(metadata.permissions())?;
+        file.set_modified(modified)?;
+        file.sync_all()
+    })
+    .await
+    .map_err(Error::other)?
+}
+
+#[cfg(test)]
+#[path = "original_swap_test.rs"]
+mod tests;

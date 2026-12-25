@@ -48,6 +48,7 @@ async fn a_known_path_is_explained() {
     assert_eq!(json["data"]["versions"][0]["file_version_id"], 1);
     assert_eq!(json["data"]["runs"], serde_json::json!([]));
     assert_eq!(json["data"]["checks"], serde_json::json!([]));
+    assert_eq!(json["data"]["replacements"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -83,4 +84,47 @@ async fn a_check_without_a_finished_file_is_refused() {
         assert_eq!(json["command"], "original");
         assert_eq!(json["error"]["code"], "NOT_FOUND");
     }
+}
+
+#[tokio::test]
+async fn originals_that_cannot_be_moved_are_refused_and_named() {
+    let (_tmp, url) = database().await;
+
+    for (moves, args, code) in [
+        ("replace", ["/synthetic-1.mkv"].as_slice(), "NOT_FOUND"),
+        ("undo", &["/synthetic-1.mkv"], "NOT_FOUND"),
+        ("replace", &["--job", "7"], "NOT_FOUND"),
+        ("undo", &["--job", "7"], "NOT_FOUND"),
+    ] {
+        let (exit, json) = command(&url, &["original", moves], args);
+        assert_eq!(exit, Some(2), "{json}");
+        assert_eq!(json["error"]["code"], code, "{json}");
+    }
+    for args in [[].as_slice(), &["/a.mkv", "--job", "7"]] {
+        let (exit, json) = command(&url, &["original", "replace"], args);
+        assert_eq!(exit, Some(1), "{json}");
+        assert_eq!(json["error"]["code"], "BAD_ARGS");
+    }
+    let (exit, json) = command(&url, &["original", "list"], &[]);
+    assert_eq!(exit, Some(0), "{json}");
+    assert_eq!(json["data"]["replacements"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_library_root_allows_to_replace_originals_for_a_number_of_days() {
+    let (_tmp, url) = database().await;
+    let update = ["library", "root", "update", "--root-id", "9000001"];
+
+    for (args, days) in [
+        (["--hold-originals-days"].as_slice(), Some(30)),
+        (&["--hold-originals-days", "1"], Some(1)),
+        (&["--stability-seconds", "9"], Some(1)),
+        (&["--clear-hold-originals-days"], None),
+    ] {
+        let (exit, json) = command(&url, &update, args);
+        assert_eq!(exit, Some(0), "{json}");
+        assert_eq!(json["data"]["hold_originals_days"], serde_json::json!(days));
+    }
+    let (exit, json) = command(&url, &update, &["--hold-originals-days", "0"]);
+    assert_eq!(exit, Some(1), "{json}");
 }
