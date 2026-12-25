@@ -136,6 +136,10 @@ async fn read_to_end(
             "pcm_s16le",
             "-fps_mode",
             "passthrough",
+            // FFmpeg counts in ticks of the frame rate it guessed from the start of the file. When
+            // the rate rises later, several pictures would get the same tick.
+            "-enc_time_base:v",
+            "1:10000000",
         ]),
     };
     command.args(["-f", "framecrc", "-"]).kill_on_drop(true);
@@ -188,7 +192,7 @@ struct Track {
     frames: u64,
     start: Option<i64>,
     end: Option<i64>,
-    /// The time and duration of the line before.
+    /// The time of the line before, and its duration without a pause.
     last: Option<(i64, i64)>,
     /// The pauses of an audio track.
     pauses_ms: i64,
@@ -253,9 +257,11 @@ impl Listing {
                     Reading::Packets => duration.saturating_sub(usual),
                     Reading::Decode => 0,
                 };
-                for pause in [gap, longer] {
-                    let pause = track.milliseconds(pause);
-                    track.pauses_ms += pause.filter(|pause| *pause > PAUSE_MS).unwrap_or(0);
+                let pause = |time| track.milliseconds(time).filter(|time| *time > PAUSE_MS);
+                let (gap, longer) = (pause(gap), pause(longer));
+                track.pauses_ms += gap.unwrap_or(0) + longer.unwrap_or(0);
+                if longer.is_some() {
+                    track.last = Some((time, usual));
                 }
             }
             _ => {}

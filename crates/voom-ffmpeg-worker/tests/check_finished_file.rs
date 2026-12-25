@@ -303,6 +303,38 @@ async fn missing_pictures_are_found_wherever_they_are() {
     }
 }
 
+/// `FFmpeg` guesses the frame rate from the start of a file.
+#[tokio::test]
+async fn pictures_are_counted_when_the_frame_rate_rises_later() {
+    let files = Files::new();
+    let video = "testsrc2=size=160x120:rate=60:duration=30";
+    let slow_start = "select='gte(t,24)+not(mod(n,6))'";
+    let source = ["-f", "lavfi", "-i", video, "-vf", slow_start];
+    let times = ["-fps_mode", "passthrough", "-enc_time_base", "1:90000"];
+    let codecs = ["-c:v", "libx264", "-video_track_timescale", "90000"];
+    let mp4 = ["-f", "mp4"];
+    files.ffmpeg(
+        &[&source[..], &times, &codecs, &mp4].concat(),
+        "original.mkv",
+    );
+
+    let whole = ["-i", "original.mkv", "-c:v", "libx265"];
+    files.ffmpeg(&[&whole[..], &times].concat(), "finished.mkv");
+    let problems = files.check().await.unwrap().problems;
+    assert_eq!(problems, Vec::<String>::new());
+    files.ffmpeg(&["-i", "original.mkv", "-c", "copy"], "finished.mkv");
+    let problems = files.check().await.unwrap().problems;
+    assert_eq!(problems, Vec::<String>::new());
+
+    let slow = ["-i", "original.mkv", "-c:v", "libx264", "-vf", "fps=10"];
+    files.ffmpeg(&slow, "finished.mkv");
+    let problems = files.check().await.unwrap().problems;
+    assert_eq!(
+        problems,
+        ["300 of the original's 600 video frames are missing"]
+    );
+}
+
 /// Reading its packets shows no error. That is why its pictures were not all converted.
 #[tokio::test]
 async fn an_original_with_damaged_pictures_is_found() {
