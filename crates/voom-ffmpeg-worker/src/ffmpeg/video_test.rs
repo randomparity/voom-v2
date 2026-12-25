@@ -1740,6 +1740,19 @@ fn nvenc_gets_a_bit_rate_limit_for_the_size_of_the_encoded_picture() {
             "{picture:?}"
         );
     }
+    for (picture, frame_rate, expected) in [
+        ((1920, 1080), (24_000, 1001), "30M"),
+        ((1920, 1080), (120, 1), "30M"),
+        ((1920, 1080), (150, 1), "100M"),
+        ((3840, 2160), (120, 1), "100M"),
+        ((3840, 2160), (300, 1), "240M"),
+    ] {
+        let mut source = video_source(picture.0, picture.1, &[]);
+        source.frame_rate = Some(frame_rate);
+        let args = codec_args(&nvenc, source, false).unwrap();
+        let at = args.iter().position(|arg| arg == "-maxrate").unwrap();
+        assert_eq!(args[at + 1], expected, "{picture:?} {frame_rate:?}");
+    }
     let mut scaled = nvenc.clone();
     scaled.max_height = Some(1080);
     assert_eq!(limit(&scaled, (3840, 2160)).as_deref(), Some("30M"));

@@ -18,6 +18,9 @@ reported as out of reach.
    nor `codec_level`: `30M` for an encoded picture of at most 2,228,224 pixels, the largest of
    Level 4, `100M` up to 8,912,896 pixels, the largest of Level 5, and `240M` above.
    Tune `lossless` gets none, because NVENC ignores it there.
+   A frame rate that needs a level above 5.0 for the small pictures, or above 5.2 for the larger
+   ones, gets the next higher limit, because NVENC itself allows more there. For 1080p and 4K that
+   is above about 128 pictures per second.
 2. The size counts after scaling. The test encodes of a quality target get the same limit.
 
 ## Consequences

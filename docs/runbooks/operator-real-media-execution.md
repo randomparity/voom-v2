@@ -569,7 +569,8 @@ transcode video to hevc {
 - The ceiling is an average, so single seconds can be higher. `hevc_nvenc` can go two to
   three times above it in the first second of a file.
 - Without `maxrate_kbps` and `codec_level`, VOOM gives `hevc_nvenc` a ceiling of 30 Mbit/s for
-  pictures up to 2048x1088 pixels in total, 100 Mbit/s up to 4096x2176 and 240 Mbit/s for larger ones. Otherwise NVENC picks a
+  pictures up to 2048x1088 pixels in total, 100 Mbit/s up to 4096x2176 and 240 Mbit/s for larger ones. Above about
+  128 frames per second 1080p gets 100 and 4K gets 240. Otherwise NVENC picks a
   ceiling itself, 12 Mbit/s for 1080p film, and a lower `cq` changes nothing there
   ([ADR 0180](../adr/0180-nvenc-gets-a-stated-bitrate-limit.md)). With `codec_level` alone, the
   limit of that level applies. Earlier versions gave no ceiling, so they can have kept originals whose
