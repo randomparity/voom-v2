@@ -1,7 +1,10 @@
-use tokio::process::Command;
+use std::process::Stdio;
+
+use tokio::process::{Child, Command};
 use tokio::time::{Duration, timeout};
 use voom_worker_protocol::{MediaTool, ToolRunPurpose, bounded_error_diagnostic};
 
+use super::frozen::frozen;
 use super::{FfmpegConfig, FfmpegError};
 
 /// Diagnostics that mean the *input bytes* are structurally unusable regardless
@@ -51,17 +54,18 @@ pub(super) fn is_text_file_busy(err: &std::io::Error) -> bool {
     err.raw_os_error() == Some(ETXTBSY)
 }
 
-/// Run `command` to completion, retrying a bounded number of times on ETXTBSY
+/// Starts `command` with captured output, retrying a bounded number of times on ETXTBSY
 /// with a short backoff. See [`is_text_file_busy`] for why the condition is
 /// transient. A real ffmpeg binary is never rewritten, so this only fires in
 /// tests that stub the executable.
-async fn output_retrying_etxtbsy(command: &mut Command) -> std::io::Result<std::process::Output> {
+async fn spawn_retrying_etxtbsy(command: &mut Command) -> std::io::Result<Child> {
     const MAX_ATTEMPTS: u32 = 5;
     command.env("VOOM_MEDIA_CALLER_PID", std::process::id().to_string());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        match command.output().await {
+        match command.spawn() {
             Err(err) if is_text_file_busy(&err) && attempt < MAX_ATTEMPTS => {
                 tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
             }
@@ -70,7 +74,8 @@ async fn output_retrying_etxtbsy(command: &mut Command) -> std::io::Result<std::
     }
 }
 
-/// Runs one tool under the process timeout and reports it (ADR 0167).
+/// Runs one tool under the process timeout and reports it (ADR 0167). A frozen tool is stopped
+/// earlier (ADR 0179).
 pub(super) async fn recorded_output(
     config: &FfmpegConfig,
     command: &mut Command,
@@ -86,11 +91,30 @@ pub(super) async fn recorded_output(
         .tool_runs
         .start(command.as_std(), purpose, tool, version)
         .map_err(|err| FfmpegError::RequestRejected(err.to_string()))?;
-    if let Ok(output) = timeout(config.process_timeout, output_retrying_etxtbsy(command)).await {
-        run.output(&output);
-        return output.map_err(|err| failed(err.to_string()));
-    }
-    let message = format!("{} timed out", tool.as_str());
+    let work = async {
+        let child = match spawn_retrying_etxtbsy(command).await {
+            Ok(child) => child,
+            Err(err) => return Some(Err(err)),
+        };
+        let pid = child.id();
+        tokio::select! {
+            output = child.wait_with_output() => Some(output),
+            () = frozen(pid, tool, config.frozen_after) => None,
+        }
+    };
+    // Leaving `work` without an output drops the process, which ends it.
+    let message = match timeout(config.process_timeout, work).await {
+        Ok(Some(output)) => {
+            run.output(&output);
+            return output.map_err(|err| failed(err.to_string()));
+        }
+        Ok(None) => format!(
+            "{} froze: it did almost nothing for {} minutes",
+            tool.as_str(),
+            config.frozen_after.as_secs() / 60
+        ),
+        Err(_) => format!("{} timed out", tool.as_str()),
+    };
     run.failed(&message);
     Err(failed(message))
 }

@@ -159,3 +159,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0176](0176-find-the-setting-for-a-wanted-quality.md) | Find the encoder setting for a wanted quality | Accepted |
 | [0177](0177-goals-and-gpu-first.md) | Goals, and the GPU first | Accepted |
 | [0178](0178-added-audio-tracks-are-not-repeated.md) | Added audio tracks are not repeated | Accepted |
+| [0179](0179-a-frozen-tool-is-stopped.md) | A frozen tool is stopped after ten minutes | Accepted |
