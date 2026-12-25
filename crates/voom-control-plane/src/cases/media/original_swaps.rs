@@ -159,12 +159,27 @@ impl ControlPlane {
         );
 
         let mut tx = begin_read_then_write(&self.pool, "replace original").await?;
+        let asset = self
+            .file_version_in_tx(&mut tx, original)
+            .await?
+            .file_asset_id;
+        // Two commands can wait for the same check.
+        if let Some(swap) = self.original_swaps().latest_in_tx(&mut tx, asset).await?
+            && swap.state.is_open()
+        {
+            if swap.check_ticket_id == ticket.id {
+                return Ok(swap.id);
+            }
+            return Err(VoomError::Conflict(format!(
+                "the original is being replaced or was replaced already (replacement {})",
+                swap.id
+            )));
+        }
         let original = self.current_file_in_tx(&mut tx, original).await?;
         let converted = self.current_file_in_tx(&mut tx, converted).await?;
         let title = self
             .require_replaceable_in_tx(&mut tx, &original, &converted)
             .await?;
-        let asset = original.version.file_asset_id;
         if let Some(lost) = lost_tracks(&result)
             && !self
                 .original_swaps()
@@ -467,15 +482,6 @@ impl ControlPlane {
         if let Some(reason) = taken_by_other_in_tx(tx, original, &versions).await? {
             return Ok(Some(reason));
         }
-        let title = (swap.storage_root_id, &swap.title_locator);
-        for location in self.live_in_tx(tx, swap.converted_version_id).await? {
-            // After a replacement that got stuck, it is still where it was delivered.
-            if location.rooted_address()? == title {
-                self.identity()
-                    .retire_file_location_in_tx(tx, location.id, now, location.epoch)
-                    .await?;
-            }
-        }
         self.retire_conversions_in_tx(tx, swap, now).await?;
         let known = self.live_in_tx(tx, swap.original_version_id).await?;
         if known.is_empty() {
@@ -486,7 +492,8 @@ impl ControlPlane {
     }
 
     /// The newest version that is not retired is the one that later runs work on. Every step of the
-    /// conversion made one, and a later run may have converted the converted file again.
+    /// conversion made one, and a later run may have converted the converted file again. A file that
+    /// stays in the output folder is no longer known, so the next scan can take it in as a new one.
     async fn retire_conversions_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
@@ -500,10 +507,16 @@ impl ControlPlane {
         for record in made {
             let version = self.file_version_in_tx(tx, record.id).await?;
             // Extracted audio is made from the file too, but is a file of its own.
-            if version.file_asset_id == swap.file_asset_id
-                && version.id != swap.original_version_id
-                && version.retired_at.is_none()
+            if version.file_asset_id != swap.file_asset_id || version.id == swap.original_version_id
             {
+                continue;
+            }
+            for location in self.live_in_tx(tx, version.id).await? {
+                self.identity()
+                    .retire_file_location_in_tx(tx, location.id, now, location.epoch)
+                    .await?;
+            }
+            if version.retired_at.is_none() {
                 self.identity()
                     .retire_file_version_in_tx(tx, version.id, now, version.epoch)
                     .await?;
@@ -662,17 +675,20 @@ impl ControlPlane {
         self.original_swaps().update_in_tx(tx, &swap).await
     }
 
-    /// The newest replacement of a file that is or was at `path`.
+    /// The newest replacement of the file at `path`, or of a file that was there when none is now.
     async fn latest_swap_at_path_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         path: &str,
         root: Option<StorageRootId>,
     ) -> Result<Option<OriginalSwap>, VoomError> {
-        let found = self
+        let mut found = self
             .file_history()
             .files_at_path_in_tx(tx, path, root)
             .await?;
+        if found.iter().any(|file| file.is_there) {
+            found.retain(|file| file.is_there);
+        }
         let mut latest: Option<OriginalSwap> = None;
         for version in versions_at_path(path, &found)? {
             let asset = self.file_version_in_tx(tx, version).await?.file_asset_id;

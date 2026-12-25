@@ -33,7 +33,7 @@ use crate::cases::append_event;
 
 /// What one call published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PublicationSummary {
+pub(crate) struct PublicationSummary {
     pub published: u64,
     pub hardlinked: u64,
 }
@@ -42,7 +42,7 @@ pub(super) struct PublicationSummary {
 ///
 /// Evidence-less observations record existence only: they protect their locator
 /// from retirement but publish nothing here.
-pub(super) async fn publish_evidence_in_tx(
+pub(crate) async fn publish_evidence_in_tx(
     control_plane: &ControlPlane,
     tx: &mut StoreTx<'_>,
     observations: &[ScanObservation],

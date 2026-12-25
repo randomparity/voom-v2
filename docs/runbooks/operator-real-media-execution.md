@@ -1142,6 +1142,8 @@ still worked on. The exit code is 2 when a file was not replaced; the other file
 
 `voom original undo "<path>"` or `voom original undo --job <job_id>` puts the original back and moves the
 converted file to `.voom-held`. Later runs leave that original alone unless they get `--retest`.
+A converted file that is still in the output folder stays there: delete it if you do not want it, since
+a scan that covers that folder takes it in as a new file.
 
 `voom original list` shows every replacement: where the original is held, and until when. With
 `stuck: true` the files were left half way, for example because the storage went away. Both files are

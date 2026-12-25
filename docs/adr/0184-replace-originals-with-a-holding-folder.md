@@ -58,7 +58,10 @@ A converted file can be compared with its original (ADR 0183), and scans leave o
 - A new job is not refused while files are moved. Its step for that file can fail because the file is
   not at its place then; no file is lost.
 - Undoing a replacement that got stuck before the converted file was moved leaves that file in the
-  output folder. It is no longer a version of the original.
+  output folder, and so does the result of a run after the replacement. The database forgets where
+  such a file is, so a scan that covers that folder takes it in as a new file.
+- An undo whose held original is missing changes nothing, and the replacement stays `held` with the
+  reason.
 - Files whose names leave no room for the addition of the holding folder are refused.
 - An original with more than one hard link is refused, because its other names would keep it.
 

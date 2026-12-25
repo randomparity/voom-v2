@@ -1,8 +1,10 @@
 use serde_json::{Value, json};
-use voom_core::ErrorCode;
+use voom_core::{ErrorCode, ScanObservationEvidence, ScanSessionId};
+use voom_store::repo::media::scan_facts::find_live_scanned_address_in_tx;
 use voom_store::repo::media::use_leases::{
     BlockingMode, IssuerKind, LeaseScope, NewUseLease, UseLeaseKind, UseLeaseReleaseReason,
 };
+use voom_store::repo::scan::sessions::ScanObservation;
 use voom_store::test_support::TEST_STORAGE_ROOT_ID;
 use voom_test_support::commit_node::SimulatedOwnerNode;
 
@@ -10,6 +12,7 @@ use super::*;
 use crate::cases::cp;
 use crate::cases::media::check_original::tests::{checking_worker, converted_file, finish, run};
 use crate::cases::media::explain::ExplainSubject;
+use crate::scan::publish::publish_evidence_in_tx;
 
 const ORIGINAL: FileVersionId = FileVersionId(1);
 const CONVERTED: FileVersionId = FileVersionId(2);
@@ -160,6 +163,44 @@ impl Library {
         live.unwrap().id
     }
 
+    /// A scan finds a file with this content.
+    async fn scan(&self, locator: &str, content_hash: &str) {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let observation = ScanObservation {
+            provider_relative_locator: ProviderRelativeLocator::new(locator.to_owned()).unwrap(),
+            provider_object_identity: "dev=1;ino=2".to_owned(),
+            size_bytes: 9,
+            modified_at: now,
+            stability_started_at: now,
+            stability_confirmed_at: now,
+            evidence: Some(ScanObservationEvidence {
+                content_hash: content_hash.to_owned(),
+                size_bytes: 9,
+                modified_at: "1970-01-01T00:00:00Z".to_owned(),
+                file_key: None,
+                sidecars: Vec::new(),
+                probe_snapshot: json!({"format": "scan", "streams": []}),
+                hash_source: None,
+            }),
+        };
+        let mut tx = begin_read_then_write(&self.cp.pool, "scan").await.unwrap();
+        let session = (ScanSessionId(1), TEST_STORAGE_ROOT_ID);
+        publish_evidence_in_tx(&self.cp, &mut tx, &[observation], session, now)
+            .await
+            .unwrap();
+        commit_tx(tx).await.unwrap();
+    }
+
+    /// The file that is known at an address now.
+    async fn asset_at(&self, locator: &str) -> Option<FileAssetId> {
+        let mut tx = begin_read_only(&self.cp.pool, "address").await.unwrap();
+        let locator = ProviderRelativeLocator::new(locator.to_owned()).unwrap();
+        find_live_scanned_address_in_tx(&mut tx, TEST_STORAGE_ROOT_ID, &locator)
+            .await
+            .unwrap()
+            .map(|found| found.file_asset_id)
+    }
+
     async fn lock(&self) -> Result<voom_core::UseLeaseId, VoomError> {
         let lease = NewUseLease {
             kind: UseLeaseKind::ManualLock,
@@ -228,6 +269,8 @@ async fn an_original_is_replaced_and_put_back() {
              produced_from_version_id, created_at) \
          VALUES (4, 1, 'blake3:4', 4, 'staged_commit', 2, '2026-01-01T00:00:00Z'), \
              (5, 2, 'blake3:5', 5, 'staged_commit', 2, '2026-01-01T00:00:00Z')",
+        "UPDATE file_locations SET file_version_id = 4, provider_relative_locator = 'out/Film-2.mkv' \
+         WHERE id = 3",
     ] {
         run(&library.cp, sql).await;
     }
@@ -242,6 +285,7 @@ async fn an_original_is_replaced_and_put_back() {
     assert_eq!((undone.state, &undone.held_until), ("undone", &None));
     assert_eq!(library.live(ORIGINAL).await, ["Film.avi"]);
     assert_eq!(library.live(CONVERTED).await, [""; 0]);
+    assert_eq!(library.live(FileVersionId(4)).await, [""; 0]);
     assert_eq!(library.newest().await, ORIGINAL);
     assert_eq!(library.title().await, "Film.avi");
     // Version 5 is audio that was extracted from the converted file.
@@ -521,11 +565,57 @@ async fn a_stuck_replacement_waits_until_somebody_asks() {
     let info = library.report(OriginalSwapResult::Done).await;
     assert_eq!((info.state, info.stuck), ("undone", false));
     assert_eq!(library.live(ORIGINAL).await, ["Film.avi"]);
-    assert_eq!(library.live(CONVERTED).await, ["out/Film-1.mkv"]);
-    // Later runs work on the original, and the converted file takes no place any more.
+    assert_eq!(library.live(CONVERTED).await, [""; 0]);
+    // Later runs work on the original, and a scan takes in what stayed as a file of its own.
+    assert_eq!(library.newest().await, ORIGINAL);
+    let content = "blake3:synthetic-fixture-2";
+    library.scan("out/Film-1.mkv", content).await;
+    let left = library.asset_at("out/Film-1.mkv").await;
+    assert!(left.is_some_and(|asset| asset != ASSET), "{left:?}");
     assert_eq!(library.newest().await, ORIGINAL);
     let again = library.request().await;
     assert_refused(again, ErrorCode::NotFound, "no file made from");
+}
+
+#[tokio::test]
+async fn two_commands_that_waited_for_one_check_replace_once() {
+    let library = Library::new().await;
+    let id = library.replacing().await;
+    let swap = library.cp.original_swaps().latest(ASSET).await.unwrap();
+    let record = swap.unwrap().check_ticket_id.0;
+    let again = library.cp.replace_checked_original(record).await.unwrap();
+    assert_eq!(again, id);
+    library.report(OriginalSwapResult::Done).await;
+    let again = library.cp.replace_checked_original(record).await.unwrap();
+    assert_eq!(again, id);
+
+    // The replacement came from another check.
+    let sql = "INSERT INTO tickets (id, job_id, kind, state, priority, payload, result, \
+               next_eligible_at, created_at, state_changed_at) \
+               SELECT 91, job_id, kind, state, priority, payload, result, next_eligible_at, \
+               created_at, state_changed_at FROM tickets WHERE id = 1";
+    run(&library.cp, sql).await;
+    let other = library.cp.replace_checked_original(91).await;
+    assert_refused(other, ErrorCode::Conflict, "or was replaced already");
+}
+
+#[tokio::test]
+async fn a_new_file_at_the_place_of_a_replaced_one_is_a_file_of_its_own() {
+    let library = Library::new().await;
+    library.replacing().await;
+    library.report(OriginalSwapResult::Done).await;
+    library.scan("Film.avi", "blake3:new").await;
+    assert_ne!(library.asset_at("Film.avi").await, Some(ASSET));
+
+    let request = |path: &'static str| library.cp.request_original_replacement(path, None);
+    let new = request("/Film.avi").await;
+    assert_refused(new, ErrorCode::NotFound, "no file made from");
+    let undo = library.cp.request_original_undo("/Film.avi", None).await;
+    assert_refused(undo, ErrorCode::NotFound, "no original is held");
+    let old = request("/Film.mkv").await;
+    assert_refused(old, ErrorCode::Conflict, "was replaced already");
+    let undo = library.cp.request_original_undo("/Film.mkv", None).await;
+    undo.unwrap();
 }
 
 #[tokio::test]

@@ -344,7 +344,7 @@ async fn files_that_do_not_fit_the_task_are_reported_and_left_alone() {
     let remove = |library: &Library, name: &str| {
         std::fs::remove_file(library.path(name)).unwrap();
     };
-    let cases: [(OriginalSwapAction, &str, Change); 4] = [
+    let cases: [(OriginalSwapAction, &str, Change); 5] = [
         (
             OriginalSwapAction::Replace,
             "neither the original",
@@ -363,7 +363,11 @@ async fn files_that_do_not_fit_the_task_are_reported_and_left_alone() {
             library.write("films/Film.mp4", "a new film");
         }),
         (OriginalSwapAction::Undo, "is missing", |library| {
-            std::fs::remove_file(library.path(HELD)).unwrap();
+            std::fs::rename(library.path(HELD), library.path(UNDONE)).unwrap();
+        }),
+        (OriginalSwapAction::Undo, "is missing", |library| {
+            std::fs::rename(library.path(HELD), library.path("films/Film.mp4")).unwrap();
+            library.write("films/Film.mp4", "a new film");
         }),
     ];
     for (action, reason, change) in cases {
@@ -412,6 +416,23 @@ async fn an_original_is_not_put_back_over_another_file_or_when_it_is_damaged() {
         };
         assert!(found.contains(reason), "{found}");
         assert_eq!(library.files(), before);
+    }
+}
+
+#[tokio::test]
+async fn an_undo_without_the_held_original_changes_nothing() {
+    for original in ["films/Film.mp4", "films/Film.mkv"] {
+        let library = Library::new(original, "output/Film.mkv");
+        library.replace().await.unwrap();
+        std::fs::remove_file(library.path(HELD)).unwrap();
+
+        let result = library.undo().await;
+
+        let Err(Failure::Unchanged(found)) = result else {
+            unreachable!("{result:?}");
+        };
+        assert!(found.contains("is missing"), "{found}");
+        library.assert_files(&[("films/Film.mkv", CONVERTED)]);
     }
 }
 

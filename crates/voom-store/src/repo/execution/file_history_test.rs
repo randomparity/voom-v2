@@ -50,6 +50,7 @@ async fn a_replaced_file_is_still_found_at_its_path() {
 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].file_version_id, FileVersionId(2));
+    assert!(!found[0].is_there);
     let other = repo
         .files_at_path_in_tx(&mut tx, "/other/synthetic-2.mkv", None)
         .await
@@ -94,6 +95,7 @@ async fn the_root_chooses_between_files_at_one_path() {
 
     assert_eq!(both.len(), 2);
     assert_eq!(chosen.len(), 1);
+    assert!(chosen[0].is_there);
     assert_eq!(chosen[0].owner_node.as_deref(), Some("second"));
 }
 

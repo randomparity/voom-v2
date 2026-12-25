@@ -264,6 +264,7 @@ fn files_of_two_nodes_at_one_path_need_a_root() {
         storage_root_id: StorageRootId(root),
         owner_node: Some(node.to_owned()),
         file_version_id: FileVersionId(version),
+        is_there: true,
     };
 
     let error = versions_at_path("/a.mkv", &[file(1, "one", 5), file(2, "two", 6)]).unwrap_err();

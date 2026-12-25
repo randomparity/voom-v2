@@ -426,7 +426,17 @@ impl Files {
             .await
             .map_err(stuck)?;
         if stamp(&self.held).await.map_err(stuck)?.is_none() {
-            self.require(&self.original, &self.original_bytes).await?;
+            let found = observe(&self.original).await.map_err(stuck)?;
+            if found.as_ref() != Some(&self.original_bytes) {
+                let reason = format!("the held original {} is missing", self.held.display());
+                let is_undone = stamp(&self.undone).await.map_err(stuck)?.is_some();
+                let is_other = found.is_some() && self.original != self.title;
+                return Err(if is_undone || is_other {
+                    stuck(reason)
+                } else {
+                    unchanged(reason)
+                });
+            }
             self.discard_partial().await;
             // A replacement can get stuck before it moves a file that was delivered here.
             if self.is_in_place() {

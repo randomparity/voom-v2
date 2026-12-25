@@ -16,6 +16,8 @@ pub struct FileAtPath {
     pub storage_root_id: StorageRootId,
     pub owner_node: Option<String>,
     pub file_version_id: FileVersionId,
+    /// Whether it still is at that path, as far as the last scan knows.
+    pub is_there: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,11 +117,13 @@ impl SqliteFileHistoryRepo {
                         rtrim(provider_locator, '/') || '/' AS prefix \
                  FROM library_roots LEFT JOIN nodes ON nodes.id = owner_node_id \
                  WHERE ?2 IS NULL OR library_roots.id = ?2) \
-             SELECT DISTINCT roots.id AS root_id, roots.node, locations.file_version_id \
+             SELECT roots.id AS root_id, roots.node, locations.file_version_id, \
+                    MAX(locations.retired_at IS NULL) AS is_there \
              FROM roots CROSS JOIN file_locations locations \
                  ON locations.storage_root_id = roots.id \
                  AND locations.provider_relative_locator = substr(?1, length(prefix) + 1) \
              WHERE substr(?1, 1, length(prefix)) = prefix \
+             GROUP BY roots.id, locations.file_version_id \
              ORDER BY roots.id, locations.file_version_id",
         )
         .bind(path)
@@ -133,6 +137,7 @@ impl SqliteFileHistoryRepo {
                 storage_root_id: StorageRootId(number(row, "root_id")?),
                 owner_node: column(row, "node")?,
                 file_version_id: FileVersionId(number(row, "file_version_id")?),
+                is_there: column(row, "is_there")?,
             })
         })
         .collect()
