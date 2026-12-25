@@ -153,7 +153,6 @@ pub struct ExecuteArgs {
     pub accelerator_unavailable_timeout_seconds: u64,
     pub output_dir: Option<std::path::PathBuf>,
     pub safety_policy: Option<String>,
-    pub backup_root: Option<std::path::PathBuf>,
     pub retest: bool,
 }
 
@@ -169,7 +168,6 @@ pub async fn execute(database_url: &str, local: Local, args: ExecuteArgs) -> io:
             args.accelerator_unavailable_timeout_seconds,
         ),
         safety_policy_slug: args.safety_policy,
-        backup_root: args.backup_root,
         output_dir: args.output_dir,
         retest: args.retest,
     };

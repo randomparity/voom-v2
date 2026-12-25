@@ -161,4 +161,5 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0178](0178-added-audio-tracks-are-not-repeated.md) | Added audio tracks are not repeated | Accepted |
 | [0179](0179-a-frozen-tool-is-stopped.md) | A frozen tool is stopped after ten minutes | Accepted |
 | [0180](0180-nvenc-gets-a-stated-bitrate-limit.md) | NVENC gets a stated bitrate limit | Accepted |
+| [0181](0181-no-backup-option-and-a-holding-folder.md) | No backup option, and a holding folder that scans leave out | Accepted |
 | [0182](0182-delivered-files-keep-the-original-title.md) | Delivered files keep the title of their original | Accepted |

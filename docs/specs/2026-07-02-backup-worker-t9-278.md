@@ -3,6 +3,10 @@
 Status: draft · Date: 2026-07-02 · Issue: #278 · ADR:
 [0025](../adr/0025-backup-worker-and-backup-before-mutation-gate.md)
 
+> `compliance execute` no longer has `--backup-root`, and no run makes a backup
+> ([ADR 0181](../adr/0181-no-backup-option-and-a-holding-folder.md)). The text about that option
+> below is history. The worker and `voom backup list|show` still exist.
+
 ## Goal
 
 Backup becomes a real out-of-process worker with durable records, execute-path

@@ -275,7 +275,6 @@ async fn run_compliance(
             accelerator_unavailable_timeout_seconds,
             output_dir,
             safety_policy,
-            backup_root,
             retest,
         } => {
             let args = compliance::ExecuteArgs {
@@ -286,7 +285,6 @@ async fn run_compliance(
                 accelerator_unavailable_timeout_seconds,
                 output_dir,
                 safety_policy,
-                backup_root,
                 retest,
             };
             compliance::execute(db_url, local, args).await
