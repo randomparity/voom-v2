@@ -126,13 +126,22 @@ fn synthesis_selection(
             "synthesize_audio target_channels is required".to_owned(),
         ));
     };
-    if let voom_plan::planner::audio::AudioPlanShape::Blocked(block) =
-        synthesize_audio_shape(snapshot, target_channels, payload.filter.as_ref())
-    {
+    if let voom_plan::planner::audio::AudioPlanShape::Blocked(block) = synthesize_audio_shape(
+        snapshot,
+        &payload.target_codec,
+        target_channels,
+        payload.filter.as_ref(),
+    ) {
         return Err(audio_block_error(block));
     }
-    let expected = synthesize_audio_companions(snapshot, payload.filter.as_ref(), operation_id)
-        .map_err(audio_block_error)?;
+    let expected = synthesize_audio_companions(
+        snapshot,
+        &payload.target_codec,
+        target_channels,
+        payload.filter.as_ref(),
+        operation_id,
+    )
+    .map_err(audio_block_error)?;
     if payload.companions.as_ref() != Some(&expected) {
         return Err(VoomError::Config(
             "synthesize_audio companions do not match the pinned source snapshot".to_owned(),

@@ -55,6 +55,10 @@ pub struct VideoProfileSettings {
     /// A wanted quality in place of `crf`, `cq`, `qp` and `bitrate_kbps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_target: Option<QualityTarget>,
+    /// The policy left the encoder open: a file uses `hevc_nvenc` when its node has proven it for
+    /// the job, otherwise the `encoder` and `preset` stated here (ADR 0177).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_first: bool,
 }
 
 /// A policy reference to a video encode profile: a registry name or inline

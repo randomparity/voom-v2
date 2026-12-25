@@ -441,12 +441,8 @@ impl<'a> PlanBuilder<'a> {
                     remux::plan_set_container(phase_name, snapshot, container),
                 );
             }
-            CompiledOperation::TranscodeVideo(CompiledTranscodeVideoOperation {
-                container,
-                resolved_profile,
-                ..
-            }) => {
-                self.push_video_plan(phase_name, snapshot, resolved_profile.as_ref(), container);
+            CompiledOperation::TranscodeVideo(operation) => {
+                self.push_video_plan(phase_name, snapshot, operation);
             }
             CompiledOperation::EnsureAudioCompatibility(_) => {
                 self.push_audio_compatibility_plan(phase_name, snapshot);
@@ -542,10 +538,9 @@ impl<'a> PlanBuilder<'a> {
         &mut self,
         phase_name: &str,
         snapshot: &MediaSnapshotInput,
-        resolved: Option<&voom_core::TranscodeVideoProfile>,
-        container: &str,
+        operation: &CompiledTranscodeVideoOperation,
     ) {
-        let Some(resolved) = resolved else {
+        let Some(resolved) = &operation.resolved_profile else {
             // Resolution invariant (pinned Phase 5↔6 contract): the control plane fills
             // `resolved_profile` in-memory before planning. A `None` here means resolution was
             // skipped — a hard internal error, never a silent no-op.
@@ -554,13 +549,7 @@ impl<'a> PlanBuilder<'a> {
             ));
             return;
         };
-        match transcode_video::plan(
-            phase_name,
-            snapshot,
-            resolved,
-            container,
-            &self.context.kept_originals,
-        ) {
+        match transcode_video::plan(phase_name, snapshot, operation, resolved, self.context) {
             Ok(plan) => self.push_operation_plan(phase_name, snapshot, plan),
             Err(error) => self.record_fatal(error),
         }

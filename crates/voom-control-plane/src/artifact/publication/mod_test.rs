@@ -2073,8 +2073,16 @@ async fn a_kept_original_is_remembered_and_publishes_nothing() {
     assert_eq!(kept.len(), 1);
     assert_eq!(
         kept[0].settings,
-        voom_plan::kept_video_settings(&voom_core::TranscodeVideoProfile::default_hevc(), "mkv")
-            .unwrap()
+        voom_plan::kept_video_settings(
+            &voom_core::TranscodeVideoProfile::default_hevc(),
+            &voom_policy::compiled::CompiledTranscodeVideoOperation {
+                target_codec: "hevc".to_owned(),
+                container: "mkv".to_owned(),
+                profile: voom_policy::VideoProfileRef::Named("default-hevc".to_owned()),
+                resolved_profile: None,
+            },
+        )
+        .unwrap()
     );
     assert!(
         kept[0].reason.starts_with("original kept on 1970-01-01: "),

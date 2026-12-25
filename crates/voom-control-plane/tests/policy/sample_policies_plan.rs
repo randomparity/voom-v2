@@ -235,13 +235,13 @@ async fn reference_user_sample_plans_the_full_pipeline() {
     let downmix = only_node(&plan, "audio_companion", |node| {
         node.operation_payload["type"] == "synthesize_audio"
     });
-    assert_eq!(downmix.operation_payload["target_codec"], "aac");
+    assert_eq!(downmix.operation_payload["target_codec"], "eac3");
     assert_eq!(downmix.operation_payload["target_channels"], 2);
 
     // An already-normalized mkv/hevc file with a 5.1 eac3 track: container,
     // video, and audio transcode are all no-ops. The stereo downmix is still
-    // planned — synthesis *adds* a companion track for every matching source
-    // (ADR 0026). Verification always runs.
+    // planned — the source has no companion track yet (ADR 0178).
+    // Verification always runs.
     let normalized = single_input(
         "reference-normalized",
         snapshot(
@@ -284,6 +284,37 @@ async fn reference_user_sample_plans_the_full_pipeline() {
         phase_ops(&plan, "verify"),
         vec![(PlanOperationKind::VerifyArtifact, NodeStatus::Planned)],
     );
+}
+
+/// A second run over what the policy itself makes changes nothing (ADR 0178).
+#[tokio::test]
+async fn reference_user_sample_leaves_its_own_audio_alone() {
+    let (cp, _db) = open_control_plane().await;
+    let policy = create_policy(
+        &cp,
+        "reference-user-library-normalize",
+        "reference-user.voom",
+    )
+    .await;
+    let finished = single_input(
+        "reference-finished",
+        snapshot(
+            "mkv",
+            "hevc",
+            vec![
+                audio_stream("a-1", 1, "eac3", Some("eng"), 6, true),
+                audio_stream("a-2", 2, "eac3", Some("eng"), 2, false),
+            ],
+        ),
+    );
+    let plan = report(&cp, policy, finished).await;
+    for phase in ["audio_transcode", "audio_companion"] {
+        assert_eq!(
+            phase_ops(&plan, phase),
+            vec![(PlanOperationKind::TranscodeAudio, NodeStatus::NoOp)],
+            "{phase}"
+        );
+    }
 }
 
 #[tokio::test]

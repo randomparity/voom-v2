@@ -54,12 +54,8 @@ impl ControlPlane {
         &self,
         input: &StoredPlanningInput,
     ) -> Result<Vec<KeptOriginalVideo>, VoomError> {
-        let versions = input
-            .files
-            .iter()
-            .map(|file| file.active_version.id)
-            .collect::<Vec<_>>();
-        self.kept_originals_for_planning(&versions, None).await
+        self.kept_originals_for_planning(&input.active_versions(), None)
+            .await
     }
 
     /// Remember a kept original for the settings that the policy stated for this step.
@@ -117,8 +113,8 @@ impl ControlPlane {
         let CompiledOperation::TranscodeVideo(operation) = statement else {
             return Err(missing());
         };
-        let profile = operation.resolved_profile.ok_or_else(missing)?;
-        kept_video_settings(&profile, &operation.container)
+        let profile = operation.resolved_profile.as_ref().ok_or_else(missing)?;
+        kept_video_settings(profile, &operation)
             .map_err(|error| VoomError::Internal(format!("video settings: {error}")))
     }
 }

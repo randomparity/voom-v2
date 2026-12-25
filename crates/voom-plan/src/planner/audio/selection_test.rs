@@ -5,7 +5,8 @@ use voom_policy::ComparisonOp;
 use super::{
     AudioBundleRole, AudioDispositionFact, AudioPlanShape, AudioPlanningBlock,
     SnapshotAudioStreamFact, evaluate_audio_filter, extract_output_name_suffixes, extraction_role,
-    selected_audio_streams, stream_facts, synthesize_audio_shape, transcode_audio_shape,
+    selected_audio_streams, stream_facts, synthesize_audio_companions, synthesize_audio_shape,
+    transcode_audio_shape,
 };
 use crate::planner::audio::{AUDIO_TRANSCODE_CONTAINER, ExtractAudioOutputDescriptor};
 
@@ -23,7 +24,7 @@ fn synthesize_audio_shape_plans_stereo_downmix_of_surround_source() {
     // The 5.1 + stereo companion case (#276): a 6-channel source downmixed to 2.
     let snapshot = snapshot_with_audio_facts(vec![surround_fact()]);
     assert_eq!(
-        synthesize_audio_shape(&snapshot, 2, None),
+        synthesize_audio_shape(&snapshot, "aac", 2, None),
         AudioPlanShape::Planned
     );
 }
@@ -33,12 +34,12 @@ fn synthesize_audio_shape_blocks_when_target_is_not_a_downmix() {
     let snapshot = snapshot_with_audio_facts(vec![surround_fact()]);
     // Equal channel count is not a downmix.
     assert_eq!(
-        synthesize_audio_shape(&snapshot, 6, None),
+        synthesize_audio_shape(&snapshot, "aac", 6, None),
         AudioPlanShape::Blocked(AudioPlanningBlock::SynthesisNotDownmix)
     );
     // An upmix (more channels than the source) is likewise rejected.
     assert_eq!(
-        synthesize_audio_shape(&snapshot, 8, None),
+        synthesize_audio_shape(&snapshot, "aac", 8, None),
         AudioPlanShape::Blocked(AudioPlanningBlock::SynthesisNotDownmix)
     );
 }
@@ -51,8 +52,141 @@ fn synthesize_audio_shape_is_a_no_op_when_filter_matches_nothing() {
         value: 8,
     });
     assert_eq!(
-        synthesize_audio_shape(&snapshot, 2, Some(&filter)),
+        synthesize_audio_shape(&snapshot, "aac", 2, Some(&filter)),
         AudioPlanShape::NoOp
+    );
+}
+
+fn track(index: u32, codec: &str, channels: u32, language: &str) -> SnapshotAudioStreamFact {
+    SnapshotAudioStreamFact {
+        snapshot_stream_id: format!("audio-{index}"),
+        provider_stream_index: index,
+        codec: Some(codec.to_owned()),
+        channels: Some(channels),
+        language: Some(language.to_owned()),
+        title: None,
+        ..audio_fact(Some(false))
+    }
+}
+
+fn titled(track: SnapshotAudioStreamFact, title: &str) -> SnapshotAudioStreamFact {
+    SnapshotAudioStreamFact {
+        title: Some(title.to_owned()),
+        ..track
+    }
+}
+
+/// The sources that get a stereo AAC track. None means that the operation has no work.
+fn sources_of_new_tracks(tracks: Vec<SnapshotAudioStreamFact>) -> Option<Vec<String>> {
+    let snapshot = snapshot_with_audio_facts(tracks);
+    match synthesize_audio_shape(&snapshot, "aac", 2, None) {
+        AudioPlanShape::NoOp => None,
+        AudioPlanShape::Planned => Some(
+            synthesize_audio_companions(&snapshot, "aac", 2, None, "operation")
+                .unwrap()
+                .into_iter()
+                .map(|companion| companion.source_snapshot_stream_id)
+                .collect(),
+        ),
+        AudioPlanShape::Blocked(block) => unreachable!("blocked: {block:?}"),
+    }
+}
+
+#[test]
+fn a_track_that_exists_is_not_added_again() {
+    let source = track(1, "eac3", 6, "eng");
+    assert_eq!(
+        sources_of_new_tracks(vec![source.clone()]),
+        Some(vec!["audio-1".to_owned()])
+    );
+    assert_eq!(
+        sources_of_new_tracks(vec![source, track(2, "aac", 2, "eng")]),
+        None
+    );
+}
+
+#[test]
+fn only_a_track_with_the_wanted_codec_channels_language_and_role_counts() {
+    let commentary = SnapshotAudioStreamFact {
+        commentary: Some(true),
+        disposition: AudioDispositionFact {
+            default: Some(false),
+            forced: Some(false),
+            commentary: Some(true),
+        },
+        ..track(2, "aac", 2, "eng")
+    };
+    // Only the surround track is selected, so that the other track is not taken for a source.
+    let surround = TrackFilter::Channels(voom_policy::compiled::ChannelsTrackFilter {
+        op: ComparisonOp::Gt,
+        value: 2,
+    });
+    for other in [
+        track(2, "ac3", 2, "eng"),
+        track(2, "aac", 1, "eng"),
+        track(2, "aac", 2, "ger"),
+        commentary,
+    ] {
+        let snapshot = snapshot_with_audio_facts(vec![track(1, "eac3", 6, "eng"), other.clone()]);
+        assert_eq!(
+            synthesize_audio_shape(&snapshot, "aac", 2, Some(&surround)),
+            AudioPlanShape::Planned,
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_language_is_the_same_as_an_undetermined_one() {
+    let untagged = SnapshotAudioStreamFact {
+        language: None,
+        ..track(1, "eac3", 6, "und")
+    };
+    assert_eq!(
+        sources_of_new_tracks(vec![untagged, track(2, "aac", 2, "und")]),
+        None
+    );
+}
+
+#[test]
+fn one_existing_track_answers_for_one_source() {
+    assert_eq!(
+        sources_of_new_tracks(vec![
+            track(1, "eac3", 6, "eng"),
+            track(2, "dts", 6, "eng"),
+            track(3, "aac", 2, "eng"),
+        ]),
+        Some(vec!["audio-2".to_owned()])
+    );
+}
+
+#[test]
+fn a_source_first_takes_the_track_with_its_own_title() {
+    assert_eq!(
+        sources_of_new_tracks(vec![
+            titled(track(1, "eac3", 6, "eng"), "Cinema"),
+            titled(track(2, "eac3", 6, "eng"), "Restored"),
+            titled(track(3, "aac", 2, "eng"), "Restored"),
+        ]),
+        Some(vec!["audio-1".to_owned()])
+    );
+    // A title that was changed later does not matter.
+    assert_eq!(
+        sources_of_new_tracks(vec![
+            titled(track(1, "eac3", 6, "eng"), "Cinema"),
+            titled(track(2, "aac", 2, "eng"), "Stereo"),
+        ]),
+        None
+    );
+}
+
+#[test]
+fn a_selected_stereo_track_without_a_surround_source_still_blocks() {
+    let snapshot =
+        snapshot_with_audio_facts(vec![track(1, "eac3", 6, "eng"), track(2, "aac", 2, "ger")]);
+    assert_eq!(
+        synthesize_audio_shape(&snapshot, "aac", 2, None),
+        AudioPlanShape::Blocked(AudioPlanningBlock::SynthesisNotDownmix)
     );
 }
 
@@ -68,7 +202,7 @@ fn synthesize_audio_shape_blocks_when_unknown_channels_leave_the_match_undecided
         value: 6,
     });
     assert_eq!(
-        synthesize_audio_shape(&snapshot, 2, Some(&filter)),
+        synthesize_audio_shape(&snapshot, "aac", 2, Some(&filter)),
         AudioPlanShape::Blocked(AudioPlanningBlock::InsufficientSnapshotFacts)
     );
 }
@@ -81,7 +215,7 @@ fn synthesize_audio_shape_blocks_when_source_channels_unknown() {
     };
     let snapshot = snapshot_with_audio_facts(vec![stream]);
     assert_eq!(
-        synthesize_audio_shape(&snapshot, 2, None),
+        synthesize_audio_shape(&snapshot, "aac", 2, None),
         AudioPlanShape::Blocked(AudioPlanningBlock::InsufficientSnapshotFacts)
     );
 }

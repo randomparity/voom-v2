@@ -134,7 +134,7 @@ fn evaluate_supported_audio_filter(
         TrackFilter::LanguageIn(voom_policy::compiled::LanguageInTrackFilter { values }) => {
             // A missing language tag matches as `und` (ISO 639-2 undetermined)
             // rather than blocking planning (ADR 0021, issue #272).
-            let language = stream.language.as_deref().unwrap_or("und");
+            let language = language_or_und(stream);
             Ok(values.iter().any(|value| value == language))
         }
         TrackFilter::CodecIn(voom_policy::compiled::CodecInTrackFilter { values }) => {
@@ -287,24 +287,26 @@ pub fn transcode_audio_shape(
 }
 
 /// Plan shape for `synthesize audio` (ADR 0026, #276). Synthesis *adds* a
-/// downmixed companion per selected source stream, so it is a `NoOp` only when
-/// the filter matches nothing. It is blocked when the match cannot be decided,
-/// when a selected source has no known channel count, or when the target channel
-/// count is not a downmix (zero, or ≥ the source's channels).
+/// downmixed companion per selected source stream. It is a `NoOp` when the
+/// filter matches nothing or every source already has its companion (ADR 0178).
+/// It is blocked when the match cannot be decided, when a selected source has
+/// no known channel count, or when the target channel count is not a downmix
+/// (zero, or ≥ the source's channels).
 #[must_use]
 pub fn synthesize_audio_shape(
     snapshot: &MediaSnapshotInput,
+    target_codec: &str,
     target_channels: u64,
     filter: Option<&TrackFilter>,
 ) -> AudioPlanShape {
-    let selected = match selected_audio_streams(snapshot, filter) {
-        Ok(selected) => selected,
+    let sources = match synthesis_sources(snapshot, target_codec, target_channels, filter) {
+        Ok(sources) => sources,
         Err(block) => return AudioPlanShape::Blocked(block),
     };
-    if selected.is_empty() {
+    if sources.is_empty() {
         return AudioPlanShape::NoOp;
     }
-    for stream in &selected {
+    for stream in &sources {
         let Some(channels) = stream.channels else {
             return AudioPlanShape::Blocked(AudioPlanningBlock::InsufficientSnapshotFacts);
         };
@@ -315,17 +317,66 @@ pub fn synthesize_audio_shape(
     AudioPlanShape::Planned
 }
 
+/// The selected streams that still need a companion (ADR 0178).
+///
+/// A stream with the target codec and channel count is the companion of one selected source with
+/// more channels, the same language and the same commentary role. It is then no source itself. A
+/// source first takes a stream with its own title, because a companion inherits the title.
+fn synthesis_sources(
+    snapshot: &MediaSnapshotInput,
+    target_codec: &str,
+    target_channels: u64,
+    filter: Option<&TrackFilter>,
+) -> Result<Vec<SnapshotAudioStreamFact>, AudioPlanningBlock> {
+    let mut sources = selected_audio_streams(snapshot, filter)?;
+    sources.sort_by_key(|stream| stream.provider_stream_index);
+    let mut existing = stream_facts(snapshot)?;
+    existing.retain(|stream| {
+        stream.codec.as_deref() == Some(target_codec)
+            && stream.channels.map(u64::from) == Some(target_channels)
+    });
+    let mut settled = HashSet::new();
+    for same_title in [true, false] {
+        for source in &sources {
+            if settled.contains(&source.snapshot_stream_id)
+                || source
+                    .channels
+                    .is_none_or(|channels| u64::from(channels) <= target_channels)
+            {
+                continue;
+            }
+            let companion = existing.iter().position(|stream| {
+                language_or_und(stream) == language_or_und(source)
+                    && stream.commentary.unwrap_or(false) == source.commentary.unwrap_or(false)
+                    && (!same_title || stream.title == source.title)
+            });
+            if let Some(position) = companion {
+                settled.insert(existing.remove(position).snapshot_stream_id);
+                settled.insert(source.snapshot_stream_id.clone());
+            }
+        }
+    }
+    sources.retain(|stream| !settled.contains(&stream.snapshot_stream_id));
+    Ok(sources)
+}
+
+/// A missing language tag counts as `und` (ADR 0021).
+fn language_or_und(stream: &SnapshotAudioStreamFact) -> &str {
+    stream.language.as_deref().unwrap_or("und")
+}
+
 pub fn synthesize_audio_companions(
     snapshot: &MediaSnapshotInput,
+    target_codec: &str,
+    target_channels: u64,
     filter: Option<&TrackFilter>,
     operation_id: &str,
 ) -> Result<Vec<SynthesizeAudioCompanionDescriptor>, AudioPlanningBlock> {
-    let mut selected = selected_audio_streams(snapshot, filter)?;
-    if selected.is_empty() {
+    let sources = synthesis_sources(snapshot, target_codec, target_channels, filter)?;
+    if sources.is_empty() {
         return Err(AudioPlanningBlock::ZeroMatches);
     }
-    selected.sort_by_key(|stream| stream.provider_stream_index);
-    Ok(selected
+    Ok(sources
         .into_iter()
         .map(|stream| {
             let companion_id = synthesis_companion_id(operation_id, &stream.snapshot_stream_id);

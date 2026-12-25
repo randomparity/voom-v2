@@ -34,7 +34,10 @@ fn the_compared_size_is_that_of_the_scaled_picture() {
         ((1998, 1080), Some(1920), None, (1920, 1038), "vmaf_v0.6.1"),
         ((721, 577), Some(1920), None, (721, 577), "vmaf_v0.6.1"),
     ] {
-        assert_eq!(output_size(source, max_width, max_height), size);
+        assert_eq!(
+            voom_core::capped_video_size(source, max_width, max_height),
+            size
+        );
         assert_eq!(score::vmaf_model(size.0, size.1), model);
     }
 }

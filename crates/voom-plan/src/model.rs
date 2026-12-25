@@ -23,6 +23,18 @@ pub struct PlanningContext {
     /// Newest first. A video step that would repeat one of these is not planned (ADR 0174).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_originals: Vec<KeptOriginalVideo>,
+    /// Looked up only for a policy that leaves the encoder open (ADR 0177).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nvenc: Vec<ProvenNvenc>,
+}
+
+/// A GPU of the node that owns this file can encode with `hevc_nvenc` and score with `metric`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvenNvenc {
+    pub file_version_id: voom_core::FileVersionId,
+    pub metric: voom_core::QualityMetric,
+    pub ten_bit: bool,
 }
 
 /// An earlier run kept this file's video with these settings.
@@ -45,6 +57,7 @@ impl Default for PlanningContext {
             input_source_label: None,
             generated_at: None,
             kept_originals: Vec::new(),
+            nvenc: Vec::new(),
         }
     }
 }

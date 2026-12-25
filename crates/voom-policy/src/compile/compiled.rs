@@ -498,6 +498,14 @@ pub struct CompiledTranscodeVideoOperation {
     pub resolved_profile: Option<voom_core::TranscodeVideoProfile>,
 }
 
+impl CompiledTranscodeVideoOperation {
+    /// Whether the encoder is chosen per file (ADR 0177).
+    #[must_use]
+    pub fn is_gpu_first(&self) -> bool {
+        matches!(&self.profile, crate::VideoProfileRef::Inline(settings) if settings.gpu_first)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompiledTranscodeAudioOperation {

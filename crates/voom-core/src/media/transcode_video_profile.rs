@@ -717,6 +717,30 @@ impl TranscodeVideoProfile {
     }
 }
 
+/// The size of a picture after `max_width` and `max_height`, as the ffmpeg worker scales it.
+#[must_use]
+pub fn capped_video_size(
+    (width, height): (u32, u32),
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> (u32, u32) {
+    let capped_width = width.min(max_width.unwrap_or(u32::MAX));
+    let capped_height = height.min(max_height.unwrap_or(u32::MAX));
+    if (capped_width, capped_height) == (width, height) {
+        return (width, height);
+    }
+    // The scale filter rounds to the nearest pixel, and then down to an even number.
+    let scaled = |side: u32, by: u32, of: u32| {
+        let of = u64::from(of.max(1));
+        let rounded = (u64::from(side) * u64::from(by) + of / 2) / of;
+        u32::try_from(rounded).unwrap_or(u32::MAX)
+    };
+    (
+        capped_width.min(scaled(width, capped_height, height)) / 2 * 2,
+        capped_height.min(scaled(height, capped_width, width)) / 2 * 2,
+    )
+}
+
 #[cfg(test)]
 #[path = "transcode_video_profile_test.rs"]
 mod tests;

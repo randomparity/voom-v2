@@ -159,7 +159,8 @@ fn generate_audio_policy_media() -> io::Result<ScenarioMedia> {
     let tracks = [
         video_track(&video),
         audio_track(&shared.surround, "eng", "Surround", true, false),
-        audio_track(&shared.english, "eng", "Main", false, false),
+        // Not English: an English stereo AAC track would stand in for the added one.
+        audio_track(&shared.english, "fra", "Main", false, false),
         audio_track(&shared.untagged, "und", "Untagged", false, false),
         audio_track(
             &shared.commentary,

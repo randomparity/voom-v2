@@ -196,6 +196,51 @@ impl QualityTarget {
     }
 }
 
+/// A named set of values for a [`QualityTarget`] and its size limit (ADR 0177).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityGoal {
+    Archive,
+    Balanced,
+    Compact,
+}
+
+/// The values of a [`QualityGoal`], measured with VMAF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityGoalValues {
+    pub average: u8,
+    pub worst_scenes: u8,
+    pub max_size_percent: u32,
+}
+
+impl QualityGoal {
+    /// # Errors
+    /// Returns a descriptive error for an unknown name.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "archive" => Ok(Self::Archive),
+            "balanced" => Ok(Self::Balanced),
+            "compact" => Ok(Self::Compact),
+            _ => Err(format!(
+                "goal `{value}` must be archive, balanced or compact"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn values(self) -> QualityGoalValues {
+        let (average, worst_scenes, max_size_percent) = match self {
+            Self::Archive => (96, 92, 90),
+            Self::Balanced => (94, 88, 80),
+            Self::Compact => (91, 84, 70),
+        };
+        QualityGoalValues {
+            average,
+            worst_scenes,
+            max_size_percent,
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "quality_target_test.rs"]
 mod tests;

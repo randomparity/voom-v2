@@ -93,6 +93,9 @@ fn canonical_form(s: &VideoProfileSettings) -> String {
     if let Some(target) = &s.quality_target {
         parts.extend(target.parts());
     }
+    if s.gpu_first {
+        parts.push("gpu_first".to_owned());
+    }
     parts.join(";")
 }
 

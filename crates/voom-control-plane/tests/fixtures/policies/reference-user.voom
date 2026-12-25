@@ -36,7 +36,9 @@ policy "reference user library normalize" {
 
   phase audio_companion {
     depends_on: [audio_transcode]
-    synthesize audio from channels >= 6 { codec aac  channels 2 }
+    // The same codec as above. The next run would otherwise convert the added track
+    // to eac3 and then add an aac track again.
+    synthesize audio from channels >= 6 { codec eac3  channels 2 }
   }
 
   phase verify {
