@@ -790,7 +790,12 @@ policy "EAC3 companion" {
 ```
 
 This adds a non-default six-channel EAC3 companion and retains the original multichannel
-track. It does not make a later unconditional EAC3 transcode of that original valid; keep
+track. A later run does not add it again while the file has a track with this codec, this channel
+count and the language and commentary role of the source (ADR
+[0178](../adr/0178-added-audio-tracks-are-not-repeated.md)). If another step converts the added track,
+add it in the codec of that step. Otherwise each run converts it and adds another.
+
+The added track does not make a later unconditional EAC3 transcode of that original valid; keep
 selection and final-policy requirements explicit. ADR [0130](../adr/0130-eac3-preserved-audio-contract.md)
 records the preservation rule.
 

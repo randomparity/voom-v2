@@ -322,8 +322,10 @@ fn transcode_untagged_language_selects_under_und_and_excludes_under_eng() {
     assert!(err.to_string().contains("zero streams"), "{err}");
 }
 
-#[test]
-fn transcode_selection_resolves_synthesize_companion_against_pinned_source() {
+const SYNTHESIS: &str = "node_test_synthesis";
+
+/// Adds a stereo AAC track for the 5.1 track `a-1`.
+fn synthesis_payload() -> Value {
     let mut payload = payload(
         "synthesize_audio",
         "aac",
@@ -331,15 +333,35 @@ fn transcode_selection_resolves_synthesize_companion_against_pinned_source() {
         &json!({"type": "channels", "op": "gte", "value": 6}),
     );
     payload["target_channels"] = json!(2);
-    let operation_id = "node_test_synthesis";
-    let companion_id = voom_plan::planner::audio::synthesis_companion_id(operation_id, "a-1");
-    payload["operation_id"] = json!(operation_id);
+    let companion_id = voom_plan::planner::audio::synthesis_companion_id(SYNTHESIS, "a-1");
+    payload["operation_id"] = json!(SYNTHESIS);
     payload["companions"] = json!([{
         "companion_id": companion_id,
         "source_snapshot_stream_id": "a-1",
         "source_provider_stream_index": 1,
         "result_snapshot_stream_id": companion_id
     }]);
+    payload
+}
+
+/// A step planned before ADR 0178 can ask for a track that the file already has.
+#[test]
+fn transcode_selection_refuses_to_add_a_track_that_already_exists() {
+    let mut source = audio("a-1", 1, "eac3", Some("eng"), Some("Main"), Some(false));
+    source["channels"] = json!(6);
+    let existing = audio("a-2", 2, "aac", Some("eng"), Some("Main"), Some(false));
+    let snapshot = snapshot_with_streams(vec![source, existing]);
+
+    let err =
+        transcode_selection_from_payload_and_snapshot(&synthesis_payload(), &snapshot).unwrap_err();
+
+    assert!(err.to_string().contains("zero streams"), "{err}");
+}
+
+#[test]
+fn transcode_selection_resolves_synthesize_companion_against_pinned_source() {
+    let payload = synthesis_payload();
+    let companion_id = voom_plan::planner::audio::synthesis_companion_id(SYNTHESIS, "a-1");
     let mut source = audio("a-1", 1, "eac3", Some("eng"), Some("Main"), Some(false));
     source["channels"] = json!(6);
     let snapshot = snapshot_with_streams(vec![source]);
@@ -347,7 +369,7 @@ fn transcode_selection_resolves_synthesize_companion_against_pinned_source() {
     let selection = transcode_selection_from_payload_and_snapshot(&payload, &snapshot).unwrap();
 
     assert!(selection.add_track);
-    assert_eq!(selection.operation_id.as_deref(), Some(operation_id));
+    assert_eq!(selection.operation_id.as_deref(), Some(SYNTHESIS));
     assert_eq!(selection.target_channels, Some(2));
     assert_eq!(
         selection.selection.selected_streams[0].snapshot_stream_id,
