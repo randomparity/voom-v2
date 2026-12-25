@@ -42,7 +42,8 @@ pub struct StreamContent {
     pub frames: u64,
     pub start_ms: i64,
     pub end_ms: i64,
-    /// How long an audio track has nothing between its frames, in pauses of more than 50 ms.
+    /// How long a decoded audio track has nothing between its frames, in pauses of more than 50 ms.
+    /// It is 0 for an original whose audio was not decoded.
     pub pauses_ms: i64,
 }
 

@@ -166,7 +166,7 @@ async fn unusual_originals_pass_when_converted_completely() {
             [&["-i", "av1.mkv"][..], &parts].concat(),
         ),
         (
-            "pause in the audio",
+            "pauses of the same length in the audio",
             [&["-i", "pause.mkv"][..], &mp4].concat(),
         ),
         (
@@ -231,7 +231,7 @@ async fn unusual_originals_pass_when_converted_completely() {
         let av1 = ["-i", "long.mp4", "-c:v", "libsvtav1", "-preset", "12"];
         files.ffmpeg(&av1, "av1.mkv");
         let pause = ["-i", "long.mp4", "-c:v", "copy", "-c:a", "aac"];
-        let filter = ["-af", "aselect='not(between(t,4,7))'"];
+        let filter = ["-af", "aselect='not(between(mod(t,6),4,5))'"];
         files.ffmpeg(&[&pause[..], &filter].concat(), "pause.mkv");
         files.ffmpeg(&source, "original.mkv");
         let maps = ["-i", "original.mkv", "-map", "0:V", "-map", "0:a"];
