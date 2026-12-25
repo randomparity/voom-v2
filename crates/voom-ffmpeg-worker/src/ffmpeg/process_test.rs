@@ -228,7 +228,8 @@ async fn an_ffmpeg_that_works_longer_than_the_freeze_limit_is_not_stopped() {
         "-f",
         "lavfi",
         "-i",
-        // Processor time counts in steps of 10 ms. With 300 frames per second it grows all the time.
+        // Processor time counts in steps of 10 ms. At 300 frames per second there is one about every
+        // 30 ms, at 30 only every 250 ms.
         "testsrc2=size=1920x1080:rate=300:duration=1.5",
     ])
     .await;

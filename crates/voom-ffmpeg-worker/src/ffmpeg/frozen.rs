@@ -125,7 +125,7 @@ fn any_thread_waits(tasks: &std::path::Path) -> Option<bool> {
 }
 
 /// The kernel function in which a thread waits for a FUSE file system, such as an rclone mount. When
-/// it writes to or closes a file there, its state is the same as for any other sleeping thread.
+/// it opens, writes to or closes a file there, its state can be that of any other sleeping thread.
 #[cfg(any(test, target_os = "linux"))]
 const FUSE_WAIT: &str = "request_wait_answer";
 
