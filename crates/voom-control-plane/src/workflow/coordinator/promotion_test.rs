@@ -1324,7 +1324,7 @@ async fn promotion_rejects_raw_output_directory_symlink_before_creating_children
 
 #[cfg(unix)]
 #[tokio::test]
-async fn copy_promotion_refuses_to_truncate_a_foreign_linked_partial() {
+async fn copy_promotion_does_not_write_into_a_foreign_linked_partial() {
     let tmp = tempfile::tempdir().unwrap();
     let current = tmp.path().join("source");
     let dest = tmp.path().join("dest");
@@ -1335,12 +1335,13 @@ async fn copy_promotion_refuses_to_truncate_a_foreign_linked_partial() {
     tokio::fs::hard_link(&sentinel, &temp).await.unwrap();
     copy_terminal_artifact(&current, &dest, &temp)
         .await
-        .unwrap_err();
+        .unwrap();
     assert_eq!(
         tokio::fs::read(sentinel).await.unwrap(),
         b"foreign sentinel"
     );
-    assert!(!dest.exists());
+    assert_eq!(tokio::fs::read(dest).await.unwrap(), b"terminal bytes");
+    assert!(!temp.exists());
     assert!(current.exists());
 }
 
@@ -2170,6 +2171,35 @@ async fn an_interrupted_copy_is_removed_when_the_result_gets_another_number() {
 
     assert!(output.join("Film.2.mkv").exists());
     assert!(!partial.exists());
+}
+
+/// The interruption came after the copy got its title and before its temporary name was removed.
+#[tokio::test]
+async fn a_delivery_interrupted_before_its_temporary_name_was_removed_is_finished() {
+    for delivered_as in ["Film.mkv", "Film.2.mkv"] {
+        let (cp, _db, tmp) = placement_fixture().await;
+        let output = tmp.path().join("output/library");
+        tokio::fs::create_dir_all(&output).await.unwrap();
+        let (result, _) = converted(&cp, tmp.path(), "Film.mp4").await;
+        let partial = copy_temp_path(&output.join("Film.mkv"), result.location_id);
+        write(&partial, b"terminal bytes").await;
+        tokio::fs::hard_link(&partial, output.join(delivered_as))
+            .await
+            .unwrap();
+
+        promote_scoped(&cp, tmp.path(), &result).await.0.unwrap();
+
+        assert!(
+            locator_of(&cp, result.location_id)
+                .await
+                .ends_with("/Film.mkv")
+        );
+        assert!(!partial.exists(), "{delivered_as}");
+        for name in [delivered_as, "Film.mkv"] {
+            let bytes = tokio::fs::read(output.join(name)).await.unwrap();
+            assert_eq!(bytes, b"terminal bytes");
+        }
+    }
 }
 
 #[cfg(unix)]

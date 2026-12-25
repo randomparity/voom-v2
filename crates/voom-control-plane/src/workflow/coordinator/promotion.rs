@@ -262,8 +262,8 @@ async fn copy_terminal_artifact(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !fresh {
                     // A former reader of this partial can retain its descriptor after chmod.
-                    // Detach it under the lock before writing any new source bytes.
-                    temp.require_single_link()?;
+                    // Detach it under the lock before writing any new source bytes. An interrupted
+                    // delivery under another number can still have it as its file.
                     remove_promotion_temp(temp_path).await?;
                     continue;
                 }

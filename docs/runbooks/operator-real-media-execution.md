@@ -909,7 +909,8 @@ wrote are removed separately; see "Worker output in staging" below.
   `Film.mkv`. If another file has that name in `--output-dir`, it becomes `Film.2.mkv`. This also
   happens when a later run converts the same file again into the same folder, and when
   `--output-dir` is the library folder itself. Extracted audio keeps the name of its step. If a file
-  with that name already exists, the run fails.
+  with that name already exists, the run fails. A file with exactly the bytes of the result that VOOM
+  has not recorded is taken as an interrupted delivery of it and used.
 - **A real-library run can partially succeed** (some files committed, some
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`

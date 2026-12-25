@@ -32,6 +32,8 @@ match it. The approved design for replacing originals needs the exact title.
 - A second copy also appears when a scan records a delivered file before the interrupted run is
   resumed, and when an old version of VOOM delivered the file, was interrupted before the address was
   recorded, and the source is still there.
+- A temporary copy that an old version of VOOM left in the output folder is no longer removed. Its
+  name begins with `.voom-promote.` and ends with `.partial`.
 - With `Film.mp4`, `Film.avi` and `Film.2.mp4` in one folder, the numbered name of one film can be the
   title of another. No file is overwritten, but files beside `Film.2` can match the wrong one.
 - Two files with the same title, folder and result bytes that finish at the same moment can choose
