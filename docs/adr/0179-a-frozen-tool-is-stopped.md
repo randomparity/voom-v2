@@ -1,0 +1,43 @@
+# ADR 0179 — A frozen tool is stopped after ten minutes
+
+## Status
+
+Accepted (2026-12-24)
+
+## Context
+
+SVT-AV1 can freeze at the end of a file and never return
+([upstream issue](https://github.com/AOMediaCodec/SVT-AV1/issues/3462)). The worker sends progress
+messages by a timer, so the control plane sees a running job. Only the limit of two hours for one
+tool run ended it.
+
+Measured with FFmpeg 8.1.3 on Linux: a frozen FFmpeg that still prints its status line uses 0.07
+seconds of processor time in ten minutes. Copying a stream at 0.6 MB per second, the least work that
+was considered, uses half a second.
+
+## Decision
+
+1. The ffmpeg worker watches the processor time of each FFmpeg and ffprobe run that it starts through
+   its shared runner. A tool that uses less than half a second in ten minutes is stopped.
+2. The run and the job fail with "ffmpeg froze". This is a failure like any other of the tool, so the
+   job is tried again.
+3. A process that cannot be observed, or that does not run the tool itself, is not judged. The limit
+   of two hours stays for all runs.
+4. The limits are fixed and not a setting.
+
+## Consequences
+
+- A slow encode is not stopped, however long a single frame takes, because it uses the processor.
+- Work that stands still for ten minutes because the storage does not answer is stopped too.
+- A wrapper that starts FFmpeg elsewhere, such as the container setup, uses no processor time itself.
+  A freeze behind it still lasts until the two-hour limit.
+- A tool that is stuck in an endless loop uses the processor and is not noticed.
+- The check that compares copied audio packets reads the output of ffprobe itself and is not covered.
+
+## Considered & rejected
+
+- **Read the progress output of FFmpeg.** judgment: it stands still during a slow start and while the
+  end of a file is written, needs another option in every command and does not exist for ffprobe.
+- **Stop sending progress messages when nothing happens.** judgment: the control plane would then see
+  a silent worker and not the cause.
+- **A shorter limit for a whole run.** judgment: no fixed time fits both a sample and a long film.

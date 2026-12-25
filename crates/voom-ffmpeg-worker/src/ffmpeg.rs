@@ -5,6 +5,7 @@ mod audio_probe;
 mod audio_verify;
 mod copied_audio;
 pub(crate) mod cover_art;
+mod frozen;
 mod options;
 mod probe;
 mod process;
@@ -119,6 +120,8 @@ pub struct FfmpegConfig {
     pub ffprobe_path: PathBuf,
     pub provider_version: String,
     pub process_timeout: Duration,
+    /// How long a tool may do nothing before it is stopped (ADR 0179).
+    pub(crate) frozen_after: Duration,
     accelerator: Option<AcceleratorBinding>,
     available_video_encoders: BTreeSet<String>,
     available_audio_encoders: BTreeSet<String>,
@@ -153,6 +156,7 @@ impl FfmpegConfig {
             ffprobe_path,
             provider_version,
             process_timeout,
+            frozen_after: frozen::FROZEN_AFTER,
             accelerator: None,
             pcm_wavex: false,
             audio_duration: false,
