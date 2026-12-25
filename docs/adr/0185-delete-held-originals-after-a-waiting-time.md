@@ -30,14 +30,14 @@ Free space is known only on the node that owns the storage (ADR 0050).
 5. `compliance execute --replace-originals` replaces each original after all phases of its file, as
    `voom original replace` does, with the same conditions. It does so only if this run, or the
    interrupted run that it resumes, made the converted file. The file keeps its place in the file
-   window until that is done. The result lists every original under `replacements`, with the reason
-   if it was not replaced. Such a file does not fail the run. The run does not start if a library
-   root of its files has no holding time.
+   window until that is done. The result lists every original that the run tried to replace under
+   `replacements`, with the reason if it was not replaced. Such a file does not fail the run. The
+   run does not start if a library root of its files has no holding time.
 6. The agent reports the size and the free space of its storage roots when it asks for work. A run
    starts no more files while the library root of an original, or the root that contains
    `--output-dir`, has less than 5 % free. It first lets active files finish and waits for deletions
-   that are under way. If that does not help, it ends as failed with the free space and what held
-   files use, and can be resumed. A report older than one hour does not count.
+   in the same library root. If that does not help, it ends as failed with the free space and what
+   held files use, and can be resumed. A report older than one hour does not count.
 7. A safety policy with `backup_required` allows a run if every library root of its originals has a
    holding time. This replaces decision 2 of ADR 0181. A run with `--replace-originals` also needs
    the commit mode `replace`.
@@ -49,6 +49,9 @@ Free space is known only on the node that owns the storage (ADR 0050).
 - A shorter holding time makes files due that were replaced under a longer one.
 - Reading both files takes minutes for a film on a network share. The agent moves and deletes one
   file at a time.
+- An undo that is refused, for example during a scan, does not keep a file whose holding time is
+  over. It can be deleted before somebody tries again.
+- If two library roots are on the same disk, a run does not wait for deletions in the other one.
 - If nobody runs a job or the command, held files stay. `held_until` is the first day a file can be
   deleted, not the day it will be.
 - A file that was converted twice keeps the first result as the file that must stay. Where that

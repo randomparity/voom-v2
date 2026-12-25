@@ -1165,7 +1165,7 @@ voom compliance execute --policy-version-id <id> --input-set-id <id> \
 ```
 
 Each original is replaced after its file is finished and compared with it, as described above. The
-result lists them under `replacements`. One with an `error` was not replaced, or was left half way;
+result lists those it tried to replace under `replacements`. One with an `error` was not replaced, or was left half way;
 this does not fail the run. Every library root of the files needs a holding time, or the run does not
 start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 
@@ -1191,14 +1191,17 @@ Files are deleted one after the other. Those that still wait have `deletion_requ
 `voom original list`. To keep them, make the holding time longer, or use `undo` or a lock for single
 files. That works for every file but the one with the state `deleting`.
 
+An undo that is refused or fails does not keep the original: if its holding time is over, it can be
+deleted before you try again. Make the holding time longer first, then repeat the undo.
+
 Held files use as much space as before. `voom original list` shows under `storage` how many bytes they
 have in each library root, and how much is free. To have them deleted sooner, make the holding time
 shorter with `voom library root update --root-id <root_id> --hold-originals-days <days>`. It also applies
 to files that are held already.
 
 A run starts no more files when the library root of an original, or the one that contains
-`--output-dir`, has less than 5 % free space. It waits for active files and for deletions under way.
-If there is still too little space, the run fails and says how much is free and how much held files
+`--output-dir`, has less than 5 % free space. It waits for active files and for deletions in that
+library root. If there is still too little space, the run fails and says how much is free and how much held files
 use. Free some space, then go on with `--resume-job-id`
 ([ADR 0185](../adr/0185-delete-held-originals-after-a-waiting-time.md)).
 
