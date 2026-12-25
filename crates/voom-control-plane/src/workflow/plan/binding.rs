@@ -57,6 +57,7 @@ pub fn render_default_payload_with_fan_out(
         | OperationKind::IdentifyMedia
         | OperationKind::BackUpFile
         | OperationKind::VerifyArtifact
+        | OperationKind::CheckFinishedFile
         | OperationKind::ExtractAudio
         | OperationKind::TranscodeAudio
         | OperationKind::DeleteArtifact => json!({ "path": branch.path }),
@@ -361,7 +362,7 @@ fn insert_policy_file_source(object: &mut Map<String, Value>, source: PolicyFile
 /// Every workflow ticket carries this, byte-touching or not: a non-byte-touching
 /// ticket's payload is what its byte-touching children thread their own source
 /// from, so omitting it there would leave them with nothing to build.
-fn insert_storage_source(object: &mut Map<String, Value>, source: &TicketStorageSource) {
+pub(crate) fn insert_storage_source(object: &mut Map<String, Value>, source: &TicketStorageSource) {
     match *source {
         TicketStorageSource::Root { storage_root_id } => {
             object.insert("source_storage_root_id".to_owned(), json!(storage_root_id));
@@ -376,6 +377,12 @@ fn insert_storage_source(object: &mut Map<String, Value>, source: &TicketStorage
         } => {
             object.insert("source_storage_root_id".to_owned(), json!(storage_root_id));
             object.insert("source_location_id".to_owned(), json!(file_location_id));
+        }
+        TicketStorageSource::Pair { finished, original } => {
+            for (name, (root, location)) in [("source", finished), ("original", original)] {
+                object.insert(format!("{name}_storage_root_id"), json!(root));
+                object.insert(format!("{name}_location_id"), json!(location));
+            }
         }
     }
 }

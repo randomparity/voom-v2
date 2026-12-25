@@ -283,7 +283,7 @@ class Bootstrap:
             (
                 "ffmpeg",
                 "voom-ffmpeg-worker",
-                ["transcode_video", "transcode_audio", "extract_audio"],
+                ["transcode_video", "transcode_audio", "extract_audio", "check_finished_file"],
                 ["ffmpeg", "ffprobe"],
             ),
             ("remux", "voom-mkvtoolnix-worker", ["remux"], ["mkvmerge"]),

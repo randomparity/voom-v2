@@ -17,7 +17,7 @@ pub mod ticket;
 pub use execution::{node, scheduler, worker};
 pub use external_domain::system as external_system;
 pub use library_domain::library;
-pub use media::{artifact, bundle, file, lease, profile, scan};
+pub use media::{artifact, bundle, file, lease, original, profile, scan};
 pub use policy_domain::{
     compliance, issue, plan, policy, safety_policy, scheduling_policy, scoring_profile,
 };

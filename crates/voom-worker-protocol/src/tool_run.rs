@@ -54,6 +54,8 @@ pub enum ToolRunPurpose {
     Sample,
     /// `FFmpeg` compares an encode with its source.
     Score,
+    /// `FFmpeg` reads a finished file or its original to the end (ADR 0183).
+    Check,
 }
 
 impl ToolRunPurpose {
@@ -72,6 +74,7 @@ impl ToolRunPurpose {
             Self::SettingsCheck => "settings_check",
             Self::Sample => "sample",
             Self::Score => "score",
+            Self::Check => "check",
         }
     }
 }

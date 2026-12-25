@@ -35,6 +35,8 @@ fn location_entry(rights: &[ArtifactAccessRight]) -> ArtifactAccessEntry {
 /// The expected declaration for one operation, per source variant.
 ///
 /// `None` means the operation is not byte-touching.
+/// `check_finished_file` is missing because it needs two files; see
+/// `the_check_of_a_finished_file_reads_two_locations`.
 type ExpectedCell = Option<(Vec<ArtifactAccessEntry>, Vec<ArtifactAccessEntry>)>;
 
 /// Every cell of the mapping table, transcribed literally.
@@ -75,11 +77,17 @@ fn mapping() -> Vec<(OperationKind, ExpectedCell)> {
     ]
 }
 
+fn one_source_operations() -> impl Iterator<Item = &'static OperationKind> {
+    OperationKind::ALL
+        .iter()
+        .filter(|operation| **operation != OperationKind::CheckFinishedFile)
+}
+
 #[test]
 fn the_mapping_table_covers_every_operation_exactly_once() {
     let table = mapping();
-    assert_eq!(table.len(), OperationKind::ALL.len());
-    for operation in OperationKind::ALL {
+    assert_eq!(table.len(), OperationKind::ALL.len() - 1);
+    for operation in one_source_operations() {
         assert_eq!(
             table
                 .iter()
@@ -128,7 +136,7 @@ fn declaration_for_matches_the_mapping_for_every_operation_and_source() {
 fn every_produced_declaration_is_canonical_in_construction_order() {
     // `declaration_for` does not sort. If it built entries out of order, `new`
     // would reject them, so this proves the table is transcribed canonically.
-    for operation in OperationKind::ALL {
+    for operation in one_source_operations() {
         for source in [location_source(), root_source()] {
             let produced =
                 declaration_for(*operation, Some(&source), same_root(*operation)).unwrap();
@@ -178,7 +186,7 @@ fn a_non_byte_touching_operation_declares_nothing_even_without_a_source() {
 
 #[test]
 fn a_root_source_never_names_a_location() {
-    for operation in OperationKind::ALL {
+    for operation in one_source_operations() {
         let Some(declaration) =
             declaration_for(*operation, Some(&root_source()), same_root(*operation)).unwrap()
         else {
@@ -305,4 +313,27 @@ fn declare_stamps_the_destination_it_declares() {
     )
     .unwrap();
     assert!(payload.get(DESTINATION_KEY).is_none());
+}
+
+#[test]
+fn the_check_of_a_finished_file_reads_two_locations() {
+    let other = (StorageRootId(3), FileLocationId(9));
+    let pair = TicketStorageSource::Pair {
+        finished: (ROOT, LOCATION),
+        original: other,
+    };
+
+    let declared = declaration_for(OperationKind::CheckFinishedFile, Some(&pair), None)
+        .unwrap()
+        .unwrap();
+
+    let original = entry(location_target(other.0, other.1), &[Read]);
+    assert_eq!(
+        declared.entries(),
+        [original, location_entry(&[Read])].as_slice()
+    );
+    assert!(declaration_for(OperationKind::ProbeFile, Some(&pair), None).is_err());
+    for source in [location_source(), root_source()] {
+        assert!(declaration_for(OperationKind::CheckFinishedFile, Some(&source), None).is_err());
+    }
 }

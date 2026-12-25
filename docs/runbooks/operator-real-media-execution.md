@@ -1070,6 +1070,7 @@ command names them and asks for `--root <ROOT_ID>`. The output has:
 - `versions`: the file and the files it was made from, back to the original.
 - `runs`, newest first. Each phase lists its `decisions`, with the facts, conditions and values that
   were seen, and its `work`, with every attempt, failure and command.
+- `checks`, newest first: each `voom original check` of the file, with its result and commands.
 - `scan_commands`: the FFprobe commands of the scans that found the file.
 
 If VOOM refuses to run a phase as planned, its decisions can say `run` although nothing ran. The
@@ -1088,6 +1089,22 @@ the video. If you have only the file, read its `VOOM_RECORD` and use
 
 Work done before this version has no recorded decisions and no tag
 ([ADR 0168](../adr/0168-record-decisions-and-tag-conversions.md)).
+
+### Check a converted file against its original
+
+`voom original check "<path>"` finds out whether a converted file is complete. The path can be the
+converted file or its original. If an original has several converted files, name the one to check;
+otherwise the newest is taken. The command changes no file.
+
+It lists everything in the original, decodes the converted file to its end and compares the two. The
+answer has `passed` and, under `result`, the `problems` with the numbers behind them: a cut or damaged
+original, decoding errors, missing pictures, missing audio, or a track that ends at another time. The
+exit code is 0 if the file passed and 2 if not. A film takes minutes. With `--no-wait` the command
+ends at once, and `voom file explain` shows the result later.
+
+The FFmpeg worker of the node that owns the files needs `check_finished_file` in its `operations`.
+Add it, start the agent again and repeat the command if it says that no worker can compare files.
+The check does not judge picture quality ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
 
 ### Before you share output
 

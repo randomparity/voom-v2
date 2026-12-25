@@ -26,6 +26,8 @@ pub enum OperationKind {
     EditTracks,
     ExtractAudio,
     VerifyArtifact,
+    /// Compare a finished file with its original (ADR 0183).
+    CheckFinishedFile,
     CommitArtifact,
     DeleteArtifact,
 }
@@ -45,6 +47,7 @@ impl OperationKind {
         Self::EditTracks,
         Self::ExtractAudio,
         Self::VerifyArtifact,
+        Self::CheckFinishedFile,
         Self::CommitArtifact,
         Self::DeleteArtifact,
     ];
@@ -65,6 +68,7 @@ impl OperationKind {
             Self::EditTracks => "edit_tracks",
             Self::ExtractAudio => "extract_audio",
             Self::VerifyArtifact => "verify_artifact",
+            Self::CheckFinishedFile => "check_finished_file",
             Self::CommitArtifact => "commit_artifact",
             Self::DeleteArtifact => "delete_artifact",
         }
@@ -93,6 +97,7 @@ impl OperationKind {
             | Self::EditTracks
             | Self::ExtractAudio
             | Self::VerifyArtifact
+            | Self::CheckFinishedFile
             | Self::CommitArtifact
             | Self::DeleteArtifact => true,
             Self::IdentifyMedia | Self::ScoreQuality | Self::SyncExternalSystem => false,
@@ -102,7 +107,7 @@ impl OperationKind {
     /// Whether this operation dispatches through the owner node's agent as a
     /// handle-shaped `MediaDispatch` envelope (ADR 0075) rather than a
     /// control-plane-side worker session.
-    /// Exactly the seven byte-touching operations whose payloads carry the
+    /// Exactly the eight byte-touching operations whose payloads carry the
     /// nested `media_dispatch` envelope and whose leases the node agent
     /// executes; `ScanLibrary` keeps its dedicated scan-session pump and the
     /// remaining byte-touching operations never touch media bytes.
@@ -119,7 +124,8 @@ impl OperationKind {
             | Self::TranscodeVideo
             | Self::TranscodeAudio
             | Self::ExtractAudio
-            | Self::VerifyArtifact => true,
+            | Self::VerifyArtifact
+            | Self::CheckFinishedFile => true,
             Self::ScanLibrary
             | Self::HashFile
             | Self::EditTracks

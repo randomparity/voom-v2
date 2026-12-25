@@ -107,6 +107,9 @@ pub enum Command {
     /// Show how a file came to be.
     #[command(subcommand)]
     File(FileCommand),
+    /// Work with the originals of converted files.
+    #[command(subcommand)]
+    Original(OriginalCommand),
     /// List and inspect asset bundles and their members.
     #[command(subcommand)]
     Bundle(BundleCommand),

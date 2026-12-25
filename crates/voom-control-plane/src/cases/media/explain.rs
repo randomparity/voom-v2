@@ -15,7 +15,8 @@ use voom_store::repo::execution::policy_decisions::RecordedDecision;
 use voom_store::repo::execution::tool_runs::ToolRun;
 use voom_store::tx::begin_read_only;
 
-use voom_worker_protocol::{OriginalKeptReason, QualityReport};
+use super::check_original::stored_check;
+use voom_worker_protocol::{CheckFinishedFileResult, OriginalKeptReason, QualityReport};
 
 use crate::ControlPlane;
 use crate::kept_originals::is_original_kept;
@@ -42,8 +43,17 @@ pub struct FileExplanation {
     pub versions: Vec<ExplainedVersion>,
     /// Each job's work on the file, newest first.
     pub runs: Vec<ExplainedRun>,
+    /// The comparisons of a finished file with its original, newest first (ADR 0183).
+    pub checks: Vec<ExplainedCheck>,
     /// The commands scans ran on the file.
     pub scan_commands: Vec<ExplainedCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExplainedCheck {
+    /// Absent when the check gave no result.
+    pub result: Option<CheckFinishedFileResult>,
+    pub work: ExplainedWork,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -228,6 +238,13 @@ impl ControlPlane {
                 runs.push(self.explain_run(&mut tx, run, &version_ids).await?);
             }
         }
+        let mut checks = Vec::new();
+        for work in history.checks_in_tx(&mut tx, &version_ids).await? {
+            checks.push(ExplainedCheck {
+                result: work.result.as_ref().map(stored_check).transpose()?,
+                work: self.explain_work(&mut tx, &work).await?,
+            });
+        }
         let scans = self
             .tool_runs()
             .list_scans_of_files_in_tx(&mut tx, &version_ids)
@@ -235,6 +252,7 @@ impl ControlPlane {
         Ok(FileExplanation {
             versions: versions.into_iter().map(ExplainedVersion::from).collect(),
             runs,
+            checks,
             scan_commands: scans.into_iter().map(ExplainedCommand::from).collect(),
         })
     }
@@ -379,7 +397,10 @@ impl ControlPlane {
 }
 
 /// The versions found, unless they are files of different nodes.
-fn versions_at_path(path: &str, found: &[FileAtPath]) -> Result<Vec<FileVersionId>, VoomError> {
+pub(super) fn versions_at_path(
+    path: &str,
+    found: &[FileAtPath],
+) -> Result<Vec<FileVersionId>, VoomError> {
     let Some(first) = found.first() else {
         return Err(VoomError::NotFound(format!(
             "no file is known at {path}; give the absolute path the owner node uses, and scan the \
@@ -466,7 +487,8 @@ fn runs_a_tool(operation: &TicketOperation) -> bool {
             kind: OperationKind::Remux
                 | OperationKind::TranscodeVideo
                 | OperationKind::TranscodeAudio
-                | OperationKind::ExtractAudio,
+                | OperationKind::ExtractAudio
+                | OperationKind::CheckFinishedFile,
             ..
         }
     )

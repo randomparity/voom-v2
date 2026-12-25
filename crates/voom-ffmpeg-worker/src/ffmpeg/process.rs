@@ -1,5 +1,6 @@
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{Duration, timeout};
 use voom_worker_protocol::{MediaTool, ToolRunPurpose, bounded_error_diagnostic};
@@ -82,7 +83,65 @@ pub(super) async fn recorded_output(
     purpose: ToolRunPurpose,
     tool: MediaTool,
     failed: impl Fn(String) -> FfmpegError,
-) -> Result<std::process::Output, FfmpegError> {
+) -> Result<Output, FfmpegError> {
+    let collect = Child::wait_with_output;
+    recorded(config, command, purpose, tool, failed, collect).await
+}
+
+/// Runs `FFmpeg` like [`recorded_output`], but hands each line of its output to `add` instead of
+/// keeping it. A listing of a long film can be larger than the film's audio.
+pub(super) async fn recorded_lines(
+    config: &FfmpegConfig,
+    mut command: Command,
+    purpose: ToolRunPurpose,
+    mut add: impl FnMut(&str),
+) -> Result<Output, FfmpegError> {
+    let collect = |mut child: Child| async move {
+        let mut lines = child.stdout.take().map(|out| BufReader::new(out).lines());
+        let mut messages = child.stderr.take();
+        let mut stderr = Vec::new();
+        tokio::try_join!(
+            async {
+                while let Some(lines) = &mut lines
+                    && let Some(line) = lines.next_line().await?
+                {
+                    add(&line);
+                }
+                Ok::<_, std::io::Error>(())
+            },
+            async {
+                if let Some(messages) = &mut messages {
+                    messages.read_to_end(&mut stderr).await?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Output {
+            status: child.wait().await?,
+            stdout: Vec::new(),
+            stderr,
+        })
+    };
+    let failed = FfmpegError::FfmpegFailed;
+    recorded(
+        config,
+        &mut command,
+        purpose,
+        MediaTool::Ffmpeg,
+        failed,
+        collect,
+    )
+    .await
+}
+
+async fn recorded<F: Future<Output = std::io::Result<Output>>>(
+    config: &FfmpegConfig,
+    command: &mut Command,
+    purpose: ToolRunPurpose,
+    tool: MediaTool,
+    failed: impl Fn(String) -> FfmpegError,
+    collect: impl FnOnce(Child) -> F,
+) -> Result<Output, FfmpegError> {
     let version = match tool {
         MediaTool::Ffmpeg => Some(config.provider_version.as_str()),
         MediaTool::Ffprobe | MediaTool::Mkvmerge => config.ffprobe_version.as_deref(),
@@ -98,7 +157,7 @@ pub(super) async fn recorded_output(
         };
         let pid = child.id();
         tokio::select! {
-            output = child.wait_with_output() => Some(output),
+            output = collect(child) => Some(output),
             () = frozen(pid, tool, config.frozen_after) => None,
         }
     };

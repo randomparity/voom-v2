@@ -442,6 +442,9 @@ async fn settle_ticket(
         }
         MediaDispatch::BackUpFile(_) => return Err(unsupported_envelope("back_up_file")),
         MediaDispatch::VerifyArtifact(_) => return Err(unsupported_envelope("verify_artifact")),
+        MediaDispatch::CheckFinishedFile(_) => {
+            return Err(unsupported_envelope("check_finished_file"));
+        }
     };
 
     release_succeeded(pool, ticket_id, &result).await
