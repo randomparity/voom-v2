@@ -66,11 +66,31 @@ fn only_the_tool_itself_is_observed() {
 fn processor_time_is_read_after_the_program_name() {
     let stat = "42 (ff) mpeg 1) S 1 42 42 0 -1 4194304 100 0 0 0 250 50 7 7 20 0 9 0 500";
     assert_eq!(processor_time(stat), Some(Duration::from_secs(3)));
-    assert!(!is_waiting(stat));
-    for state in [") D ", ") T ", ") t "] {
-        assert!(is_waiting(&stat.replace(") S ", state)));
-    }
     assert_eq!(processor_time("42 (ffmpeg) S 1"), None);
+}
+
+#[test]
+fn a_wait_for_storage_is_noticed_on_every_thread() {
+    // The state and the kernel function of the last of three threads.
+    let waits = |state: &str, function: &str| {
+        let tasks = tempfile::tempdir().unwrap();
+        let threads = [("S", "futex_do_wait"), ("R", "0"), (state, function)];
+        for (id, (state, function)) in threads.iter().enumerate() {
+            let thread = tasks.path().join(id.to_string());
+            std::fs::create_dir(&thread).unwrap();
+            std::fs::write(thread.join("stat"), format!("{id} (ff) D 1) {state} 1 42")).unwrap();
+            std::fs::write(thread.join("wchan"), function).unwrap();
+        }
+        // A thread that ended meanwhile.
+        std::fs::create_dir(tasks.path().join("3")).unwrap();
+        any_thread_waits(tasks.path())
+    };
+
+    assert_eq!(waits("S", "futex_do_wait"), Some(false));
+    assert_eq!(waits("D", "folio_wait_bit_common"), Some(true));
+    assert_eq!(waits("T", "do_signal_stop"), Some(true));
+    assert_eq!(waits("t", "ptrace_stop"), Some(true));
+    assert_eq!(waits("S", "request_wait_answer"), Some(true));
 }
 
 #[test]

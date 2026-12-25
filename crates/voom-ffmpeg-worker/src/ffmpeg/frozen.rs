@@ -86,13 +86,8 @@ fn work_done(pid: u32, tool: MediaTool) -> Option<Work> {
         return None;
     }
     let read = |name| std::fs::read_to_string(format!("/proc/{pid}/{name}")).ok();
-    // `FFmpeg` reads and writes files on several threads.
-    for thread in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
-        let stat = std::fs::read_to_string(thread.ok()?.path().join("stat"));
-        // A thread can end while the others are looked at.
-        if stat.is_ok_and(|stat| is_waiting(&stat)) {
-            return None;
-        }
+    if any_thread_waits(std::path::Path::new(&format!("/proc/{pid}/task")))? {
+        return None;
     }
     Some(Work {
         processor_time: processor_time(&read("stat")?)?,
@@ -114,9 +109,28 @@ fn runs_tool(program: &std::path::Path, tool: MediaTool) -> bool {
         .is_some_and(|name| name.to_string_lossy().contains(tool.as_str()))
 }
 
-/// Whether the thread is paused or waits for storage, for example to write out a finished file.
+/// Whether a thread is paused or waits for storage, for example to write out a finished file.
+/// `FFmpeg` reads and writes files on several threads. `tasks` has a folder for each of them.
 #[cfg(any(test, target_os = "linux"))]
-fn is_waiting(stat: &str) -> bool {
+fn any_thread_waits(tasks: &std::path::Path) -> Option<bool> {
+    for thread in std::fs::read_dir(tasks).ok()? {
+        let thread = thread.ok()?.path();
+        // A thread can end while the others are looked at.
+        let read = |name| std::fs::read_to_string(thread.join(name)).unwrap_or_default();
+        if is_paused_or_blocked(&read("stat")) || read("wchan") == FUSE_WAIT {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// The kernel function in which a thread waits for a FUSE file system, such as an rclone mount. When
+/// it writes to or closes a file there, its state is the same as for any other sleeping thread.
+#[cfg(any(test, target_os = "linux"))]
+const FUSE_WAIT: &str = "request_wait_answer";
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_paused_or_blocked(stat: &str) -> bool {
     after_name(stat)
         .and_then(|mut fields| fields.next())
         .is_some_and(|state| matches!(state, "D" | "T" | "t"))
