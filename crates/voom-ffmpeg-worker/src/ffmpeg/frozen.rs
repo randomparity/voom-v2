@@ -86,6 +86,14 @@ fn work_done(pid: u32, tool: MediaTool) -> Option<Work> {
         return None;
     }
     let read = |name| std::fs::read_to_string(format!("/proc/{pid}/{name}")).ok();
+    // `FFmpeg` reads and writes files on several threads.
+    for thread in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+        let stat = std::fs::read_to_string(thread.ok()?.path().join("stat"));
+        // A thread can end while the others are looked at.
+        if stat.is_ok_and(|stat| is_waiting(&stat)) {
+            return None;
+        }
+    }
     Some(Work {
         processor_time: processor_time(&read("stat")?)?,
         bytes: bytes_moved(&read("io")?)?,
@@ -106,16 +114,24 @@ fn runs_tool(program: &std::path::Path, tool: MediaTool) -> bool {
         .is_some_and(|name| name.to_string_lossy().contains(tool.as_str()))
 }
 
-/// User and system time in `/proc/<pid>/stat`, which counts in hundredths of a second. None for a
-/// process that is paused or waits for storage, for example to write out a finished file.
+/// Whether the thread is paused or waits for storage, for example to write out a finished file.
+#[cfg(any(test, target_os = "linux"))]
+fn is_waiting(stat: &str) -> bool {
+    after_name(stat)
+        .and_then(|mut fields| fields.next())
+        .is_some_and(|state| matches!(state, "D" | "T" | "t"))
+}
+
+/// The fields of a `stat` file from the state on. The name before it can contain spaces and brackets.
+#[cfg(any(test, target_os = "linux"))]
+fn after_name(stat: &str) -> Option<std::str::SplitWhitespace<'_>> {
+    Some(stat.rsplit_once(')')?.1.split_whitespace())
+}
+
+/// User and system time in `/proc/<pid>/stat`, which counts in hundredths of a second.
 #[cfg(any(test, target_os = "linux"))]
 fn processor_time(stat: &str) -> Option<Duration> {
-    // The name of the program can contain spaces and brackets.
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    if matches!(fields.next()?, "D" | "T" | "t") {
-        return None;
-    }
-    let mut fields = fields.skip(10);
+    let mut fields = after_name(stat)?.skip(11);
     let mut next = || fields.next()?.parse::<u64>().ok();
     Some(Duration::from_millis((next()? + next()?) * 10))
 }
