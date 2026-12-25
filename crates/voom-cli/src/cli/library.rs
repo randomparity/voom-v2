@@ -154,6 +154,10 @@ pub struct LibraryRootAddArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an independent command line flag"
+)]
 pub struct LibraryRootUpdateArgs {
     #[arg(long)]
     pub root_id: u64,
@@ -190,6 +194,19 @@ pub struct LibraryRootUpdateArgs {
     /// Clear the default backup root.
     #[arg(long, conflicts_with = "backup_root")]
     pub clear_backup_root: bool,
+    /// Allow this root's originals to be replaced by their converted files, and hold each
+    /// replaced original for this many days.
+    #[arg(
+        long,
+        value_name = "DAYS",
+        num_args = 0..=1,
+        default_missing_value = "30",
+        value_parser = clap::value_parser!(u32).range(1..=36500)
+    )]
+    pub hold_originals_days: Option<u32>,
+    /// Do not replace originals of this root any more. Originals held now stay held.
+    #[arg(long, conflicts_with = "hold_originals_days")]
+    pub clear_hold_originals_days: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -224,6 +241,29 @@ pub enum OriginalCommand {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Check a converted file, move its original to the holding folder of the library, and give
+    /// the converted file the original's place, title and date. The library root must allow it:
+    /// see `voom library root update --hold-originals-days`. Repeat the command to go on with a
+    /// replacement that got stuck.
+    Replace(OriginalSelection),
+    /// Put a held original back, and hold the converted file instead. Later runs leave the
+    /// original alone unless they get `--retest`.
+    Undo(OriginalSelection),
+    /// List every replacement with its state, where the original is held and until when.
+    List,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("selection").required(true).args(["path", "job"])))]
+pub struct OriginalSelection {
+    /// The original or the converted file, by the path its owner node uses.
+    pub path: Option<String>,
+    /// The storage root to look in, when several nodes have a file at the path.
+    #[arg(long, conflicts_with = "job")]
+    pub root: Option<u64>,
+    /// Every file this job worked on, one after the other.
+    #[arg(long)]
+    pub job: Option<u64>,
 }
 
 #[derive(Subcommand, Debug, Clone)]

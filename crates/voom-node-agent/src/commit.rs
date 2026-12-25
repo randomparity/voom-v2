@@ -123,7 +123,7 @@ pub(crate) async fn run_commit_coordinator(
 ///
 /// A published `Forced` kind only ever comes from `wait_for_coordinators`' signal arm;
 /// this coordinator has no budget of its own to expire.
-fn shutdown_settlement(kind: ShutdownKind) -> LeaseSettlement {
+pub(crate) fn shutdown_settlement(kind: ShutdownKind) -> LeaseSettlement {
     if kind == ShutdownKind::Forced {
         LeaseSettlement::Forced(ShutdownForce::Signal)
     } else {
@@ -717,7 +717,7 @@ async fn copy_to_temp_no_replace(
 
 /// Copy `staging_path` to a new `temp_path`, hashing the bytes as they pass, then flush and
 /// fsync the copy. On error the caller removes `temp_path`.
-async fn stream_copy_with_hash(
+pub(crate) async fn stream_copy_with_hash(
     staging_path: &Path,
     temp_path: &Path,
 ) -> Result<CommitObservedFacts, VoomError> {

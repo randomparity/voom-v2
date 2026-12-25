@@ -34,7 +34,19 @@ impl ControlPlane {
         versions: &[FileVersionId],
         job: Option<JobId>,
     ) -> Result<Vec<KeptOriginalVideo>, VoomError> {
-        self.kept_originals()
+        let mut kept = Vec::new();
+        // A job never puts an original back itself.
+        if job.is_none() {
+            for swap in self.original_swaps().list_undone(versions).await? {
+                kept.push(KeptOriginalVideo {
+                    file_version_id: swap.original_version_id,
+                    settings: None,
+                    reason: format!("the original was put back on {}", swap.changed_at.date()),
+                });
+            }
+        }
+        let steps = self
+            .kept_originals()
             .list_for_file_versions(versions, job)
             .await?
             .into_iter()
@@ -43,11 +55,14 @@ impl ControlPlane {
                     .map_err(|error| VoomError::database_context("kept_originals reason", error))?;
                 Ok(KeptOriginalVideo {
                     file_version_id: record.file_version_id,
-                    settings: record.settings,
+                    settings: Some(record.settings),
                     reason: format!("original kept on {}: {kept}", record.created_at.date()),
                 })
-            })
-            .collect()
+            });
+        for step in steps {
+            kept.push(step?);
+        }
+        Ok(kept)
     }
 
     pub(crate) async fn kept_originals_of_input(

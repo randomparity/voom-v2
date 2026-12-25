@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use voom_core::{
-    FileVersionId, JobId, NormalizedTicketOperation, OperationKind, StorageRootId, TicketId,
-    TicketOperation, VoomError, format_iso8601,
+    FileAssetId, FileVersionId, JobId, NormalizedTicketOperation, OperationKind, StorageRootId,
+    TicketId, TicketOperation, VoomError, format_iso8601,
 };
 use voom_store::StoreTx;
 use voom_store::repo::execution::file_history::{
@@ -16,6 +16,7 @@ use voom_store::repo::execution::tool_runs::ToolRun;
 use voom_store::tx::begin_read_only;
 
 use super::check_original::stored_check;
+use super::original_swaps::OriginalSwapInfo;
 use voom_worker_protocol::{CheckFinishedFileResult, OriginalKeptReason, QualityReport};
 
 use crate::ControlPlane;
@@ -45,6 +46,8 @@ pub struct FileExplanation {
     pub runs: Vec<ExplainedRun>,
     /// The comparisons of a finished file with its original, newest first (ADR 0183).
     pub checks: Vec<ExplainedCheck>,
+    /// How the original was replaced and put back, oldest first (ADR 0184).
+    pub replacements: Vec<OriginalSwapInfo>,
     /// The commands scans ran on the file.
     pub scan_commands: Vec<ExplainedCommand>,
 }
@@ -245,6 +248,12 @@ impl ControlPlane {
                 work: self.explain_work(&mut tx, &work).await?,
             });
         }
+        let mut assets = BTreeSet::new();
+        for id in &version_ids {
+            assets.insert(self.file_version_in_tx(&mut tx, *id).await?.file_asset_id);
+        }
+        let assets: Vec<FileAssetId> = assets.into_iter().collect();
+        let replacements = self.swap_infos_in_tx(&mut tx, Some(&assets)).await?;
         let scans = self
             .tool_runs()
             .list_scans_of_files_in_tx(&mut tx, &version_ids)
@@ -253,6 +262,7 @@ impl ControlPlane {
             versions: versions.into_iter().map(ExplainedVersion::from).collect(),
             runs,
             checks,
+            replacements,
             scan_commands: scans.into_iter().map(ExplainedCommand::from).collect(),
         })
     }

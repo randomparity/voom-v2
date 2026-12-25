@@ -107,6 +107,10 @@ const MIGRATION_0055_SQL: &str =
 /// (issue #1270, ADR 0174). Additive; see the file header.
 const MIGRATION_0056_SQL: &str = include_str!("../../../migrations/0056_kept_originals.sql");
 
+/// Migration 0057 (physical version 19): replaced originals and how long they are held
+/// (issue #1290, ADR 0184). Additive; see the file header.
+const MIGRATION_0057_SQL: &str = include_str!("../../../migrations/0057_original_swaps.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -246,6 +250,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("kept_originals"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0056_SQL),
+            false,
+        ),
+        Migration::new(
+            19,
+            Cow::Borrowed("original_swaps"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0057_SQL),
             false,
         ),
     ]),

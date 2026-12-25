@@ -13,6 +13,7 @@ use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u32_from_i64, u64_from_i64,
 };
 use crate::repo::media::artifact_commit_intents::consult_scan_reconciliation_artifact_intent_lock_in_tx;
+use crate::repo::media::original_swaps::SqliteOriginalSwapRepo;
 use crate::tx::begin_read_only;
 
 pub const MAX_SCAN_SESSION_OBSERVATIONS: u64 = 100_000;
@@ -87,6 +88,18 @@ impl SqliteScanSessionRepo {
         input: NewScanSession,
     ) -> Result<ScanSession, VoomError> {
         validate_new_session(&input)?;
+        // A scan would take a file that is being moved for a missing or a new one.
+        let swaps = SqliteOriginalSwapRepo::new(StorePool::wrap(&self.pool));
+        if let Some(swap) = swaps
+            .moving_in_root_in_tx(tx, input.storage_root_id)
+            .await?
+        {
+            return Err(VoomError::Conflict(format!(
+                "storage root {} cannot be scanned while an original in it is moved \
+                 (replacement {}); try again when that is done",
+                input.storage_root_id, swap.id
+            )));
+        }
         let row = sqlx::query(&format!(
             "INSERT INTO scan_sessions (storage_root_id, root_epoch, owner_node_id, status, \
              idle_timeout_seconds, progress_deadline_at, requested_at) \

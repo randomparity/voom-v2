@@ -5054,7 +5054,7 @@ fn a_keyframe_distance_needs_the_frame_rate_of_the_file() {
 fn kept_with(profile: &voom_core::TranscodeVideoProfile, version: u64) -> crate::KeptOriginalVideo {
     crate::KeptOriginalVideo {
         file_version_id: voom_core::FileVersionId(version),
-        settings: crate::kept_video_settings(profile, &default_hevc_operation()).unwrap(),
+        settings: Some(crate::kept_video_settings(profile, &default_hevc_operation()).unwrap()),
         reason: "original kept on 2026-01-02: too big".to_owned(),
     }
 }
@@ -5092,6 +5092,24 @@ fn a_video_that_was_kept_with_the_same_settings_is_not_encoded_again() {
                 "original kept on 2026-01-02: too big"
             );
         }
+    }
+}
+
+#[test]
+fn nothing_is_done_to_an_original_that_was_put_back() {
+    let id = voom_core::FileVersionId(7);
+    let mut source = h264_source("yuv420p", Some("none"));
+    source.target = TargetRef::FileVersion { id };
+    for (version, nodes) in [(id.0, 0), (id.0 + 1, 1)] {
+        let mut request = request_with_transcode(source.clone());
+        request.context.kept_originals = vec![crate::KeptOriginalVideo {
+            file_version_id: voom_core::FileVersionId(version),
+            settings: None,
+            reason: "the original was put back".to_owned(),
+        }];
+        let plan = generate_plan(request).unwrap();
+        assert_eq!(plan.nodes.len(), nodes);
+        assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
     }
 }
 
@@ -5279,8 +5297,9 @@ fn an_original_kept_for_a_goal_stays_kept_with_and_without_a_gpu() {
         };
         crate::KeptOriginalVideo {
             file_version_id: id,
-            settings: crate::kept_video_settings(step.resolved_profile.as_ref().unwrap(), step)
-                .unwrap(),
+            settings: Some(
+                crate::kept_video_settings(step.resolved_profile.as_ref().unwrap(), step).unwrap(),
+            ),
             reason: "original kept on 2026-01-02: too big".to_owned(),
         }
     };

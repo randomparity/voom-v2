@@ -46,7 +46,7 @@ use voom_store::repo::{
         artifact_access_plans::SqliteArtifactAccessPlanRepo,
         artifact_commit_intents::SqliteArtifactCommitIntentRepo, artifacts::SqliteArtifactRepo,
         backups::SqliteBackupRepo, bundles::SqliteBundleRepo, identity::SqliteIdentityRepo,
-        use_leases::SqliteUseLeaseRepo,
+        original_swaps::SqliteOriginalSwapRepo, use_leases::SqliteUseLeaseRepo,
     },
     policy::{
         policies::SqlitePolicyRepo, policy_inputs::SqlitePolicyInputRepo,
@@ -149,7 +149,12 @@ pub mod file {
         ExplainedFailure, ExplainedPath, ExplainedPhase, ExplainedRun, ExplainedVersion,
         ExplainedWork, FileExplanation, PlannedFile,
     };
-    pub use voom_worker_protocol::CheckFinishedFileResult;
+    pub use crate::cases::media::original_swaps::{
+        OriginalSwapInfo, ReplacementRequested, RootedPath,
+    };
+    pub use voom_worker_protocol::{
+        CheckFinishedFileResult, OriginalSwapReport, OriginalSwapsOpenRequest,
+    };
 }
 
 pub mod external {
@@ -378,6 +383,7 @@ repo_views! {
         kept_originals: SqliteKeptOriginalRepo,
         policy_decisions: SqlitePolicyDecisionRepo,
         file_history: SqliteFileHistoryRepo,
+        original_swaps: SqliteOriginalSwapRepo,
     }
 }
 

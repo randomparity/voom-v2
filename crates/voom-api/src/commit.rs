@@ -378,16 +378,18 @@ async fn complete(
     }
 }
 
-fn configured_control_plane(state: AppState) -> Option<voom_control_plane::ControlPlane> {
+pub(crate) fn configured_control_plane(
+    state: AppState,
+) -> Option<voom_control_plane::ControlPlane> {
     state.control_plane
 }
 
-enum RequestCredentialsError {
+pub(crate) enum RequestCredentialsError {
     Unauthorized,
     BadArgs(String),
 }
 
-fn request_credentials(
+pub(crate) fn request_credentials(
     headers: &HeaderMap,
 ) -> Result<(SecretString, String), RequestCredentialsError> {
     let token = bearer(headers).map_err(|_| RequestCredentialsError::Unauthorized)?;
@@ -395,7 +397,7 @@ fn request_credentials(
     Ok((token, key))
 }
 
-fn credentials_error_response(
+pub(crate) fn credentials_error_response(
     command: &'static str,
     error: RequestCredentialsError,
 ) -> axum::response::Response {
@@ -405,22 +407,22 @@ fn credentials_error_response(
     }
 }
 
-fn not_configured_response(command: &'static str) -> axum::response::Response {
+pub(crate) fn not_configured_response(command: &'static str) -> axum::response::Response {
     crate::err_response(
         StatusCode::NOT_FOUND,
         command,
         ErrorCode::NotFound.as_str(),
-        "remote commit intent routes are not configured".to_owned(),
+        "the routes for a node's agent are not configured".to_owned(),
         None,
     )
 }
 
-enum JsonBodyError {
+pub(crate) enum JsonBodyError {
     PayloadTooLarge,
     BadArgs(String),
 }
 
-fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, JsonBodyError> {
+pub(crate) fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, JsonBodyError> {
     match body {
         Ok(Json(value)) => Ok(value),
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -432,7 +434,7 @@ fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, JsonBodyError
     }
 }
 
-fn json_body_error_response(
+pub(crate) fn json_body_error_response(
     command: &'static str,
     error: JsonBodyError,
 ) -> axum::response::Response {
@@ -442,7 +444,7 @@ fn json_body_error_response(
     }
 }
 
-fn parse_request_body<T: DeserializeOwned>(body: &JsonValue) -> Result<T, String> {
+pub(crate) fn parse_request_body<T: DeserializeOwned>(body: &JsonValue) -> Result<T, String> {
     serde_json::from_value(body.clone()).map_err(|err| format!("invalid JSON body: {err}"))
 }
 

@@ -163,3 +163,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0180](0180-nvenc-gets-a-stated-bitrate-limit.md) | NVENC gets a stated bitrate limit | Accepted |
 | [0181](0181-no-backup-option-and-a-holding-folder.md) | No backup option, and a holding folder that scans leave out | Accepted |
 | [0183](0183-check-a-finished-file-against-its-original.md) | Check a finished file against its original | Accepted |
+| [0184](0184-replace-originals-with-a-holding-folder.md) | Replace originals with their converted files, and hold the originals | Accepted |

@@ -2072,7 +2072,7 @@ async fn a_kept_original_is_remembered_and_publishes_nothing() {
     let kept = kept_by_owner(&fixture).await;
     assert_eq!(kept.len(), 1);
     assert_eq!(
-        kept[0].settings,
+        kept[0].settings.clone().unwrap(),
         voom_plan::kept_video_settings(
             &voom_core::TranscodeVideoProfile::default_hevc(),
             &voom_policy::compiled::CompiledTranscodeVideoOperation {

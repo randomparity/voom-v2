@@ -37,13 +37,14 @@ pub struct ProvenNvenc {
     pub ten_bit: bool,
 }
 
-/// An earlier run kept this file's video with these settings.
+/// An earlier run kept this file's video with these settings, or the user put this original back.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeptOriginalVideo {
     pub file_version_id: voom_core::FileVersionId,
-    /// As made by [`crate::kept_video_settings`].
-    pub settings: serde_json::Value,
+    /// As made by [`crate::kept_video_settings`]. `None`: nothing is done to the file (ADR 0184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
     pub reason: String,
 }
 

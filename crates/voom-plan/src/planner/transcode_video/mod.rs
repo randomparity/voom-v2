@@ -200,7 +200,7 @@ fn kept_before(
                 == TargetRef::FileVersion {
                     id: kept.file_version_id,
                 }
-                && kept.settings == settings
+                && kept.settings.as_ref() == Some(&settings)
         })
         .map(|kept| kept.reason.clone()))
 }

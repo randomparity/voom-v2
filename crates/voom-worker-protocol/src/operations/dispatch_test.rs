@@ -150,13 +150,13 @@ fn transcode_audio_additive_settings_round_trip() {
 #[test]
 fn decode_rejects_previous_persisted_schema() {
     let dispatch = MediaDispatch::Probe(MediaProbeDispatch {
-        schema: 14,
+        schema: 15,
         source: source(7, "movies/a.mkv"),
         expected: expected(),
     });
     let error = decode_media_dispatch(&serde_json::to_value(dispatch).unwrap()).unwrap_err();
     assert!(
-        error.contains("schema 14 does not match protocol version 15"),
+        error.contains("schema 15 does not match protocol version 16"),
         "{error}"
     );
 }

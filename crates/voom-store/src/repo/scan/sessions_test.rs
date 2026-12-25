@@ -804,7 +804,10 @@ async fn concurrent_requests_have_one_same_root_winner_and_independent_roots_bot
         let pool = pool.clone();
         async move {
             let repo = SqliteScanSessionRepo::new(pool.clone().into());
-            let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+            // It reads before it writes, so its callers begin with the write lock.
+            let mut tx = crate::tx::begin_read_then_write(&pool.into(), "test")
+                .await
+                .unwrap();
             let result = repo
                 .insert_requested_in_tx(&mut tx, new_session(storage_root_id))
                 .await;

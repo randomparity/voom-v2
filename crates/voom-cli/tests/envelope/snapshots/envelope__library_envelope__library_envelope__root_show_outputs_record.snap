@@ -27,6 +27,7 @@ expression: json
     "default_output_root_id": null,
     "default_staging_root_id": null,
     "default_backup_root_id": null,
+    "hold_originals_days": null,
     "enabled": true,
     "effectively_available": false,
     "availability_reason": "root_not_active",

@@ -15,9 +15,13 @@ use crate::client::{
 use crate::config::AgentConfig;
 use crate::tool_runs::ToolRunReceiver;
 use async_trait::async_trait;
-use voom_core::ids::ArtifactCommitIntentId;
+use voom_core::ids::{ArtifactCommitIntentId, OriginalSwapId};
 use voom_core::quality_target::QualityMetric;
 use voom_core::{LeaseId, NodeIncarnationId, VoomError, WorkerId, WorkerReadiness};
+use voom_worker_protocol::{
+    OriginalSwapReport, OriginalSwapReportOutcome, OriginalSwapsOpenOutcome,
+    OriginalSwapsOpenRequest,
+};
 
 pub(super) async fn set_worker_readiness(
     client: &dyn ControlPlaneApi,
@@ -129,6 +133,21 @@ pub(crate) trait ControlPlaneApi: ToolRunReceiver + std::fmt::Debug + Send + Syn
         request: &RetryRequest<CommitCompleteRequest>,
     ) -> Result<CommitCompleteOutcome, VoomError>;
 
+    async fn open_original_swaps(
+        &self,
+        _request: &RetryRequest<OriginalSwapsOpenRequest>,
+    ) -> Result<OriginalSwapsOpenOutcome, VoomError> {
+        Ok(OriginalSwapsOpenOutcome { swaps: Vec::new() })
+    }
+
+    async fn report_original_swap(
+        &self,
+        swap_id: OriginalSwapId,
+        _request: &RetryRequest<OriginalSwapReport>,
+    ) -> Result<OriginalSwapReportOutcome, VoomError> {
+        Ok(OriginalSwapReportOutcome { swap_id })
+    }
+
     async fn complete_commit_group(
         &self,
         _operation_id: voom_core::AudioExtractOperationId,
@@ -142,6 +161,21 @@ pub(crate) trait ControlPlaneApi: ToolRunReceiver + std::fmt::Debug + Send + Syn
 
 #[async_trait]
 impl ControlPlaneApi for ControlPlaneClient {
+    async fn open_original_swaps(
+        &self,
+        request: &RetryRequest<OriginalSwapsOpenRequest>,
+    ) -> Result<OriginalSwapsOpenOutcome, VoomError> {
+        ControlPlaneClient::open_original_swaps(self, request).await
+    }
+
+    async fn report_original_swap(
+        &self,
+        swap_id: OriginalSwapId,
+        request: &RetryRequest<OriginalSwapReport>,
+    ) -> Result<OriginalSwapReportOutcome, VoomError> {
+        ControlPlaneClient::report_original_swap(self, swap_id, request).await
+    }
+
     async fn complete_commit_group(
         &self,
         operation_id: voom_core::AudioExtractOperationId,

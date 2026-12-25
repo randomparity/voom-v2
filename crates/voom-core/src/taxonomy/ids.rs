@@ -140,6 +140,8 @@ define_id!(ArtifactLocationId);
 define_id!(ArtifactVerificationId);
 define_id!(ArtifactCommitRecordId);
 define_id!(ArtifactCommitIntentId);
+// One replacement of an original by its converted file (ADR 0184).
+define_id!(OriginalSwapId);
 
 // Identity layer (M2).
 //

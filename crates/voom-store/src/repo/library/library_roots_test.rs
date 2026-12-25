@@ -1479,3 +1479,33 @@ async fn root_activation_owned_enumeration_is_ordered_and_does_not_hide_corrupt_
         .unwrap_err();
     assert_eq!(error.code(), "DB_UNREACHABLE");
 }
+
+#[tokio::test]
+async fn holding_originals_is_off_until_set_and_can_be_cleared() {
+    let (repo, _tmp) = repo().await;
+    let library_id = library(&repo, "movies", true).await;
+    let owner = node(&repo, "node-a", NodeStatus::Active).await;
+    let root = repo
+        .create_library_root(new_root(library_id, owner, "/media"), at(1))
+        .await
+        .unwrap();
+    assert_eq!(root.hold_originals_days, None);
+    let set = |days| LibraryRootUpdate {
+        hold_originals_days: days,
+        ..LibraryRootUpdate::default()
+    };
+
+    for (days, expected) in [
+        (Some(Some(30)), Some(30)),
+        (None, Some(30)),
+        (Some(None), None),
+    ] {
+        let updated = repo
+            .update_library_root(root.id, set(days), at(2))
+            .await
+            .unwrap();
+        assert_eq!(updated.hold_originals_days, expected);
+    }
+    let refused = repo.update_library_root(root.id, set(Some(Some(0))), at(3));
+    assert!(refused.await.is_err());
+}

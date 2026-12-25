@@ -9,14 +9,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
-use voom_core::ids::{ArtifactCommitIntentId, ArtifactCommitRecordId};
+use voom_core::ids::{ArtifactCommitIntentId, ArtifactCommitRecordId, OriginalSwapId};
 use voom_core::quality_target::QualityMetric;
 use voom_core::{
     ArtifactAccessMode, ArtifactHandleId, FailureClass, FileLocationId, FileVersionId, LeaseId,
     NodeId, NodeIncarnationEndReason, NodeIncarnationId, NodeIncarnationStatus, StorageRootId,
     TicketId, VoomError, WorkerId, WorkerReadiness,
 };
-use voom_worker_protocol::{ToolRunBatch, ToolRunBatchOutcome, VideoAcceleratorDescriptor};
+use voom_worker_protocol::{
+    OriginalSwapReport, OriginalSwapReportOutcome, OriginalSwapsOpenOutcome,
+    OriginalSwapsOpenRequest, ToolRunBatch, ToolRunBatchOutcome, VideoAcceleratorDescriptor,
+};
 
 use crate::config::LoadedAgentConfig;
 
@@ -480,6 +483,22 @@ impl ControlPlaneClient {
             request,
         )
         .await
+    }
+
+    pub async fn open_original_swaps(
+        &self,
+        request: &RetryRequest<OriginalSwapsOpenRequest>,
+    ) -> Result<OriginalSwapsOpenOutcome, VoomError> {
+        self.send("/v1/original-swap/open", request).await
+    }
+
+    pub async fn report_original_swap(
+        &self,
+        swap_id: OriginalSwapId,
+        request: &RetryRequest<OriginalSwapReport>,
+    ) -> Result<OriginalSwapReportOutcome, VoomError> {
+        self.send(&format!("/v1/original-swap/{}/report", swap_id.0), request)
+            .await
     }
 
     pub async fn complete_commit_group(

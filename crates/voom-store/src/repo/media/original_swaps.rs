@@ -1,0 +1,507 @@
+//! Originals replaced by their converted files, and originals put back (ADR 0184).
+
+use serde_json::Value;
+use sqlx::sqlite::{SqlitePool, SqliteRow};
+use sqlx::{Row, Sqlite};
+use time::OffsetDateTime;
+use voom_core::ids::OriginalSwapId;
+use voom_core::{
+    FileAssetId, FileVersionId, JobId, NodeId, ProviderRelativeLocator, StorageRootId, TicketId,
+    VoomError,
+};
+
+use super::Repository;
+use super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
+use super::use_leases::LeaseScope;
+use crate::{StorePool, StoreTx};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginalSwapState {
+    /// The agent is to replace the original.
+    Replacing,
+    /// The original is held and the converted file has its place.
+    Held,
+    /// The original was not replaced.
+    Refused,
+    /// The agent is to put the original back.
+    Undoing,
+    /// The original is back.
+    Undone,
+}
+
+impl OriginalSwapState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replacing => "replacing",
+            Self::Held => "held",
+            Self::Refused => "refused",
+            Self::Undoing => "undoing",
+            Self::Undone => "undone",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, VoomError> {
+        [
+            Self::Replacing,
+            Self::Held,
+            Self::Refused,
+            Self::Undoing,
+            Self::Undone,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == value)
+        .ok_or_else(|| VoomError::database(format!("original_swaps.state is {value:?}")))
+    }
+
+    /// Whether files may be moving.
+    #[must_use]
+    pub const fn is_moving(self) -> bool {
+        matches!(self, Self::Replacing | Self::Undoing)
+    }
+
+    /// Whether another replacement of the same file has to wait for this one.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        self.is_moving() || matches!(self, Self::Held)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOriginalSwap {
+    pub file_asset_id: FileAssetId,
+    pub original_version_id: FileVersionId,
+    pub converted_version_id: FileVersionId,
+    /// The check of the converted file against its original.
+    pub check_ticket_id: TicketId,
+    pub storage_root_id: StorageRootId,
+    pub original_locator: ProviderRelativeLocator,
+    pub converted_root_id: StorageRootId,
+    pub converted_locator: ProviderRelativeLocator,
+    /// Where the converted file belongs after the replacement.
+    pub title_locator: ProviderRelativeLocator,
+}
+
+/// Every address but `converted_locator` is in `storage_root_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalSwap {
+    pub id: OriginalSwapId,
+    pub state: OriginalSwapState,
+    /// The files were left neither here nor there, for `reason`.
+    pub stuck: bool,
+    pub reason: Option<String>,
+    /// Goes up with every request of the user, so that the agent tries again.
+    pub epoch: u64,
+    pub file_asset_id: FileAssetId,
+    pub original_version_id: FileVersionId,
+    pub converted_version_id: FileVersionId,
+    pub check_ticket_id: TicketId,
+    pub storage_root_id: StorageRootId,
+    pub original_locator: ProviderRelativeLocator,
+    /// Where the original is held.
+    pub held_locator: ProviderRelativeLocator,
+    pub converted_root_id: StorageRootId,
+    /// Where the converted file was before the replacement.
+    pub converted_locator: ProviderRelativeLocator,
+    pub title_locator: ProviderRelativeLocator,
+    /// Where the converted file is held after the original was put back.
+    pub undone_locator: ProviderRelativeLocator,
+    pub requested_at: OffsetDateTime,
+    pub held_at: Option<OffsetDateTime>,
+    pub changed_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqliteOriginalSwapRepo {
+    pool: SqlitePool,
+}
+
+impl Repository for SqliteOriginalSwapRepo {}
+
+impl SqliteOriginalSwapRepo {
+    #[must_use]
+    pub fn new(pool: StorePool) -> Self {
+        Self {
+            pool: pool.into_inner(),
+        }
+    }
+
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be written, also when the file has an
+    /// open swap already, and [`VoomError::Config`] when an address with the names of this swap is
+    /// not a valid one.
+    pub async fn insert_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        new: &NewOriginalSwap,
+        now: OffsetDateTime,
+    ) -> Result<OriginalSwap, VoomError> {
+        let next: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) + 1 FROM original_swaps")
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|error| VoomError::database_context("original_swaps next id", error))?;
+        let title = new.title_locator.as_str();
+        let original = new.original_locator.as_str();
+        let held = ProviderRelativeLocator::new(format!(".voom-held/{original}.{next}.voom-held"))?;
+        let undone =
+            ProviderRelativeLocator::new(format!(".voom-held/{title}.{next}.new.voom-held"))?;
+        let timestamp = iso8601(now)?;
+        let row = sqlx::query(
+            "INSERT INTO original_swaps \
+             (id, state, file_asset_id, original_version_id, converted_version_id, \
+              check_ticket_id, storage_root_id, original_locator, held_locator, \
+              converted_root_id, converted_locator, title_locator, undone_locator, \
+              requested_at, changed_at) \
+             VALUES (?1, 'replacing', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13) \
+             RETURNING *",
+        )
+        .bind(next)
+        .bind(number(new.file_asset_id.0)?)
+        .bind(number(new.original_version_id.0)?)
+        .bind(number(new.converted_version_id.0)?)
+        .bind(number(new.check_ticket_id.0)?)
+        .bind(number(new.storage_root_id.0)?)
+        .bind(original)
+        .bind(held.as_str())
+        .bind(number(new.converted_root_id.0)?)
+        .bind(new.converted_locator.as_str())
+        .bind(title)
+        .bind(undone.as_str())
+        .bind(timestamp)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps insert", error))?;
+        decode(&row)
+    }
+
+    /// Write what can change of `swap`: state, stuck, reason, epoch and the times.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be written or is gone.
+    pub async fn update_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        swap: &OriginalSwap,
+    ) -> Result<(), VoomError> {
+        let result = sqlx::query(
+            "UPDATE original_swaps SET state = ?, stuck = ?, reason = ?, epoch = ?, held_at = ?, \
+             changed_at = ? WHERE id = ?",
+        )
+        .bind(swap.state.as_str())
+        .bind(i64::from(swap.stuck))
+        .bind(&swap.reason)
+        .bind(number(swap.epoch)?)
+        .bind(swap.held_at.map(iso8601).transpose()?)
+        .bind(iso8601(swap.changed_at)?)
+        .bind(number(swap.id.0)?)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps update", error))?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(VoomError::database(format!(
+                "original_swaps row {} is gone",
+                swap.id
+            )))
+        }
+    }
+
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn get_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: OriginalSwapId,
+    ) -> Result<Option<OriginalSwap>, VoomError> {
+        one(tx.raw_conn(), "id = ?", number(id.0)?).await
+    }
+
+    /// The newest swap of this file.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn latest(&self, asset: FileAssetId) -> Result<Option<OriginalSwap>, VoomError> {
+        one(&self.pool, "file_asset_id = ?", number(asset.0)?).await
+    }
+
+    /// [`Self::latest`] in the caller's transaction.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn latest_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+    ) -> Result<Option<OriginalSwap>, VoomError> {
+        one(tx.raw_conn(), "file_asset_id = ?", number(asset.0)?).await
+    }
+
+    /// A swap whose files may be moving in this storage root now. Stuck ones do not count: they
+    /// stay as they are until somebody asks again.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn moving_in_root_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+    ) -> Result<Option<OriginalSwap>, VoomError> {
+        one(
+            tx.raw_conn(),
+            "state IN ('replacing', 'undoing') AND stuck = 0 \
+             AND ?1 IN (storage_root_id, converted_root_id)",
+            number(root.0)?,
+        )
+        .await
+    }
+
+    /// The swaps an agent has to work on, oldest first. Stuck ones wait until somebody asks again.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn moving_for_owner_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        owner: NodeId,
+    ) -> Result<Vec<OriginalSwap>, VoomError> {
+        sqlx::query(
+            "SELECT s.* FROM original_swaps s JOIN library_roots r ON r.id = s.storage_root_id \
+             WHERE s.state IN ('replacing', 'undoing') AND s.stuck = 0 AND r.owner_node_id = ? \
+             ORDER BY s.id",
+        )
+        .bind(number(owner.0)?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps of a node", error))?
+        .iter()
+        .map(decode)
+        .collect()
+    }
+
+    /// What still works on a version of this file: a ticket, a job that has not finished it, or a
+    /// delivery.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn work_on_file_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+    ) -> Result<Option<String>, VoomError> {
+        sqlx::query_scalar(
+            "WITH versions(id) AS (SELECT id FROM file_versions WHERE file_asset_id = ?) \
+             SELECT 'record ' || id FROM tickets \
+             WHERE state IN ('pending', 'ready', 'leased') \
+               AND (json_extract(payload, '$.rendered_payload.source_file_version_id') \
+                        IN (SELECT id FROM versions) \
+                    OR json_extract(payload, '$.rendered_payload.original_file_version_id') \
+                        IN (SELECT id FROM versions)) \
+             UNION ALL \
+             SELECT 'job ' || jobs.id FROM jobs \
+             JOIN workflow_file_run_starts starts ON starts.job_id = jobs.id \
+             LEFT JOIN workflow_file_progress progress \
+                 ON progress.job_id = starts.job_id AND progress.branch_id = starts.branch_id \
+             WHERE jobs.state = 'open' AND progress.state IS NOT 'terminal' \
+               AND starts.starting_file_version_id IN (SELECT id FROM versions) \
+             UNION ALL \
+             SELECT 'delivery ' || id FROM artifact_commit_intents \
+             WHERE state IN ('pending', 'authorized', 'recovery_required') \
+               AND source_file_version_id IN (SELECT id FROM versions) \
+             LIMIT 1",
+        )
+        .bind(number(asset.0)?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("work on a file", error))
+    }
+
+    /// Whether a step chose the tracks of a version of this file.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn was_remuxed_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+    ) -> Result<bool, VoomError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tickets \
+             WHERE kind = 'synthetic.workflow.operation.remux' AND state = 'succeeded' \
+               AND json_extract(payload, '$.rendered_payload.source_file_version_id') \
+                   IN (SELECT id FROM file_versions WHERE file_asset_id = ?))",
+        )
+        .bind(number(asset.0)?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("remuxes of a file", error))
+    }
+
+    /// The files a job worked on.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn files_of_job_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        job: JobId,
+    ) -> Result<Vec<FileAssetId>, VoomError> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT versions.file_asset_id FROM workflow_file_run_starts starts \
+             JOIN file_versions versions ON versions.id = starts.starting_file_version_id \
+             WHERE starts.job_id = ? ORDER BY versions.file_asset_id",
+        )
+        .bind(number(job.0)?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("files of a job", error))?
+        .into_iter()
+        .map(|id| u64_from_i64(id, module_path!()).map(FileAssetId))
+        .collect()
+    }
+
+    /// The swaps that put one of these originals back, newest first.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn list_undone(
+        &self,
+        originals: &[FileVersionId],
+    ) -> Result<Vec<OriginalSwap>, VoomError> {
+        let ids = Value::from(originals.iter().map(|id| id.0).collect::<Vec<_>>()).to_string();
+        sqlx::query(
+            "SELECT * FROM original_swaps WHERE state = 'undone' \
+             AND original_version_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps undone", error))?
+        .iter()
+        .map(decode)
+        .collect()
+    }
+
+    /// The swaps of these files, or of all files, oldest first.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn list_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        assets: Option<&[FileAssetId]>,
+    ) -> Result<Vec<OriginalSwap>, VoomError> {
+        let assets = assets
+            .map(|ids| Value::from(ids.iter().map(|id| id.0).collect::<Vec<_>>()).to_string());
+        sqlx::query(
+            "SELECT * FROM original_swaps WHERE ?1 IS NULL \
+             OR file_asset_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        )
+        .bind(assets)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("original_swaps list", error))?
+        .iter()
+        .map(decode)
+        .collect()
+    }
+}
+
+/// Why no new use lease can be given on `scope`: its files are being moved, or were left neither
+/// here nor there.
+pub(crate) async fn consult_original_swap_in_tx(
+    tx: &mut StoreTx<'_>,
+    scope: &LeaseScope,
+) -> Result<Option<String>, VoomError> {
+    let (assets, id) = match scope {
+        LeaseScope::Asset(id) => ("SELECT ?1", id.0),
+        LeaseScope::Bundle(id) => (
+            "SELECT file_asset_id FROM asset_bundle_members WHERE bundle_id = ?1",
+            id.0,
+        ),
+        LeaseScope::Version(id) => (
+            "SELECT file_asset_id FROM file_versions WHERE id = ?1",
+            id.0,
+        ),
+        LeaseScope::Location(id) => (
+            "SELECT versions.file_asset_id FROM file_locations \
+             JOIN file_versions versions ON versions.id = file_version_id \
+             WHERE file_locations.id = ?1",
+            id.0,
+        ),
+    };
+    let swap = one(
+        tx.raw_conn(),
+        &format!("state IN ('replacing', 'undoing') AND file_asset_id IN ({assets})"),
+        number(id)?,
+    )
+    .await?;
+    Ok(swap.map(|swap| {
+        format!(
+            "replacement {} of the original ({})",
+            swap.id,
+            swap.state.as_str()
+        )
+    }))
+}
+
+/// The newest row that matches `condition`, which takes one number.
+async fn one<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+    condition: &str,
+    value: i64,
+) -> Result<Option<OriginalSwap>, VoomError> {
+    sqlx::query(&format!(
+        "SELECT * FROM original_swaps WHERE {condition} ORDER BY id DESC LIMIT 1"
+    ))
+    .bind(value)
+    .fetch_optional(executor)
+    .await
+    .map_err(|error| VoomError::database_context("original_swaps get", error))?
+    .as_ref()
+    .map(decode)
+    .transpose()
+}
+
+fn number(value: u64) -> Result<i64, VoomError> {
+    i64_from_u64(value, module_path!())
+}
+
+fn decode(row: &SqliteRow) -> Result<OriginalSwap, VoomError> {
+    let number = |column: &str| -> Result<u64, VoomError> {
+        u64_from_i64(row.try_get(column).map_err(row_err)?, module_path!())
+    };
+    let text = |column: &str| row.try_get::<String, _>(column).map_err(row_err);
+    let locator =
+        |column: &'static str| ProviderRelativeLocator::parse_database(column, &text(column)?);
+    let held_at: Option<String> = row.try_get("held_at").map_err(row_err)?;
+    Ok(OriginalSwap {
+        id: OriginalSwapId(number("id")?),
+        state: OriginalSwapState::parse(&text("state")?)?,
+        stuck: number("stuck")? == 1,
+        reason: row.try_get("reason").map_err(row_err)?,
+        epoch: number("epoch")?,
+        file_asset_id: FileAssetId(number("file_asset_id")?),
+        original_version_id: FileVersionId(number("original_version_id")?),
+        converted_version_id: FileVersionId(number("converted_version_id")?),
+        check_ticket_id: TicketId(number("check_ticket_id")?),
+        storage_root_id: StorageRootId(number("storage_root_id")?),
+        original_locator: locator("original_locator")?,
+        held_locator: locator("held_locator")?,
+        converted_root_id: StorageRootId(number("converted_root_id")?),
+        converted_locator: locator("converted_locator")?,
+        title_locator: locator("title_locator")?,
+        undone_locator: locator("undone_locator")?,
+        requested_at: parse_iso8601(&text("requested_at")?)?,
+        held_at: held_at.as_deref().map(parse_iso8601).transpose()?,
+        changed_at: parse_iso8601(&text("changed_at")?)?,
+    })
+}
+
+fn row_err(error: sqlx::Error) -> VoomError {
+    map_row_err("original_swaps", error)
+}
+
+#[cfg(test)]
+#[path = "original_swaps_test.rs"]
+mod tests;

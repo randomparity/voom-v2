@@ -378,7 +378,7 @@ async fn commit_intent_routes_report_not_configured_without_a_control_plane() {
         assert_eq!(body["command"], expected_command, "{path}");
         assert_eq!(body["error"]["code"], "NOT_FOUND", "{path}");
         assert_eq!(
-            body["error"]["message"], "remote commit intent routes are not configured",
+            body["error"]["message"], "the routes for a node's agent are not configured",
             "{path}"
         );
     }

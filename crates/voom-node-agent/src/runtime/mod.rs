@@ -22,6 +22,7 @@ use crate::client::{
 };
 use crate::commit::{CommitCoordinatorContext, run_commit_coordinator};
 use crate::config::{LoadedAgentConfig, WorkerConfig};
+use crate::original_swap::run_original_swap_coordinator;
 use crate::tool_runs::ToolRunQueue;
 use rand::TryRngCore;
 use rand::rngs::{OsRng, StdRng};
@@ -613,6 +614,11 @@ impl AgentRuntime {
             poll_interval: Duration::from_millis(self.config.config.poll_interval_ms),
             storage_roots,
         };
+        coordinators.spawn(run_original_swap_coordinator(
+            commit_context.clone(),
+            shutdown.clone(),
+            derive_schedule_rng(schedule_rng),
+        ));
         coordinators.spawn(run_commit_coordinator(
             commit_context,
             shutdown.clone(),

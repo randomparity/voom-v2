@@ -86,6 +86,7 @@ pub struct LibraryRootUpdate {
     pub default_output_root_id: Option<Option<StorageRootId>>,
     pub default_staging_root_id: Option<Option<StorageRootId>>,
     pub default_backup_root_id: Option<Option<StorageRootId>>,
+    pub hold_originals_days: Option<Option<u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +112,8 @@ pub struct LibraryRoot {
     pub default_output_root_id: Option<StorageRootId>,
     pub default_staging_root_id: Option<StorageRootId>,
     pub default_backup_root_id: Option<StorageRootId>,
+    /// How long a replaced original is held; `None`: originals of this root are not replaced.
+    pub hold_originals_days: Option<u32>,
     pub last_scan_session_id: Option<ScanSessionId>,
     pub enabled: bool,
     pub created_at: OffsetDateTime,
@@ -157,7 +160,7 @@ const ROOT_COLS: &str = "r.id, r.library_id, r.owner_node_id, r.provider_kind, \
     r.include_globs, r.exclude_globs, r.extension_allowlist, r.scan_mode, r.symlink_policy, \
     r.hidden_file_policy, r.max_depth, r.stability_seconds, r.debounce_seconds, \
     r.default_output_root_id, r.default_staging_root_id, r.default_backup_root_id, r.enabled, \
-    r.created_at, r.updated_at, r.last_scan_session_id";
+    r.created_at, r.updated_at, r.last_scan_session_id, r.hold_originals_days";
 
 impl SqliteLibraryRepo {
     pub async fn create_library_root(
@@ -906,6 +909,7 @@ async fn update_root_settings(
          default_output_root_id = CASE WHEN ? THEN ? ELSE default_output_root_id END, \
          default_staging_root_id = CASE WHEN ? THEN ? ELSE default_staging_root_id END, \
          default_backup_root_id = CASE WHEN ? THEN ? ELSE default_backup_root_id END, \
+         hold_originals_days = CASE WHEN ? THEN ? ELSE hold_originals_days END, \
          updated_at = ? WHERE id = ? AND state != 'retired'",
     )
     .bind(include_globs)
@@ -923,6 +927,8 @@ async fn update_root_settings(
     .bind(optional_root_i64(update.default_staging_root_id.flatten())?)
     .bind(i64::from(update.default_backup_root_id.is_some()))
     .bind(optional_root_i64(update.default_backup_root_id.flatten())?)
+    .bind(i64::from(update.hold_originals_days.is_some()))
+    .bind(update.hold_originals_days.flatten().map(i64::from))
     .bind(timestamp)
     .bind(root_i64(id)?)
     .execute(tx.raw_conn())
@@ -1024,6 +1030,9 @@ fn row_to_root(row: &SqliteRow) -> Result<LibraryRoot, VoomError> {
         .try_get("owner_node_id")
         .map_err(|e| map_row_err(t, e))?;
     let max_depth: Option<i64> = row.try_get("max_depth").map_err(|e| map_row_err(t, e))?;
+    let hold_originals_days: Option<i64> = row
+        .try_get("hold_originals_days")
+        .map_err(|e| map_row_err(t, e))?;
     let root = LibraryRoot {
         id: StorageRootId(checked_u64(row, "id")?),
         library_id: LibraryId(checked_u64(row, "library_id")?),
@@ -1056,6 +1065,7 @@ fn row_to_root(row: &SqliteRow) -> Result<LibraryRoot, VoomError> {
         default_output_root_id: optional_root_column(row, "default_output_root_id")?,
         default_staging_root_id: optional_root_column(row, "default_staging_root_id")?,
         default_backup_root_id: optional_root_column(row, "default_backup_root_id")?,
+        hold_originals_days: hold_originals_days.map(u32_from_i64).transpose()?,
         last_scan_session_id: optional_scan_session_column(row, "last_scan_session_id")?,
         enabled: checked_bool(row, "enabled")?,
         created_at: parse_iso8601(&string_column(row, "created_at")?)?,
