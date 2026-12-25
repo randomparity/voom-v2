@@ -66,7 +66,7 @@ fn only_the_tool_itself_is_observed() {
 fn processor_time_is_read_after_the_program_name() {
     let stat = "42 (ff) mpeg 1) S 1 42 42 0 -1 4194304 100 0 0 0 250 50 7 7 20 0 9 0 500";
     assert_eq!(processor_time(stat), Some(Duration::from_secs(3)));
-    for state in [") T ", ") t "] {
+    for state in [") D ", ") T ", ") t "] {
         assert_eq!(processor_time(&stat.replace(") S ", state)), None);
     }
     assert_eq!(processor_time("42 (ffmpeg) S 1"), None);

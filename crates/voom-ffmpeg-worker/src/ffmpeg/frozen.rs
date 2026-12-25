@@ -78,7 +78,7 @@ impl Watch {
 }
 
 /// None when the process does not run the tool itself, because a script that waits for a container
-/// does nothing however busy the tool is, and when somebody has paused it.
+/// does nothing however busy the tool is, and when it is paused or waits for storage.
 #[cfg(target_os = "linux")]
 fn work_done(pid: u32, tool: MediaTool) -> Option<Work> {
     let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
@@ -107,12 +107,12 @@ fn runs_tool(program: &std::path::Path, tool: MediaTool) -> bool {
 }
 
 /// User and system time in `/proc/<pid>/stat`, which counts in hundredths of a second. None for a
-/// paused process.
+/// process that is paused or waits for storage, for example to write out a finished file.
 #[cfg(any(test, target_os = "linux"))]
 fn processor_time(stat: &str) -> Option<Duration> {
     // The name of the program can contain spaces and brackets.
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    if matches!(fields.next()?, "T" | "t") {
+    if matches!(fields.next()?, "D" | "T" | "t") {
         return None;
     }
     let mut fields = fields.skip(10);

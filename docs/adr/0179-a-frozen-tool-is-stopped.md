@@ -23,8 +23,8 @@ not tell a slow copy from a frozen tool.
    and writes less than 2000 bytes per second is stopped.
 2. The run and the job fail with "ffmpeg froze". This is a failure like any other of the tool, so the
    job is tried again.
-3. A process that cannot be observed, that is paused, or that does not run the tool itself is not
-   judged. The limit of two hours stays for all runs.
+3. A process that cannot be observed, that is paused, that waits for storage, or that does not run the
+   tool itself is not judged. The limit of two hours stays for all runs.
 4. The limits are fixed and not a setting.
 
 ## Consequences
@@ -33,7 +33,8 @@ not tell a slow copy from a frozen tool.
   slow copy is not stopped, because it moves data.
 - macOS does not show how much data a process moves. A freeze there still lasts until the two-hour
   limit.
-- Work that stands still for ten minutes because the storage does not answer is stopped too.
+- Writing a large finished file out to a slow share can take long without any sign of work. It is not
+  stopped. Storage that does not answer at all also lasts until the two-hour limit.
 - A wrapper that starts FFmpeg elsewhere, such as the container setup, uses no processor time itself.
   A freeze behind it still lasts until the two-hour limit.
 - A tool that is stuck in an endless loop uses the processor and is not noticed.
