@@ -9,8 +9,13 @@ use serde_json::Value;
 use voom_test_support::TempDatabase;
 
 fn voom(url: &str, args: &[&str]) -> (Option<i32>, Value) {
+    command(url, &["file", "explain"], args)
+}
+
+fn command(url: &str, command: &[&str], args: &[&str]) -> (Option<i32>, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_voom"))
-        .args(["--database-url", url, "file", "explain"])
+        .args(["--database-url", url])
+        .args(command)
         .args(args)
         .output()
         .unwrap();
@@ -42,6 +47,7 @@ async fn a_known_path_is_explained() {
     assert_eq!(json["command"], "file");
     assert_eq!(json["data"]["versions"][0]["file_version_id"], 1);
     assert_eq!(json["data"]["runs"], serde_json::json!([]));
+    assert_eq!(json["data"]["checks"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -61,5 +67,20 @@ fn a_path_or_a_record_is_required_but_not_both() {
         let (code, json) = voom("sqlite:///unused", args);
         assert_eq!(code, Some(1), "{json}");
         assert_eq!(json["error"]["code"], "BAD_ARGS");
+    }
+}
+
+#[tokio::test]
+async fn a_check_without_a_finished_file_is_refused() {
+    let (_tmp, url) = database().await;
+
+    for args in [
+        ["/synthetic-1.mkv"].as_slice(),
+        &["/absent.mkv", "--no-wait"],
+    ] {
+        let (code, json) = command(&url, &["original", "check"], args);
+        assert_eq!(code, Some(2), "{json}");
+        assert_eq!(json["command"], "original");
+        assert_eq!(json["error"]["code"], "NOT_FOUND");
     }
 }

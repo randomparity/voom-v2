@@ -339,7 +339,8 @@ impl WorkerConfig {
         )?;
         let uses_ffmpeg = self.operations.contains(&OperationKind::TranscodeVideo)
             || self.operations.contains(&OperationKind::TranscodeAudio)
-            || self.operations.contains(&OperationKind::ExtractAudio);
+            || self.operations.contains(&OperationKind::ExtractAudio)
+            || self.operations.contains(&OperationKind::CheckFinishedFile);
         let uses_ffprobe = uses_ffmpeg || self.operations.contains(&OperationKind::ProbeFile);
         let uses_nvidia = match self.accelerator.as_ref() {
             Some(VideoAcceleratorDescriptor::Nvidia(_)) => true,
@@ -353,7 +354,7 @@ impl WorkerConfig {
             "ffmpeg_bin",
             self.dependencies.ffmpeg_bin.as_deref(),
             uses_ffmpeg,
-            "transcode_video, transcode_audio, or extract_audio",
+            "transcode_video, transcode_audio, extract_audio, or check_finished_file",
         )?;
         validate_dependency_path(
             &self.name,

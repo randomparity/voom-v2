@@ -3,6 +3,7 @@ mod audio;
 mod audio_args;
 mod audio_probe;
 mod audio_verify;
+pub(crate) mod content;
 mod copied_audio;
 pub(crate) mod cover_art;
 mod frozen;

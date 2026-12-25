@@ -836,7 +836,7 @@ impl SqliteTicketRepo {
                    COALESCE(SUM(state = 'failed'), 0), \
                    COALESCE(SUM(state = 'ready' AND json_extract(payload, '$.operation') IN (\
                      'probe_file', 'transcode_audio', 'extract_audio', 'transcode_video', \
-                     'remux', 'back_up_file', 'verify_artifact')), 0) \
+                     'remux', 'back_up_file', 'verify_artifact', 'check_finished_file')), 0) \
                  FROM tickets \
                  WHERE job_id = ? AND json_extract(payload, '$.workflow_id') = ?",
             )
@@ -881,7 +881,7 @@ impl SqliteTicketRepo {
                AND state IN ('succeeded', 'failed') \
                AND json_extract(payload, '$.operation') IN (\
                  'probe_file', 'transcode_audio', 'extract_audio', 'transcode_video', \
-                 'remux', 'back_up_file', 'verify_artifact') \
+                 'remux', 'back_up_file', 'verify_artifact', 'check_finished_file') \
              ORDER BY id ASC",
         )
         .bind(i64_from_u64(

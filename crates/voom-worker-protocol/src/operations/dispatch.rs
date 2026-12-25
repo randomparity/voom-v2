@@ -134,6 +134,17 @@ pub struct MediaVerifyArtifactDispatch {
     pub expected: VerifyArtifactExpectedFacts,
 }
 
+/// `source` is the finished file, so that the agent observes it before and after the work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaCheckFinishedFileDispatch {
+    pub schema: u32,
+    pub source: MediaSourceRef,
+    pub expected: VerifyArtifactExpectedFacts,
+    pub original: MediaSourceRef,
+    pub original_expected: VerifyArtifactExpectedFacts,
+}
+
 /// Handle-shaped dispatch envelope for one byte-touching media operation.
 ///
 /// Tagged enum over annotated content structs per the durable-payload rule:
@@ -149,6 +160,7 @@ pub enum MediaDispatch {
     Remux(MediaRemuxDispatch),
     BackUpFile(MediaBackUpFileDispatch),
     VerifyArtifact(MediaVerifyArtifactDispatch),
+    CheckFinishedFile(MediaCheckFinishedFileDispatch),
 }
 
 impl MediaDispatch {
@@ -163,6 +175,7 @@ impl MediaDispatch {
             Self::Remux(dispatch) => dispatch.schema,
             Self::BackUpFile(dispatch) => dispatch.schema,
             Self::VerifyArtifact(dispatch) => dispatch.schema,
+            Self::CheckFinishedFile(dispatch) => dispatch.schema,
         }
     }
 }

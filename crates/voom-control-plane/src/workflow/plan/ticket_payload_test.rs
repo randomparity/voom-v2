@@ -408,3 +408,39 @@ fn decode_rejects_a_destination_disagreeing_with_the_envelope_output() {
         "message was {error}"
     );
 }
+
+#[test]
+fn a_check_of_a_finished_file_must_name_both_files() {
+    let payload = WorkflowTicketPayload::new_for_test(
+        "wf",
+        "plan",
+        "check",
+        "file-000",
+        OperationKind::CheckFinishedFile,
+        serde_json::json!({}),
+    );
+    payload.to_ticket_payload().unwrap();
+
+    for field in [
+        "source_storage_root_id",
+        "source_location_id",
+        "original_storage_root_id",
+        "original_location_id",
+    ] {
+        for value in [None, Some(serde_json::json!("7"))] {
+            let mut payload = payload.clone();
+            let rendered = payload.rendered_payload.as_object_mut().unwrap();
+            rendered.remove(field);
+            if let Some(value) = &value {
+                rendered.insert(field.to_owned(), value.clone());
+            }
+
+            let error = payload.to_ticket_payload().unwrap_err().to_string();
+
+            assert!(error.contains(field), "{field} as {value:?}: {error}");
+        }
+    }
+    let mut other = payload;
+    other.rendered_payload["original_location_id"] = serde_json::json!(77);
+    assert!(other.to_ticket_payload().is_err());
+}

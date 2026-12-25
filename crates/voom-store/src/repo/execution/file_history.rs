@@ -255,6 +255,35 @@ impl SqliteFileHistoryRepo {
         .collect()
     }
 
+    /// The checks of one of the versions as a finished file (ADR 0183), newest first.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn checks_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        versions: &[FileVersionId],
+    ) -> Result<Vec<WorkRecord>, VoomError> {
+        sqlx::query(
+            "SELECT * FROM ( \
+                 SELECT id, kind, state, result, created_at, state_changed_at, \
+                     json_extract(payload, '$.workflow_id') AS workflow_id, \
+                     json_extract(payload, '$.node_id') AS node_id, \
+                     json_extract(payload, '$.rendered_payload.source_file_version_id') \
+                         AS source_id \
+                 FROM tickets \
+                 WHERE kind = 'synthetic.workflow.operation.check_finished_file') \
+             WHERE source_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
+        )
+        .bind(ids(versions)?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("file history: checks", error))?
+        .iter()
+        .map(work)
+        .collect()
+    }
+
     /// The job and file version a ticket worked on, and its stored result.
     ///
     /// # Errors

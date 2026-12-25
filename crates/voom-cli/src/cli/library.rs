@@ -211,6 +211,22 @@ pub enum FileCommand {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum OriginalCommand {
+    /// Compare a converted file with its original: read the original to its end, decode the
+    /// converted file, and list what is missing or damaged. Changes no file.
+    Check {
+        /// The original or the converted file, by the path its owner node uses.
+        path: String,
+        /// The storage root to look in, when several nodes have a file at the path.
+        #[arg(long)]
+        root: Option<u64>,
+        /// Exit after requesting; `voom file explain` shows the result later.
+        #[arg(long)]
+        no_wait: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum BackupCommand {
     /// List backup records, optionally filtered by status.
     List {

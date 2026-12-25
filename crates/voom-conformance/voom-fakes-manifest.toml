@@ -132,6 +132,11 @@ operation = "verify_artifact"
 valid_payload = { path = "/library/movie.mkv", scenario = "default" }
 invalid_payload = { scenario = "missing_path" }
 
+[[binaries.operations]]
+operation = "check_finished_file"
+valid_payload = { path = "/library/movie.mkv", scenario = "default" }
+invalid_payload = { scenario = "missing_path" }
+
 [[binaries]]
 name = "fake-identity-provider"
 target = "fake-identity-provider"

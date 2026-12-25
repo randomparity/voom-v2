@@ -651,6 +651,7 @@ fn media_operations_are_exactly_the_byte_touching_set() {
         "remux",
         "back_up_file",
         "verify_artifact",
+        "check_finished_file",
     ] {
         assert!(is_media_dispatch_operation(operation));
     }
@@ -735,7 +736,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 14")
+            if reason.contains("media dispatch schema 3 does not match protocol version 15")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }
@@ -1423,4 +1424,93 @@ async fn a_kept_original_completes_without_an_output() {
         result["agent_observed"]["input_post"]["content_hash"],
         json!(hash_of(SOURCE_BYTES))
     );
+}
+
+fn check_payload(original: &str) -> JsonValue {
+    let facts = |bytes: &[u8]| {
+        json!({
+            "size_bytes": bytes.len(), "content_hash": hash_of(bytes),
+            "modified_at": null, "local_file_key": null
+        })
+    };
+    let source =
+        |locator: &str| json!({"storage_root_id": 1, "provider_relative_locator": locator});
+    let envelope = json!({
+        "operation": "check_finished_file",
+        "schema": voom_core::PROTOCOL_VERSION,
+        "source": source("media/source.mkv"),
+        "expected": facts(SOURCE_BYTES),
+        "original": source(original),
+        "original_expected": facts(b"original"),
+    });
+    voom_control_plane::workflow::WorkflowTicketPayload::new_for_test(
+        "media-workflow",
+        "media-plan",
+        "media-node",
+        "media-branch",
+        OperationKind::CheckFinishedFile,
+        json!({"media_dispatch": envelope}),
+    )
+    .to_ticket_payload()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_check_hands_both_files_to_the_worker() {
+    let root = TempDir::new().unwrap();
+    let finished = write_source(&root);
+    let original = root.path().join("original.mkv");
+    std::fs::write(&original, b"original").unwrap();
+    let worker = ScriptedMediaWorker::new(Box::new(|request| {
+        let result = json!({"problems": ["short"], "original": null, "finished": null});
+        result_frame(request.lease_id, result)
+    }));
+
+    let outcome = run_operation(
+        &root,
+        worker.clone(),
+        registry_with(None),
+        "check_finished_file",
+        check_payload("original.mkv"),
+    )
+    .await;
+
+    let super::LeaseOutcome::Complete(result) = outcome else {
+        unreachable!("{outcome:?}");
+    };
+    assert_eq!(result["problems"], json!(["short"]));
+    let requests = recorded_requests(&worker).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, OperationKind::CheckFinishedFile);
+    let same = |field: &str, path: &std::path::Path| {
+        let given = requests[0].1[field].as_str().unwrap().to_owned();
+        assert_eq!(
+            std::fs::canonicalize(given).unwrap(),
+            std::fs::canonicalize(path).unwrap()
+        );
+    };
+    same("finished_path", &finished);
+    same("original_path", &original);
+}
+
+#[tokio::test]
+async fn a_check_whose_original_is_outside_the_root_reaches_no_worker() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("original.mkv"), b"original").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+    let worker = ScriptedMediaWorker::new(Box::new(|_| unreachable!("no dispatch expected")));
+
+    let outcome = run_operation(
+        &root,
+        worker.clone(),
+        registry_with(None),
+        "check_finished_file",
+        check_payload("link/original.mkv"),
+    )
+    .await;
+
+    assert!(matches!(outcome, super::LeaseOutcome::Failure(_, _, _)));
+    assert!(recorded_requests(&worker).await.is_empty());
 }

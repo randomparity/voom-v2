@@ -1,5 +1,6 @@
 mod audio;
 mod binding;
+mod check;
 mod contract;
 mod copy_checks;
 mod stream;
@@ -22,6 +23,7 @@ use voom_worker_protocol::{
 };
 
 pub use audio::{handle_extract_audio, handle_transcode_audio};
+pub use check::handle_check_finished_file;
 use stream::{decode_payload, error_dispatch, stream_operation};
 pub use video::handle_transcode_video;
 
@@ -149,13 +151,13 @@ fn handle_operation_with_config(
     Box::pin(async move {
         let lease_id = req.lease_id;
         let accepted_at = OffsetDateTime::now_utc();
-        let progress_idle_deadline_ms = req.progress_idle_deadline_ms;
         let operation = req.operation;
         if !matches!(
             operation,
             OperationKind::TranscodeVideo
                 | OperationKind::TranscodeAudio
                 | OperationKind::ExtractAudio
+                | OperationKind::CheckFinishedFile
         ) {
             return Err(ProtocolError::UnknownOperation {
                 name: format!("{operation:?}"),
@@ -188,7 +190,7 @@ fn handle_operation_with_config(
                     StreamingOperation {
                         lease_id,
                         accepted_at,
-                        progress_idle_deadline_ms,
+                        progress_idle_deadline_ms: req.progress_idle_deadline_ms,
                         started_message: "video transcode started",
                         active_message: "video transcode in progress",
                     },
@@ -211,7 +213,7 @@ fn handle_operation_with_config(
                     StreamingOperation {
                         lease_id,
                         accepted_at,
-                        progress_idle_deadline_ms,
+                        progress_idle_deadline_ms: req.progress_idle_deadline_ms,
                         started_message: "audio transcode started",
                         active_message: "audio transcode in progress",
                     },
@@ -234,7 +236,7 @@ fn handle_operation_with_config(
                     StreamingOperation {
                         lease_id,
                         accepted_at,
-                        progress_idle_deadline_ms,
+                        progress_idle_deadline_ms: req.progress_idle_deadline_ms,
                         started_message: "audio extraction started",
                         active_message: "audio extraction in progress",
                     },
@@ -243,6 +245,7 @@ fn handle_operation_with_config(
                     async move { handle_extract_audio(&payload, &config).await },
                 )
             }
+            OperationKind::CheckFinishedFile => check::run(req, accepted_at, config, tool_runs),
             _ => unreachable!("unsupported operation returned before config validation"),
         }
     })
