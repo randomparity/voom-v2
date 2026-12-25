@@ -23,8 +23,8 @@ not tell a slow copy from a frozen tool.
    and writes less than 2000 bytes per second is stopped.
 2. The run and the job fail with "ffmpeg froze". This is a failure like any other of the tool, so the
    job is tried again.
-3. A process that cannot be observed, that is paused, that waits for storage, or that does not run the
-   tool itself is not judged. The limit of two hours stays for all runs.
+3. A process that cannot be observed, that is paused, that has a thread waiting for storage, or that
+   does not run the tool itself is not judged. The limit of two hours stays for all runs.
 4. The limits are fixed and not a setting.
 
 ## Consequences

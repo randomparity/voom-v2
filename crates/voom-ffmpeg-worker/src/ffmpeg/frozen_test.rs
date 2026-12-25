@@ -66,8 +66,9 @@ fn only_the_tool_itself_is_observed() {
 fn processor_time_is_read_after_the_program_name() {
     let stat = "42 (ff) mpeg 1) S 1 42 42 0 -1 4194304 100 0 0 0 250 50 7 7 20 0 9 0 500";
     assert_eq!(processor_time(stat), Some(Duration::from_secs(3)));
+    assert!(!is_waiting(stat));
     for state in [") D ", ") T ", ") t "] {
-        assert_eq!(processor_time(&stat.replace(") S ", state)), None);
+        assert!(is_waiting(&stat.replace(") S ", state)));
     }
     assert_eq!(processor_time("42 (ffmpeg) S 1"), None);
 }
@@ -83,11 +84,8 @@ fn read_and_written_bytes_are_added() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_real_process_is_observed_only_as_the_tool_it_runs() {
-    assert!(
-        work_done(std::process::id(), MediaTool::Ffmpeg)
-            .unwrap()
-            .bytes
-            > 0
-    );
+    // Another test can wait for storage at this moment.
+    let work = std::iter::repeat_with(|| work_done(std::process::id(), MediaTool::Ffmpeg));
+    assert!(work.flatten().next().unwrap().bytes > 0);
     assert_eq!(work_done(std::process::id(), MediaTool::Ffprobe), None);
 }
