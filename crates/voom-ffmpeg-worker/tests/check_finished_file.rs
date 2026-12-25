@@ -26,6 +26,11 @@ fn ffmpeg_config() -> FfmpegConfig {
     )
 }
 
+/// Drops the encoded packets for which `condition` holds. `FFmpeg` 8.0.1 drops none with `aselect`.
+fn without_sound(condition: &str) -> String {
+    format!("noise=drop={condition}")
+}
+
 struct Files {
     dir: tempfile::TempDir,
     config: FfmpegConfig,
@@ -166,7 +171,7 @@ async fn unusual_originals_pass_when_converted_completely() {
             [&["-i", "av1.mkv"][..], &parts].concat(),
         ),
         (
-            "pause in the audio",
+            "pauses of the same length in the audio",
             [&["-i", "pause.mkv"][..], &mp4].concat(),
         ),
         (
@@ -231,7 +236,8 @@ async fn unusual_originals_pass_when_converted_completely() {
         let av1 = ["-i", "long.mp4", "-c:v", "libsvtav1", "-preset", "12"];
         files.ffmpeg(&av1, "av1.mkv");
         let pause = ["-i", "long.mp4", "-c:v", "copy", "-c:a", "aac"];
-        let filter = ["-af", "aselect='not(between(t,4,7))'"];
+        let filter = without_sound(r"between(mod(pts*tb\,6)\,4\,5)");
+        let filter = ["-bsf:a", &filter];
         files.ffmpeg(&[&pause[..], &filter].concat(), "pause.mkv");
         files.ffmpeg(&source, "original.mkv");
         let maps = ["-i", "original.mkv", "-map", "0:V", "-map", "0:a"];
@@ -265,19 +271,19 @@ async fn an_mp4_that_starts_late_is_found_when_cut() {
 
 #[tokio::test]
 async fn missing_audio_is_found() {
-    for kept in ["not(between(t,4,7))", "gte(t,10)"] {
+    for missing in [r"between(pts*tb\,4\,7)", r"lt(pts*tb\,10)"] {
         let files = Files::new();
         files.original();
-        let filter = format!("aselect='{kept}'");
+        let filter = without_sound(missing);
         let maps = ["-i", "original.mkv", "-map", "0:v", "-map", "0:a:0"];
-        let codecs = ["-c:v", "copy", "-c:a", "aac", "-af", &filter];
+        let codecs = ["-c:v", "copy", "-c:a", "aac", "-bsf:a", &filter];
         files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
 
         let problems = files.check().await.unwrap().problems;
 
         assert!(
             problems.len() == 1 && problems[0].starts_with("audio track 1 has sound"),
-            "{kept}: {problems:?}"
+            "{missing}: {problems:?}"
         );
     }
 }
