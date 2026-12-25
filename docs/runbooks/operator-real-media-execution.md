@@ -433,7 +433,8 @@ Requests a durable scan run and polls it to a terminal state (`--no-wait`
 exits after the request). The bytes are read by the storage-owner node's
 agent, so that node's config must declare `scan_library`, `hash_file`, and
 `probe_file` workers (see `operator-node-agent.md`). Non-media files
-(unsupported extensions) are excluded at discovery.
+(unsupported extensions) are excluded at discovery. Folders with the
+name `.voom-held` are reserved for VOOM and are not scanned.
 
 Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
@@ -903,14 +904,18 @@ wrote are removed separately; see "Worker output in staging" below.
 
   A retry of a video or remux step replaces its file; otherwise it stays. The file window does not
   limit these files, nor the results of failed files described above.
-- **Add-only.** Promotion never overwrites. Source files are never modified. If a
-  destination in `--output-dir` already exists, the run fails rather than
-  overwrite.
+- **Add-only.** Promotion never overwrites. Source files are never modified. A converted file
+  gets the title of its original, with the ending of its new container: `Film.mp4` becomes
+  `Film.mkv`. If another file has that name in `--output-dir`, it becomes `Film.2.mkv`. This also
+  happens when a later run converts the same file again into the same folder, and when
+  `--output-dir` is the library folder itself. Extracted audio keeps the name of its step. If a file
+  with that name already exists, the run fails. A file with exactly the bytes of the result that VOOM
+  has not recorded is taken as an interrupted delivery of it and used.
 - **A real-library run can partially succeed** (some files committed, some
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, output directory, and safety/backup options.
+  version, input set, file window, output directory, and safety policy option.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
@@ -1128,7 +1133,7 @@ Before you post any of this outside your installation, for example in a bug repo
 Outputs mirror the source tree. Each terminal artifact lands under
 `--output-dir` at the source's path relative to the run's common source root —
 a source at `<root>/S01/episode.mkv` promotes to
-`--output-dir/S01/episode.…hevc.mkv` (issue #197). Sources sharing a basename
+`--output-dir/S01/episode.mkv` (issue #197). Sources sharing a basename
 across different subdirectories therefore land at distinct destinations instead
 of colliding. The phase-barrier branch IDs are also disambiguated from the
 source-relative path for colliding stems (issue #199), so a whole-library run can
@@ -1166,10 +1171,9 @@ or produce library-wide before/after reports.
   italic, bold and underline. Other styling, positioning, speaker names, cue names and
   cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
-- Same-stem, different-extension siblings in one directory can still collide at
-  output promotion if their final operation renders the same destination
-  basename. Scope the run to one sibling or choose an output directory that does
-  not already contain the rendered artifact name.
+- Extracted audio of same-stem, different-extension siblings in one directory can
+  still collide at output promotion. Scope the run to one sibling or choose an
+  output directory that does not already contain the rendered artifact name.
 
 ## Teardown
 

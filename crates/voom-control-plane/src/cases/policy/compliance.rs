@@ -34,9 +34,8 @@ pub struct ComplianceReportData {
     pub plan: voom_plan::ExecutionPlan,
     pub report: voom_plan::ComplianceReport,
     /// Durable backup records for the file versions this report's plan targets.
-    /// Reflects durable state: empty until an execute run with `--backup-root`
-    /// has produced backups, and empty for synthetic-fixture previews (which
-    /// have no real file versions). Attached at this control-plane layer so the
+    /// Reflects durable state. No run makes a backup today (ADR 0181), so only
+    /// older records show up. Attached at this control-plane layer so the
     /// pure planner report and its `report_hash` stay unaffected (ADR 0025).
     pub backups: Vec<BackupEvidence>,
 }
@@ -596,11 +595,6 @@ pub struct ComplianceExecutionOptions {
     /// leaves results in their staging root. Staging has no option here: it is the
     /// saved `default_staging_root_id` alone (ADR 0097).
     pub output_dir: Option<PathBuf>,
-    /// Opt-in backup-before-mutation destination root (`--backup-root`). `Some`
-    /// backs up every mutating operation's source here before dispatch; `None`
-    /// disables the gate. A safety policy with `backup_required` drives this hook:
-    /// backup required with no root supplied fail-closes the run (ADR 0025/0028).
-    pub backup_root: Option<PathBuf>,
     /// Opt-in safety policy slug (`--safety-policy`). `Some` makes `execute` read
     /// that durable safety policy and enforce it fail-closed before any dispatch
     /// (ADR 0028); `None` leaves the manual execute path unchanged.
@@ -617,10 +611,6 @@ impl Default for ComplianceExecutionOptions {
             accelerator_unavailable_timeout: WorkflowQueueOptions::default()
                 .accelerator_unavailable_timeout,
             output_dir: None,
-            // Backup destinations resolve durably through library-root defaults
-            // (`LibraryRoot.default_backup_root_id`); the facade only tracks
-            // operator opt-in for the ADR 0025 safety gate.
-            backup_root: None,
             safety_policy_slug: None,
             retest: false,
         }
@@ -657,7 +647,6 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
             max_in_flight_files,
             accelerator_unavailable_timeout,
             output_dir: _,
-            backup_root,
             safety_policy_slug,
             retest: _,
         } = options;
@@ -666,7 +655,6 @@ impl From<ComplianceExecutionOptions> for WorkflowExecutorOptions {
         // (see `execute_compliance_policy_with_options`), not by the workflow
         // executor; drop it here.
         let _ = safety_policy_slug;
-        let _ = backup_root;
         Self {
             queue: WorkflowQueueOptions {
                 accelerator_unavailable_timeout,
@@ -951,15 +939,9 @@ impl ControlPlane {
             .await
             .map_err(no_partial)?;
         if let Some(slug) = options.safety_policy_slug.clone() {
-            self.enforce_safety_policy(
-                &slug,
-                &report_data.plan,
-                policy_version_id,
-                input_set_id,
-                options.backup_root.is_some(),
-            )
-            .await
-            .map_err(no_partial)?;
+            self.enforce_safety_policy(&slug, &report_data.plan, policy_version_id, input_set_id)
+                .await
+                .map_err(no_partial)?;
         }
         self.reject_dead_endpoint_operations(&report_data.plan, &registered, &live)
             .await

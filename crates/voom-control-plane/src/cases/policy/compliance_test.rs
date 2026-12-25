@@ -115,7 +115,6 @@ fn compliance_options_convert_keeps_the_accelerator_wait_and_rest_default() {
         max_in_flight_files: 7,
         accelerator_unavailable_timeout: Duration::from_secs(700),
         output_dir: Some(PathBuf::from("/srv/out")),
-        backup_root: None,
         safety_policy_slug: None,
         retest: false,
     };

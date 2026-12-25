@@ -110,9 +110,8 @@ without a phantom third field.
 
 ## The safety gate (compliance execute)
 
-`ComplianceExecutionOptions` gains `safety_policy_slug: Option<String>` and
-`backup_root: Option<PathBuf>` (the latter already exists). The CLI exposes
-`--safety-policy <slug>` and `--backup-root <path>` on `compliance execute`.
+`ComplianceExecutionOptions` gains `safety_policy_slug: Option<String>`. The CLI exposes
+`--safety-policy <slug>` on `compliance execute`.
 
 When `safety_policy_slug` is `Some`, before any dispatch
 `execute_compliance_policy_with_options` evaluates the policy against the
@@ -123,10 +122,8 @@ generated plan and options and collects **blocks**. It fail-closes on:
 3. **Approval required** — `approval_required` ⇒ block (no approval path exists).
 4. **Commit mode** — `add_only ∉ allowed_commit_modes` ⇒ block (the execute path
    commits add-only; a policy that does not permit `add_only` forbids it).
-5. **Backup required** — `backup_required && backup_root.is_none()` ⇒ block. When
-   backup is required *and* a `--backup-root` is supplied, the run proceeds and
-   the existing #278 backup-before-mutation gate performs the backups. This is
-   the wire from safety policy to the T9 hook.
+5. **Backup required** — `backup_required` ⇒ block, because no run makes a backup
+   ([ADR 0181](../adr/0181-no-backup-option-and-a-holding-folder.md)).
 6. **Verification** — `verification_level != none` and the plan contains no
    `verify_artifact` node ⇒ block (reason `verification_required_but_absent`).
    V1 enforces *presence only*: plan verify nodes do not yet carry a level, so
@@ -173,13 +170,13 @@ round-trip.
 Safety gate (control-plane, sibling `_test.rs`): each block reason triggers a
 block and opens exactly one issue and dispatches nothing — missing policy, stale
 `schema_version`, `approval_required`, `add_only` excluded, `backup_required`
-with no root, verification required with no verify node, a planned operation not
+on every run, verification required with no verify node, a planned operation not
 in `auto_execute_operations`, a latest-failed backup with `block_on_failed_records`,
 a recovery-required commit with `block_on_recovery_required_records`. Clearance:
 a failed backup superseded by a later verified backup does **not** block; a clean
 gate resolves a prior `safety_blocked` issue for the same dedupe key. Positive
 path: a permissive policy whose fields all pass runs to the same outcome as no
-policy, and `backup_required` + `backup_root` threads the root through.
+policy.
 
 CLI (insta envelopes): create/list/show/update/delete for both commands; unknown
 slug on show/delete is `NOT_FOUND`; a safety-blocked `execute` emits the error

@@ -165,3 +165,9 @@ fully qualified local path request is replaced by root/location references with
 the node-agent worker contract in #423; no dual path protocol remains.
 Object-store archival backup is future work and is not implied by this
 amendment.
+
+## Later decision: no backup option
+
+[ADR 0181](0181-no-backup-option-and-a-holding-folder.md)
+removes `compliance execute --backup-root`, which made no backup any more, and so replaces
+decision 4 of this record. The worker and the records stay.

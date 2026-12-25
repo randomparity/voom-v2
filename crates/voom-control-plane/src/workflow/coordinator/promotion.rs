@@ -3,7 +3,7 @@
 //! artifact's durable location at the promoted path.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
@@ -15,13 +15,13 @@ use voom_core::{
 use voom_policy::{PolicyInputSetDraft, TargetRef};
 use voom_store::repo::execution::workflow_summaries::FilePhaseSummary;
 use voom_store::repo::media::artifacts::CommitPlacementState;
-use voom_store::repo::media::identity::{FileLocation, FileLocationAddress};
+use voom_store::repo::media::identity::{FileLocation, FileLocationAddress, SqliteIdentityRepo};
 
 use crate::ControlPlane;
 use crate::artifact::fs::{canonical_existing_file_no_symlink, observe_regular_file};
 use crate::cases::commit_tx;
 use crate::workflow::coordinator::finalize::WorkingDirArtifact;
-use voom_store::tx::begin_write_first;
+use voom_store::tx::{begin_read_only, begin_write_first};
 
 /// The `<staging root>/.committed/<family>` directory a result was committed into, or
 /// `None` for a path outside one.
@@ -39,6 +39,46 @@ fn working_dir(path: &Path) -> Option<PathBuf> {
                 .any(|family| pair[1].as_os_str() == *family)
     })? + 2;
     (end < parts.len()).then(|| parts[..end].iter().collect())
+}
+
+/// Storage root, address in it, and absolute path.
+type PromotionTarget = (StorageRootId, ProviderRelativeLocator, PathBuf);
+
+/// The file from which a result gets its place in the output folder.
+enum PromotionSource {
+    /// The file that was converted.
+    Original(PathBuf),
+    /// The result itself, such as extracted audio, which has no earlier version.
+    Result(PathBuf),
+}
+
+impl PromotionSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Original(path) | Self::Result(path) => path,
+        }
+    }
+
+    /// Only a converted file takes over a title.
+    fn title(&self) -> Option<OsString> {
+        match self {
+            Self::Original(path) => path.file_stem().map(OsStr::to_owned),
+            Self::Result(_) => None,
+        }
+    }
+}
+
+/// `Film.mkv`, then `Film.2.mkv`, `Film.3.mkv` and so on.
+fn delivered_name(title: &OsStr, number: u32, extension: Option<&OsStr>) -> OsString {
+    let mut name = title.to_owned();
+    if number > 1 {
+        name.push(format!(".{number}"));
+    }
+    if let Some(extension) = extension {
+        name.push(".");
+        name.push(extension);
+    }
+    name
 }
 
 /// The longest directory path shared by every input, compared component-wise
@@ -194,7 +234,7 @@ async fn move_terminal_artifact(
     match tokio::fs::symlink_metadata(dest).await {
         Ok(dest_meta) => {
             let destination = resolve_existing_destination(current, dest, &dest_meta).await?;
-            let temp_path = source_present_temp_path(dest, location_id).await?;
+            let temp_path = copy_temp_path(dest, location_id);
             remove_existing_promotion_temp(&temp_path).await?;
             return Ok(destination);
         }
@@ -206,7 +246,7 @@ async fn move_terminal_artifact(
             )));
         }
     }
-    let temp_path = source_present_temp_path(dest, location_id).await?;
+    let temp_path = copy_temp_path(dest, location_id);
     copy_terminal_artifact(current, dest, &temp_path).await
 }
 
@@ -222,8 +262,8 @@ async fn copy_terminal_artifact(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !fresh {
                     // A former reader of this partial can retain its descriptor after chmod.
-                    // Detach it under the lock before writing any new source bytes.
-                    temp.require_single_link()?;
+                    // Detach it under the lock before writing any new source bytes. An interrupted
+                    // delivery under another number can still have it as its file.
                     remove_promotion_temp(temp_path).await?;
                     continue;
                 }
@@ -336,11 +376,8 @@ async fn files_have_equal_contents(a: &Path, b: &Path) -> Result<bool, VoomError
     Ok(true)
 }
 
-/// Durable hidden temp sibling for publication. The location id makes the
-/// name stable across retries and distinct across artifacts, so resume reclaims
-/// an interrupted copy instead of allocating another full-size partial. The
-/// file also carries the exclusive lock that prevents concurrent resumes from
-/// unlinking or republishing each other's partial copy.
+/// The temporary name that old versions used. Only the search for their
+/// interrupted deliveries (ADR 0143) needs it.
 fn promotion_temp_path(dest: &Path, location_id: FileLocationId) -> Result<PathBuf, VoomError> {
     let file_name = dest.file_name().ok_or_else(|| {
         VoomError::Internal(format!(
@@ -354,16 +391,14 @@ fn promotion_temp_path(dest: &Path, location_id: FileLocationId) -> Result<PathB
     Ok(dest.with_file_name(temp_name))
 }
 
-/// Keep the established reserved name whenever the filesystem can represent it.
-async fn source_present_temp_path(dest: &Path, id: FileLocationId) -> Result<PathBuf, VoomError> {
-    let path = promotion_temp_path(dest, id)?;
-    #[cfg(unix)]
-    if let Err(error) = tokio::fs::symlink_metadata(&path).await
-        && error.raw_os_error() == Some(libc::ENAMETOOLONG)
-    {
-        return Ok(dest.with_file_name(format!(".voom-promote.location-{}.partial", id.0)));
-    }
-    Ok(path)
+/// Durable hidden temp sibling for publication. The location id makes the
+/// name stable across retries, also when the destination gets another number,
+/// and distinct across artifacts. So resume reclaims an interrupted copy instead
+/// of allocating another full-size partial. The file also carries the exclusive
+/// lock that prevents concurrent resumes from unlinking or republishing each
+/// other's partial copy.
+fn copy_temp_path(dest: &Path, id: FileLocationId) -> PathBuf {
+    dest.with_file_name(format!(".voom-promote.location-{}.partial", id.0))
 }
 
 struct PromotionTempOwnership {
@@ -756,14 +791,15 @@ impl ControlPlane {
         let mut source_dirs = Vec::new();
         let mut auxiliary_dirs = Vec::new();
         for (artifact, current, working) in tips {
-            let source_dir = self
-                .scoped_promotion_source_path(
+            let source = self
+                .scoped_promotion_source(
                     &artifact,
                     location_ids,
                     working.as_ref().map(|_| current.as_path()),
                 )
-                .await?
-                .and_then(|path| path.parent().map(Path::to_path_buf));
+                .await?;
+            let title = source.as_ref().and_then(PromotionSource::title);
+            let source_dir = source.and_then(|source| Some(source.path().parent()?.to_path_buf()));
             if let Some(dir) = &source_dir {
                 source_dirs.push(dir.clone());
                 auxiliary_dirs.extend(
@@ -772,7 +808,7 @@ impl ControlPlane {
                 );
             }
             if let Some(working) = working {
-                candidates.push((artifact, current, working, source_dir));
+                candidates.push((artifact, current, working, source_dir, title));
             }
         }
         let common_root = promotion_common_root(source_root, &source_dirs);
@@ -781,12 +817,12 @@ impl ControlPlane {
         // Keep that exact alternate candidate for source-absent historical proof.
         let legacy_source_dirs = candidates
             .iter()
-            .filter_map(|(_, _, _, source_dir)| source_dir.clone())
+            .filter_map(|(_, _, _, source_dir, _)| source_dir.clone())
             .collect::<Vec<_>>();
         let legacy_common_root = promotion_common_root(source_root, &legacy_source_dirs);
         let legacy_auxiliary_dirs = candidates
             .iter()
-            .filter_map(|(_, _, working, source_dir)| {
+            .filter_map(|(_, _, working, source_dir, _)| {
                 let inside_working = source_dir.as_ref()?.strip_prefix(working).ok()?;
                 Some(inside_working.to_path_buf())
             })
@@ -794,7 +830,7 @@ impl ControlPlane {
         let legacy_auxiliary_root = longest_common_dir(&legacy_auxiliary_dirs);
         // Pass 2: move each terminal artifact under its branch-scoped mirrored
         // subtree. An unknown artifact source still uses the branch subtree.
-        for (artifact, current, working, source_dir) in candidates {
+        for (artifact, current, working, source_dir, title) in candidates {
             let relative = promotion_relative_dir(
                 source_dir.as_deref(),
                 &common_root,
@@ -811,8 +847,14 @@ impl ControlPlane {
                 &working,
             );
             let legacy_dest_dir = output_dir.join(legacy_relative);
-            self.promote_artifact(&artifact, &current, &dest_dir, Some(&legacy_dest_dir))
-                .await?;
+            self.promote_artifact(
+                &artifact,
+                &current,
+                &dest_dir,
+                Some(&legacy_dest_dir),
+                title.as_deref(),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1038,12 +1080,12 @@ impl ControlPlane {
     /// layout; an input born in an earlier workflow keeps its current path. A missing
     /// recordless original is accepted only when it is the matched candidate
     /// whose destination will receive the bounded historical identity proof.
-    async fn scoped_promotion_source_path(
+    async fn scoped_promotion_source(
         &self,
         artifact: &WorkingDirArtifact,
         scoped_location_ids: &[FileLocationId],
         matched_current: Option<&Path>,
-    ) -> Result<Option<PathBuf>, VoomError> {
+    ) -> Result<Option<PromotionSource>, VoomError> {
         let Some(location) = self.first_rooted_asset_location(artifact.asset_id).await? else {
             return Ok(None);
         };
@@ -1055,16 +1097,16 @@ impl ControlPlane {
         {
             return crate::operation_source::resolve_original_promotion_path(self, &record)
                 .await
-                .map(Some);
+                .map(|path| Some(PromotionSource::Result(path)));
         }
         if location.id == artifact.location_id
             && let Some(current) = matched_current
         {
-            return Ok(Some(current.to_path_buf()));
+            return Ok(Some(PromotionSource::Result(current.to_path_buf())));
         }
         crate::operation_source::resolve_rooted_existing_path(self, "workflow source", &location)
             .await
-            .map(Some)
+            .map(|path| Some(PromotionSource::Original(path)))
     }
 
     async fn first_rooted_asset_location(
@@ -1089,13 +1131,15 @@ impl ControlPlane {
 
     /// Move a terminal artifact into `dest_dir`, repoint its location, and mark
     /// its commit record `placed` in the same transaction (ADR 0103). A result
-    /// whose record is not `staged` is refused before any byte moves.
+    /// whose record is not `staged` is refused before any byte moves. It gets the
+    /// original's `title`, or keeps its own name without one (ADR 0182).
     async fn promote_artifact(
         &self,
         artifact: &WorkingDirArtifact,
         current: &Path,
         dest_dir: &Path,
         legacy_dest_dir: Option<&Path>,
+        title: Option<&OsStr>,
     ) -> Result<(), VoomError> {
         let file_name = current.file_name().ok_or_else(|| {
             VoomError::Internal(format!(
@@ -1131,18 +1175,19 @@ impl ControlPlane {
                     .map_or("unset", CommitPlacementState::as_str),
             )));
         }
-        let mut target = crate::operation_source::resolve_output_target(
-            self,
-            "workflow promotion",
-            artifact.storage_root_id,
-            &dest,
-            source_present,
-        )
-        .await?;
-        reject_same_promotion_entry(current, &target.2, source_present)?;
-        if source_present {
-            move_terminal_artifact(current, &target.2, artifact.location_id).await?;
+        let target = if source_present {
+            self.place_result(artifact, current, dest_dir, file_name, title)
+                .await?
         } else {
+            let target = crate::operation_source::resolve_output_target(
+                self,
+                "workflow promotion",
+                artifact.storage_root_id,
+                &dest,
+                false,
+            )
+            .await?;
+            reject_same_promotion_entry(current, &target.2, false)?;
             let mut targets = vec![target];
             if let Some(legacy_dir) = legacy_dest_dir {
                 let legacy = crate::operation_source::resolve_output_target(
@@ -1157,7 +1202,7 @@ impl ControlPlane {
                     targets.push(legacy);
                 }
             }
-            target = self
+            let target = self
                 .verify_historical_promotion(artifact.location_id, targets)
                 .await?;
             remove_associated_promotion_temp(
@@ -1165,7 +1210,8 @@ impl ControlPlane {
                 &target.2,
             )
             .await;
-        }
+            target
+        };
         let (target_storage_root_id, target_relative_locator, _) = target;
         let mut tx = begin_write_first(&self.pool, "promotion: promote_artifact").await?;
         self.identity()
@@ -1190,12 +1236,104 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Copy a present result into `dest_dir` and return where it is now.
+    async fn place_result(
+        &self,
+        artifact: &WorkingDirArtifact,
+        current: &Path,
+        dest_dir: &Path,
+        file_name: &OsStr,
+        title: Option<&OsStr>,
+    ) -> Result<PromotionTarget, VoomError> {
+        for number in 1_u32.. {
+            let name = title.map_or_else(
+                || file_name.to_owned(),
+                |title| delivered_name(title, number, current.extension()),
+            );
+            let dest = dest_dir.join(name);
+            // A symlink or a folder takes the name too, but is refused as a target.
+            if title.is_some()
+                && tokio::fs::symlink_metadata(&dest)
+                    .await
+                    .is_ok_and(|entry| !entry.is_file())
+            {
+                continue;
+            }
+            let target = crate::operation_source::resolve_output_target(
+                self,
+                "workflow promotion",
+                artifact.storage_root_id,
+                &dest,
+                true,
+            )
+            .await?;
+            reject_same_promotion_entry(current, &target.2, true)?;
+            if title.is_some()
+                && self
+                    .belongs_to_another_file(artifact, current, &target)
+                    .await?
+            {
+                continue;
+            }
+            match move_terminal_artifact(current, &target.2, artifact.location_id).await {
+                Ok(_) => return Ok(target),
+                // Another file of the run can take the name in the meantime.
+                Err(error) => {
+                    if title.is_none()
+                        || !self
+                            .belongs_to_another_file(artifact, current, &target)
+                            .await?
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(VoomError::Conflict(format!(
+            "no free name for {} in {}",
+            current.display(),
+            dest_dir.display()
+        )))
+    }
+
+    /// Whether a name is taken. A file with the same bytes that no other result owns is
+    /// left from an interrupted delivery of this one.
+    async fn belongs_to_another_file(
+        &self,
+        artifact: &WorkingDirArtifact,
+        current: &Path,
+        (storage_root_id, locator, dest): &PromotionTarget,
+    ) -> Result<bool, VoomError> {
+        let mut tx = begin_read_only(&self.pool, "promotion: belongs_to_another_file").await?;
+        let owner = SqliteIdentityRepo::find_live_file_location_at_in_tx(
+            &mut tx,
+            *storage_root_id,
+            locator,
+        )
+        .await?;
+        commit_tx(tx).await?;
+        if owner.is_some_and(|owner| owner.id != artifact.location_id) {
+            return Ok(true);
+        }
+        match tokio::fs::symlink_metadata(dest).await {
+            Ok(metadata) if metadata.is_file() => {
+                Ok(!files_have_equal_contents(current, dest).await?)
+            }
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(VoomError::ArtifactUnavailable(format!(
+                "cannot inspect promotion destination {}: {error}",
+                dest.display()
+            ))),
+        }
+    }
+
     /// Bounded historical exception (ADR 0143): remove with owner migration #528.
     async fn verify_historical_promotion(
         &self,
         location_id: FileLocationId,
-        targets: Vec<(StorageRootId, ProviderRelativeLocator, PathBuf)>,
-    ) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
+        targets: Vec<PromotionTarget>,
+    ) -> Result<PromotionTarget, VoomError> {
         let location = self
             .identity()
             .get_file_location(location_id)
