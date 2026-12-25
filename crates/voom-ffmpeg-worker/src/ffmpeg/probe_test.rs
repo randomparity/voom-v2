@@ -143,6 +143,24 @@ async fn input_probe_reads_the_average_frame_rate_and_the_time_unit() {
     }
 }
 
+/// The numbers in `av_guess_frame_rate` of `FFmpeg`.
+#[test]
+fn the_encoder_gets_the_exact_frame_rate_unless_it_is_far_above_the_average() {
+    for (average, exact, expected) in [
+        ("24000/1001", "24000/1001", Some((24_000, 1001))),
+        ("31/1", "150/1", Some((150, 1))),
+        ("31/1", "210/1", Some((210, 1))),
+        ("31/1", "1000/1", Some((31, 1))),
+        ("70/1", "1000/1", Some((1000, 1))),
+        ("0/0", "150/1", Some((150, 1))),
+        ("31/1", "0/0", Some((31, 1))),
+        ("0/0", "0/0", None),
+    ] {
+        let stream = serde_json::json!({"avg_frame_rate": average, "r_frame_rate": exact});
+        assert_eq!(encoder_frame_rate(&stream), expected, "{average} {exact}");
+    }
+}
+
 #[tokio::test]
 async fn output_with_another_codec_level_or_bit_depth_is_refused() {
     let mut profile = TranscodeVideoProfile::default_hevc();

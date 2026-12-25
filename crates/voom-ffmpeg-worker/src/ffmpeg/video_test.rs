@@ -96,6 +96,7 @@ fn video_source(
         unstated_colour: &[],
         unmarked_field_order: None,
         frame_rate: None,
+        encoder_frame_rate: None,
         time_base: None,
         tags: &SourceTags::NONE,
     }
@@ -378,6 +379,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         unstated_colour: &[],
         unmarked_field_order: None,
         frame_rate: None,
+        encoder_frame_rate: None,
         time_base: None,
         tags: &SourceTags::NONE,
     };
@@ -1122,6 +1124,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         unstated_colour: &[],
         unmarked_field_order: None,
         frame_rate: None,
+        encoder_frame_rate: None,
         time_base: None,
         tags: &SourceTags::NONE,
     };
@@ -1748,7 +1751,7 @@ fn nvenc_gets_a_bit_rate_limit_for_the_size_of_the_encoded_picture() {
         ((3840, 2160), (300, 1), "240M"),
     ] {
         let mut source = video_source(picture.0, picture.1, &[]);
-        source.frame_rate = Some(frame_rate);
+        source.encoder_frame_rate = Some(frame_rate);
         let args = codec_args(&nvenc, source, false).unwrap();
         let at = args.iter().position(|arg| arg == "-maxrate").unwrap();
         assert_eq!(args[at + 1], expected, "{picture:?} {frame_rate:?}");

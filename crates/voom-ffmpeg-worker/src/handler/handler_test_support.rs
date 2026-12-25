@@ -151,6 +151,7 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         unstated_colour: Vec::new(),
         unmarked_field_order: None,
         frame_rate: None,
+        encoder_frame_rate: None,
         time_base: None,
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),

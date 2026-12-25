@@ -21,6 +21,7 @@ reported as out of reach.
    A frame rate that needs a level above 5.0 for the small pictures, or above 5.2 for the larger
    ones, gets the next higher limit, because NVENC itself allows more there. For 1080p and 4K that
    is above about 128 pictures per second.
+   For a video with a changing frame rate the rate counts that FFmpeg gives to the encoder.
 2. The size counts after scaling. The test encodes of a quality target get the same limit.
 
 ## Consequences
@@ -29,11 +30,12 @@ reported as out of reach.
   at Level 4.0, 1080p at 60 pictures per second at 4.1, 4K film at 5.0 and 8K film at 6.0. Pictures
   of 720p and smaller get Level 4.0 instead of a lower one.
 - The stream usually carries the High tier, also when it needs far less than the limit. A
-  player that accepts only the Main tier needs a policy with `codec_level` or `maxrate_kbps`.
+  player that accepts only the Main tier needs a policy with `codec_level`, or with a `maxrate_kbps`
+  within the Main tier of the level, 12000 for 1080p film.
 - With an ordinary quality number (`cq` 30) the size of the file is practically the same as before.
   Videos that hit the old limit become larger and better.
-- A 1080p video that would need more than 30 Mbit/s, or a 4K video above 100, is still limited. A
-  policy can state up to 100 Mbit/s for both.
+- A 1080p video that would need more than 30 Mbit/s, or a 4K video above 100, is still limited. For
+  1080p a policy can state up to 100 Mbit/s.
 - The recorded command shows the limit. Files that count as done are not converted again.
 - An original that was kept because the old limit made its target impossible stays kept, because only
   the video settings of the policy are compared. A run with `--retest` tries it again.

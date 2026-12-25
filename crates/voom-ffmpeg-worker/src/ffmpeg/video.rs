@@ -235,7 +235,11 @@ pub(super) fn codec_args(
             profile.max_width,
             profile.max_height,
         );
-        args.extend(bit_rate_limit_args(profile, picture, source.frame_rate));
+        args.extend(bit_rate_limit_args(
+            profile,
+            picture,
+            source.encoder_frame_rate,
+        ));
         args.extend(keyframe_args(profile, source.frame_rate)?);
     }
     Ok(args)
