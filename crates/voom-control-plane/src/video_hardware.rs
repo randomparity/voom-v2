@@ -89,23 +89,6 @@ pub(crate) fn metric_proof(
     }
 }
 
-/// Whether one of these workers of a node can measure a metric, or may still report that it can.
-///
-/// The tools of a node can change between two starts of its agent, so only the last start whose
-/// workers reported their metrics counts. The metrics of a worker are known once it was ready.
-fn can_measure(workers: &[(&Worker, MetricProof)]) -> bool {
-    let last_report = workers
-        .iter()
-        .filter(|(_, proof)| *proof != MetricProof::Unknown)
-        .max_by_key(|(worker, _)| worker.id)
-        .map(|(worker, _)| &worker.node_incarnation_id);
-    workers.iter().any(|(worker, proof)| match proof {
-        MetricProof::Proven => last_report == Some(&worker.node_incarnation_id),
-        MetricProof::Missing => false,
-        MetricProof::Unknown => worker.status != WorkerStatus::Retired,
-    })
-}
-
 /// The workers a node has ever declared for video, with what each one stated and proved.
 pub(crate) struct NodeVideoWorkers {
     workers: HashMap<WorkerId, Worker>,
@@ -137,12 +120,11 @@ impl ControlPlane {
 }
 
 impl NodeVideoWorkers {
-    /// The workers whose device suits the requirement, with their proof of the metric.
+    /// The workers whose device suits the requirement, with what they stated.
     fn suitable(
         &self,
         requirement: &VideoHardwareRequirement,
-        metric: Option<QualityMetric>,
-    ) -> Vec<(&Worker, Option<MetricProof>)> {
+    ) -> Vec<(&Worker, &WorkerOperationCapability)> {
         self.capabilities
             .iter()
             .filter_map(|capability| {
@@ -156,8 +138,7 @@ impl NodeVideoWorkers {
                 };
                 let suits = compatible_assignment(&candidate, Some(requirement), &HashSet::new())
                     != CandidateCompatibility::Incompatible;
-                let proof = metric.map(|metric| metric_proof(&candidate.capability_extra, metric));
-                suits.then_some((worker, proof))
+                suits.then_some((worker, capability))
             })
             .collect()
     }
@@ -168,16 +149,11 @@ impl NodeVideoWorkers {
         requirement: &VideoHardwareRequirement,
         metric: Option<QualityMetric>,
     ) -> Option<String> {
-        let suitable = self.suitable(requirement, metric);
-        if suitable.is_empty() {
+        if self.suitable(requirement).is_empty() {
             return Some("run this transcode".to_owned());
         }
         let metric = metric?;
-        let reports = suitable
-            .into_iter()
-            .filter_map(|(worker, proof)| Some((worker, proof?)))
-            .collect::<Vec<_>>();
-        (!can_measure(&reports)).then(|| {
+        (!self.have_proven(requirement, metric)).then(|| {
             format!(
                 "run this transcode and measure its quality target with {}",
                 metric.as_str()
@@ -185,27 +161,33 @@ impl NodeVideoWorkers {
         })
     }
 
-    /// Whether a device suits the requirement and can measure the metric, or may still report that
-    /// it can. A device that the node no longer declares does not count: once any worker of a later
-    /// start of the agent was ready, only the workers of that start do.
+    /// Whether a worker suits the requirement and can measure the metric, or may still report that
+    /// it can.
+    ///
+    /// The devices and tools of a node can change between two starts of its agent, so only the last
+    /// start whose workers reported their metrics counts. The metrics of a worker are known once it
+    /// was ready.
     pub(crate) fn have_proven(
         &self,
         requirement: &VideoHardwareRequirement,
         metric: QualityMetric,
     ) -> bool {
+        let proof = |capability: &WorkerOperationCapability| {
+            metric_proof(std::slice::from_ref(&capability.extra), metric)
+        };
         let last_start = self
             .capabilities
             .iter()
-            .filter(|capability| capability.extra.get("quality_metrics").is_some())
+            .filter(|capability| proof(capability) != MetricProof::Unknown)
             .max_by_key(|capability| capability.worker_id)
             .and_then(|capability| self.workers.get(&capability.worker_id))
             .map(|worker| &worker.node_incarnation_id);
-        self.suitable(requirement, Some(metric))
+        self.suitable(requirement)
             .into_iter()
-            .any(|(worker, proof)| match proof {
-                Some(MetricProof::Proven) => last_start == Some(&worker.node_incarnation_id),
-                Some(MetricProof::Unknown) => worker.status != WorkerStatus::Retired,
-                Some(MetricProof::Missing) | None => false,
+            .any(|(worker, capability)| match proof(capability) {
+                MetricProof::Proven => last_start == Some(&worker.node_incarnation_id),
+                MetricProof::Unknown => worker.status != WorkerStatus::Retired,
+                MetricProof::Missing => false,
             })
     }
 }

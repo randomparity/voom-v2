@@ -29,7 +29,10 @@ an encoder also ties a library to nodes with that hardware.
    `libx265` with `medium`. `libx265` also takes pictures that NVENC cannot encode: smaller than
    130x34 or larger than 8192x8192. The plan states the choice and its reason.
 3. A worker has proven what it reported in the last start of its agent that reported metrics. A GPU
-   worker that is offline or busy counts. So does one that is starting and has not reported yet.
+   worker that is offline or busy counts. So does one that is starting and has not reported yet. The
+   check of a file with a target before its job starts uses the same rule. So a file fails when the
+   only worker for it was removed; under
+   [ADR 0176](0176-find-the-setting-for-a-wanted-quality.md) it waited for that worker.
 4. The settings must be valid for both encoders. Those that depend on the encoder (`preset`, `tune`,
    `decode`, `maxrate_kbps`, `bufsize_kbps`, `encoder_options`) need a stated `encoder`.
 5. An original that was kept is remembered for the goal, not for the encoder that was chosen.
@@ -40,8 +43,8 @@ an encoder also ties a library to nodes with that hardware.
 - The values of a goal are fixed in the compiled policy. If a later version changes them, a policy
   gets them only when it is uploaded again.
 - The choice is made when a phase is planned. A file planned for a GPU that then goes offline waits
-  for it, as with a stated encoder ([ADR 0159](0159-owner-node-hardware-assignment.md)). That is so
-  even when the agent starts again without that GPU: only files planned after that use `libx265`.
+  for it, as with a stated encoder ([ADR 0159](0159-owner-node-hardware-assignment.md)). It keeps
+  waiting when the agent starts again without that GPU. Files planned after that use `libx265`.
 - The report of a finished phase plans the files that still need work once more. If the GPU came or
   went during the run, it can name the other encoder. `voom file explain` shows the one that was used.
 - A GPU that is added or removed does not bring back files that the goal already kept.

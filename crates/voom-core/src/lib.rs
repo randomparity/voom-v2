@@ -124,10 +124,11 @@ pub mod transcode_video_profile {
         TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CODEC_H264,
         TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
         TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
-        canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
-        is_supported_transcode_video_codec, is_supported_transcode_video_container,
-        normalize_codec_token, parse_max_size_percent, pixel_format_conforms,
-        resolve_output_pixel_format, validate_deinterlace, validate_profile_against_descriptor,
+        canonical_video_codec, capped_video_size, codec_level_conforms,
+        expected_output_pixel_format, is_supported_transcode_video_codec,
+        is_supported_transcode_video_container, normalize_codec_token, parse_max_size_percent,
+        pixel_format_conforms, resolve_output_pixel_format, validate_deinterlace,
+        validate_profile_against_descriptor,
     };
 }
 
@@ -195,7 +196,7 @@ pub use transcode_video_profile::{
     TRANSCODE_VIDEO_CODEC_ALIAS_H265, TRANSCODE_VIDEO_CODEC_AV1, TRANSCODE_VIDEO_CODEC_H264,
     TRANSCODE_VIDEO_CONTAINER, TRANSCODE_VIDEO_CONTAINER_MP4, TRANSCODE_VIDEO_PROFILE,
     TranscodeVideoProfile, VaapiVideoDecode, VideoDecodeMode, VideoToolboxVideoDecode,
-    canonical_video_codec, codec_level_conforms, expected_output_pixel_format,
+    canonical_video_codec, capped_video_size, codec_level_conforms, expected_output_pixel_format,
     is_supported_transcode_video_codec, is_supported_transcode_video_container,
     normalize_codec_token, parse_max_size_percent, pixel_format_conforms,
     resolve_output_pixel_format, validate_deinterlace, validate_profile_against_descriptor,

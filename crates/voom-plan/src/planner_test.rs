@@ -5193,7 +5193,8 @@ fn a_goal_uses_the_gpu_only_for_picture_sizes_it_can_encode() {
         ((4320, 8194), None, "libx265"),
         ((8320, 4320), Some((3840, 2160)), "hevc_nvenc"),
         ((3840, 100), Some((1920, 1080)), "hevc_nvenc"),
-        ((3840, 60), Some((1920, 1080)), "libx265"),
+        ((3840, 67), Some((1920, 1080)), "hevc_nvenc"),
+        ((3840, 66), Some((1920, 1080)), "libx265"),
         ((140, 1080), Some((1920, 540)), "libx265"),
     ] {
         let mut source = h264_source("yuv420p", Some("none"));

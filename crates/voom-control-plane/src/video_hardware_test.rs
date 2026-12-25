@@ -3,67 +3,43 @@ use voom_core::{NodeIncarnationId, WorkerId, WorkerKind};
 
 use super::*;
 
+/// Devices and tools that the node no longer has do not count.
 #[test]
 fn only_the_last_start_that_reported_its_metrics_counts() {
-    use MetricProof::{Missing, Proven, Unknown};
-    use WorkerStatus::{Active, Registered, Retired};
-    let starts = [(); 3].map(|()| NodeIncarnationId::generate().unwrap());
-    for (name, workers, expected) in [
-        ("offline", vec![(0, Retired, Proven)], true),
-        (
-            "tool replaced",
-            vec![(0, Retired, Proven), (1, Active, Missing)],
-            false,
-        ),
-        (
-            "tool replaced, then offline",
-            vec![(0, Retired, Proven), (1, Retired, Missing)],
-            false,
-        ),
-        (
-            "still starting after it was replaced",
-            vec![(0, Retired, Missing), (1, Registered, Unknown)],
-            true,
-        ),
-        (
-            "a start that failed says nothing",
-            vec![(0, Retired, Proven), (1, Retired, Unknown)],
-            true,
-        ),
-        (
-            "one of two workers",
-            vec![(2, Active, Proven), (2, Active, Missing)],
-            true,
-        ),
-        ("never ready", vec![(0, Retired, Unknown)], false),
-    ] {
-        let workers = (1..)
-            .zip(workers)
-            .map(|(id, (start, status, proof))| (worker(id, starts[start], status), proof))
-            .collect::<Vec<_>>();
-        let reports = workers
-            .iter()
-            .map(|(worker, proof)| (worker, *proof))
-            .collect::<Vec<_>>();
-        assert_eq!(can_measure(&reports), expected, "{name}");
-    }
-}
-
-/// A goal uses the GPU only while the node still declares it.
-#[test]
-fn only_a_gpu_of_the_last_start_counts_as_proven() {
     use WorkerStatus::{Active, Registered, Retired};
     let starts = [(); 2].map(|()| NodeIncarnationId::generate().unwrap());
     let vmaf = Some(&["vmaf"][..]);
+    let xpsnr = Some(&["xpsnr"][..]);
     let gpu = true;
     for (name, workers, expected) in [
         ("ready", vec![(0, Active, gpu, vmaf)], true),
         ("offline", vec![(0, Retired, gpu, vmaf)], true),
         ("no GPU", vec![(0, Active, false, vmaf)], false),
+        ("other metric", vec![(0, Active, gpu, xpsnr)], false),
         (
-            "other metric",
-            vec![(0, Active, gpu, Some(&["xpsnr"][..]))],
+            "one of two workers",
+            vec![(0, Active, gpu, vmaf), (0, Active, gpu, xpsnr)],
+            true,
+        ),
+        (
+            "tool replaced",
+            vec![(0, Retired, gpu, vmaf), (1, Active, gpu, xpsnr)],
             false,
+        ),
+        (
+            "tool replaced, then offline",
+            vec![(0, Retired, gpu, vmaf), (1, Retired, gpu, xpsnr)],
+            false,
+        ),
+        (
+            "still starting after it was replaced",
+            vec![(0, Retired, gpu, xpsnr), (1, Registered, gpu, None)],
+            true,
+        ),
+        (
+            "a start that failed says nothing",
+            vec![(0, Retired, gpu, vmaf), (1, Retired, gpu, None)],
+            true,
         ),
         ("first start", vec![(0, Registered, gpu, None)], true),
         ("never ready", vec![(0, Retired, gpu, None)], false),
@@ -109,7 +85,33 @@ fn only_a_gpu_of_the_last_start_counts_as_proven() {
         });
         let found = node.have_proven(&requirement, QualityMetric::Vmaf);
         assert_eq!(found, expected, "{name}");
+        let lack = node.lack(&requirement, Some(QualityMetric::Vmaf));
+        assert_eq!(lack.is_none(), expected, "{name}: {lack:?}");
     }
+}
+
+/// A file that only the processor can convert must fail, not wait, once that worker is gone.
+#[test]
+fn a_software_worker_that_was_removed_does_not_hold_a_file() {
+    let starts = [(); 2].map(|()| NodeIncarnationId::generate().unwrap());
+    let vmaf = Some(&["vmaf"][..]);
+    let mut node = NodeVideoWorkers {
+        workers: HashMap::new(),
+        capabilities: Vec::new(),
+    };
+    for (id, start, status, has_gpu) in [
+        (1, 0, WorkerStatus::Retired, false),
+        (2, 1, WorkerStatus::Active, true),
+    ] {
+        let worker = worker(id, starts[start], status);
+        node.capabilities.push(capability(worker.id, has_gpu, vmaf));
+        node.workers.insert(worker.id, worker);
+    }
+    let software = VideoHardwareRequirement::software();
+
+    let lack = node.lack(&software, Some(QualityMetric::Vmaf)).unwrap();
+    assert!(lack.contains("vmaf"), "{lack}");
+    assert!(node.lack(&software, None).is_none(), "ADR 0159: it waits");
 }
 
 fn capability(

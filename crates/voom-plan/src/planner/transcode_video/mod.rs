@@ -62,9 +62,7 @@ pub(super) fn plan(
             let output_profile = if gpu_first {
                 match nvenc_profile(snapshot, resolved, container, &context.nvenc) {
                     Ok(on_gpu) => {
-                        reason.push_str(
-                            " with hevc_nvenc, which a GPU of this file's node has proven",
-                        );
+                        reason.push_str(" with hevc_nvenc on a GPU of this file's node");
                         on_gpu
                     }
                     Err(why) => {
@@ -142,16 +140,14 @@ fn nvenc_profile(
     container: &str,
     proven: &[ProvenNvenc],
 ) -> Result<voom_core::TranscodeVideoProfile, &'static str> {
-    const CANNOT_ENCODE: &str = "hevc_nvenc cannot encode this format";
+    const CANNOT_ENCODE: &str = "the format is unknown or not one that hevc_nvenc can encode";
     let mut wanted = resolved.clone();
     "hevc_nvenc".clone_into(&mut wanted.encoder);
     wanted.preset = Some("p5".to_owned());
     let codec = snapshot.video_codec.as_deref().ok_or(CANNOT_ENCODE)?;
     let profile =
         transcode_profile(snapshot, &wanted, codec, container).map_err(|_| CANNOT_ENCODE)?;
-    if !nvenc_takes_size(snapshot, &profile) {
-        return Err("hevc_nvenc cannot encode this picture size");
-    }
+    check_nvenc_size(snapshot, &profile)?;
     let metric = profile.quality_target.map(|target| target.metric);
     let pixel_format = profile.pixel_format.as_deref().ok_or(CANNOT_ENCODE)?;
     let ten_bit = video_pixel_format_depth(pixel_format) == Some(10);
@@ -170,29 +166,21 @@ fn nvenc_profile(
 }
 
 /// Measured with an RTX A6000 and a Quadro RTX 4000: HEVC from 130x34 to 8192x8192.
-fn nvenc_takes_size(
+fn check_nvenc_size(
     snapshot: &MediaSnapshotInput,
     profile: &voom_core::TranscodeVideoProfile,
-) -> bool {
-    let (Some(width), Some(height)) = (
-        snapshot.width.map(u64::from),
-        snapshot.height.map(u64::from),
-    ) else {
-        return false;
-    };
-    let cap_width = profile.max_width.map_or(width, u64::from).min(width);
-    let cap_height = profile.max_height.map_or(height, u64::from).min(height);
-    // The worker keeps the aspect ratio, so the side that must shrink more decides.
-    let (width, height) = if cap_width * height <= cap_height * width {
-        let scaled = (cap_width * height).checked_div(width).unwrap_or(0);
-        (cap_width, scaled)
+) -> Result<(), &'static str> {
+    let source = snapshot
+        .width
+        .zip(snapshot.height)
+        .ok_or("the picture size is unknown")?;
+    let (width, height) =
+        voom_core::capped_video_size(source, profile.max_width, profile.max_height);
+    if (130..=8192).contains(&width) && (34..=8192).contains(&height) {
+        Ok(())
     } else {
-        (
-            (cap_height * width).checked_div(height).unwrap_or(0),
-            cap_height,
-        )
-    };
-    (130..=8192).contains(&width) && (34..=8192).contains(&height)
+        Err("hevc_nvenc cannot encode this picture size")
+    }
 }
 
 fn kept_before(

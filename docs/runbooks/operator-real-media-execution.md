@@ -626,8 +626,8 @@ transcode video to hevc { goal: balanced }
   cancel the job, remove the GPU worker from the agent's configuration, restart the agent and start
   the run again. Files that a running job already planned for the GPU keep waiting for it.
 - `preset`, `tune`, `decode`, `maxrate_kbps`, `bufsize_kbps` and `encoder_options` need `encoder`
-  beside the goal. With `decode: vaapi`, state `deinterlace: off` too. Encoders other than
-  the two above need a `preset` too, if they have presets.
+  beside the goal. With `decode: vaapi`, state `deinterlace: off` too. VideoToolbox
+  cannot be used with a goal.
 - A file whose original was kept is not tried again for the same goal, also when a GPU was added or
   removed since.
 
@@ -826,8 +826,7 @@ newest events first; pass `next_cursor` to `--after-id` for older ones.
 
 Give the container as VOOM names it, `mkv` or `mp4`, not as the longer format name that `ffprobe`
 prints; the planner compares this value as text. Give the video codec as `ffprobe` names it, for
-example `h264`. This input carries no width or height, so a video profile with a size limit, such as
-`hevc-1080p`, is blocked for it. Use a root-scoped input with those profiles.
+example `h264`. Planning reads all other facts, such as the picture size, from the scanned file.
 
 Policy-input creation accepts at most 10,000 aggregate members and 32 MiB of
 serialized draft data. An ordinary whole-scan input uses one member for its
