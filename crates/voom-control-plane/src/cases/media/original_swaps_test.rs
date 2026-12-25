@@ -60,7 +60,7 @@ impl Library {
         let content = |kinds: &[&str]| {
             let streams: Vec<Value> = kinds
                 .iter()
-                .map(|kind| json!({"kind": kind, "frames": 9, "start_ms": 0, "end_ms": 9}))
+                .map(|kind| json!({"kind": kind, "frames": 9, "start_ms": 0, "end_ms": 9, "pauses_ms": 0}))
                 .collect();
             json!({"stated_ms": 9, "errors": 0, "first_error": null, "streams": streams})
         };

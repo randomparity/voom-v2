@@ -904,9 +904,13 @@ wrote are removed separately; see "Worker output in staging" below.
 
   A retry of a video or remux step replaces its file; otherwise it stays. The file window does not
   limit these files, nor the results of failed files described above.
-- **Add-only.** Promotion never overwrites. Source files are never modified. If a
-  destination in `--output-dir` already exists, the run fails rather than
-  overwrite.
+- **Add-only.** Promotion never overwrites. Source files are never modified. A converted file
+  gets the title of its original, with the ending of its new container: `Film.mp4` becomes
+  `Film.mkv`. If another file has that name in `--output-dir`, it becomes `Film.2.mkv`. This also
+  happens when a later run converts the same file again into the same folder, and when
+  `--output-dir` is the library folder itself. Extracted audio keeps the name of its step. If a file
+  with that name already exists, the run fails. A file with exactly the bytes of the result that VOOM
+  has not recorded is taken as an interrupted delivery of it and used.
 - **A real-library run can partially succeed** (some files committed, some
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
@@ -1100,13 +1104,14 @@ otherwise the newest is taken. The command changes no file.
 
 It lists everything in the original, decodes the converted file to its end and compares the two. The
 answer has `passed` and, under `result`, the `problems` with the numbers behind them: a cut or damaged
-original, decoding errors, missing pictures, missing audio, or a track that ends at another time. The
+original, decoding errors, missing pictures, missing audio, or a track with other times. The
 exit code is 0 if the file passed and 2 if not. A film takes minutes. With `--no-wait` the command
 ends at once, and `voom file explain` shows the result later.
 
 The FFmpeg worker of the node that owns the files needs `check_finished_file` in its `operations`.
 Add it, start the agent again and repeat the command if it says that no worker can compare files.
-The check does not judge picture quality ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
+The check does not judge picture quality and cannot find all damage. For example, a cut `.ts` file
+looks complete ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
 
 ### Replace an original with its converted file
 
@@ -1166,7 +1171,7 @@ Before you post any of this outside your installation, for example in a bug repo
 Outputs mirror the source tree. Each terminal artifact lands under
 `--output-dir` at the source's path relative to the run's common source root —
 a source at `<root>/S01/episode.mkv` promotes to
-`--output-dir/S01/episode.…hevc.mkv` (issue #197). Sources sharing a basename
+`--output-dir/S01/episode.mkv` (issue #197). Sources sharing a basename
 across different subdirectories therefore land at distinct destinations instead
 of colliding. The phase-barrier branch IDs are also disambiguated from the
 source-relative path for colliding stems (issue #199), so a whole-library run can
@@ -1204,10 +1209,9 @@ or produce library-wide before/after reports.
   italic, bold and underline. Other styling, positioning, speaker names, cue names and
   cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
-- Same-stem, different-extension siblings in one directory can still collide at
-  output promotion if their final operation renders the same destination
-  basename. Scope the run to one sibling or choose an output directory that does
-  not already contain the rendered artifact name.
+- Extracted audio of same-stem, different-extension siblings in one directory can
+  still collide at output promotion. Scope the run to one sibling or choose an
+  output directory that does not already contain the rendered artifact name.
 
 ## Teardown
 

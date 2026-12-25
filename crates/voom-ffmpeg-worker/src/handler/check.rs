@@ -69,12 +69,12 @@ pub async fn handle_check_finished_file(
         return Ok(result);
     }
     let original = original_content(config, path).await?;
-    result.problems = original_problems(&original);
+    result.problems = original_problems(&original.content);
     if result.problems.is_empty() {
         let finished = finished_content(config, Path::new(&request.finished_path)).await?;
         result.problems = finished_problems(&finished, &original);
-        result.finished = Some(finished);
+        result.finished = Some(finished.content);
     }
-    result.original = Some(original);
+    result.original = Some(original.content);
     Ok(result)
 }

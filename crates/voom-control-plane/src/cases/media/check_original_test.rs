@@ -150,7 +150,7 @@ async fn without_a_worker_nothing_is_requested_or_awaited() {
         .await
         .unwrap_err();
 
-    let advice = "add check_finished_file to the operations of its FFmpeg worker";
+    let advice = "start its agent, and add check_finished_file to the operations";
     assert!(error.to_string().contains(advice), "{error}");
     assert_eq!(tickets(&cp).await, 0);
 
@@ -214,7 +214,7 @@ async fn the_result_is_returned_and_explained_for_both_files() {
         .await
         .unwrap();
     let content = json!({"stated_ms": 9000, "errors": 0, "first_error": null, "streams": [
-        {"kind": "video", "frames": 225, "start_ms": 0, "end_ms": 9000}
+        {"kind": "video", "frames": 225, "start_ms": 0, "end_ms": 9000, "pauses_ms": 0}
     ]});
     // What the node agent and the control plane add.
     let result = json!({"problems": ["no audio"], "original": content, "finished": content,
