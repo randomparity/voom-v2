@@ -874,9 +874,9 @@ wrote are removed separately; see "Worker output in staging" below.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time
-  for that long, the step fails with "ffmpeg froze" and is tried again (ADR
+  and moves almost no data for that long, the step fails with "ffmpeg froze" and is tried again (ADR
   [0179](../adr/0179-a-frozen-tool-is-stopped.md)). Storage that does not answer has the same effect.
-  This does not work when FFmpeg runs in a container behind a wrapper.
+  This works on Linux only, and not when FFmpeg runs in a container behind a wrapper.
 - **A video step can end with the original kept.** That is not a failure: the phase is recorded as
   `skipped`, and later phases go on with the original. `voom file explain` shows the reason and the
   numbers. Later runs skip the step while the file and the video settings are the same. When a later

@@ -172,18 +172,45 @@ async fn run_with_short_freeze(args: &[&str]) -> (Result<(), String>, Option<Str
     )
 }
 
+#[cfg(target_os = "linux")]
+fn pipe_in(dir: &std::path::Path) -> std::path::PathBuf {
+    let pipe = dir.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    pipe
+}
+
+/// It needs hardly any processor time, but it moves data.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_copy_from_slow_storage_is_not_stopped() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = pipe_in(dir.path());
+    let target = pipe.clone();
+    let storage = std::thread::spawn(move || {
+        let mut file = std::fs::File::create(target).unwrap();
+        for _ in 0..30 {
+            file.write_all(&[128; 5000])?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::io::Result::Ok(())
+    });
+
+    let source = pipe.to_str().unwrap();
+    let (result, recorded) = run_with_short_freeze(&["-f", "u8", "-i", source, "-c", "copy"]).await;
+
+    assert_eq!((result, recorded), (Ok(()), None));
+    storage.join().unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_frozen_ffmpeg_is_stopped_and_the_cause_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     // Nobody writes to this pipe, so FFmpeg waits for ever.
-    let pipe = dir.path().join("pipe");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let pipe = pipe_in(dir.path());
 
     let (result, recorded) =
         run_with_short_freeze(&["-f", "u8", "-i", pipe.to_str().unwrap()]).await;

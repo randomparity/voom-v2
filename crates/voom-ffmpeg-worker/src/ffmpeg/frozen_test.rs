@@ -4,41 +4,48 @@ use super::*;
 
 const LIMIT: Duration = Duration::from_mins(10);
 
-/// Checks every 30 seconds until the tool counts as frozen, for at most an hour.
-fn frozen_after(used: impl Fn(Duration) -> Option<Duration>) -> Option<Duration> {
-    let start = Instant::now();
-    let mut watch = Watch::new(LIMIT, start);
-    (1..=120)
-        .map(|check| Duration::from_secs(30) * check)
-        .find(|passed| watch.is_frozen(start + *passed, used(*passed)))
+/// The number of the check, one every 30 seconds for an hour, at which the tool counts as frozen.
+/// `work` gives the milliseconds of processor time and the bytes at each check.
+fn frozen_at(work: impl Fn(u64) -> Option<(u64, u64)>) -> Option<u64> {
+    let mut watch = Watch::new(LIMIT);
+    (1..=120).find(|check| {
+        watch.is_frozen(work(*check).map(|(millis, bytes)| Work {
+            processor_time: Duration::from_millis(millis),
+            bytes,
+        }))
+    })
 }
 
 #[test]
 fn a_tool_that_does_not_work_is_frozen_after_the_limit() {
-    // The first check only notes what was used so far.
-    let expected = Some(LIMIT + Duration::from_secs(30));
-    assert_eq!(frozen_after(|_| Some(Duration::from_secs(90))), expected);
-    // What a frozen FFmpeg uses for its status line.
-    assert_eq!(frozen_after(|passed| Some(passed / 8000)), expected);
-}
-
-#[test]
-fn a_slow_tool_is_not_frozen() {
-    assert_eq!(frozen_after(|passed| Some(passed / 1000)), None);
-}
-
-#[test]
-fn a_tool_that_freezes_later_is_frozen_after_the_limit() {
-    let work = Duration::from_mins(20);
+    // The first check only notes what was done so far.
+    assert_eq!(frozen_at(|_| Some((90_000, 5_000_000))), Some(21));
+    // What a frozen FFmpeg does for its status line, with a GPU.
     assert_eq!(
-        frozen_after(|passed| Some(passed.min(work))),
-        Some(work + LIMIT)
+        frozen_at(|check| Some((check * 21, check * 7_500))),
+        Some(21)
     );
 }
 
 #[test]
-fn a_process_that_cannot_be_observed_is_not_frozen() {
-    assert_eq!(frozen_after(|_| None), None);
+fn a_tool_that_works_slowly_is_not_frozen() {
+    assert_eq!(frozen_at(|check| Some((check * 150, 0))), None);
+    // A copy from slow storage.
+    assert_eq!(frozen_at(|check| Some((0, check * 100_000))), None);
+}
+
+#[test]
+fn a_tool_that_freezes_later_is_frozen_after_the_limit() {
+    let work = |check: u64| Some((check.min(40) * 30_000, 0));
+    assert_eq!(frozen_at(work), Some(60));
+}
+
+#[test]
+fn a_process_that_cannot_be_observed_or_is_paused_is_not_frozen() {
+    assert_eq!(frozen_at(|_| None), None);
+    // Paused for a while: the time starts again.
+    let work = |check| (check != 15).then_some((90_000, 0));
+    assert_eq!(frozen_at(work), Some(36));
 }
 
 #[test]
@@ -55,22 +62,32 @@ fn only_the_tool_itself_is_observed() {
     ));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn processor_time_is_read_after_the_program_name() {
     let stat = "42 (ff) mpeg 1) S 1 42 42 0 -1 4194304 100 0 0 0 250 50 7 7 20 0 9 0 500";
-    assert_eq!(stat_time(stat), Some(Duration::from_secs(3)));
-    assert_eq!(stat_time("42 (ffmpeg) S 1"), None);
+    assert_eq!(processor_time(stat), Some(Duration::from_secs(3)));
+    for state in [") T ", ") t "] {
+        assert_eq!(processor_time(&stat.replace(") S ", state)), None);
+    }
+    assert_eq!(processor_time("42 (ffmpeg) S 1"), None);
 }
 
 #[test]
-fn the_time_format_of_ps_is_read() {
-    for (text, millis) in [
-        ("0:00.05", 50),
-        ("12:34.50", 754_500),
-        ("1:02:03.00", 3_723_000),
-    ] {
-        assert_eq!(ps_time(text), Some(Duration::from_millis(millis)), "{text}");
-    }
-    assert_eq!(ps_time("-"), None);
+fn read_and_written_bytes_are_added() {
+    let io = "rchar: 1000\nwchar: 200\nsyscr: 3\nsyscw: 4\nread_bytes: 5\nwrite_bytes: 6\n";
+    assert_eq!(bytes_moved(io), Some(1200));
+    assert_eq!(bytes_moved("rchar: 1000\n"), None);
+}
+
+/// This program is called `voom_ffmpeg_worker-…`, so it passes for `ffmpeg` but not for `ffprobe`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_process_is_observed_only_as_the_tool_it_runs() {
+    assert!(
+        work_done(std::process::id(), MediaTool::Ffmpeg)
+            .unwrap()
+            .bytes
+            > 0
+    );
+    assert_eq!(work_done(std::process::id(), MediaTool::Ffprobe), None);
 }

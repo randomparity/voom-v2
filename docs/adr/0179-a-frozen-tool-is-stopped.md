@@ -12,22 +12,27 @@ messages by a timer, so the control plane sees a running job. Only the limit of 
 tool run ended it.
 
 Measured with FFmpeg 8.1.3 on Linux: a frozen FFmpeg that still prints its status line uses 0.07
-seconds of processor time in ten minutes. Copying a stream at 0.6 MB per second, the least work that
-was considered, uses half a second.
+seconds of processor time in ten minutes, and 0.4 seconds with NVENC. It moves about 240 bytes per
+second. Copying a stream at 0.6 MB per second uses about 0.5 seconds, so processor time alone does
+not tell a slow copy from a frozen tool.
 
 ## Decision
 
-1. The ffmpeg worker watches the processor time of each FFmpeg and ffprobe run that it starts through
-   its shared runner. A tool that uses less than half a second in ten minutes is stopped.
+1. On Linux, the ffmpeg worker watches each FFmpeg and ffprobe run that it starts through its shared
+   runner. A tool that in ten minutes uses less than two seconds of processor time and also reads
+   and writes less than 2000 bytes per second is stopped.
 2. The run and the job fail with "ffmpeg froze". This is a failure like any other of the tool, so the
    job is tried again.
-3. A process that cannot be observed, or that does not run the tool itself, is not judged. The limit
-   of two hours stays for all runs.
+3. A process that cannot be observed, that is paused, or that does not run the tool itself is not
+   judged. The limit of two hours stays for all runs.
 4. The limits are fixed and not a setting.
 
 ## Consequences
 
-- A slow encode is not stopped, however long a single frame takes, because it uses the processor.
+- A slow encode is not stopped, however long a single frame takes, because it uses the processor. A
+  slow copy is not stopped, because it moves data.
+- macOS does not show how much data a process moves. A freeze there still lasts until the two-hour
+  limit.
 - Work that stands still for ten minutes because the storage does not answer is stopped too.
 - A wrapper that starts FFmpeg elsewhere, such as the container setup, uses no processor time itself.
   A freeze behind it still lasts until the two-hour limit.
