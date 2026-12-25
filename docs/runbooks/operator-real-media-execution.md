@@ -911,7 +911,7 @@ wrote are removed separately; see "Worker output in staging" below.
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, output directory, and safety/backup options.
+  version, input set, file window, output directory, and safety policy option.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.

@@ -31,9 +31,10 @@ The backup worker, `voom backup list` and the backup root of a library root stay
   the work moved.
 - A run with a safety policy that requires a backup cannot start until held originals count as one,
   which issue #1291 adds. To run before that, the policy has to be changed.
-
 - If a library already has a folder with this name, the next successful scan marks its files as
   absent. The files themselves are not touched.
+- Only folders below the scanned root are compared. A storage root that is itself a holding folder,
+  or lies in one, is scanned.
 
 ## Considered & rejected
 

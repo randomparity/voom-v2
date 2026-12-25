@@ -139,3 +139,9 @@ issue rather than leaving it open forever.
 - **Storing operation/commit-mode sets as child tables.** Rejected: JSON arrays
   of validated enum strings match the existing durable-JSON-column pattern and
   need no join for a whole-policy read.
+
+## Later decision: no backup option
+
+[ADR 0181](0181-no-backup-option-and-a-holding-folder.md)
+removes `compliance execute --backup-root`. A safety policy with `backup_required` now blocks every
+run that uses it.
