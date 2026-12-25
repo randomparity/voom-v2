@@ -337,6 +337,111 @@ async fn activation_descriptors_satisfy_owner_preflight_for_every_video_backend(
     }
 }
 
+fn goal_policy(settings: &str) -> CompiledPolicy {
+    compile_policy(&format!(
+        "policy \"goal\" {{ phase encode {{ \
+         transcode video to hevc {{ goal: balanced {settings} }} }} }}"
+    ))
+    .unwrap()
+    .policy
+}
+
+fn nvenc_descriptor(encode_pixel_formats: &[&str]) -> VideoAcceleratorDescriptor {
+    VideoAcceleratorDescriptor::Nvidia(NvidiaVideoAcceleratorDescriptor {
+        hardware_token: "nvidia:GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+        device_uuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+        device_name: "RTX A6000".to_owned(),
+        driver_version: "595.80".to_owned(),
+        encoders: vec!["hevc_nvenc".to_owned()],
+        decoders: Vec::new(),
+        max_sessions: 2,
+        encode_pixel_formats: encode_pixel_formats
+            .iter()
+            .map(|format| (*format).to_owned())
+            .collect(),
+    })
+}
+
+/// Either worker can serve some files, so a node with one of them may start.
+#[tokio::test]
+async fn a_goal_needs_a_software_or_an_nvidia_worker() {
+    let (cp, _tmp) = cp().await;
+    let on_gpu =
+        activate_accelerated_owner_with_file(&cp, "gpu", nvenc_descriptor(&["yuv420p"])).await;
+    let transcode: &[OperationKind] = &[OperationKind::TranscodeVideo];
+    let software = activate_owner_node(&cp, "cpu", &[("ffmpeg", transcode)]).await;
+    let on_cpu = owned_root_with_file(&cp, software.node_id).await;
+    for file in [on_gpu, on_cpu] {
+        cp.preflight_policy_tools(&mut goal_policy(""), &one_target(file))
+            .await
+            .unwrap();
+    }
+
+    let vaapi = VideoAcceleratorDescriptor::Vaapi(VaapiVideoAcceleratorDescriptor {
+        pci_address: "0000:f4:00.0".to_owned(),
+        device_name: "Radeon Pro".to_owned(),
+        driver_version: "Mesa 26.1".to_owned(),
+        encoders: vec!["hevc_vaapi".to_owned()],
+        decoders: Vec::new(),
+        max_sessions: 2,
+        encode_pixel_formats: vec!["nv12".to_owned()],
+    });
+    let on_vaapi = activate_accelerated_owner_with_file(&cp, "vaapi", vaapi).await;
+    let error = cp
+        .preflight_policy_tools(&mut goal_policy(""), &one_target(on_vaapi))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a goal requires"), "{error}");
+}
+
+#[tokio::test]
+async fn each_file_gets_the_jobs_that_its_own_node_has_proven() {
+    let (cp, _tmp) = cp().await;
+    let on_gpu = activate_accelerated_owner_with_file(
+        &cp,
+        "gpu",
+        nvenc_descriptor(&["yuv420p", "yuv420p10le"]),
+    )
+    .await;
+    let on_old_gpu =
+        activate_accelerated_owner_with_file(&cp, "old-gpu", nvenc_descriptor(&["yuv420p"])).await;
+    let transcode: &[OperationKind] = &[OperationKind::TranscodeVideo];
+    let software = activate_owner_node(&cp, "cpu", &[("ffmpeg", transcode)]).await;
+    let on_cpu = owned_root_with_file(&cp, software.node_id).await;
+    sqlx::query(
+        "UPDATE worker_capabilities SET extra = json_set(extra, '$.quality_metrics', \
+         json('[\"vmaf\"]'))",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    let versions = [on_cpu, on_gpu, on_old_gpu];
+    let job = |file_version_id, ten_bit| voom_plan::ProvenNvenc {
+        file_version_id,
+        metric: voom_core::QualityMetric::Vmaf,
+        ten_bit,
+    };
+
+    let proven = cp
+        .proven_nvenc_for_planning(&goal_policy(""), &versions)
+        .await
+        .unwrap();
+    assert_eq!(
+        proven,
+        [
+            job(on_gpu, false),
+            job(on_gpu, true),
+            job(on_old_gpu, false)
+        ]
+    );
+    let stated = cp
+        .proven_nvenc_for_planning(&goal_policy("encoder: hevc_nvenc"), &versions)
+        .await
+        .unwrap();
+    assert!(stated.is_empty(), "the policy names its encoder");
+}
+
 /// The retired run-local providers keep perfect eligibility rows, yet they own
 /// no storage and cannot serve any target after ADR 0075.
 #[tokio::test]

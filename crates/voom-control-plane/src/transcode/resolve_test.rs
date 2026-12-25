@@ -29,6 +29,7 @@ fn inline_av1_settings() -> VideoProfileSettings {
         tuning: voom_core::EncoderTuning::default(),
         encoder_options: voom_core::EncoderOptions::default(),
         max_size_percent: None,
+        gpu_first: false,
         quality_target: None,
     }
 }

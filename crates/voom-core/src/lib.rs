@@ -48,7 +48,7 @@ pub mod encoder_options {
 
 pub mod quality_target {
     pub use crate::media::quality_target::{
-        DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityMetric, QualityTarget,
+        DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityGoal, QualityMetric, QualityTarget,
     };
 }
 
@@ -169,7 +169,7 @@ pub use owner_access_evidence::{
     DecisionAccessEvidence, OwnerAccessEvidence, RootEpoch,
 };
 pub use quality_target::{
-    DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityMetric, QualityTarget,
+    DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityGoal, QualityMetric, QualityTarget,
 };
 pub use remux::{
     REMUX_CONTAINER_MKV, RemuxTrackGroup, is_font_attachment_mime_type,

@@ -3,6 +3,7 @@ use voom_core::{JobId, TicketOperation};
 use voom_policy::TargetRef;
 use voom_store::repo::execution::jobs::NewJob;
 use voom_store::repo::execution::tickets::{NewTicket, WorkflowPhaseScope};
+use voom_store::repo::execution::workers::{NewCapability, NewWorker};
 use voom_store::repo::execution::workflow_summaries::FilePhaseOutcome;
 
 use crate::cases::cp;
@@ -369,5 +370,91 @@ async fn a_kept_original_is_planned_again_only_with_retest() {
             voom_plan::NodeStatus::NoOp
         };
         assert_eq!(planned.plan.nodes[0].status, expected, "retest: {retest}");
+    }
+}
+
+/// Adds an NVIDIA worker that can score with VMAF to the node that owns the test files.
+async fn add_gpu_worker(cp: &crate::ControlPlane) {
+    let worker = cp
+        .register_supervisor_worker(NewWorker {
+            name: "local-ffmpeg-gpu".to_owned(),
+            kind: voom_core::WorkerKind::Local,
+            registered_at: T0,
+            node_id: None,
+        })
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE workers SET node_id = \
+         (SELECT owner_node_id FROM library_roots ORDER BY id LIMIT 1) WHERE id = ?",
+    )
+    .bind(i64::try_from(worker.id.0).unwrap())
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    let token = "nvidia:GPU-a";
+    cp.record_capability(NewCapability {
+        worker_id: worker.id,
+        operation: TicketOperation::from(voom_core::OperationKind::TranscodeVideo),
+        codecs: Vec::new(),
+        hardware: vec![token.to_owned()],
+        artifact_access: Vec::new(),
+        extra: json!({
+            "quality_metrics": ["vmaf"],
+            "accelerator": {
+                "backend": "nvidia", "hardware_token": token, "device_uuid": "GPU-a",
+                "device_name": "Test GPU", "driver_version": "595.80",
+                "encoders": ["hevc_nvenc"], "decoders": [], "max_sessions": 1
+            }
+        }),
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_phase_with_a_goal_uses_the_gpu_of_the_files_node() {
+    let (cp, _tmp) = cp().await;
+    let mut payload = reprobe_payload("h264");
+    payload["streams"][0]["pixel_format"] = json!("yuv420p");
+    payload["streams"][0]["interlaced"] = json!(false);
+    let version = seed_version(&cp, "/lib/goal/movie.mkv", "hash-goal", payload).await;
+    let files = vec![phase_file(&cp, version, "movie").await];
+    let mut policy = voom_policy::compile_policy(
+        "policy \"goal\" { phase video { transcode video to hevc { goal: balanced } } }",
+    )
+    .unwrap()
+    .policy;
+    crate::transcode::resolve::resolve_inline_profiles_in_policy(&mut policy).unwrap();
+    let phase_loop = PhaseLoop::new(
+        &cp,
+        PhaseLoopInputs {
+            job_id: JobId(1),
+            policy: policy.clone(),
+            context: voom_plan::PlanningContext::default(),
+            base_draft: file_draft("goal", &[files[0].snapshot.clone()]),
+            files: files.clone(),
+            seed_file_phases: Vec::new(),
+            options: ComplianceExecutionOptions::default(),
+            runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
+        },
+        std::path::PathBuf::new(),
+        None,
+        FileAdmissionGate::new(),
+    );
+
+    for expected in ["libx265", "hevc_nvenc"] {
+        if expected == "hevc_nvenc" {
+            add_gpu_worker(&cp).await;
+        }
+        let context = phase_loop.phase_context(&files).await.unwrap();
+        let planned = phase_loop
+            .plan_phase_for_files("video", &files, context)
+            .unwrap()
+            .planned
+            .unwrap();
+        let profile = &planned.plan.nodes[0].operation_payload["resolved_profile"];
+        assert_eq!(profile["encoder"], expected);
+        assert_eq!(profile["quality_target"]["average"], 94);
     }
 }

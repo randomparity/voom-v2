@@ -249,6 +249,9 @@ impl ControlPlane {
         if !retest {
             context.kept_originals = self.kept_originals_of_input(&stored).await?;
         }
+        context.nvenc = self
+            .proven_nvenc_for_planning(&policy, &stored.active_versions())
+            .await?;
         let initial_plan =
             plan_compiled_policy_with_input(policy.clone(), stored.draft.clone(), context.clone())?;
         let has_work = initial_plan
@@ -272,6 +275,7 @@ impl ControlPlane {
         }
         // Each phase looks them up again for the version it plans.
         context.kept_originals.clear();
+        context.nvenc.clear();
         let selected = stored
             .files
             .iter()

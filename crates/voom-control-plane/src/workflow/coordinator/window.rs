@@ -299,6 +299,9 @@ impl ControlPlane {
             context.kept_originals = self
                 .kept_originals_for_planning(&versions, only_job)
                 .await?;
+            context.nvenc = self
+                .proven_nvenc_for_planning(&inputs.policy, &versions)
+                .await?;
             let report = regenerate_phase_report(
                 &inputs.policy,
                 &context,

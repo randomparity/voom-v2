@@ -5,10 +5,11 @@ pub use profile::{cpu_cost, inline_profile_id};
 use serde_json::json;
 use voom_core::video_pixel_format_depth;
 use voom_policy::MediaSnapshotInput;
+use voom_policy::compiled::CompiledTranscodeVideoOperation;
 
 use crate::{
-    KeptOriginalVideo, NodeStatus, PlanOperationKind, PlanningDiagnostic, PlanningDiagnosticCode,
-    ResourceEstimates, TargetRef,
+    KeptOriginalVideo, NodeStatus, PlanOperationKind, PlanningContext, PlanningDiagnostic,
+    PlanningDiagnosticCode, ProvenNvenc, ResourceEstimates, TargetRef,
 };
 
 use super::remux::is_cover_art;
@@ -28,10 +29,12 @@ enum TranscodeVideoShape {
 pub(super) fn plan(
     phase_name: &str,
     snapshot: &MediaSnapshotInput,
+    operation: &CompiledTranscodeVideoOperation,
     resolved: &voom_core::TranscodeVideoProfile,
-    container: &str,
-    kept_originals: &[KeptOriginalVideo],
+    context: &PlanningContext,
 ) -> Result<OperationPlan, PlanGenerationError> {
+    let container = operation.container.as_str();
+    let gpu_first = operation.is_gpu_first();
     let target_codec = &resolved.target_codec;
     let mut payload = transcode_video_payload(resolved, container, snapshot)
         .map_err(|error| serialization_error(&error))?;
@@ -39,7 +42,7 @@ pub(super) fn plan(
     let mut notes = Vec::new();
     let mut shape = transcode_video_shape(snapshot, resolved, container);
     if matches!(shape, TranscodeVideoShape::NeedsTranscode(_))
-        && let Some(reason) = kept_before(snapshot, resolved, container, kept_originals)
+        && let Some(reason) = kept_before(snapshot, resolved, operation, &context.kept_originals)
             .map_err(|error| serialization_error(&error))?
     {
         shape = TranscodeVideoShape::Skipped(reason);
@@ -53,12 +56,24 @@ pub(super) fn plan(
         ),
         TranscodeVideoShape::Skipped(message) => (NodeStatus::NoOp, message, None, None),
         TranscodeVideoShape::NeedsTranscode(output_profile) => {
+            let mut reason = format!("video will be transcoded to {target_codec} in {container}");
+            let output_profile = if gpu_first {
+                let on_gpu = nvenc_profile(snapshot, resolved, container, &context.nvenc);
+                reason.push_str(if on_gpu.is_some() {
+                    " with hevc_nvenc, which a GPU of this file's node has proven"
+                } else {
+                    " with libx265, because no GPU of this file's node has proven hevc_nvenc for it"
+                });
+                on_gpu.unwrap_or(*output_profile)
+            } else {
+                *output_profile
+            };
             payload = transcode_video_payload(&output_profile, container, snapshot)
                 .map_err(|error| serialization_error(&error))?;
             notes = transcode_video_notes(&output_profile, snapshot);
             (
                 NodeStatus::Planned,
-                format!("video will be transcoded to {target_codec} in {container}"),
+                reason,
                 Some("transcode_video".to_owned()),
                 None,
             )
@@ -99,25 +114,57 @@ pub(super) fn plan(
 /// Returns an error when the profile cannot be written as JSON.
 pub fn kept_video_settings(
     resolved: &voom_core::TranscodeVideoProfile,
-    container: &str,
+    operation: &CompiledTranscodeVideoOperation,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let mut profile = serde_json::to_value(resolved)?;
     if let Some(fields) = profile.as_object_mut() {
         fields.remove("name");
     }
-    Ok(json!({"container": container, "profile": profile}))
+    let mut settings = json!({"container": operation.container, "profile": profile});
+    if operation.is_gpu_first() {
+        settings["gpu_first"] = json!(true);
+    }
+    Ok(settings)
+}
+
+/// The profile for this file with `hevc_nvenc` in place of the encoder that the policy names, or
+/// `None` when no GPU of the file's node has proven it for the bit depth and the score.
+fn nvenc_profile(
+    snapshot: &MediaSnapshotInput,
+    resolved: &voom_core::TranscodeVideoProfile,
+    container: &str,
+    proven: &[ProvenNvenc],
+) -> Option<voom_core::TranscodeVideoProfile> {
+    let mut wanted = resolved.clone();
+    "hevc_nvenc".clone_into(&mut wanted.encoder);
+    wanted.preset = Some("p5".to_owned());
+    let codec = snapshot.video_codec.as_deref()?;
+    let profile = transcode_profile(snapshot, &wanted, codec, container).ok()?;
+    let metric = profile.quality_target?.metric;
+    let ten_bit = video_pixel_format_depth(profile.pixel_format.as_deref()?) == Some(10);
+    proven
+        .iter()
+        .any(|gpu| {
+            snapshot.target
+                == TargetRef::FileVersion {
+                    id: gpu.file_version_id,
+                }
+                && gpu.metric == metric
+                && gpu.ten_bit == ten_bit
+        })
+        .then_some(profile)
 }
 
 fn kept_before(
     snapshot: &MediaSnapshotInput,
     resolved: &voom_core::TranscodeVideoProfile,
-    container: &str,
+    operation: &CompiledTranscodeVideoOperation,
     kept_originals: &[KeptOriginalVideo],
 ) -> Result<Option<String>, serde_json::Error> {
     if kept_originals.is_empty() {
         return Ok(None);
     }
-    let settings = kept_video_settings(resolved, container)?;
+    let settings = kept_video_settings(resolved, operation)?;
     Ok(kept_originals
         .iter()
         .find(|kept| {

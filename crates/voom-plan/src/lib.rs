@@ -39,8 +39,8 @@ pub use hash::{edge_id, node_id, plan_hash, plan_id};
 pub use model::{
     ArtifactExpectations, CapabilityHints, DependencyKind, Edge, Estimate, ExecutionPlan,
     InputIdentity, KeptOriginalVideo, NodeStatus, PlanNode, PlanOperationKind, PlanProvenance,
-    PlanSummary, PlanningContext, PlanningRequest, PolicyIdentity, ResourceEstimates, SafetyHints,
-    SchedulingHints, TargetRef,
+    PlanSummary, PlanningContext, PlanningRequest, PolicyIdentity, ProvenNvenc, ResourceEstimates,
+    SafetyHints, SchedulingHints, TargetRef,
 };
 pub use planner::transcode_video::kept_video_settings;
 pub use planner::{

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::compile::compiled::{TrackFilter, is_canonical_language_code};
+use crate::compile::goal;
 use crate::compile::track_filter::parse_track_filter;
 use crate::syntax::ast::{ENCODER_OPTIONS, QUALITY_TARGET};
 use crate::text::{
@@ -17,6 +18,39 @@ fn inline_quality_in_range(value: Option<&str>, min: u8, max: u8) -> bool {
     value
         .and_then(|value| value.parse::<u8>().ok())
         .is_some_and(|value| value >= min && value <= max)
+}
+
+/// What a goal does not allow beside it, before it is written out as ordinary settings.
+fn check_goal(
+    goal: &ExprAst,
+    codec: &str,
+    by_key: &BTreeMap<&str, &ExprAst>,
+) -> Result<(), String> {
+    let (ExprAst::Identifier(name) | ExprAst::String(name)) = goal else {
+        return Err("goal must be archive, balanced or compact".to_owned());
+    };
+    voom_core::QualityGoal::parse(&name.value)?;
+    if codec != "hevc" {
+        return Err(format!(
+            "a goal works only with `transcode video to hevc`; for {codec} state a quality_target"
+        ));
+    }
+    if let Some(key) = ["crf", "cq", "qp", "bitrate_kbps"]
+        .into_iter()
+        .find(|key| by_key.contains_key(key))
+    {
+        return Err(format!("state either `{key}` or `goal`, not both"));
+    }
+    if !by_key.contains_key("encoder")
+        && let Some(key) = ["preset", "tune", "decode", ENCODER_OPTIONS]
+            .into_iter()
+            .find(|key| by_key.contains_key(key))
+    {
+        return Err(format!(
+            "`{key}` depends on the encoder; state `encoder` too"
+        ));
+    }
+    Ok(())
 }
 
 impl Validator<'_> {
@@ -439,6 +473,35 @@ impl Validator<'_> {
             .iter()
             .map(|setting| (setting.key.value.as_str(), &setting.value))
             .collect();
+        if let Some(goal) = by_key.get(goal::GOAL) {
+            if let Err(message) = check_goal(goal, codec, &by_key) {
+                self.error(DiagnosticCode::InvalidVideoProfileSetting, span, message);
+                return;
+            }
+            // The same settings must work with each encoder that may be chosen.
+            for encoder in [goal::SOFTWARE_ENCODER, goal::GPU_ENCODER] {
+                let before = self.diagnostics.len();
+                let expanded = goal::expand(settings, encoder);
+                self.validate_expanded_video_profile(span, codec, &expanded);
+                if self.diagnostics.len() > before || !goal::leaves_encoder_open(settings) {
+                    return;
+                }
+            }
+            return;
+        }
+        self.validate_expanded_video_profile(span, codec, settings);
+    }
+
+    fn validate_expanded_video_profile(
+        &mut self,
+        span: SourceSpan,
+        codec: &str,
+        settings: &[crate::SettingAst],
+    ) {
+        let by_key: BTreeMap<&str, &ExprAst> = settings
+            .iter()
+            .map(|setting| (setting.key.value.as_str(), &setting.value))
+            .collect();
 
         let Some(encoder) = self.inline_required_str(span, &by_key, "encoder") else {
             return;
@@ -489,6 +552,7 @@ impl Validator<'_> {
             "deinterlace",
             "max_size_percent",
             "on_conflict",
+            goal::GOAL,
             ENCODER_OPTIONS,
             QUALITY_TARGET,
         ];

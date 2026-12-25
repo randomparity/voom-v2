@@ -598,6 +598,39 @@ transcode video to hevc {
 
 See [ADR 0175](../adr/0175-size-limit-for-converted-files.md).
 
+#### Quality goals
+
+A goal is the shortest way to ask for a quality. It is the recommended start:
+
+```
+transcode video to hevc { goal: balanced }
+```
+
+| Goal | Average score | Worst scenes | Size limit | Use |
+|---|---|---|---|---|
+| `archive` | 96 | 92 | 90 % | closest to the original |
+| `balanced` | 94 | 88 | 80 % | for most libraries |
+| `compact` | 91 | 84 | 70 % | smaller files, small losses |
+
+- Scores are VMAF scores; "Quality target" explains them, the search and the check. A goal also
+  stands for `deinterlace: auto` and `on_conflict: keep_original`. It works for `hevc` only.
+  "Interlaced video" says which files must be scanned again first.
+- A setting beside the goal replaces that part, for example `goal: balanced  max_size_percent: 60`.
+  A `quality_target` beside it replaces both scores.
+- Without `encoder`, VOOM uses the GPU (`hevc_nvenc`, preset `p5`) for each file whose node has an
+  NVIDIA worker that has proven it for the file's bit depth and the score. Otherwise it uses
+  `libx265` with preset `medium`. The plan shows the choice and the reason. A node that has only a
+  GPU worker cannot take files the GPU does not support; they fail with a message.
+- A GPU worker that is offline still counts, and the files wait for it. To use the processor instead,
+  remove the GPU worker from the agent's configuration and restart the agent, or state
+  `encoder: libx265`.
+- `preset`, `tune`, `decode` and `encoder_options` need `encoder` beside the goal. Encoders other than
+  the two above need a `preset` too, if they have presets.
+- A file whose original was kept is not tried again for the same goal, also when a GPU was added or
+  removed since.
+
+See [ADR 0177](../adr/0177-goals-and-gpu-first.md).
+
 #### Quality target
 
 With `quality_target` you state the wanted quality, and VOOM finds the encoder setting for each file:
@@ -879,7 +912,8 @@ wrote are removed separately; see "Worker output in staging" below.
   phase of the policy changes the file, such as its audio, the next run tests the video once more. To convert
   these videos again, start a run with `--retest`; it applies to all files of the run. Together
   with `--resume-job-id` it does not repeat phases that the failed run finished. The settings
-  `max_size_percent` and `quality_target` can lead to this; see "Size limit" and "Quality target"
+  `max_size_percent`, `goal` and `quality_target` can lead to this; see "Size limit" and
+  "Quality target"
   ([ADR 0174](../adr/0174-a-video-step-can-keep-the-original.md)).
 - **`verify artifact` is a durable read-only phase.** A successful phase reports
   `outcome: "verified"` without advancing the file version. Both
