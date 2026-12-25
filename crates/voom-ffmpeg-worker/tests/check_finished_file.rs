@@ -159,7 +159,16 @@ async fn a_complete_conversion_passes() {
 async fn unusual_originals_pass_when_converted_completely() {
     let mp4 = ["-c", "copy", "-f", "mp4"];
     let copy = ["-map", "0", "-c", "copy"];
-    let sources: [(&str, Vec<&str>); 6] = [
+    let parts = ["-c", "copy", "-bsf:v", "av1_frame_split"];
+    let sources: [(&str, Vec<&str>); 8] = [
+        (
+            "packets that are parts of pictures",
+            [&["-i", "av1.mkv"][..], &parts].concat(),
+        ),
+        (
+            "pause in the audio",
+            [&["-i", "pause.mkv"][..], &mp4].concat(),
+        ),
         (
             "hidden start",
             [&["-ss", "3", "-i", "long.mp4"][..], &mp4].concat(),
@@ -219,6 +228,11 @@ async fn unusual_originals_pass_when_converted_completely() {
     for (name, source) in sources {
         let files = Files::new();
         files.long();
+        let av1 = ["-i", "long.mp4", "-c:v", "libsvtav1", "-preset", "12"];
+        files.ffmpeg(&av1, "av1.mkv");
+        let pause = ["-i", "long.mp4", "-c:v", "copy", "-c:a", "aac"];
+        let filter = ["-af", "aselect='not(between(t,4,7))'"];
+        files.ffmpeg(&[&pause[..], &filter].concat(), "pause.mkv");
         files.ffmpeg(&source, "original.mkv");
         let maps = ["-i", "original.mkv", "-map", "0:V", "-map", "0:a"];
         let codecs = ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "aac"];
@@ -266,6 +280,51 @@ async fn missing_audio_is_found() {
             "{kept}: {problems:?}"
         );
     }
+}
+
+/// The pictures that are left are at equal distances.
+#[tokio::test]
+async fn missing_pictures_are_found_wherever_they_are() {
+    for filter in ["select='mod(n,2)'", "fps=5", "fps=1"] {
+        let files = Files::new();
+        files.original();
+        let maps = ["-i", "original.mkv", "-map", "0:v", "-map", "0:a:0"];
+        let codecs = ["-c:v", "libx264", "-fps_mode", "vfr", "-vf", filter];
+        files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
+
+        let problems = files.check().await.unwrap().problems;
+
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.ends_with("video frames are missing")),
+            "{filter}: {problems:?}"
+        );
+    }
+}
+
+/// Reading its packets shows no error. That is why its pictures were not all converted.
+#[tokio::test]
+async fn an_original_with_damaged_pictures_is_found() {
+    let files = Files::new();
+    files.original();
+    let noise = ["-i", "original.mkv", "-map", "0:v", "-c", "copy"];
+    let noise = [&noise[..], &["-bsf:v", "noise=amount=300"]].concat();
+    files.ffmpeg(&noise, "damaged.mkv");
+    std::fs::rename(files.path("damaged.mkv"), files.path("original.mkv")).unwrap();
+    let codecs = ["-i", "original.mkv", "-c:v", "libx264", "-fps_mode", "vfr"];
+    let half = [&codecs[..], &["-vf", "select='mod(n,2)'"]].concat();
+    files.ffmpeg(&half, "finished.mkv");
+
+    let result = files.check().await.unwrap();
+
+    assert!(
+        result
+            .problems
+            .iter()
+            .any(|p| p.starts_with("the original is damaged")),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

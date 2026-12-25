@@ -23,37 +23,16 @@ fn minute() -> FileContent {
     }
 }
 
-/// The content with pictures at equal distances.
-fn read(content: &FileContent) -> ReadContent {
-    let videos = content
-        .streams
-        .iter()
-        .filter(|s| s.kind == StreamKind::Video);
-    let pictures = videos.map(|video| {
-        let frames = i64::try_from(video.frames).unwrap();
-        let step = (video.end_ms - video.start_ms)
-            .checked_div(frames)
-            .unwrap_or(0);
-        (0..frames)
-            .map(|frame| video.start_ms + frame * step)
-            .collect()
-    });
-    ReadContent {
-        content: content.clone(),
-        pictures: pictures.collect(),
-    }
-}
-
-fn compared(finished: &FileContent, original: &FileContent) -> Vec<String> {
-    finished_problems(&read(finished), &read(original))
-}
-
 fn listing(lines: &str) -> Vec<StreamContent> {
-    let mut listing = Listing::default();
+    listing_of(Reading::Packets, lines)
+}
+
+fn listing_of(reading: Reading, lines: &str) -> Vec<StreamContent> {
+    let mut listing = Listing::new(reading);
     for line in lines.lines() {
         listing.add(line);
     }
-    listing.finish().0
+    listing.finish()
 }
 
 #[test]
@@ -140,6 +119,10 @@ fn an_error_message_loses_its_memory_address() {
         without_address("[h264 @ 0x55d0c8f2] bad block"),
         "[h264] bad block"
     );
+    assert_eq!(
+        without_address("[vist#0:2/mpeg4 @ 0x55d0] [dec:mpeg4 @ 0xc8f2] bad block"),
+        "[vist#0:2/mpeg4] [dec:mpeg4] bad block"
+    );
     assert_eq!(without_address("bad block"), "bad block");
 }
 
@@ -202,7 +185,10 @@ fn an_error_while_reading_the_original_is_a_problem() {
 
 #[test]
 fn an_equal_finished_file_has_no_problems() {
-    assert_eq!(compared(&minute(), &minute()), Vec::<String>::new());
+    assert_eq!(
+        finished_problems(&minute(), &minute()),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -213,7 +199,10 @@ fn a_different_start_time_is_not_a_problem() {
         stream.end_ms += 3_000;
     }
 
-    assert_eq!(compared(&minute(), &original), Vec::<String>::new());
+    assert_eq!(
+        finished_problems(&minute(), &original),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -223,7 +212,7 @@ fn a_decoding_error_in_the_finished_file_is_a_problem() {
     finished.first_error = Some("bad block".to_owned());
 
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         ["decoding the finished file gave errors (1), the first is: bad block"]
     );
 }
@@ -235,7 +224,7 @@ fn a_shorter_finished_file_is_a_problem_of_each_stream() {
     finished.streams[1] = stream(StreamKind::Audio, 1875, 0, 40_020);
 
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         [
             "the video ends at 40.000 s, in the original at 60.000 s",
             "500 of the original's 1500 video frames are missing",
@@ -249,11 +238,14 @@ fn a_shorter_finished_file_is_a_problem_of_each_stream() {
 fn frames_missing_in_the_middle_are_a_problem() {
     let mut finished = minute();
     finished.streams[0].frames = 1488;
-    assert_eq!(compared(&finished, &minute()), Vec::<String>::new());
+    assert_eq!(
+        finished_problems(&finished, &minute()),
+        Vec::<String>::new()
+    );
 
     finished.streams[0].frames = 1487;
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         ["13 of the original's 1500 video frames are missing"]
     );
 }
@@ -263,14 +255,14 @@ fn a_missing_stream_is_a_problem() {
     let mut finished = minute();
     finished.streams.pop();
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         ["the finished file has no audio, the original has"]
     );
 
     finished = minute();
     finished.streams.remove(0);
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         ["the finished file has 0 video streams, the original 1"]
     );
 }
@@ -284,11 +276,14 @@ fn each_audio_track_must_end_like_one_of_the_original() {
         .push(stream(StreamKind::Audio, 1000, 0, 30_000));
     let mut finished = minute();
     finished.streams[1].end_ms = 30_100;
-    assert_eq!(compared(&finished, &original), Vec::<String>::new());
+    assert_eq!(
+        finished_problems(&finished, &original),
+        Vec::<String>::new()
+    );
 
     finished.streams[1].end_ms = 45_000;
     assert_eq!(
-        compared(&finished, &original),
+        finished_problems(&finished, &original),
         [
             "audio track 1 has sound from 0.000 s to 45.000 s, those of the original from 0.000 s \
              to 60.020 s, from 0.000 s to 30.000 s"
@@ -301,15 +296,18 @@ fn audio_missing_at_the_start_or_in_the_middle_is_a_problem() {
     let mut finished = minute();
     finished.streams[1].start_ms = 500;
     finished.streams[1].pauses_ms = 500;
-    assert_eq!(compared(&finished, &minute()), Vec::<String>::new());
+    assert_eq!(
+        finished_problems(&finished, &minute()),
+        Vec::<String>::new()
+    );
 
     finished.streams[1].start_ms = 501;
-    assert_eq!(compared(&finished, &minute()).len(), 1);
+    assert_eq!(finished_problems(&finished, &minute()).len(), 1);
 
     finished.streams[1].start_ms = 0;
     finished.streams[1].pauses_ms = 501;
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         [
             "audio track 1 has sound from 0.000 s to 60.020 s with pauses of 0.501 s, those of \
              the original from 0.000 s to 60.020 s"
@@ -318,7 +316,10 @@ fn audio_missing_at_the_start_or_in_the_middle_is_a_problem() {
 
     let mut original = minute();
     original.streams[1].pauses_ms = 1;
-    assert_eq!(compared(&finished, &original), Vec::<String>::new());
+    assert_eq!(
+        finished_problems(&finished, &original),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -327,20 +328,28 @@ fn a_video_that_ends_later_is_a_problem() {
     finished.streams[0].end_ms = 60_501;
 
     assert_eq!(
-        compared(&finished, &minute()),
+        finished_problems(&finished, &minute()),
         ["the video ends at 60.501 s, in the original at 60.000 s"]
     );
 }
 
-/// Each packet of the original is one of the two fields of a picture.
 #[test]
-fn half_pictures_in_the_original_are_not_missing() {
-    let mut original = minute();
-    original.streams[0].frames = 3000;
-    assert_eq!(compared(&minute(), &original), Vec::<String>::new());
+fn of_two_decoded_pictures_for_the_same_time_one_counts() {
+    let lines = "#tb 0: 1/1000\n#media_type 0: video\n\
+         0, 0, 0, 40, 100, 0x12345678\n0, 0, 0, 40, 100, 0x12345678\n\
+         0, 40, 40, 40, 100, 0x12345678\n";
 
-    let mut finished = read(&minute());
-    finished.pictures[0].drain(700..720);
-    finished.content.streams[0].frames = 1480;
-    assert_eq!(finished_problems(&finished, &read(&original)).len(), 1);
+    assert_eq!(listing_of(Reading::Decode, lines)[0].frames, 2);
+    assert_eq!(listing_of(Reading::Packets, lines)[0].frames, 3);
+}
+
+#[test]
+fn a_pause_that_is_stored_as_a_longer_packet_is_measured() {
+    let lines = "#tb 0: 1/1000\n#media_type 0: audio\n\
+         0, 0, 0, 100, 100, 0x12345678\n0, 100, 100, 1100, 100, 0x12345678\n\
+         0, 1200, 1200, 100, 100, 0x12345678\n0, 1300, 1300, 150, 100, 0x12345678\n";
+
+    assert_eq!(listing_of(Reading::Packets, lines)[0].pauses_ms, 1000);
+    // Decoded sound lasts as long as it says.
+    assert_eq!(listing_of(Reading::Decode, lines)[0].pauses_ms, 0);
 }

@@ -155,7 +155,9 @@ impl ControlPlane {
         let versions = history.versions_in_tx(tx, &seeds, true).await?;
         let named = versions
             .iter()
-            .find(|version| seeds.contains(&version.id) && live_path(version) == Some(path))
+            .find(|version| {
+                seeds.contains(&version.id) && live_paths(version).any(|live| live == path)
+            })
             .ok_or_else(|| VoomError::NotFound(format!("the file at {path} is no longer there")))?;
         // Extracted audio is made from a file too, but is not a new version of it.
         let named = self.file_version_in_tx(tx, named.id).await?;
@@ -163,7 +165,7 @@ impl ControlPlane {
         for record in &versions {
             let version = self.file_version_in_tx(tx, record.id).await?;
             if version.file_asset_id == named.file_asset_id
-                && let Some(path) = live_path(record)
+                && let Some(path) = live_paths(record).next()
             {
                 family.push((version, path.to_owned()));
             }
@@ -254,10 +256,12 @@ pub(super) fn stored_check(result: &Value) -> Result<CheckFinishedFileResult, Vo
         .map_err(|error| VoomError::database_context("result of a check", error))
 }
 
-fn live_path(version: &VersionRecord) -> Option<&str> {
-    let mut paths = version.paths.iter();
-    let live = paths.find(|path| path.retired_at.is_none())?;
-    Some(&live.path)
+fn live_paths(version: &VersionRecord) -> impl Iterator<Item = &str> {
+    let live = version
+        .paths
+        .iter()
+        .filter(|path| path.retired_at.is_none());
+    live.map(|path| path.path.as_str())
 }
 
 fn ticket_kind() -> Result<TicketOperation, VoomError> {

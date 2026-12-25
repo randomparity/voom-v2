@@ -113,6 +113,23 @@ async fn of_several_finished_files_the_named_or_the_newest_is_checked() {
     }
 }
 
+/// Hard links of one file are two locations of one version, and no media operation reads such a
+/// file. The refusal says so for each name.
+#[tokio::test]
+async fn an_original_with_two_names_is_refused_for_each_of_them() {
+    let (cp, _tmp) = cp().await;
+    converted_file(&cp).await;
+    checking_worker(&cp).await;
+    let link = "UPDATE file_locations SET file_version_id = 1 WHERE id = 3";
+    run(&cp, link).await;
+
+    for path in ["/synthetic-1.mkv", "/synthetic-3.mkv"] {
+        let error = cp.request_original_check(path, None).await.unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::ConfigInvalid, "{error}");
+        assert!(error.to_string().contains("multiple live"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn a_file_without_its_partner_is_refused() {
     let (cp, _tmp) = cp().await;

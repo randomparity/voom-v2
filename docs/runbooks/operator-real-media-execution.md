@@ -1109,8 +1109,8 @@ ends at once, and `voom file explain` shows the result later.
 
 The FFmpeg worker of the node that owns the files needs `check_finished_file` in its `operations`.
 Add it, start the agent again and repeat the command if it says that no worker can compare files.
-The check does not judge picture quality and cannot find all damage. For example, a cut `.ts` file
-looks complete ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
+The check does not judge picture quality and cannot find all damage. For example, a cut `.ts`,
+`.mpg`, `.vob` or `.ogv` file looks complete ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
 
 ### Before you share output
 
