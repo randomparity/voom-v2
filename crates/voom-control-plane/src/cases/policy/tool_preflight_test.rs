@@ -27,6 +27,7 @@ use crate::cases::cp;
 use crate::cases::execution::remote_execution::{
     RemoteActivateInput, RemoteWorkerDeclaration, RemoteWorkerReadinessInput,
 };
+use crate::cases::policy::policy_inputs::PolicyInputFromScanInput;
 use crate::cases::workers::nodes::RegisterNodeInput;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
@@ -440,6 +441,59 @@ async fn each_file_gets_the_jobs_that_its_own_node_has_proven() {
         .await
         .unwrap();
     assert!(stated.is_empty(), "the policy names its encoder");
+}
+
+/// The plan that a user sees before a run names the encoder that the run will use.
+#[tokio::test]
+async fn every_plan_before_a_run_names_the_encoder_of_the_run() {
+    let (cp, _tmp) = cp().await;
+    let file_version_id =
+        activate_accelerated_owner_with_file(&cp, "gpu", nvenc_descriptor(&["yuv420p"])).await;
+    let payload = json!({
+        "container": {"format_name": "matroska,webm"},
+        "streams": [{
+            "id": "video-0", "index": 0, "kind": "video", "codec_name": "h264", "width": 1920,
+            "height": 1080, "pixel_format": "yuv420p", "interlaced": false
+        }]
+    });
+    let snapshot = cp
+        .record_media_snapshot(file_version_id, None, payload, T0)
+        .await
+        .unwrap();
+    let source = "policy \"goal\" { phase video { transcode video to hevc { goal: balanced } } }";
+    let policy = cp.create_policy_document("goal", source).await.unwrap();
+    let input = cp
+        .create_policy_input_set_from_scan(PolicyInputFromScanInput {
+            slug: "goal".to_owned(),
+            file_version_id,
+            media_snapshot_id: snapshot.id,
+            container: "mkv".to_owned(),
+            video_codec: "h264".to_owned(),
+        })
+        .await
+        .unwrap();
+    let (version, input) = (policy.version.id, input.input_set_id);
+
+    sqlx::query(
+        "UPDATE worker_capabilities SET extra = json_set(extra, '$.quality_metrics', json(?))",
+    )
+    .bind("[\"vmaf\"]")
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    let plan = cp
+        .plan_accepted_policy_version_with_input_set(version, input)
+        .await
+        .unwrap();
+    let report = cp.generate_compliance_report(version, input).await.unwrap();
+    let (first, _) = cp
+        .prepare_phase_barrier_run_inputs(version, input, false)
+        .await
+        .unwrap();
+    for (name, plan) in [("plan", plan), ("report", report.plan), ("run", first)] {
+        let profile = &plan.nodes[0].operation_payload["resolved_profile"];
+        assert_eq!(profile["encoder"], "hevc_nvenc", "{name}");
+    }
 }
 
 /// The retired run-local providers keep perfect eligibility rows, yet they own

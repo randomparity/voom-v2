@@ -1247,6 +1247,16 @@ fn settings_that_do_not_fit_a_goal_are_rejected() {
             "goal: balanced encoder_options { \"sao\": \"0\" }",
             "state `encoder` too",
         ),
+        (
+            "hevc",
+            "goal: balanced maxrate_kbps: 8000",
+            "state `encoder` too",
+        ),
+        (
+            "hevc",
+            "goal: balanced bufsize_kbps: 8000",
+            "state `encoder` too",
+        ),
         ("hevc", "goal: balanced b_frames: 6", "hevc_nvenc"),
         (
             "hevc",

@@ -618,13 +618,15 @@ transcode video to hevc { goal: balanced }
 - A setting beside the goal replaces that part, for example `goal: balanced  max_size_percent: 60`.
   A `quality_target` beside it replaces both scores.
 - Without `encoder`, VOOM uses the GPU (`hevc_nvenc`, preset `p5`) for each file whose node has an
-  NVIDIA worker that has proven it for the file's bit depth and the score. Otherwise it uses
-  `libx265` with preset `medium`. The plan shows the choice and the reason. A node that has only a
-  GPU worker cannot take files the GPU does not support; they fail with a message.
+  NVIDIA worker that has proven it for the file's bit depth and the score. Otherwise, and for
+  pictures smaller than 130x34 or larger than 8192x8192, it uses `libx265` with preset `medium`. The
+  plan shows the choice and the reason. A node that has only a GPU worker cannot take files the GPU
+  does not support; they fail with a message.
 - A GPU worker that is offline still counts, and the files wait for it. To use the processor instead,
-  remove the GPU worker from the agent's configuration and restart the agent, or state
-  `encoder: libx265`.
-- `preset`, `tune`, `decode` and `encoder_options` need `encoder` beside the goal. Encoders other than
+  cancel the job, remove the GPU worker from the agent's configuration, restart the agent and start
+  the run again. Files that a running job already planned for the GPU keep waiting for it.
+- `preset`, `tune`, `decode`, `maxrate_kbps`, `bufsize_kbps` and `encoder_options` need `encoder`
+  beside the goal. With `decode: vaapi`, state `deinterlace: off` too. Encoders other than
   the two above need a `preset` too, if they have presets.
 - A file whose original was kept is not tried again for the same goal, also when a GPU was added or
   removed since.

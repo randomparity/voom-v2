@@ -5182,6 +5182,51 @@ fn a_goal_uses_the_gpu_that_has_proven_the_job() {
 }
 
 #[test]
+fn a_goal_uses_the_gpu_only_for_picture_sizes_it_can_encode() {
+    let id = voom_core::FileVersionId(7);
+    for (size, cap, encoder) in [
+        ((130, 34), None, "hevc_nvenc"),
+        ((128, 96), None, "libx265"),
+        ((160, 32), None, "libx265"),
+        ((8192, 4320), None, "hevc_nvenc"),
+        ((8194, 4320), None, "libx265"),
+        ((4320, 8194), None, "libx265"),
+        ((8320, 4320), Some((3840, 2160)), "hevc_nvenc"),
+        ((3840, 100), Some((1920, 1080)), "hevc_nvenc"),
+        ((3840, 60), Some((1920, 1080)), "libx265"),
+        ((140, 1080), Some((1920, 540)), "libx265"),
+    ] {
+        let mut source = h264_source("yuv420p", Some("none"));
+        source.target = TargetRef::FileVersion { id };
+        (source.width, source.height) = (Some(size.0), Some(size.1));
+        let mut request = request_with_goal(source, "");
+        request.context.nvenc = vec![crate::ProvenNvenc {
+            file_version_id: id,
+            metric: voom_core::QualityMetric::Vmaf,
+            ten_bit: false,
+        }];
+        let CompiledOperation::TranscodeVideo(step) = &mut request.policy.phases[0].operations[0]
+        else {
+            unreachable!("the policy has a video step")
+        };
+        let resolved = step.resolved_profile.as_mut().unwrap();
+        (resolved.max_width, resolved.max_height) = cap.unzip();
+        let plan = generate_plan(request).unwrap();
+
+        let node = &plan.nodes[0];
+        assert_eq!(
+            node.operation_payload["resolved_profile"]["encoder"], encoder,
+            "{size:?} {cap:?}"
+        );
+        assert_eq!(
+            node.status_reason.contains("picture size"),
+            encoder == "libx265",
+            "{size:?} {cap:?}"
+        );
+    }
+}
+
+#[test]
 fn a_stated_encoder_is_kept_whatever_the_node_has_proven() {
     let mut source = h264_source("yuv420p", Some("none"));
     source.target = TargetRef::FileVersion {

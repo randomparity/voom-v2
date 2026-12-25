@@ -42,9 +42,16 @@ fn check_goal(
         return Err(format!("state either `{key}` or `goal`, not both"));
     }
     if !by_key.contains_key("encoder")
-        && let Some(key) = ["preset", "tune", "decode", ENCODER_OPTIONS]
-            .into_iter()
-            .find(|key| by_key.contains_key(key))
+        && let Some(key) = [
+            "preset",
+            "tune",
+            "decode",
+            "maxrate_kbps",
+            "bufsize_kbps",
+            ENCODER_OPTIONS,
+        ]
+        .into_iter()
+        .find(|key| by_key.contains_key(key))
     {
         return Err(format!(
             "`{key}` depends on the encoder; state `encoder` too"

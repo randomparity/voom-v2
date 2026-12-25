@@ -2,6 +2,8 @@ pub mod profile;
 
 pub use profile::{cpu_cost, inline_profile_id};
 
+use std::fmt::Write as _;
+
 use serde_json::json;
 use voom_core::video_pixel_format_depth;
 use voom_policy::MediaSnapshotInput;
@@ -58,13 +60,18 @@ pub(super) fn plan(
         TranscodeVideoShape::NeedsTranscode(output_profile) => {
             let mut reason = format!("video will be transcoded to {target_codec} in {container}");
             let output_profile = if gpu_first {
-                let on_gpu = nvenc_profile(snapshot, resolved, container, &context.nvenc);
-                reason.push_str(if on_gpu.is_some() {
-                    " with hevc_nvenc, which a GPU of this file's node has proven"
-                } else {
-                    " with libx265, because no GPU of this file's node has proven hevc_nvenc for it"
-                });
-                on_gpu.unwrap_or(*output_profile)
+                match nvenc_profile(snapshot, resolved, container, &context.nvenc) {
+                    Ok(on_gpu) => {
+                        reason.push_str(
+                            " with hevc_nvenc, which a GPU of this file's node has proven",
+                        );
+                        on_gpu
+                    }
+                    Err(why) => {
+                        let _ = write!(reason, " with libx265, because {why}");
+                        *output_profile
+                    }
+                }
             } else {
                 *output_profile
             };
@@ -128,20 +135,26 @@ pub fn kept_video_settings(
 }
 
 /// The profile for this file with `hevc_nvenc` in place of the encoder that the policy names, or
-/// `None` when no GPU of the file's node has proven it for the bit depth and the score.
+/// the reason why no GPU of the file's node can take it.
 fn nvenc_profile(
     snapshot: &MediaSnapshotInput,
     resolved: &voom_core::TranscodeVideoProfile,
     container: &str,
     proven: &[ProvenNvenc],
-) -> Option<voom_core::TranscodeVideoProfile> {
+) -> Result<voom_core::TranscodeVideoProfile, &'static str> {
+    const CANNOT_ENCODE: &str = "hevc_nvenc cannot encode this format";
     let mut wanted = resolved.clone();
     "hevc_nvenc".clone_into(&mut wanted.encoder);
     wanted.preset = Some("p5".to_owned());
-    let codec = snapshot.video_codec.as_deref()?;
-    let profile = transcode_profile(snapshot, &wanted, codec, container).ok()?;
-    let metric = profile.quality_target?.metric;
-    let ten_bit = video_pixel_format_depth(profile.pixel_format.as_deref()?) == Some(10);
+    let codec = snapshot.video_codec.as_deref().ok_or(CANNOT_ENCODE)?;
+    let profile =
+        transcode_profile(snapshot, &wanted, codec, container).map_err(|_| CANNOT_ENCODE)?;
+    if !nvenc_takes_size(snapshot, &profile) {
+        return Err("hevc_nvenc cannot encode this picture size");
+    }
+    let metric = profile.quality_target.map(|target| target.metric);
+    let pixel_format = profile.pixel_format.as_deref().ok_or(CANNOT_ENCODE)?;
+    let ten_bit = video_pixel_format_depth(pixel_format) == Some(10);
     proven
         .iter()
         .any(|gpu| {
@@ -149,10 +162,37 @@ fn nvenc_profile(
                 == TargetRef::FileVersion {
                     id: gpu.file_version_id,
                 }
-                && gpu.metric == metric
+                && Some(gpu.metric) == metric
                 && gpu.ten_bit == ten_bit
         })
         .then_some(profile)
+        .ok_or("no GPU of this file's node has proven hevc_nvenc for it")
+}
+
+/// Measured with an RTX A6000 and a Quadro RTX 4000: HEVC from 130x34 to 8192x8192.
+fn nvenc_takes_size(
+    snapshot: &MediaSnapshotInput,
+    profile: &voom_core::TranscodeVideoProfile,
+) -> bool {
+    let (Some(width), Some(height)) = (
+        snapshot.width.map(u64::from),
+        snapshot.height.map(u64::from),
+    ) else {
+        return false;
+    };
+    let cap_width = profile.max_width.map_or(width, u64::from).min(width);
+    let cap_height = profile.max_height.map_or(height, u64::from).min(height);
+    // The worker keeps the aspect ratio, so the side that must shrink more decides.
+    let (width, height) = if cap_width * height <= cap_height * width {
+        let scaled = (cap_width * height).checked_div(width).unwrap_or(0);
+        (cap_width, scaled)
+    } else {
+        (
+            (cap_height * width).checked_div(height).unwrap_or(0),
+            cap_height,
+        )
+    };
+    (130..=8192).contains(&width) && (34..=8192).contains(&height)
 }
 
 fn kept_before(
