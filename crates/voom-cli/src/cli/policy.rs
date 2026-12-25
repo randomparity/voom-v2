@@ -91,7 +91,7 @@ pub struct SafetyPolicyFields {
     /// e.g. `remux`, `transcode_video`.
     #[arg(long = "auto-execute-operation")]
     pub auto_execute_operations: Vec<String>,
-    /// Block every run: VOOM makes no backups yet.
+    /// Block every run that uses this policy, because VOOM makes no backups.
     #[arg(long)]
     pub backup_required: bool,
     #[arg(long)]

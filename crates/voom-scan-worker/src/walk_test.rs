@@ -59,7 +59,7 @@ fn discovery_order_is_deterministic_across_runs() {
 }
 
 #[test]
-fn only_the_holding_folder_at_the_top_is_left_out() {
+fn holding_folders_are_left_out_and_other_hidden_folders_are_not() {
     let Ok(dir) = TempDir::new() else {
         return;
     };
@@ -68,7 +68,9 @@ fn only_the_holding_folder_at_the_top_is_left_out() {
         ".voom-held/shows/film.srt",
         ".hidden/a.mkv",
         "film.mkv",
-        "shows/.voom-held/b.mkv",
+        "inner-root/.voom-held/b.mkv",
+        "other/.Voom-Held/c.mkv",
+        "other/.voom-held.mkv",
     ] {
         write_file(dir.path(), file, b"x");
     }
@@ -79,7 +81,7 @@ fn only_the_holding_folder_at_the_top_is_left_out() {
 
     assert_eq!(
         primary_locators(&outcome),
-        [".hidden/a.mkv", "film.mkv", "shows/.voom-held/b.mkv"]
+        [".hidden/a.mkv", "film.mkv", "other/.voom-held.mkv"]
     );
     assert_eq!(outcome.skipped_count, 0);
     assert!(

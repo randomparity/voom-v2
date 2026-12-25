@@ -433,8 +433,8 @@ Requests a durable scan run and polls it to a terminal state (`--no-wait`
 exits after the request). The bytes are read by the storage-owner node's
 agent, so that node's config must declare `scan_library`, `hash_file`, and
 `probe_file` workers (see `operator-node-agent.md`). Non-media files
-(unsupported extensions) are excluded at discovery. The folder `.voom-held` at the
-top of a storage root is reserved for VOOM and is not scanned.
+(unsupported extensions) are excluded at discovery. Folders with the
+name `.voom-held` are reserved for VOOM and are not scanned.
 
 Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
