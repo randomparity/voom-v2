@@ -254,7 +254,14 @@ pub(super) fn plan_synthesize(
     // Synthesis rides the transcode_audio operation kind and worker capability
     // (ADR 0026); the plan payload's `type` carries the add-track distinction.
     let operation_kind = PlanOperationKind::TranscodeAudio;
-    let companions = synthesize_audio_companions(snapshot, filter, operation_id).ok();
+    let companions = synthesize_audio_companions(
+        snapshot,
+        target_codec,
+        target_channels,
+        filter,
+        operation_id,
+    )
+    .ok();
     let payload = AudioOperationPayload {
         compatibility: None,
         operation_type: AudioOperationType::SynthesizeAudio,
@@ -271,12 +278,13 @@ pub(super) fn plan_synthesize(
     let observed_state = audio_observed_state(snapshot, filter);
     let (status, status_reason, capability, diagnostic) = match synthesize_audio_shape(
         snapshot,
+        target_codec,
         target_channels,
         filter,
     ) {
         AudioPlanShape::NoOp => (
             NodeStatus::NoOp,
-            "no audio stream matches the synthesize source selector".to_owned(),
+            synthesis_no_op_reason(snapshot, target_codec, target_channels, filter),
             None,
             None,
         ),
@@ -304,6 +312,21 @@ pub(super) fn plan_synthesize(
     );
     let plan = with_optional_diagnostic(plan, diagnostic, phase_name, snapshot, operation_kind);
     with_untagged_language_warning(plan, phase_name, snapshot, filter, operation_kind)
+}
+
+fn synthesis_no_op_reason(
+    snapshot: &MediaSnapshotInput,
+    target_codec: &str,
+    target_channels: u64,
+    filter: Option<&TrackFilter>,
+) -> String {
+    if selected_audio_streams(snapshot, filter).is_ok_and(|selected| selected.is_empty()) {
+        "no audio stream matches the synthesize source selector".to_owned()
+    } else {
+        format!(
+            "every selected audio track already has a {target_channels}-channel {target_codec} track"
+        )
+    }
 }
 
 /// Attach a per-file `Warning` when a language filter is evaluated against a file

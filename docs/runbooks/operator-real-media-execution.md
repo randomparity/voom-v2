@@ -796,7 +796,12 @@ policy "EAC3 companion" {
 ```
 
 This adds a non-default six-channel EAC3 companion and retains the original multichannel
-track. It does not make a later unconditional EAC3 transcode of that original valid; keep
+track. A later run does not add it again while the file has a track with this codec, this channel
+count and the language and commentary role of the source (ADR
+[0178](../adr/0178-added-audio-tracks-are-not-repeated.md)). If another step converts the added track,
+add it in the codec of that step. Otherwise each run converts it and adds another.
+
+The added track does not make a later unconditional EAC3 transcode of that original valid; keep
 selection and final-policy requirements explicit. ADR [0130](../adr/0130-eac3-preserved-audio-contract.md)
 records the preservation rule.
 
@@ -913,6 +918,11 @@ wrote are removed separately; see "Worker output in staging" below.
   Files that the policy blocked do not make a run fail.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
+- **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time
+  and moves almost no data for that long, the step fails with "froze" and is tried again (ADR
+  [0179](../adr/0179-a-frozen-tool-is-stopped.md)). This
+  works on Linux only, and not when FFmpeg runs in a container behind a wrapper, while a tool waits
+  for storage, or for the ffprobe run that compares copied audio.
 - **A video step can end with the original kept.** That is not a failure: the phase is recorded as
   `skipped`, and later phases go on with the original. `voom file explain` shows the reason and the
   numbers. Later runs skip the step while the file and the video settings are the same. When a later

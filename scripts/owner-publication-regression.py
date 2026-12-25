@@ -243,7 +243,7 @@ def main():
             if args.mode == "chain":
                 assert any(stream.get("codec_name") == "hevc" for stream in streams)
                 assert any(stream.get("codec_name") == "eac3" and stream.get("channels") == 6 for stream in streams)
-                assert any(stream.get("codec_name") == "aac" and stream.get("channels") == 2 for stream in streams)
+                assert any(stream.get("codec_name") == "eac3" and stream.get("channels") == 2 for stream in streams)
             else:
                 assert len(streams) == 1 and streams[0].get("codec_name") == "opus"
         (run / "physical-output.json").write_text(json.dumps(physical, indent=2))

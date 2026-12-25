@@ -21,10 +21,12 @@ async fn media_spawn_stamps_actual_caller_identity() {
     command.args(["-c", "test \"$VOOM_MEDIA_CALLER_PID\" = \"$PPID\""]);
     command.env("VOOM_MEDIA_CALLER_PID", "wrong inherited identity");
     assert!(
-        output_retrying_etxtbsy(&mut command)
+        spawn_retrying_etxtbsy(&mut command)
             .await
             .unwrap()
-            .status
+            .wait()
+            .await
+            .unwrap()
             .success()
     );
 }
@@ -140,4 +142,96 @@ async fn failed_and_timed_out_commands_are_recorded() {
         );
         assert_eq!(end.log_tail, log);
     }
+}
+
+/// Runs the installed `FFmpeg` and calls it frozen after half a second.
+async fn run_with_short_freeze(args: &[&str]) -> (Result<(), String>, Option<String>) {
+    let (recorder, mut reports) = ToolRunRecorder::channel();
+    let mut config = FfmpegConfig::new(
+        "ffmpeg".into(),
+        "ffprobe".into(),
+        "8.1".to_owned(),
+        Duration::from_mins(1),
+    );
+    config.tool_runs = recorder;
+    config.frozen_after = Duration::from_millis(500);
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-v", "error"])
+        .args(args)
+        .args(["-f", "null", "-"])
+        .kill_on_drop(true);
+    let result = run_ffmpeg_command(&config, command, ToolRunPurpose::Encode).await;
+    reports.try_next();
+    let Some(ToolRunReport::Ended(end)) = reports.try_next() else {
+        unreachable!("a run reports its end")
+    };
+    (
+        result.map(|_| ()).map_err(|err| err.to_string()),
+        end.failure,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn pipe_in(dir: &std::path::Path) -> std::path::PathBuf {
+    let pipe = dir.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    pipe
+}
+
+/// It needs hardly any processor time, but it moves data.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_copy_from_slow_storage_is_not_stopped() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = pipe_in(dir.path());
+    let target = pipe.clone();
+    let storage = std::thread::spawn(move || {
+        let mut file = std::fs::File::create(target).unwrap();
+        for _ in 0..30 {
+            file.write_all(&[128; 5000])?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::io::Result::Ok(())
+    });
+
+    let source = pipe.to_str().unwrap();
+    let (result, recorded) = run_with_short_freeze(&["-f", "u8", "-i", source, "-c", "copy"]).await;
+
+    assert_eq!((result, recorded), (Ok(()), None));
+    storage.join().unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_frozen_ffmpeg_is_stopped_and_the_cause_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nobody writes to this pipe, so FFmpeg waits for ever.
+    let pipe = pipe_in(dir.path());
+
+    let (result, recorded) =
+        run_with_short_freeze(&["-f", "u8", "-i", pipe.to_str().unwrap()]).await;
+
+    let cause = "ffmpeg froze: it did almost nothing for 0 minutes";
+    assert!(result.unwrap_err().contains(cause));
+    assert_eq!(recorded.as_deref(), Some(cause));
+}
+
+#[tokio::test]
+async fn an_ffmpeg_that_works_longer_than_the_freeze_limit_is_not_stopped() {
+    let started = std::time::Instant::now();
+    let (result, recorded) = run_with_short_freeze(&[
+        "-re",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1920x1080:rate=30:duration=1.5",
+    ])
+    .await;
+
+    assert_eq!((result, recorded), (Ok(()), None));
+    assert!(started.elapsed() > Duration::from_secs(1));
 }
