@@ -19,6 +19,11 @@ use crate::discover::{best_sidecar_candidate, classify_sidecar, matches_media_ex
 /// as skipped. Bounds recursion on adversarially deep trees.
 const MAX_WALK_DEPTH: usize = 64;
 
+/// Folder at the top of a storage root for originals that were replaced
+/// (ADR 0181). Its files are not library files. It is left out at every depth,
+/// because one storage root can lie inside another.
+const HOLDING_FOLDER: &str = ".voom-held";
+
 /// Outcome of one completed root walk.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WalkOutcome {
@@ -171,6 +176,9 @@ impl Walker<'_> {
             return;
         }
         if file_type.is_dir() {
+            if name.eq_ignore_ascii_case(HOLDING_FOLDER) {
+                return;
+            }
             let child_relative = relative_dir.join(name);
             self.walk_directory(&entry.path(), &child_relative, depth + 1);
             return;

@@ -433,7 +433,8 @@ Requests a durable scan run and polls it to a terminal state (`--no-wait`
 exits after the request). The bytes are read by the storage-owner node's
 agent, so that node's config must declare `scan_library`, `hash_file`, and
 `probe_file` workers (see `operator-node-agent.md`). Non-media files
-(unsupported extensions) are excluded at discovery.
+(unsupported extensions) are excluded at discovery. Folders with the
+name `.voom-held` are reserved for VOOM and are not scanned.
 
 Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
@@ -910,7 +911,7 @@ wrote are removed separately; see "Worker output in staging" below.
   failed). Read partial state with `voom compliance report --job-id <job_id>`.
   To resume, stop the prior executor and run the original `compliance execute`
   command with `--resume-job-id <prior_job_id>`. Keep the same accepted policy
-  version, input set, file window, output directory, and safety/backup options.
+  version, input set, file window, output directory, and safety policy option.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
