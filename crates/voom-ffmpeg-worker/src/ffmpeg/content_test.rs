@@ -406,6 +406,42 @@ fn pauses_are_counted_from_the_first_picture() {
     assert_eq!(finished_problems(&finished, &original).len(), 1);
 }
 
+/// A conversion can make a pause a packet shorter, so that it does not count as one any more.
+#[test]
+fn short_pauses_may_be_gone_from_a_complete_track() {
+    let sound = minute().streams[1].clone();
+    let short = |length| {
+        (0..40)
+            .map(|n| (n * 1_000, n * 1_000 + length))
+            .collect::<Vec<_>>()
+    };
+    let mut original = minute();
+    let mut finished = minute();
+    original.streams.push(sound.clone());
+    original.streams[1] = with_pauses(sound.clone(), &short(51));
+    finished.streams[1] = with_pauses(sound.clone(), &short(51)[..20]);
+    assert_eq!(
+        finished_problems(&finished, &original),
+        Vec::<String>::new()
+    );
+
+    original.streams[1] = with_pauses(sound.clone(), &short(101));
+    finished.streams[1] = with_pauses(sound, &short(101)[..20]);
+    assert_eq!(finished_problems(&finished, &original).len(), 1);
+}
+
+/// Each edge may be off, but not all of them in the same direction.
+#[test]
+fn pauses_may_not_be_longer_in_total() {
+    let mut original = minute();
+    let mut finished = minute();
+    let sound = minute().streams[1].clone();
+    original.streams[1] = with_pauses(sound.clone(), &[(10_000, 12_000)]);
+    finished.streams[1] = with_pauses(sound, &[(9_600, 12_400)]);
+
+    assert_eq!(finished_problems(&finished, &original).len(), 1);
+}
+
 #[test]
 fn time_outside_other_pauses_is_counted_once() {
     // The two others are wider by 500 ms on each side, so they touch.

@@ -15,6 +15,10 @@ const TOLERANCE_MS: i64 = 500;
 /// Times are rounded to milliseconds, and some audio frames last longer than their packets say.
 const PAUSE_MS: i64 = 50;
 
+/// A pause of the original that is longer than this is still a pause after a conversion, which can
+/// make it a packet shorter.
+const LASTING_PAUSE_MS: i64 = 100;
+
 /// `FFmpeg` marks packets with this that an edit list hides.
 const HIDDEN_PACKET: u32 = 4;
 
@@ -435,7 +439,7 @@ fn audio_problems(
                 && new.start_ms <= old.start_ms + TOLERANCE_MS
                 && new.pauses_ms <= old.pauses_ms + TOLERANCE_MS
                 && outside(&new.pauses, &old.pauses) <= TOLERANCE_MS
-                && (origin_is_clear || outside(&old.pauses, &new.pauses) <= TOLERANCE_MS)
+                && (origin_is_clear || outside(&lasting(&old.pauses), &new.pauses) <= TOLERANCE_MS)
         });
         if !complete {
             let old: Vec<String> = old.iter().map(times).collect();
@@ -448,6 +452,11 @@ fn audio_problems(
         }
     }
     problems
+}
+
+fn lasting(pauses: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let long = |(start, end): &(i64, i64)| end - start > LASTING_PAUSE_MS;
+    pauses.iter().copied().filter(long).collect()
 }
 
 /// How many milliseconds of `pauses` lie outside `others`. An edge may be off by the tolerance.
