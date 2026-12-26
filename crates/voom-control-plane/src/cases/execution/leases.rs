@@ -193,6 +193,9 @@ impl ControlPlane {
             now,
         )
         .await?;
+        self.scan_session_repo()
+            .renew_for_lease_in_tx(tx, &lease, now)
+            .await?;
         Ok(lease)
     }
 

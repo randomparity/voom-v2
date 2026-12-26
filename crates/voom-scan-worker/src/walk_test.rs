@@ -17,7 +17,7 @@ fn write_file(root: &Path, relative: &str, contents: &[u8]) {
 }
 
 fn scan(dir: &Path, allowlist: &[String]) -> Option<WalkOutcome> {
-    let walked = scan_root(dir, allowlist);
+    let walked = scan_root(dir, allowlist, &AtomicU64::new(0));
     assert!(
         walked.is_ok(),
         "walk failed: {:?}",
@@ -382,13 +382,13 @@ fn missing_symlinked_and_non_directory_roots_are_root_level_failures() {
     };
     let missing = dir.path().join("does-not-exist");
     assert!(matches!(
-        scan_root(&missing, &[]),
+        scan_root(&missing, &[], &AtomicU64::new(0)),
         Err(RootUnavailable { .. })
     ));
 
     write_file(dir.path(), "plain.txt", b"x");
     assert!(matches!(
-        scan_root(&dir.path().join("plain.txt"), &[]),
+        scan_root(&dir.path().join("plain.txt"), &[], &AtomicU64::new(0)),
         Err(RootUnavailable { .. })
     ));
 
@@ -400,7 +400,7 @@ fn missing_symlinked_and_non_directory_roots_are_root_level_failures() {
         "seed symlinked root"
     );
     assert!(matches!(
-        scan_root(&dir.path().join("root-link"), &[]),
+        scan_root(&dir.path().join("root-link"), &[], &AtomicU64::new(0)),
         Err(RootUnavailable { .. })
     ));
 }
@@ -478,4 +478,19 @@ fn ass_sidecars_keep_longest_stem_grouping_and_orphan_skips() {
         outcome.skipped_count, 2,
         "orphan ASS and unsupported VTT stay visible as skips"
     );
+}
+
+#[test]
+fn the_progress_goes_up_with_every_entry() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    for name in ["a.mkv", "a.srt", "sub/c.mkv"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let progress = AtomicU64::new(0);
+
+    scan_root(dir.path(), &[], &progress).unwrap();
+
+    // Once when an entry is listed, once when it is done, and once when the sidecar is matched.
+    assert_eq!(progress.into_inner(), 9);
 }

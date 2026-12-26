@@ -4,6 +4,7 @@
 
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
@@ -26,6 +27,15 @@ pub enum FileObservationError {
 
 /// Stat, open, hash, and re-stat `path`, refusing symlinks and non-regular files.
 pub async fn observe_file_facts(path: &Path) -> Result<ObservedFileFacts, FileObservationError> {
+    observe_file_facts_counted(path, &AtomicU64::new(0)).await
+}
+
+/// [`observe_file_facts`] that adds the bytes it reads to `bytes_read` meanwhile, so that the
+/// caller sees a read that hangs.
+pub async fn observe_file_facts_counted(
+    path: &Path,
+    bytes_read: &AtomicU64,
+) -> Result<ObservedFileFacts, FileObservationError> {
     let (mut file, metadata) = open_regular_file(path).await?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0_u8; HASH_CHUNK_BYTES];
@@ -38,6 +48,7 @@ pub async fn observe_file_facts(path: &Path) -> Result<ObservedFileFacts, FileOb
             break;
         }
         hasher.update(&buffer[..read]);
+        bytes_read.fetch_add(read as u64, Ordering::Relaxed);
     }
     let final_metadata = file
         .metadata()

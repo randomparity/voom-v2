@@ -10,10 +10,11 @@ use tokio::sync::Notify;
 use voom_core::{
     ArtifactAccessMode, ErrorCode, LibraryId, NodeId, NodeIncarnationId, OperationKind,
     ProviderLocator, ProviderRelativeLocator, ScanSessionId, ScanSessionStatus, ScanTerminalReason,
-    StorageProviderKind, StorageRootId, clock_test_support::ManualClock,
+    StorageProviderKind, StorageRootId, WorkerId, WorkerReadiness, clock_test_support::ManualClock,
     rng_test_support::FrozenRng,
 };
 use voom_events::EventKind;
+use voom_store::repo::execution::leases::{Lease, NewLease};
 use voom_store::repo::execution::nodes::NodeKind;
 use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::library::libraries::{LibraryMediaKind, NewLibrary};
@@ -29,8 +30,11 @@ use super::{
     RemoteScanReconciliationInput, RemoteScanStartInput, RemoteScanStartOutcome,
     RemoteScanTerminalOutcome,
 };
-use crate::cases::execution::remote_execution::{RemoteActivateInput, RemoteWorkerDeclaration};
+use crate::cases::execution::remote_execution::{
+    RemoteActivateInput, RemoteWorkerDeclaration, RemoteWorkerReadinessInput,
+};
 use crate::cases::workers::nodes::RegisterNodeInput;
+use crate::scan::run::ScanRunOutcome;
 
 const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 const INCARNATION: &str = "0123456789abcdef0123456789abcdef";
@@ -2147,6 +2151,162 @@ fn replay_outcomes_reject_unknown_fields() {
     });
 }
 
+/// A scan run that its agent has started, with the lease of its ticket.
+async fn leased_scan(
+    fixture: &Fixture,
+    idle_seconds: u32,
+    ttl: Duration,
+) -> (ScanSessionId, Lease) {
+    let ScanRunOutcome::Requested(run) = fixture
+        .cp
+        .request_scan_run(fixture.root_id, idle_seconds)
+        .await
+        .unwrap()
+    else {
+        unreachable!("the root is available");
+    };
+    let worker = sqlx::query_scalar::<_, i64>("SELECT id FROM workers WHERE node_id IS NOT NULL")
+        .fetch_one(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+    let worker_id = WorkerId(worker.try_into().unwrap());
+    fixture
+        .cp
+        .remote_worker_readiness(RemoteWorkerReadinessInput {
+            node_id: fixture.node_id,
+            token: fixture.token.clone(),
+            incarnation_id: fixture.incarnation_id,
+            worker_id,
+            readiness: WorkerReadiness::Ready,
+            quality_metrics: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let lease = fixture
+        .cp
+        .acquire_lease(NewLease {
+            ticket_id: run.ticket_id,
+            worker_id,
+            ttl,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .start_scan_session(start_input(fixture, run.scan_session_id, "start-leased"))
+        .await
+        .unwrap();
+    (run.scan_session_id, lease)
+}
+
+#[tokio::test]
+async fn a_scan_stays_valid_while_its_lease_is_renewed() {
+    let fixture = fixture().await;
+    let ttl = Duration::seconds(30);
+    let (id, lease) = leased_scan(&fixture, 40, ttl).await;
+
+    // No file is finished for longer than the idle timeout.
+    for _ in 0..5 {
+        fixture.clock.advance(Duration::seconds(20));
+        let now = fixture.cp.clock().now();
+        fixture
+            .cp
+            .heartbeat_lease(lease.id, ttl, now)
+            .await
+            .unwrap();
+    }
+    // The idle timeout begins again with a renewal, also when it is longer than the lease.
+    fixture.clock.advance(Duration::seconds(35));
+    fixture
+        .cp
+        .accept_scan_observation_batch(batch_input(&fixture, id, 0, "after-renewal", 'a'))
+        .await
+        .unwrap();
+
+    // The agent is gone.
+    fixture.clock.advance(Duration::seconds(40));
+    let error = fixture
+        .cp
+        .accept_scan_observation_batch(batch_input(&fixture, id, 1, "too-late", 'b'))
+        .await
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::Conflict);
+    let session = fixture.cp.scan_session(id).await.unwrap();
+    assert_eq!(session.status, ScanSessionStatus::Stale);
+}
+
+#[tokio::test]
+async fn a_renewed_scan_lasts_as_long_as_its_lease() {
+    let fixture = fixture().await;
+    let ttl = Duration::seconds(30);
+    let (id, lease) = leased_scan(&fixture, 5, ttl).await;
+
+    fixture.cp.heartbeat_lease(lease.id, ttl, T0).await.unwrap();
+
+    let session = fixture.cp.scan_session(id).await.unwrap();
+    assert_eq!(session.progress_deadline_at, T0 + ttl);
+}
+
+#[tokio::test]
+async fn neither_the_start_nor_a_batch_ends_a_scan_before_its_lease() {
+    let fixture = fixture().await;
+    let ttl = Duration::hours(1);
+    let (id, lease) = leased_scan(&fixture, 600, ttl).await;
+    let deadline = async || {
+        let session = fixture.cp.scan_session(id).await.unwrap();
+        session.progress_deadline_at
+    };
+    assert_eq!(deadline().await, T0 + ttl);
+
+    fixture.clock.advance(Duration::minutes(30));
+    let now = fixture.cp.clock().now();
+    fixture
+        .cp
+        .heartbeat_lease(lease.id, ttl, now)
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .accept_scan_observation_batch(batch_input(&fixture, id, 0, "after-heartbeat", 'a'))
+        .await
+        .unwrap();
+
+    assert_eq!(deadline().await, now + ttl);
+}
+
+#[tokio::test]
+async fn a_renewed_lease_neither_shortens_nor_revives_a_scan() {
+    let fixture = fixture().await;
+    let ttl = Duration::seconds(60);
+    let (id, lease) = leased_scan(&fixture, 30, ttl).await;
+
+    // The deadline may already be later than the renewal would set it.
+    set_deadline(&fixture, id, "1970-01-01T01:00:00Z").await;
+    fixture.cp.heartbeat_lease(lease.id, ttl, T0).await.unwrap();
+    let session = fixture.cp.scan_session(id).await.unwrap();
+    assert_eq!(session.progress_deadline_at, T0 + Duration::hours(1));
+
+    set_deadline(&fixture, id, "1970-01-01T00:00:10Z").await;
+    let now = T0 + Duration::seconds(10);
+    fixture
+        .cp
+        .heartbeat_lease(lease.id, ttl, now)
+        .await
+        .unwrap();
+    let session = fixture.cp.scan_session(id).await.unwrap();
+    assert_eq!(session.progress_deadline_at, now);
+}
+
+async fn set_deadline(fixture: &Fixture, id: ScanSessionId, deadline: &str) {
+    sqlx::query("UPDATE scan_sessions SET progress_deadline_at = ? WHERE id = ?")
+        .bind(deadline)
+        .bind(i64::try_from(id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+}
+
 async fn fixture() -> Fixture {
     let database = voom_test_support::TempDatabase::new().unwrap();
     let url = format!("sqlite://{}", database.path().display());
@@ -2180,7 +2340,7 @@ async fn fixture() -> Fixture {
         incarnation_id,
         workers: vec![RemoteWorkerDeclaration {
             logical_name: "scan".to_owned(),
-            operations: vec![OperationKind::ProbeFile],
+            operations: vec![OperationKind::ScanLibrary, OperationKind::ProbeFile],
             artifact_access: vec![ArtifactAccessMode::SharedMount],
             accelerator: None,
             max_parallel: 1,
