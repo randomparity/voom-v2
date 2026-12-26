@@ -10,6 +10,7 @@ use tokio::time::Duration;
 use voom_core::QualityMetric;
 use voom_worker_protocol::{QualityScores, Score, ToolRunPurpose};
 
+use super::super::args::KEEP_FILTERS;
 use super::super::process::run_ffmpeg_command;
 use super::super::{FfmpegConfig, FfmpegError};
 
@@ -59,6 +60,7 @@ impl Scoring {
             .args(["-hide_banner", "-nostdin", "-nostats", "-v", "verbose"])
             .arg("-i")
             .arg(encoded)
+            .args(KEEP_FILTERS)
             .args(sample)
             .arg("-i")
             .arg(source)

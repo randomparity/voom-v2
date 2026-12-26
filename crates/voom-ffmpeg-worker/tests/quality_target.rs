@@ -57,6 +57,31 @@ impl Bench {
         path
     }
 
+    /// Four seconds each of a video in `size` and `colour`, in one stream.
+    fn changing(&self, parts: [(&str, &str); 2], filters: &str) -> PathBuf {
+        let mut joined = Vec::new();
+        for (size, colour) in parts {
+            let part = self.folder.path().join("part.h264");
+            let status = Command::new(&self.config.ffmpeg_path)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=size={size}:rate=50:duration=4"))
+                .args(["-vf", filters, "-c:v", "libx264", "-crf", "8", "-bf", "0"])
+                .args(["-flags", "+ildct", "-pix_fmt", "yuv420p"])
+                .args(["-colorspace", colour, "-color_primaries", colour])
+                .args(["-color_trc", colour])
+                .arg(&part)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            joined.extend(std::fs::read(part).unwrap());
+        }
+        let file = self.folder.path().join("joined.h264");
+        std::fs::write(&file, joined).unwrap();
+        let times = ["-c", "copy", "-bsf:v", "setts=ts=N/25/TB"];
+        let input = ["-r", "25", "-i", file.to_str().unwrap()];
+        self.source(&[&input[..], &times].concat())
+    }
+
     fn frames(&self, path: &Path) -> usize {
         let output = Command::new(&self.config.ffprobe_path)
             .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
@@ -259,6 +284,60 @@ async fn a_video_with_a_changing_frame_rate_keeps_every_frame() {
     assert_eq!(bench.frames(&source), 168);
     let wanted = target(QualityMetric::Vmaf, 85, OnConflict::KeepOriginal);
     bench.converted(&source, wanted, None).await;
+}
+
+/// Converts a video of which the second half differs from the first. `FFmpeg` sets up its filters
+/// again at such a change, unless it is told not to.
+async fn compare_changing(second: (&str, &str), filters: &str) {
+    for (metric, goal) in [(QualityMetric::Vmaf, 95), (QualityMetric::Xpsnr, 38)] {
+        let Some(bench) = bench(metric) else {
+            continue;
+        };
+        let source = bench.changing([("320x240", "bt709"), second], filters);
+        assert_eq!(bench.frames(&source), 200);
+        let wanted = target(metric, goal, OnConflict::KeepOriginal);
+        let video = bench.converted(&source, wanted, None).await;
+        let quality = video.quality.unwrap();
+        let used = quality.encodes.last().unwrap();
+        let scores = used.scores.unwrap();
+        // The try encoded the whole video with the same setting.
+        let tried = quality.tries.iter().find(|t| t.setting == used.setting);
+        let off = tried.unwrap().average.0.abs_diff(scores.average.0);
+        assert!(off <= 100, "{metric:?}: {tried:?}, then {scores:?}");
+        // One of two halves that are compared wrongly shows in the worst scenes.
+        assert!(
+            scores.worst_scenes.0 + 400 >= scores.average.0,
+            "{metric:?}: {scores:?}"
+        );
+    }
+}
+
+const PROGRESSIVE: &str = "fps=25";
+const INTERLACED: &str = "tinterlace=interleave_top,setfield=tff";
+
+#[tokio::test]
+async fn a_video_whose_colours_change_is_compared_whole() {
+    compare_changing(("320x240", "smpte170m"), PROGRESSIVE).await;
+}
+
+#[tokio::test]
+async fn a_video_that_gets_larger_is_compared_whole() {
+    compare_changing(("480x360", "bt709"), PROGRESSIVE).await;
+}
+
+#[tokio::test]
+async fn a_video_that_gets_smaller_is_compared_whole() {
+    compare_changing(("240x180", "bt709"), PROGRESSIVE).await;
+}
+
+#[tokio::test]
+async fn an_interlaced_video_whose_colours_change_is_compared_whole() {
+    compare_changing(("320x240", "smpte170m"), INTERLACED).await;
+}
+
+#[tokio::test]
+async fn an_interlaced_video_that_gets_larger_is_compared_whole() {
+    compare_changing(("480x360", "bt709"), INTERLACED).await;
 }
 
 #[tokio::test]

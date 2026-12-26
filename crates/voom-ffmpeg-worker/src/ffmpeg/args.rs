@@ -475,7 +475,23 @@ pub fn cpu_filter_args(
 /// (ADR 0169).
 const DEINTERLACE_FILTER: &str = "bwdif=mode=send_frame:parity=auto:deint=interlaced";
 
-/// Deinterlacing comes first: scaling would mix the two fields of a frame.
+/// Brings each picture to the size and colour tags of the first one. It leaves others unchanged, and
+/// treats the two fields of an interlaced frame apart.
+const SAME_AS_FIRST_FILTER: &str = "scale=interl=-1";
+
+/// Lets the filters stay when the size or the colour tags of the pictures change midway. By default
+/// `FFmpeg` sets up new ones: they count frames from zero, a score file starts again, and
+/// `bwdif` loses a frame. A score pairs frames by their position (#1299).
+pub(super) const KEEP_FILTERS: [&str; 2] = ["-reinit_filter:V:0", "0"];
+
+/// Whether the filters must stay for the whole video. Frames in the memory of a GPU cannot pass
+/// through [`SAME_AS_FIRST_FILTER`].
+pub(super) fn keeps_filters(profile: &TranscodeVideoProfile) -> bool {
+    let on_gpu = profile.decode.is_vaapi() || profile.decode.is_video_toolbox();
+    profile.quality_target.is_some() && !on_gpu
+}
+
+/// Deinterlacing comes before the size limit: scaling down would mix the two fields of a frame.
 ///
 /// `unmarked_field_order` is the field order of an interlaced source whose codec does not mark its
 /// frames. Without it the filter would skip every frame.
@@ -491,8 +507,12 @@ pub(super) fn cpu_filters(
             |order| format!("setfield={order},{DEINTERLACE_FILTER}"),
         )
     });
-    let filters: Vec<String> = deinterlace
+    let same_as_first = profile
+        .quality_target
+        .map(|_| SAME_AS_FIRST_FILTER.to_owned());
+    let filters: Vec<String> = same_as_first
         .into_iter()
+        .chain(deinterlace)
         .chain(software_scale_filter(profile, src_w, src_h))
         .collect();
     (!filters.is_empty()).then(|| filters.join(","))

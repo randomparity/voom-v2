@@ -7,8 +7,8 @@ use voom_core::{
 use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
 use super::args::{
-    bit_rate_limit_args, container_args, cpu_filter_args, cpu_filters, keyframe_args,
-    video_codec_args,
+    KEEP_FILTERS, bit_rate_limit_args, container_args, cpu_filter_args, cpu_filters, keeps_filters,
+    keyframe_args, video_codec_args,
 };
 use super::cover_art;
 use super::options;
@@ -58,6 +58,9 @@ pub async fn run_ffmpeg_transcode(
         source.codec,
         request.copy_video,
     )?;
+    if !request.copy_video && keeps_filters(profile) {
+        command.args(KEEP_FILTERS);
+    }
     command.arg("-i").arg(input);
     if let Some(subtitles) = &subtitles {
         subtitles.append_inputs(&mut command);
@@ -182,6 +185,9 @@ pub(super) fn sample_command(
     let mut command = Command::new(&config.ffmpeg_path);
     command.args(["-hide_banner", "-nostdin", "-n"]);
     append_hardware_input_args(&mut command, config, &request.profile, source.codec, false)?;
+    if keeps_filters(&request.profile) {
+        command.args(KEEP_FILTERS);
+    }
     command.args(sample).arg("-i").arg(&request.input.path);
     command.args(["-map", "0:V:0"]);
     let codec_args = codec_args(&request.profile, source, false)?;

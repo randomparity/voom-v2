@@ -433,3 +433,32 @@ fn svtav1_gets_its_tune_as_a_number() {
         );
     }
 }
+
+#[test]
+fn the_filters_stay_only_for_a_quality_target_with_frames_in_system_memory() {
+    let target = voom_core::QualityTarget {
+        metric: voom_core::QualityMetric::Vmaf,
+        average: 94,
+        worst_scenes: None,
+        on_conflict: voom_core::OnConflict::KeepOriginal,
+    };
+    let filters = |profile: &TranscodeVideoProfile| cpu_filters(profile, 1920, 1080, None);
+    for (decode, stay) in [
+        (voom_core::VideoDecodeMode::default(), true),
+        // The decoded frames are copied back from the GPU.
+        (voom_core::VideoDecodeMode::nvidia(), true),
+        (voom_core::VideoDecodeMode::vaapi(), false),
+        (voom_core::VideoDecodeMode::video_toolbox(), false),
+    ] {
+        let mut profile = TranscodeVideoProfile {
+            decode,
+            ..TranscodeVideoProfile::default_hevc()
+        };
+        assert!(!keeps_filters(&profile));
+        assert_eq!(filters(&profile), None);
+        profile.quality_target = Some(target);
+        assert_eq!(keeps_filters(&profile), stay, "{decode:?}");
+        // The score decodes in software, whatever the encode does.
+        assert_eq!(filters(&profile).as_deref(), Some("scale=interl=-1"));
+    }
+}
