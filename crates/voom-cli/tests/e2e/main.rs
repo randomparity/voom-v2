@@ -15,6 +15,7 @@ mod support;
 
 mod chaos_librarian_e2e;
 mod empty_scan_noop;
+mod enospc;
 mod lease_commit_gate_e2e;
 mod media_snapshot_refresh;
 mod multi_phase_flow;
