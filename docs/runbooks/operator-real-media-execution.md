@@ -472,6 +472,10 @@ old file fails with `is gone or has changed since this input set was made`, and 
 the other files if the policy says `on_error: continue`. If the policy has nothing to do for the old
 file, the run does not report the change. Make a new input set to work on the new file.
 
+If you renamed the old file to make room for the new one, the old file keeps its record under its new
+name, and runs over the older input set work on it there. This needs inode numbers that stay the same
+when a file is renamed.
+
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an
 existing input set; already planned operations retain their explicit snapshot

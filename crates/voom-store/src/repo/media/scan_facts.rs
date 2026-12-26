@@ -158,10 +158,10 @@ pub async fn record_scan_fact_in_tx(
 /// candidate's own address; excluding it leaves same-location re-scans to the normal
 /// ingest path. A byte-identical copy on a different inode does not match either.
 ///
-/// The earliest live location comes first. Without one, a retired location counts if a scan
-/// retired it because other bytes were there. The file of a location that a completed scan did
-/// not see is deleted (`retired_by_scan_session_id`), and an original that VOOM replaced is
-/// held or deleted.
+/// The earliest live location comes first. Without one, the location that was retired last
+/// counts if a scan retired it because other bytes were there. A file is deleted if a completed
+/// scan did not see it (`retired_by_scan_session_id`), then or later under another name. An
+/// original that VOOM replaced is held or deleted.
 pub async fn find_linked_location_in_tx(
     tx: &mut StoreTx<'_>,
     dev: u64,
@@ -181,14 +181,18 @@ pub async fn find_linked_location_in_tx(
            AND (fl.storage_root_id != ? OR fl.provider_relative_locator != ?) \
            AND existing_root.owner_node_id = candidate_root.owner_node_id \
            AND (fl.retired_at IS NULL \
-                OR (fl.retired_by_scan_session_id IS NULL \
+                OR (NOT EXISTS (SELECT 1 FROM file_locations gone \
+                                WHERE gone.file_version_id = fv.id \
+                                  AND gone.retired_by_scan_session_id IS NOT NULL \
+                                  AND gone.retired_at >= fl.retired_at) \
                     AND NOT EXISTS (SELECT 1 FROM original_swaps s \
                                     WHERE s.original_version_id = fv.id \
                                       AND s.state != 'refused' AND s.undone_at IS NULL))) \
            AND fl.address_state = 'rooted' \
          AND fv.retired_at IS NULL \
            AND fv.content_hash = ? AND fv.size_bytes = ? \
-         ORDER BY fl.retired_at IS NOT NULL, fl.id ASC \
+         ORDER BY fl.retired_at IS NOT NULL, fl.retired_at DESC, \
+                  iif(fl.retired_at IS NULL, fl.id, -fl.id) \
          LIMIT 1",
     )
     .bind(i64_from_u64(

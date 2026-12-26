@@ -235,22 +235,67 @@ async fn a_replaced_file_is_found_by_its_inode_but_a_live_record_comes_first() {
 }
 
 #[tokio::test]
-async fn a_file_that_a_completed_scan_did_not_see_is_not_found_by_its_inode() {
+async fn of_two_replaced_files_the_last_one_is_found_by_its_inode() {
     let (repo, pool, _tmp) = fresh().await;
-    let (_, location) = replaced_file(&repo, &pool, "/srv/a.mkv").await;
+    let (last, location) = replaced_file(&repo, &pool, "/srv/a.mkv").await;
+    let (earlier, _) = replaced_file(&repo, &pool, "/srv/b.mkv").await;
+    // Retired at the same time, so the newer record is the last one.
+    assert_eq!(linked_version(&pool).await, Some(earlier));
+
+    set_retired(&pool, location, "2030-01-01T00:00:00Z", false).await;
+
+    assert_eq!(linked_version(&pool).await, Some(last));
+}
+
+async fn set_retired(pool: &SqlitePool, location: FileLocationId, at: &str, by_scan: bool) {
     let mut conn = pool.acquire().await.unwrap();
     // Only the mark of the scan matters here, not the scan.
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut *conn)
         .await
         .unwrap();
-    sqlx::query("UPDATE file_locations SET retired_by_scan_session_id = 1 WHERE id = ?")
-        .bind(i64::try_from(location.0).unwrap())
-        .execute(&mut *conn)
+    sqlx::query(
+        "UPDATE file_locations SET retired_at = ?, retired_by_scan_session_id = ? WHERE id = ?",
+    )
+    .bind(at)
+    .bind(by_scan.then_some(1))
+    .bind(i64::try_from(location.0).unwrap())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+/// The file was at `/srv/a.mkv` and got the name `/srv/b.mkv`, or had both names.
+#[tokio::test]
+async fn a_file_that_a_completed_scan_found_gone_is_not_found_by_its_inode() {
+    let (repo, pool, _tmp) = fresh().await;
+    let (version, first) = replaced_file(&repo, &pool, "/srv/a.mkv").await;
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+    let second = repo
+        .attach_local_hardlink_location_in_tx(
+            &mut tx,
+            version,
+            crate::test_support::TEST_STORAGE_ROOT_ID,
+            &crate::test_support::test_relative_locator("/srv/b.mkv"),
+            T0,
+        )
         .await
         .unwrap();
-    drop(conn);
-    assert_eq!(linked_version(&pool).await, None);
+    tx.commit().await.unwrap();
+    let (early, late) = ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+    for ((first_at, first_gone), (second_at, second_gone), found) in [
+        ((early, false), (late, true), None),
+        ((late, true), (early, false), None),
+        ((late, false), (early, true), Some(version)),
+    ] {
+        set_retired(&pool, first, first_at, first_gone).await;
+        set_retired(&pool, second, second_at, second_gone).await;
+        assert_eq!(
+            linked_version(&pool).await,
+            found,
+            "{first_gone} {second_gone}"
+        );
+    }
 }
 
 #[tokio::test]

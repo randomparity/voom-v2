@@ -101,6 +101,8 @@ file with the inode and content of an earlier record is that file, also when the
 other bytes at its old place and retired the location. So an old copy that was renamed to make room
 for a new one keeps its file asset, and so do two files that swap their names.
 
-This does not hold for a location that a completed scan found gone, because that file was deleted,
-or for an original that VOOM replaced, unless it was put back. A live record comes before a retired
-one.
+This does not hold for a file that a completed scan found gone, under this name or a later one,
+because that file was deleted. Nor does it hold for an original that VOOM replaced, unless it was put
+back. A live record comes before a retired one, and among retired ones the last one counts. No scan
+notices when a file is overwritten by another one, so its record is used again if the same bytes with
+the same inode are found later.
