@@ -4,6 +4,7 @@
 )]
 
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 
 use voom_core::VoomError;
 use voom_store::repo::execution::tickets::{SqliteTicketRepo, TicketState};
@@ -14,7 +15,13 @@ use voom_test_support::TempDatabase;
 #[ignore = "requires the capped tmpfs from just test-enospc"]
 async fn promotion() -> Result<(), Box<dyn std::error::Error>> {
     let volume = std::env::var("VOOM_ENOSPC_ROOT")?;
-    let db = TempDatabase::new_in(&volume)?;
+    // A valid SQLite URL can resolve to non-UTF-8 bytes on the Linux volume.
+    let root = tempfile::tempdir_in(&volume)?;
+    let storage = root.path().join(std::ffi::OsStr::from_bytes(b"db-\xff"));
+    let alias = root.path().join("data");
+    std::fs::create_dir(&storage)?;
+    std::os::unix::fs::symlink(storage, &alias)?;
+    let db = TempDatabase::new_in(alias)?;
     let pool = fresh_initialized_pool_at(db.path()).await?;
     let tickets = SqliteTicketRepo::new(pool.clone().into());
     let ticket = TicketBuilder::new().build(&tickets).await?;

@@ -97,7 +97,8 @@ async fn connect_inner(url: &str, create: bool) -> Result<SqlitePool, VoomError>
                 }
                 // SQLite also accepts memory URIs outside our URL conventions.
                 // Closing their last connection would erase committed data.
-                let main = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+                // The resolved path may contain arbitrary bytes on Unix.
+                let main = sqlx::query_as::<_, (i64, String, Vec<u8>)>("PRAGMA database_list")
                     .fetch_one(conn)
                     .await;
                 match main {
