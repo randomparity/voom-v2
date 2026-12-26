@@ -120,7 +120,7 @@ pub struct FfmpegConfig {
     pub ffmpeg_path: PathBuf,
     pub ffprobe_path: PathBuf,
     pub provider_version: String,
-    /// How long one tool run may take, see [`FfmpegConfig::for_length`].
+    /// How long one tool run may take, see `FfmpegConfig::for_length`.
     pub process_timeout: Duration,
     /// How long a tool may do nothing before it is stopped (ADR 0179).
     pub(crate) frozen_after: Duration,
