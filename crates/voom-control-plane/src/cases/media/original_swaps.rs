@@ -323,8 +323,8 @@ impl ControlPlane {
     }
 
     /// The files of a job that have a converted file and an original that can still be replaced,
-    /// also those whose replacement got stuck. The originals that were put back are named too, so that
-    /// their refusal says why.
+    /// also those whose replacement got stuck. The originals that were put back and are still there are
+    /// named too, so that their refusal says why.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] for an unknown job, and database errors.
@@ -336,10 +336,11 @@ impl ControlPlane {
             if file.is_none()
                 && let Some(swap) = self.original_swaps().latest_in_tx(&mut tx, asset).await?
                 && swap.undone_at.is_some()
+                && let Ok(location) =
+                    select_location_in_tx(self, &mut tx, swap.original_version_id).await
             {
-                let root = swap.storage_root_id;
-                let path = self.path_in_tx(&mut tx, root, &swap.original_locator);
-                file = Some(path.await?);
+                let (root, locator) = location.rooted_address()?;
+                file = Some(self.path_in_tx(&mut tx, root, locator).await?);
             }
             files.extend(file);
         }

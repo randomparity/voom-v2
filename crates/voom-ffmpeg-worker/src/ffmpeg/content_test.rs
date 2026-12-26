@@ -1,4 +1,5 @@
 use super::*;
+use crate::ffmpeg::ffmpeg_test_support::stub_bin;
 
 fn stream(kind: StreamKind, frames: u64, start_ms: i64, end_ms: i64) -> StreamContent {
     StreamContent {
@@ -341,4 +342,26 @@ fn of_two_decoded_pictures_for_the_same_time_one_counts() {
 
     assert_eq!(listing_of(Reading::Decode, lines)[0].frames, 2);
     assert_eq!(listing_of(Reading::Packets, lines)[0].frames, 3);
+}
+
+/// It holds back seconds of decoded pictures otherwise: 871 MB instead of 211 MB for a 1080p film.
+#[tokio::test]
+async fn ffmpeg_does_not_wait_for_the_next_subtitle_while_it_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = dir.path().join("args.txt");
+    let script = format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", args.display());
+    let ffmpeg = stub_bin(dir.path(), "ffmpeg", &script);
+    let config = FfmpegConfig::new(
+        ffmpeg,
+        "ffprobe".into(),
+        "test".to_owned(),
+        crate::DEFAULT_PROCESS_TIMEOUT,
+    );
+
+    read_to_end(&config, Path::new("film.mkv"), Reading::Decode)
+        .await
+        .unwrap();
+
+    let args = std::fs::read_to_string(args).unwrap();
+    assert!(args.contains(" -max_interleave_delta 1 "), "{args}");
 }

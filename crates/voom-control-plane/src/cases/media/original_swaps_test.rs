@@ -810,6 +810,14 @@ async fn a_job_names_the_files_to_replace_and_to_put_back() {
         error.message.contains("replacement 1 was undone") && error.message.contains("--retest"),
         "{error:?}"
     );
+    // The original is gone, and another file has its name.
+    for sql in [
+        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE file_version_id = 1",
+        "UPDATE file_locations SET provider_relative_locator = 'Film.avi' WHERE id = 3",
+    ] {
+        run(&library.cp, sql).await;
+    }
+    assert_eq!(to_replace().await.unwrap(), []);
     let unknown = library.cp.job_files_to_undo(JobId(6)).await;
     assert_refused(unknown, ErrorCode::NotFound, "job 6");
 }
