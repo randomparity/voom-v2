@@ -73,6 +73,8 @@ pauses are:
 - Only pauses at the places of that original track's pauses count as its pauses, with 0.5 seconds of
   room at each edge. In total 0.5 seconds may lie elsewhere, and all pauses together may be 0.5
   seconds longer than those of the original track.
+- A single pause may also be at most 0.5 seconds longer than the pauses of the original track at its
+  place together. Otherwise many short pauses close to each other would cover one long loss.
 - If the original has several audio tracks and the finished track has more than 0.5 seconds of
   pauses, the pauses of that original track must be there as well, except 0.5 seconds in total.
   Otherwise a loss that lies within the pause of another track would look like that track. Pauses of

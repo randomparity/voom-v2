@@ -439,10 +439,12 @@ fn audio_problems(
                 && new.start_ms <= old.start_ms + TOLERANCE_MS
                 && new.pauses_ms <= old.pauses_ms + TOLERANCE_MS
                 && outside(&new.pauses, &old.pauses) <= TOLERANCE_MS
+                && longer_pause(&new.pauses, &old.pauses).is_none()
                 && (origin_is_clear || outside(&lasting(&old.pauses), &new.pauses) <= TOLERANCE_MS)
         });
         if !complete {
-            let old: Vec<String> = old.iter().map(times).collect();
+            let compared = |old| times(old) + &different_pause(new, old);
+            let old: Vec<String> = old.iter().map(compared).collect();
             problems.push(format!(
                 "audio track {} has sound {}, those of the original {}",
                 position + 1,
@@ -475,6 +477,31 @@ fn outside(pauses: &[(i64, i64)], others: &[(i64, i64)]) -> i64 {
         sum += (end - at).max(0);
     }
     sum
+}
+
+/// The first of `pauses` that is longer than all pauses of `others` at its place together. Many short
+/// ones close to each other leave nothing outside, but do not make one long pause.
+fn longer_pause(pauses: &[(i64, i64)], others: &[(i64, i64)]) -> Option<(i64, i64)> {
+    pauses.iter().copied().find(|(start, end)| {
+        let first = others.partition_point(|(_, to)| to + TOLERANCE_MS <= *start);
+        let near = others[first..].iter();
+        let near = near.take_while(|(from, _)| from - TOLERANCE_MS < *end);
+        end - start - near.map(|(from, to)| to - from).sum::<i64>() > TOLERANCE_MS
+    })
+}
+
+/// ` (not the same pause at 45.000 s)`, for the first pause that only one of the tracks has.
+fn different_pause(new: &StreamContent, old: &StreamContent) -> String {
+    let only = |pauses: &[(i64, i64)], others: &[(i64, i64)]| {
+        let mut pauses = pauses.iter().copied();
+        pauses.find(|pause| outside(&[*pause], others) > 0)
+    };
+    only(&new.pauses, &old.pauses)
+        .or_else(|| longer_pause(&new.pauses, &old.pauses))
+        .or_else(|| only(&lasting(&old.pauses), &new.pauses))
+        .map_or_else(String::new, |(start, _)| {
+            format!(" (not the same pause at {})", seconds(start))
+        })
 }
 
 /// `from 0.000 s to 60.020 s with pauses of 2.000 s, the first at 12.000 s`

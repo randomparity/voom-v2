@@ -322,7 +322,8 @@ fn audio_missing_at_the_start_or_in_the_middle_is_a_problem() {
         finished_problems(&finished, &minute()),
         [
             "audio track 1 has sound from 0.000 s to 60.020 s with pauses of 0.501 s, the \
-             first at 20.000 s, those of the original from 0.000 s to 60.020 s"
+             first at 20.000 s, those of the original from 0.000 s to 60.020 s (not the same pause \
+             at 20.000 s)"
         ]
     );
 
@@ -442,6 +443,54 @@ fn pauses_may_not_be_longer_in_total() {
     assert_eq!(finished_problems(&finished, &original).len(), 1);
 }
 
+/// Short pauses less than a second apart leave no time outside them.
+#[test]
+fn many_short_pauses_do_not_excuse_a_long_one() {
+    let sound = minute().streams[1].clone();
+    let short: Vec<_> = (0..100).map(|n| (n * 500, n * 500 + 80)).collect();
+    let mut original = minute();
+    original.streams[1] = with_pauses(sound.clone(), &short);
+    let mut finished = original.clone();
+    assert_eq!(
+        finished_problems(&finished, &original),
+        Vec::<String>::new()
+    );
+
+    // Three of the short pauses are close to it: 240 ms.
+    finished.streams[1] = with_pauses(sound.clone(), &[(20_100, 20_840)]);
+    assert_eq!(
+        finished_problems(&finished, &original),
+        Vec::<String>::new()
+    );
+    finished.streams[1] = with_pauses(sound.clone(), &[(20_100, 20_841)]);
+    assert_eq!(finished_problems(&finished, &original).len(), 1);
+
+    finished.streams[1] = with_pauses(sound, &[(20_000, 27_000)]);
+    assert_eq!(finished_problems(&finished, &original).len(), 1);
+}
+
+#[test]
+fn a_refusal_names_a_pause_that_differs() {
+    let sound = minute().streams[1].clone();
+    let mut original = minute();
+    original.streams[1] = with_pauses(sound.clone(), &[(10_000, 12_000), (30_000, 32_000)]);
+    original.streams.push(sound.clone());
+    let mut finished = minute();
+    for (pauses, place) in [
+        (vec![(10_000, 12_000), (45_000, 47_000)], "45.000 s"),
+        (vec![(10_000, 12_000)], "30.000 s"),
+        (vec![(10_000, 12_000), (29_600, 32_400)], "29.600 s"),
+    ] {
+        finished.streams[1] = with_pauses(sound.clone(), &pauses);
+        let problems = finished_problems(&finished, &original);
+        let expected = format!(
+            "from 0.000 s to 60.020 s with pauses of 4.000 s, the first at 10.000 s (not the same \
+             pause at {place})"
+        );
+        assert!(problems[0].contains(&expected), "{problems:?}");
+    }
+}
+
 #[test]
 fn time_outside_other_pauses_is_counted_once() {
     // The two others are wider by 500 ms on each side, so they touch.
@@ -452,6 +501,9 @@ fn time_outside_other_pauses_is_counted_once() {
         1_000 + 900
     );
     assert_eq!(outside(&[(5_000, 6_000)], &[]), 1_000);
+    // Another pause may lie wholly before or after, up to 500 ms away.
+    assert_eq!(outside(&[(4_300, 4_400)], &others), 0);
+    assert_eq!(outside(&[(8_700, 8_800)], &others), 0);
     assert_eq!(outside(&[], &others), 0);
 }
 
