@@ -64,3 +64,8 @@ with a changing frame rate and with tracks that begin late.
   from one, for example stereo from surround sound, and often leaves out others of another length.
 - **Compare the lengths that both files state.** judgment: a cut file still states its full length.
 - **Always decode the original too.** judgment: it doubles the time. Its packets already show where it ends.
+
+## Later decision (2026-12-26, #1314)
+
+FFmpeg may no longer read a file for two hours only: the limit grows with the length that the original
+states. See the later decision in [ADR 0179](0179-a-frozen-tool-is-stopped.md).
