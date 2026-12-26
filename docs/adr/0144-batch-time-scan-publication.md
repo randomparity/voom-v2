@@ -75,6 +75,9 @@ new one put there:
 - The new bytes become a new file asset, because nothing shows that they come from the old ones
   (`docs/specs/voom-control-plane-design.md`, "Ingest Identity Invariants"). A policy looks at it as
   at any new file. A lock on the old file does not hold for it.
+- If a live record has the same inode and content, the file was moved there or is a second name. It
+  keeps its file asset, as for hard links. When two files swap their names, the order of the scan
+  decides which one becomes the new asset.
 - A changed sidecar gets a new file asset in the bundle of its main file. The old one stays a member
   of that bundle without a location. An unchanged sidecar moves to the bundle of the new main file,
   also when that has another name, or when a main file was added and the old one is still there.

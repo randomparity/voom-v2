@@ -1491,13 +1491,53 @@ async fn a_changed_file_with_two_names_does_not_stop_a_resume() {
     assert_eq!(resumed.summary.progress.completed, 2);
 }
 
-/// A changed file has no place whose owner could offer the tools, so the check leaves it out.
-#[tokio::test]
-async fn the_tool_check_leaves_out_a_changed_file() {
+/// The result of an earlier run, at `name`.
+async fn record_later_version(
+    cp: &crate::ControlPlane,
+    folder: &std::path::Path,
+    source: voom_core::FileVersionId,
+    name: &str,
+) {
+    tokio::fs::write(folder.join(name), b"result")
+        .await
+        .unwrap();
+    let source = cp.identity().get_file_version(source).await.unwrap();
+    let source = source.unwrap();
+    let version = cp
+        .create_file_version(voom_store::repo::media::identity::NewFileVersion {
+            file_asset_id: source.file_asset_id,
+            content_hash: format!("blake3:{}", blake3::hash(b"result").to_hex()),
+            size_bytes: 6,
+            produced_by: voom_store::repo::media::identity::ProducedBy::Transcode,
+            produced_from_version_id: Some(source.id),
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    cp.create_file_location(voom_store::repo::media::identity::NewFileLocation {
+        file_version_id: version.id,
+        storage_root_id: voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        provider_relative_locator: voom_store::test_support::test_relative_locator(name),
+        observed_at: T0,
+        proof: None,
+    })
+    .await
+    .unwrap();
+    cp.record_media_snapshot(version.id, None, serde_json::json!({"format": "test"}), T0)
+        .await
+        .unwrap();
+}
+
+/// Runs a policy that needs ffprobe, which no worker offers, over a file that has changed.
+async fn error_of_a_run_that_needs_ffprobe(has_later_version: bool) -> String {
     let (cp, _tmp) = cp().await;
     let media_dir = tempfile::tempdir().unwrap();
     let path = media_dir.path().join("changed.mkv");
     let (_, input) = verify_policy_run(&cp, &[(path, &b"old"[..])], "continue").await;
+    if has_later_version {
+        let source = voom_core::FileVersionId(1);
+        record_later_version(&cp, media_dir.path(), source, "result.mkv").await;
+    }
     retire_record_of(&cp, "changed.mkv").await;
     let policy = cp
         .create_policy_document(
@@ -1511,9 +1551,24 @@ async fn the_tool_check_leaves_out_a_changed_file() {
     let error = run_or_resume(&cp, (policy.version.id, input), None)
         .await
         .unwrap_err();
+    error.source.to_string()
+}
 
-    let reason = error.source.to_string();
+/// A changed file has no place whose owner could offer the tools, so the check leaves it out.
+#[tokio::test]
+async fn the_tool_check_leaves_out_a_changed_file() {
+    let reason = error_of_a_run_that_needs_ffprobe(false).await;
     assert!(reason.contains("is gone or has changed"), "{reason}");
+}
+
+/// The steps work on the later version, so they need the tools.
+#[tokio::test]
+async fn the_tool_check_covers_a_later_version_of_a_changed_file() {
+    let reason = error_of_a_run_that_needs_ffprobe(true).await;
+    assert!(
+        reason.contains("tool requirement preflight failed"),
+        "{reason}"
+    );
 }
 
 /// #1313: a file whose step failed is tried again, and a finished one is not.

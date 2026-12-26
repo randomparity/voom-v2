@@ -272,10 +272,15 @@ impl ControlPlane {
                 // A replaced original is held and has no location any more (ADR 0184).
                 let selected = file.selected_version_id;
                 let replaced = self.replacement_of_original(selected).await?;
-                let file_version_id = replaced.map_or(selected, |swap| swap.converted_version_id);
-                // A file that is gone or changed fails alone, once a step needs it (ADR 0076).
+                let mut file_version_id =
+                    replaced.map_or(selected, |swap| swap.converted_version_id);
                 if has_no_live_location(self, file_version_id).await? {
-                    continue;
+                    // The steps work on a later version if there is one.
+                    file_version_id = file.active_version.id;
+                    // A file that is gone or changed fails alone, once a step needs it (ADR 0076).
+                    if has_no_live_location(self, file_version_id).await? {
+                        continue;
+                    }
                 }
                 targets.push(PolicyToolTarget {
                     ordinal: file.ordinal,
