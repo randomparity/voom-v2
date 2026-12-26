@@ -12,7 +12,8 @@ use std::process::Command;
 
 use voom_core::{OnConflict, QualityMetric, QualityTarget};
 use voom_ffmpeg_worker::{
-    DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, handle_transcode_video, preflight_from_process_env,
+    DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, TranscodeVideoError, handle_transcode_video,
+    preflight_from_process_env,
 };
 use voom_worker_protocol::{
     KeptOriginal, OriginalKeptReason, TranscodeVideoExpectedFacts, TranscodeVideoInput,
@@ -21,6 +22,7 @@ use voom_worker_protocol::{
 };
 
 struct Bench {
+    metric: QualityMetric,
     folder: tempfile::TempDir,
     config: FfmpegConfig,
 }
@@ -33,6 +35,7 @@ fn bench(metric: QualityMetric) -> Option<Bench> {
         return None;
     }
     Some(Bench {
+        metric,
         folder: tempfile::tempdir().unwrap(),
         config: FfmpegConfig::new(
             preflight.ffmpeg_path,
@@ -42,6 +45,30 @@ fn bench(metric: QualityMetric) -> Option<Bench> {
         )
         .with_scoring_threads(4),
     })
+}
+
+const TURN: &str = "h264_metadata=display_orientation=insert:rotate=180";
+
+/// One half of a video that changes midway.
+#[derive(Clone, Copy)]
+struct Part {
+    size: &'static str,
+    pixel_format: &'static str,
+    matrix: &'static str,
+    primaries: &'static str,
+    range: &'static str,
+    turned: bool,
+}
+
+const fn part(size: &'static str, colour: &'static str) -> Part {
+    Part {
+        size,
+        pixel_format: "yuv420p",
+        matrix: colour,
+        primaries: colour,
+        range: "tv",
+        turned: false,
+    }
 }
 
 impl Bench {
@@ -57,6 +84,45 @@ impl Bench {
         path
     }
 
+    /// Four seconds of each part, in one stream.
+    fn changing(&self, parts: [Part; 2], filters: &str) -> PathBuf {
+        let mut joined = Vec::new();
+        for Part {
+            size,
+            pixel_format,
+            matrix,
+            primaries,
+            range,
+            turned,
+        } in parts
+        {
+            let part = self.folder.path().join("part.h264");
+            let status = Command::new(&self.config.ffmpeg_path)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=size={size}:rate=50:duration=4"))
+                .args(["-vf", filters, "-c:v", "libx264", "-crf", "8", "-bf", "0"])
+                .args(["-flags", "+ildct", "-pix_fmt", pixel_format])
+                .args(["-colorspace", matrix, "-color_primaries", primaries])
+                .args(["-color_trc", primaries, "-color_range", range])
+                .args(["-bsf:v", if turned { TURN } else { "null" }])
+                .arg(&part)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            joined.extend(std::fs::read(part).unwrap());
+        }
+        let file = self.folder.path().join("joined.h264");
+        std::fs::write(&file, joined).unwrap();
+        let times = ["-c", "copy", "-bsf:v", "setts=ts=N/25/TB"];
+        let input = ["-r", "25", "-i", file.to_str().unwrap()];
+        self.source(&[&input[..], &times].concat())
+    }
+
+    /// The new video of the last conversion.
+    fn result(&self) -> PathBuf {
+        self.folder.path().join("result.mkv")
+    }
+
     fn frames(&self, path: &Path) -> usize {
         let output = Command::new(&self.config.ffprobe_path)
             .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
@@ -68,12 +134,45 @@ impl Bench {
         count.trim().trim_end_matches(',').parse().unwrap()
     }
 
+    /// The mean square error between the stored pictures of two videos, whatever their colour tags.
+    fn difference(&self, one: &Path, other: &Path) -> u64 {
+        let pictures = |path: &Path| {
+            let output = Command::new(&self.config.ffmpeg_path)
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(path)
+                .args(["-vf", "setparams=colorspace=unknown", "-pix_fmt", "yuv420p"])
+                .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let (one, other) = (pictures(one), pictures(other));
+        assert_eq!(one.len(), other.len());
+        let errors = one
+            .iter()
+            .zip(&other)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2));
+        errors.sum::<u64>() / one.len() as u64
+    }
+
     async fn run(
         &self,
         source: &Path,
         target: QualityTarget,
         max_size_percent: Option<u32>,
     ) -> TranscodeVideoResult {
+        self.try_run(source, target, max_size_percent)
+            .await
+            .unwrap()
+    }
+
+    async fn try_run(
+        &self,
+        source: &Path,
+        target: QualityTarget,
+        max_size_percent: Option<u32>,
+    ) -> Result<TranscodeVideoResult, TranscodeVideoError> {
         let staging = tempfile::tempdir_in(self.folder.path()).unwrap().keep();
         let bytes = std::fs::read(source).unwrap();
         let request = TranscodeVideoRequest {
@@ -106,9 +205,7 @@ impl Bench {
             copy_video: false,
             tag: None,
         };
-        let result = handle_transcode_video(&request, &self.config)
-            .await
-            .unwrap();
+        let result = handle_transcode_video(&request, &self.config).await?;
         // Only the new file is left, and nothing when the original is kept.
         let left: Vec<_> = std::fs::read_dir(&staging)
             .unwrap()
@@ -119,12 +216,10 @@ impl Bench {
             TranscodeVideoResult::OriginalKept(_) => assert!(left.is_empty(), "{left:?}"),
         }
         if let TranscodeVideoResult::Transcoded(_) = &result {
-            assert_eq!(
-                self.frames(&staging.join("result.mkv")),
-                self.frames(source)
-            );
+            std::fs::rename(staging.join("result.mkv"), self.result()).unwrap();
+            assert_eq!(self.frames(&self.result()), self.frames(source));
         }
-        result
+        Ok(result)
     }
 
     async fn converted(
@@ -259,6 +354,154 @@ async fn a_video_with_a_changing_frame_rate_keeps_every_frame() {
     assert_eq!(bench.frames(&source), 168);
     let wanted = target(QualityMetric::Vmaf, 85, OnConflict::KeepOriginal);
     bench.converted(&source, wanted, None).await;
+}
+
+/// Converts a video of which only the second half states its colours. `FFmpeg` sets up its filters
+/// again at such a change, unless it is told not to.
+async fn compare_changing(filters: &str) {
+    for (metric, goal) in [(QualityMetric::Vmaf, 95), (QualityMetric::Xpsnr, 38)] {
+        let Some(bench) = bench(metric) else {
+            continue;
+        };
+        let source = bench.changing(
+            ["unknown", "bt709"].map(|colour| part("320x240", colour)),
+            filters,
+        );
+        assert_eq!(bench.frames(&source), 200);
+        let wanted = target(metric, goal, OnConflict::KeepOriginal);
+        let video = bench.converted(&source, wanted, None).await;
+        let quality = video.quality.unwrap();
+        let used = quality.encodes.last().unwrap();
+        let scores = used.scores.unwrap();
+        // The try encoded the whole video with the same setting.
+        let tried = quality.tries.iter().find(|t| t.setting == used.setting);
+        let off = tried.unwrap().average.0.abs_diff(scores.average.0);
+        assert!(off <= 100, "{metric:?}: {tried:?}, then {scores:?}");
+        // One of two halves that are compared wrongly shows in the worst scenes.
+        assert!(
+            scores.worst_scenes.0 + 400 >= scores.average.0,
+            "{metric:?}: {scores:?}"
+        );
+        // The new video has the colour tags of the first half. Nobody can tell which colours an
+        // untagged picture has, so it must not be converted.
+        let error = bench.difference(&source, &bench.result());
+        assert!(error < 40, "{metric:?}: mean square error {error}");
+    }
+}
+
+const PROGRESSIVE: &str = "fps=25";
+const INTERLACED: &str = "tinterlace=interleave_top,setfield=tff";
+
+#[tokio::test]
+async fn a_video_that_states_its_colours_late_keeps_them() {
+    compare_changing(PROGRESSIVE).await;
+}
+
+#[tokio::test]
+async fn an_interlaced_video_that_states_its_colours_late_keeps_them() {
+    compare_changing(INTERLACED).await;
+}
+
+#[tokio::test]
+async fn a_video_that_is_turned_from_the_start_is_converted_turned() {
+    let Some(bench) = bench(QualityMetric::Vmaf) else {
+        return;
+    };
+    let turned = Part {
+        turned: true,
+        ..part("320x240", "bt709")
+    };
+    let source = bench.changing([turned, turned], PROGRESSIVE);
+    let wanted = target(QualityMetric::Vmaf, 95, OnConflict::KeepOriginal);
+    bench.converted(&source, wanted, None).await;
+    let error = bench.difference(&source, &bench.result());
+    assert!(error < 40, "mean square error {error}");
+}
+
+#[tokio::test]
+async fn a_video_whose_picture_changes_is_refused() {
+    let metrics = [QualityMetric::Vmaf, QualityMetric::Xpsnr];
+    let Some(bench) = metrics.into_iter().find_map(bench) else {
+        return;
+    };
+    let metric = bench.metric;
+    let first = part("320x240", "bt709");
+    let full = Part {
+        range: "pc",
+        ..first
+    };
+    for (first, second, reason) in [
+        (first, part("480x360", "bt709"), "from 320x240 to 480x360"),
+        (first, part("320x240", "smpte170m"), "colour standard"),
+        (full, first, "full range"),
+        (first, part("240x180", "bt709"), "from 320x240 to 240x180"),
+        (
+            first,
+            Part {
+                pixel_format: "yuv420p10le",
+                ..first
+            },
+            "pixel format",
+        ),
+        (
+            first,
+            Part {
+                matrix: "bt2020nc",
+                ..first
+            },
+            "wide colours",
+        ),
+        (
+            first,
+            Part {
+                turned: true,
+                ..first
+            },
+            "rotation changes partway",
+        ),
+    ] {
+        let source = bench.changing([first, second], PROGRESSIVE);
+        let wanted = target(metric, 30, OnConflict::KeepOriginal);
+        let refused = bench.try_run(&source, wanted, None).await.unwrap_err();
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
+}
+
+/// JPEG states a rotation in the Exif data of each picture.
+#[tokio::test]
+async fn a_jpeg_video_whose_rotation_changes_is_refused() {
+    const TURNED: &[u8] = b"\xff\xd8\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\
+        \0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0";
+    let metrics = [QualityMetric::Vmaf, QualityMetric::Xpsnr];
+    let Some(bench) = metrics.into_iter().find_map(bench) else {
+        return;
+    };
+    let source = bench.source(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=25:duration=2",
+        "-c:v",
+        "mjpeg",
+        "-f",
+        "mjpeg",
+    ]);
+    let upright = std::fs::read(&source).unwrap();
+    let mut joined = upright.clone();
+    for (index, byte) in upright.iter().enumerate() {
+        if upright[index..].starts_with(b"\xff\xd8") {
+            joined.extend(TURNED);
+        } else if index == 0 || !upright[index - 1..].starts_with(b"\xff\xd8") {
+            joined.push(*byte);
+        }
+    }
+    let file = bench.folder.path().join("joined.mjpeg");
+    std::fs::write(&file, joined).unwrap();
+    let source = bench.source(&["-r", "25", "-i", file.to_str().unwrap(), "-c", "copy"]);
+    assert_eq!(bench.frames(&source), 100);
+    let wanted = target(bench.metric, 30, OnConflict::KeepOriginal);
+    let refused = bench.try_run(&source, wanted, None).await.unwrap_err();
+    assert!(refused.to_string().contains("rotation"), "{refused}");
 }
 
 #[tokio::test]
