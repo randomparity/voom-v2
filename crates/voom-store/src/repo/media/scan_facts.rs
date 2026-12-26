@@ -151,12 +151,11 @@ pub async fn record_scan_fact_in_tx(
     Ok(())
 }
 
-/// Find the local `file_location` at a **different path** that shares this
-/// `(dev, ino)` and content — another name of the same physical file, or the one it was
-/// moved from. Links of a file that was edited in place keep the old content until the
+/// Find the local `file_location` that shares this `(dev, ino)` and content — another name
+/// of the same physical file, or the one it was moved from. Links of a file that was edited in place keep the old content until the
 /// scan comes to them, so they do not match. `provider_relative_locator` is the
-/// candidate's own address; excluding it leaves same-location re-scans to the normal
-/// ingest path. A byte-identical copy on a different inode does not match either.
+/// candidate's own address; excluding a live location there leaves same-location re-scans to
+/// the normal ingest path. A byte-identical copy on a different inode does not match either.
 ///
 /// The earliest live location comes first. Without one, the location that was retired last
 /// counts if a scan retired it because other bytes were there. A file is deleted if a completed
@@ -178,7 +177,8 @@ pub async fn find_linked_location_in_tx(
          JOIN library_roots existing_root ON existing_root.id = fl.storage_root_id \
          JOIN library_roots candidate_root ON candidate_root.id = ? \
          WHERE sff.dev = ? AND sff.ino = ? \
-           AND (fl.storage_root_id != ? OR fl.provider_relative_locator != ?) \
+           AND (fl.retired_at IS NOT NULL \
+                OR fl.storage_root_id != ? OR fl.provider_relative_locator != ?) \
            AND existing_root.owner_node_id = candidate_root.owner_node_id \
            AND (fl.retired_at IS NULL \
                 OR (NOT EXISTS (SELECT 1 FROM file_locations gone \

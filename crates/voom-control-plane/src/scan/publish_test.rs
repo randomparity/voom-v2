@@ -312,6 +312,16 @@ async fn a_file_renamed_to_make_room_for_another_copy_keeps_its_asset() {
 }
 
 #[tokio::test]
+async fn a_file_that_comes_back_to_its_place_keeps_its_asset() {
+    let (cp, _tmp) = cp_with_manual_clock(T0).await;
+    let film = "library/film.mkv";
+    for (content, ino, asset) in [("a", 1, 1), ("b", 2, 2), ("a", 1, 1)] {
+        publish(&cp, vec![file(film, content, ino)]).await.unwrap();
+        assert_eq!(live_files(&cp).await, [(film.to_owned(), asset)]);
+    }
+}
+
+#[tokio::test]
 async fn two_files_that_swap_their_names_keep_their_assets() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
     let (one, two) = ("library/one.mkv", "library/two.mkv");

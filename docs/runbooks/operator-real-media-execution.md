@@ -474,7 +474,8 @@ file, the run does not report the change. Make a new input set to work on the ne
 
 If you renamed the old file to make room for the new one, the old file keeps its record under its new
 name, and runs over the older input set work on it there. This needs inode numbers that stay the same
-when a file is renamed.
+when a file is renamed. It does not work for a file that VOOM wrote, such as a converted file: that
+one becomes a new file.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an

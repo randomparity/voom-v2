@@ -105,4 +105,5 @@ This does not hold for a file that a completed scan found gone, under this name 
 because that file was deleted. Nor does it hold for an original that VOOM replaced, unless it was put
 back. A live record comes before a retired one, and among retired ones the last one counts. No scan
 notices when a file is overwritten by another one, so its record is used again if the same bytes with
-the same inode are found later.
+the same inode are found later. A file that VOOM wrote has no recorded inode, so it is a new file
+under another name.
