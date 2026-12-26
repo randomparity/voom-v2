@@ -195,5 +195,8 @@ tried again in a new run over the whole input set.
 - The failed row stays in the prior job only. If the step fails again, the new job records and
   reports it. If it succeeds, the new job has no failure.
 - A `Blocked` row without a failed ticket comes from the planner. That file stays terminal.
-- If another step of the failed phase already made a new version of the file, the resume is refused,
-  as before. A second try would start with that version and never deliver it.
+- If another step of the failed phase already made a new version of the file, the resume is refused.
+  A second try would start with that version and never deliver it. This also holds if the run stopped
+  before it recorded the phase.
+- A successful verification finishes a phase only if all other steps of the file in that phase
+  succeeded too. Otherwise the resume begins the phase again.

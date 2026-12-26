@@ -167,11 +167,7 @@ impl ControlPlane {
         errors: [Option<VoomError>; 3],
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let (phases, file_phases) = self.persist_sliding_phase_summaries(inputs).await?;
-        let mut failure = first_failure(errors);
-        if failure.is_none() {
-            failure = self.blocked_file_error(&file_phases).await?;
-        }
-        if let Some(source) = failure {
+        if let Some(source) = first_failure(errors) {
             return self
                 .finish_sliding_failure(
                     inputs.job_id,

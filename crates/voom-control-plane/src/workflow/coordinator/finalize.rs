@@ -573,7 +573,14 @@ impl ControlPlane {
         let ticket_ids = self
             .ticket_ids_for_phase_file(job_id, phase_ordinal, file.version_id)
             .await?;
-        if let Some(verified) = self.verified_refs_for_tickets(file, &ticket_ids).await? {
+        let states = self.ticket_states(&ticket_ids).await?;
+        // A resume starts after a recorded phase, so it would never try the failed step again.
+        if states.contains(&TicketState::Failed) {
+            return Ok(None);
+        }
+        if states.iter().all(|state| *state == TicketState::Succeeded)
+            && let Some(verified) = self.verified_refs_for_tickets(file, &ticket_ids).await?
+        {
             return self
                 .write_file_row_and_advance(
                     job_id,
@@ -649,7 +656,7 @@ impl ControlPlane {
         match disposition {
             Disposition::Blocked => {
                 // A file the planner blocked has no tickets. The tickets of a file that
-                // failed let a resumed run report the failure again.
+                // failed let a resumed run try the step again.
                 let ticket_ids = self
                     .ticket_ids_for_phase_file(job_id, phase_ordinal, file.version_id)
                     .await?;
@@ -1075,6 +1082,13 @@ impl ControlPlane {
         phase_ordinal: u32,
         file: &PhaseFile,
     ) -> Result<Option<ProducedRefs>, VoomError> {
+        let all_ids = self
+            .ticket_ids_for_phase_file(job_id, phase_ordinal, file.version_id)
+            .await?;
+        let states = self.ticket_states(&all_ids).await?;
+        if states.iter().any(|state| *state != TicketState::Succeeded) {
+            return Ok(None);
+        }
         let (workflow_id, workflow_pattern) = phase_workflow_scope(job_id, phase_ordinal);
         let scope = WorkflowPhaseScope {
             job_id,
@@ -1200,40 +1214,34 @@ impl ControlPlane {
             .await
     }
 
-    /// The first ticket failure behind the `Blocked` rows, whichever attempt recorded it.
-    /// `None` when only the planner blocked files, which is not a failure (ADR 0039).
-    pub(super) async fn blocked_file_error(
+    /// Whether a step of this file failed in the phase.
+    pub(super) async fn phase_step_failed(
         &self,
-        rows: &[FilePhaseSummary],
-    ) -> Result<Option<VoomError>, VoomError> {
-        match self.first_failed_ticket(rows).await? {
-            Some(ticket_id) => self.earlier_ticket_error(ticket_id).await.map(Some),
-            None => Ok(None),
-        }
+        job_id: JobId,
+        phase_ordinal: u32,
+        file_version_id: FileVersionId,
+    ) -> Result<bool, VoomError> {
+        let ticket_ids = self
+            .ticket_ids_for_phase_file(job_id, phase_ordinal, file_version_id)
+            .await?;
+        let states = self.ticket_states(&ticket_ids).await?;
+        Ok(states.contains(&TicketState::Failed))
     }
 
-    /// The ticket of the first step that failed and so blocked a file. The planner blocks a file
-    /// without one.
-    pub(super) async fn first_failed_ticket(
+    pub(super) async fn ticket_states(
         &self,
-        rows: impl IntoIterator<Item = &FilePhaseSummary>,
-    ) -> Result<Option<TicketId>, VoomError> {
-        let mut first = None;
-        for ticket_id in rows
-            .into_iter()
-            .filter(|row| row.outcome == FilePhaseOutcome::Blocked)
-            .flat_map(|row| &row.ticket_ids)
-        {
-            let ticket =
-                self.tickets().get(*ticket_id).await?.ok_or_else(|| {
-                    VoomError::NotFound(format!("blocked file ticket {ticket_id}"))
-                })?;
-            let failed = (ticket.state_changed_at, ticket.id);
-            if ticket.state == TicketState::Failed && first.is_none_or(|first| failed < first) {
-                first = Some(failed);
-            }
+        ticket_ids: &[TicketId],
+    ) -> Result<Vec<TicketState>, VoomError> {
+        let mut states = Vec::with_capacity(ticket_ids.len());
+        for ticket_id in ticket_ids {
+            let ticket = self
+                .tickets()
+                .get(*ticket_id)
+                .await?
+                .ok_or_else(|| VoomError::NotFound(format!("file ticket {ticket_id}")))?;
+            states.push(ticket.state);
         }
-        Ok(first.map(|(_, ticket_id)| ticket_id))
+        Ok(states)
     }
 
     /// Succeed the job and write a zero-count job-grain summary for a run with no

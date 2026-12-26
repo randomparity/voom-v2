@@ -46,7 +46,8 @@ def main():
         subprocess.run([
             "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=60",
             "-f", "lavfi", "-i", "anullsrc=channel_layout=5.1:sample_rate=48000", "-t", "60",
-            "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-metadata:s:a:0", "language=eng", str(run / "input" / "stopped.mp4"),
+            "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-metadata:s:a:0", "language=eng",
+            str(run / "input" / "stopped.mp4"),
         ], check=True)
     original = (source.stat().st_mtime_ns, hashlib.sha256(source.read_bytes()).hexdigest())
     policy = (repo / "crates/voom-control-plane/tests/fixtures/policies/reference-user.voom").read_text()

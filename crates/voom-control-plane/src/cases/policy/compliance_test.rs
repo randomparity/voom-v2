@@ -1388,8 +1388,7 @@ async fn a_resume_tries_a_failed_file_again() {
 }
 
 /// The verification of the phase succeeded, but its other step failed.
-#[tokio::test]
-async fn a_phase_with_a_failed_step_is_not_finished_by_its_other_step() {
+async fn a_verified_file_with_a_failed_step_is_tried_again(on_error: &str) {
     ensure_policy_verify_worker();
     let (cp, _tmp) = cp().await;
     sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
@@ -1402,8 +1401,10 @@ async fn a_phase_with_a_failed_step_is_not_finished_by_its_other_step() {
     let policy = cp
         .create_policy_document(
             "both",
-            "policy \"both\" { phase both { verify artifact \
-             keep audio where language in [\"eng\"] on_error: continue } }",
+            &format!(
+                "policy \"both\" {{ phase both {{ verify artifact \
+                 keep audio where language in [\"eng\"] {on_error} }} }}"
+            ),
         )
         .await
         .unwrap();
@@ -1423,8 +1424,18 @@ async fn a_phase_with_a_failed_step_is_not_finished_by_its_other_step() {
 
     let reason = error.source.to_string();
     assert!(reason.contains("no audio track survived"), "{reason}");
-    let progress = error.partial.unwrap().summary.progress;
-    assert_eq!((progress.completed, progress.failed), (1, 1));
+    assert_eq!(error.partial.unwrap().summary.progress.completed, 1);
+}
+
+#[tokio::test]
+async fn a_continued_phase_is_not_finished_by_one_of_its_steps() {
+    a_verified_file_with_a_failed_step_is_tried_again("on_error: continue").await;
+}
+
+/// The first failure ends this run, so the file gets no row.
+#[tokio::test]
+async fn a_stopped_phase_is_not_finished_by_one_of_its_steps() {
+    a_verified_file_with_a_failed_step_is_tried_again("").await;
 }
 
 /// Scan one file whose only audio is Japanese and one whose only audio is

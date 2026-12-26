@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use voom_core::{FileVersionId, JobId, TicketId, VoomError};
+use voom_store::repo::execution::tickets::TicketState;
 use voom_store::repo::execution::workflow_progress::{
     FileAdmissionTier, FileProgress, FileProgressState, NewFileProgress,
 };
@@ -234,15 +235,8 @@ impl ControlPlane {
             next_ordinal = phase_count;
         } else if file.version_id != state.recorded_tip {
             let (produced, ticket_ids) = self
-                .unfinalized_committed_refs(prior_job_id, next_ordinal, &file)
-                .await?
-                .ok_or_else(|| {
-                    resume_incomplete(format!(
-                        "branch {} changed from version {} to {} without committed \
-                         prior-job evidence for phase {next_ordinal}",
-                        file.branch_id, state.recorded_tip, file.version_id
-                    ))
-                })?;
+                .unrecorded_commit(prior_job_id, next_ordinal, &file, state.recorded_tip)
+                .await?;
             seeds.push(PreparedResumeSeed {
                 phase_ordinal: next_ordinal,
                 branch_id: file.branch_id.clone(),
@@ -313,6 +307,35 @@ impl ControlPlane {
         })
     }
 
+    /// The new version that a phase made before its run stopped without recording the phase.
+    async fn unrecorded_commit(
+        &self,
+        prior_job_id: JobId,
+        phase_ordinal: u32,
+        file: &PhaseFile,
+        recorded_tip: FileVersionId,
+    ) -> Result<(ProducedRefs, Vec<TicketId>), VoomError> {
+        if self
+            .phase_step_failed(prior_job_id, phase_ordinal, recorded_tip)
+            .await?
+        {
+            return Err(resume_incomplete(format!(
+                "branch {} has a new version {} from phase {phase_ordinal}, in which another \
+                 step failed",
+                file.branch_id, file.version_id
+            )));
+        }
+        self.unfinalized_committed_refs(prior_job_id, phase_ordinal, file)
+            .await?
+            .ok_or_else(|| {
+                resume_incomplete(format!(
+                    "branch {} changed from version {recorded_tip} to {} without committed \
+                     prior-job evidence for phase {phase_ordinal}",
+                    file.branch_id, file.version_id
+                ))
+            })
+    }
+
     /// Whether a failed step blocked the file. Its phase then counts as not begun, so that the step
     /// is tried again (ADR 0009).
     async fn enter_failed_phase_again(
@@ -326,8 +349,13 @@ impl ControlPlane {
             return Ok(false);
         };
         // Another step of the phase may have made a new version, which a second try would lose.
+        // The planner blocks a file without a failed ticket.
         if file.version_id != state.recorded_tip
-            || self.first_failed_ticket([*last]).await?.is_none()
+            || last.outcome != FilePhaseOutcome::Blocked
+            || !self
+                .ticket_states(&last.ticket_ids)
+                .await?
+                .contains(&TicketState::Failed)
         {
             return Ok(false);
         }

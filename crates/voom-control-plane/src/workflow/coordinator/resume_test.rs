@@ -514,6 +514,26 @@ async fn a_failed_phase_that_made_a_new_version_is_not_tried_again() {
     assert!(reason.contains("phase-complete branch"), "{reason}");
 }
 
+/// The same when the run stopped before it recorded the failed phase.
+#[tokio::test]
+async fn a_new_version_does_not_finish_a_phase_with_a_failed_step() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(&cp, "/lib/stop/movie.mkv", "stop", reprobe_payload("h264")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", version, 0).await;
+    phase_node_ticket(&cp, prior, 0, "movie", version.0, TicketState::Failed).await;
+    advance_chain_tip(&cp, version, "stop-new", reprobe_payload("hevc")).await;
+
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 3)
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+    let reason = error.to_string();
+    assert!(reason.contains("another step failed"), "{reason}");
+}
+
 #[tokio::test]
 async fn reconcile_resume_keeps_blocked_file_until_terminalization_replays() {
     let (cp, _tmp) = cp().await;
