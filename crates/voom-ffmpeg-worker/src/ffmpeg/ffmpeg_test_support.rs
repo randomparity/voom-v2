@@ -1,6 +1,8 @@
 use serde_json::Value;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+
+use super::{SourceTags, VideoTranscodeInput};
 use voom_worker_protocol::{
     AudioStreamRef, ExtractAudioOutput, ExtractAudioRequest, TranscodeAudioOutput,
     TranscodeAudioRequest, TranscodeAudioSelection, TranscodeAudioSettings, TranscodeVideoProfile,
@@ -327,5 +329,29 @@ pub(super) fn profile_nvenc(decode: voom_core::VideoDecodeMode) -> TranscodeVide
         max_size_percent: None,
         quality_target: None,
         copy_compatible: false,
+    }
+}
+
+pub(super) fn video_source(
+    width: u32,
+    height: u32,
+    forced_subtitle_ordinals: &[usize],
+) -> VideoTranscodeInput<'_> {
+    VideoTranscodeInput {
+        width,
+        height,
+        codec: "hevc",
+        pixel_format: "yuv420p",
+        forced_subtitle_ordinals,
+        has_unnamed_subtitles: false,
+        cover_art: &[],
+        attachment_count: 0,
+        statistics_tags: &[],
+        unstated_colour: &[],
+        unmarked_field_order: None,
+        frame_rate: None,
+        encoder_frame_rate: None,
+        time_base: None,
+        tags: &SourceTags::NONE,
     }
 }

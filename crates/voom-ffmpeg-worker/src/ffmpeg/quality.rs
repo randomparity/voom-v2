@@ -128,12 +128,7 @@ impl<'a> Job<'a> {
             .to_owned();
         let scoring = Scoring {
             metric: target.metric,
-            source_filters: cpu_filters(
-                profile,
-                input.width,
-                input.height,
-                input.unmarked_field_order,
-            ),
+            source_filters: cpu_filters(profile, input.into()),
             pixel_format,
             threads: config.scoring_threads,
             model: score::vmaf_model(width, height),
@@ -297,10 +292,10 @@ impl<'a> Job<'a> {
                 process_timeout: score::time_limit(self.config, self.duration_ms),
                 ..self.config.clone()
             };
-            let frames = self
-                .scoring
-                .run(&config, &path, &self.source_path, &[])
-                .await?;
+            let (frames, ()) = tokio::try_join!(
+                self.scoring.run(&config, &path, &self.source_path, &[]),
+                score::check_rotation(&config, &self.source_path),
+            )?;
             let measured = score::summary(&frames, self.duration_ms);
             verdict = self
                 .plan
