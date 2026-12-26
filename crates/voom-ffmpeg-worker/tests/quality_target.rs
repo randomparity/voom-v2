@@ -399,7 +399,7 @@ async fn an_interlaced_video_whose_colours_change_is_compared_whole() {
 
 #[tokio::test]
 async fn an_interlaced_video_that_states_its_colours_late_keeps_them() {
-    compare_changing(["unknown", "smpte170m"], INTERLACED).await;
+    compare_changing(["unknown", "bt709"], INTERLACED).await;
 }
 
 #[tokio::test]

@@ -62,37 +62,62 @@ fn both_videos_must_have_the_same_number_of_frames() {
     assert!(check_frames(&silent, 1).is_err());
 }
 
+/// Why a video is refused whose pictures change from `first` to `later`.
+fn refusal(first: &str, later: &str, nvidia_decode: bool) -> Option<String> {
+    let line = format!("[graph 0 input @ 0x1] filter context - {first}, incoming frame - {later}");
+    let output = Output {
+        stderr: line.into_bytes(),
+        ..log(1, 1)
+    };
+    let refused = check_picture(&output, nvidia_decode).err();
+    refused.map(|err| err.to_string())
+}
+
 #[test]
 fn a_picture_that_changes_partway_is_refused_unless_only_its_colour_tags_do() {
-    let refusal = |later: &str| {
-        let line = "[graph 0 input from stream 1:0 @ 0x1] filter context - w: 1280 h: 720 fmt: 0 \
-                    csp: unknown range: unknown, incoming frame - ";
-        let output = Output {
-            stderr: format!("{line}{later}\n").into_bytes(),
-            ..log(1, 1)
-        };
-        check_picture(&output).err().map(|err| err.to_string())
-    };
-    assert_eq!(refusal("w: 1280 h: 720 fmt: 0 csp: bt709 range: tv"), None);
+    let first = "w: 1280 h: 720 fmt: 0 csp: unknown range: unknown";
     for (later, reason) in [
+        ("w: 1280 h: 720 fmt: 0 csp: bt709 range: tv", None),
         // FFmpeg 6.1 names no colours.
         (
             "w: 1920 h: 1080 fmt: 0 pts_time: 4",
-            "from 1280x720 to 1920x1080",
+            Some("from 1280x720 to 1920x1080"),
         ),
         (
             "w: 1280 h: 720 fmt: 62 csp: unknown range: tv",
-            "pixel format",
+            Some("pixel format"),
         ),
         (
             "w: 1280 h: 720 fmt: 0 csp: bt2020nc range: tv",
-            "wide colours",
+            Some("wide colours"),
         ),
     ] {
-        let refusal = refusal(later).unwrap();
-        assert!(refusal.contains(reason), "{refusal}");
+        for nvidia_decode in [false, true] {
+            let refusal = refusal(first, later, nvidia_decode);
+            assert_eq!(refusal.is_some(), reason.is_some(), "{refusal:?}");
+            assert!(
+                refusal.unwrap_or_default().contains(reason.unwrap_or("")),
+                "{later}"
+            );
+        }
     }
-    assert!(check_picture(&log(1, 1)).is_ok());
+    assert!(check_picture(&log(1, 1), true).is_ok());
+}
+
+#[test]
+fn colours_that_change_need_software_decoding() {
+    let picture = |colours: &str| format!("w: 720 h: 480 fmt: 0 {colours}");
+    let first = picture("csp: bt709 range: tv");
+    for later in [
+        "csp: smpte170m range: tv",
+        "csp: unknown range: tv",
+        "csp: bt709 range: pc",
+    ] {
+        let later = picture(later);
+        assert_eq!(refusal(&first, &later, false), None);
+        let refused = refusal(&first, &later, true).unwrap();
+        assert!(refused.contains("needs `decode: software`"), "{refused}");
+    }
 }
 
 #[test]
@@ -120,6 +145,7 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
     let scoring = Scoring {
         metric: QualityMetric::Vmaf,
         source_filters: Some("bwdif=mode=send_frame".to_owned()),
+        nvidia_decode: false,
         pixel_format: "yuv420p10le".to_owned(),
         threads: 6,
         model: vmaf_model(3840, 1600),

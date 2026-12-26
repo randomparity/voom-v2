@@ -24,6 +24,8 @@ pub(super) struct Scoring {
     pub(super) metric: QualityMetric,
     /// What the job does to the picture before it encodes it.
     pub(super) source_filters: Option<String>,
+    /// Whether the encode gets its pictures from an NVIDIA decoder.
+    pub(super) nvidia_decode: bool,
     pub(super) pixel_format: String,
     pub(super) threads: usize,
     pub(super) model: &'static str,
@@ -78,7 +80,7 @@ impl Scoring {
         .await
         .map_err(|err| failed(&err))?
         .map_err(|err| failed(&err))?;
-        check_picture(&output)?;
+        check_picture(&output, self.nvidia_decode)?;
         check_frames(&output, scores.len())?;
         Ok(scores)
     }
@@ -172,7 +174,10 @@ fn score(text: &str) -> Option<f64> {
 /// `FFmpeg` reports the pictures that differ from the first one. The encoder gets all of them in the
 /// first one's size and format. What a larger or an HDR part loses by that shows in no score, because
 /// the source goes through the same filters.
-fn check_picture(output: &Output) -> Result<(), FfmpegError> {
+///
+/// An NVIDIA decoder gives the last pictures of a part the colour tags of the next one, so they would
+/// be converted wrongly. Only colours that are unstated at the start are not converted at all.
+fn check_picture(output: &Output, nvidia_decode: bool) -> Result<(), FfmpegError> {
     let log = String::from_utf8_lossy(&output.stderr);
     let changes = log
         .lines()
@@ -184,20 +189,31 @@ fn check_picture(output: &Output) -> Result<(), FfmpegError> {
             words.next().map(str::to_owned)
         };
         let size = |text| Some(format!("{}x{}", value(text, "w:")?, value(text, "h:")?));
-        let is_hdr = |text| value(text, "csp:").is_some_and(|name| name.starts_with("bt2020"));
+        let matrix = |text| value(text, "csp:").filter(|name| name != "unknown");
+        let is_wide = |text| matrix(text).is_some_and(|name| name.starts_with("bt2020"));
+        let is_full = |text| value(text, "range:").as_deref() == Some("pc");
         let change = if size(first) != size(later) {
             let shown = |text| size(text).unwrap_or_else(|| "unknown".to_owned());
-            format!("its size changes from {} to {}", shown(first), shown(later))
+            format!(
+                "its size changes partway from {} to {}",
+                shown(first),
+                shown(later)
+            )
         } else if value(first, "fmt:") != value(later, "fmt:") {
-            "its pixel format changes".to_owned()
-        } else if is_hdr(first) != is_hdr(later) {
-            "it changes between standard and wide colours".to_owned()
+            "its pixel format changes partway".to_owned()
+        } else if is_wide(first) != is_wide(later) {
+            "it changes partway between standard and wide colours".to_owned()
+        } else if nvidia_decode
+            && (is_full(first) != is_full(later)
+                || matrix(first).is_some_and(|name| Some(name) != matrix(later)))
+        {
+            "its colours change partway, which needs `decode: software`".to_owned()
         } else {
             continue;
         };
         return Err(FfmpegError::UnsupportedInput(format!(
             "a video with a quality target needs the same kind of picture from start to end, but \
-             {change} partway"
+             {change}"
         )));
     }
     Ok(())

@@ -129,6 +129,7 @@ impl<'a> Job<'a> {
         let scoring = Scoring {
             metric: target.metric,
             source_filters: cpu_filters(profile, input.into()),
+            nvidia_decode: profile.decode.is_nvidia(),
             pixel_format,
             threads: config.scoring_threads,
             model: score::vmaf_model(width, height),
