@@ -11,13 +11,11 @@ Each case uses a fresh on-disk database and the existing worker fixture.
 A small independent model selects legal repository calls from generated choices,
 including ticket creation, dependency links, readiness, acquisition, heartbeat,
 success, WorkerCrash, terminal MalformedMedia, expiry sweeps and forced release.
-Generating from model state keeps shrinking useful where unconstrained calls
-would mostly hit invalid states. Repository ownership and callers stay unchanged.
+Shrinking preserves trace prerequisites. Ownership and callers stay unchanged.
 
 Drive ManualClock around lease and retry deadlines with deterministic jitter.
-Check early acquisition and eligibility at the retry
-deadline. Expire only strictly overdue leases. Requeue on WorkerCrash or
-expiry only with remaining attempts. Cover forced requeue and terminal release.
+Check early and on-time acquisition. Expire strictly overdue leases. Requeue on
+WorkerCrash or expiry with attempts left. Cover forced requeue and terminal release.
 
 ### Failure model
 
@@ -33,8 +31,9 @@ expiry only with remaining attempts. Cover forced requeue and terminal release.
 - Adding proptest widens the existing registry-to-test-build trust boundary.
   No new production input or trust boundary exists.
 - Developers and CI trust reviewed dependencies. Upstream publishers control crate code.
-- Limit features and use a dev dependency, lockfile checksums, audit and deny.
-  Failures expose package diagnostics. Review the resolved graph.
+- Limit features, review the graph and use lockfile checksums, audit and deny.
+  Only rand_core@0.10.1 bypasses duplicate detection for this change. The exception
+  applies workspace-wide. Remove it when the proptest and workspace graphs converge.
 - Malicious upstream code can still run during testing. Supply-chain isolation is
   outside this test change and remains a build environment responsibility.
 
@@ -50,11 +49,12 @@ tickets, including later readiness probes. Fail on unexpected repository errors.
 - Mode: focused-test. The generated transitions and invariants in
   `ticket_property` must fail if expiry includes the exact deadline. Probe a dependent
   before and after prerequisite success and expect Pending then Ready with a newer epoch.
-  Restore that local mutation and run
-  `cargo test -p voom-store --test tickets ticket_property`.
+  Restore the guard and run `cargo test -p voom-store --test tickets ticket_property`.
   Confirm default `just ci` exercises the suite in roughly ten seconds or less.
 - Mode: focused-test. Check the dev dependency with
   `cargo tree -p voom-store --edges normal,build --locked` and
   `cargo tree -p voom-store --edges dev --locked`.
   A production inclusion or missing dev edge fails this check.
   Verify current stable and explain the dependency in the PR.
+- Mode: focused-test. `just deny` rejects the rand_core duplicate before the
+  exception. Verify it passes with that exact exception and no other policy edits.
