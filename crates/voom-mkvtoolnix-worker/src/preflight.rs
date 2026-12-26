@@ -14,8 +14,13 @@ pub struct MkvmergeConfig {
     pub command: PathBuf,
     pub provider_version: String,
     pub timeout: Duration,
+    /// `mkvmerge` gets the time limit again for every so many bytes of its source.
+    pub(crate) bytes_per_timeout: u64,
     pub(crate) tool_runs: ToolRunRecorder,
 }
+
+/// With two hours, enough for storage that reads and writes 1.1 MB per second at the same time.
+const BYTES_PER_TIMEOUT: u64 = 8_000_000_000;
 
 impl MkvmergeConfig {
     #[must_use]
@@ -24,15 +29,15 @@ impl MkvmergeConfig {
             command,
             provider_version,
             timeout,
+            bytes_per_timeout: BYTES_PER_TIMEOUT,
             tool_runs: ToolRunRecorder::default(),
         }
     }
 
-    /// The config for work on a file of this size: `mkvmerge` gets the time limit again for every
-    /// 8 GB, which is enough for storage that reads and writes 1.2 MB per second.
+    /// The config for work on a file of this size.
     #[must_use]
     pub(crate) fn for_size(&self, bytes: u64) -> Self {
-        let times = bytes.div_ceil(8_000_000_000).max(1);
+        let times = bytes.div_ceil(self.bytes_per_timeout).max(1);
         Self {
             timeout: self
                 .timeout
@@ -47,6 +52,7 @@ impl MkvmergeConfig {
             command: PathBuf::from("mkvmerge"),
             provider_version: "mkvmerge v80.0 ('Roundabout') 64-bit".to_owned(),
             timeout: Duration::from_secs(5),
+            bytes_per_timeout: BYTES_PER_TIMEOUT,
             tool_runs: ToolRunRecorder::default(),
         }
     }

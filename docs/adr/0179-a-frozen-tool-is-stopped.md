@@ -55,8 +55,11 @@ system:
 
 - FFmpeg and ffprobe get two hours for every started five minutes of media, and at most a week. That
   is 24 times the length, so a film with 24 pictures per second can be encoded at one picture per
-  second. Media without a known length keep two hours.
-- mkvmerge gets two hours for every started 8 GB of its source, which is 1.2 MB per second.
+  second. Media without a known length keep two hours. Media that state a shorter length than they
+  have get only the time for that length, for example transport streams that were joined.
+- mkvmerge gets two hours for every started 8 GB of its source, which is about 1.1 MB per second for
+  reading and the same for writing.
 
 Where this decision says that a freeze lasts until the two-hour limit, it now lasts until that longer
-limit: two days for a film of two hours. The limit is not a setting.
+limit: two days for a film of two hours. The same holds for the two hours of the check of a finished
+file (ADR 0183). The limit is not a setting.

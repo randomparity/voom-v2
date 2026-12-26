@@ -45,8 +45,7 @@ with a changing frame rate and with tracks that begin late.
   program streams (`.mpg`, `.vob`), Ogg, and MP4 in fragments. A track that was cut
   just where another, shorter track of the original ends looks like that track.
 - A recording that begins between two key frames counts as damaged, so it is not replaced.
-- FFmpeg may read one file for 24 times its length, as in every other operation (ADR 0179). A longer
-  check fails.
+- FFmpeg may read one file for two hours, as in every other operation. A longer check fails.
 - Decoding takes time: measured at 9 to 11 times playback speed with four threads. Reading the
   original takes as long as a copy of it.
 - An FFmpeg worker needs `check_finished_file` in its configured operations. Without such a worker
