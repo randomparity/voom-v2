@@ -321,6 +321,42 @@ async fn missing_audio_is_found() {
     }
 }
 
+/// The second track of the original has a pause from 4 to 8 seconds.
+#[tokio::test]
+async fn sound_lost_in_a_track_is_found_when_another_track_has_a_pause() {
+    let files = Files::new();
+    files.original();
+    let pause = without_sound(r"between(pts*tb\,4\,8)");
+    let copy = [
+        "-i",
+        "original.mkv",
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-c:a",
+        "aac",
+    ];
+    files.ffmpeg(&[&copy[..], &["-bsf:a:1", &pause]].concat(), "pause.mkv");
+    std::fs::rename(files.path("pause.mkv"), files.path("original.mkv")).unwrap();
+    let maps = ["-i", "original.mkv", "-map", "0", "-c:v", "copy"];
+    files.ffmpeg(&[&maps[..], &["-c:a", "aac"]].concat(), "finished.mkv");
+    assert_eq!(files.check().await.unwrap().problems, Vec::<String>::new());
+
+    for lost in [r"between(pts*tb\,9\,11)", r"between(pts*tb\,5\,7)"] {
+        let lost = without_sound(lost);
+        let codecs = ["-c:a", "aac", "-bsf:a:0", &lost];
+        files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
+
+        let problems = files.check().await.unwrap().problems;
+
+        assert!(
+            problems.len() == 1 && problems[0].starts_with("audio track 1 has sound"),
+            "{lost}: {problems:?}"
+        );
+    }
+}
+
 /// The pictures that are left are at equal distances.
 #[tokio::test]
 async fn missing_pictures_are_found_wherever_they_are() {

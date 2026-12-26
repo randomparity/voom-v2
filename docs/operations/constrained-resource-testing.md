@@ -46,6 +46,19 @@ The CPU-load cell deliberately omits `--load` from its preflight. Debt record
 used to outlive the wrapped command; the wrapper now reaps them on normal, failing, and interrupted
 exits. Fresh, isolated runners remain the scheduled-run design.
 
+## Disk exhaustion
+
+A separate Linux job runs `just test-enospc`. To reproduce it, use a trusted
+checkout with Rust, just, Bash, GNU coreutils, util-linux and non-interactive
+sudo permission to mount and unmount tmpfs. Run the recipe as your usual user.
+Only the mount and unmount commands request elevation.
+
+The fixture checks a private 16 MiB tmpfs before testing the backup worker
+and SQLite ticket promotion. The tests check cleanup and further work after
+a failed copy, and rollback and recovery after a failed WAL write. Both cases
+are ignored in ordinary runs. The shell checks teardown even on test failure.
+A scheduled failure uses the same notification job as the resource matrix.
+
 ## Failure reporting
 
 A failed scheduled run opens a GitHub issue containing the Actions run URL. Manual-dispatch

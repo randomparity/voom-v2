@@ -427,6 +427,21 @@ async fn handler_maps_mkvmerge_timeout_to_external_system_unavailable() {
 }
 
 #[tokio::test]
+async fn a_large_source_gets_more_time() {
+    let mut fixture =
+        remux_fixture_with_mkvmerge(&fake_mkvmerge_body_with_provider_timeout()).await;
+    // The run takes two seconds. The source has five bytes.
+    fixture.config.timeout = std::time::Duration::from_secs(1);
+    fixture.config.bytes_per_timeout = 1;
+
+    let err = handle_remux(&fixture.request, &fixture.config)
+        .await
+        .unwrap_err();
+
+    assert!(!err.to_string().contains("timed out"), "{err}");
+}
+
+#[tokio::test]
 async fn handler_rejects_selected_stream_mismatch() {
     let fixture = remux_fixture_with_output_probe(vec!["stream-0"], vec![]).await;
 
@@ -1069,6 +1084,7 @@ async fn remux_fixture_with_mkvmerge(body: &str) -> RemuxFixture {
             command,
             provider_version: "mkvmerge v80.0 ('Roundabout') 64-bit".to_owned(),
             timeout: std::time::Duration::from_secs(5),
+            bytes_per_timeout: 1_000,
             tool_runs: voom_worker_protocol::ToolRunRecorder::default(),
         },
     }

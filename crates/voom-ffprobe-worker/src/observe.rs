@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use voom_worker_protocol::ObservedFileFacts;
 use voom_worker_protocol::file_observation::{self, FileObservationError};
@@ -10,6 +11,16 @@ use crate::WorkerError;
 
 pub async fn observe_file_facts(path: &Path) -> Result<ObservedFileFacts, WorkerError> {
     file_observation::observe_file_facts(path)
+        .await
+        .map_err(|err| worker_error(path, err))
+}
+
+/// [`observe_file_facts`] that counts the bytes it reads.
+pub(crate) async fn observe_file_facts_counted(
+    path: &Path,
+    bytes_read: &AtomicU64,
+) -> Result<ObservedFileFacts, WorkerError> {
+    file_observation::observe_file_facts_counted(path, bytes_read)
         .await
         .map_err(|err| worker_error(path, err))
 }

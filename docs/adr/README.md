@@ -166,3 +166,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0183](0183-check-a-finished-file-against-its-original.md) | Check a finished file against its original | Accepted |
 | [0184](0184-replace-originals-with-a-holding-folder.md) | Replace originals with their converted files, and hold the originals | Accepted |
 | [0185](0185-delete-held-originals-after-a-waiting-time.md) | Delete held originals after a waiting time, and replace originals during a run | Accepted |
+| [0186](0186-discard-stale-disk-connections.md) | Discard stale disk connections after rollback | Accepted |

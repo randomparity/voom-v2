@@ -7,7 +7,6 @@ use std::process::Output;
 
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::time::Duration;
 use voom_core::QualityMetric;
 use voom_worker_protocol::{MediaTool, QualityScores, Score, ToolRunPurpose};
 
@@ -342,13 +341,6 @@ pub(crate) const fn quality_test_graphs(
         ),
         QualityMetric::Xpsnr => ("xpsnr", &["[0:v][1:v]xpsnr"]),
     }
-}
-
-/// The time a score may take. Reading both videos takes a fixed share of their length.
-pub(super) fn time_limit(config: &FfmpegConfig, duration_ms: u64) -> Duration {
-    config
-        .process_timeout
-        .max(Duration::from_millis(duration_ms.saturating_mul(6)))
 }
 
 #[cfg(test)]

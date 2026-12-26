@@ -7,15 +7,18 @@ async fn hashes_fixture_bytes_with_independently_computed_blake3() {
     let bytes = b"voom fixture bytes for hashing 0x01 0x02".repeat(1000);
     std::fs::write(dir.path().join("movie/file.mkv"), &bytes).unwrap();
 
+    let bytes_read = AtomicU64::new(0);
     let result = hash_file_in_root(
         dir.path(),
         &HashFileRequest {
             provider_locator: dir.path().display().to_string(),
             provider_relative_locator: "movie/file.mkv".to_owned(),
         },
+        &bytes_read,
     )
     .await
     .unwrap();
+    assert_eq!(bytes_read.into_inner(), bytes.len() as u64);
 
     // The published identity must equal an independent BLAKE3 of the bytes:
     // any other value would poison scan-session agreement.
@@ -43,6 +46,7 @@ async fn reports_file_key_from_pre_read_stat() {
             provider_locator: dir.path().display().to_string(),
             provider_relative_locator: "clip.mkv".to_owned(),
         },
+        &AtomicU64::new(0),
     )
     .await
     .unwrap();
@@ -65,10 +69,10 @@ async fn hardlink_pair_reports_same_dev_ino_and_nlink_two() {
         provider_locator: dir.path().display().to_string(),
         provider_relative_locator: locator.to_owned(),
     };
-    let first = hash_file_in_root(dir.path(), &request("a.mkv"))
+    let first = hash_file_in_root(dir.path(), &request("a.mkv"), &AtomicU64::new(0))
         .await
         .unwrap();
-    let second = hash_file_in_root(dir.path(), &request("b.mkv"))
+    let second = hash_file_in_root(dir.path(), &request("b.mkv"), &AtomicU64::new(0))
         .await
         .unwrap();
 
@@ -91,6 +95,7 @@ async fn missing_file_maps_to_artifact_unavailable_with_not_found_code() {
             provider_locator: dir.path().display().to_string(),
             provider_relative_locator: "ghosts/x.mkv".to_owned(),
         },
+        &AtomicU64::new(0),
     )
     .await
     .unwrap_err();
@@ -113,7 +118,7 @@ async fn drift_between_stats_is_terminal_checksum_mismatch_without_facts() {
 
     let mut file = tokio::fs::File::from(resolved.file);
     let pre = stat_facts(&file.metadata().await.unwrap());
-    let _hash = read_hash(&mut file).await.unwrap();
+    let _hash = read_hash(&mut file, &AtomicU64::new(0)).await.unwrap();
 
     // Same-inode truncate + rewrite with a different length so even coarse
     // mtime granularity detects drift.
@@ -207,7 +212,7 @@ async fn file_spanning_several_chunks_hashes_across_chunk_boundaries() {
     let resolved = resolve_in_root(dir.path(), "big.bin").unwrap();
     let mut file = tokio::fs::File::from(resolved.file);
 
-    let digest = read_hash(&mut file).await.unwrap();
+    let digest = read_hash(&mut file, &AtomicU64::new(0)).await.unwrap();
 
     assert_eq!(digest, blake3::hash(&bytes).to_hex().to_string());
 }
@@ -234,6 +239,7 @@ async fn hash_result_reports_pre_read_ctime() {
             provider_locator: dir.path().display().to_string(),
             provider_relative_locator: "ctime.mkv".to_owned(),
         },
+        &AtomicU64::new(0),
     )
     .await
     .unwrap();

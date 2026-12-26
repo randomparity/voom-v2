@@ -81,3 +81,17 @@ fn preflight_runs_mkvmerge_with_utf8_locale() {
 
     preflight_mkvmerge(&command).unwrap();
 }
+
+#[test]
+fn mkvmerge_gets_the_limit_again_for_every_8_gb() {
+    let config = MkvmergeConfig::new(
+        "mkvmerge".into(),
+        "test".to_owned(),
+        Duration::from_hours(2),
+    );
+    let hours = |bytes| config.for_size(bytes).timeout.as_secs() / 3600;
+
+    assert_eq!([0, 8_000_000_000].map(hours), [2; 2]);
+    assert_eq!(hours(8_000_000_001), 4);
+    assert_eq!(hours(60_000_000_000), 16);
+}

@@ -18,6 +18,8 @@ use crate::envelope::{Local, emit_err_with_data_and_warnings, emit_ok};
 const DEFAULT_IDLE_TIMEOUT_SECONDS: u32 = 600;
 /// How often the CLI re-reads the session while waiting.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long after its deadline a session may still end.
+const PUBLICATION_GRACE: Duration = Duration::from_mins(1);
 
 /// The request outcome: the durable session and its ready ticket.
 #[derive(Debug, Serialize)]
@@ -123,18 +125,16 @@ async fn run_root(
     }
 }
 
-/// Poll the session until it reaches a terminal state, bounded by the granted
-/// idle timeout plus a publication grace window.
+/// Poll the session until it reaches a terminal state, or until its deadline
+/// has passed by a publication grace window. Work on the scan moves the deadline.
 async fn wait_for_terminal(
     cp: &voom_control_plane::ControlPlane,
     local: Local,
     scan_session_id: u64,
 ) -> io::Result<i32> {
     let session_id = voom_core::ScanSessionId(scan_session_id);
-    let deadline = std::time::Instant::now()
-        + Duration::from_secs(u64::from(DEFAULT_IDLE_TIMEOUT_SECONDS) + 60);
     loop {
-        match cp.scan_session(session_id).await {
+        let progress_deadline = match cp.scan_session(session_id).await {
             Ok(session) => {
                 if is_terminal(session.status) {
                     let status = session.status.as_str().to_owned();
@@ -157,6 +157,7 @@ async fn wait_for_terminal(
                     )
                     .map(|()| if succeeded { 0 } else { 2 });
                 }
+                session.progress_deadline_at
             }
             Err(err) => {
                 let message = err.to_string();
@@ -171,8 +172,8 @@ async fn wait_for_terminal(
                 )?;
                 return Ok(2);
             }
-        }
-        if std::time::Instant::now() >= deadline {
+        };
+        if cp.clock().now() >= progress_deadline + PUBLICATION_GRACE {
             emit_err_with_data_and_warnings(
                 "scan",
                 serde_json::json!({ "scan_session_id": scan_session_id }),

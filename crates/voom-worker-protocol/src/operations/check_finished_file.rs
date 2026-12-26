@@ -45,6 +45,10 @@ pub struct StreamContent {
     /// How long a decoded audio track has nothing between its frames, in pauses of more than 50 ms.
     /// It is 0 for an original whose audio was not decoded.
     pub pauses_ms: i64,
+    /// The start and end of each of these pauses, in milliseconds. Only the check itself needs them,
+    /// so they are not part of the message.
+    #[serde(skip)]
+    pub pauses: Vec<(i64, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

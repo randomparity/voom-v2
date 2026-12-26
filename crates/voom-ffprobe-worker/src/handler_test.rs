@@ -123,15 +123,17 @@ fn held_operation_handler(
     Arc::new(move |req| {
         let release = release.clone();
         let calls = calls.clone();
+        let progress = Arc::new(AtomicU64::new(0));
         Box::pin(async move {
             stream_operation(
                 req.lease_id,
                 OffsetDateTime::now_utc(),
                 req.progress_idle_deadline_ms,
                 voom_worker_protocol::ToolRunRecorder::channel().1,
+                progress.clone(),
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    release.notified().await;
+                    count_while(&progress, release.notified()).await;
                     if fail {
                         Err(malformed_worker_result(
                             "controlled_error",
@@ -212,7 +214,9 @@ async fn guarded_probe_follows_the_reuse_list_on_the_test_root() {
     let config = fixture_ffprobe(dir.path());
     let request = guarded_request(&media);
 
-    let result = Box::pin(probe_file(&request, &config)).await.unwrap();
+    let result = Box::pin(probe_file(&request, &config, &AtomicU64::new(0)))
+        .await
+        .unwrap();
 
     if reuse_listed(&media) {
         assert_eq!(result.hash_source, Some(voom_core::HashSource::Reused));
@@ -229,7 +233,9 @@ async fn guarded_probe_follows_the_reuse_list_on_the_test_root() {
         .unwrap()
         .set_modified(original_mtime)
         .unwrap();
-    let err = Box::pin(probe_file(&request, &config)).await.unwrap_err();
+    let err = Box::pin(probe_file(&request, &config, &AtomicU64::new(0)))
+        .await
+        .unwrap_err();
     assert_eq!(
         err.failure_class(),
         voom_core::FailureClass::ArtifactChecksumMismatch
@@ -251,8 +257,14 @@ async fn unguarded_probe_sets_no_hash_source() {
         ..guarded_request(&media)
     };
 
-    let result = Box::pin(probe_file(&request, &config)).await.unwrap();
+    let progress = AtomicU64::new(0);
 
+    let result = Box::pin(probe_file(&request, &config, &progress))
+        .await
+        .unwrap();
+
+    let read_twice = 2 * u64::try_from(b"output bytes".len()).unwrap();
+    assert!(progress.into_inner() >= read_twice);
     assert_eq!(result.hash_source, None);
     assert!(
         serde_json::to_value(&result)
@@ -337,6 +349,54 @@ async fn normalization_classification_survives_http_terminal_frames() {
     }
 }
 
+/// A read that never returns, after one byte.
+#[tokio::test]
+async fn a_read_that_hangs_does_not_report() {
+    let handler: OperationHandler = Arc::new(|req| {
+        Box::pin(async move {
+            stream_operation(
+                req.lease_id,
+                OffsetDateTime::now_utc(),
+                200,
+                voom_worker_protocol::ToolRunRecorder::channel().1,
+                Arc::new(AtomicU64::new(1)),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(sample_result())
+                },
+            )
+        })
+    });
+    let credentials = WorkerCredentials {
+        worker_id: voom_core::WorkerId(7),
+        worker_epoch: 3,
+        secret: secrecy::SecretString::from("test-secret"),
+    };
+    let server = HttpServer::new(credentials.clone(), handler)
+        .serve(([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let work = OperationRequest {
+        operation: OperationKind::ProbeFile,
+        lease_id: voom_core::LeaseId(42),
+        payload: serde_json::json!({}),
+        heartbeat_deadline_ms: 2_000,
+        progress_idle_deadline_ms: 200,
+    };
+    let mut dispatch = HttpClient::new(server.bound)
+        .dispatch(&credentials, "hanging-read", work)
+        .await
+        .unwrap();
+
+    let mut reports = 0;
+    while let NdjsonOutcome::Frame(_) = dispatch.frames.next_frame().await.unwrap() {
+        reports += 1;
+    }
+
+    // The first report, and one for the byte before the read hung.
+    assert_eq!(reports, 2);
+}
+
 struct SetOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for SetOnDrop {
@@ -354,6 +414,7 @@ async fn the_probe_ends_when_its_caller_goes_away() {
         OffsetDateTime::UNIX_EPOCH,
         60_000,
         voom_worker_protocol::ToolRunRecorder::channel().1,
+        Arc::new(AtomicU64::new(0)),
         async move {
             let _guard = guard;
             std::future::pending().await
