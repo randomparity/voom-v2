@@ -472,10 +472,15 @@ old file fails with `is gone or has changed since this input set was made`, and 
 the other files if the policy says `on_error: continue`. If the policy has nothing to do for the old
 file, the run does not report the change. Make a new input set to work on the new file.
 
-If you delete or edit a converted file while its original is still in the library, the end of the next
-successful scan goes back to the original, and a new run converts it again. An edited converted file
-becomes a new file of its own, and the new result gets another name if that one is taken. This waits
-for a later scan while a job still works on the file.
+If you renamed the old file to make room for the new one, the old file keeps its record under its new
+name, and runs over the older input set work on it there. This needs inode numbers that stay the same
+when a file is renamed. It does not work for a file that VOOM wrote, such as a converted file: that
+one becomes a new file.
+
+If you delete, edit, move or rename a converted file while its original is still in the library, the
+end of the next successful scan goes back to the original, and a new run converts it again. A
+converted file that is still in the library becomes a new file of its own, and the new result gets
+another name if that one is taken. This waits for a later scan while a job still works on the file.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an

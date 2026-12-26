@@ -25,7 +25,7 @@ use voom_events::{Event, SubjectType};
 use voom_store::repo::media::bundles::{BundleMember, BundleMemberRole, NewBundleMember};
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome, NewMediaSnapshot};
 use voom_store::repo::media::scan_facts::{
-    ScannedAddressMatch, changed_file_in_use_in_tx, find_live_hardlink_location_in_tx,
+    ScannedAddressMatch, changed_file_in_use_in_tx, find_linked_location_in_tx,
     find_live_scanned_address_in_tx, record_scan_fact_in_tx,
 };
 use voom_store::repo::scan::sessions::ScanObservation;
@@ -308,7 +308,7 @@ async fn resolve_hardlink(
     let content = (candidate.content_hash.as_str(), candidate.size_bytes);
     let locator = provider_relative_locator;
     let Some(matched) =
-        find_live_hardlink_location_in_tx(tx, dev, ino, storage_root_id, locator, content).await?
+        find_linked_location_in_tx(tx, dev, ino, storage_root_id, locator, content).await?
     else {
         return Ok(None);
     };

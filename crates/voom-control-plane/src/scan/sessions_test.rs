@@ -3292,6 +3292,35 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn a_renamed_file_that_was_deleted_later_is_a_new_file_when_it_comes_back() {
+        let fixture = fixture().await;
+        let file = |path, content, ino| {
+            let mut file = seen(path, content, Some("film"));
+            file.evidence.as_mut().unwrap().file_key = Some(voom_core::FileKeyFacts {
+                dev: 1,
+                ino,
+                nlink: 1,
+            });
+            file
+        };
+        let new = || file("film.mkv", 'b', 2);
+        whole_scan(&fixture, vec![file("film.mkv", 'a', 1)]).await;
+        whole_scan(&fixture, vec![new(), file("film.old.mkv", 'a', 1)]).await;
+        assert_eq!(whole_scan(&fixture, vec![new()]).await, 1);
+        whole_scan(&fixture, vec![new(), file("film.back.mkv", 'a', 1)]).await;
+
+        assert_eq!(
+            files(&fixture.cp).await,
+            [
+                "-film.mkv a 1",
+                "film.mkv b 2",
+                "-film.old.mkv a 1",
+                "film.back.mkv a 3"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_sidecar_stays_when_its_file_is_replaced_under_another_name() {
         let fixture = fixture().await;
         let old = with_sidecar(seen("a.avi", 'a', Some("old")), "a.srt", '5');
