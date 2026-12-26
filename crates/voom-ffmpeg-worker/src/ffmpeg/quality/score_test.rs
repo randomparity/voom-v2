@@ -188,3 +188,72 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
         assert_eq!(vmaf_model(width, height), model);
     }
 }
+
+/// Scores with a stub that ends its first `failing` runs with `end`. Returns the result and how
+/// each recorded run ended.
+async fn scores_with_stub(
+    end: &str,
+    failing: usize,
+) -> (
+    Result<Vec<f64>, FfmpegError>,
+    Vec<(Option<i32>, Option<i32>)>,
+) {
+    let folder = tempfile::tempdir().unwrap();
+    let ffmpeg = folder.path().join("ffmpeg");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo run >> runs\n\
+         if [ $(wc -l < runs) -le {failing} ]; then\n\
+         printf 'Frame,vmaf,\\n0,1,\\n1,1,\\n2,1,\\n' > new.scores\n\
+         {end}\n\
+         fi\n\
+         printf 'Frame,vmaf,\\n0,97.25,\\n1,88.5,\\n' > new.scores\n\
+         echo 'Input stream #0:0 (video): 2 frames decoded; ' >&2\n\
+         echo 'Input stream #1:0 (video): 2 frames decoded; ' >&2\n"
+    );
+    voom_test_support::executable::write_executable(&ffmpeg, script).unwrap();
+    let (recorder, mut reports) = voom_worker_protocol::ToolRunRecorder::channel();
+    let timeout = tokio::time::Duration::from_secs(30);
+    let mut config = FfmpegConfig::new(ffmpeg, "ffprobe".into(), "test".to_owned(), timeout);
+    config.tool_runs = recorder;
+    let scoring = Scoring {
+        metric: QualityMetric::Vmaf,
+        source_filters: None,
+        pixel_format: "yuv420p".to_owned(),
+        threads: 4,
+        model: vmaf_model(640, 480),
+    };
+    let encoded = folder.path().join("new.mkv");
+    let result = scoring
+        .run(&config, &encoded, Path::new("old.mkv"), &[])
+        .await;
+    let mut ends = Vec::new();
+    while let Some(report) = reports.try_next() {
+        if let voom_worker_protocol::ToolRunReport::Ended(end) = report {
+            ends.push((end.exit_code, end.signal));
+        }
+    }
+    (result, ends)
+}
+
+#[tokio::test]
+async fn a_score_is_measured_once_more_after_a_crash() {
+    let crash = "kill -SEGV $$";
+    let (scores, ends) = scores_with_stub(crash, 1).await;
+    assert_eq!(scores.unwrap(), [97.25, 88.5]);
+    assert_eq!(ends, [(None, Some(11)), (Some(0), None)]);
+
+    let (scores, ends) = scores_with_stub(crash, 2).await;
+    assert!(matches!(scores, Err(FfmpegError::Crashed(_))), "{scores:?}");
+    assert_eq!(ends, [(None, Some(11)); 2]);
+}
+
+#[tokio::test]
+async fn a_score_that_fails_in_another_way_is_not_repeated() {
+    let (scores, ends) = scores_with_stub("exit 1", 1).await;
+    assert!(
+        matches!(scores, Err(FfmpegError::FfmpegFailed(_))),
+        "{scores:?}"
+    );
+    assert_eq!(ends, [(Some(1), None)]);
+}

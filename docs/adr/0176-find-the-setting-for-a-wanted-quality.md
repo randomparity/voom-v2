@@ -70,3 +70,17 @@ each file. Nothing measured a result. The design has the measurements this decis
   320 for one file.
 - **Declare the metrics in the agent's configuration.** judgment: the operator would have to know how
   FFmpeg was built, and a wrong value would fail only at the first file.
+
+## Later decision (2026-12-26, #1319)
+
+One crash of FFmpeg while it scores no longer repeats the whole job. The worker runs that score once
+more. A second crash of the same score ends the job as a crash of the tool, and the step has its
+second attempt as before ([ADR 0172](0172-one-more-attempt-after-a-crash.md)). Each crashed run is
+recorded. Any other failure, and a crash of an encode, are handled as before.
+
+The reason is a race in libvmaf 3.0.0, which current distributions ship. It crashed 6 of 2,970 short
+scores with 4 threads, and one job runs up to 160 of them. libvmaf 3.1.0 has the fix.
+
+- **Score with one thread.** verified: it did not crash in 4,576 scores, but a score of 100 full HD
+  pictures took 6.4 instead of 2.3 seconds with four scores at once (libvmaf 3.0.0, Linux).
+- **Require libvmaf 3.1.0.** judgment: it excludes the FFmpeg of current distributions.

@@ -124,6 +124,9 @@ A step is tried once more in the same run when its worker or its media tool cras
 once, and so is a second crash. To try such a file again, resume the job. The second attempt starts
 the step again from the beginning; `voom file explain` shows both attempts.
 
+A crash while the quality of a video is scored repeats only that score, once. `voom file explain` then
+shows the crashed run in a step that succeeded. libvmaf 3.0.0 has a known fault that does this rarely.
+
 The second attempt of a step on a storage owner's node waits for that node, also when its agent has
 ended after too many crashes. Start the agent again. If the node is gone for good, cancel the job.
 
