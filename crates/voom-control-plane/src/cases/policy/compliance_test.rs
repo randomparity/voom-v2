@@ -1374,16 +1374,14 @@ async fn retire_record_of(cp: &crate::ControlPlane, name: &str) {
 async fn a_retired_file_fails_alone_in_a_run_and_its_resumes(deleted: bool) {
     let (cp, _tmp) = cp().await;
     let media_dir = tempfile::tempdir().unwrap();
-    let folder = media_dir.path().join("folder");
-    tokio::fs::create_dir(&folder).await.unwrap();
     let files = [
-        (folder.join("changed.mkv"), &b"old"[..]),
+        (media_dir.path().join("changed.mkv"), &b"old"[..]),
         (media_dir.path().join("whole.mkv"), &b"whole"[..]),
     ];
     let run = verify_policy_run(&cp, &files, "continue").await;
     retire_record_of(&cp, "changed.mkv").await;
     if deleted {
-        tokio::fs::remove_dir_all(&folder).await.unwrap();
+        tokio::fs::remove_file(&files[0].0).await.unwrap();
     }
 
     let mut prior = None;

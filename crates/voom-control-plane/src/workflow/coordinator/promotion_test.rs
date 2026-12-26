@@ -1955,7 +1955,10 @@ async fn an_original_that_a_scan_found_gone_keeps_its_path_in_the_layout() {
     let original = recordless_result(&cp, &path).await;
     let before = cp.asset_source_path(original.asset_id).await.unwrap();
     assert_eq!(before.as_ref(), Some(&path));
-    tokio::fs::remove_file(&path).await.unwrap();
+    // Its folder is gone as well.
+    tokio::fs::remove_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
     let retired = sqlx::query("UPDATE file_locations SET retired_at = observed_at WHERE id = ?")
         .bind(i64::try_from(original.location_id.0).unwrap())
         .execute(cp.pool_for_test())
