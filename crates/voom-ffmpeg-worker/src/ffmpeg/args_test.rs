@@ -5,7 +5,7 @@ use super::*;
 use crate::ffmpeg::FfmpegError;
 use crate::ffmpeg::ffmpeg_test_support::{
     profile_1080p, profile_libaom, profile_nvenc, profile_svtav1, profile_vaapi,
-    profile_x265_main10,
+    profile_x265_main10, video_source,
 };
 
 #[test]
@@ -121,14 +121,14 @@ fn container_args_unsupported_container_is_error() {
 #[test]
 fn scale_args_not_emitted_when_within_cap() {
     let profile = profile_1080p(); // max 1920x1080
-    assert!(cpu_filter_args(&profile, 1280, 720, None).is_empty());
-    assert!(cpu_filter_args(&profile, 1920, 1080, None).is_empty());
+    assert!(cpu_filter_args(&profile, video_source(1280, 720, &[])).is_empty());
+    assert!(cpu_filter_args(&profile, video_source(1920, 1080, &[])).is_empty());
 }
 
 #[test]
 fn scale_args_emitted_when_exceeds_cap() {
     let profile = profile_1080p(); // max 1920x1080
-    let args = cpu_filter_args(&profile, 3840, 2160, None);
+    let args = cpu_filter_args(&profile, video_source(3840, 2160, &[]));
     let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(strs[0], "-vf");
     assert!(strs[1].contains("scale="));
@@ -139,7 +139,7 @@ fn scale_args_emitted_when_exceeds_cap() {
 #[test]
 fn scale_args_not_emitted_when_no_cap_set() {
     let profile = TranscodeVideoProfile::default_hevc(); // no max_width/max_height
-    assert!(cpu_filter_args(&profile, 9999, 9999, None).is_empty());
+    assert!(cpu_filter_args(&profile, video_source(9999, 9999, &[])).is_empty());
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn scale_args_emitted_for_width_only_cap_when_source_wider() {
     let mut profile = profile_1080p();
     profile.max_width = Some(1920);
     profile.max_height = None;
-    let args = cpu_filter_args(&profile, 3840, 1080, None);
+    let args = cpu_filter_args(&profile, video_source(3840, 1080, &[]));
     let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(strs[0], "-vf");
     assert!(strs[1].contains("min(1920,iw)"));
@@ -158,7 +158,7 @@ fn scale_args_emitted_for_height_only_cap_when_source_taller() {
     let mut profile = profile_1080p();
     profile.max_width = None;
     profile.max_height = Some(1080);
-    let args = cpu_filter_args(&profile, 1920, 2160, None);
+    let args = cpu_filter_args(&profile, video_source(1920, 2160, &[]));
     let strs: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(strs[0], "-vf");
     assert!(strs[1].contains("min(1080,ih)"));
@@ -169,7 +169,7 @@ fn scale_args_not_emitted_for_single_cap_within_bound() {
     let mut profile = profile_1080p();
     profile.max_width = Some(1920);
     profile.max_height = None;
-    assert!(cpu_filter_args(&profile, 1280, 9999, None).is_empty());
+    assert!(cpu_filter_args(&profile, video_source(1280, 9999, &[])).is_empty());
 }
 
 /// Rate control is stated on every VAAPI shape, never inherited. `auto` is
@@ -442,7 +442,8 @@ fn the_filters_stay_only_for_a_quality_target_with_frames_in_system_memory() {
         worst_scenes: None,
         on_conflict: voom_core::OnConflict::KeepOriginal,
     };
-    let filters = |profile: &TranscodeVideoProfile| cpu_filters(profile, 1920, 1080, None);
+    let source = video_source(1920, 1080, &[]);
+    let filters = |profile: &TranscodeVideoProfile| cpu_filters(profile, source);
     for (decode, stay) in [
         (voom_core::VideoDecodeMode::default(), true),
         // The decoded frames are copied back from the GPU.
@@ -459,6 +460,9 @@ fn the_filters_stay_only_for_a_quality_target_with_frames_in_system_memory() {
         profile.quality_target = Some(target);
         assert_eq!(keeps_filters(&profile), stay, "{decode:?}");
         // The score decodes in software, whatever the encode does.
-        assert_eq!(filters(&profile).as_deref(), Some("scale=interl=-1"));
+        assert_eq!(
+            filters(&profile).as_deref(),
+            Some("scale=interl=-1,format=yuv420p")
+        );
     }
 }

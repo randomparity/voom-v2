@@ -78,6 +78,7 @@ impl Scoring {
         .await
         .map_err(|err| failed(&err))?
         .map_err(|err| failed(&err))?;
+        check_picture(&output)?;
         check_frames(&output, scores.len())?;
         Ok(scores)
     }
@@ -166,6 +167,40 @@ fn score(text: &str) -> Option<f64> {
     text.parse::<f64>()
         .ok()
         .filter(|score| score.is_finite() && *score >= 0.0)
+}
+
+/// `FFmpeg` reports the pictures that differ from the first one. The encoder gets all of them in the
+/// first one's size and format. What a larger or an HDR part loses by that shows in no score, because
+/// the source goes through the same filters.
+fn check_picture(output: &Output) -> Result<(), FfmpegError> {
+    let log = String::from_utf8_lossy(&output.stderr);
+    let changes = log
+        .lines()
+        .filter_map(|line| line.split_once(", incoming frame - "));
+    for (first, later) in changes {
+        let value = |text: &str, name: &str| {
+            let mut words = text.split_whitespace();
+            words.find(|word| *word == name)?;
+            words.next().map(str::to_owned)
+        };
+        let size = |text| Some(format!("{}x{}", value(text, "w:")?, value(text, "h:")?));
+        let is_hdr = |text| value(text, "csp:").is_some_and(|name| name.starts_with("bt2020"));
+        let change = if size(first) != size(later) {
+            let shown = |text| size(text).unwrap_or_else(|| "unknown".to_owned());
+            format!("its size changes from {} to {}", shown(first), shown(later))
+        } else if value(first, "fmt:") != value(later, "fmt:") {
+            "its pixel format changes".to_owned()
+        } else if is_hdr(first) != is_hdr(later) {
+            "it changes between standard and wide colours".to_owned()
+        } else {
+            continue;
+        };
+        return Err(FfmpegError::UnsupportedInput(format!(
+            "a video with a quality target needs the same kind of picture from start to end, but \
+             {change} partway"
+        )));
+    }
+    Ok(())
 }
 
 /// The filters repeat the last frame of the shorter video without a word.

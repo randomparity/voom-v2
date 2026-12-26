@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use voom_core::{DEFAULT_ADAPTIVE_QUANTIZATION_STRENGTH, EncoderTuning, VideoEncoderBackend};
 use voom_worker_protocol::TranscodeVideoProfile;
 
-use super::{FfmpegError, VAAPI_HEVC_ENCODER};
+use super::{FfmpegError, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
 
 /// Returns the video codec arguments for the given profile.
 ///
@@ -462,11 +462,9 @@ pub fn container_args(container: &str, codec: &str) -> Result<Vec<OsString>, Ffm
 #[must_use]
 pub fn cpu_filter_args(
     profile: &TranscodeVideoProfile,
-    src_w: u32,
-    src_h: u32,
-    unmarked_field_order: Option<&str>,
+    source: VideoTranscodeInput<'_>,
 ) -> Vec<OsString> {
-    cpu_filters(profile, src_w, src_h, unmarked_field_order)
+    cpu_filters(profile, source)
         .map(|filter| vec![OsString::from("-vf"), OsString::from(filter)])
         .unwrap_or_default()
 }
@@ -475,9 +473,20 @@ pub fn cpu_filter_args(
 /// (ADR 0169).
 const DEINTERLACE_FILTER: &str = "bwdif=mode=send_frame:parity=auto:deint=interlaced";
 
-/// Brings each picture to the size and colour tags of the first one. It leaves others unchanged, and
+/// Brings each picture to the colour tags of the first one. It leaves the others unchanged, and
 /// treats the two fields of an interlaced frame apart.
-const SAME_AS_FIRST_FILTER: &str = "scale=interl=-1";
+///
+/// `FFmpeg` would take BT.601 for unstated colours, and convert a later part that states BT.709. The
+/// new video states no colours either, so its pictures must stay as they are. The pixel format is
+/// that of the source, so that it changes only after the other filters.
+fn same_as_first(source: VideoTranscodeInput<'_>) -> String {
+    let unstated = if source.unstated_colour.contains(&"colorspace") {
+        "setparams=colorspace=unknown,"
+    } else {
+        ""
+    };
+    format!("{unstated}scale=interl=-1,format={}", source.pixel_format)
+}
 
 /// Lets the filters stay when the size or the colour tags of the pictures change midway. By default
 /// `FFmpeg` sets up new ones: they count frames from zero, a score file starts again, and
@@ -485,7 +494,7 @@ const SAME_AS_FIRST_FILTER: &str = "scale=interl=-1";
 pub(super) const KEEP_FILTERS: [&str; 2] = ["-reinit_filter:V:0", "0"];
 
 /// Whether the filters must stay for the whole video. Frames in the memory of a GPU cannot pass
-/// through [`SAME_AS_FIRST_FILTER`].
+/// through [`same_as_first`].
 pub(super) fn keeps_filters(profile: &TranscodeVideoProfile) -> bool {
     let on_gpu = profile.decode.is_vaapi() || profile.decode.is_video_toolbox();
     profile.quality_target.is_some() && !on_gpu
@@ -493,27 +502,24 @@ pub(super) fn keeps_filters(profile: &TranscodeVideoProfile) -> bool {
 
 /// Deinterlacing comes before the size limit: scaling down would mix the two fields of a frame.
 ///
-/// `unmarked_field_order` is the field order of an interlaced source whose codec does not mark its
-/// frames. Without it the filter would skip every frame.
+/// The deinterlacer would skip every frame of an interlaced source whose codec does not mark them,
+/// so they get their field order here.
 pub(super) fn cpu_filters(
     profile: &TranscodeVideoProfile,
-    src_w: u32,
-    src_h: u32,
-    unmarked_field_order: Option<&str>,
+    source: VideoTranscodeInput<'_>,
 ) -> Option<String> {
     let deinterlace = (!profile.deinterlace.is_off()).then(|| {
-        unmarked_field_order.map_or_else(
+        source.unmarked_field_order.map_or_else(
             || DEINTERLACE_FILTER.to_owned(),
             |order| format!("setfield={order},{DEINTERLACE_FILTER}"),
         )
     });
-    let same_as_first = profile
+    let filters: Vec<String> = profile
         .quality_target
-        .map(|_| SAME_AS_FIRST_FILTER.to_owned());
-    let filters: Vec<String> = same_as_first
+        .map(|_| same_as_first(source))
         .into_iter()
         .chain(deinterlace)
-        .chain(software_scale_filter(profile, src_w, src_h))
+        .chain(software_scale_filter(profile, source.width, source.height))
         .collect();
     (!filters.is_empty()).then(|| filters.join(","))
 }

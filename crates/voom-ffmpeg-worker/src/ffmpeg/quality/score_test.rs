@@ -63,6 +63,39 @@ fn both_videos_must_have_the_same_number_of_frames() {
 }
 
 #[test]
+fn a_picture_that_changes_partway_is_refused_unless_only_its_colour_tags_do() {
+    let refusal = |later: &str| {
+        let line = "[graph 0 input from stream 1:0 @ 0x1] filter context - w: 1280 h: 720 fmt: 0 \
+                    csp: unknown range: unknown, incoming frame - ";
+        let output = Output {
+            stderr: format!("{line}{later}\n").into_bytes(),
+            ..log(1, 1)
+        };
+        check_picture(&output).err().map(|err| err.to_string())
+    };
+    assert_eq!(refusal("w: 1280 h: 720 fmt: 0 csp: bt709 range: tv"), None);
+    for (later, reason) in [
+        // FFmpeg 6.1 names no colours.
+        (
+            "w: 1920 h: 1080 fmt: 0 pts_time: 4",
+            "from 1280x720 to 1920x1080",
+        ),
+        (
+            "w: 1280 h: 720 fmt: 62 csp: unknown range: tv",
+            "pixel format",
+        ),
+        (
+            "w: 1280 h: 720 fmt: 0 csp: bt2020nc range: tv",
+            "wide colours",
+        ),
+    ] {
+        let refusal = refusal(later).unwrap();
+        assert!(refusal.contains(reason), "{refusal}");
+    }
+    assert!(check_picture(&log(1, 1)).is_ok());
+}
+
+#[test]
 fn worst_scenes_are_the_score_that_95_percent_of_the_scenes_reach() {
     // 40 scenes of 4 seconds with 25 frames per second; three of them are poor.
     let mut scores = vec![95.0; 4000];

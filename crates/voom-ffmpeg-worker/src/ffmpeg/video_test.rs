@@ -11,7 +11,7 @@ use voom_worker_protocol::{
 use super::*;
 use crate::ffmpeg::ffmpeg_test_support::{
     arg_capture_ffmpeg, profile_1080p, profile_libaom, profile_nvenc, profile_svtav1,
-    profile_vaapi, profile_x265_main10, stub_bin,
+    profile_vaapi, profile_x265_main10, stub_bin, video_source,
 };
 use crate::ffmpeg::probe::probe_json;
 use crate::ffmpeg::process::run_ffmpeg_command;
@@ -76,29 +76,6 @@ fn basic_request(
         profile,
         hardware_assignment: None,
         copy_video: false,
-    }
-}
-
-fn video_source(
-    width: u32,
-    height: u32,
-    forced_subtitle_ordinals: &[usize],
-) -> VideoTranscodeInput<'_> {
-    VideoTranscodeInput {
-        width,
-        height,
-        codec: "hevc",
-        forced_subtitle_ordinals,
-        has_unnamed_subtitles: false,
-        cover_art: &[],
-        attachment_count: 0,
-        statistics_tags: &[],
-        unstated_colour: &[],
-        unmarked_field_order: None,
-        frame_rate: None,
-        encoder_frame_rate: None,
-        time_base: None,
-        tags: &SourceTags::NONE,
     }
 }
 
@@ -371,6 +348,7 @@ async fn nvenc_cuda_decode_pins_decoder_and_returns_system_frames() {
         width: 1920,
         height: 1080,
         codec: "h264",
+        pixel_format: "yuv420p",
         forced_subtitle_ordinals: &[],
         has_unnamed_subtitles: false,
         cover_art: &[],
@@ -1116,6 +1094,7 @@ async fn vaapi_hardware_decode_rejects_an_unsupported_source_codec() {
         width: 1920,
         height: 1080,
         codec: "vp9",
+        pixel_format: "yuv420p",
         forced_subtitle_ordinals: &[],
         has_unnamed_subtitles: false,
         cover_art: &[],

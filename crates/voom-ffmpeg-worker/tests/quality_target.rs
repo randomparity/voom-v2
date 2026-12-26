@@ -12,7 +12,8 @@ use std::process::Command;
 
 use voom_core::{OnConflict, QualityMetric, QualityTarget};
 use voom_ffmpeg_worker::{
-    DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, handle_transcode_video, preflight_from_process_env,
+    DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, TranscodeVideoError, handle_transcode_video,
+    preflight_from_process_env,
 };
 use voom_worker_protocol::{
     KeptOriginal, OriginalKeptReason, TranscodeVideoExpectedFacts, TranscodeVideoInput,
@@ -21,6 +22,7 @@ use voom_worker_protocol::{
 };
 
 struct Bench {
+    metric: QualityMetric,
     folder: tempfile::TempDir,
     config: FfmpegConfig,
 }
@@ -33,6 +35,7 @@ fn bench(metric: QualityMetric) -> Option<Bench> {
         return None;
     }
     Some(Bench {
+        metric,
         folder: tempfile::tempdir().unwrap(),
         config: FfmpegConfig::new(
             preflight.ffmpeg_path,
@@ -42,6 +45,24 @@ fn bench(metric: QualityMetric) -> Option<Bench> {
         )
         .with_scoring_threads(4),
     })
+}
+
+/// One half of a video that changes midway.
+#[derive(Clone, Copy)]
+struct Part {
+    size: &'static str,
+    pixel_format: &'static str,
+    matrix: &'static str,
+    primaries: &'static str,
+}
+
+const fn part(size: &'static str, colour: &'static str) -> Part {
+    Part {
+        size,
+        pixel_format: "yuv420p",
+        matrix: colour,
+        primaries: colour,
+    }
 }
 
 impl Bench {
@@ -57,18 +78,24 @@ impl Bench {
         path
     }
 
-    /// Four seconds each of a video in `size` and `colour`, in one stream.
-    fn changing(&self, parts: [(&str, &str); 2], filters: &str) -> PathBuf {
+    /// Four seconds of each part, in one stream.
+    fn changing(&self, parts: [Part; 2], filters: &str) -> PathBuf {
         let mut joined = Vec::new();
-        for (size, colour) in parts {
+        for Part {
+            size,
+            pixel_format,
+            matrix,
+            primaries,
+        } in parts
+        {
             let part = self.folder.path().join("part.h264");
             let status = Command::new(&self.config.ffmpeg_path)
                 .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
                 .arg(format!("testsrc2=size={size}:rate=50:duration=4"))
                 .args(["-vf", filters, "-c:v", "libx264", "-crf", "8", "-bf", "0"])
-                .args(["-flags", "+ildct", "-pix_fmt", "yuv420p"])
-                .args(["-colorspace", colour, "-color_primaries", colour])
-                .args(["-color_trc", colour])
+                .args(["-flags", "+ildct", "-pix_fmt", pixel_format])
+                .args(["-colorspace", matrix, "-color_primaries", primaries])
+                .args(["-color_trc", primaries])
                 .arg(&part)
                 .status()
                 .unwrap();
@@ -82,6 +109,11 @@ impl Bench {
         self.source(&[&input[..], &times].concat())
     }
 
+    /// The new video of the last conversion.
+    fn result(&self) -> PathBuf {
+        self.folder.path().join("result.mkv")
+    }
+
     fn frames(&self, path: &Path) -> usize {
         let output = Command::new(&self.config.ffprobe_path)
             .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
@@ -93,12 +125,45 @@ impl Bench {
         count.trim().trim_end_matches(',').parse().unwrap()
     }
 
+    /// The mean square error between the stored pictures of two videos, whatever their colour tags.
+    fn difference(&self, one: &Path, other: &Path) -> u64 {
+        let pictures = |path: &Path| {
+            let output = Command::new(&self.config.ffmpeg_path)
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(path)
+                .args(["-vf", "setparams=colorspace=unknown", "-pix_fmt", "yuv420p"])
+                .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let (one, other) = (pictures(one), pictures(other));
+        assert_eq!(one.len(), other.len());
+        let errors = one
+            .iter()
+            .zip(&other)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2));
+        errors.sum::<u64>() / one.len() as u64
+    }
+
     async fn run(
         &self,
         source: &Path,
         target: QualityTarget,
         max_size_percent: Option<u32>,
     ) -> TranscodeVideoResult {
+        self.try_run(source, target, max_size_percent)
+            .await
+            .unwrap()
+    }
+
+    async fn try_run(
+        &self,
+        source: &Path,
+        target: QualityTarget,
+        max_size_percent: Option<u32>,
+    ) -> Result<TranscodeVideoResult, TranscodeVideoError> {
         let staging = tempfile::tempdir_in(self.folder.path()).unwrap().keep();
         let bytes = std::fs::read(source).unwrap();
         let request = TranscodeVideoRequest {
@@ -131,9 +196,7 @@ impl Bench {
             copy_video: false,
             tag: None,
         };
-        let result = handle_transcode_video(&request, &self.config)
-            .await
-            .unwrap();
+        let result = handle_transcode_video(&request, &self.config).await?;
         // Only the new file is left, and nothing when the original is kept.
         let left: Vec<_> = std::fs::read_dir(&staging)
             .unwrap()
@@ -144,12 +207,10 @@ impl Bench {
             TranscodeVideoResult::OriginalKept(_) => assert!(left.is_empty(), "{left:?}"),
         }
         if let TranscodeVideoResult::Transcoded(_) = &result {
-            assert_eq!(
-                self.frames(&staging.join("result.mkv")),
-                self.frames(source)
-            );
+            std::fs::rename(staging.join("result.mkv"), self.result()).unwrap();
+            assert_eq!(self.frames(&self.result()), self.frames(source));
         }
-        result
+        Ok(result)
     }
 
     async fn converted(
@@ -286,14 +347,14 @@ async fn a_video_with_a_changing_frame_rate_keeps_every_frame() {
     bench.converted(&source, wanted, None).await;
 }
 
-/// Converts a video of which the second half differs from the first. `FFmpeg` sets up its filters
+/// Converts a video of which the second half has other colour tags. `FFmpeg` sets up its filters
 /// again at such a change, unless it is told not to.
-async fn compare_changing(second: (&str, &str), filters: &str) {
+async fn compare_changing(colours: [&'static str; 2], filters: &str) {
     for (metric, goal) in [(QualityMetric::Vmaf, 95), (QualityMetric::Xpsnr, 38)] {
         let Some(bench) = bench(metric) else {
             continue;
         };
-        let source = bench.changing([("320x240", "bt709"), second], filters);
+        let source = bench.changing(colours.map(|colour| part("320x240", colour)), filters);
         assert_eq!(bench.frames(&source), 200);
         let wanted = target(metric, goal, OnConflict::KeepOriginal);
         let video = bench.converted(&source, wanted, None).await;
@@ -309,6 +370,12 @@ async fn compare_changing(second: (&str, &str), filters: &str) {
             scores.worst_scenes.0 + 400 >= scores.average.0,
             "{metric:?}: {scores:?}"
         );
+        // The new video has the colour tags of the first half. Nobody can tell which colours an
+        // untagged picture has, so it must not be converted.
+        if colours[0] == "unknown" {
+            let error = bench.difference(&source, &bench.result());
+            assert!(error < 40, "{metric:?}: mean square error {error}");
+        }
     }
 }
 
@@ -317,27 +384,55 @@ const INTERLACED: &str = "tinterlace=interleave_top,setfield=tff";
 
 #[tokio::test]
 async fn a_video_whose_colours_change_is_compared_whole() {
-    compare_changing(("320x240", "smpte170m"), PROGRESSIVE).await;
+    compare_changing(["bt709", "smpte170m"], PROGRESSIVE).await;
 }
 
 #[tokio::test]
-async fn a_video_that_gets_larger_is_compared_whole() {
-    compare_changing(("480x360", "bt709"), PROGRESSIVE).await;
-}
-
-#[tokio::test]
-async fn a_video_that_gets_smaller_is_compared_whole() {
-    compare_changing(("240x180", "bt709"), PROGRESSIVE).await;
+async fn a_video_that_states_its_colours_late_keeps_them() {
+    compare_changing(["unknown", "bt709"], PROGRESSIVE).await;
 }
 
 #[tokio::test]
 async fn an_interlaced_video_whose_colours_change_is_compared_whole() {
-    compare_changing(("320x240", "smpte170m"), INTERLACED).await;
+    compare_changing(["bt709", "smpte170m"], INTERLACED).await;
 }
 
 #[tokio::test]
-async fn an_interlaced_video_that_gets_larger_is_compared_whole() {
-    compare_changing(("480x360", "bt709"), INTERLACED).await;
+async fn an_interlaced_video_that_states_its_colours_late_keeps_them() {
+    compare_changing(["unknown", "smpte170m"], INTERLACED).await;
+}
+
+#[tokio::test]
+async fn a_video_whose_picture_changes_is_refused() {
+    let metrics = [QualityMetric::Vmaf, QualityMetric::Xpsnr];
+    let Some(bench) = metrics.into_iter().find_map(bench) else {
+        return;
+    };
+    let metric = bench.metric;
+    let first = part("320x240", "bt709");
+    for (second, reason) in [
+        (part("480x360", "bt709"), "from 320x240 to 480x360"),
+        (part("240x180", "bt709"), "from 320x240 to 240x180"),
+        (
+            Part {
+                pixel_format: "yuv420p10le",
+                ..first
+            },
+            "pixel format",
+        ),
+        (
+            Part {
+                matrix: "bt2020nc",
+                ..first
+            },
+            "wide colours",
+        ),
+    ] {
+        let source = bench.changing([first, second], PROGRESSIVE);
+        let wanted = target(metric, 30, OnConflict::KeepOriginal);
+        let refused = bench.try_run(&source, wanted, None).await.unwrap_err();
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
 }
 
 #[tokio::test]

@@ -445,12 +445,7 @@ fn video_filter_args(
         FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
-        VideoEncoderBackend::Software => Ok(cpu_filter_args(
-            profile,
-            source.width,
-            source.height,
-            source.unmarked_field_order,
-        )),
+        VideoEncoderBackend::Software => Ok(cpu_filter_args(profile, source)),
         VideoEncoderBackend::Nvidia => nvenc_filter_args(profile, source),
         VideoEncoderBackend::Vaapi => vaapi_filter_args(profile, source),
         VideoEncoderBackend::VideoToolbox => videotoolbox_filter_args(profile, source),
@@ -481,10 +476,7 @@ fn vaapi_filter_args(
     if profile.decode.is_vaapi() {
         return Ok(Vec::new());
     }
-    let mut filters: Vec<String> =
-        cpu_filters(profile, src_width, src_height, source.unmarked_field_order)
-            .into_iter()
-            .collect();
+    let mut filters: Vec<String> = cpu_filters(profile, source).into_iter().collect();
     filters.push(format!("format={surface_format},hwupload"));
     Ok(vec![
         OsString::from("-vf"),
@@ -541,12 +533,7 @@ fn nvenc_filter_args(
             .collect();
         filters.push(format!("setparams={}", unknown.join(":")));
     }
-    filters.extend(cpu_filters(
-        profile,
-        source.width,
-        source.height,
-        source.unmarked_field_order,
-    ));
+    filters.extend(cpu_filters(profile, source));
     filters.push(format!("format={pixel_format}"));
     Ok(vec![
         OsString::from("-vf"),
@@ -593,11 +580,10 @@ fn videotoolbox_filter_args(
         }
         None => return Err(missing_pixel_format(profile)),
     };
-    let filter = cpu_filters(profile, src_width, src_height, source.unmarked_field_order)
-        .map_or_else(
-            || format!("format={format}"),
-            |scale| format!("{scale},format={format}"),
-        );
+    let filter = cpu_filters(profile, source).map_or_else(
+        || format!("format={format}"),
+        |scale| format!("{scale},format={format}"),
+    );
     Ok(vec![OsString::from("-vf"), OsString::from(filter)])
 }
 

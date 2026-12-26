@@ -128,12 +128,7 @@ impl<'a> Job<'a> {
             .to_owned();
         let scoring = Scoring {
             metric: target.metric,
-            source_filters: cpu_filters(
-                profile,
-                input.width,
-                input.height,
-                input.unmarked_field_order,
-            ),
+            source_filters: cpu_filters(profile, input.into()),
             pixel_format,
             threads: config.scoring_threads,
             model: score::vmaf_model(width, height),
