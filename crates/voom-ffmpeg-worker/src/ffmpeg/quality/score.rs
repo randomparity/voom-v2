@@ -53,22 +53,29 @@ impl Scoring {
         let stem = encoded.file_stem().ok_or_else(unusable)?;
         let log_name = format!("{}.scores", stem.to_string_lossy());
         let log = folder.join(&log_name);
-        let mut command = Command::new(&config.ffmpeg_path);
-        // The number of decoded frames is written only at this log level.
-        command
-            .current_dir(folder)
-            .args(["-hide_banner", "-nostdin", "-nostats", "-v", "verbose"])
-            .arg("-i")
-            .arg(encoded)
-            .args(KEEP_FILTERS)
-            .args(sample)
-            .arg("-i")
-            .arg(source)
-            .arg("-filter_complex")
-            .arg(self.graph(&log_name))
-            .args(["-fps_mode", "passthrough", "-f", "null", "-"])
-            .kill_on_drop(true);
-        let output = run_ffmpeg_command(config, command, ToolRunPurpose::Score).await?;
+        let measure = || {
+            let mut command = Command::new(&config.ffmpeg_path);
+            // The number of decoded frames is written only at this log level.
+            command
+                .current_dir(folder)
+                .args(["-hide_banner", "-nostdin", "-nostats", "-v", "verbose"])
+                .arg("-i")
+                .arg(encoded)
+                .args(KEEP_FILTERS)
+                .args(sample)
+                .arg("-i")
+                .arg(source)
+                .arg("-filter_complex")
+                .arg(self.graph(&log_name))
+                .args(["-fps_mode", "passthrough", "-f", "null", "-"])
+                .kill_on_drop(true);
+            run_ffmpeg_command(config, command, ToolRunPurpose::Score)
+        };
+        let output = match measure().await {
+            // libvmaf before 3.1.0 has a race that rarely crashes FFmpeg (Netflix/vmaf#1298).
+            Err(FfmpegError::Crashed(_)) => measure().await?,
+            other => other?,
+        };
         let metric = self.metric;
         let scores = tokio::task::spawn_blocking(move || {
             let scores = read_scores(metric, &log);
