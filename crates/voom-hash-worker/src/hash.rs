@@ -14,6 +14,7 @@
 //! class + code).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use time::OffsetDateTime;
@@ -208,7 +209,10 @@ pub fn assert_stable(pre: &StatFacts, post: &StatFacts) -> Result<(), HashWorker
 ///
 /// Returns [`HashWorkerError::ArtifactUnreadable`] when a read fails
 /// mid-stream.
-pub async fn read_hash(file: &mut tokio::fs::File) -> Result<String, HashWorkerError> {
+pub async fn read_hash(
+    file: &mut tokio::fs::File,
+    bytes_read: &AtomicU64,
+) -> Result<String, HashWorkerError> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0_u8; HASH_CHUNK_BYTES];
     loop {
@@ -223,6 +227,7 @@ pub async fn read_hash(file: &mut tokio::fs::File) -> Result<String, HashWorkerE
             break;
         }
         hasher.update(&buffer[..count]);
+        bytes_read.fetch_add(count as u64, Ordering::Relaxed);
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -244,7 +249,8 @@ fn stat_failed(stage: &str, err: &std::io::Error) -> HashWorkerError {
     }
 }
 
-/// Hash one file under `canonical_root` per the stability protocol.
+/// Hash one file under `canonical_root` per the stability protocol. `bytes_read`
+/// goes up meanwhile, so that the caller sees a read that hangs.
 ///
 /// # Errors
 ///
@@ -254,6 +260,7 @@ fn stat_failed(stage: &str, err: &std::io::Error) -> HashWorkerError {
 pub async fn hash_file_in_root(
     canonical_root: &Path,
     request: &HashFileRequest,
+    bytes_read: &AtomicU64,
 ) -> Result<HashFileResult, HashWorkerError> {
     let stability_started_at = OffsetDateTime::now_utc();
     let resolved = resolve_in_root(canonical_root, &request.provider_relative_locator)?;
@@ -265,7 +272,7 @@ pub async fn hash_file_in_root(
         .map_err(|err| stat_failed("pre-hash", &err))?;
     let pre = stat_facts(&pre_metadata);
 
-    let content_hash = read_hash(&mut file).await?;
+    let content_hash = read_hash(&mut file, bytes_read).await?;
 
     let post_metadata = file
         .metadata()

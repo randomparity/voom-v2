@@ -99,6 +99,39 @@ async fn scan_wait_explains_what_an_unsuccessful_scan_keeps() {
     );
 }
 
+/// The wait follows the deadline of the session, which work on the scan moves.
+#[tokio::test]
+async fn a_waited_scan_gives_up_after_the_deadline_of_its_session() {
+    let seeded = seed().await;
+    let pool = voom_store::connect(&seeded.url).await.unwrap();
+    let mut child = scan_command(&seeded)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let session = wait_for_requested_session(&pool).await;
+    sqlx::query(
+        "UPDATE scan_sessions SET \
+         progress_deadline_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 minutes') WHERE id = ?",
+    )
+    .bind(i64::try_from(session.0).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(30) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the scan still waits for a session whose deadline is over");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(envelope(output.stdout)["error"]["code"], "REQUEST_TIMEOUT");
+}
+
 /// Run `voom scan` and end its session as the owner agent: fail it with
 /// `failure`, or complete it. Returns the envelope and the exit code.
 async fn waited_scan(failure: Option<&str>) -> (serde_json::Value, Option<i32>) {

@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -47,22 +48,26 @@ fn handle_operation(req: OperationRequest) -> OperationFuture {
             }
         };
 
+        let bytes_read = Arc::new(AtomicU64::new(0));
         stream_operation(
             lease_id,
             accepted_at,
             req.progress_idle_deadline_ms,
+            Arc::clone(&bytes_read),
             async move {
                 let root = PathBuf::from(&payload.provider_locator);
-                Box::pin(hash_file_in_root(&root, &payload)).await
+                Box::pin(hash_file_in_root(&root, &payload, &bytes_read)).await
             },
         )
     })
 }
 
+/// Reports while more of the file is read. A read that hangs is silent, so the agent ends it.
 fn stream_operation<F>(
     lease_id: voom_core::LeaseId,
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
+    bytes_read: Arc<AtomicU64>,
     operation: F,
 ) -> Result<OperationDispatch, ProtocolError>
 where
@@ -79,6 +84,7 @@ where
         ticker.tick().await;
         let mut operation = Box::pin(operation);
         let mut seq = 1;
+        let mut reported = 0;
         loop {
             tokio::select! {
                 biased;
@@ -88,6 +94,11 @@ where
                     return;
                 }
                 _ = ticker.tick() => {
+                    let reached = bytes_read.load(Ordering::Relaxed);
+                    if reached == reported {
+                        continue;
+                    }
+                    reported = reached;
                     if writer.write_frame(&progress_frame(lease_id, seq)).is_err() {
                         return;
                     }

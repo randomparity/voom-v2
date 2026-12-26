@@ -223,6 +223,46 @@ async fn pending_work_acknowledges_and_progresses_then_replays_terminal() {
     }
 }
 
+#[tokio::test]
+async fn a_read_that_hangs_does_not_report() {
+    let handler: OperationHandler = Arc::new(|req| {
+        Box::pin(async move {
+            stream_operation(
+                req.lease_id,
+                OffsetDateTime::now_utc(),
+                200,
+                Arc::new(AtomicU64::new(1)),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(sample_result())
+                },
+            )
+        })
+    });
+    let credentials = WorkerCredentials {
+        worker_id: voom_core::WorkerId(7),
+        worker_epoch: 3,
+        secret: secrecy::SecretString::from("test-secret"),
+    };
+    let server = HttpServer::new(credentials.clone(), handler)
+        .serve(([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let work = request(OperationKind::HashFile, serde_json::json!({}));
+    let mut dispatch = HttpClient::new(server.bound)
+        .dispatch(&credentials, "hanging-read", work)
+        .await
+        .unwrap();
+
+    let mut reports = 0;
+    while let NdjsonOutcome::Frame(_) = dispatch.frames.next_frame().await.unwrap() {
+        reports += 1;
+    }
+
+    // The first report, and one for the byte before the read hung.
+    assert_eq!(reports, 2);
+}
+
 fn sample_result() -> HashFileResult {
     HashFileResult {
         content_hash: format!("blake3:{}", blake3::hash(b"fixture").to_hex()),
@@ -245,13 +285,24 @@ fn held_operation_handler(
         let release = release.clone();
         let calls = calls.clone();
         Box::pin(async move {
+            let bytes_read = Arc::new(AtomicU64::new(0));
             stream_operation(
                 req.lease_id,
                 OffsetDateTime::now_utc(),
                 req.progress_idle_deadline_ms,
+                Arc::clone(&bytes_read),
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    release.notified().await;
+                    let reading = async {
+                        loop {
+                            bytes_read.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    };
+                    tokio::select! {
+                        () = release.notified() => {}
+                        () = reading => {}
+                    }
                     if fail {
                         Err(malformed_worker_result(
                             "controlled_error",

@@ -15,6 +15,7 @@ mod structural_matrix;
 mod corpus_matrix;
 
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use support::chaos_librarian::{ChaosLibrarian, ChaosRun};
 use support::observed_state::{
@@ -1272,7 +1273,7 @@ struct LibraryWalk {
 
 impl LibraryWalk {
     fn discover(library_path: &Path) -> Self {
-        let outcome = scan_root(library_path, &[]).unwrap();
+        let outcome = scan_root(library_path, &[], &AtomicU64::new(0)).unwrap();
         assert!(
             !outcome.candidates.is_empty(),
             "the scenario must materialize media files under {}",

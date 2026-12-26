@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -11,9 +12,10 @@ use voom_worker_protocol::{
     ProtocolError, ToolRunRecorder, ToolRunReports, tool_run_frame,
 };
 
+use crate::WorkerError;
 use crate::ffprobe::{FfprobeConfig, FfprobeError, malformed_worker_result};
+use crate::observe::observe_file_facts_counted;
 use crate::video_facts::probe_snapshot;
-use crate::{WorkerError, observe_file_facts};
 
 #[must_use]
 pub fn operation_handler(config: FfprobeConfig) -> OperationHandler {
@@ -45,12 +47,14 @@ fn handle_operation(req: OperationRequest, mut config: FfprobeConfig) -> Operati
 
         let (recorder, tool_runs) = ToolRunRecorder::channel();
         config.tool_runs = recorder;
+        let progress = Arc::new(AtomicU64::new(0));
         stream_operation(
             lease_id,
             accepted_at,
             req.progress_idle_deadline_ms,
             tool_runs,
-            async move { Box::pin(probe_file(&payload, &config)).await },
+            progress.clone(),
+            async move { Box::pin(probe_file(&payload, &config, &progress)).await },
         )
     })
 }
@@ -58,24 +62,26 @@ fn handle_operation(req: OperationRequest, mut config: FfprobeConfig) -> Operati
 async fn probe_file(
     request: &ProbeFileRequest,
     config: &FfprobeConfig,
+    progress: &AtomicU64,
 ) -> Result<ProbeFileResult, FfprobeError> {
     // ADRs 0120 and 0145 admit only positively identified native files.
     #[cfg(target_os = "linux")]
     if let Some(guard) = &request.guard
-        && let Some(result) = Box::pin(crate::guard::probe_reused(request, guard, config)).await?
+        && let Some(result) =
+            Box::pin(crate::guard::probe_reused(request, guard, config, progress)).await?
     {
         return Ok(result);
     }
     let path = PathBuf::from(&request.path);
-    let pre_probe = Box::pin(observe_file_facts(&path))
+    let pre_probe = Box::pin(observe_file_facts_counted(&path, progress))
         .await
         .map_err(FfprobeError::from)?;
     verify_expected_facts("pre_probe", &pre_probe, &request.expected)?;
 
     let probed_at = format_iso8601(OffsetDateTime::now_utc());
-    let snapshot = probe_snapshot(&path, config, &probed_at).await?;
+    let snapshot = count_while(progress, probe_snapshot(&path, config, &probed_at)).await?;
 
-    let post_probe = Box::pin(observe_file_facts(&path))
+    let post_probe = Box::pin(observe_file_facts_counted(&path, progress))
         .await
         .map_err(FfprobeError::from)?;
     verify_expected_facts("post_probe", &post_probe, &request.expected)?;
@@ -90,6 +96,21 @@ async fn probe_file(
         snapshot,
         hash_source: None,
     })
+}
+
+/// Counts on while ffprobe runs. Each run of it has a time limit of its own.
+pub(crate) async fn count_while<F: Future>(progress: &AtomicU64, runs: F) -> F::Output {
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    let mut runs = std::pin::pin!(runs);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut runs => return output,
+            _ = ticker.tick() => {
+                progress.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 fn verify_expected_facts(
@@ -132,11 +153,14 @@ fn verify_pre_post_match(
     ))
 }
 
+/// Reports while more of the file is read or ffprobe runs. A read that hangs is silent, so the
+/// agent ends it.
 fn stream_operation<F>(
     lease_id: voom_core::LeaseId,
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
     mut tool_runs: ToolRunReports,
+    progress: Arc<AtomicU64>,
     operation: F,
 ) -> Result<OperationDispatch, ProtocolError>
 where
@@ -153,6 +177,7 @@ where
         ticker.tick().await;
         let mut operation = Box::pin(operation);
         let mut seq = 1;
+        let mut reported = 0;
         loop {
             tokio::select! {
                 biased;
@@ -176,6 +201,11 @@ where
                 // Returning drops the operation, which ends its ffprobe.
                 () = writer.closed() => return,
                 _ = ticker.tick() => {
+                    let reached = progress.load(Ordering::Relaxed);
+                    if reached == reported {
+                        continue;
+                    }
+                    reported = reached;
                     if writer.write_frame(&progress_frame(lease_id, seq)).is_err() {
                         return;
                     }
