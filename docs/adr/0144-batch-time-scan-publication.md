@@ -78,7 +78,10 @@ new one put there:
 - A changed sidecar gets a new file asset in the bundle of its main file. An unchanged sidecar moves
   to the bundle of the new main file, also when that has another name.
 - The old record stays while an unfinished delivery uses the old file or its content, and while the
-  file is being replaced or put back, or such a move is stuck (ADR 0184). The scan goes on, writes a
-  warning to the log of the control plane, and a later scan records the new content.
-- Other jobs do not hold the record. A step that reads the old file finds other bytes or no file, and
-  only that file of the job fails.
+  file is being replaced or put back, or such a move is stuck (ADR 0184). The same holds for a
+  converted file that has its original's place until the held original is deleted, because an undo
+  still has to find it. The scan goes on, writes a warning to the log of the control plane, and a
+  later scan records the new content.
+- Other jobs do not hold the record. A step that reads the old file finds other bytes or no file and
+  fails. A run over an input set with such a file, and each resume of it, works on the other files,
+  if the policy goes on after an error. The same holds for a file that a scan found deleted.

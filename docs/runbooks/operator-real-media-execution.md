@@ -458,8 +458,15 @@ previous snapshots.
 
 A file whose content changed since the last scan, because you replaced or edited it, becomes a new
 file for VOOM. The history of the old one stays, but a lock on it does not hold for the new one. If
-VOOM is delivering a result of the old file or moving that file at this moment, the control plane
-logs `the file changed while it is in use`. Scan again when that is done.
+VOOM is delivering a result of the old file or moving or deleting files for it at this moment, the
+control plane logs `the file changed while it is in use`. Scan again when that is done. It logs the
+same for a converted file whose original is still held. That file keeps its old record until the
+original is put back or deleted, so runs over it fail. A changed file without usable probe evidence
+keeps its old record as well.
+
+A run over an input set that was made before the change does not take the new file. The step for the
+old file fails with `is gone or has changed since this input set was made`, and the run goes on with
+the other files if the policy says `on_error: continue`. Make a new input set to work on the new file.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an

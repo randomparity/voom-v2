@@ -67,6 +67,7 @@ async fn record_and_find_hardlink_by_dev_ino() {
         7,
         crate::test_support::TEST_STORAGE_ROOT_ID,
         &crate::test_support::test_relative_locator("/srv/b.mkv"),
+        ("hash-1", 1024),
     )
     .await
     .unwrap()
@@ -79,6 +80,7 @@ async fn record_and_find_hardlink_by_dev_ino() {
             7,
             crate::test_support::TEST_STORAGE_ROOT_ID,
             &crate::test_support::test_relative_locator("/srv/a.mkv"),
+            ("hash-1", 1024),
         )
         .await
         .unwrap()
@@ -88,8 +90,6 @@ async fn record_and_find_hardlink_by_dev_ino() {
 
     assert_eq!(found.file_location_id, location_id);
     assert_eq!(found.file_version_id, version_id);
-    assert_eq!(found.content_hash, "hash-1");
-    assert_eq!(found.size_bytes, 1024);
 }
 
 #[tokio::test]
@@ -109,6 +109,7 @@ async fn no_match_for_unknown_dev_ino_or_copy_on_different_inode() {
             8,
             crate::test_support::TEST_STORAGE_ROOT_ID,
             &crate::test_support::test_relative_locator("/srv/copy.mkv"),
+            ("hash-1", 1024),
         )
         .await
         .unwrap()
@@ -122,6 +123,7 @@ async fn no_match_for_unknown_dev_ino_or_copy_on_different_inode() {
             7,
             crate::test_support::TEST_STORAGE_ROOT_ID,
             &crate::test_support::test_relative_locator("/srv/other.mkv"),
+            ("hash-1", 1024),
         )
         .await
         .unwrap()
@@ -170,6 +172,7 @@ async fn attach_hardlink_adds_second_live_location_to_same_version() {
         7,
         crate::test_support::TEST_STORAGE_ROOT_ID,
         &crate::test_support::test_relative_locator("/srv/c.mkv"),
+        ("hash-1", 1024),
     )
     .await
     .unwrap()

@@ -229,22 +229,22 @@ async fn a_hardlinked_file_that_changed_stays_one_file() {
     let key = FileKeyFacts {
         dev: 7,
         ino: 8,
-        nlink: 2,
+        nlink: 3,
     };
-    let pair = |content: &str| {
-        ["library/one.mkv", "library/two.mkv"]
+    let links = |content: &str| {
+        ["library/one.mkv", "library/two.mkv", "library/three.mkv"]
             .map(|path| {
                 let evidence = evidence_with_inode(&blake3(&content.repeat(64)), Some(key));
                 observation(path, Some(evidence))
             })
             .to_vec()
     };
-    publish(&cp, pair("c")).await.unwrap();
+    publish(&cp, links("c")).await.unwrap();
 
-    let summary = publish(&cp, pair("d")).await.unwrap();
+    let summary = publish(&cp, links("d")).await.unwrap();
 
-    assert_eq!(summary.published, 2);
-    assert_eq!(summary.hardlinked, 1);
+    assert_eq!(summary.published, 3);
+    assert_eq!(summary.hardlinked, 2);
     let live: Vec<(i64, String)> = sqlx::query_as(
         "SELECT file_version_id, provider_relative_locator FROM file_locations \
          WHERE retired_at IS NULL ORDER BY id",
@@ -253,7 +253,14 @@ async fn a_hardlinked_file_that_changed_stays_one_file() {
     .await
     .unwrap();
     let live: Vec<_> = live.iter().map(|(id, path)| (*id, path.as_str())).collect();
-    assert_eq!(live, [(2, "library/one.mkv"), (2, "library/two.mkv")]);
+    assert_eq!(
+        live,
+        [
+            (2, "library/one.mkv"),
+            (2, "library/two.mkv"),
+            (2, "library/three.mkv")
+        ]
+    );
 }
 
 #[tokio::test]

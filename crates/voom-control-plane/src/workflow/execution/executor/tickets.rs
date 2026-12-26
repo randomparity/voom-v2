@@ -11,7 +11,9 @@ use voom_core::{FailureClass, JobId, TicketOperation, VoomError, WORKFLOW_OPERAT
 use voom_store::repo::execution::tickets::{NewTicket, Ticket};
 
 use crate::cases::commit_tx;
-use crate::operation_source::{require_live_rooted, select_location};
+use crate::operation_source::{
+    has_no_live_location, last_rooted_location, require_live_rooted, select_location,
+};
 use crate::workflow::execution::executor::{PlannedLineageGuard, WorkflowExecutor};
 use crate::workflow::execution::timing::{EffectiveTiming, seeded_timing};
 use crate::workflow::plan::access_declaration::{TicketStorageSource, declare};
@@ -174,11 +176,15 @@ impl WorkflowExecutor {
         // `source_location_id` naming different locations. Unconditional on
         // byte-touching: a non-byte-touching node's payload is what its
         // byte-touching children thread from.
+        let mut underivable = None;
         let policy_source = match node.policy_target() {
-            Some(target) => Some(
-                self.resolve_policy_file_source(target, operation.as_str())
-                    .await?,
-            ),
+            Some(target) => {
+                let (source, gone) = self
+                    .resolve_policy_file_source(target, operation.as_str())
+                    .await?;
+                underivable = gone;
+                Some(source)
+            }
             None => None,
         };
         let branch = BranchContext {
@@ -216,8 +222,8 @@ impl WorkflowExecutor {
         // ADR 0075 flip: byte-touching media tickets whose planning inputs are
         // fully derivable carry a handle-shaped dispatch envelope and route to
         // their storage owner's agent instead of the bundled adapters.
-        let mut underivable = None;
-        if operation.is_node_local_media_dispatch()
+        if underivable.is_none()
+            && operation.is_node_local_media_dispatch()
             && let Some(source) = policy_source.as_ref()
         {
             let envelope = envelope::policy_envelope(
@@ -315,12 +321,26 @@ impl WorkflowExecutor {
     /// read once and checked in place: routing it back through `select_location`
     /// would re-read the same row to compare its `file_version_id` against a value
     /// taken from that row.
+    /// The second value says why no operation can read the file: a scan found it gone or changed.
     async fn resolve_policy_file_source(
         &self,
         target: &voom_plan::TargetRef,
         operation_name: &str,
-    ) -> Result<PolicyFileSource, VoomError> {
+    ) -> Result<(PolicyFileSource, Option<String>), VoomError> {
+        let mut gone = None;
         let location = match target {
+            voom_plan::TargetRef::FileVersion { id }
+                if has_no_live_location(&self.control_plane, *id).await? =>
+            {
+                let location = last_rooted_location(&self.control_plane, *id).await?;
+                let (root, locator) = location.rooted_address()?;
+                gone = Some(format!(
+                    "the file {} in library root {root} is gone or has changed since this input \
+                     set was made",
+                    locator.as_str()
+                ));
+                location
+            }
             voom_plan::TargetRef::FileVersion { id } => {
                 select_location(&self.control_plane, *id, None).await?
             }
@@ -344,11 +364,12 @@ impl WorkflowExecutor {
         // unreachable — propagated rather than expected, because that is an
         // argument about callers, not a type-level guarantee.
         let (storage_root_id, _) = location.rooted_address()?;
-        Ok(PolicyFileSource {
+        let source = PolicyFileSource {
             file_version_id: location.file_version_id,
             storage_root_id,
             location_id: location.id,
-        })
+        };
+        Ok((source, gone))
     }
 }
 

@@ -20,6 +20,7 @@ use crate::cases::commit_tx;
 use crate::cases::policy::compliance::ComplianceExecutionOptions;
 use crate::cases::policy::plans::plan_compiled_policy_with_input;
 use crate::cases::policy::tool_preflight::PolicyToolTarget;
+use crate::operation_source::has_no_live_location;
 
 use crate::workflow::execution::WorkerRuntimeRegistry;
 use crate::workflow::execution::executor::WORKFLOW_JOB_KIND;
@@ -267,9 +268,14 @@ impl ControlPlane {
                 // A replaced original is held and has no location any more (ADR 0184).
                 let selected = file.selected_version_id;
                 let replaced = self.replacement_of_original(selected).await?;
+                let file_version_id = replaced.map_or(selected, |swap| swap.converted_version_id);
+                // A file that is gone or changed fails alone, once a step needs it (ADR 0076).
+                if has_no_live_location(self, file_version_id).await? {
+                    continue;
+                }
                 targets.push(PolicyToolTarget {
                     ordinal: file.ordinal,
-                    file_version_id: replaced.map_or(selected, |swap| swap.converted_version_id),
+                    file_version_id,
                 });
             }
             self.preflight_policy_tools(&mut policy, &targets).await?;

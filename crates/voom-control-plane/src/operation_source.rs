@@ -69,6 +69,35 @@ pub(crate) async fn select_location(
     single_live_rooted(file_version_id, rooted_locations)
 }
 
+/// Where a file version was last, for one whose file is gone or changed.
+pub(crate) async fn last_rooted_location(
+    cp: &ControlPlane,
+    file_version_id: FileVersionId,
+) -> Result<FileLocation, VoomError> {
+    cp.identity()
+        .list_file_locations_by_version(file_version_id)
+        .await?
+        .into_iter()
+        .rfind(|location| matches!(location.address, FileLocationAddress::Rooted { .. }))
+        .ok_or_else(|| {
+            VoomError::NotFound(format!(
+                "file_version {file_version_id} never had a rooted location"
+            ))
+        })
+}
+
+/// Whether a scan found the file of this version gone or changed.
+pub(crate) async fn has_no_live_location(
+    cp: &ControlPlane,
+    file_version_id: FileVersionId,
+) -> Result<bool, VoomError> {
+    Ok(cp
+        .identity()
+        .list_live_file_locations_by_version(file_version_id)
+        .await?
+        .is_empty())
+}
+
 /// [`select_location`] on the caller's transaction, without an explicit
 /// location id. Commit preparation needs it: inside commit recovery the same
 /// transaction has just retired the aborted attempt's staging location, and a

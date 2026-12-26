@@ -281,11 +281,17 @@ async fn record_at_address_in_tx(
         .identity()
         .retire_file_location_in_tx(tx, record.file_location_id, now, record.epoch)
         .await?;
+    tracing::info!(
+        storage_root_id = %root,
+        locator = locator.as_str(),
+        file_version_id = %record.file_version_id,
+        "the file changed, so it is recorded as a new file"
+    );
     Ok(AddressRecord::None)
 }
 
-/// Resolve to an existing physical file via matching `(dev, ino)` inode facts.
-/// A `(dev, ino)` match with different bytes is a recycled inode or an in-place
+/// Resolve to an existing physical file via matching `(dev, ino)` inode facts and
+/// content. A `(dev, ino)` match with different bytes only is a recycled inode or an in-place
 /// edit, not a hardlink — fall through to fresh ingest rather than aliasing
 /// mismatched bytes onto a stale version.
 async fn resolve_hardlink(
@@ -299,16 +305,13 @@ async fn resolve_hardlink(
     let (Some(dev), Some(ino)) = (candidate.dev, candidate.ino) else {
         return Ok(None);
     };
+    let content = (candidate.content_hash.as_str(), candidate.size_bytes);
+    let locator = provider_relative_locator;
     let Some(matched) =
-        find_live_hardlink_location_in_tx(tx, dev, ino, storage_root_id, provider_relative_locator)
-            .await?
+        find_live_hardlink_location_in_tx(tx, dev, ino, storage_root_id, locator, content).await?
     else {
         return Ok(None);
     };
-    if matched.content_hash != candidate.content_hash || matched.size_bytes != candidate.size_bytes
-    {
-        return Ok(None);
-    }
     let new_location_id = control_plane
         .identity()
         .attach_local_hardlink_location_in_tx(
@@ -483,7 +486,7 @@ async fn require_sidecar_membership(
                 member.bundle_id
             )));
         }
-        // Its main file was replaced by another one, so it belongs to that one now.
+        // Another main file has it beside it now, for example after the old one changed.
         leave_bundle_in_tx(control_plane, tx, &member, observed_at).await?;
     }
 

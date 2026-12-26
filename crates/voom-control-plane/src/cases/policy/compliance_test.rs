@@ -1356,6 +1356,73 @@ async fn resume_that_clears_every_failure_succeeds() {
     assert_eq!((progress.completed, progress.failed), (1, 0));
 }
 
+/// What a scan does with the record of a file that is gone or changed.
+async fn retire_record_of(cp: &crate::ControlPlane, name: &str) {
+    let retired = sqlx::query(
+        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z', epoch = epoch + 1 \
+         WHERE provider_relative_locator LIKE '%' || ? AND retired_at IS NULL",
+    )
+    .bind(name)
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(retired.rows_affected(), 1);
+}
+
+/// #1311: a run over a set in which one file has changed works on the others, and so does each
+/// resume of it.
+#[tokio::test]
+async fn a_changed_file_fails_alone_in_a_run_and_its_resumes() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let files = [
+        (media_dir.path().join("changed.mkv"), &b"old"[..]),
+        (media_dir.path().join("whole.mkv"), &b"whole"[..]),
+    ];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    retire_record_of(&cp, "changed.mkv").await;
+
+    let mut prior = None;
+    for attempt in ["execute", "resume", "second resume"] {
+        let error = run_or_resume(&cp, run, prior).await.unwrap_err();
+        let reason = error.source.to_string();
+        assert!(
+            reason.contains("changed.mkv in library root") && reason.contains("has changed"),
+            "{attempt}: {reason}"
+        );
+        let summary = error.partial.unwrap().summary;
+        let progress = summary.progress;
+        let counts = (progress.total, progress.completed, progress.failed);
+        assert_eq!(counts, (2, 1, 1), "{attempt}");
+        prior = Some(voom_core::JobId(summary.job_id));
+    }
+}
+
+/// A changed file has no place whose owner could offer the tools, so the check leaves it out.
+#[tokio::test]
+async fn the_tool_check_leaves_out_a_changed_file() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let path = media_dir.path().join("changed.mkv");
+    let (_, input) = verify_policy_run(&cp, &[(path, &b"old"[..])], "continue").await;
+    retire_record_of(&cp, "changed.mkv").await;
+    let policy = cp
+        .create_policy_document(
+            "requires-ffprobe",
+            "policy \"requires ffprobe\" { metadata { requires_tools: [ffprobe] } \
+               phase verify { verify artifact on_error: continue } }",
+        )
+        .await
+        .unwrap();
+
+    let error = run_or_resume(&cp, (policy.version.id, input), None)
+        .await
+        .unwrap_err();
+
+    let reason = error.source.to_string();
+    assert!(reason.contains("is gone or has changed"), "{reason}");
+}
+
 /// Scan one file whose only audio is Japanese and one whose only audio is
 /// English, returning their versions in that order.
 async fn scan_japanese_and_english_files(

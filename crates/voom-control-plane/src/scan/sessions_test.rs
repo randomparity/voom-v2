@@ -3185,7 +3185,7 @@ mod batch_publication {
     }
 
     #[tokio::test]
-    async fn a_whole_scan_records_a_changed_file_unless_its_replacement_is_stuck() {
+    async fn a_whole_scan_records_a_changed_file_unless_a_replacement_needs_it() {
         let fixture = fixture().await;
         whole_scan(&fixture, vec![seen("a.mkv", 'a', Some("a"))]).await;
         let missing = whole_scan(&fixture, vec![seen("a.mkv", 'c', Some("c"))]).await;
@@ -3205,11 +3205,22 @@ mod batch_publication {
         .await
         .unwrap();
 
-        let missing = whole_scan(&fixture, vec![seen("a.mkv", 'b', Some("b"))]).await;
-
-        assert_eq!(missing, 0);
-        assert_eq!(files(&fixture.cp).await, before);
         assert_eq!(before, ["-a.mkv a 1", "a.mkv c 2"]);
+        for state in ["replacing", "held", "deleting", "deleted"] {
+            let set = "UPDATE original_swaps SET state = ?1, stuck = ?1 = 'replacing', \
+                       held_at = requested_at";
+            sqlx::query(set)
+                .bind(state)
+                .execute(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+
+            let missing = whole_scan(&fixture, vec![seen("a.mkv", 'b', Some("b"))]).await;
+
+            assert_eq!(missing, 0);
+            let kept = files(&fixture.cp).await == before;
+            assert_eq!(kept, state != "deleted", "{state}");
+        }
     }
 
     fn batch_of(

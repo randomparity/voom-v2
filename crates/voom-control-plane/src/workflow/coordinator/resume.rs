@@ -18,6 +18,7 @@ use voom_store::repo::execution::workflow_summaries::{
 use voom_store::repo::media::identity::FileLocationAddress;
 
 use crate::ControlPlane;
+use crate::operation_source::last_rooted_location;
 use crate::workflow::coordinator::PhaseFile;
 use crate::workflow::coordinator::finalize::ProducedRefs;
 use crate::workflow::coordinator::promotion::ensure_unique_selected_branch_ids;
@@ -97,7 +98,7 @@ impl ControlPlane {
         {
             return Ok(swap.original_locator.as_str().to_owned());
         }
-        let path = locations
+        let live = locations
             .iter()
             .find_map(|location| match &location.address {
                 FileLocationAddress::Rooted {
@@ -105,13 +106,14 @@ impl ControlPlane {
                     ..
                 } => Some(provider_relative_locator.as_str().to_owned()),
                 FileLocationAddress::UnassignedLegacy { .. } => None,
-            })
-            .ok_or_else(|| {
-                VoomError::NotFound(format!(
-                    "file version {file_version_id} has no live location to derive a branch id"
-                ))
-            })?;
-        Ok(path)
+            });
+        if let Some(path) = live {
+            return Ok(path);
+        }
+        // Only this file fails, once a step needs it.
+        let last = last_rooted_location(self, file_version_id).await?;
+        let (_, locator) = last.rooted_address()?;
+        Ok(locator.as_str().to_owned())
     }
 
     /// Validate and reconcile a prior run without writing durable state.

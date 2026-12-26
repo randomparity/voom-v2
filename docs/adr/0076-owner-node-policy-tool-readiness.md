@@ -145,3 +145,10 @@ up.
   is an ordinary, honestly reported dispatch failure.
 - **New durable tool-availability table.** Rejected: duplicates worker
   capabilities and adds a second lifecycle, as in ADR 0034.
+
+## Later decision (2026-12-26, #1311)
+
+A target without a live rooted location is no longer an unavailable observation. One file that was
+deleted or changed since the input set was made kept a whole run from starting, and an interrupted
+run from being resumed. The tool check now leaves such a file out, and its first step fails with a
+reason. A file in a root without an owner node is still an unavailable observation.
