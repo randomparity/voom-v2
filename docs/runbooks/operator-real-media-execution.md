@@ -472,6 +472,11 @@ old file fails with `is gone or has changed since this input set was made`, and 
 the other files if the policy says `on_error: continue`. If the policy has nothing to do for the old
 file, the run does not report the change. Make a new input set to work on the new file.
 
+If you delete or edit a converted file while its original is still in the library, the end of the next
+successful scan goes back to the original, and a new run converts it again. An edited converted file
+becomes a new file of its own, and the new result gets another name if that one is taken. This waits
+for a later scan while a job still works on the file.
+
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an
 existing input set; already planned operations retain their explicit snapshot
@@ -953,6 +958,8 @@ wrote are removed separately; see "Worker output in staging" below.
   that phase failed or had not ended. The resume goes on with the other files and ends with
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
   delivered. To avoid this, give each step that changes the file its own phase.
+  A file is also left out if a scan went back to its original because its converted file is gone or
+  has changed. Start a new run to convert it again.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time

@@ -270,3 +270,81 @@ async fn a_held_file_is_due_when_the_days_of_its_root_are_over() {
     }
     assert_eq!(roots, [vec![root], vec![root], vec![]]);
 }
+
+#[tokio::test]
+async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
+    let tmp = voom_test_support::TempDatabase::new().unwrap();
+    let raw = crate::test_support::fresh_initialized_pool_at(tmp.path())
+        .await
+        .unwrap();
+    crate::test_support::seed_synthetic_rooted_locations(&raw, 1, 9)
+        .await
+        .unwrap();
+    let pool: StorePool = raw.into();
+    let repo = SqliteOriginalSwapRepo::new(pool.clone());
+    let at = OffsetDateTime::from_unix_timestamp(100).unwrap();
+    let mut tx = crate::tx::begin_read_then_write(&pool, "test")
+        .await
+        .unwrap();
+    // File n has version n and later versions n1, n2. The rows below name parents that are not
+    // there. The transaction is never committed.
+    for sql in [
+        "PRAGMA defer_foreign_keys = ON",
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+         produced_from_version_id, created_at) \
+         SELECT value, value / 10, value, 1, 'transcode', value / 10, '2026-01-01T00:00:00Z' \
+         FROM json_each('[11, 12, 21, 22, 31, 32, 41, 51, 61, 71, 81]')",
+        // Every converted file is gone, but for the last one of file 2. The original of file 3 is
+        // gone too.
+        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 3",
+        "UPDATE file_locations SET file_version_id = 22 WHERE id = 9",
+        // Something works on files 4, 5 and 6.
+        "INSERT INTO tickets (id, kind, state, payload, next_eligible_at, created_at, \
+         state_changed_at) VALUES (1, 'test', 'ready', \
+         '{\"rendered_payload\": {\"source_file_version_id\": 41}}', \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), \
+         (2, 'test', 'ready', '{\"rendered_payload\": {\"original_file_version_id\": 5}}', \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
+         VALUES (1, 'test', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO workflow_file_run_starts \
+         (job_id, branch_id, starting_file_version_id, starting_phase_ordinal) \
+         VALUES (1, 'six', 6, 0)",
+    ] {
+        sqlx::query(sql).execute(tx.raw_conn()).await.unwrap();
+    }
+    // The original of file 7 is held, and that of file 8 is back.
+    for (asset, undone_at) in [(7, None), (8, Some(at))] {
+        let swap = OriginalSwap {
+            state: undone_at.map_or(OriginalSwapState::Held, |_| OriginalSwapState::Undone),
+            held_at: Some(at),
+            undone_at,
+            ..repo
+                .insert_in_tx(&mut tx, &new_swap(asset), at)
+                .await
+                .unwrap()
+        };
+        repo.update_in_tx(&mut tx, &swap).await.unwrap();
+    }
+
+    for (sql, expected) in [
+        ("SELECT 1", vec![11, 12, 81]),
+        ("UPDATE tickets SET state = 'failed'", vec![41, 51]),
+        ("UPDATE jobs SET state = 'failed'", vec![61]),
+        ("UPDATE original_swaps SET state = 'deleted'", vec![71]),
+    ] {
+        sqlx::query(sql).execute(tx.raw_conn()).await.unwrap();
+        sqlx::query("UPDATE file_versions SET epoch = 0")
+            .execute(tx.raw_conn())
+            .await
+            .unwrap();
+        return_to_earlier_versions_in_tx(&mut tx, at).await.unwrap();
+        let retired: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM file_versions WHERE epoch = 1 AND retired_at IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(retired, expected, "{sql}");
+    }
+}

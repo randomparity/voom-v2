@@ -3383,6 +3383,57 @@ mod batch_publication {
         }
     }
 
+    #[tokio::test]
+    async fn a_whole_scan_goes_back_to_the_original_of_a_lost_converted_file() {
+        for (left, now_there) in [
+            (None, vec!["a.mkv a 1", "-out/a.mkv b 1"]),
+            (
+                Some(seen("out/a.mkv", 'c', Some("c"))),
+                vec!["a.mkv a 1", "-out/a.mkv b 1", "out/a.mkv c 2"],
+            ),
+        ] {
+            let fixture = fixture().await;
+            let original = || seen("a.mkv", 'a', Some("a"));
+            whole_scan(&fixture, vec![original()]).await;
+            for sql in [
+                "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, \
+                 produced_by, produced_from_version_id, created_at) \
+                 SELECT 2, 1, 'blake3:' || replace(substr(content_hash, 8), 'a', 'b'), 1, 'transcode', 1, created_at \
+                 FROM file_versions",
+                "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+                 provider_relative_locator, observed_at) \
+                 SELECT 2, 'rooted', storage_root_id, 'out/a.mkv', observed_at \
+                 FROM file_locations",
+            ] {
+                sqlx::query(sql)
+                    .execute(fixture.cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            let active = || async {
+                let asset = voom_core::FileAssetId(1);
+                let found = fixture
+                    .cp
+                    .identity()
+                    .list_file_versions_by_asset(asset)
+                    .await;
+                let live = found
+                    .unwrap()
+                    .into_iter()
+                    .filter(|v| v.retired_at.is_none());
+                live.map(|version| version.id.0).max()
+            };
+            let converted = || seen("out/a.mkv", 'b', Some("b"));
+            whole_scan(&fixture, vec![original(), converted()]).await;
+            assert_eq!(active().await, Some(2));
+
+            whole_scan(&fixture, [original()].into_iter().chain(left).collect()).await;
+
+            assert_eq!(active().await, Some(1));
+            assert_eq!(files(&fixture.cp).await, now_there);
+        }
+    }
+
     fn batch_of(
         fixture: &Fixture,
         session: ScanSessionId,

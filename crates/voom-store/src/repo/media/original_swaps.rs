@@ -33,6 +33,25 @@ pub enum OriginalSwapState {
     Deleted,
 }
 
+/// What still works on a version of a file, as a table for a `WITH`.
+const WORK: &str = "work(what, version_id) AS MATERIALIZED ( \
+     SELECT 'record ' || id, \
+            json_extract(payload, '$.rendered_payload.source_file_version_id') \
+     FROM tickets WHERE state IN ('pending', 'ready', 'leased') \
+     UNION ALL \
+     SELECT 'record ' || id, \
+            json_extract(payload, '$.rendered_payload.original_file_version_id') \
+     FROM tickets WHERE state IN ('pending', 'ready', 'leased') \
+     UNION ALL \
+     SELECT 'job ' || jobs.id, starts.starting_file_version_id FROM jobs \
+     JOIN workflow_file_run_starts starts ON starts.job_id = jobs.id \
+     LEFT JOIN workflow_file_progress progress \
+         ON progress.job_id = starts.job_id AND progress.branch_id = starts.branch_id \
+     WHERE jobs.state = 'open' AND progress.state IS NOT 'terminal' \
+     UNION ALL \
+     SELECT 'delivery ' || id, source_file_version_id FROM artifact_commit_intents \
+     WHERE state IN ('pending', 'authorized', 'recovery_required'))";
+
 impl OriginalSwapState {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -480,27 +499,12 @@ impl SqliteOriginalSwapRepo {
         tx: &mut StoreTx<'_>,
         asset: FileAssetId,
     ) -> Result<Option<String>, VoomError> {
-        sqlx::query_scalar(
-            "WITH versions(id) AS (SELECT id FROM file_versions WHERE file_asset_id = ?) \
-             SELECT 'record ' || id FROM tickets \
-             WHERE state IN ('pending', 'ready', 'leased') \
-               AND (json_extract(payload, '$.rendered_payload.source_file_version_id') \
-                        IN (SELECT id FROM versions) \
-                    OR json_extract(payload, '$.rendered_payload.original_file_version_id') \
-                        IN (SELECT id FROM versions)) \
-             UNION ALL \
-             SELECT 'job ' || jobs.id FROM jobs \
-             JOIN workflow_file_run_starts starts ON starts.job_id = jobs.id \
-             LEFT JOIN workflow_file_progress progress \
-                 ON progress.job_id = starts.job_id AND progress.branch_id = starts.branch_id \
-             WHERE jobs.state = 'open' AND progress.state IS NOT 'terminal' \
-               AND starts.starting_file_version_id IN (SELECT id FROM versions) \
-             UNION ALL \
-             SELECT 'delivery ' || id FROM artifact_commit_intents \
-             WHERE state IN ('pending', 'authorized', 'recovery_required') \
-               AND source_file_version_id IN (SELECT id FROM versions) \
+        sqlx::query_scalar(&format!(
+            "WITH {WORK} \
+             SELECT what FROM work WHERE version_id IN \
+                 (SELECT id FROM file_versions WHERE file_asset_id = ?) \
              LIMIT 1",
-        )
+        ))
         .bind(number(asset.0)?)
         .fetch_optional(tx.raw_conn())
         .await
@@ -634,6 +638,50 @@ impl SqliteOriginalSwapRepo {
         .map(decode)
         .collect()
     }
+}
+
+/// Goes back to an earlier version of each file whose later versions have no place any more, because
+/// a scan found the converted file gone or changed. The newest version that is not retired is the one
+/// that later runs work on, so the later versions are retired. A file that something still works on,
+/// and one with an open replacement, waits for a later scan.
+///
+/// # Errors
+/// Returns [`VoomError::Database`] when the rows cannot be read or written.
+pub(crate) async fn return_to_earlier_versions_in_tx(
+    tx: &mut StoreTx<'_>,
+    now: OffsetDateTime,
+) -> Result<(), VoomError> {
+    let retired: Vec<i64> = sqlx::query_scalar(&format!(
+        "WITH {WORK} \
+         UPDATE file_versions SET retired_at = ?, epoch = epoch + 1 \
+         WHERE retired_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM file_versions later \
+               JOIN file_locations place ON place.file_version_id = later.id \
+               WHERE later.file_asset_id = file_versions.file_asset_id \
+                 AND later.id >= file_versions.id \
+                 AND later.retired_at IS NULL AND place.retired_at IS NULL) \
+           AND EXISTS (SELECT 1 FROM file_versions earlier \
+               JOIN file_locations place ON place.file_version_id = earlier.id \
+               WHERE earlier.file_asset_id = file_versions.file_asset_id \
+                 AND earlier.retired_at IS NULL AND place.retired_at IS NULL) \
+           AND NOT EXISTS (SELECT 1 FROM original_swaps swap \
+               WHERE swap.file_asset_id = file_versions.file_asset_id \
+                 AND swap.state NOT IN ('refused', 'undone', 'deleted')) \
+           AND file_asset_id NOT IN (SELECT busy.file_asset_id FROM work \
+               JOIN file_versions busy ON busy.id = work.version_id) \
+         RETURNING id",
+    ))
+    .bind(iso8601(now)?)
+    .fetch_all(tx.raw_conn())
+    .await
+    .map_err(|error| VoomError::database_context("return to earlier versions", error))?;
+    for version in retired {
+        tracing::info!(
+            file_version_id = version,
+            "the converted file is gone or has changed, so runs work on the file before it again"
+        );
+    }
+    Ok(())
 }
 
 /// Why no new use lease can be given on `scope`: its files are being moved, or were left neither

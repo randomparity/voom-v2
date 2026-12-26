@@ -613,6 +613,142 @@ async fn a_half_done_file_is_left_out_of_each_resume_alone() {
     }
 }
 
+async fn retire_version(cp: &crate::ControlPlane, version: FileVersionId) {
+    sqlx::query("UPDATE file_versions SET retired_at = created_at WHERE id = ?")
+        .bind(i64::try_from(version.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+}
+
+/// #1323: the file is back at its original, but its phases are recorded as done. The other files go
+/// on, and a file that was finished stays finished.
+#[tokio::test]
+async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
+    let (cp, _tmp) = cp().await;
+    let branches = ["finished", "unfinished", "next"];
+    let mut versions = Vec::new();
+    let mut starts = Vec::new();
+    for branch in branches {
+        let path = format!("/lib/lost/{branch}.mkv");
+        let version = seed_version(&cp, &path, branch, reprobe_payload("h264")).await;
+        versions.push(version);
+        starts.push(NewFileRunStart {
+            branch_id: branch.to_owned(),
+            starting_file_version_id: version,
+            starting_phase_ordinal: 0,
+        });
+    }
+    let mut prior = open_workflow_job(&cp).await;
+    record_run_starts(&cp, prior, starts).await;
+    for (branch, version) in branches.iter().zip(&versions).take(2) {
+        let hash = format!("{branch}-new");
+        let made = advance_chain_tip(&cp, *version, &hash, reprobe_payload("hevc")).await;
+        let committed = FilePhaseOutcome::Committed;
+        record_file_phase(&cp, prior, 0, branch, committed, Some(made)).await;
+        retire_version(&cp, made).await;
+    }
+    record_file_phase(&cp, prior, 0, "next", FilePhaseOutcome::Skipped, None).await;
+    for branch in branches {
+        cp.workflow_progress()
+            .begin_file_terminalization(prior, branch)
+            .await
+            .unwrap();
+    }
+    cp.workflow_progress()
+        .mark_file_terminal(prior, "finished", T0)
+        .await
+        .unwrap();
+
+    for attempt in 0..2 {
+        let mut files = Vec::new();
+        for (version, branch) in versions.iter().zip(branches) {
+            files.push(phase_file(&cp, *version, branch).await);
+        }
+        let snapshot = files[2].snapshot.clone();
+        let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
+        let going_on: Vec<_> = preparation
+            .files
+            .iter()
+            .map(|file| &file.branch_id)
+            .collect();
+        assert_eq!(going_on, ["next"][attempt..].iter().collect::<Vec<_>>());
+
+        let result = cp
+            .run_prepared_resume_phase_barrier(
+                PreparedResumeRunInputs {
+                    policy: policy_with_on_error(None),
+                    context: voom_plan::PlanningContext::default(),
+                    base_draft: file_draft("lost", &[snapshot]),
+                    preparation,
+                },
+                ComplianceExecutionOptions::default(),
+                crate::workflow::WorkerRuntimeRegistry::new(),
+            )
+            .await;
+
+        // It had been through all phases, so the first resume records it as finished.
+        prior = if attempt == 0 {
+            let error = result.unwrap_err();
+            let reason = error.source.to_string();
+            let expected = "file unfinished cannot be resumed: its converted file, version 5, is \
+                            gone or has changed; a new run works on version 2 again";
+            assert!(reason.contains(expected), "{reason}");
+            error.partial.unwrap().job_id
+        } else {
+            result.unwrap().job_id
+        };
+        for branch in branches {
+            let progress = cp.workflow_progress().file_progress(prior, branch).await;
+            let state = progress.unwrap().unwrap().state;
+            assert_eq!(state, FileProgressState::Terminal, "{branch}");
+        }
+    }
+}
+
+/// #1323: the phase that would have come next is recorded as blocked, so each later resume names the
+/// file again.
+#[tokio::test]
+async fn a_lost_result_blocks_the_phase_after_it() {
+    let (cp, _tmp) = cp().await;
+    let source = seed_version(&cp, "/lib/lost/movie.mkv", "lost", reprobe_payload("h264")).await;
+    let made = advance_chain_tip(&cp, source, "lost-first", reprobe_payload("hevc")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", source, 0).await;
+    let (committed, blocked) = (FilePhaseOutcome::Committed, FilePhaseOutcome::Blocked);
+    record_file_phase(&cp, prior, 0, "movie", committed, Some(made)).await;
+    retire_version(&cp, made).await;
+
+    for ended in [false, true] {
+        if ended {
+            record_file_phase(&cp, prior, 1, "movie", blocked, None).await;
+            let progress = cp.workflow_progress();
+            progress
+                .begin_file_terminalization(prior, "movie")
+                .await
+                .unwrap();
+            progress
+                .mark_file_terminal(prior, "movie", T0)
+                .await
+                .unwrap();
+        }
+        let prepared = cp
+            .prepare_resume(prior, vec![phase_file(&cp, source, "movie").await], 3)
+            .await
+            .unwrap();
+
+        assert!(prepared.files.is_empty(), "{ended}");
+        assert!(prepared.left_out.is_some(), "{ended}");
+        assert_eq!(prepared.run_starts[0].starting_file_version_id, made);
+        let seeds: Vec<_> = prepared
+            .seeds
+            .iter()
+            .map(|seed| (seed.phase_ordinal, seed.outcome))
+            .collect();
+        assert_eq!(seeds, [(0, committed), (1, blocked)], "{ended}");
+    }
+}
+
 /// The phases that a half-done file had finished before stay recorded.
 #[tokio::test]
 async fn a_half_done_file_keeps_its_finished_phases() {

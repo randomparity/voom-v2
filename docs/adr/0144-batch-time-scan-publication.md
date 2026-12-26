@@ -93,3 +93,19 @@ new one put there:
 - A run names each file after its path. If another file of the set was moved to that path, the old
   file gets a name with its version id. A resume keeps the names of the run before it, whatever the
   paths are now.
+
+## Later decision (2026-12-26, #1323)
+
+Runs work on the newest version of a file that is not retired. When a converted file was deleted or
+edited, that version had no place any more, and the original could not be converted again.
+
+- A successful scan now ends by retiring the versions that have no place and are newer than one that
+  still has a place. Runs then work on that earlier version again, as after an undo (ADR 0184). The
+  history of the retired versions stays. This looks at all files and not only at the scanned root, so
+  it also repairs files that were left like this before.
+- A file of which no version has a place keeps its versions, and a run over it fails as before.
+- A file that a job, a step or a delivery works on, and one with an open replacement, waits for a
+  later scan.
+- A resume does not convert such a file again, because the phases that made the lost file are
+  recorded as done. It leaves the file out, names it in its error and goes on with the other files. A
+  file that the earlier run had finished stays finished.
