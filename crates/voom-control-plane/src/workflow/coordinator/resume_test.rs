@@ -492,46 +492,154 @@ async fn a_failure_that_an_earlier_resume_carried_on_is_tried_again() {
     assert!(prepared.seeds.is_empty());
 }
 
-/// A second try would begin with the new version and never deliver it.
-#[tokio::test]
-async fn a_failed_phase_that_made_a_new_version_is_not_tried_again() {
-    let (cp, _tmp) = cp().await;
-    let version = seed_version(&cp, "/lib/half/movie.mkv", "half", reprobe_payload("h264")).await;
-    let prior = open_workflow_job(&cp).await;
-    record_run_start(&cp, prior, "movie", version, 0).await;
-    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Blocked, None).await;
-    end_with_ticket(&cp, prior, (0, "movie"), version, TicketState::Failed).await;
-    advance_chain_tip(&cp, version, "half-new", reprobe_payload("hevc")).await;
-
-    let error = cp
-        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 3)
+/// Files of a stopped run whose first phase made a new version. In that phase another step of
+/// `recorded` failed, and one of `stopped` was still running. `next` had
+/// nothing to do, but the run stopped before it was finished.
+async fn seed_half_done_files(cp: &crate::ControlPlane) -> (JobId, Vec<FileVersionId>) {
+    let branches = ["recorded", "stopped", "next"];
+    let mut versions = Vec::new();
+    let mut starts = Vec::new();
+    for branch in branches {
+        let path = format!("/lib/half/{branch}.mkv");
+        let version = seed_version(cp, &path, branch, reprobe_payload("h264")).await;
+        versions.push(version);
+        starts.push(NewFileRunStart {
+            branch_id: branch.to_owned(),
+            starting_file_version_id: version,
+            starting_phase_ordinal: 0,
+        });
+    }
+    let prior = open_workflow_job(cp).await;
+    record_run_starts(cp, prior, starts).await;
+    record_file_phase(cp, prior, 0, "recorded", FilePhaseOutcome::Blocked, None).await;
+    end_with_ticket(cp, prior, (0, "recorded"), versions[0], TicketState::Failed).await;
+    for (node, state) in [
+        ("made", TicketState::Succeeded),
+        ("running", TicketState::Leased),
+    ] {
+        phase_node_ticket(cp, prior, 0, node, versions[1].0, state).await;
+    }
+    record_file_phase(cp, prior, 0, "next", FilePhaseOutcome::Skipped, None).await;
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "next")
         .await
-        .unwrap_err();
-
-    assert_resume_incomplete(&error);
-    // Not the check for a missing row, which would record the phase as finished if it could.
-    let reason = error.to_string();
-    assert!(reason.contains("phase-complete branch"), "{reason}");
+        .unwrap();
+    for branch in 0..2 {
+        let hash = format!("{}-new", branches[branch]);
+        advance_chain_tip(cp, versions[branch], &hash, reprobe_payload("hevc")).await;
+    }
+    (prior, versions)
 }
 
-/// The same when the run stopped before it recorded the failed phase.
+async fn half_done_phase_files(
+    cp: &crate::ControlPlane,
+    versions: &[FileVersionId],
+) -> Vec<crate::workflow::coordinator::PhaseFile> {
+    let mut files = Vec::new();
+    for (version, branch) in versions.iter().zip(["recorded", "stopped", "next"]) {
+        files.push(phase_file(cp, *version, branch).await);
+    }
+    files
+}
+
+/// #1313: the missing step would begin with the new version, so only this file is left out. The
+/// others go on, and the run tells why it did not finish all files.
 #[tokio::test]
-async fn a_new_version_does_not_finish_a_phase_with_a_failed_step() {
+async fn a_half_done_file_is_left_out_of_each_resume_alone() {
     let (cp, _tmp) = cp().await;
-    let version = seed_version(&cp, "/lib/stop/movie.mkv", "stop", reprobe_payload("h264")).await;
+    let (mut prior, versions) = seed_half_done_files(&cp).await;
+
+    for attempt in 0..3 {
+        let files = half_done_phase_files(&cp, &versions).await;
+        let snapshot = files[2].snapshot.clone();
+        let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
+        // The other file is finished by the first resume. The later ones have nothing to do.
+        assert_eq!(preparation.files.len(), usize::from(attempt == 0));
+        assert!(
+            preparation
+                .files
+                .iter()
+                .all(|file| file.branch_id == "next")
+        );
+
+        let error = cp
+            .run_prepared_resume_phase_barrier(
+                PreparedResumeRunInputs {
+                    policy: policy_with_on_error(None),
+                    context: voom_plan::PlanningContext::default(),
+                    base_draft: file_draft("half-done", &[snapshot]),
+                    preparation,
+                },
+                ComplianceExecutionOptions::default(),
+                crate::workflow::WorkerRuntimeRegistry::new(),
+            )
+            .await
+            .unwrap_err();
+
+        let reason = error.source.to_string();
+        assert!(
+            reason.contains("file recorded cannot be resumed: phase 0 made its version"),
+            "{reason}"
+        );
+        let partial = error.partial.unwrap();
+        let outcomes: BTreeMap<_, _> = partial
+            .file_phases
+            .iter()
+            .map(|row| (row.branch_id.as_str(), row.outcome))
+            .collect();
+        assert_eq!(
+            outcomes,
+            BTreeMap::from([
+                ("next", FilePhaseOutcome::Skipped),
+                ("recorded", FilePhaseOutcome::Blocked),
+                ("stopped", FilePhaseOutcome::Blocked),
+            ])
+        );
+        let job = cp.jobs().get(partial.job_id).await.unwrap().unwrap();
+        assert_eq!(
+            job.state,
+            voom_store::repo::execution::jobs::JobState::Failed
+        );
+        for branch in ["next", "recorded", "stopped"] {
+            let progress = cp
+                .workflow_progress()
+                .file_progress(partial.job_id, branch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(progress.state, FileProgressState::Terminal, "{branch}");
+        }
+        prior = partial.job_id;
+    }
+}
+
+/// The phases that a half-done file had finished before stay recorded.
+#[tokio::test]
+async fn a_half_done_file_keeps_its_finished_phases() {
+    let (cp, _tmp) = cp().await;
+    let source = seed_version(&cp, "/lib/kept/movie.mkv", "kept", reprobe_payload("h264")).await;
+    let first = advance_chain_tip(&cp, source, "kept-first", reprobe_payload("hevc")).await;
     let prior = open_workflow_job(&cp).await;
-    record_run_start(&cp, prior, "movie", version, 0).await;
-    phase_node_ticket(&cp, prior, 0, "movie", version.0, TicketState::Failed).await;
-    advance_chain_tip(&cp, version, "stop-new", reprobe_payload("hevc")).await;
+    record_run_start(&cp, prior, "movie", source, 0).await;
+    let committed = FilePhaseOutcome::Committed;
+    record_file_phase(&cp, prior, 0, "movie", committed, Some(first)).await;
+    phase_node_ticket(&cp, prior, 1, "movie", first.0, TicketState::Ready).await;
+    advance_chain_tip(&cp, first, "kept-second", reprobe_payload("hevc")).await;
 
-    let error = cp
-        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 3)
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, source, "movie").await], 3)
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert_resume_incomplete(&error);
-    let reason = error.to_string();
-    assert!(reason.contains("another step failed"), "{reason}");
+    assert!(prepared.files.is_empty());
+    assert!(prepared.left_out.is_some());
+    assert_eq!(prepared.run_starts[0].starting_file_version_id, first);
+    let seeds: Vec<_> = prepared
+        .seeds
+        .iter()
+        .map(|seed| (seed.phase_ordinal, seed.outcome))
+        .collect();
+    assert_eq!(seeds, [(0, committed), (1, FilePhaseOutcome::Blocked)]);
 }
 
 #[tokio::test]
@@ -1233,16 +1341,19 @@ async fn zero_survivor_resume_does_not_promote_blocked_branch() {
     cp.with_phase_barrier_job(move |job_id| {
         Box::pin(async move {
             runner
-                .drive_phase_loop(PhaseLoopInputs {
-                    job_id,
-                    policy: policy_with_on_error(None),
-                    context: voom_plan::PlanningContext::default(),
-                    base_draft: file_draft("blocked-zero-survivor", &[]),
-                    files: Vec::new(),
-                    seed_file_phases,
-                    options,
-                    runtimes: WorkerRuntimeRegistry::new(),
-                })
+                .drive_phase_loop(
+                    PhaseLoopInputs {
+                        job_id,
+                        policy: policy_with_on_error(None),
+                        context: voom_plan::PlanningContext::default(),
+                        base_draft: file_draft("blocked-zero-survivor", &[]),
+                        files: Vec::new(),
+                        seed_file_phases,
+                        options,
+                        runtimes: WorkerRuntimeRegistry::new(),
+                    },
+                    None,
+                )
                 .await
         })
     })

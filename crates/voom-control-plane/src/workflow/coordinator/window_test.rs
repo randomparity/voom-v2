@@ -54,16 +54,19 @@ async fn cancelled_sliding_job_admits_no_pending_files() {
 
     let runtimes = crate::workflow::WorkerRuntimeRegistry::new();
     let result = cp
-        .run_sliding_file_window(PhaseLoopInputs {
-            job_id: job.id,
-            policy: prepared.policy,
-            context: prepared.context,
-            base_draft: prepared.base_draft,
-            files: prepared.files,
-            seed_file_phases: Vec::new(),
-            options,
-            runtimes,
-        })
+        .run_sliding_file_window(
+            PhaseLoopInputs {
+                job_id: job.id,
+                policy: prepared.policy,
+                context: prepared.context,
+                base_draft: prepared.base_draft,
+                files: prepared.files,
+                seed_file_phases: Vec::new(),
+                options,
+                runtimes,
+            },
+            None,
+        )
         .await;
     let error = cp
         .finish_phase_barrier_job(job.id, result)

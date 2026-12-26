@@ -186,6 +186,7 @@ impl ControlPlane {
                     history,
                     seeds,
                     terminal_progress,
+                    left_out,
                     max_in_flight_files: prior_max_in_flight_files,
                 },
         } = inputs;
@@ -207,16 +208,19 @@ impl ControlPlane {
             )
             .await?;
         let result = self
-            .drive_phase_loop(PhaseLoopInputs {
-                job_id: job.id,
-                policy,
-                context,
-                base_draft,
-                files,
-                seed_file_phases,
-                options,
-                runtimes,
-            })
+            .drive_phase_loop(
+                PhaseLoopInputs {
+                    job_id: job.id,
+                    policy,
+                    context,
+                    base_draft,
+                    files,
+                    seed_file_phases,
+                    options,
+                    runtimes,
+                },
+                left_out,
+            )
             .await;
         self.finish_phase_barrier_job(job.id, result).await
     }
@@ -507,16 +511,19 @@ impl ControlPlane {
         if files.is_empty() || policy.phase_order.is_empty() {
             return Ok(self.finalize_zero_phase_run(job_id, Vec::new()).await?);
         }
-        self.drive_phase_loop(PhaseLoopInputs {
-            job_id,
-            policy,
-            context,
-            base_draft,
-            files,
-            seed_file_phases: Vec::new(),
-            options,
-            runtimes,
-        })
+        self.drive_phase_loop(
+            PhaseLoopInputs {
+                job_id,
+                policy,
+                context,
+                base_draft,
+                files,
+                seed_file_phases: Vec::new(),
+                options,
+                runtimes,
+            },
+            None,
+        )
         .await
     }
 
@@ -524,10 +531,12 @@ impl ControlPlane {
     /// at or above its `resume_ordinal` (`0` for a fresh run). `seed_file_phases`
     /// pre-loads rows a resume backfilled before the loop. Files below their
     /// `resume_ordinal` pass through a phase untouched and rejoin at their own
-    /// resume phase (#165).
+    /// resume phase (#165). `left_out` is the reason why a resume cannot go on with a file. The run
+    /// ends with it unless something else fails.
     pub(super) async fn drive_phase_loop(
         &self,
         inputs: PhaseLoopInputs,
+        left_out: Option<VoomError>,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         if let Some(policy_version_id) = inputs.context.policy_version_id {
             self.record_job_policy(inputs.job_id, policy_version_id)
@@ -539,11 +548,23 @@ impl ControlPlane {
                 seed_file_phases,
                 ..
             } = inputs;
+            if let Some(source) = left_out {
+                return self
+                    .finish_sliding_failure(
+                        job_id,
+                        None,
+                        Vec::new(),
+                        seed_file_phases,
+                        Vec::new(),
+                        source,
+                    )
+                    .await;
+            }
             return Ok(self
                 .finalize_zero_phase_run(job_id, seed_file_phases)
                 .await?);
         }
-        self.run_sliding_file_window(inputs).await
+        self.run_sliding_file_window(inputs, left_out).await
     }
 }
 

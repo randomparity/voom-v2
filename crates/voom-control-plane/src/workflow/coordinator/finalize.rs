@@ -557,9 +557,9 @@ impl ControlPlane {
             })
     }
 
-    /// Finalize a run whose phase failed during dispatch: record every file that
-    /// committed inline before the failure (the executor drained in-flight
-    /// dispatches, so their commits have landed), then return the partial
+    /// Finalize a file whose phase failed during dispatch. If all its steps succeeded inline before
+    /// the failure (the executor drained in-flight dispatches, so their commits have landed), record
+    /// the phase as finished. Otherwise it gets no row, and a resume decides what to do.
     pub(super) async fn finalize_failed_file_phase(
         &self,
         job_id: JobId,
@@ -573,14 +573,11 @@ impl ControlPlane {
         let ticket_ids = self
             .ticket_ids_for_phase_file(job_id, phase_ordinal, file.version_id)
             .await?;
-        let states = self.ticket_states(&ticket_ids).await?;
-        // A resume starts after a recorded phase, so it would never try the failed step again.
-        if states.contains(&TicketState::Failed) {
+        // A resume starts after a recorded phase, so it would never run the other steps.
+        if !self.all_succeeded(&ticket_ids).await? {
             return Ok(None);
         }
-        if states.iter().all(|state| *state == TicketState::Succeeded)
-            && let Some(verified) = self.verified_refs_for_tickets(file, &ticket_ids).await?
-        {
+        if let Some(verified) = self.verified_refs_for_tickets(file, &ticket_ids).await? {
             return self
                 .write_file_row_and_advance(
                     job_id,
@@ -1085,8 +1082,7 @@ impl ControlPlane {
         let all_ids = self
             .ticket_ids_for_phase_file(job_id, phase_ordinal, file.version_id)
             .await?;
-        let states = self.ticket_states(&all_ids).await?;
-        if states.iter().any(|state| *state != TicketState::Succeeded) {
+        if !self.all_succeeded(&all_ids).await? {
             return Ok(None);
         }
         let (workflow_id, workflow_pattern) = phase_workflow_scope(job_id, phase_ordinal);
@@ -1195,7 +1191,7 @@ impl ControlPlane {
             .await
     }
 
-    async fn ticket_ids_for_phase_file(
+    pub(super) async fn ticket_ids_for_phase_file(
         &self,
         job_id: JobId,
         phase_ordinal: u32,
@@ -1214,18 +1210,9 @@ impl ControlPlane {
             .await
     }
 
-    /// Whether a step of this file failed in the phase.
-    pub(super) async fn phase_step_failed(
-        &self,
-        job_id: JobId,
-        phase_ordinal: u32,
-        file_version_id: FileVersionId,
-    ) -> Result<bool, VoomError> {
-        let ticket_ids = self
-            .ticket_ids_for_phase_file(job_id, phase_ordinal, file_version_id)
-            .await?;
-        let states = self.ticket_states(&ticket_ids).await?;
-        Ok(states.contains(&TicketState::Failed))
+    pub(super) async fn all_succeeded(&self, ticket_ids: &[TicketId]) -> Result<bool, VoomError> {
+        let states = self.ticket_states(ticket_ids).await?;
+        Ok(states.iter().all(|state| *state == TicketState::Succeeded))
     }
 
     pub(super) async fn ticket_states(

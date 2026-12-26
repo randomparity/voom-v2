@@ -138,3 +138,10 @@ when a particular job began.
 
 Rejected because a resumed job can start after phase zero and crash before
 writing a phase row. Chained resume also needs the starting ordinal.
+
+## Later decision (2026-12-26, #1313)
+
+ADR 0009's terminal blocked files are now only those that the planner blocked, and files with a phase
+that made a new version without all its steps. The run start of the latter is the version before that
+phase, so that each later resume finds the phase again. See the later decision in
+[ADR 0009](0009-resume-opens-new-job-reconciles-prior-rows.md).

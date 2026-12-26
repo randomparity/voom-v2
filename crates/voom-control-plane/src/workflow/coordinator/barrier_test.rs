@@ -298,7 +298,7 @@ async fn superseded_prepared_resume_rejects_dispatch_without_mutating_prior_work
         .unwrap();
     let prior_event_count = ticket_and_lease_event_count(&cp).await;
     let promotion_cp = cp.clone();
-    let error = run_prepared_resume_after_phase_plan(
+    let error = Box::pin(run_prepared_resume_after_phase_plan(
         &cp,
         prepared,
         ComplianceExecutionOptions::default(),
@@ -317,7 +317,7 @@ async fn superseded_prepared_resume_rejects_dispatch_without_mutating_prior_work
                 Ok(())
             }
         },
-    )
+    ))
     .await
     .unwrap_err();
     let current = active_version_id(&cp, selected).await;
@@ -502,16 +502,19 @@ async fn zero_phase_run_preserves_seed_file_phases_without_repromotion() {
         .with_phase_barrier_job(move |job_id| {
             Box::pin(async move {
                 runner
-                    .drive_phase_loop(PhaseLoopInputs {
-                        job_id,
-                        policy,
-                        context,
-                        base_draft,
-                        files: Vec::new(),
-                        seed_file_phases,
-                        options,
-                        runtimes: WorkerRuntimeRegistry::new(),
-                    })
+                    .drive_phase_loop(
+                        PhaseLoopInputs {
+                            job_id,
+                            policy,
+                            context,
+                            base_draft,
+                            files: Vec::new(),
+                            seed_file_phases,
+                            options,
+                            runtimes: WorkerRuntimeRegistry::new(),
+                        },
+                        None,
+                    )
                     .await
             })
         })

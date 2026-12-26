@@ -70,6 +70,7 @@ impl ControlPlane {
     pub(super) async fn run_sliding_file_window(
         &self,
         mut inputs: PhaseLoopInputs,
+        left_out: Option<VoomError>,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let started = Instant::now();
         let promotion_source_root = self.promotion_source_root(&inputs.base_draft).await?;
@@ -154,7 +155,11 @@ impl ControlPlane {
             &inputs,
             job_run,
             replacements,
-            [pipeline_error, supervisor_error, continued_error],
+            [
+                pipeline_error,
+                supervisor_error,
+                continued_error.or(left_out),
+            ],
         )
         .await
     }
