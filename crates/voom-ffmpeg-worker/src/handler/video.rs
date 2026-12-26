@@ -45,6 +45,7 @@ pub async fn handle_transcode_video(
     let input_probe = probe_input(config, &input_path)
         .await
         .map_err(TranscodeVideoError::from)?;
+    let config = &config.for_length(input_probe.duration_ms);
     verify_expected_video(request, &input_probe)?;
     if input_probe.video_stream_count != 1 {
         // The transcode maps one primary video; multiple primary streams

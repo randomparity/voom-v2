@@ -683,8 +683,9 @@ transcode video to hevc {
 - A video fails when its size, pixel format, stated colour standard, brightness range (limited or
   full) or rotation changes partway: part of it would lose detail or be shown wrongly, without a
   lower score. It may start without a stated colour standard and state one later, except the wide
-  colours of most HDR video. The new file then states none either. The original stays. The failure
-  can come only after the whole video was encoded. An H.264 file whose rotation is stated in its video
+  colours of most HDR video. The new file then states none either, except when only its first few
+  pictures lack them: it can then state them for the whole video. When a video fails, the original
+  stays. The failure can come only after the whole video was encoded. An H.264 file whose rotation is stated in its video
   stream can also fail when the rotation stays the same. FFmpeg does not
   report a change of only the primaries or the transfer function. Version 6.1 reports no change of
   colours or range.

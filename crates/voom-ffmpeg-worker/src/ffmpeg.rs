@@ -120,6 +120,7 @@ pub struct FfmpegConfig {
     pub ffmpeg_path: PathBuf,
     pub ffprobe_path: PathBuf,
     pub provider_version: String,
+    /// How long one tool run may take, see `FfmpegConfig::for_length`.
     pub process_timeout: Duration,
     /// How long a tool may do nothing before it is stopped (ADR 0179).
     pub(crate) frozen_after: Duration,
@@ -176,6 +177,22 @@ impl FfmpegConfig {
                 .iter()
                 .map(|encoder| (*encoder).to_owned())
                 .collect(),
+        }
+    }
+
+    /// The config for work on media of this length: a tool gets the time limit again for every five
+    /// minutes. The limit only ends tools that hang without being noticed (ADR 0179), so it leaves
+    /// room for an encode at one picture per second.
+    #[must_use]
+    pub(crate) fn for_length(&self, length_ms: Option<u64>) -> Self {
+        /// A week with the usual limit, in case a file states a wrong length.
+        const MOST: u64 = 84;
+        let times = length_ms.unwrap_or(0).div_ceil(300_000).clamp(1, MOST);
+        Self {
+            process_timeout: self
+                .process_timeout
+                .saturating_mul(u32::try_from(times).unwrap_or(u32::MAX)),
+            ..self.clone()
         }
     }
 

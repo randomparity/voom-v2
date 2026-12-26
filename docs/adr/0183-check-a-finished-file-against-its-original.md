@@ -83,3 +83,8 @@ pauses are:
 A track that lost its sound where another original track pauses, and only up to 0.5 seconds less or
 more, is still not found. The same goes for a track cut at its start just where another track of the
 original begins.
+
+## Later decision (2026-12-26, #1314)
+
+FFmpeg may no longer read a file for two hours only: the limit grows with the length that the original
+states. See the later decision in [ADR 0179](0179-a-frozen-tool-is-stopped.md).

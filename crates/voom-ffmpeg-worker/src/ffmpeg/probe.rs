@@ -72,9 +72,22 @@ fn encoder_frame_rate(video_stream: &Value) -> Option<(u64, u64)> {
     }
 }
 
+/// How long the whole file lasts.
+pub(super) fn file_duration_ms(probe: &Value) -> Option<u64> {
+    milliseconds(seconds(probe.pointer("/format/duration"))?)
+}
+
+fn seconds(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_str)?.parse().ok()
+}
+
+fn milliseconds(seconds: f64) -> Option<u64> {
+    let milliseconds = Duration::try_from_secs_f64(seconds).ok()?.as_millis();
+    u64::try_from(milliseconds).ok().filter(|ms| *ms > 0)
+}
+
 /// How long the video lasts. Other tracks can be longer.
 fn video_duration_ms(probe: &Value, video_stream: &Value) -> Option<u64> {
-    let seconds = |value: Option<&Value>| value.and_then(Value::as_str)?.parse::<f64>().ok();
     // Matroska states it in a tag, as hours, minutes and seconds.
     let tagged = || {
         let tag = video_stream.pointer("/tags/DURATION")?.as_str()?;
@@ -88,8 +101,7 @@ fn video_duration_ms(probe: &Value, video_stream: &Value) -> Option<u64> {
         (Some(video), Some(whole)) => video.min(whole),
         (video, whole) => video.or(whole)?,
     };
-    let milliseconds = Duration::try_from_secs_f64(shortest).ok()?.as_millis();
-    u64::try_from(milliseconds).ok().filter(|ms| *ms > 0)
+    milliseconds(shortest)
 }
 
 /// The size of every track but the video.

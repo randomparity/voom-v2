@@ -16,7 +16,7 @@ use super::audio_verify::{
     verify_transcode_audio_probe,
 };
 use super::copied_audio;
-use super::probe::probe_json;
+use super::probe::{file_duration_ms, probe_json};
 use super::process::run_ffmpeg_command;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
@@ -31,6 +31,7 @@ pub async fn run_ffmpeg_transcode_audio(
         return run_ffmpeg_synthesize_audio(config, input, output, request).await;
     }
     let input_probe = probe_json(config, input).await?;
+    let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
     validate_ac3_source_facts(request, &selected)?;
@@ -122,6 +123,7 @@ async fn run_ffmpeg_synthesize_audio(
         ));
     }
     let input_probe = probe_json(config, input).await?;
+    let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     if request.audio.compatibility.is_some() {
         validate_compatibility_source(request, &source_streams)?;
@@ -592,6 +594,7 @@ pub async fn run_ffmpeg_extract_audio(
     request: &ExtractAudioRequest,
 ) -> Result<AudioOutputProbe, FfmpegError> {
     let input_probe = probe_json(config, input).await?;
+    let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     let selected =
         selected_source_streams(&source_streams, std::slice::from_ref(&request.selection))?;

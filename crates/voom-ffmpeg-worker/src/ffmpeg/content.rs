@@ -37,6 +37,7 @@ pub(crate) async fn original_content(
     path: &Path,
 ) -> Result<FileContent, FfmpegError> {
     let stated_ms = stated_end(config, path).await?;
+    let config = &config.for_length(stated_ms.and_then(|ms| ms.try_into().ok()));
     let mut original = read_to_end(config, path, Reading::Packets).await?;
     original.stated_ms = stated_ms;
     Ok(original)

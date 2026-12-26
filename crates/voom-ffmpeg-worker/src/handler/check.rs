@@ -70,6 +70,7 @@ pub async fn handle_check_finished_file(
         return Ok(result);
     }
     let mut original = original_content(config, path).await?;
+    let config = &config.for_length(original.stated_ms.and_then(|ms| ms.try_into().ok()));
     result.problems = original_problems(&original);
     if result.problems.is_empty() {
         let finished = finished_content(config, Path::new(&request.finished_path)).await?;
