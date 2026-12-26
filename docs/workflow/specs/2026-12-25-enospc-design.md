@@ -10,8 +10,9 @@ still leaves the ticket database writable.
 
 Use Linux and the existing Rust 1.95.0 workspace. Keep both tests ignored
 outside the opt-in lane and run them in the scheduled constrained workflow.
-Use the existing worker protocol, lease rules and WAL store. No migrations,
-production changes, distributed simulation or performance gates.
+Keep the worker protocol, lease rules and WAL settings. Limit production
+changes to checkout from on-disk store pools. Leave memory pools untouched.
+No migrations, distributed simulation or performance gates.
 
 A temporary 16 MiB tmpfs lets the runner verify a hard cap without managing a
 loop device. Build outside the mount. Pass only the fixture path to the tests.
@@ -20,6 +21,11 @@ Use a backup as the artifact because the real worker streams a temporary copy
 and removes it on write failure. The CLI owner emulator rejects backups.
 Use the existing test launcher with the actual backup binary and relay its
 lease-bound HTTP terminal frame through the control plane.
+
+The WAL failure left SQLx reporting a transaction that SQLite had already
+rolled back. Discard stale disk connections before reuse, as decided in
+[ADR 0186](../../adr/0186-discard-stale-disk-connections.md). Preserve the
+original error and leave the decision to retry with the caller.
 
 ## Success
 
@@ -31,16 +37,22 @@ lease-bound HTTP terminal frame through the control plane.
   ticket on that worker then succeeds and writes the expected bytes.
 - Exhaust space for WAL growth during pending-to-ready promotion. Require a
   typed database error with SQLite's full-disk code. Check that the pending
-  ticket survives unchanged, free space, retry and verify readiness on reopen.
+  ticket survives unchanged, free space, retry through the same pool
+  and verify readiness on reopen. Hold other pool slots during the failure
+  and retry so an unrelated connection cannot hide the stale one.
+- In ordinary CI, exercise SQLite auto-rollback without a special mount.
+  Confirm the next immediate transaction succeeds on the same disk pool.
 - Run both exact cases. Reject a missing case, propagate failures through the
   scheduled notification dependency, and verify teardown on success and failure.
 
 ## Failure model
 
 - Actors and deployments
-  - Local Linux developers and scheduled or manual Ubuntu workflow runs.
+  - Store callers on supported platforms. Linux developers and scheduled
+    or manual Ubuntu workflow runs exercise the volume faults.
 - Invariants and assets at stake
   - Bounded writes, mount cleanup, ticket durability and worker availability.
+  - Existing disk pool users must be able to open a new transaction after rollback.
 - Accepted failure classes
   - Missing mount permission fails the lane because an ordinary directory
     would invalidate the test. A killed host cannot run exit traps.
@@ -53,6 +65,8 @@ lease-bound HTTP terminal frame through the control plane.
   - The shell requests a mount. Tests consume its path and a local worker response.
 - Widened boundaries
   - Existing scheduled failure reporting also covers this job.
+  - Disk pool checkout consults driver state after the usual ping. No new
+    database inputs or error payloads cross the store boundary.
 - Actors and controls
   - Trust the runner, local operator and checked-out test code. Reject a failed
     mount or wrong cap. Use a private directory, fixed bounded inputs and
