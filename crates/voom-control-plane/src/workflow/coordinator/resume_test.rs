@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use time::format_description::well_known::Iso8601;
-use voom_core::JobId;
+use voom_core::{FileVersionId, JobId};
 use voom_policy::load_policy_fixture;
-use voom_store::repo::execution::workflow_progress::FileProgressState;
+use voom_store::repo::execution::tickets::TicketState;
+use voom_store::repo::execution::workflow_progress::{
+    FileAdmissionTier, FileProgressState, NewFileProgress,
+};
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, NewFileRunHistory, NewFileRunStart,
 };
@@ -15,6 +18,8 @@ use crate::cases::policy::compliance::ComplianceExecutionOptions;
 
 use crate::workflow::coordinator::PhaseLoopInputs;
 use crate::workflow::coordinator::PreparedResumeRunInputs;
+use crate::workflow::coordinator::finalize::ProducedRefs;
+use crate::workflow::coordinator::resume::PreparedResumeSeed;
 use crate::workflow::coordinator::tests::*;
 
 #[tokio::test]
@@ -319,6 +324,194 @@ async fn repeated_resume_preserves_completed_and_incomplete_branch_sets() {
     assert_eq!(repeated.run_starts.len(), 2);
     assert_eq!(repeated.files.len(), 1);
     assert_eq!(repeated.files[0].branch_id, "incomplete");
+}
+
+/// Gives the blocked row of `branch` a ticket in `state` and finishes the file.
+async fn end_with_ticket(
+    cp: &crate::ControlPlane,
+    job: JobId,
+    (phase, branch): (u32, &str),
+    version: FileVersionId,
+    state: TicketState,
+) {
+    let ticket = phase_node_ticket(cp, job, phase, branch, version.0, state).await;
+    let updated = sqlx::query(
+        "UPDATE workflow_file_phase_summaries SET ticket_ids = json_array(?) \
+         WHERE job_id = ? AND branch_id = ? AND phase_ordinal = ?",
+    )
+    .bind(i64::try_from(ticket.0).unwrap())
+    .bind(i64::try_from(job.0).unwrap())
+    .bind(branch)
+    .bind(phase)
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let progress = cp.workflow_progress();
+    progress
+        .begin_file_terminalization(job, branch)
+        .await
+        .unwrap();
+    progress.mark_file_terminal(job, branch, T0).await.unwrap();
+}
+
+/// #1313: only a file whose step failed is tried again, from the phase of that step.
+#[tokio::test]
+async fn a_failed_step_is_tried_again_after_the_finished_phases() {
+    let (cp, _tmp) = cp().await;
+    let mut versions = Vec::new();
+    let mut starts = Vec::new();
+    for (branch, starting_phase_ordinal) in [("failed", 0), ("refused", 0)] {
+        let path = format!("/lib/again/{branch}.mkv");
+        let version = seed_version(&cp, &path, branch, reprobe_payload("h264")).await;
+        versions.push(version);
+        starts.push(NewFileRunStart {
+            branch_id: branch.to_owned(),
+            starting_file_version_id: version,
+            starting_phase_ordinal,
+        });
+    }
+    let prior = open_workflow_job(&cp).await;
+    record_run_starts(&cp, prior, starts).await;
+    for (branch, version, state) in [
+        ("failed", versions[0], TicketState::Failed),
+        ("refused", versions[1], TicketState::Succeeded),
+    ] {
+        record_file_phase(&cp, prior, 0, branch, FilePhaseOutcome::Skipped, None).await;
+        record_file_phase(&cp, prior, 1, branch, FilePhaseOutcome::Blocked, None).await;
+        end_with_ticket(&cp, prior, (1, branch), version, state).await;
+    }
+    let files = vec![
+        phase_file(&cp, versions[0], "failed").await,
+        phase_file(&cp, versions[1], "refused").await,
+    ];
+
+    let prepared = cp.prepare_resume(prior, files, 3).await.unwrap();
+
+    let [file] = &prepared.files[..] else {
+        unreachable!("one file is tried again: {:?}", prepared.files)
+    };
+    assert_eq!(
+        (file.branch_id.as_str(), file.resume_ordinal),
+        ("failed", 1)
+    );
+    assert_eq!(
+        file.phase_history,
+        BTreeMap::from([(0, FilePhaseOutcome::Skipped)])
+    );
+    assert_eq!(prepared.terminal_progress.len(), 1);
+    assert_eq!(prepared.terminal_progress[0].branch_id, "refused");
+    let seeds: Vec<_> = prepared
+        .seeds
+        .iter()
+        .map(|seed| (seed.branch_id.as_str(), seed.phase_ordinal, seed.outcome))
+        .collect();
+    assert_eq!(
+        seeds,
+        [
+            ("failed", 0, FilePhaseOutcome::Skipped),
+            ("refused", 0, FilePhaseOutcome::Skipped),
+            ("refused", 1, FilePhaseOutcome::Blocked),
+        ]
+    );
+    assert_eq!(prepared.history.len(), 3);
+    let starts: Vec<_> = prepared
+        .run_starts
+        .iter()
+        .map(|start| start.starting_phase_ordinal)
+        .collect();
+    assert_eq!(starts, [1, 3]);
+
+    // The run that this opens can be interrupted and resumed as well.
+    let (next, _) = cp
+        .open_sliding_file_job_with_terminal_progress(
+            &prepared.run_starts,
+            prepared.history,
+            prepared.seeds,
+            &prepared.files,
+            prepared.terminal_progress,
+            4,
+        )
+        .await
+        .unwrap();
+    let files = vec![
+        phase_file(&cp, versions[0], "failed").await,
+        phase_file(&cp, versions[1], "refused").await,
+    ];
+    let again = cp.prepare_resume(next.id, files, 3).await.unwrap();
+    assert_eq!(again.files.len(), 1);
+    assert_eq!(again.files[0].resume_ordinal, 1);
+}
+
+/// Runs resumed before #1313 carried the failed row on instead of trying the step again.
+#[tokio::test]
+async fn a_failure_that_an_earlier_resume_carried_on_is_tried_again() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(&cp, "/lib/old/movie.mkv", "old", reprobe_payload("h264")).await;
+    let first = open_workflow_job(&cp).await;
+    let ticket = phase_node_ticket(&cp, first, 1, "movie", version.0, TicketState::Failed).await;
+    let outcome = FilePhaseOutcome::Blocked;
+    let (prior, _) = cp
+        .open_sliding_file_job_with_terminal_progress(
+            &[NewFileRunStart {
+                branch_id: "movie".to_owned(),
+                starting_file_version_id: version,
+                starting_phase_ordinal: 3,
+            }],
+            vec![NewFileRunHistory {
+                branch_id: "movie".to_owned(),
+                phase_ordinal: 1,
+                outcome,
+            }],
+            vec![PreparedResumeSeed {
+                phase_ordinal: 1,
+                branch_id: "movie".to_owned(),
+                ticket_ids: vec![ticket],
+                produced: ProducedRefs::default(),
+                outcome,
+            }],
+            &[],
+            vec![NewFileProgress {
+                branch_id: "movie".to_owned(),
+                input_ordinal: 0,
+                admission_tier: FileAdmissionTier::Pending,
+                next_phase_ordinal: 3,
+            }],
+            4,
+        )
+        .await
+        .unwrap();
+
+    let prepared = cp
+        .prepare_resume(prior.id, vec![phase_file(&cp, version, "movie").await], 3)
+        .await
+        .unwrap();
+
+    assert_eq!(prepared.files[0].resume_ordinal, 1);
+    assert!(prepared.history.is_empty());
+    assert!(prepared.seeds.is_empty());
+}
+
+/// A second try would begin with the new version and never deliver it.
+#[tokio::test]
+async fn a_failed_phase_that_made_a_new_version_is_not_tried_again() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(&cp, "/lib/half/movie.mkv", "half", reprobe_payload("h264")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "movie", version, 0).await;
+    record_file_phase(&cp, prior, 0, "movie", FilePhaseOutcome::Blocked, None).await;
+    end_with_ticket(&cp, prior, (0, "movie"), version, TicketState::Failed).await;
+    advance_chain_tip(&cp, version, "half-new", reprobe_payload("hevc")).await;
+
+    let error = cp
+        .prepare_resume(prior, vec![phase_file(&cp, version, "movie").await], 3)
+        .await
+        .unwrap_err();
+
+    assert_resume_incomplete(&error);
+    // Not the check for a missing row, which would record the phase as finished if it could.
+    let reason = error.to_string();
+    assert!(reason.contains("phase-complete branch"), "{reason}");
 }
 
 #[tokio::test]

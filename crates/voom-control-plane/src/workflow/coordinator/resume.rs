@@ -213,24 +213,24 @@ impl ControlPlane {
         &self,
         prior_job_id: JobId,
         mut file: PhaseFile,
-        prior: PriorBranch<'_>,
+        mut prior: PriorBranch<'_>,
         phase_count: u32,
     ) -> Result<PreparedResumeBranch, VoomError> {
         self.validate_resume_lineage(&file, prior.start, prior.rows)
             .await?;
         let mut phase_history = validate_prior_history(prior.start, prior.inherited, phase_count)?;
-        let state = validate_prior_row_shape(prior.start, prior.rows, &phase_history, phase_count)?;
+        let mut state =
+            validate_prior_row_shape(prior.start, prior.rows, &phase_history, phase_count)?;
         validate_prior_progress(prior.start, prior.progress, &state)?;
+        let retry = self
+            .enter_failed_phase_again(&file, &mut prior, &mut state, &mut phase_history)
+            .await?;
+        let terminal = !retry && prior.progress.state == FileProgressState::Terminal;
         merge_prior_rows(&file.branch_id, &mut phase_history, prior.rows)?;
         let mut seeds = prior_row_seeds(&file.branch_id, prior.rows);
         let mut next_ordinal = state.next_ordinal;
-        if state.phase_complete && file.version_id != state.recorded_tip {
-            return Err(resume_incomplete(format!(
-                "phase-complete branch {} changed from version {} to {}",
-                file.branch_id, state.recorded_tip, file.version_id
-            )));
-        }
-        if prior.progress.state == FileProgressState::Terminal {
+        validate_finished_tip(&file, &state)?;
+        if terminal {
             next_ordinal = phase_count;
         } else if file.version_id != state.recorded_tip {
             let (produced, ticket_ids) = self
@@ -257,9 +257,10 @@ impl ControlPlane {
                 FilePhaseOutcome::Committed,
             )?;
             next_ordinal += 1;
-        } else if let Some(produced) = self
-            .unfinalized_verified_refs(prior_job_id, next_ordinal, &file)
-            .await?
+        } else if !retry
+            && let Some(produced) = self
+                .unfinalized_verified_refs(prior_job_id, next_ordinal, &file)
+                .await?
         {
             seeds.push(PreparedResumeSeed {
                 phase_ordinal: next_ordinal,
@@ -276,32 +277,30 @@ impl ControlPlane {
             )?;
             next_ordinal += 1;
         }
+        let resume_ordinal = if state.phase_complete {
+            phase_count
+        } else {
+            next_ordinal
+        };
         let run_start = NewFileRunStart {
             branch_id: file.branch_id.clone(),
             starting_file_version_id: file.version_id,
-            starting_phase_ordinal: if state.phase_complete {
-                phase_count
-            } else {
-                next_ordinal
-            },
+            starting_phase_ordinal: resume_ordinal,
         };
-        let mut history = Vec::with_capacity(phase_history.len());
-        for (&phase_ordinal, &outcome) in &phase_history {
-            history.push(NewFileRunHistory {
+        let history = phase_history
+            .iter()
+            .map(|(&phase_ordinal, &outcome)| NewFileRunHistory {
                 branch_id: file.branch_id.clone(),
                 phase_ordinal,
                 outcome,
-            });
-        }
-        let terminal_progress = terminal_resume_progress(prior.progress, &file, phase_count);
-        let survivor = (prior.progress.state != FileProgressState::Terminal).then(|| {
+            })
+            .collect();
+        let terminal_progress =
+            terminal.then(|| terminal_resume_progress(prior.progress, &file, phase_count));
+        let survivor = (!terminal).then(|| {
             file.ordinal = prior.progress.input_ordinal;
             file.admission_tier = resume_admission_tier(prior.progress);
-            file.resume_ordinal = if state.phase_complete {
-                phase_count
-            } else {
-                next_ordinal
-            };
+            file.resume_ordinal = resume_ordinal;
             file.phase_history = phase_history;
             file
         });
@@ -312,6 +311,31 @@ impl ControlPlane {
             seeds,
             terminal_progress,
         })
+    }
+
+    /// Whether a failed step blocked the file. Its phase then counts as not begun, so that the step
+    /// is tried again (ADR 0009).
+    async fn enter_failed_phase_again(
+        &self,
+        file: &PhaseFile,
+        prior: &mut PriorBranch<'_>,
+        state: &mut PriorBranchState,
+        phase_history: &mut BTreeMap<u32, FilePhaseOutcome>,
+    ) -> Result<bool, VoomError> {
+        let Some((last, finished)) = prior.rows.split_last() else {
+            return Ok(false);
+        };
+        // Another step of the phase may have made a new version, which a second try would lose.
+        if file.version_id != state.recorded_tip
+            || self.first_failed_ticket([*last]).await?.is_none()
+        {
+            return Ok(false);
+        }
+        phase_history.remove(&last.phase_ordinal);
+        prior.rows = finished;
+        state.next_ordinal = last.phase_ordinal;
+        state.phase_complete = false;
+        Ok(true)
     }
 
     async fn validate_resume_lineage(
@@ -381,13 +405,13 @@ fn terminal_resume_progress(
     prior: &FileProgress,
     file: &PhaseFile,
     phase_count: u32,
-) -> Option<NewFileProgress> {
-    (prior.state == FileProgressState::Terminal).then(|| NewFileProgress {
+) -> NewFileProgress {
+    NewFileProgress {
         branch_id: file.branch_id.clone(),
         input_ordinal: prior.input_ordinal,
         admission_tier: prior.admission_tier,
         next_phase_ordinal: phase_count,
-    })
+    }
 }
 
 fn prior_row_seeds(branch_id: &str, rows: &[&FilePhaseSummary]) -> Vec<PreparedResumeSeed> {
@@ -631,6 +655,16 @@ fn validate_prior_progress(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_finished_tip(file: &PhaseFile, state: &PriorBranchState) -> Result<(), VoomError> {
+    if state.phase_complete && file.version_id != state.recorded_tip {
+        return Err(resume_incomplete(format!(
+            "phase-complete branch {} changed from version {} to {}",
+            file.branch_id, state.recorded_tip, file.version_id
+        )));
     }
     Ok(())
 }

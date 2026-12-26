@@ -1206,9 +1206,21 @@ impl ControlPlane {
         &self,
         rows: &[FilePhaseSummary],
     ) -> Result<Option<VoomError>, VoomError> {
+        match self.first_failed_ticket(rows).await? {
+            Some(ticket_id) => self.earlier_ticket_error(ticket_id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The ticket of the first step that failed and so blocked a file. The planner blocks a file
+    /// without one.
+    pub(super) async fn first_failed_ticket(
+        &self,
+        rows: impl IntoIterator<Item = &FilePhaseSummary>,
+    ) -> Result<Option<TicketId>, VoomError> {
         let mut first = None;
         for ticket_id in rows
-            .iter()
+            .into_iter()
             .filter(|row| row.outcome == FilePhaseOutcome::Blocked)
             .flat_map(|row| &row.ticket_ids)
         {
@@ -1221,10 +1233,7 @@ impl ControlPlane {
                 first = Some(failed);
             }
         }
-        match first {
-            Some((_, ticket_id)) => self.earlier_ticket_error(ticket_id).await.map(Some),
-            None => Ok(None),
-        }
+        Ok(first.map(|(_, ticket_id)| ticket_id))
     }
 
     /// Succeed the job and write a zero-count job-grain summary for a run with no
