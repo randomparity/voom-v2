@@ -181,8 +181,22 @@ impl ControlPlane {
         // The newest is first.
         let finished = family
             .into_iter()
-            .find(|(version, _)| is_original(&named) || version.id == named.id)
-            .ok_or_else(|| VoomError::NotFound(format!("no file made from {path} is there")))?;
+            .find(|(version, _)| is_original(&named) || version.id == named.id);
+        let Some(finished) = finished else {
+            let last = self.original_swaps();
+            let last = last.latest_in_tx(tx, named.file_asset_id).await?;
+            let undone = last.filter(|swap| swap.undone_at.is_some());
+            let undone = undone.map_or_else(String::new, |swap| {
+                format!(
+                    ": replacement {} was undone; to replace the file, convert it again in a run \
+                     with `--retest`",
+                    swap.id
+                )
+            });
+            return Err(VoomError::NotFound(format!(
+                "no file made from {path} is there{undone}"
+            )));
+        };
         Ok((
             self.located_in_tx(tx, original).await?,
             self.located_in_tx(tx, finished).await?,

@@ -793,6 +793,23 @@ async fn a_job_names_the_files_to_replace_and_to_put_back() {
     library.report(OriginalSwapResult::Done).await;
     assert_eq!(to_replace().await.unwrap(), []);
     assert_eq!(to_undo().await.unwrap(), [file("/Film.avi")]);
+    library
+        .cp
+        .request_original_undo("/Film.avi", None)
+        .await
+        .unwrap();
+    library.report(OriginalSwapResult::Done).await;
+    assert_eq!(to_undo().await.unwrap(), []);
+    let put_back = to_replace().await.unwrap();
+    assert_eq!(put_back, [file("/Film.avi")]);
+    let action = OriginalMove::Replace;
+    let refused = library.cp.move_originals(put_back, action).await;
+    let error = refused[0].error.as_ref().unwrap();
+    assert_eq!(error.code, "NOT_FOUND");
+    assert!(
+        error.message.contains("replacement 1 was undone") && error.message.contains("--retest"),
+        "{error:?}"
+    );
     let unknown = library.cp.job_files_to_undo(JobId(6)).await;
     assert_refused(unknown, ErrorCode::NotFound, "job 6");
 }

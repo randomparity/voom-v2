@@ -323,7 +323,8 @@ impl ControlPlane {
     }
 
     /// The files of a job that have a converted file and an original that can still be replaced,
-    /// also those whose replacement got stuck.
+    /// also those whose replacement got stuck. The originals that were put back are named too, so that
+    /// their refusal says why.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] for an unknown job, and database errors.
@@ -331,7 +332,16 @@ impl ControlPlane {
         let mut tx = begin_read_only(&self.pool, "files to replace").await?;
         let mut files = Vec::new();
         for asset in self.files_of_job_in_tx(&mut tx, job).await? {
-            files.extend(self.file_to_replace_in_tx(&mut tx, asset, None).await?);
+            let mut file = self.file_to_replace_in_tx(&mut tx, asset, None).await?;
+            if file.is_none()
+                && let Some(swap) = self.original_swaps().latest_in_tx(&mut tx, asset).await?
+                && swap.undone_at.is_some()
+            {
+                let root = swap.storage_root_id;
+                let path = self.path_in_tx(&mut tx, root, &swap.original_locator);
+                file = Some(path.await?);
+            }
+            files.extend(file);
         }
         Ok(files)
     }
