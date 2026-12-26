@@ -13,8 +13,8 @@ use voom_store::repo::media::audio_extract_operations::{
     NewAudioExtractOperation, NewAudioExtractOutput, SqliteAudioExtractOperationRepo,
 };
 use voom_store::repo::media::audio_synthesis_operations::{
-    AudioSynthesisOperationState, NewAudioSynthesisClaim, NewAudioSynthesisCompanion,
-    NewAudioSynthesisDispatchAttempt, NewAudioSynthesisOperation,
+    AudioSynthesisOperation, AudioSynthesisOperationState, NewAudioSynthesisClaim,
+    NewAudioSynthesisCompanion, NewAudioSynthesisDispatchAttempt, NewAudioSynthesisOperation,
     SqliteAudioSynthesisOperationRepo,
 };
 use voom_worker_protocol::{MediaDispatch, MediaPlannedOutput, decode_media_dispatch};
@@ -1185,6 +1185,7 @@ async fn plan_synthesis_in_tx(
         planned.operation_key =
             synthesis_key_with_settings(&planned, &companions, for_compatibility);
     }
+    planned.operation_key = open_synthesis_key_in_tx(cp, tx, &planned).await?;
     let target = ProviderRelativeLocator::new(committed_audio_path(
         "operation",
         &planned.operation_key,
@@ -1218,6 +1219,52 @@ fn synthesis_companions(audio: &Value) -> Result<Vec<NewAudioSynthesisCompanion>
             result_snapshot_stream_id: descriptor.result_snapshot_stream_id,
         })
         .collect())
+}
+
+/// The key for this step: the planned one, or a later one when the same step was finished before
+/// and that result cannot be used again.
+async fn open_synthesis_key_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    planned: &NewAudioSynthesisOperation,
+) -> Result<String, VoomError> {
+    let mut key = planned.operation_key.clone();
+    let mut again = 0_u32;
+    while let Some(stored) = SqliteAudioSynthesisOperationRepo::get_by_key_in_tx(tx, &key).await? {
+        if stored.operation.state != AudioSynthesisOperationState::Committed
+            || has_usable_result_in_tx(cp, tx, &stored.operation, planned.source_media_snapshot_id)
+                .await?
+        {
+            break;
+        }
+        again += 1;
+        key = format!("{}#again-{again}", planned.operation_key);
+    }
+    Ok(key)
+}
+
+/// Whether a finished operation was planned from this scan and its result is still in its place.
+/// It is not after the result replaced its original, or after that was undone.
+async fn has_usable_result_in_tx(
+    cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    finished: &AudioSynthesisOperation,
+    snapshot_id: MediaSnapshotId,
+) -> Result<bool, VoomError> {
+    if finished.source_media_snapshot_id != snapshot_id {
+        return Ok(false);
+    }
+    // Reuse reports an operation that names no result.
+    let (Some(version), Some(location)) = (
+        finished.result_file_version_id,
+        finished.result_file_location_id,
+    ) else {
+        return Ok(true);
+    };
+    let version = cp.identity().get_file_version_in_tx(tx, version).await?;
+    let location = cp.identity().get_file_location_in_tx(tx, location).await?;
+    Ok(version.is_none_or(|version| version.retired_at.is_none())
+        && location.is_none_or(|location| location.retired_at.is_none()))
 }
 
 /// Adds the settings to the key, so that changed settings are new work (ADR 0043).

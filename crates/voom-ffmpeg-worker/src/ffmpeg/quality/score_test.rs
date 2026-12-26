@@ -63,6 +63,77 @@ fn both_videos_must_have_the_same_number_of_frames() {
 }
 
 #[test]
+fn a_picture_that_changes_partway_is_refused_unless_only_its_colours_are_stated_late() {
+    let unstated = "w: 1280 h: 720 fmt: 0 csp: unknown range: unknown";
+    let sd = "w: 1280 h: 720 fmt: 0 csp: smpte170m range: tv";
+    let hd = "w: 1280 h: 720 fmt: 0 csp: bt709 range: tv";
+    let cases = [
+        (vec![], None),
+        (vec![(unstated, hd)], None),
+        (vec![(unstated, hd), (unstated, sd)], Some("standard")),
+        (vec![(hd, sd)], Some("standard")),
+        (
+            vec![(hd, "w: 1280 h: 720 fmt: 0 csp: unknown range: tv")],
+            Some("standard"),
+        ),
+        (
+            vec![(hd, "w: 1280 h: 720 fmt: 0 csp: bt709 range: pc")],
+            Some("full range"),
+        ),
+        (
+            vec![(unstated, "w: 1280 h: 720 fmt: 0 csp: bt2020nc range: tv")],
+            Some("wide colours"),
+        ),
+        (
+            vec![(unstated, "w: 1280 h: 720 fmt: 62 csp: unknown range: tv")],
+            Some("pixel format"),
+        ),
+        // FFmpeg 6.1 names no colours.
+        (
+            vec![(unstated, "w: 1920 h: 1080 fmt: 0 pts_time: 4")],
+            Some("from 1280x720 to 1920x1080"),
+        ),
+    ];
+    for (changes, reason) in cases {
+        let line = |(first, later)| {
+            format!("[graph 0 input @ 0x1] filter context - {first}, incoming frame - {later}\n")
+        };
+        let output = Output {
+            stderr: changes.into_iter().map(line).collect::<String>().into(),
+            ..log(1, 1)
+        };
+        let refusal = check_picture(&output).err().map(|err| err.to_string());
+        assert_eq!(refusal.is_some(), reason.is_some(), "{refusal:?}");
+        let refusal = refusal.unwrap_or_default();
+        assert!(refusal.contains(reason.unwrap_or("")), "{refusal}");
+    }
+}
+
+#[test]
+fn a_rotation_that_starts_ends_or_changes_is_found() {
+    let turned = r#"{"side_data_list":[{"displaymatrix":"\n0: -65536 0 0\n"},{}]}"#;
+    let mirrored = r#"{"side_data_list":[{"displaymatrix":"\n0: -65536 0 1\n"},{}]}"#;
+    let (upright, plain) = (r#"{"side_data_list":[{}]}"#, "{}");
+    for (frames, changes) in [
+        (vec![], false),
+        (vec![plain, upright], false),
+        (vec![turned, turned], false),
+        (vec![plain, plain, turned], true),
+        (vec![turned, plain], true),
+        (vec![turned, mirrored], true),
+    ] {
+        let list = format!(r#"{{"frames":[{}]}}"#, frames.join(","));
+        assert_eq!(
+            rotation_changes(list.as_bytes()).unwrap(),
+            changes,
+            "{list}"
+        );
+    }
+    assert!(rotation_changes(b"").is_err());
+    assert!(rotation_changes(b"{}").is_err());
+}
+
+#[test]
 fn worst_scenes_are_the_score_that_95_percent_of_the_scenes_reach() {
     // 40 scenes of 4 seconds with 25 frames per second; three of them are poor.
     let mut scores = vec![95.0; 4000];

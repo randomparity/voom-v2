@@ -775,27 +775,26 @@ async fn compatibility_recovers_between_ensure_and_place() {
     fixture.shutdown().await;
 }
 
-#[tokio::test]
-async fn compatibility_retry_reuses_committed_result() {
-    let fixture = CompatibilityFixture::start(&recovery_tracks()).await;
-    let first = fixture
-        .execute(&ensure_only_policy(), "compatibility-canonical-retry")
-        .await;
-    let first_path = fixture.final_path(&first).await;
-    let before = synthesis_state(&fixture).await;
-    let tickets =
-        voom_store::repo::execution::tickets::SqliteTicketRepo::new(fixture.pool.clone().into());
-    let first_ticket = first
+type Tickets = voom_store::repo::execution::tickets::SqliteTicketRepo;
+type Ticket = voom_store::repo::execution::tickets::Ticket;
+
+async fn first_ticket(fixture: &CompatibilityFixture, run: &ComplianceExecuteData) -> Ticket {
+    let first = run
         .file_phases
         .iter()
         .flat_map(|phase| &phase.ticket_ids)
         .next()
         .unwrap();
-    let original = tickets
-        .get(voom_core::TicketId(*first_ticket))
+    Tickets::new(fixture.pool.clone().into())
+        .get(voom_core::TicketId(*first))
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+}
+
+/// Runs the step of `step` in a new job until it has ended, and returns its result.
+async fn run_step_again(fixture: &CompatibilityFixture, step: &Ticket) -> serde_json::Value {
+    let tickets = Tickets::new(fixture.pool.clone().into());
     let now = fixture.cp.clock().now();
     let job = fixture
         .cp
@@ -810,9 +809,9 @@ async fn compatibility_retry_reuses_committed_result() {
         .cp
         .create_ticket(voom_store::repo::execution::tickets::NewTicket {
             job_id: Some(job.id),
-            kind: original.kind,
+            kind: step.kind.clone(),
             priority: 0,
-            payload: original.payload,
+            payload: step.payload.clone(),
             max_attempts: 1,
             created_at: now,
         })
@@ -843,22 +842,35 @@ async fn compatibility_retry_reuses_committed_result() {
         voom_store::repo::execution::tickets::TicketState::Succeeded,
         "{settled:?}"
     );
-    let reused = settled.result.unwrap();
+    settled.result.unwrap()
+}
+
+async fn result_path(fixture: &CompatibilityFixture, result: &serde_json::Value) -> PathBuf {
     let location = fixture
         .cp
         .identity()
         .get_file_location(FileLocationId(
-            reused["result_file_location_id"].as_u64().unwrap(),
+            result["result_file_location_id"].as_u64().unwrap(),
         ))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        fixture
-            .root
-            .join(location.rooted_address().unwrap().1.as_str()),
-        first_path
-    );
+    fixture
+        .root
+        .join(location.rooted_address().unwrap().1.as_str())
+}
+
+#[tokio::test]
+async fn compatibility_retry_reuses_committed_result() {
+    let fixture = CompatibilityFixture::start(&recovery_tracks()).await;
+    let first = fixture
+        .execute(&ensure_only_policy(), "compatibility-canonical-retry")
+        .await;
+    let first_path = fixture.final_path(&first).await;
+    let before = synthesis_state(&fixture).await;
+    let original = first_ticket(&fixture, &first).await;
+    let reused = run_step_again(&fixture, &original).await;
+    assert_eq!(result_path(&fixture, &reused).await, first_path);
     assert_eq!(
         synthesis_state(&fixture).await,
         before,
@@ -866,6 +878,66 @@ async fn compatibility_retry_reuses_committed_result() {
     );
     assert_exact_generation(&fixture).await;
     fixture.shutdown().await;
+}
+
+/// The step runs again as with `--retest`, after `change` to what its first run recorded.
+async fn assert_track_is_made_again(change: &str, snapshot: Option<u64>) {
+    let fixture = CompatibilityFixture::start(&recovery_tracks()).await;
+    let first = fixture
+        .execute(&ensure_only_policy(), "compatibility-again")
+        .await;
+    let first_path = fixture.final_path(&first).await;
+    let mut step = first_ticket(&fixture, &first).await;
+    sqlx::query(change).execute(&fixture.pool).await.unwrap();
+    if let Some(snapshot) = snapshot {
+        step.payload["rendered_payload"]["audio"]["source_media_snapshot_id"] = json!(snapshot);
+    }
+
+    let again = run_step_again(&fixture, &step).await;
+    let second_path = result_path(&fixture, &again).await;
+    assert_ne!(second_path, first_path);
+    assert_eq!(
+        media::packet_hashes(&second_path),
+        media::packet_hashes(&first_path),
+        "the first result stays, and the second has the same tracks"
+    );
+    assert_eq!(synthesis_state(&fixture).await, (2, 2, 2, 2));
+
+    let reused = run_step_again(&fixture, &step).await;
+    assert_eq!(result_path(&fixture, &reused).await, second_path);
+    assert_eq!(synthesis_state(&fixture).await, (2, 2, 2, 2));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_added_track_is_made_again_after_a_new_scan() {
+    assert_track_is_made_again(
+        "INSERT INTO media_snapshots (id, file_version_id, probed_at, probed_by, payload) \
+         SELECT 9999, file_version_id, probed_at, probed_by, payload FROM media_snapshots \
+         WHERE id = (SELECT source_media_snapshot_id FROM audio_synthesis_operations)",
+        Some(9999),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_added_track_is_made_again_when_its_result_was_undone() {
+    assert_track_is_made_again(
+        "UPDATE file_versions SET retired_at = created_at \
+         WHERE id = (SELECT result_file_version_id FROM audio_synthesis_operations)",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_added_track_is_made_again_when_its_result_was_moved() {
+    assert_track_is_made_again(
+        "UPDATE file_locations SET retired_at = observed_at \
+         WHERE id = (SELECT result_file_location_id FROM audio_synthesis_operations)",
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]

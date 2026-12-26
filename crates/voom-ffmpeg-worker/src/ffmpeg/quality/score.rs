@@ -5,12 +5,14 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Output;
 
+use serde_json::Value;
 use tokio::process::Command;
 use tokio::time::Duration;
 use voom_core::QualityMetric;
-use voom_worker_protocol::{QualityScores, Score, ToolRunPurpose};
+use voom_worker_protocol::{MediaTool, QualityScores, Score, ToolRunPurpose};
 
-use super::super::process::run_ffmpeg_command;
+use super::super::args::KEEP_FILTERS;
+use super::super::process::{classify_process_failure, recorded_output, run_ffmpeg_command};
 use super::super::{FfmpegConfig, FfmpegError};
 
 /// XPSNR has no value for a frame without any difference, and grows without limit near it.
@@ -59,6 +61,7 @@ impl Scoring {
             .args(["-hide_banner", "-nostdin", "-nostats", "-v", "verbose"])
             .arg("-i")
             .arg(encoded)
+            .args(KEEP_FILTERS)
             .args(sample)
             .arg("-i")
             .arg(source)
@@ -76,6 +79,7 @@ impl Scoring {
         .await
         .map_err(|err| failed(&err))?
         .map_err(|err| failed(&err))?;
+        check_picture(&output)?;
         check_frames(&output, scores.len())?;
         Ok(scores)
     }
@@ -164,6 +168,111 @@ fn score(text: &str) -> Option<f64> {
     text.parse::<f64>()
         .ok()
         .filter(|score| score.is_finite() && *score >= 0.0)
+}
+
+/// Refuses a video whose pictures change partway, which `FFmpeg` reports. All pictures are encoded in
+/// the size, format and colours of the first one, and what a part loses by that shows in no score,
+/// because the source goes through the same filters. Only colours that are unstated at the start may
+/// be stated later: they are not converted.
+fn check_picture(output: &Output) -> Result<(), FfmpegError> {
+    let log = String::from_utf8_lossy(&output.stderr);
+    let changes = log
+        .lines()
+        .filter_map(|line| line.split_once(", incoming frame - "));
+    let mut stated = None;
+    for (first, later) in changes {
+        let value = |text: &str, name: &str| {
+            let mut words = text.split_whitespace();
+            words.find(|word| *word == name)?;
+            words.next().map(str::to_owned)
+        };
+        let size = |text| Some(format!("{}x{}", value(text, "w:")?, value(text, "h:")?));
+        let colours = |text| value(text, "csp:").filter(|name| name != "unknown");
+        let is_wide = |text| colours(text).is_some_and(|name| name.starts_with("bt2020"));
+        let is_full = |text| value(text, "range:").as_deref() == Some("pc");
+        stated = stated.or_else(|| colours(first).or_else(|| colours(later)));
+        let change = if size(first) != size(later) {
+            let shown = |text| size(text).unwrap_or_else(|| "unknown".to_owned());
+            format!(
+                "its size changes partway from {} to {}",
+                shown(first),
+                shown(later)
+            )
+        } else if value(first, "fmt:") != value(later, "fmt:") {
+            "its pixel format changes partway".to_owned()
+        } else if is_wide(first) != is_wide(later) {
+            "it changes partway between standard and wide colours".to_owned()
+        } else if is_full(first) != is_full(later) {
+            "it changes partway between limited and full range".to_owned()
+        } else if colours(later) != stated {
+            "its stated colour standard changes partway".to_owned()
+        } else {
+            continue;
+        };
+        return Err(changing(&change));
+    }
+    Ok(())
+}
+
+fn changing(change: &str) -> FfmpegError {
+    FfmpegError::UnsupportedInput(format!(
+        "a video with a quality target needs the same kind of picture from start to end, but \
+         {change}"
+    ))
+}
+
+/// Refuses a video whose pictures are turned or mirrored in another way partway. The filters turn
+/// all of them like the first one, and `FFmpeg` does not report it. A new value starts at a key
+/// frame.
+pub(super) async fn check_rotation(
+    config: &FfmpegConfig,
+    source: &Path,
+) -> Result<(), FfmpegError> {
+    let mut command = Command::new(&config.ffprobe_path);
+    command
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args(["-skip_frame", "nokey"])
+        .args(["-show_entries", "frame_side_data=displaymatrix"])
+        .args(["-of", "json=c=1"])
+        .arg(source)
+        .kill_on_drop(true);
+    let output = recorded_output(
+        config,
+        &mut command,
+        ToolRunPurpose::Probe,
+        MediaTool::Ffprobe,
+        FfmpegError::FfprobeFailed,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(classify_process_failure(
+            MediaTool::Ffprobe,
+            &output,
+            FfmpegError::FfprobeFailed,
+        ));
+    }
+    if rotation_changes(&output.stdout)? {
+        return Err(changing("its rotation changes partway"));
+    }
+    Ok(())
+}
+
+fn rotation_changes(frames: &[u8]) -> Result<bool, FfmpegError> {
+    let unreadable = |err: &dyn std::fmt::Display| {
+        FfmpegError::FfprobeFailed(format!("ffprobe listed no key frames: {err}"))
+    };
+    let list: Value = serde_json::from_slice(frames).map_err(|err| unreadable(&err))?;
+    let frames = list["frames"]
+        .as_array()
+        .ok_or_else(|| unreadable(&"the list is missing"))?;
+    // Pictures that are not turned have none.
+    let matrix = |frame: &Value| {
+        let mut side_data = frame["side_data_list"].as_array().into_iter().flatten();
+        side_data.find_map(|data| data["displaymatrix"].as_str().map(str::to_owned))
+    };
+    let mut matrices = frames.iter().map(matrix);
+    let first = matrices.next().flatten();
+    Ok(matrices.any(|matrix| matrix != first))
 }
 
 /// The filters repeat the last frame of the shorter video without a word.

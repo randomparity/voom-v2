@@ -214,3 +214,11 @@ operation that is still `planned` follows a newer scan (ADR 0173).
 An operation stored under the shorter key still counts for a step with the same codec, channel count,
 container and tracks. It does not say whether its track was added for compatibility, so it counts for
 both kinds.
+
+## Later decision: a finished operation counts only for its own scan and result (2026-12-26)
+
+A finished operation is used again only when the step names the same scan and the result is still
+recorded in its place. That is the case after a crash. Otherwise the step runs as a new operation,
+with `#again-1`, `#again-2` and so on at the end of its key, and its own folder and target. The
+finished one is not changed. Before, a file whose first step adds a track could not be converted
+again after a new scan, or after its result had replaced the original and that was undone (#1305).

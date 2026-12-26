@@ -7,8 +7,8 @@ use voom_core::{
 use voom_worker_protocol::{ToolRunPurpose, TranscodeVideoProfile, TranscodeVideoRequest};
 
 use super::args::{
-    bit_rate_limit_args, container_args, cpu_filter_args, cpu_filters, keyframe_args,
-    video_codec_args,
+    KEEP_FILTERS, bit_rate_limit_args, container_args, cpu_filter_args, cpu_filters, keeps_filters,
+    keyframe_args, video_codec_args,
 };
 use super::cover_art;
 use super::options;
@@ -58,6 +58,9 @@ pub async fn run_ffmpeg_transcode(
         source.codec,
         request.copy_video,
     )?;
+    if !request.copy_video && keeps_filters(profile) {
+        command.args(KEEP_FILTERS);
+    }
     command.arg("-i").arg(input);
     if let Some(subtitles) = &subtitles {
         subtitles.append_inputs(&mut command);
@@ -182,6 +185,9 @@ pub(super) fn sample_command(
     let mut command = Command::new(&config.ffmpeg_path);
     command.args(["-hide_banner", "-nostdin", "-n"]);
     append_hardware_input_args(&mut command, config, &request.profile, source.codec, false)?;
+    if keeps_filters(&request.profile) {
+        command.args(KEEP_FILTERS);
+    }
     command.args(sample).arg("-i").arg(&request.input.path);
     command.args(["-map", "0:V:0"]);
     let codec_args = codec_args(&request.profile, source, false)?;
@@ -439,12 +445,7 @@ fn video_filter_args(
         FfmpegError::RequestRejected(format!("unknown video encoder `{}`", profile.encoder))
     })?;
     match descriptor.backend {
-        VideoEncoderBackend::Software => Ok(cpu_filter_args(
-            profile,
-            source.width,
-            source.height,
-            source.unmarked_field_order,
-        )),
+        VideoEncoderBackend::Software => Ok(cpu_filter_args(profile, source)),
         VideoEncoderBackend::Nvidia => nvenc_filter_args(profile, source),
         VideoEncoderBackend::Vaapi => vaapi_filter_args(profile, source),
         VideoEncoderBackend::VideoToolbox => videotoolbox_filter_args(profile, source),
@@ -475,10 +476,7 @@ fn vaapi_filter_args(
     if profile.decode.is_vaapi() {
         return Ok(Vec::new());
     }
-    let mut filters: Vec<String> =
-        cpu_filters(profile, src_width, src_height, source.unmarked_field_order)
-            .into_iter()
-            .collect();
+    let mut filters: Vec<String> = cpu_filters(profile, source).into_iter().collect();
     filters.push(format!("format={surface_format},hwupload"));
     Ok(vec![
         OsString::from("-vf"),
@@ -535,12 +533,7 @@ fn nvenc_filter_args(
             .collect();
         filters.push(format!("setparams={}", unknown.join(":")));
     }
-    filters.extend(cpu_filters(
-        profile,
-        source.width,
-        source.height,
-        source.unmarked_field_order,
-    ));
+    filters.extend(cpu_filters(profile, source));
     filters.push(format!("format={pixel_format}"));
     Ok(vec![
         OsString::from("-vf"),
@@ -587,11 +580,10 @@ fn videotoolbox_filter_args(
         }
         None => return Err(missing_pixel_format(profile)),
     };
-    let filter = cpu_filters(profile, src_width, src_height, source.unmarked_field_order)
-        .map_or_else(
-            || format!("format={format}"),
-            |scale| format!("{scale},format={format}"),
-        );
+    let filter = cpu_filters(profile, source).map_or_else(
+        || format!("format={format}"),
+        |scale| format!("{scale},format={format}"),
+    );
     Ok(vec![OsString::from("-vf"), OsString::from(filter)])
 }
 
