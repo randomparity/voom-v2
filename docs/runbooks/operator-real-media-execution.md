@@ -456,6 +456,11 @@ primary with agreed probe evidence, including unchanged files. Unchanged content
 keeps its file-version identity. Files without usable probe evidence retain their
 previous snapshots.
 
+A file whose content changed since the last scan, because you replaced or edited it, becomes a new
+file for VOOM. The history of the old one stays, but a lock on it does not hold for the new one. If
+VOOM is delivering a result of the old file or moving that file at this moment, the control plane
+logs `the file changed while it is in use`. Scan again when that is done.
+
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an
 existing input set; already planned operations retain their explicit snapshot

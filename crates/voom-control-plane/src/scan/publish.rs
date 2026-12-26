@@ -17,14 +17,16 @@ use voom_core::{
     ScanObservationEvidence, ScanSessionId, ScanSidecarEvidence, StorageRootId, VoomError,
 };
 use voom_events::payload::{
-    AssetBundleMemberAddedPayload, FileAssetCreatedPayload, FileLocationRootedAliasedPayload,
-    FileLocationRootedRecordedPayload, FileVersionCreatedPayload, IdentityEvidenceRecordedPayload,
+    AssetBundleMemberAddedPayload, AssetBundleMemberRemovedPayload, FileAssetCreatedPayload,
+    FileLocationRootedAliasedPayload, FileLocationRootedRecordedPayload, FileVersionCreatedPayload,
+    IdentityEvidenceRecordedPayload,
 };
 use voom_events::{Event, SubjectType};
-use voom_store::repo::media::bundles::{BundleMemberRole, NewBundleMember};
+use voom_store::repo::media::bundles::{BundleMember, BundleMemberRole, NewBundleMember};
 use voom_store::repo::media::identity::{DiscoveredFile, IngestOutcome, NewMediaSnapshot};
 use voom_store::repo::media::scan_facts::{
-    find_live_hardlink_location_in_tx, find_live_scanned_address_in_tx, record_scan_fact_in_tx,
+    ScannedAddressMatch, changed_file_in_use_in_tx, find_live_hardlink_location_in_tx,
+    find_live_scanned_address_in_tx, record_scan_fact_in_tx,
 };
 use voom_store::repo::scan::sessions::ScanObservation;
 
@@ -57,7 +59,11 @@ pub(crate) async fn publish_evidence_in_tx(
         let Some(evidence) = observation.evidence.as_ref() else {
             continue;
         };
-        let hardlink = publish_one(control_plane, tx, observation, evidence, session, now).await?;
+        let Some(hardlink) =
+            publish_one(control_plane, tx, observation, evidence, session, now).await?
+        else {
+            continue;
+        };
         summary.published += 1;
         if hardlink {
             summary.hardlinked += 1;
@@ -87,7 +93,8 @@ impl PublishedFacts {
     }
 }
 
-/// Publish one observation. Returns whether it attached as a hardlink.
+/// Publish one observation. Returns whether it attached as a hardlink, or nothing when the file
+/// changed while it is in use.
 async fn publish_one(
     control_plane: &ControlPlane,
     tx: &mut StoreTx<'_>,
@@ -95,46 +102,49 @@ async fn publish_one(
     evidence: &ScanObservationEvidence,
     (session, storage_root_id): (ScanSessionId, StorageRootId),
     now: OffsetDateTime,
-) -> Result<bool, VoomError> {
+) -> Result<Option<bool>, VoomError> {
     let candidate = PublishedFacts::from_evidence(evidence);
     let provider_relative_locator = observation.provider_relative_locator.clone();
     // Display-only stand-in for the removed canonical path: bundles name
     // themselves from the primary's file stem (DB string only).
     let display_path = Path::new(provider_relative_locator.as_str()).to_path_buf();
 
-    let resolved =
-        match resolve_same_address(tx, &candidate, storage_root_id, &provider_relative_locator)
+    let content = (candidate.content_hash.as_str(), candidate.size_bytes);
+    let address = (storage_root_id, &provider_relative_locator);
+    let resolved = match record_at_address_in_tx(control_plane, tx, address, content, now).await? {
+        AddressRecord::InUse => return Ok(None),
+        AddressRecord::Same(existing) => ResolvedIdentity {
+            file_version_id: existing.file_version_id,
+            hardlink: false,
+        },
+        AddressRecord::None => {
+            match resolve_hardlink(
+                control_plane,
+                tx,
+                &candidate,
+                storage_root_id,
+                &provider_relative_locator,
+                now,
+            )
             .await?
-        {
-            Some(existing) => existing,
-            None => {
-                match resolve_hardlink(
-                    control_plane,
-                    tx,
-                    &candidate,
-                    storage_root_id,
-                    &provider_relative_locator,
-                    now,
-                )
-                .await?
-                {
-                    Some(hardlink) => hardlink,
-                    None => {
-                        ingest_new_scanned_file(
-                            control_plane,
-                            tx,
-                            NewScanIdentity {
-                                storage_root_id,
-                                provider_relative_locator,
-                                candidate: &candidate,
-                                now,
-                            },
-                        )
-                        .await?
-                    }
+            {
+                Some(hardlink) => hardlink,
+                None => {
+                    ingest_new_scanned_file(
+                        control_plane,
+                        tx,
+                        NewScanIdentity {
+                            storage_root_id,
+                            provider_relative_locator,
+                            candidate: &candidate,
+                            now,
+                        },
+                    )
+                    .await?
                 }
             }
-        };
+        }
+    };
 
     control_plane
         .tool_runs()
@@ -170,7 +180,7 @@ async fn publish_one(
     )
     .await?;
 
-    Ok(resolved.hardlink)
+    Ok(Some(resolved.hardlink))
 }
 
 /// The evidence sidecar-role vocabulary is exactly the bundle roles a scan may
@@ -235,29 +245,43 @@ async fn persist_bundle_sidecars(
     Ok(())
 }
 
-async fn resolve_same_address(
+/// What the catalog has at an address where a scan saw a file.
+enum AddressRecord {
+    None,
+    Same(ScannedAddressMatch),
+    /// Other bytes, which something still works with.
+    InUse,
+}
+
+/// A record of other bytes is retired: what is there now is a new file, as if the old one had been
+/// deleted (ADR 0144). A later scan does this for a file in use.
+async fn record_at_address_in_tx(
+    control_plane: &ControlPlane,
     tx: &mut StoreTx<'_>,
-    candidate: &PublishedFacts,
-    storage_root_id: StorageRootId,
-    provider_relative_locator: &ProviderRelativeLocator,
-) -> Result<Option<ResolvedIdentity>, VoomError> {
-    let Some(existing) =
-        find_live_scanned_address_in_tx(tx, storage_root_id, provider_relative_locator).await?
-    else {
-        return Ok(None);
+    (root, locator): (StorageRootId, &ProviderRelativeLocator),
+    (content_hash, size_bytes): (&str, u64),
+    now: OffsetDateTime,
+) -> Result<AddressRecord, VoomError> {
+    let Some(record) = find_live_scanned_address_in_tx(tx, root, locator).await? else {
+        return Ok(AddressRecord::None);
     };
-    if existing.content_hash != candidate.content_hash
-        || existing.size_bytes != candidate.size_bytes
-    {
-        return Err(VoomError::Conflict(format!(
-            "scan address ({storage_root_id}, {}) already records different bytes",
-            provider_relative_locator.as_str()
-        )));
+    if record.content_hash == content_hash && record.size_bytes == size_bytes {
+        return Ok(AddressRecord::Same(record));
     }
-    Ok(Some(ResolvedIdentity {
-        file_version_id: existing.file_version_id,
-        hardlink: false,
-    }))
+    if let Some(reason) = changed_file_in_use_in_tx(tx, &record).await? {
+        tracing::warn!(
+            storage_root_id = %root,
+            locator = locator.as_str(),
+            reason,
+            "the file changed while it is in use; a later scan records the new content"
+        );
+        return Ok(AddressRecord::InUse);
+    }
+    control_plane
+        .identity()
+        .retire_file_location_in_tx(tx, record.file_location_id, now, record.epoch)
+        .await?;
+    Ok(AddressRecord::None)
 }
 
 /// Resolve to an existing physical file via matching `(dev, ino)` inode facts.
@@ -391,27 +415,23 @@ async fn persist_sidecar(
     sidecar: PublishedSidecar,
     observed_at: OffsetDateTime,
 ) -> Result<(), VoomError> {
-    if let Some(existing) =
-        find_live_scanned_address_in_tx(tx, storage_root_id, &sidecar.provider_relative_locator)
-            .await?
-    {
-        if existing.content_hash != sidecar.content_hash
-            || existing.size_bytes != sidecar.size_bytes
-        {
-            return Err(VoomError::Conflict(format!(
-                "scan sidecar address ({storage_root_id}, {}) already records different bytes",
-                sidecar.provider_relative_locator.as_str()
-            )));
+    let content = (sidecar.content_hash.as_str(), sidecar.size_bytes);
+    let address = (storage_root_id, &sidecar.provider_relative_locator);
+    match record_at_address_in_tx(control_plane, tx, address, content, observed_at).await? {
+        AddressRecord::None => {}
+        AddressRecord::InUse => return Ok(()),
+        AddressRecord::Same(existing) => {
+            let asset = existing.file_asset_id;
+            return require_sidecar_membership(
+                control_plane,
+                tx,
+                bundle_id,
+                &sidecar,
+                asset,
+                observed_at,
+            )
+            .await;
         }
-        return require_sidecar_membership(
-            control_plane,
-            tx,
-            bundle_id,
-            &sidecar,
-            existing.file_asset_id,
-            observed_at,
-        )
-        .await;
     }
     let outcome = control_plane
         .identity()
@@ -457,10 +477,14 @@ async fn require_sidecar_membership(
         if member.bundle_id == bundle_id && member.role == role {
             return Ok(());
         }
-        return Err(VoomError::Conflict(format!(
-            "scan sidecar asset {file_asset_id} is already in bundle {} as {:?}",
-            member.bundle_id, member.role
-        )));
+        if member.role == BundleMemberRole::PrimaryVideo {
+            return Err(VoomError::Conflict(format!(
+                "scan sidecar asset {file_asset_id} is the main file of bundle {}",
+                member.bundle_id
+            )));
+        }
+        // Its main file was replaced by another one, so it belongs to that one now.
+        leave_bundle_in_tx(control_plane, tx, &member, observed_at).await?;
     }
 
     control_plane
@@ -484,6 +508,31 @@ async fn require_sidecar_membership(
             bundle_id,
             file_asset_id,
             role: role.as_str().to_owned(),
+        }),
+    )
+    .await
+}
+
+async fn leave_bundle_in_tx(
+    control_plane: &ControlPlane,
+    tx: &mut StoreTx<'_>,
+    member: &BundleMember,
+    now: OffsetDateTime,
+) -> Result<(), VoomError> {
+    control_plane
+        .bundles()
+        .remove_member_in_tx(tx, member.bundle_id, member.file_asset_id)
+        .await?;
+    append_event(
+        &control_plane.events(),
+        tx,
+        SubjectType::AssetBundle,
+        Some(member.bundle_id.0),
+        now,
+        Event::AssetBundleMemberRemoved(AssetBundleMemberRemovedPayload {
+            bundle_id: member.bundle_id,
+            file_asset_id: member.file_asset_id,
+            role: member.role.as_str().to_owned(),
         }),
     )
     .await

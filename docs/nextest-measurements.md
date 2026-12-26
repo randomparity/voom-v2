@@ -102,7 +102,7 @@ Ignored cases are unchanged. Both default passes ignore the two `scan_session_sc
 - `voom-cli / chaos_librarian_e2e / observed_state_rejects_paths_outside_library`.
 - `voom-cli / chaos_librarian_e2e / policy_seed_creates_durable_ids_from_seeded_source`.
 - `voom-cli / chaos_librarian_e2e / static_library_baseline_seeds_exports_and_compares`.
-- `voom-cli / chaos_librarian_e2e / step_mutation_rescan_rejects_changed_bytes_at_live_rooted_address`.
+- `voom-cli / chaos_librarian_e2e / step_mutation_rescan_records_changed_bytes_as_a_new_file`.
 - `voom-cli / chaos_librarian_e2e / symlinked_media_scan_request_is_accepted`.
 - `voom-cli / chaos_librarian_e2e / transcode_noop_does_not_schedule_worker_mutation`.
 - `voom-cli / chaos_librarian_e2e / transcode_required_settles_through_owner_node_and_commits_hevc_mkv`.
