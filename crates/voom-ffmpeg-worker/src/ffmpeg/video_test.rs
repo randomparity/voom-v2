@@ -1524,15 +1524,14 @@ fn every_encoder_deinterlaces_before_scaling_and_upload() {
 /// Writes the arguments of each run to `runs`, one run per line, and then does what `script` says.
 /// `$check` is `yes` in the test encode.
 fn logging_ffmpeg(dir: &Path, script: &str) -> PathBuf {
-    let runs = dir.join("runs");
     stub_bin(
         dir,
         "ffmpeg",
         &format!(
-            "#!/bin/sh\nprintf '%s ' \"$@\" >>{runs}\necho >>{runs}\ncheck=no\n\
+            "#!/bin/sh\nprintf '%s \\n' \"$*\" >>\"${{0%/*}}/runs\" || exit 1\n\
+             check=no\n\
              case \"$*\" in *testsrc2*) check=yes ;; esac\n{script}\n\
-             for last; do :; done\n[ \"$last\" = - ] || : >\"$last\"\n",
-            runs = runs.display()
+             for last; do :; done\n[ \"$last\" = - ] || : >\"$last\"\n"
         ),
     )
 }
@@ -1553,7 +1552,10 @@ fn options(options: &[(&str, &str)]) -> voom_core::EncoderOptions {
 
 #[tokio::test]
 async fn encoder_options_are_tried_once_before_the_first_encode_that_needs_them() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("encoder options ")
+        .tempdir()
+        .unwrap();
     let config = FfmpegConfig::new(
         logging_ffmpeg(dir.path(), ""),
         hevc_mkv_ffprobe(dir.path()),
