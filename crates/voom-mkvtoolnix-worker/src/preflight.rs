@@ -28,6 +28,19 @@ impl MkvmergeConfig {
         }
     }
 
+    /// The config for work on a file of this size: `mkvmerge` gets the time limit again for every
+    /// 8 GB, which is enough for storage that reads and writes 1.2 MB per second.
+    #[must_use]
+    pub(crate) fn for_size(&self, bytes: u64) -> Self {
+        let times = bytes.div_ceil(8_000_000_000).max(1);
+        Self {
+            timeout: self
+                .timeout
+                .saturating_mul(u32::try_from(times).unwrap_or(u32::MAX)),
+            ..self.clone()
+        }
+    }
+
     #[must_use]
     pub fn for_tests() -> Self {
         Self {
