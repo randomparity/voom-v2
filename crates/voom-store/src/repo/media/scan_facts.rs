@@ -1,9 +1,9 @@
 //! Hardlink inode facts captured at scan time (`scan_file_facts`, #249).
 //!
 //! One row per ingested local `file_locations` row, recording the physical
-//! object's `(dev, ino)` and link count. Two live local locations sharing a
-//! `(dev, ino)` are hardlinks to one physical file; the scan-persist layer uses
-//! [`find_live_hardlink_location_in_tx`] to resolve a discovered hardlink to the
+//! object's `(dev, ino)` and link count. Two local locations sharing a
+//! `(dev, ino)` are hardlinks to one physical file, or its old and new name; the
+//! scan-persist layer uses [`find_linked_location_in_tx`] to resolve such a file to the
 //! already-ingested `file_version` instead of minting a second asset. `(dev,
 //! ino)` is the physical-object key; the content has to match as well, because
 //! filesystems recycle inode numbers.
@@ -20,8 +20,8 @@ use super::artifact_commit_intents::consult_artifact_intent_lock_in_tx;
 use super::original_swaps::{consult_original_swap_in_tx, replacement_with_held_original_in_tx};
 use super::use_leases::LeaseScope;
 
-/// A live prior local location that shares a `(dev, ino)` and the content with a
-/// discovered candidate — a hardlink match.
+/// A prior local location that shares a `(dev, ino)` and the content with a
+/// discovered candidate — a hardlink or a moved file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanFactMatch {
     pub file_location_id: FileLocationId,
@@ -151,16 +151,18 @@ pub async fn record_scan_fact_in_tx(
     Ok(())
 }
 
-/// Find the earliest live local `file_location` at a **different path** that
-/// shares this `(dev, ino)` and content — a hardlink to the same physical file.
-/// Links of a file that was edited in place keep the old content until the scan
-/// comes to them, so they do not match. `path` is the discovered candidate's own
-/// rooted address; excluding it scopes resolution to genuine
-/// hardlinks (distinct locations, one inode) and leaves same-location re-scans to the
-/// normal ingest path. Returns `None` when no other live local location shares
-/// the physical object (a first sighting, a same-path re-scan, or a
-/// byte-identical copy on a different inode).
-pub async fn find_live_hardlink_location_in_tx(
+/// Find the local `file_location` at a **different path** that shares this
+/// `(dev, ino)` and content — another name of the same physical file, or the one it was
+/// moved from. Links of a file that was edited in place keep the old content until the
+/// scan comes to them, so they do not match. `provider_relative_locator` is the
+/// candidate's own address; excluding it leaves same-location re-scans to the normal
+/// ingest path. A byte-identical copy on a different inode does not match either.
+///
+/// The earliest live location comes first. Without one, a retired location counts if a scan
+/// retired it because other bytes were there. The file of a location that a completed scan did
+/// not see is deleted (`retired_by_scan_session_id`), and an original that VOOM replaced is
+/// held or deleted.
+pub async fn find_linked_location_in_tx(
     tx: &mut StoreTx<'_>,
     dev: u64,
     ino: u64,
@@ -178,11 +180,15 @@ pub async fn find_live_hardlink_location_in_tx(
          WHERE sff.dev = ? AND sff.ino = ? \
            AND (fl.storage_root_id != ? OR fl.provider_relative_locator != ?) \
            AND existing_root.owner_node_id = candidate_root.owner_node_id \
-         AND fl.retired_at IS NULL \
+           AND (fl.retired_at IS NULL \
+                OR (fl.retired_by_scan_session_id IS NULL \
+                    AND NOT EXISTS (SELECT 1 FROM original_swaps s \
+                                    WHERE s.original_version_id = fv.id \
+                                      AND s.state != 'refused' AND s.undone_at IS NULL))) \
            AND fl.address_state = 'rooted' \
          AND fv.retired_at IS NULL \
            AND fv.content_hash = ? AND fv.size_bytes = ? \
-         ORDER BY fl.id ASC \
+         ORDER BY fl.retired_at IS NOT NULL, fl.id ASC \
          LIMIT 1",
     )
     .bind(i64_from_u64(

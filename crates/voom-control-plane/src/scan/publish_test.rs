@@ -263,6 +263,70 @@ async fn a_hardlinked_file_that_changed_stays_one_file() {
     );
 }
 
+fn file(path: &str, content: &str, ino: u64) -> ScanObservation {
+    let key = FileKeyFacts {
+        dev: 7,
+        ino,
+        nlink: 1,
+    };
+    let content = blake3(&content.repeat(64));
+    observation(path, Some(evidence_with_inode(&content, Some(key))))
+}
+
+/// The live files with their paths, by path.
+async fn live_files(cp: &crate::ControlPlane) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT l.provider_relative_locator, v.file_asset_id FROM file_locations AS l \
+         JOIN file_versions AS v ON v.id = l.file_version_id \
+         WHERE l.retired_at IS NULL ORDER BY l.provider_relative_locator",
+    )
+    .fetch_all(cp.pool_for_test())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_file_renamed_to_make_room_for_another_copy_keeps_its_asset() {
+    let old = || file("library/film.old.mkv", "a", 1);
+    let new = || file("library/film.mkv", "b", 2);
+    for batches in [
+        vec![vec![old(), new()]],
+        vec![vec![new(), old()]],
+        vec![vec![new()], vec![old()]],
+    ] {
+        let (cp, _tmp) = cp_with_manual_clock(T0).await;
+        publish(&cp, vec![file("library/film.mkv", "a", 1)])
+            .await
+            .unwrap();
+        for batch in batches {
+            publish(&cp, batch).await.unwrap();
+        }
+        assert_eq!(
+            live_files(&cp).await,
+            [
+                ("library/film.mkv".to_owned(), 2),
+                ("library/film.old.mkv".to_owned(), 1)
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_files_that_swap_their_names_keep_their_assets() {
+    let (cp, _tmp) = cp_with_manual_clock(T0).await;
+    let (one, two) = ("library/one.mkv", "library/two.mkv");
+    publish(&cp, vec![file(one, "a", 1), file(two, "b", 2)])
+        .await
+        .unwrap();
+    publish(&cp, vec![file(one, "b", 2), file(two, "a", 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        live_files(&cp).await,
+        [(one.to_owned(), 2), (two.to_owned(), 1)]
+    );
+}
+
 #[tokio::test]
 async fn hardlink_pair_attaches_two_locations_to_one_asset() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
