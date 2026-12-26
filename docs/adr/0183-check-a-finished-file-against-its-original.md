@@ -64,3 +64,12 @@ with a changing frame rate and with tracks that begin late.
   from one, for example stereo from surround sound, and often leaves out others of another length.
 - **Compare the lengths that both files state.** judgment: a cut file still states its full length.
 - **Always decode the original too.** judgment: it doubles the time. Its packets already show where it ends.
+
+## Later decision (2026-12-26, #1310)
+
+A finished audio track is compared with the original's audio tracks one at a time, also by where its
+pauses are. Only pauses at the places of that original track's pauses count as its pauses, with 0.5
+seconds of room at each edge. If the original has several audio tracks and the finished track has
+pauses, all pauses of that original track must be there as well. Otherwise a loss that lies within
+the pause of another track would look like that track. A track that lost its sound exactly where
+another original track pauses is still not found.
