@@ -2,7 +2,6 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 
 use super::*;
-use crate::ffmpeg::ffmpeg_test_support::{profile_nvenc, video_source};
 
 fn lines(text: &str) -> impl Iterator<Item = Result<String, String>> {
     text.lines().map(|line| Ok(line.to_owned()))
@@ -63,74 +62,50 @@ fn both_videos_must_have_the_same_number_of_frames() {
     assert!(check_frames(&silent, 1).is_err());
 }
 
-/// Why a video is refused whose pictures change from `first` to `later`.
-fn refusal(first: &str, later: &str, nvidia_decode: bool) -> Option<String> {
-    let line = format!("[graph 0 input @ 0x1] filter context - {first}, incoming frame - {later}");
-    let output = Output {
-        stderr: line.into_bytes(),
-        ..log(1, 1)
-    };
-    let refused = check_picture(&output, nvidia_decode).err();
-    refused.map(|err| err.to_string())
-}
-
 #[test]
-fn a_picture_that_changes_partway_is_refused_unless_only_its_colour_tags_do() {
-    let first = "w: 1280 h: 720 fmt: 0 csp: unknown range: unknown";
-    for (later, reason) in [
-        ("w: 1280 h: 720 fmt: 0 csp: bt709 range: tv", None),
-        // FFmpeg 6.1 names no colours.
+fn a_picture_that_changes_partway_is_refused_unless_only_its_colours_are_stated_late() {
+    let unstated = "w: 1280 h: 720 fmt: 0 csp: unknown range: unknown";
+    let sd = "w: 1280 h: 720 fmt: 0 csp: smpte170m range: tv";
+    let hd = "w: 1280 h: 720 fmt: 0 csp: bt709 range: tv";
+    let cases = [
+        (vec![], None),
+        (vec![(unstated, hd)], None),
+        (vec![(unstated, hd), (unstated, sd)], Some("standard")),
+        (vec![(hd, sd)], Some("standard")),
         (
-            "w: 1920 h: 1080 fmt: 0 pts_time: 4",
-            Some("from 1280x720 to 1920x1080"),
+            vec![(hd, "w: 1280 h: 720 fmt: 0 csp: unknown range: tv")],
+            Some("standard"),
         ),
         (
-            "w: 1280 h: 720 fmt: 62 csp: unknown range: tv",
-            Some("pixel format"),
+            vec![(hd, "w: 1280 h: 720 fmt: 0 csp: bt709 range: pc")],
+            Some("full range"),
         ),
         (
-            "w: 1280 h: 720 fmt: 0 csp: bt2020nc range: tv",
+            vec![(unstated, "w: 1280 h: 720 fmt: 0 csp: bt2020nc range: tv")],
             Some("wide colours"),
         ),
-    ] {
-        for nvidia_decode in [false, true] {
-            let refusal = refusal(first, later, nvidia_decode);
-            assert_eq!(refusal.is_some(), reason.is_some(), "{refusal:?}");
-            assert!(
-                refusal.unwrap_or_default().contains(reason.unwrap_or("")),
-                "{later}"
-            );
-        }
-    }
-    assert!(check_picture(&log(1, 1), true).is_ok());
-}
-
-#[test]
-fn colours_that_change_need_software_decoding() {
-    let picture = |colours: &str| format!("w: 720 h: 480 fmt: 0 {colours}");
-    let first = picture("csp: bt709 range: tv");
-    for later in [
-        "csp: smpte170m range: tv",
-        "csp: unknown range: tv",
-        "csp: bt709 range: pc",
-    ] {
-        let later = picture(later);
-        assert_eq!(refusal(&first, &later, false), None);
-        let refused = refusal(&first, &later, true).unwrap();
-        assert!(refused.contains("needs `decode: software`"), "{refused}");
-    }
-}
-
-#[test]
-fn the_check_of_the_colours_follows_the_decoder_of_the_profile() {
-    use voom_core::VideoDecodeMode;
-    for (decode, nvidia) in [
-        (VideoDecodeMode::nvidia(), true),
-        (VideoDecodeMode::default(), false),
-    ] {
-        let source = video_source(320, 240, &[]);
-        let scoring = Scoring::new(&profile_nvenc(decode), QualityMetric::Vmaf, source, 1).unwrap();
-        assert_eq!(scoring.nvidia_decode, nvidia);
+        (
+            vec![(unstated, "w: 1280 h: 720 fmt: 62 csp: unknown range: tv")],
+            Some("pixel format"),
+        ),
+        // FFmpeg 6.1 names no colours.
+        (
+            vec![(unstated, "w: 1920 h: 1080 fmt: 0 pts_time: 4")],
+            Some("from 1280x720 to 1920x1080"),
+        ),
+    ];
+    for (changes, reason) in cases {
+        let line = |(first, later)| {
+            format!("[graph 0 input @ 0x1] filter context - {first}, incoming frame - {later}\n")
+        };
+        let output = Output {
+            stderr: changes.into_iter().map(line).collect::<String>().into(),
+            ..log(1, 1)
+        };
+        let refusal = check_picture(&output).err().map(|err| err.to_string());
+        assert_eq!(refusal.is_some(), reason.is_some(), "{refusal:?}");
+        let refusal = refusal.unwrap_or_default();
+        assert!(refusal.contains(reason.unwrap_or("")), "{refusal}");
     }
 }
 
@@ -183,7 +158,6 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
     let scoring = Scoring {
         metric: QualityMetric::Vmaf,
         source_filters: Some("bwdif=mode=send_frame".to_owned()),
-        nvidia_decode: false,
         pixel_format: "yuv420p10le".to_owned(),
         threads: 6,
         model: vmaf_model(3840, 1600),

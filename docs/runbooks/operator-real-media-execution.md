@@ -680,12 +680,13 @@ transcode video to hevc {
   each setting; `details` has the positions of the others.
 - VMAF needs an FFmpeg built with `libvmaf`, XPSNR needs FFmpeg 7.1 or newer. A worker tests both when
   it starts. If no worker on the file's node has the metric, the file fails and the message names it.
-- A video fails when its picture size or pixel format changes partway, or when it changes to or from
-  the wide colours of most HDR video: part of it would lose detail without a lower score. H.264 and
-  HEVC video also fails when its rotation changes partway, because the later part would be turned
-  wrongly. With `decode: nvidia`, a video also fails when its stated colour standard changes or is no
-  longer stated, or when it changes between limited and full range. The original stays. The failure can come only after the whole video was encoded. Old FFmpeg
-  versions such as 6.1 do not report a change of colours.
+- A video fails when its size, pixel format, stated colour standard, brightness range (limited or
+  full) or rotation changes partway: part of it would lose detail or be shown wrongly, without a
+  lower score. It may start without a stated colour standard and state one later, except the wide
+  colours of most HDR video. The new file then states none either. The original stays. The failure
+  can come only after the whole video was encoded. An H.264 file whose rotation is stated in its video
+  stream can also fail when the rotation stays the same. FFmpeg 6.1 does not report a change of
+  colours or range.
 - While a job runs, its samples and encodes are in a folder `voom-quality-…` in the staging folder.
   Plan space there for one more copy of each file being converted. If a worker or the node agent is
   killed, the agent removes the folder when the step ends or at its next start.

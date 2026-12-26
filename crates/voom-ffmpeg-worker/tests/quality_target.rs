@@ -56,6 +56,7 @@ struct Part {
     pixel_format: &'static str,
     matrix: &'static str,
     primaries: &'static str,
+    range: &'static str,
     turned: bool,
 }
 
@@ -65,6 +66,7 @@ const fn part(size: &'static str, colour: &'static str) -> Part {
         pixel_format: "yuv420p",
         matrix: colour,
         primaries: colour,
+        range: "tv",
         turned: false,
     }
 }
@@ -90,6 +92,7 @@ impl Bench {
             pixel_format,
             matrix,
             primaries,
+            range,
             turned,
         } in parts
         {
@@ -100,7 +103,7 @@ impl Bench {
                 .args(["-vf", filters, "-c:v", "libx264", "-crf", "8", "-bf", "0"])
                 .args(["-flags", "+ildct", "-pix_fmt", pixel_format])
                 .args(["-colorspace", matrix, "-color_primaries", primaries])
-                .args(["-color_trc", primaries])
+                .args(["-color_trc", primaries, "-color_range", range])
                 .args(["-bsf:v", if turned { TURN } else { "null" }])
                 .arg(&part)
                 .status()
@@ -353,14 +356,17 @@ async fn a_video_with_a_changing_frame_rate_keeps_every_frame() {
     bench.converted(&source, wanted, None).await;
 }
 
-/// Converts a video of which the second half has other colour tags. `FFmpeg` sets up its filters
+/// Converts a video of which only the second half states its colours. `FFmpeg` sets up its filters
 /// again at such a change, unless it is told not to.
-async fn compare_changing(colours: [&'static str; 2], filters: &str) {
+async fn compare_changing(filters: &str) {
     for (metric, goal) in [(QualityMetric::Vmaf, 95), (QualityMetric::Xpsnr, 38)] {
         let Some(bench) = bench(metric) else {
             continue;
         };
-        let source = bench.changing(colours.map(|colour| part("320x240", colour)), filters);
+        let source = bench.changing(
+            ["unknown", "bt709"].map(|colour| part("320x240", colour)),
+            filters,
+        );
         assert_eq!(bench.frames(&source), 200);
         let wanted = target(metric, goal, OnConflict::KeepOriginal);
         let video = bench.converted(&source, wanted, None).await;
@@ -378,10 +384,8 @@ async fn compare_changing(colours: [&'static str; 2], filters: &str) {
         );
         // The new video has the colour tags of the first half. Nobody can tell which colours an
         // untagged picture has, so it must not be converted.
-        if colours[0] == "unknown" {
-            let error = bench.difference(&source, &bench.result());
-            assert!(error < 40, "{metric:?}: mean square error {error}");
-        }
+        let error = bench.difference(&source, &bench.result());
+        assert!(error < 40, "{metric:?}: mean square error {error}");
     }
 }
 
@@ -389,23 +393,13 @@ const PROGRESSIVE: &str = "fps=25";
 const INTERLACED: &str = "tinterlace=interleave_top,setfield=tff";
 
 #[tokio::test]
-async fn a_video_whose_colours_change_is_compared_whole() {
-    compare_changing(["bt709", "smpte170m"], PROGRESSIVE).await;
-}
-
-#[tokio::test]
 async fn a_video_that_states_its_colours_late_keeps_them() {
-    compare_changing(["unknown", "bt709"], PROGRESSIVE).await;
-}
-
-#[tokio::test]
-async fn an_interlaced_video_whose_colours_change_is_compared_whole() {
-    compare_changing(["bt709", "smpte170m"], INTERLACED).await;
+    compare_changing(PROGRESSIVE).await;
 }
 
 #[tokio::test]
 async fn an_interlaced_video_that_states_its_colours_late_keeps_them() {
-    compare_changing(["unknown", "bt709"], INTERLACED).await;
+    compare_changing(INTERLACED).await;
 }
 
 #[tokio::test]
@@ -432,10 +426,17 @@ async fn a_video_whose_picture_changes_is_refused() {
     };
     let metric = bench.metric;
     let first = part("320x240", "bt709");
-    for (second, reason) in [
-        (part("480x360", "bt709"), "from 320x240 to 480x360"),
-        (part("240x180", "bt709"), "from 320x240 to 240x180"),
+    let full = Part {
+        range: "pc",
+        ..first
+    };
+    for (first, second, reason) in [
+        (first, part("480x360", "bt709"), "from 320x240 to 480x360"),
+        (first, part("320x240", "smpte170m"), "colour standard"),
+        (full, first, "full range"),
+        (first, part("240x180", "bt709"), "from 320x240 to 240x180"),
         (
+            first,
             Part {
                 pixel_format: "yuv420p10le",
                 ..first
@@ -443,6 +444,7 @@ async fn a_video_whose_picture_changes_is_refused() {
             "pixel format",
         ),
         (
+            first,
             Part {
                 matrix: "bt2020nc",
                 ..first
@@ -450,6 +452,7 @@ async fn a_video_whose_picture_changes_is_refused() {
             "wide colours",
         ),
         (
+            first,
             Part {
                 turned: true,
                 ..first
