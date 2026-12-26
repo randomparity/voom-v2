@@ -2,6 +2,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 
 use super::*;
+use crate::ffmpeg::ffmpeg_test_support::{profile_nvenc, video_source};
 
 fn lines(text: &str) -> impl Iterator<Item = Result<String, String>> {
     text.lines().map(|line| Ok(line.to_owned()))
@@ -118,6 +119,43 @@ fn colours_that_change_need_software_decoding() {
         let refused = refusal(&first, &later, true).unwrap();
         assert!(refused.contains("needs `decode: software`"), "{refused}");
     }
+}
+
+#[test]
+fn the_check_of_the_colours_follows_the_decoder_of_the_profile() {
+    use voom_core::VideoDecodeMode;
+    for (decode, nvidia) in [
+        (VideoDecodeMode::nvidia(), true),
+        (VideoDecodeMode::default(), false),
+    ] {
+        let source = video_source(320, 240, &[]);
+        let scoring = Scoring::new(&profile_nvenc(decode), QualityMetric::Vmaf, source, 1).unwrap();
+        assert_eq!(scoring.nvidia_decode, nvidia);
+    }
+}
+
+#[test]
+fn a_rotation_that_starts_ends_or_changes_is_found() {
+    let turned = r#"{"side_data_list":[{"displaymatrix":"\n0: -65536 0 0\n"},{}]}"#;
+    let mirrored = r#"{"side_data_list":[{"displaymatrix":"\n0: -65536 0 1\n"},{}]}"#;
+    let (upright, plain) = (r#"{"side_data_list":[{}]}"#, "{}");
+    for (frames, changes) in [
+        (vec![], false),
+        (vec![plain, upright], false),
+        (vec![turned, turned], false),
+        (vec![plain, plain, turned], true),
+        (vec![turned, plain], true),
+        (vec![turned, mirrored], true),
+    ] {
+        let list = format!(r#"{{"frames":[{}]}}"#, frames.join(","));
+        assert_eq!(
+            rotation_changes(list.as_bytes()).unwrap(),
+            changes,
+            "{list}"
+        );
+    }
+    assert!(rotation_changes(b"").is_err());
+    assert!(rotation_changes(b"{}").is_err());
 }
 
 #[test]

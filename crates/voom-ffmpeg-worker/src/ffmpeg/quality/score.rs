@@ -5,14 +5,17 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Output;
 
+use serde_json::Value;
 use tokio::process::Command;
 use tokio::time::Duration;
 use voom_core::QualityMetric;
-use voom_worker_protocol::{QualityScores, Score, ToolRunPurpose};
+use voom_worker_protocol::{
+    MediaTool, QualityScores, Score, ToolRunPurpose, TranscodeVideoProfile,
+};
 
-use super::super::args::KEEP_FILTERS;
-use super::super::process::run_ffmpeg_command;
-use super::super::{FfmpegConfig, FfmpegError};
+use super::super::args::{KEEP_FILTERS, cpu_filters};
+use super::super::process::{classify_process_failure, recorded_output, run_ffmpeg_command};
+use super::super::{FfmpegConfig, FfmpegError, VideoTranscodeInput};
 
 /// XPSNR has no value for a frame without any difference, and grows without limit near it.
 const HIGHEST_XPSNR: f64 = 60.0;
@@ -41,6 +44,31 @@ pub(super) const fn vmaf_model(width: u32, height: u32) -> &'static str {
 }
 
 impl Scoring {
+    pub(super) fn new(
+        profile: &TranscodeVideoProfile,
+        metric: QualityMetric,
+        input: VideoTranscodeInput<'_>,
+        threads: usize,
+    ) -> Result<Self, FfmpegError> {
+        let (width, height) = voom_core::capped_video_size(
+            (input.width, input.height),
+            profile.max_width,
+            profile.max_height,
+        );
+        let pixel_format = voom_core::expected_output_pixel_format(profile)
+            .map_err(FfmpegError::OutputFactsMismatch)?
+            .unwrap_or(input.pixel_format)
+            .to_owned();
+        Ok(Self {
+            metric,
+            source_filters: cpu_filters(profile, input),
+            nvidia_decode: profile.decode.is_nvidia(),
+            pixel_format,
+            threads,
+            model: vmaf_model(width, height),
+        })
+    }
+
     /// Scores each frame of `encoded` against `source`, or against `sample` of it. The scores go
     /// through a file next to `encoded`.
     pub(super) async fn run(
@@ -211,12 +239,74 @@ fn check_picture(output: &Output, nvidia_decode: bool) -> Result<(), FfmpegError
         } else {
             continue;
         };
-        return Err(FfmpegError::UnsupportedInput(format!(
-            "a video with a quality target needs the same kind of picture from start to end, but \
-             {change}"
-        )));
+        return Err(changing(&change));
     }
     Ok(())
+}
+
+fn changing(change: &str) -> FfmpegError {
+    FfmpegError::UnsupportedInput(format!(
+        "a video with a quality target needs the same kind of picture from start to end, but \
+         {change}"
+    ))
+}
+
+/// Refuses a video whose pictures are turned or mirrored in another way partway. The filters turn
+/// all of them like the first one, and `FFmpeg` does not report it. Only H.264 and HEVC state this for
+/// their pictures, and a new value starts at a key frame.
+pub(super) async fn check_rotation(
+    config: &FfmpegConfig,
+    source: &Path,
+    codec: &str,
+) -> Result<(), FfmpegError> {
+    if !matches!(codec, "h264" | "hevc") {
+        return Ok(());
+    }
+    let mut command = Command::new(&config.ffprobe_path);
+    command
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args(["-skip_frame", "nokey"])
+        .args(["-show_entries", "frame_side_data=displaymatrix"])
+        .args(["-of", "json=c=1"])
+        .arg(source)
+        .kill_on_drop(true);
+    let output = recorded_output(
+        config,
+        &mut command,
+        ToolRunPurpose::Probe,
+        MediaTool::Ffprobe,
+        FfmpegError::FfprobeFailed,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(classify_process_failure(
+            MediaTool::Ffprobe,
+            &output,
+            FfmpegError::FfprobeFailed,
+        ));
+    }
+    if rotation_changes(&output.stdout)? {
+        return Err(changing("its rotation changes partway"));
+    }
+    Ok(())
+}
+
+fn rotation_changes(frames: &[u8]) -> Result<bool, FfmpegError> {
+    let unreadable = |err: &dyn std::fmt::Display| {
+        FfmpegError::FfprobeFailed(format!("ffprobe listed no key frames: {err}"))
+    };
+    let list: Value = serde_json::from_slice(frames).map_err(|err| unreadable(&err))?;
+    let frames = list["frames"]
+        .as_array()
+        .ok_or_else(|| unreadable(&"the list is missing"))?;
+    // Pictures that are not turned have none.
+    let matrix = |frame: &Value| {
+        let mut side_data = frame["side_data_list"].as_array().into_iter().flatten();
+        side_data.find_map(|data| data["displaymatrix"].as_str().map(str::to_owned))
+    };
+    let mut matrices = frames.iter().map(matrix);
+    let first = matrices.next().flatten();
+    Ok(matrices.any(|matrix| matrix != first))
 }
 
 /// The filters repeat the last frame of the shorter video without a word.

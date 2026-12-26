@@ -13,7 +13,6 @@ use voom_worker_protocol::{
     QualityTry, ToolRunPurpose, TranscodeVideoRequest,
 };
 
-use super::args::cpu_filters;
 use super::options;
 use super::probe::other_bytes;
 use super::video::{check_options, codec_args, run_ffmpeg_transcode, sample_command};
@@ -117,23 +116,7 @@ impl<'a> Job<'a> {
         let source_path = std::path::absolute(&request.input.path).map_err(file_error)?;
         config.progress.set("measuring the source video".to_owned());
         let other_bytes = other_bytes(config, &source_path, input, source_bytes).await?;
-        let (width, height) = voom_core::capped_video_size(
-            (input.width, input.height),
-            profile.max_width,
-            profile.max_height,
-        );
-        let pixel_format = voom_core::expected_output_pixel_format(profile)
-            .map_err(FfmpegError::OutputFactsMismatch)?
-            .unwrap_or(&input.pixel_format)
-            .to_owned();
-        let scoring = Scoring {
-            metric: target.metric,
-            source_filters: cpu_filters(profile, input.into()),
-            nvidia_decode: profile.decode.is_nvidia(),
-            pixel_format,
-            threads: config.scoring_threads,
-            model: score::vmaf_model(width, height),
-        };
+        let scoring = Scoring::new(profile, target.metric, input.into(), config.scoring_threads)?;
         let report = QualityReport {
             setting_name: descriptor.quality_domain.setting_name().to_owned(),
             model: scoring.model_name(),
@@ -293,10 +276,10 @@ impl<'a> Job<'a> {
                 process_timeout: score::time_limit(self.config, self.duration_ms),
                 ..self.config.clone()
             };
-            let frames = self
-                .scoring
-                .run(&config, &path, &self.source_path, &[])
-                .await?;
+            let (frames, ()) = tokio::try_join!(
+                self.scoring.run(&config, &path, &self.source_path, &[]),
+                score::check_rotation(&config, &self.source_path, self.input.codec),
+            )?;
             let measured = score::summary(&frames, self.duration_ms);
             verdict = self
                 .plan

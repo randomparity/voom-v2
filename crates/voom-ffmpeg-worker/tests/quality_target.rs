@@ -47,6 +47,8 @@ fn bench(metric: QualityMetric) -> Option<Bench> {
     })
 }
 
+const TURN: &str = "h264_metadata=display_orientation=insert:rotate=180";
+
 /// One half of a video that changes midway.
 #[derive(Clone, Copy)]
 struct Part {
@@ -54,6 +56,7 @@ struct Part {
     pixel_format: &'static str,
     matrix: &'static str,
     primaries: &'static str,
+    turned: bool,
 }
 
 const fn part(size: &'static str, colour: &'static str) -> Part {
@@ -62,6 +65,7 @@ const fn part(size: &'static str, colour: &'static str) -> Part {
         pixel_format: "yuv420p",
         matrix: colour,
         primaries: colour,
+        turned: false,
     }
 }
 
@@ -86,6 +90,7 @@ impl Bench {
             pixel_format,
             matrix,
             primaries,
+            turned,
         } in parts
         {
             let part = self.folder.path().join("part.h264");
@@ -96,6 +101,7 @@ impl Bench {
                 .args(["-flags", "+ildct", "-pix_fmt", pixel_format])
                 .args(["-colorspace", matrix, "-color_primaries", primaries])
                 .args(["-color_trc", primaries])
+                .args(["-bsf:v", if turned { TURN } else { "null" }])
                 .arg(&part)
                 .status()
                 .unwrap();
@@ -403,6 +409,22 @@ async fn an_interlaced_video_that_states_its_colours_late_keeps_them() {
 }
 
 #[tokio::test]
+async fn a_video_that_is_turned_from_the_start_is_converted_turned() {
+    let Some(bench) = bench(QualityMetric::Vmaf) else {
+        return;
+    };
+    let turned = Part {
+        turned: true,
+        ..part("320x240", "bt709")
+    };
+    let source = bench.changing([turned, turned], PROGRESSIVE);
+    let wanted = target(QualityMetric::Vmaf, 95, OnConflict::KeepOriginal);
+    bench.converted(&source, wanted, None).await;
+    let error = bench.difference(&source, &bench.result());
+    assert!(error < 40, "mean square error {error}");
+}
+
+#[tokio::test]
 async fn a_video_whose_picture_changes_is_refused() {
     let metrics = [QualityMetric::Vmaf, QualityMetric::Xpsnr];
     let Some(bench) = metrics.into_iter().find_map(bench) else {
@@ -426,6 +448,13 @@ async fn a_video_whose_picture_changes_is_refused() {
                 ..first
             },
             "wide colours",
+        ),
+        (
+            Part {
+                turned: true,
+                ..first
+            },
+            "rotation changes partway",
         ),
     ] {
         let source = bench.changing([first, second], PROGRESSIVE);
