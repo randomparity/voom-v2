@@ -16,7 +16,9 @@ A retry on another connection could hide the failure.
 
 For on-disk databases, the store checks a pooled connection before lending it
 again. After the pool's normal ping, which lets queued rollback finish, discard
-a connection if SQLx still reports an open transaction. Leave in-memory pools
+a connection only if SQLx still reports an open transaction and SQLite reports
+a file for the main database. URL spelling alone can miss a memory URI.
+Keep the connection if file backing cannot be confirmed. Leave memory pools
 alone because closing the last connection drops the database (ADR 0087).
 
 The failed operation returns its database error. Once space is available, a

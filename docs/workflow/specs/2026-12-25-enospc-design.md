@@ -42,6 +42,7 @@ original error and leave the decision to retry with the caller.
   and retry so an unrelated connection cannot hide the stale one.
 - In ordinary CI, exercise SQLite auto-rollback without a special mount.
   Confirm the next immediate transaction succeeds on the same disk pool.
+  Preserve committed data in memory databases, including alternate URI forms.
 - Run both exact cases. Reject a missing case, propagate failures through the
   scheduled notification dependency, and verify teardown on success and failure.
 
