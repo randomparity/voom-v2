@@ -222,16 +222,12 @@ fn changing(change: &str) -> FfmpegError {
 }
 
 /// Refuses a video whose pictures are turned or mirrored in another way partway. The filters turn
-/// all of them like the first one, and `FFmpeg` does not report it. Only H.264 and HEVC state this for
-/// their pictures, and a new value starts at a key frame.
+/// all of them like the first one, and `FFmpeg` does not report it. A new value starts at a key
+/// frame.
 pub(super) async fn check_rotation(
     config: &FfmpegConfig,
     source: &Path,
-    codec: &str,
 ) -> Result<(), FfmpegError> {
-    if !matches!(codec, "h264" | "hevc") {
-        return Ok(());
-    }
     let mut command = Command::new(&config.ffprobe_path);
     command
         .args(["-v", "error", "-select_streams", "V:0"])

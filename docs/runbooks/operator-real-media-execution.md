@@ -685,7 +685,8 @@ transcode video to hevc {
   lower score. It may start without a stated colour standard and state one later, except the wide
   colours of most HDR video. The new file then states none either. The original stays. The failure
   can come only after the whole video was encoded. An H.264 file whose rotation is stated in its video
-  stream can also fail when the rotation stays the same. FFmpeg 6.1 does not report a change of
+  stream can also fail when the rotation stays the same. FFmpeg does not
+  report a change of only the primaries or the transfer function. Version 6.1 reports no change of
   colours or range.
 - While a job runs, its samples and encodes are in a folder `voom-quality-…` in the staging folder.
   Plan space there for one more copy of each file being converted. If a worker or the node agent is

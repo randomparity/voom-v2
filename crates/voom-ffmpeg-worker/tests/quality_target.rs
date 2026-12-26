@@ -467,6 +467,43 @@ async fn a_video_whose_picture_changes_is_refused() {
     }
 }
 
+/// JPEG states a rotation in the Exif data of each picture.
+#[tokio::test]
+async fn a_jpeg_video_whose_rotation_changes_is_refused() {
+    const TURNED: &[u8] = b"\xff\xd8\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\
+        \0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0";
+    let metrics = [QualityMetric::Vmaf, QualityMetric::Xpsnr];
+    let Some(bench) = metrics.into_iter().find_map(bench) else {
+        return;
+    };
+    let source = bench.source(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=25:duration=2",
+        "-c:v",
+        "mjpeg",
+        "-f",
+        "mjpeg",
+    ]);
+    let upright = std::fs::read(&source).unwrap();
+    let mut joined = upright.clone();
+    for (index, byte) in upright.iter().enumerate() {
+        if upright[index..].starts_with(b"\xff\xd8") {
+            joined.extend(TURNED);
+        } else if index == 0 || !upright[index - 1..].starts_with(b"\xff\xd8") {
+            joined.push(*byte);
+        }
+    }
+    let file = bench.folder.path().join("joined.mjpeg");
+    std::fs::write(&file, joined).unwrap();
+    let source = bench.source(&["-r", "25", "-i", file.to_str().unwrap(), "-c", "copy"]);
+    assert_eq!(bench.frames(&source), 100);
+    let wanted = target(bench.metric, 30, OnConflict::KeepOriginal);
+    let refused = bench.try_run(&source, wanted, None).await.unwrap_err();
+    assert!(refused.to_string().contains("rotation"), "{refused}");
+}
+
 #[tokio::test]
 async fn target_and_limit_that_exclude_each_other_follow_the_conflict_rule() {
     let Some(bench) = bench(QualityMetric::Vmaf) else {

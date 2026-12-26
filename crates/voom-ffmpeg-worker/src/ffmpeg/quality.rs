@@ -294,7 +294,7 @@ impl<'a> Job<'a> {
             };
             let (frames, ()) = tokio::try_join!(
                 self.scoring.run(&config, &path, &self.source_path, &[]),
-                score::check_rotation(&config, &self.source_path, self.input.codec),
+                score::check_rotation(&config, &self.source_path),
             )?;
             let measured = score::summary(&frames, self.duration_ms);
             verdict = self
