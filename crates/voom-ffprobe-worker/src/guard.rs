@@ -6,6 +6,7 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use time::OffsetDateTime;
 use voom_core::{FileKeyFacts, HashSource, format_iso8601};
@@ -14,6 +15,7 @@ use voom_worker_protocol::{
 };
 
 use crate::ffprobe::{FfprobeConfig, FfprobeError};
+use crate::handler::count_while;
 use crate::observe::{modified_at, open_regular_file};
 use crate::video_facts::probe_snapshot;
 
@@ -94,6 +96,7 @@ pub(crate) async fn probe_reused(
     request: &ProbeFileRequest,
     guard: &ProbeGuard,
     config: &FfprobeConfig,
+    progress: &AtomicU64,
 ) -> Result<Option<ProbeFileResult>, FfprobeError> {
     let path = Path::new(&request.path);
     let (file, metadata) = open_regular_file(path).await?;
@@ -107,7 +110,7 @@ pub(crate) async fn probe_reused(
     drop(file);
 
     let probed_at = format_iso8601(OffsetDateTime::now_utc());
-    let snapshot = probe_snapshot(path, config, &probed_at).await?;
+    let snapshot = count_while(progress, probe_snapshot(path, config, &probed_at)).await?;
 
     // Re-open by path so a file renamed over it during ffprobe fails the
     // file-key comparison instead of passing on the old descriptor.

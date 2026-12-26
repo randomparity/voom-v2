@@ -484,13 +484,13 @@ fn ass_sidecars_keep_longest_stem_grouping_and_orphan_skips() {
 fn the_progress_goes_up_with_every_entry() {
     let dir = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
-    for name in ["a.mkv", "b.txt", "sub/c.mkv"] {
+    for name in ["a.mkv", "a.srt", "sub/c.mkv"] {
         fs::write(dir.path().join(name), b"x").unwrap();
     }
     let progress = AtomicU64::new(0);
 
     scan_root(dir.path(), &[], &progress).unwrap();
 
-    // Once when an entry is listed, and once when it is done.
-    assert_eq!(progress.into_inner(), 8);
+    // Once when an entry is listed, once when it is done, and once when the sidecar is matched.
+    assert_eq!(progress.into_inner(), 9);
 }

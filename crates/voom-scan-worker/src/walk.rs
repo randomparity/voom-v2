@@ -262,6 +262,7 @@ impl Walker<'_> {
     /// sorted by locator, as the control-plane discovery sorted them.
     fn finish(&mut self) {
         for (relative, sidecar) in std::mem::take(&mut self.pending_sidecars) {
+            self.progress.fetch_add(1, Ordering::Relaxed);
             match best_sidecar_candidate(&self.primary_locators, &relative) {
                 Some(index) => self.outcome.candidates[index].sidecars.push(sidecar),
                 // A sidecar with no primary media to attach to is a leftover.

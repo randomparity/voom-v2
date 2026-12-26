@@ -156,6 +156,7 @@ whose deadline has passed is not renewed. When the agent is gone, the heartbeats
 goes stale as before.
 
 The agent ends a scan whose worker is silent, so a session is renewed only while the work goes on.
-For that, `voom-scan-worker` now reports while it comes to more entries, and `voom-hash-worker` only
-while it reads more bytes. Neither reports while a read of the storage hangs. `voom scan` waits until
+For that, `voom-scan-worker` now reports while it comes to more entries, `voom-hash-worker` only
+while it reads more bytes, and `voom-ffprobe-worker` only while it reads more bytes or runs ffprobe,
+which has a time limit. None reports while its own read of the storage hangs. `voom scan` waits until
 the deadline of its session is over.

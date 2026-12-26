@@ -113,7 +113,7 @@ async fn probe(
     config: &FfprobeConfig,
 ) -> Result<Option<ProbeFileResult>, FfprobeError> {
     let guard = request.guard.unwrap();
-    Box::pin(probe_reused(request, &guard, config)).await
+    Box::pin(probe_reused(request, &guard, config, &AtomicU64::new(0))).await
 }
 
 /// Contract 5: a guard failure names its stage and nothing else.
