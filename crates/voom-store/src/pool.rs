@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{ConnectOptions, SqlitePool};
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 use voom_core::VoomError;
 
 /// How long one statement waits for `SQLite`'s write lock before giving up.
@@ -83,17 +83,38 @@ async fn connect_inner(url: &str, create: bool) -> Result<SqlitePool, VoomError>
 
     options = options.disable_statement_logging();
 
-    SqlitePoolOptions::new()
+    let mut pool = SqlitePoolOptions::new()
         .max_connections(pool_size)
         .min_connections(u32::from(is_memory))
-        .acquire_timeout(POOL_ACQUIRE_BUDGET)
-        .connect_with(options)
-        .await
-        .map_err(|e| {
-            VoomError::database(format!(
-                "pool open failed for {url:?} (create={create}): {e}"
-            ))
-        })
+        .acquire_timeout(POOL_ACQUIRE_BUDGET);
+    if !is_memory {
+        pool = pool.before_acquire(|conn, _| {
+            Box::pin(async move {
+                // After the pool ping drains queued rollbacks, SQLITE_FULL can
+                // still leave SQLx counting a transaction SQLite ended (ADR 0186).
+                if !conn.is_in_transaction() {
+                    return Ok(true);
+                }
+                // SQLite also accepts memory URIs outside our URL conventions.
+                // Closing their last connection would erase committed data.
+                let main = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+                    .fetch_one(conn)
+                    .await;
+                match main {
+                    Ok((0, name, file)) if name == "main" => Ok(file.is_empty()),
+                    _ => {
+                        tracing::warn!("cannot confirm disk backing; keeping SQLite connection");
+                        Ok(true)
+                    }
+                }
+            })
+        });
+    }
+    pool.connect_with(options).await.map_err(|e| {
+        VoomError::database(format!(
+            "pool open failed for {url:?} (create={create}): {e}"
+        ))
+    })
 }
 
 /// Opaque handle to the `SQLite` pool. It is the argument type of the named
@@ -187,7 +208,7 @@ impl From<SqlitePool> for StorePool {
 /// Extract the filesystem path from a `sqlite:` URL and create any missing
 /// parent directories. Accepts `sqlite:///abs/path`, `sqlite://relative/path`,
 /// `sqlite:/abs/path`, and bare `path` forms.
-/// Recognize `SQLite` memory-DB URLs exactly as sqlx does — never via substring
+/// Recognize the memory URLs for our single-connection settings, never via substring
 /// match. A legitimate on-disk path like `/tmp/foo:memory:bar.db` is NOT a
 /// memory URL, and the read-side `connect()` must keep its no-create
 /// invariant for such paths.
