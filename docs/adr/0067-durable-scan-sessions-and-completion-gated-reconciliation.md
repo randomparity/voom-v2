@@ -151,7 +151,11 @@ prior epoch from the retained row's incremented epoch.
 A batch is sent only after many files, so a scan of large files or of slow storage went stale while
 it worked. Now each heartbeat of a scan ticket's lease also renews its running session. The new
 deadline is one inactivity timeout from then, and not earlier than the end of the lease or the
-deadline before. A session whose deadline has passed is not renewed. The agent ends a scan whose
-workers are silent, so a session is renewed only while the work goes on. When the agent is gone, the
-heartbeats stop and the session goes stale as before. `voom-scan-worker` reports by a timer while it
-lists the files, as the other workers of a scan do.
+deadline before. The start of a session and a batch do not set an earlier deadline either. A session
+whose deadline has passed is not renewed. When the agent is gone, the heartbeats stop and the session
+goes stale as before.
+
+The agent ends a scan whose worker is silent, so a session is renewed only while the work goes on.
+For that, `voom-scan-worker` now reports while it comes to more entries, and `voom-hash-worker` only
+while it reads more bytes. Neither reports while a read of the storage hangs. `voom scan` waits until
+the deadline of its session is over.

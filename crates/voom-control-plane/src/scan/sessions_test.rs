@@ -2249,6 +2249,33 @@ async fn a_renewed_scan_lasts_as_long_as_its_lease() {
 }
 
 #[tokio::test]
+async fn neither_the_start_nor_a_batch_ends_a_scan_before_its_lease() {
+    let fixture = fixture().await;
+    let ttl = Duration::hours(1);
+    let (id, lease) = leased_scan(&fixture, 600, ttl).await;
+    let deadline = async || {
+        let session = fixture.cp.scan_session(id).await.unwrap();
+        session.progress_deadline_at
+    };
+    assert_eq!(deadline().await, T0 + ttl);
+
+    fixture.clock.advance(Duration::minutes(30));
+    let now = fixture.cp.clock().now();
+    fixture
+        .cp
+        .heartbeat_lease(lease.id, ttl, now)
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .accept_scan_observation_batch(batch_input(&fixture, id, 0, "after-heartbeat", 'a'))
+        .await
+        .unwrap();
+
+    assert_eq!(deadline().await, now + ttl);
+}
+
+#[tokio::test]
 async fn a_renewed_lease_neither_shortens_nor_revives_a_scan() {
     let fixture = fixture().await;
     let ttl = Duration::seconds(60);

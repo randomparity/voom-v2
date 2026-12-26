@@ -1,7 +1,7 @@
 //! `scan_library` worker operation handler (ADR 0077).
 //!
 //! Decodes [`ScanLibraryRequest`] strictly, runs the metadata-only root walk
-//! while it reports by a timer, and emits candidate groups as progress frames —
+//! while it reports its progress, and emits candidate groups as progress frames —
 //! each under both protocol bounds — followed by a terminal result frame carrying
 //! [`ScanLibraryResult`]. A malformed request payload or a root-level walk
 //! failure is a terminal `Error` frame on HTTP 200 so retries replay it; a
@@ -10,6 +10,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -97,21 +98,24 @@ fn handle_operation(req: OperationRequest) -> OperationFuture {
             }
         };
 
+        let progress = Arc::new(AtomicU64::new(0));
         Ok(stream_operation(
             lease_id,
             accepted_at,
             req.progress_idle_deadline_ms,
-            async move { run_scan(&payload).await },
+            Arc::clone(&progress),
+            async move { run_scan(&payload, progress).await },
         ))
     })
 }
 
-/// Reports without candidates until the walk is done: a large or slow root takes longer than the
-/// agent waits for a silent worker.
+/// Reports without candidates while the walk goes on: a large or slow root takes longer than the
+/// agent waits for a silent worker. A walk that hangs is silent, so the agent ends it.
 fn stream_operation<F>(
     lease_id: voom_core::LeaseId,
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
+    progress: Arc<AtomicU64>,
     walk: F,
 ) -> OperationDispatch
 where
@@ -127,11 +131,17 @@ where
         ticker.tick().await;
         let mut walk = Box::pin(walk);
         let mut seq = 0;
+        let mut reported = 0;
         let walked = loop {
             tokio::select! {
                 biased;
                 walked = &mut walk => break walked,
                 _ = ticker.tick() => {
+                    let reached = progress.load(Ordering::Relaxed);
+                    if reached == reported {
+                        continue;
+                    }
+                    reported = reached;
                     let payload = serde_json::json!({"candidates": []});
                     if writer.write_frame(&progress_frame(lease_id, seq, payload)).is_err() {
                         return;
@@ -153,14 +163,18 @@ where
 }
 
 /// Walk the requested root on the blocking pool (the walk is sync `std::fs`).
-async fn run_scan(request: &ScanLibraryRequest) -> Result<WalkOutcome, ScanWorkerError> {
+async fn run_scan(
+    request: &ScanLibraryRequest,
+    progress: Arc<AtomicU64>,
+) -> Result<WalkOutcome, ScanWorkerError> {
     let root = PathBuf::from(&request.provider_locator);
     let extension_allowlist = request.extension_allowlist.clone();
-    let walked = tokio::task::spawn_blocking(move || scan_root(&root, &extension_allowlist))
-        .await
-        .map_err(|err| ScanWorkerError::RootUnavailable {
-            message: format!("scan worker task failed: {err}"),
-        })?;
+    let walked =
+        tokio::task::spawn_blocking(move || scan_root(&root, &extension_allowlist, &progress))
+            .await
+            .map_err(|err| ScanWorkerError::RootUnavailable {
+                message: format!("scan worker task failed: {err}"),
+            })?;
     walked.map_err(
         |failure: RootUnavailable| ScanWorkerError::RootUnavailable {
             message: failure.to_string(),

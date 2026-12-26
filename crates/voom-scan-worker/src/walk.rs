@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use time::OffsetDateTime;
@@ -67,6 +68,7 @@ pub struct RootUnavailable {
 
 /// Walk `root` metadata-only, classifying primaries against
 /// `extension_allowlist` (empty allowlist = the built-in default set).
+/// `progress` goes up with every entry, so that the caller sees a walk that hangs.
 ///
 /// # Errors
 ///
@@ -75,6 +77,7 @@ pub struct RootUnavailable {
 pub fn scan_root(
     root: &Path,
     extension_allowlist: &[String],
+    progress: &AtomicU64,
 ) -> Result<WalkOutcome, RootUnavailable> {
     // Reject a symlinked root before canonicalization: canonicalize would
     // silently resolve the link and re-point the entire scan.
@@ -102,6 +105,7 @@ pub fn scan_root(
     let mut walker = Walker {
         canonical_root,
         extension_allowlist,
+        progress,
         outcome: WalkOutcome::default(),
         primary_locators: Vec::new(),
         pending_sidecars: Vec::new(),
@@ -119,6 +123,7 @@ fn root_unavailable(message: String) -> RootUnavailable {
 struct Walker<'a> {
     canonical_root: PathBuf,
     extension_allowlist: &'a [String],
+    progress: &'a AtomicU64,
     outcome: WalkOutcome,
     /// Locator of every accepted primary, parallel to
     /// `outcome.candidates`; drives longest-stem sidecar matching.
@@ -147,6 +152,7 @@ impl Walker<'_> {
         };
         let mut entries = Vec::new();
         for entry in read {
+            self.progress.fetch_add(1, Ordering::Relaxed);
             match entry {
                 Ok(entry) => entries.push(entry),
                 Err(_) => self.skip(),
@@ -155,6 +161,7 @@ impl Walker<'_> {
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in &entries {
             self.walk_entry(entry, relative_dir, depth);
+            self.progress.fetch_add(1, Ordering::Relaxed);
         }
     }
 

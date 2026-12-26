@@ -615,7 +615,9 @@ impl ControlPlane {
             request_hash: input.request_hash,
             observations: input.observations,
             accepted_at: now,
-            next_progress_deadline_at: progress_deadline(now, session.idle_timeout_seconds)?,
+            // A heartbeat may already have set a later one.
+            next_progress_deadline_at: progress_deadline(now, session.idle_timeout_seconds)?
+                .max(session.progress_deadline_at),
         };
         // A replayable error commits its outer replay reservation. Isolate the
         // batch so that error cannot commit partial observations or identity.

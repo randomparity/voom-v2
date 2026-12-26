@@ -99,6 +99,15 @@ async fn frames_in_time(
     request: OperationRequest,
 ) -> Vec<ProgressFrame> {
     let idle = Duration::from_millis(request.progress_idle_deadline_ms.into());
+    frames_of(handler, request, idle).await
+}
+
+/// The frames of one dispatch over HTTP, none of them later than `idle` after the one before.
+async fn frames_of(
+    handler: OperationHandler,
+    request: OperationRequest,
+    idle: Duration,
+) -> Vec<ProgressFrame> {
     let credentials = WorkerCredentials {
         worker_id: voom_core::WorkerId(7),
         worker_epoch: 3,
@@ -130,26 +139,49 @@ async fn frames_in_time(
     frames
 }
 
+/// A walk of `root` that takes 2.2 seconds. It comes to an entry every 100 ms, but only in the first
+/// `moving` milliseconds.
+fn slow_walk(root: std::path::PathBuf, moving: u64) -> OperationHandler {
+    Arc::new(move |request| {
+        let root = root.clone();
+        Box::pin(async move {
+            let progress = Arc::new(AtomicU64::new(0));
+            Ok(stream_operation(
+                request.lease_id,
+                OffsetDateTime::now_utc(),
+                request.progress_idle_deadline_ms,
+                Arc::clone(&progress),
+                async move {
+                    for elapsed in (0..2_200).step_by(100) {
+                        if elapsed < moving {
+                            progress.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(scan_root(&root, &[], &progress).unwrap())
+                },
+            ))
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_walk_that_hangs_does_not_report() {
+    let dir = TempDir::new().unwrap();
+    let handler = slow_walk(dir.path().to_owned(), 1);
+
+    let request = operation_request(OperationKind::ScanLibrary, serde_json::json!({}));
+    let frames = frames_of(handler, request, Duration::from_secs(5)).await;
+
+    // One report for the entry before the walk hung, and the result.
+    assert_eq!(frames.len(), 2, "{frames:?}");
+}
+
 #[tokio::test]
 async fn a_long_walk_reports_until_it_is_done() {
     let dir = TempDir::new().unwrap();
     seed_media(dir.path());
-    let root = dir.path().to_owned();
-    let handler: OperationHandler = Arc::new(move |request| {
-        let root = root.clone();
-        Box::pin(async move {
-            let now = OffsetDateTime::now_utc();
-            Ok(stream_operation(
-                request.lease_id,
-                now,
-                request.progress_idle_deadline_ms,
-                async move {
-                    tokio::time::sleep(Duration::from_millis(2_200)).await;
-                    Ok(scan_root(&root, &[]).unwrap())
-                },
-            ))
-        })
-    });
+    let handler = slow_walk(dir.path().to_owned(), 2_200);
 
     let request = operation_request(OperationKind::ScanLibrary, serde_json::json!({}));
     let frames = frames_in_time(handler, request).await;
@@ -205,7 +237,7 @@ fn frames_carry_decodable_candidates_then_the_result_counts() {
     };
     seed_media(dir.path());
 
-    let walked = scan_root(dir.path(), &[]);
+    let walked = scan_root(dir.path(), &[], &AtomicU64::new(0));
     assert!(walked.is_ok(), "walk failed: {:?}", walked.as_ref().err());
     let Some(outcome) = walked.ok() else {
         return;
@@ -271,7 +303,7 @@ fn empty_enumeration_terminates_with_only_a_zero_result_frame() {
         return;
     };
 
-    let walked = scan_root(dir.path(), &[]);
+    let walked = scan_root(dir.path(), &[], &AtomicU64::new(0));
     assert!(walked.is_ok(), "walk failed: {:?}", walked.as_ref().err());
     let Some(outcome) = walked.ok() else {
         return;

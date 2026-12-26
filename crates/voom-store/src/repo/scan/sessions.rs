@@ -322,6 +322,9 @@ impl SqliteScanSessionRepo {
             )));
         }
         validate_incarnation_owner_in_tx(tx, incarnation_id, session.owner_node_id).await?;
+        // The first heartbeat comes before the lease ends, but not always before a short timeout.
+        let lease_end = held_lease_end_in_tx(tx, id).await?;
+        let deadline = lease_end.map_or(deadline, |end| end.max(deadline));
         let high_watermark = sqlx::query(
             "SELECT MAX(id) AS id FROM file_locations WHERE storage_root_id = ? \
              AND address_state = 'rooted' AND retired_at IS NULL",
@@ -370,8 +373,8 @@ impl SqliteScanSessionRepo {
     ) -> Result<(), VoomError> {
         let id = sqlx::query_scalar::<_, i64>(
             "SELECT session.id FROM tickets AS ticket \
-             JOIN scan_sessions AS session ON CAST(session.id AS TEXT) = \
-               json_extract(ticket.payload, '$.rendered_payload.scan_session_id') \
+             JOIN scan_sessions AS session ON session.id = CAST( \
+               json_extract(ticket.payload, '$.rendered_payload.scan_session_id') AS INTEGER) \
              WHERE ticket.id = ? AND ticket.kind = 'synthetic.workflow.operation.scan_library' \
              AND json_extract(ticket.payload, '$.workflow_id') = 'scan-run' \
              AND session.status = 'running'",
@@ -2202,6 +2205,28 @@ async fn insert_observations_in_tx(
         }
     }
     Ok(())
+}
+
+/// When the lease of the scan ticket ends that this session belongs to.
+async fn held_lease_end_in_tx(
+    tx: &mut StoreTx<'_>,
+    id: ScanSessionId,
+) -> Result<Option<OffsetDateTime>, VoomError> {
+    let row = sqlx::query(
+        "SELECT lease.expires_at AS expires_at FROM leases AS lease \
+         JOIN tickets AS ticket ON ticket.id = lease.ticket_id \
+         WHERE lease.state = 'held' \
+         AND ticket.kind = 'synthetic.workflow.operation.scan_library' \
+         AND json_extract(ticket.payload, '$.workflow_id') = 'scan-run' \
+         AND CAST(json_extract(ticket.payload, '$.rendered_payload.scan_session_id') AS INTEGER) = ?",
+    )
+    .bind(i64_from_u64(id.0, "scan_sessions.id")?)
+    .fetch_optional(tx.raw_conn())
+    .await
+    .map_err(|error| VoomError::database_context("lease of scan session", error))?;
+    row.as_ref()
+        .map(|row| timestamp_column(row, "expires_at"))
+        .transpose()
 }
 
 async fn update_batch_progress_in_tx(
