@@ -47,3 +47,19 @@ not tell a slow copy from a frozen tool.
 - **Stop sending progress messages when nothing happens.** judgment: the control plane would then see
   a silent worker and not the cause.
 - **A shorter limit for a whole run.** judgment: no fixed time fits both a sample and a long film.
+
+## Later decision (2026-12-26, #1314)
+
+The limit of two hours stopped tools that worked on long films. It now grows with the work, on every
+system:
+
+- FFmpeg and ffprobe get two hours for every started five minutes of media, and at most a week. That
+  is 24 times the length, so a film with 24 pictures per second can be encoded at one picture per
+  second. Media without a known length keep two hours. Media that state a shorter length than they
+  have get only the time for that length, for example transport streams that were joined.
+- mkvmerge gets two hours for every started 8 GB of its source, which is about 1.1 MB per second for
+  reading and the same for writing.
+
+Where this decision says that a freeze lasts until the two-hour limit, it now lasts until that longer
+limit: two days for a film of two hours. The same holds for the two hours of the check of a finished
+file (ADR 0183). The limit is not a setting.

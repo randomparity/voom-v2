@@ -190,6 +190,7 @@ pub async fn handle_remux(
         .await
         .map_err(MkvtoolnixWorkerError::from)?;
     verify_expected_facts("input_pre", &input_pre, &request.input.expected)?;
+    let config = &config.for_size(input_pre.size_bytes);
     reject_incomplete_input(&input_path).await?;
     let input_mapping = identify_tracks(config, &input_path)
         .await

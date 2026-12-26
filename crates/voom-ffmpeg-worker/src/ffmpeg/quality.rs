@@ -288,13 +288,9 @@ impl<'a> Job<'a> {
             self.config
                 .progress
                 .set("checking the whole file".to_owned());
-            let config = FfmpegConfig {
-                process_timeout: score::time_limit(self.config, self.duration_ms),
-                ..self.config.clone()
-            };
             let (frames, ()) = tokio::try_join!(
-                self.scoring.run(&config, &path, &self.source_path, &[]),
-                score::check_rotation(&config, &self.source_path),
+                self.scoring.run(self.config, &path, &self.source_path, &[]),
+                score::check_rotation(self.config, &self.source_path),
             )?;
             let measured = score::summary(&frames, self.duration_ms);
             verdict = self
