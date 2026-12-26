@@ -1949,6 +1949,27 @@ async fn ordinary_promotion_layout_refuses_a_missing_scanned_original_with_a_liv
 }
 
 #[tokio::test]
+async fn an_original_that_a_scan_found_gone_keeps_its_path_in_the_layout() {
+    let (cp, _db, tmp) = placement_fixture().await;
+    let path = tmp.path().join(".committed/transcode/original.mkv");
+    let original = recordless_result(&cp, &path).await;
+    let before = cp.asset_source_path(original.asset_id).await.unwrap();
+    assert_eq!(before.as_ref(), Some(&path));
+    tokio::fs::remove_file(&path).await.unwrap();
+    let retired = sqlx::query("UPDATE file_locations SET retired_at = observed_at WHERE id = ?")
+        .bind(i64::try_from(original.location_id.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_eq!(retired.rows_affected(), 1);
+
+    assert_eq!(
+        cp.asset_source_path(original.asset_id).await.unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn mixed_operation_promotion_preserves_first_pass_destinations_and_candidate_agreement() {
     use voom_store::repo::media::artifacts::CommitPlacementIntent;
     for historical in [false, true] {

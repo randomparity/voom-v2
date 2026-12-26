@@ -75,7 +75,8 @@ new one put there:
 - The new bytes become a new file asset, because nothing shows that they come from the old ones
   (`docs/specs/voom-control-plane-design.md`, "Ingest Identity Invariants"). A policy looks at it as
   at any new file. A lock on the old file does not hold for it.
-- A changed sidecar gets a new file asset in the bundle of its main file. An unchanged sidecar moves
+- A changed sidecar gets a new file asset in the bundle of its main file. The old one stays a member
+  of that bundle without a location. An unchanged sidecar moves
   to the bundle of the new main file, also when that has another name.
 - The old record stays while an unfinished delivery uses the old file or its content, and while the
   file is being replaced or put back, or such a move is stuck (ADR 0184). The same holds for a

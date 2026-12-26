@@ -192,6 +192,23 @@ pub(crate) async fn resolve_rooted_existing_path(
         .await
 }
 
+/// The path of a workflow input, for the layout of its output. Only a file that a scan
+/// found gone may be missing: it must not stop the work on the other files.
+pub(crate) async fn resolve_workflow_source_path(
+    cp: &ControlPlane,
+    location: &FileLocation,
+) -> Result<PathBuf, VoomError> {
+    let label = "workflow source";
+    match resolve_rooted_existing_path(cp, label, location).await {
+        Err(_) if location.retired_at.is_some() => {
+            let (root, locator) = location.rooted_address()?;
+            let root = require_local_root_path(cp, label, root).await?;
+            Ok(root.join(locator.as_str()))
+        }
+        found => found,
+    }
+}
+
 pub(crate) async fn resolve_root_relative_existing_path(
     cp: &ControlPlane,
     operation_label: &'static str,

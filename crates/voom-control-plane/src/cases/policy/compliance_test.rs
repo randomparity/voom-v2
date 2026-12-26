@@ -1371,16 +1371,20 @@ async fn retire_record_of(cp: &crate::ControlPlane, name: &str) {
 
 /// #1311: a run over a set in which one file has changed works on the others, and so does each
 /// resume of it.
-#[tokio::test]
-async fn a_changed_file_fails_alone_in_a_run_and_its_resumes() {
+async fn a_retired_file_fails_alone_in_a_run_and_its_resumes(deleted: bool) {
     let (cp, _tmp) = cp().await;
     let media_dir = tempfile::tempdir().unwrap();
+    let folder = media_dir.path().join("folder");
+    tokio::fs::create_dir(&folder).await.unwrap();
     let files = [
-        (media_dir.path().join("changed.mkv"), &b"old"[..]),
+        (folder.join("changed.mkv"), &b"old"[..]),
         (media_dir.path().join("whole.mkv"), &b"whole"[..]),
     ];
     let run = verify_policy_run(&cp, &files, "continue").await;
     retire_record_of(&cp, "changed.mkv").await;
+    if deleted {
+        tokio::fs::remove_dir_all(&folder).await.unwrap();
+    }
 
     let mut prior = None;
     for attempt in ["execute", "resume", "second resume"] {
@@ -1396,6 +1400,16 @@ async fn a_changed_file_fails_alone_in_a_run_and_its_resumes() {
         assert_eq!(counts, (2, 1, 1), "{attempt}");
         prior = Some(voom_core::JobId(summary.job_id));
     }
+}
+
+#[tokio::test]
+async fn a_changed_file_fails_alone_in_a_run_and_its_resumes() {
+    a_retired_file_fails_alone_in_a_run_and_its_resumes(false).await;
+}
+
+#[tokio::test]
+async fn a_deleted_file_fails_alone_in_a_run_and_its_resumes() {
+    a_retired_file_fails_alone_in_a_run_and_its_resumes(true).await;
 }
 
 /// A changed file has no place whose owner could offer the tools, so the check leaves it out.

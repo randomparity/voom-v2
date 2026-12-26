@@ -1063,7 +1063,8 @@ impl ControlPlane {
     }
 
     /// Ordinary workflow inputs use the first version's current live rooted
-    /// location, including its existing-file and current-root checks.
+    /// location, including its existing-file and current-root checks. A file that a
+    /// scan found gone keeps the path it had.
     pub(super) async fn asset_source_path(
         &self,
         asset_id: FileAssetId,
@@ -1071,7 +1072,7 @@ impl ControlPlane {
         let Some(location) = self.first_rooted_asset_location(asset_id).await? else {
             return Ok(None);
         };
-        crate::operation_source::resolve_rooted_existing_path(self, "workflow source", &location)
+        crate::operation_source::resolve_workflow_source_path(self, &location)
             .await
             .map(Some)
     }
@@ -1104,7 +1105,7 @@ impl ControlPlane {
         {
             return Ok(Some(PromotionSource::Result(current.to_path_buf())));
         }
-        crate::operation_source::resolve_rooted_existing_path(self, "workflow source", &location)
+        crate::operation_source::resolve_workflow_source_path(self, &location)
             .await
             .map(|path| Some(PromotionSource::Original(path)))
     }
