@@ -23,7 +23,7 @@ enum Reading {
     /// Lists the stored packets.
     #[default]
     Packets,
-    /// Decodes each video and audio stream.
+    /// Decodes each video and audio stream, and lists the stored subtitles.
     Decode,
 }
 
@@ -132,14 +132,20 @@ async fn read_to_end(
         .args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"])
         .args(["-copyts", "-i"])
         .arg(path)
-        .args(["-map", "0:V?", "-map", "0:a?"]);
+        .args(["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"]);
     match reading {
-        Reading::Packets => command.args(["-map", "0:s?", "-c", "copy"]),
+        Reading::Packets => command.args(["-c", "copy"]),
         Reading::Decode => command.args([
             "-c:v",
             "wrapped_avframe",
             "-c:a",
             "pcm_s16le",
+            "-c:s",
+            "copy",
+            // Otherwise FFmpeg holds decoded pictures in memory for ten seconds while it waits for
+            // the next subtitle.
+            "-max_interleave_delta",
+            "1",
             "-fps_mode",
             "passthrough",
             // FFmpeg counts in ticks of the frame rate it guessed from the start of the file. When

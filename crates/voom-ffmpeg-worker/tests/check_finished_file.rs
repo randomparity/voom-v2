@@ -13,7 +13,8 @@ use voom_ffmpeg_worker::{
     DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, observe_file_facts, preflight_from_process_env,
 };
 use voom_worker_protocol::{
-    CheckFinishedFileRequest, CheckFinishedFileResult, StreamKind, VerifyArtifactExpectedFacts,
+    CheckFinishedFileRequest, CheckFinishedFileResult, FileContent, StreamKind,
+    VerifyArtifactExpectedFacts,
 };
 
 fn ffmpeg_config() -> FfmpegConfig {
@@ -247,6 +248,38 @@ async fn unusual_originals_pass_when_converted_completely() {
         let result = files.check().await.unwrap();
 
         assert_eq!(result.problems, Vec::<String>::new(), "{name}: {result:?}");
+    }
+}
+
+/// The control plane compares the number of tracks, so both files must be listed alike (#1298).
+#[tokio::test]
+async fn the_subtitles_of_both_files_are_listed() {
+    let files = Files::new();
+    files.long();
+    let texts = ["-i", "long.mp4", "-i", "text.srt", "-i", "text.srt"];
+    let maps = ["-map", "0", "-map", "1", "-map", "2", "-c", "copy"];
+    files.ffmpeg(&[&texts[..], &maps].concat(), "original.mkv");
+    let subtitles = |content: Option<FileContent>| {
+        let streams = content.unwrap().streams.into_iter();
+        let subtitles = streams.filter(|stream| stream.kind == StreamKind::Subtitle);
+        subtitles.map(|stream| stream.frames).collect::<Vec<_>>()
+    };
+    for (kept, expected) in [
+        (&["-map", "0"][..], vec![1, 1]),
+        (&["-map", "0", "-map", "-0:s:1"], vec![1]),
+        (&["-map", "0", "-map", "-0:s"], vec![]),
+    ] {
+        let codecs = ["-c:v", "libx265", "-c:a", "flac", "-c:s", "copy"];
+        files.ffmpeg(
+            &[&["-i", "original.mkv"], kept, &codecs].concat(),
+            "finished.mkv",
+        );
+
+        let result = files.check().await.unwrap();
+
+        assert_eq!(result.problems, Vec::<String>::new());
+        assert_eq!(subtitles(result.original), [1, 1]);
+        assert_eq!(subtitles(result.finished), expected);
     }
 }
 

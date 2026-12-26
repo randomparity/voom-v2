@@ -1143,6 +1143,8 @@ still worked on. The exit code is 2 when a file was not replaced; the other file
 
 `voom original undo "<path>"` or `voom original undo --job <job_id>` puts the original back and moves the
 converted file to `.voom-held`. Later runs leave that original alone unless they get `--retest`.
+To replace it after all, convert it again in a run with `--retest`. Until then `replace` refuses it
+and says so.
 A converted file that is still in the output folder stays there: delete it if you do not want it, since
 a scan that covers that folder takes it in as a new file.
 
