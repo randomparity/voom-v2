@@ -140,15 +140,6 @@ impl ControlPlane {
             ))),
         }
     }
-
-    /// The error of a failed ticket that an earlier attempt of the run recorded.
-    pub(in crate::workflow) async fn earlier_ticket_error(
-        &self,
-        ticket_id: TicketId,
-    ) -> Result<VoomError, VoomError> {
-        let recorded = self.recorded_ticket_failure(ticket_id).await?;
-        Ok(recorded_failure_error(&format!("workflow ticket {ticket_id} failed"), recorded).1)
-    }
 }
 
 /// The class and error for a failed ticket this run did not see fail. The reason comes

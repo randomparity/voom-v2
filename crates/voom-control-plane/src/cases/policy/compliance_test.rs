@@ -1516,6 +1516,88 @@ async fn the_tool_check_leaves_out_a_changed_file() {
     assert!(reason.contains("is gone or has changed"), "{reason}");
 }
 
+/// #1313: a file whose step failed is tried again, and a finished one is not.
+#[tokio::test]
+async fn a_resume_tries_a_failed_file_again() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let path = media_dir.path().join("changed.mkv");
+    let files = [
+        (path.clone(), &b"whole"[..]),
+        (media_dir.path().join("other.mkv"), &b"other"[..]),
+    ];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    tokio::fs::write(&path, b"wrong").await.unwrap();
+    let first = run_or_resume(&cp, run, None).await.unwrap_err();
+    let progress = &first.partial.as_ref().unwrap().summary.progress;
+    assert_eq!((progress.completed, progress.failed), (1, 1));
+    let prior = voom_core::JobId(first.partial.unwrap().summary.job_id);
+    tokio::fs::write(&path, b"whole").await.unwrap();
+
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap();
+
+    let progress = &resumed.summary.progress;
+    assert_eq!((progress.completed, progress.failed), (2, 0));
+    let outcomes: Vec<_> = resumed.file_phases.iter().map(|row| row.outcome).collect();
+    assert_eq!(outcomes, ["verified", "verified"]);
+    assert_eq!(
+        count(&cp, EventKind::ArtifactVerificationSucceeded).await,
+        2,
+        "a finished file is not verified again"
+    );
+}
+
+/// The verification of the phase succeeded, but its other step failed.
+async fn a_verified_file_with_a_failed_step_is_tried_again(on_error: &str) {
+    ensure_policy_verify_worker();
+    let (cp, _tmp) = cp().await;
+    sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
+        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let media_dir = tempfile::tempdir().unwrap();
+    scan_japanese_and_english_files(&cp, media_dir.path()).await;
+    let policy = cp
+        .create_policy_document(
+            "both",
+            &format!(
+                "policy \"both\" {{ phase both {{ verify artifact \
+                 keep audio where language in [\"eng\"] {on_error} }} }}"
+            ),
+        )
+        .await
+        .unwrap();
+    let input = cp
+        .create_policy_input_set_from_whole_scan(WholeScanInput {
+            slug: "both".to_owned(),
+        })
+        .await
+        .unwrap();
+    let run = (policy.version.id, input.input_set_id);
+    let first = run_or_resume(&cp, run, None).await.unwrap_err();
+    let first = first.partial.unwrap();
+    assert!(count(&cp, EventKind::ArtifactVerificationSucceeded).await > 0);
+
+    let prior = voom_core::JobId(first.summary.job_id);
+    let error = run_or_resume(&cp, run, Some(prior)).await.unwrap_err();
+
+    let reason = error.source.to_string();
+    assert!(reason.contains("no audio track survived"), "{reason}");
+    assert_eq!(error.partial.unwrap().summary.progress.completed, 1);
+}
+
+#[tokio::test]
+async fn a_continued_phase_is_not_finished_by_one_of_its_steps() {
+    a_verified_file_with_a_failed_step_is_tried_again("on_error: continue").await;
+}
+
+/// The first failure ends this run, so the file gets no row.
+#[tokio::test]
+async fn a_stopped_phase_is_not_finished_by_one_of_its_steps() {
+    a_verified_file_with_a_failed_step_is_tried_again("").await;
+}
+
 /// Scan one file whose only audio is Japanese and one whose only audio is
 /// English, returning their versions in that order.
 async fn scan_japanese_and_english_files(
@@ -1551,8 +1633,8 @@ async fn scan_japanese_and_english_files(
 }
 
 /// #1182: a file whose filters keep none of its audio is blocked alone. The
-/// file beside it finishes, and each resume carries both outcomes forward. #1228: every
-/// resume also reports the failure again.
+/// file beside it finishes. Each resume tries the failed step again, reports the failure again
+/// and does not repeat the finished work (#1228, #1313).
 #[tokio::test]
 async fn file_without_kept_audio_is_blocked_alone_across_resume() {
     ensure_policy_verify_worker();
@@ -1646,7 +1728,7 @@ async fn file_without_kept_audio_is_blocked_alone_across_resume() {
             .fetch_one(cp.pool_for_test())
             .await
             .unwrap();
-    assert_eq!(failed_tickets, 1, "resume must not retry the blocked file");
+    assert_eq!(failed_tickets, 3, "each run tries the failed step");
 }
 
 #[tokio::test]

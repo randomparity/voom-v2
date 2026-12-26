@@ -70,6 +70,7 @@ impl ControlPlane {
     pub(super) async fn run_sliding_file_window(
         &self,
         mut inputs: PhaseLoopInputs,
+        left_out: Option<VoomError>,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let started = Instant::now();
         let promotion_source_root = self.promotion_source_root(&inputs.base_draft).await?;
@@ -154,7 +155,11 @@ impl ControlPlane {
             &inputs,
             job_run,
             replacements,
-            [pipeline_error, supervisor_error, continued_error],
+            [
+                pipeline_error,
+                supervisor_error,
+                continued_error.or(left_out),
+            ],
         )
         .await
     }
@@ -167,11 +172,7 @@ impl ControlPlane {
         errors: [Option<VoomError>; 3],
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let (phases, file_phases) = self.persist_sliding_phase_summaries(inputs).await?;
-        let mut failure = first_failure(errors);
-        if failure.is_none() {
-            failure = self.blocked_file_error(&file_phases).await?;
-        }
-        if let Some(source) = failure {
+        if let Some(source) = first_failure(errors) {
             return self
                 .finish_sliding_failure(
                     inputs.job_id,

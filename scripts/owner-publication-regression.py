@@ -45,7 +45,9 @@ def main():
         # A second source, large enough that its encoder can be stopped part way.
         subprocess.run([
             "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=60",
-            "-c:v", "mpeg4", "-q:v", "3", str(run / "input" / "stopped.mp4"),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=5.1:sample_rate=48000", "-t", "60",
+            "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-metadata:s:a:0", "language=eng",
+            str(run / "input" / "stopped.mp4"),
         ], check=True)
     original = (source.stat().st_mtime_ns, hashlib.sha256(source.read_bytes()).hexdigest())
     policy = (repo / "crates/voom-control-plane/tests/fixtures/policies/reference-user.voom").read_text()
@@ -161,11 +163,13 @@ def main():
         assert_no_worker_outputs()
         outputs = [path for path in (run / "output").rglob("*") if path.is_file()]
         assert len(outputs) == 1, "only the good file is delivered"
-        # A resume does not retry the failed file, so it must report the failure again.
-        resumed = command(stack, "resume", arguments + ["--resume-job-id", failed["data"]["summary"]["job_id"]], expect_error=True)
-        assert resumed["error"]["code"] == failed["error"]["code"], resumed["error"]
-        assert "libx265" in resumed["error"]["message"], "the resume must keep the FFmpeg message"
-        assert resumed["data"]["summary"]["job_id"] != failed["data"]["summary"]["job_id"], "a resume opens a new job"
+        # A resume tries the failed file again and does not repeat the good one.
+        resumed = command(stack, "resume", arguments + ["--resume-job-id", failed["data"]["summary"]["job_id"]])
+        assert resumed["summary"]["job_id"] != failed["data"]["summary"]["job_id"], "a resume opens a new job"
+        encodes = [ticket["state"] for ticket in state()["tickets"] if ticket["kind"].endswith("transcode_video")]
+        assert sorted(encodes) == ["failed", "succeeded", "succeeded"], encodes
+        outputs = [path for path in (run / "output").rglob("*") if path.is_file()]
+        assert len(outputs) == 2, "both files are delivered"
         assert_no_worker_outputs()
         assert all(row["state"] == "committed" for row in state()["artifact_commit_records"])
 

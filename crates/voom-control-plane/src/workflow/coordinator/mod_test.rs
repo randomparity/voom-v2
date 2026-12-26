@@ -124,6 +124,7 @@ where
                 history,
                 seeds,
                 terminal_progress,
+                left_out: _,
                 max_in_flight_files: _,
             },
     } = inputs;

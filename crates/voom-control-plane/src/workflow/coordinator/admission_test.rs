@@ -136,16 +136,19 @@ async fn admission_failure_drains_the_already_admitted_pipeline() {
 
     let runtimes = crate::workflow::WorkerRuntimeRegistry::new();
     let result = cp
-        .run_sliding_file_window(PhaseLoopInputs {
-            job_id: job.id,
-            policy: prepared.policy,
-            context: prepared.context,
-            base_draft: prepared.base_draft,
-            files: prepared.files,
-            seed_file_phases: Vec::new(),
-            options,
-            runtimes,
-        })
+        .run_sliding_file_window(
+            PhaseLoopInputs {
+                job_id: job.id,
+                policy: prepared.policy,
+                context: prepared.context,
+                base_draft: prepared.base_draft,
+                files: prepared.files,
+                seed_file_phases: Vec::new(),
+                options,
+                runtimes,
+            },
+            None,
+        )
         .await;
     let error = cp
         .finish_phase_barrier_job(job.id, result)
@@ -229,23 +232,26 @@ async fn pipeline_failure_outranks_supervisory_admission_failure() {
     let logs = crate::log_capture::LogBuffer::default();
     let _capture = logs.capture();
     let error = cp
-        .run_sliding_file_window(PhaseLoopInputs {
-            job_id: job.id,
-            policy: voom_policy::compile_policy(
-                "policy \"error precedence\" {\n  phase inspect {}\n}\n",
-            )
-            .unwrap()
-            .policy,
-            context: voom_plan::PlanningContext::default(),
-            base_draft: file_draft("error-precedence", &snapshots),
-            files,
-            seed_file_phases: Vec::new(),
-            options: ComplianceExecutionOptions {
-                max_in_flight_files: 2,
-                ..ComplianceExecutionOptions::default()
+        .run_sliding_file_window(
+            PhaseLoopInputs {
+                job_id: job.id,
+                policy: voom_policy::compile_policy(
+                    "policy \"error precedence\" {\n  phase inspect {}\n}\n",
+                )
+                .unwrap()
+                .policy,
+                context: voom_plan::PlanningContext::default(),
+                base_draft: file_draft("error-precedence", &snapshots),
+                files,
+                seed_file_phases: Vec::new(),
+                options: ComplianceExecutionOptions {
+                    max_in_flight_files: 2,
+                    ..ComplianceExecutionOptions::default()
+                },
+                runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
             },
-            runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
-        })
+            None,
+        )
         .await
         .unwrap_err();
 
