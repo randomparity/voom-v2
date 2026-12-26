@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "tests favor unwrap over plumbing Result<()> through every assertion"
+    )
+)]
 //! Owner-node library scanning worker (ADR 0077).
 //!
 //! The worker walks one storage root metadata-only, classifies primary media

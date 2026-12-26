@@ -12,6 +12,7 @@ use super::super::Repository;
 use super::super::common::{
     i64_from_u64, iso8601, map_row_err, parse_iso8601, serialize_json, u32_from_i64, u64_from_i64,
 };
+use crate::repo::execution::leases::Lease;
 use crate::repo::media::artifact_commit_intents::consult_scan_reconciliation_artifact_intent_lock_in_tx;
 use crate::repo::media::original_swaps::SqliteOriginalSwapRepo;
 use crate::tx::begin_read_only;
@@ -357,6 +358,49 @@ impl SqliteScanSessionRepo {
             .map(row_to_scan_session)
             .transpose()?
             .ok_or_else(|| VoomError::Conflict(format!("scan session {id} start raced")))
+    }
+
+    /// Keeps the running session of a scan ticket valid while its lease is renewed: the agent still
+    /// works on it (ADR 0067). A session whose time is over stays as it is.
+    pub async fn renew_for_lease_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        lease: &Lease,
+        now: OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "SELECT session.id FROM tickets AS ticket \
+             JOIN scan_sessions AS session ON CAST(session.id AS TEXT) = \
+               json_extract(ticket.payload, '$.rendered_payload.scan_session_id') \
+             WHERE ticket.id = ? AND ticket.kind = 'synthetic.workflow.operation.scan_library' \
+             AND json_extract(ticket.payload, '$.workflow_id') = 'scan-run' \
+             AND session.status = 'running'",
+        )
+        .bind(i64_from_u64(lease.ticket_id.0, "tickets.id")?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("scan session of lease", error))?;
+        let Some(id) = id else { return Ok(()) };
+        let session_id = ScanSessionId(u64_from_i64(id, "scan_sessions.id")?);
+        let Some(session) = self.mutation_session_in_tx(tx, session_id).await? else {
+            return Ok(());
+        };
+        if session.progress_deadline_at <= now {
+            return Ok(());
+        }
+        let idle = time::Duration::seconds(i64::from(session.idle_timeout_seconds));
+        // The next heartbeat comes before the lease ends, but not always before a short timeout.
+        let deadline = now
+            .saturating_add(idle)
+            .max(lease.expires_at)
+            .max(session.progress_deadline_at);
+        sqlx::query("UPDATE scan_sessions SET progress_deadline_at = ? WHERE id = ?")
+            .bind(iso8601(deadline)?)
+            .bind(id)
+            .execute(tx.raw_conn())
+            .await
+            .map_err(|error| VoomError::database_context("renew scan session", error))?;
+        Ok(())
     }
 
     pub async fn accepted_batch_in_tx(

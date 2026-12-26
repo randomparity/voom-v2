@@ -145,3 +145,13 @@ prior epoch from the retained row's incremented epoch.
 - **Continue accepting batches after a sequence gap and reconcile at completion.** Rejected
   because a missing batch would be indistinguishable from a complete empty portion of the tree.
   Contiguous acceptance fails at the first gap.
+
+## Later decision (2026-12-26, #1312)
+
+A batch is sent only after many files, so a scan of large files or of slow storage went stale while
+it worked. Now each heartbeat of a scan ticket's lease also renews its running session. The new
+deadline is one inactivity timeout from then, and not earlier than the end of the lease or the
+deadline before. A session whose deadline has passed is not renewed. The agent ends a scan whose
+workers are silent, so a session is renewed only while the work goes on. When the agent is gone, the
+heartbeats stop and the session goes stale as before. `voom-scan-worker` reports by a timer while it
+lists the files, as the other workers of a scan do.

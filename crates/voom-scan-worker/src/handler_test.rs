@@ -5,7 +5,10 @@ use voom_core::{ErrorCode, FailureClass, LeaseId};
 use voom_worker_protocol::http::OperationBody;
 
 use super::*;
-use voom_worker_protocol::{ScanCandidate, ScanCandidateFile, decode_candidate_progress};
+use voom_worker_protocol::{
+    ClientHandle, HttpClient, HttpServer, NdjsonOutcome, ScanCandidate, ScanCandidateFile,
+    ServerHandle, WorkerCredentials, decode_candidate_progress,
+};
 
 fn operation_request(operation: OperationKind, payload: serde_json::Value) -> OperationRequest {
     OperationRequest {
@@ -90,33 +93,106 @@ async fn malformed_payload_is_a_terminal_malformed_worker_result_frame_on_http_2
     );
 }
 
+/// The frames of one dispatch over HTTP, none of them later than the agent would wait.
+async fn frames_in_time(
+    handler: OperationHandler,
+    request: OperationRequest,
+) -> Vec<ProgressFrame> {
+    let idle = Duration::from_millis(request.progress_idle_deadline_ms.into());
+    let credentials = WorkerCredentials {
+        worker_id: voom_core::WorkerId(7),
+        worker_epoch: 3,
+        secret: secrecy::SecretString::from("test-secret"),
+    };
+    let server = HttpServer::new(credentials.clone(), handler)
+        .serve(([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClient::new(server.bound);
+    let mut dispatch = tokio::time::timeout(idle, client.dispatch(&credentials, "scan", request))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut frames = Vec::new();
+    loop {
+        let next = tokio::time::timeout(idle, dispatch.frames.next_frame());
+        match next.await.unwrap().unwrap() {
+            NdjsonOutcome::Frame(frame) => frames.push(frame),
+            NdjsonOutcome::Terminated(frame) => {
+                frames.push(frame);
+                break;
+            }
+            NdjsonOutcome::StreamEnd => unreachable!("no terminal frame"),
+        }
+    }
+    let numbers: Vec<_> = frames.iter().map(ProgressFrame::seq).collect();
+    assert_eq!(numbers, (0..frames.len() as u64).collect::<Vec<_>>());
+    frames
+}
+
+#[tokio::test]
+async fn a_long_walk_reports_until_it_is_done() {
+    let dir = TempDir::new().unwrap();
+    seed_media(dir.path());
+    let root = dir.path().to_owned();
+    let handler: OperationHandler = Arc::new(move |request| {
+        let root = root.clone();
+        Box::pin(async move {
+            let now = OffsetDateTime::now_utc();
+            Ok(stream_operation(
+                request.lease_id,
+                now,
+                request.progress_idle_deadline_ms,
+                async move {
+                    tokio::time::sleep(Duration::from_millis(2_200)).await;
+                    Ok(scan_root(&root, &[]).unwrap())
+                },
+            ))
+        })
+    });
+
+    let request = operation_request(OperationKind::ScanLibrary, serde_json::json!({}));
+    let frames = frames_in_time(handler, request).await;
+
+    let candidates: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            ProgressFrame::Progress { payload, .. } => Some(
+                decode_candidate_progress(payload.as_ref().unwrap())
+                    .unwrap()
+                    .len(),
+            ),
+            _ => None,
+        })
+        .collect();
+    let (found, waiting) = candidates.split_last().unwrap();
+    assert_eq!(*found, 2);
+    assert!(
+        waiting.len() >= 3 && waiting.iter().all(|count| *count == 0),
+        "{candidates:?}"
+    );
+    assert!(matches!(frames.last(), Some(ProgressFrame::Result { .. })));
+}
+
 #[tokio::test]
 async fn unavailable_root_yields_a_terminal_artifact_unavailable_error_frame() {
-    let Ok(dir) = TempDir::new() else {
-        return;
-    };
+    let dir = TempDir::new().unwrap();
     let missing = dir.path().join("does-not-exist");
     let request = operation_request(
         OperationKind::ScanLibrary,
         scan_request_payload(missing.to_string_lossy().as_ref()),
     );
-    let dispatched = handle_operation(request).await;
-    assert!(dispatched.is_ok(), "expected dispatch, got {dispatched:?}");
-    let Ok(dispatch) = dispatched else {
-        return;
-    };
-    let body = buffered_body(&dispatch);
-    assert!(body.is_some(), "root-failure path must buffer its body");
-    let frames = parse_frames(body.unwrap_or_default());
-    assert!(frames.is_some(), "body did not parse as NDJSON frames");
+
+    let frames = frames_in_time(operation_handler(), request).await;
+
     assert!(
         matches!(
-            frames.as_deref(),
-            Some([ProgressFrame::Error {
+            frames.as_slice(),
+            [ProgressFrame::Error {
                 lease_id: LeaseId(42),
                 class: FailureClass::ArtifactUnavailable,
                 ..
-            }])
+            }]
         ),
         "unexpected frames: {frames:?}"
     );
@@ -135,7 +211,7 @@ fn frames_carry_decodable_candidates_then_the_result_counts() {
         return;
     };
 
-    let built = build_frames(LeaseId(42), &outcome);
+    let built = build_frames(LeaseId(42), 0, &outcome);
     assert!(built.is_ok(), "frame build failed");
     let Some(frames) = built.ok() else {
         return;
@@ -201,7 +277,7 @@ fn empty_enumeration_terminates_with_only_a_zero_result_frame() {
         return;
     };
 
-    let built = build_frames(LeaseId(42), &outcome);
+    let built = build_frames(LeaseId(42), 0, &outcome);
     let Some(frames) = built.ok() else {
         return;
     };

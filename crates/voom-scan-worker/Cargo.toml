@@ -15,9 +15,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "macros", "net", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "macros", "net", "sync", "time"] }
 
 [dev-dependencies]
+secrecy.workspace = true
 tempfile.workspace = true
 
 [lints]

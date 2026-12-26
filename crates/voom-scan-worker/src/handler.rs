@@ -1,14 +1,16 @@
 //! `scan_library` worker operation handler (ADR 0077).
 //!
-//! Decodes [`ScanLibraryRequest`] strictly, runs the metadata-only root walk,
-//! and emits candidate groups as progress frames — each under both protocol
-//! bounds — followed by a terminal result frame carrying
+//! Decodes [`ScanLibraryRequest`] strictly, runs the metadata-only root walk
+//! while it reports by a timer, and emits candidate groups as progress frames —
+//! each under both protocol bounds — followed by a terminal result frame carrying
 //! [`ScanLibraryResult`]. A malformed request payload or a root-level walk
 //! failure is a terminal `Error` frame on HTTP 200 so retries replay it; a
 //! protocol error would evict the idempotency row.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass};
@@ -95,27 +97,59 @@ fn handle_operation(req: OperationRequest) -> OperationFuture {
             }
         };
 
-        // Walk and frame-build failures happen before any frame is written,
-        // so they take the buffered error-dispatch path; only write failures
-        // can abort a partially streamed body.
-        let built = run_scan(&payload)
-            .await
-            .and_then(|outcome| build_frames(lease_id, &outcome));
-        let frames = match built {
-            Ok(frames) => frames,
-            Err(err) => return error_dispatch(lease_id, accepted_at, &err),
-        };
-
-        let (mut writer, dispatch) = OperationDispatch::streaming(OperationResponse {
+        Ok(stream_operation(
             lease_id,
             accepted_at,
-        });
-        for frame in &frames {
-            writer.write_frame(frame)?;
-        }
-        writer.finish()?;
-        Ok(dispatch)
+            req.progress_idle_deadline_ms,
+            async move { run_scan(&payload).await },
+        ))
     })
+}
+
+/// Reports without candidates until the walk is done: a large or slow root takes longer than the
+/// agent waits for a silent worker.
+fn stream_operation<F>(
+    lease_id: voom_core::LeaseId,
+    accepted_at: OffsetDateTime,
+    progress_idle_deadline_ms: u32,
+    walk: F,
+) -> OperationDispatch
+where
+    F: Future<Output = Result<WalkOutcome, ScanWorkerError>> + Send + 'static,
+{
+    let (mut writer, dispatch) = OperationDispatch::streaming(OperationResponse {
+        lease_id,
+        accepted_at,
+    });
+    tokio::spawn(async move {
+        let interval_ms = (u64::from(progress_idle_deadline_ms) / 2).clamp(1, 5_000);
+        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+        ticker.tick().await;
+        let mut walk = Box::pin(walk);
+        let mut seq = 0;
+        let walked = loop {
+            tokio::select! {
+                biased;
+                walked = &mut walk => break walked,
+                _ = ticker.tick() => {
+                    let payload = serde_json::json!({"candidates": []});
+                    if writer.write_frame(&progress_frame(lease_id, seq, payload)).is_err() {
+                        return;
+                    }
+                    seq += 1;
+                }
+            }
+        };
+        let frames = walked
+            .and_then(|outcome| build_frames(lease_id, seq, &outcome))
+            .unwrap_or_else(|error| vec![error_frame(lease_id, seq, &error)]);
+        for frame in &frames {
+            if writer.write_frame(frame).is_err() {
+                return;
+            }
+        }
+    });
+    dispatch
 }
 
 /// Walk the requested root on the blocking pool (the walk is sync `std::fs`).
@@ -137,9 +171,10 @@ async fn run_scan(request: &ScanLibraryRequest) -> Result<WalkOutcome, ScanWorke
 /// Build the full frame sequence for one completed walk: one progress frame
 /// per candidate batch under both protocol bounds, then a terminal result
 /// frame carrying [`ScanLibraryResult`]. An empty enumeration produces only
-/// the result frame.
+/// the result frame. The first frame gets the number `first_seq`.
 fn build_frames(
     lease_id: voom_core::LeaseId,
+    first_seq: u64,
     outcome: &WalkOutcome,
 ) -> Result<Vec<ProgressFrame>, ScanWorkerError> {
     let candidates: Vec<ScanCandidate> = outcome
@@ -154,19 +189,10 @@ fn build_frames(
         .map_err(|_| malformed_worker_result("count_candidates", "primary count exceeds u64"))?;
 
     let mut frames = Vec::new();
-    for (seq, payload) in batch_candidate_payloads(&candidates)?
-        .into_iter()
-        .enumerate()
-    {
-        frames.push(ProgressFrame::Progress {
-            lease_id,
-            seq: u64::try_from(seq)
-                .map_err(|_| malformed_worker_result("sequence", "seq exceeds u64"))?,
-            emitted_at: OffsetDateTime::now_utc(),
-            percent: None,
-            message: Some("scan candidates".to_owned()),
-            payload: Some(payload),
-        });
+    let mut seq = first_seq;
+    for payload in batch_candidate_payloads(&candidates)? {
+        frames.push(progress_frame(lease_id, seq, payload));
+        seq += 1;
     }
     let payload = serde_json::to_value(ScanLibraryResult {
         discovered_count,
@@ -177,12 +203,26 @@ fn build_frames(
     })?;
     frames.push(ProgressFrame::Result {
         lease_id,
-        seq: u64::try_from(frames.len())
-            .map_err(|_| malformed_worker_result("sequence", "seq exceeds u64"))?,
+        seq,
         emitted_at: OffsetDateTime::now_utc(),
         payload,
     });
     Ok(frames)
+}
+
+fn progress_frame(
+    lease_id: voom_core::LeaseId,
+    seq: u64,
+    payload: serde_json::Value,
+) -> ProgressFrame {
+    ProgressFrame::Progress {
+        lease_id,
+        seq,
+        emitted_at: OffsetDateTime::now_utc(),
+        percent: None,
+        message: Some("scan candidates".to_owned()),
+        payload: Some(payload),
+    }
 }
 
 fn wire_file(file: &crate::walk::WalkFile) -> ScanCandidateFile {
