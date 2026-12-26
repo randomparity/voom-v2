@@ -43,6 +43,12 @@ pub(super) struct ResumePreparation {
     pub(super) max_in_flight_files: u32,
 }
 
+/// The path that names a file, and whether the file is there now.
+struct BranchPath {
+    locator: String,
+    live: bool,
+}
+
 struct PriorBranch<'a> {
     start: &'a FileRunStart,
     progress: &'a FileProgress,
@@ -69,26 +75,44 @@ impl ControlPlane {
     ) -> Result<Vec<(FileVersionId, String)>, VoomError> {
         let mut paths = Vec::with_capacity(selected.len());
         for &file_version_id in selected {
-            paths.push((
-                file_version_id,
-                self.file_branch_path(file_version_id).await?,
-            ));
+            paths.push(self.file_branch_path(file_version_id).await?);
         }
-        let path_values = paths
-            .iter()
-            .map(|(_, path)| path.clone())
+        // The file that is at a path now has its name. One that was there before gets another.
+        let mut owners = BTreeMap::new();
+        for live in [true, false] {
+            for (index, path) in paths.iter().enumerate() {
+                if path.live == live {
+                    owners.entry(path.locator.as_str()).or_insert(index);
+                }
+            }
+        }
+        let owns_path = |index: usize| {
+            paths[index].live || owners.get(paths[index].locator.as_str()) == Some(&index)
+        };
+        let owned = (0..paths.len())
+            .filter(|&index| owns_path(index))
+            .map(|index| paths[index].locator.clone())
             .collect::<Vec<_>>();
-        let branch_ids = branch_ids_from_paths(&path_values)?;
-        let branch_ids = paths
-            .into_iter()
-            .zip(branch_ids)
-            .map(|((file_version_id, _), branch_id)| (file_version_id, branch_id))
-            .collect::<Vec<_>>();
+        let mut names = branch_ids_from_paths(&owned)?.into_iter();
+        let mut branch_ids = Vec::with_capacity(selected.len());
+        for (index, &file_version_id) in selected.iter().enumerate() {
+            let name = if owns_path(index) {
+                names
+                    .next()
+                    .ok_or_else(|| VoomError::Internal("a path has no branch id".to_owned()))?
+            } else {
+                format!("{} (version {file_version_id})", paths[index].locator)
+            };
+            branch_ids.push((file_version_id, name));
+        }
         ensure_unique_selected_branch_ids(&branch_ids)?;
         Ok(branch_ids)
     }
 
-    async fn file_branch_path(&self, file_version_id: FileVersionId) -> Result<String, VoomError> {
+    async fn file_branch_path(
+        &self,
+        file_version_id: FileVersionId,
+    ) -> Result<BranchPath, VoomError> {
         let locations = self
             .identity()
             .list_live_file_locations_by_version(file_version_id)
@@ -96,7 +120,10 @@ impl ControlPlane {
         if locations.is_empty()
             && let Some(swap) = self.replacement_of_original(file_version_id).await?
         {
-            return Ok(swap.original_locator.as_str().to_owned());
+            return Ok(BranchPath {
+                locator: swap.original_locator.as_str().to_owned(),
+                live: false,
+            });
         }
         let live = locations
             .iter()
@@ -107,26 +134,33 @@ impl ControlPlane {
                 } => Some(provider_relative_locator.as_str().to_owned()),
                 FileLocationAddress::UnassignedLegacy { .. } => None,
             });
-        if let Some(path) = live {
-            return Ok(path);
+        if let Some(locator) = live {
+            return Ok(BranchPath {
+                locator,
+                live: true,
+            });
         }
         // Only this file fails, once a step needs it.
         let last = last_rooted_location(self, file_version_id).await?;
         let (_, locator) = last.rooted_address()?;
-        Ok(locator.as_str().to_owned())
+        Ok(BranchPath {
+            locator: locator.as_str().to_owned(),
+            live: false,
+        })
     }
 
     /// Validate and reconcile a prior run without writing durable state.
     pub(super) async fn prepare_resume(
         &self,
         prior_job_id: JobId,
-        files: Vec<PhaseFile>,
+        mut files: Vec<PhaseFile>,
         phase_count: u32,
     ) -> Result<ResumePreparation, VoomError> {
         let starts = self
             .workflow_summaries()
             .file_run_starts_for_job(prior_job_id)
             .await?;
+        self.keep_prior_branch_ids(&mut files, &starts).await?;
         let rows = self
             .workflow_summaries()
             .file_phases_for_job(prior_job_id)
@@ -209,6 +243,34 @@ impl ControlPlane {
             terminal_progress,
             max_in_flight_files: window.max_in_flight_files,
         })
+    }
+
+    /// Gives each file the branch id of the prior run. A file can be at another path since then.
+    async fn keep_prior_branch_ids(
+        &self,
+        files: &mut [PhaseFile],
+        starts: &[FileRunStart],
+    ) -> Result<(), VoomError> {
+        let mut prior = BTreeMap::new();
+        for start in starts {
+            let version = self
+                .identity()
+                .get_file_version(start.starting_file_version_id)
+                .await?
+                .ok_or_else(|| {
+                    resume_incomplete(format!(
+                        "branch {} starting version {} is missing",
+                        start.branch_id, start.starting_file_version_id
+                    ))
+                })?;
+            prior.insert(version.file_asset_id, start.branch_id.as_str());
+        }
+        for file in files {
+            if let Some(&branch_id) = prior.get(&file.asset_id) {
+                branch_id.clone_into(&mut file.branch_id);
+            }
+        }
+        Ok(())
     }
 
     async fn prepare_resume_branch(

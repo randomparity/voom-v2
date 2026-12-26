@@ -76,8 +76,8 @@ new one put there:
   (`docs/specs/voom-control-plane-design.md`, "Ingest Identity Invariants"). A policy looks at it as
   at any new file. A lock on the old file does not hold for it.
 - A changed sidecar gets a new file asset in the bundle of its main file. The old one stays a member
-  of that bundle without a location. An unchanged sidecar moves
-  to the bundle of the new main file, also when that has another name.
+  of that bundle without a location. An unchanged sidecar moves to the bundle of the new main file,
+  also when that has another name, or when a main file was added and the old one is still there.
 - The old record stays while an unfinished delivery uses the old file or its content, and while the
   file is being replaced or put back, or such a move is stuck (ADR 0184). The same holds for a
   converted file that has its original's place until the held original is deleted, because an undo
@@ -85,4 +85,8 @@ new one put there:
   later scan records the new content.
 - Other jobs do not hold the record. A step that reads the old file finds other bytes or no file and
   fails. A run over an input set with such a file, and each resume of it, works on the other files,
-  if the policy goes on after an error. The same holds for a file that a scan found deleted.
+  if the policy goes on after an error. The same holds for a file that a scan found deleted. If the
+  policy has no step for such a file, the run does not mention it.
+- A run names each file after its path. If another file of the set was moved to that path, the old
+  file gets a name with its version id. A resume keeps the names of the run before it, whatever the
+  paths are now.

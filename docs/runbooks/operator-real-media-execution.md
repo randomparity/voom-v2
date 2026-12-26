@@ -466,7 +466,8 @@ keeps its old record as well.
 
 A run over an input set that was made before the change does not take the new file. The step for the
 old file fails with `is gone or has changed since this input set was made`, and the run goes on with
-the other files if the policy says `on_error: continue`. Make a new input set to work on the new file.
+the other files if the policy says `on_error: continue`. If the policy has nothing to do for the old
+file, the run does not report the change. Make a new input set to work on the new file.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an

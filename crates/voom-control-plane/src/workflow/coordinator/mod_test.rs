@@ -927,6 +927,51 @@ async fn selected_branch_ids_disambiguate_duplicate_basenames() {
     );
 }
 
+/// #1311: three files were at one path, one after the other. The one that is there keeps the name.
+#[tokio::test]
+async fn selected_branch_ids_tell_files_apart_that_shared_a_path() {
+    let (cp, _tmp) = cp().await;
+    let mut versions = Vec::new();
+    for hash in ["first", "second", "third"] {
+        for &earlier in &versions {
+            retire_locations(&cp, earlier).await;
+        }
+        versions.push(seed_version(&cp, "/lib/a/movie.mkv", hash, reprobe_payload("h264")).await);
+    }
+    let [first, second, third] = versions[..] else {
+        unreachable!("three versions")
+    };
+
+    let live = cp.selected_branch_ids(&versions).await.unwrap();
+    retire_locations(&cp, third).await;
+    let gone = cp.selected_branch_ids(&versions).await.unwrap();
+
+    let named = |ids: &[(FileVersionId, String)], owner: FileVersionId| {
+        for (version, name) in ids {
+            let expected = if *version == owner {
+                "movie".to_owned()
+            } else {
+                format!("lib/a/movie.mkv (version {version})")
+            };
+            assert!(name.ends_with(&expected), "{version}: {name}");
+        }
+    };
+    assert_eq!(live[1].0, second);
+    named(&live, third);
+    named(&gone, first);
+}
+
+async fn retire_locations(cp: &crate::ControlPlane, version: FileVersionId) {
+    sqlx::query(
+        "UPDATE file_locations SET retired_at = observed_at \
+         WHERE file_version_id = ? AND retired_at IS NULL",
+    )
+    .bind(i64::try_from(version.0).unwrap())
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn selected_branch_ids_reject_duplicate_selected_versions() {
     let (cp, _tmp) = cp().await;

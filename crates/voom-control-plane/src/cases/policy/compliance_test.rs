@@ -1369,6 +1369,27 @@ async fn retire_record_of(cp: &crate::ControlPlane, name: &str) {
     assert_eq!(retired.rows_affected(), 1);
 }
 
+/// What a scan does with a second name of a file that it knows.
+async fn record_other_name(cp: &crate::ControlPlane, known: &str, other: &str) {
+    let version: i64 = sqlx::query_scalar(
+        "SELECT file_version_id FROM file_locations \
+         WHERE provider_relative_locator = ? AND retired_at IS NULL",
+    )
+    .bind(known)
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    cp.create_file_location(voom_store::repo::media::identity::NewFileLocation {
+        file_version_id: voom_core::FileVersionId(u64::try_from(version).unwrap()),
+        storage_root_id: voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        provider_relative_locator: voom_store::test_support::test_relative_locator(other),
+        observed_at: T0,
+        proof: None,
+    })
+    .await
+    .unwrap();
+}
+
 /// #1311: a run over a set in which one file has changed works on the others, and so does each
 /// resume of it.
 async fn a_retired_file_fails_alone_in_a_run_and_its_resumes(deleted: bool) {
@@ -1408,6 +1429,66 @@ async fn a_changed_file_fails_alone_in_a_run_and_its_resumes() {
 #[tokio::test]
 async fn a_deleted_file_fails_alone_in_a_run_and_its_resumes() {
     a_retired_file_fails_alone_in_a_run_and_its_resumes(true).await;
+}
+
+/// #1311: `movie.new.mkv` was moved over `movie.mkv`, and both are in the input set.
+#[tokio::test]
+async fn a_file_that_took_the_place_of_another_does_not_stop_a_run() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| media_dir.path().join(name);
+    let files = [
+        (path("movie.mkv"), &b"old"[..]),
+        (path("movie.new.mkv"), &b"better"[..]),
+        (path("other.mkv"), &b"other"[..]),
+    ];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    let before = run_or_resume(&cp, run, None).await.unwrap();
+    tokio::fs::rename(&files[1].0, &files[0].0).await.unwrap();
+    retire_record_of(&cp, "movie.mkv").await;
+    record_other_name(&cp, "movie.new.mkv", "movie.mkv").await;
+    retire_record_of(&cp, "movie.new.mkv").await;
+
+    let prior = voom_core::JobId(before.summary.job_id);
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap();
+    assert_eq!(resumed.summary.progress.completed, 3);
+
+    let mut prior = None;
+    for attempt in ["execute", "resume"] {
+        let error = run_or_resume(&cp, run, prior).await.unwrap_err();
+        let reason = error.source.to_string();
+        assert!(
+            reason.contains("movie.mkv in library root") && reason.contains("has changed"),
+            "{attempt}: {reason}"
+        );
+        let summary = error.partial.unwrap().summary;
+        let progress = summary.progress;
+        let counts = (progress.total, progress.completed, progress.failed);
+        assert_eq!(counts, (3, 2, 1), "{attempt}");
+        prior = Some(voom_core::JobId(summary.job_id));
+    }
+}
+
+/// #1311: the two names of one file lose their records in any order when the file is edited.
+#[tokio::test]
+async fn a_changed_file_with_two_names_does_not_stop_a_resume() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let names = ["first.mkv", "second.mkv"].map(|name| media_dir.path().join(name));
+    let other = media_dir.path().join("whole.mkv");
+    let files = [(names[0].clone(), &b"old"[..]), (other, &b"whole"[..])];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    let before = run_or_resume(&cp, run, None).await.unwrap();
+    std::fs::hard_link(&names[0], &names[1]).unwrap();
+    record_other_name(&cp, "first.mkv", "second.mkv").await;
+    for name in ["first.mkv", "second.mkv"] {
+        retire_record_of(&cp, name).await;
+    }
+
+    let prior = voom_core::JobId(before.summary.job_id);
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap();
+
+    assert_eq!(resumed.summary.progress.completed, 2);
 }
 
 /// A changed file has no place whose owner could offer the tools, so the check leaves it out.
