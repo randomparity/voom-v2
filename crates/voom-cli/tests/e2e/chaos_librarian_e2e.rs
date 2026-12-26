@@ -1056,7 +1056,7 @@ async fn transcode_noop_does_not_schedule_worker_mutation() {
 
 #[tokio::test]
 #[ignore = "run with just chaos-e2e-ci; requires Chaos Librarian media tools"]
-async fn step_mutation_rescan_rejects_changed_bytes_at_live_rooted_address() {
+async fn step_mutation_rescan_records_changed_bytes_as_a_new_file() {
     let chaos = ready_chaos();
     let scenario = chaos.upstream_scenario("reencode-video.yaml");
     let tmp = crate::support::chaos_librarian::retained_tempdir().unwrap();
@@ -1104,18 +1104,25 @@ async fn step_mutation_rescan_rejects_changed_bytes_at_live_rooted_address() {
     let rescanned = LibraryWalk::discover(&library_path);
     let rescan_seeds = rescanned.seed_files(&library_path);
 
-    // A rescan that observes different bytes at the same address must refuse
-    // to overwrite the recorded identity during completion.
-    let conflict = seed_scanned_files(&cp, &db.url, root_id, &rescan_seeds).await;
-    let error = conflict
-        .err()
-        .unwrap_or_else(|| unreachable!("rescanning changed bytes must conflict"));
-    assert!(
-        error
-            .to_string()
-            .contains("already records different bytes"),
-        "conflict must name the byte mismatch: {error}"
-    );
+    // The other bytes are a new file, and the old one keeps its history (ADR 0144).
+    seed_scanned_files(&cp, &db.url, root_id, &rescan_seeds)
+        .await
+        .unwrap();
+    let pool = voom_store::connect(&db.url).await.unwrap();
+    let files: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT version.file_asset_id, location.retired_at IS NULL \
+         FROM file_locations AS location \
+         JOIN file_versions AS version ON version.id = location.file_version_id \
+         WHERE location.provider_relative_locator = ? ORDER BY location.id",
+    )
+    .bind(seeds[0].locator)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [(old, false), (new, true)] = files[..] else {
+        unreachable!("one old and one new file: {files:?}");
+    };
+    assert!(old != new);
 }
 
 #[tokio::test]

@@ -1356,6 +1356,221 @@ async fn resume_that_clears_every_failure_succeeds() {
     assert_eq!((progress.completed, progress.failed), (1, 0));
 }
 
+/// What a scan does with the record of a file that is gone or changed.
+async fn retire_record_of(cp: &crate::ControlPlane, name: &str) {
+    let retired = sqlx::query(
+        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z', epoch = epoch + 1 \
+         WHERE provider_relative_locator LIKE '%' || ? AND retired_at IS NULL",
+    )
+    .bind(name)
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(retired.rows_affected(), 1);
+}
+
+/// What a scan does with a second name of a file that it knows.
+async fn record_other_name(cp: &crate::ControlPlane, known: &str, other: &str) {
+    let version: i64 = sqlx::query_scalar(
+        "SELECT file_version_id FROM file_locations \
+         WHERE provider_relative_locator = ? AND retired_at IS NULL",
+    )
+    .bind(known)
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    cp.create_file_location(voom_store::repo::media::identity::NewFileLocation {
+        file_version_id: voom_core::FileVersionId(u64::try_from(version).unwrap()),
+        storage_root_id: voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        provider_relative_locator: voom_store::test_support::test_relative_locator(other),
+        observed_at: T0,
+        proof: None,
+    })
+    .await
+    .unwrap();
+}
+
+/// #1311: a run over a set in which one file has changed works on the others, and so does each
+/// resume of it.
+async fn a_retired_file_fails_alone_in_a_run_and_its_resumes(deleted: bool) {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let files = [
+        (media_dir.path().join("changed.mkv"), &b"old"[..]),
+        (media_dir.path().join("whole.mkv"), &b"whole"[..]),
+    ];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    retire_record_of(&cp, "changed.mkv").await;
+    if deleted {
+        tokio::fs::remove_file(&files[0].0).await.unwrap();
+    }
+
+    let mut prior = None;
+    for attempt in ["execute", "resume", "second resume"] {
+        let error = run_or_resume(&cp, run, prior).await.unwrap_err();
+        let reason = error.source.to_string();
+        assert!(
+            reason.contains("changed.mkv in library root") && reason.contains("has changed"),
+            "{attempt}: {reason}"
+        );
+        let summary = error.partial.unwrap().summary;
+        let progress = summary.progress;
+        let counts = (progress.total, progress.completed, progress.failed);
+        assert_eq!(counts, (2, 1, 1), "{attempt}");
+        prior = Some(voom_core::JobId(summary.job_id));
+    }
+}
+
+#[tokio::test]
+async fn a_changed_file_fails_alone_in_a_run_and_its_resumes() {
+    a_retired_file_fails_alone_in_a_run_and_its_resumes(false).await;
+}
+
+#[tokio::test]
+async fn a_deleted_file_fails_alone_in_a_run_and_its_resumes() {
+    a_retired_file_fails_alone_in_a_run_and_its_resumes(true).await;
+}
+
+/// #1311: `movie.new.mkv` was moved over `movie.mkv`, and both are in the input set.
+#[tokio::test]
+async fn a_file_that_took_the_place_of_another_does_not_stop_a_run() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| media_dir.path().join(name);
+    let files = [
+        (path("movie.mkv"), &b"old"[..]),
+        (path("movie.new.mkv"), &b"better"[..]),
+        (path("other.mkv"), &b"other"[..]),
+    ];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    let before = run_or_resume(&cp, run, None).await.unwrap();
+    tokio::fs::rename(&files[1].0, &files[0].0).await.unwrap();
+    retire_record_of(&cp, "movie.mkv").await;
+    record_other_name(&cp, "movie.new.mkv", "movie.mkv").await;
+    retire_record_of(&cp, "movie.new.mkv").await;
+
+    let prior = voom_core::JobId(before.summary.job_id);
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap();
+    assert_eq!(resumed.summary.progress.completed, 3);
+
+    let mut prior = None;
+    for attempt in ["execute", "resume"] {
+        let error = run_or_resume(&cp, run, prior).await.unwrap_err();
+        let reason = error.source.to_string();
+        assert!(
+            reason.contains("movie.mkv in library root") && reason.contains("has changed"),
+            "{attempt}: {reason}"
+        );
+        let summary = error.partial.unwrap().summary;
+        let progress = summary.progress;
+        let counts = (progress.total, progress.completed, progress.failed);
+        assert_eq!(counts, (3, 2, 1), "{attempt}");
+        prior = Some(voom_core::JobId(summary.job_id));
+    }
+}
+
+/// #1311: the two names of one file lose their records in any order when the file is edited.
+#[tokio::test]
+async fn a_changed_file_with_two_names_does_not_stop_a_resume() {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let names = ["first.mkv", "second.mkv"].map(|name| media_dir.path().join(name));
+    let other = media_dir.path().join("whole.mkv");
+    let files = [(names[0].clone(), &b"old"[..]), (other, &b"whole"[..])];
+    let run = verify_policy_run(&cp, &files, "continue").await;
+    let before = run_or_resume(&cp, run, None).await.unwrap();
+    std::fs::hard_link(&names[0], &names[1]).unwrap();
+    record_other_name(&cp, "first.mkv", "second.mkv").await;
+    for name in ["first.mkv", "second.mkv"] {
+        retire_record_of(&cp, name).await;
+    }
+
+    let prior = voom_core::JobId(before.summary.job_id);
+    let resumed = run_or_resume(&cp, run, Some(prior)).await.unwrap();
+
+    assert_eq!(resumed.summary.progress.completed, 2);
+}
+
+/// The result of an earlier run, at `name`.
+async fn record_later_version(
+    cp: &crate::ControlPlane,
+    folder: &std::path::Path,
+    source: voom_core::FileVersionId,
+    name: &str,
+) {
+    tokio::fs::write(folder.join(name), b"result")
+        .await
+        .unwrap();
+    let source = cp.identity().get_file_version(source).await.unwrap();
+    let source = source.unwrap();
+    let version = cp
+        .create_file_version(voom_store::repo::media::identity::NewFileVersion {
+            file_asset_id: source.file_asset_id,
+            content_hash: format!("blake3:{}", blake3::hash(b"result").to_hex()),
+            size_bytes: 6,
+            produced_by: voom_store::repo::media::identity::ProducedBy::Transcode,
+            produced_from_version_id: Some(source.id),
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    cp.create_file_location(voom_store::repo::media::identity::NewFileLocation {
+        file_version_id: version.id,
+        storage_root_id: voom_store::test_support::TEST_STORAGE_ROOT_ID,
+        provider_relative_locator: voom_store::test_support::test_relative_locator(name),
+        observed_at: T0,
+        proof: None,
+    })
+    .await
+    .unwrap();
+    cp.record_media_snapshot(version.id, None, serde_json::json!({"format": "test"}), T0)
+        .await
+        .unwrap();
+}
+
+/// Runs a policy that needs ffprobe, which no worker offers, over a file that has changed.
+async fn error_of_a_run_that_needs_ffprobe(has_later_version: bool) -> String {
+    let (cp, _tmp) = cp().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let path = media_dir.path().join("changed.mkv");
+    let (_, input) = verify_policy_run(&cp, &[(path, &b"old"[..])], "continue").await;
+    if has_later_version {
+        let source = voom_core::FileVersionId(1);
+        record_later_version(&cp, media_dir.path(), source, "result.mkv").await;
+    }
+    retire_record_of(&cp, "changed.mkv").await;
+    let policy = cp
+        .create_policy_document(
+            "requires-ffprobe",
+            "policy \"requires ffprobe\" { metadata { requires_tools: [ffprobe] } \
+               phase verify { verify artifact on_error: continue } }",
+        )
+        .await
+        .unwrap();
+
+    let error = run_or_resume(&cp, (policy.version.id, input), None)
+        .await
+        .unwrap_err();
+    error.source.to_string()
+}
+
+/// A changed file has no place whose owner could offer the tools, so the check leaves it out.
+#[tokio::test]
+async fn the_tool_check_leaves_out_a_changed_file() {
+    let reason = error_of_a_run_that_needs_ffprobe(false).await;
+    assert!(reason.contains("is gone or has changed"), "{reason}");
+}
+
+/// The steps work on the later version, so they need the tools.
+#[tokio::test]
+async fn the_tool_check_covers_a_later_version_of_a_changed_file() {
+    let reason = error_of_a_run_that_needs_ffprobe(true).await;
+    assert!(
+        reason.contains("tool requirement preflight failed"),
+        "{reason}"
+    );
+}
+
 /// #1313: a file whose step failed is tried again, and a finished one is not.
 #[tokio::test]
 async fn a_resume_tries_a_failed_file_again() {

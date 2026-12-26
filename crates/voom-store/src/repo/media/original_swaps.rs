@@ -674,6 +674,16 @@ pub(crate) async fn consult_original_swap_in_tx(
     }))
 }
 
+/// The replacement that made this version take its original's place, while the original is held. An
+/// undo still moves the file at that place, also one that somebody edited (ADR 0184).
+pub(crate) async fn replacement_with_held_original_in_tx(
+    tx: &mut StoreTx<'_>,
+    converted: FileVersionId,
+) -> Result<Option<OriginalSwap>, VoomError> {
+    let condition = "state = 'held' AND converted_version_id = ?1";
+    one(tx.raw_conn(), condition, number(converted.0)?).await
+}
+
 /// The newest row that matches `condition`, which takes one number.
 async fn one<'e>(
     executor: impl sqlx::Executor<'e, Database = Sqlite>,

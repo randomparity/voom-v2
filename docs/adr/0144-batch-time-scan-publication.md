@@ -63,3 +63,33 @@ Preserve the database, its evidence and the historical pins throughout the binar
   `crates/voom-store/src/schema.rs` classifies an unrecognized physical version as too new.
 - **Remove partial evidence or introduce a setting.** Judgment: deleting verified observations
   would invalidate historical pins. A setting would make the meaning of acceptance vary by deployment.
+
+## Later decision (2026-12-26, #1311)
+
+Until now one file with other bytes at a known address made its batch, and so the whole scan, fail.
+Such a file is now handled in the transaction of its batch as if the old one had been deleted and a
+new one put there:
+
+- The location of the old version is retired. The old version, its jobs and its tool runs stay in the
+  history.
+- The new bytes become a new file asset, because nothing shows that they come from the old ones
+  (`docs/specs/voom-control-plane-design.md`, "Ingest Identity Invariants"). A policy looks at it as
+  at any new file. A lock on the old file does not hold for it.
+- If a live record has the same inode and content, the file was moved there or is a second name. It
+  keeps its file asset, as for hard links. When two files swap their names, the order of the scan
+  decides which one becomes the new asset.
+- A changed sidecar gets a new file asset in the bundle of its main file. The old one stays a member
+  of that bundle without a location. An unchanged sidecar moves to the bundle of the new main file,
+  also when that has another name, or when a main file was added and the old one is still there.
+- The old record stays while an unfinished delivery uses the old file or its content, and while the
+  file is being replaced or put back, or such a move is stuck (ADR 0184). The same holds for a
+  converted file that has its original's place until the held original is deleted, because an undo
+  still has to find it. The scan goes on, writes a warning to the log of the control plane, and a
+  later scan records the new content.
+- Other jobs do not hold the record. A step that reads the old file finds other bytes or no file and
+  fails. A run over an input set with such a file, and each resume of it, works on the other files,
+  if the policy goes on after an error. The same holds for a file that a scan found deleted. If the
+  policy has no step for such a file, the run does not mention it.
+- A run names each file after its path. If another file of the set was moved to that path, the old
+  file gets a name with its version id. A resume keeps the names of the run before it, whatever the
+  paths are now.

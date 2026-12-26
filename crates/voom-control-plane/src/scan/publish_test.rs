@@ -224,37 +224,43 @@ async fn malformed_refresh_preserves_previous_snapshot() {
 }
 
 #[tokio::test]
-async fn changed_bytes_at_same_rooted_address_conflict() {
+async fn a_hardlinked_file_that_changed_stays_one_file() {
     let (cp, _tmp) = cp_with_manual_clock(T0).await;
-    publish(
-        &cp,
-        vec![observation(
-            "library/edit.mkv",
-            Some(evidence(&blake3(&"c".repeat(64)))),
-        )],
+    let key = FileKeyFacts {
+        dev: 7,
+        ino: 8,
+        nlink: 3,
+    };
+    let links = |content: &str| {
+        ["library/one.mkv", "library/two.mkv", "library/three.mkv"]
+            .map(|path| {
+                let evidence = evidence_with_inode(&blake3(&content.repeat(64)), Some(key));
+                observation(path, Some(evidence))
+            })
+            .to_vec()
+    };
+    publish(&cp, links("c")).await.unwrap();
+
+    let summary = publish(&cp, links("d")).await.unwrap();
+
+    assert_eq!(summary.published, 3);
+    assert_eq!(summary.hardlinked, 2);
+    let live: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT file_version_id, provider_relative_locator FROM file_locations \
+         WHERE retired_at IS NULL ORDER BY id",
     )
+    .fetch_all(cp.pool_for_test())
     .await
     .unwrap();
-
-    let error = publish(
-        &cp,
-        vec![observation(
-            "library/edit.mkv",
-            Some(evidence(&blake3(&"d".repeat(64)))),
-        )],
-    )
-    .await
-    .unwrap_err();
-
-    let VoomError::Conflict(message) = error else {
-        panic!("expected the rooted address collision to be a conflict");
-    };
-    assert!(
-        message.contains("already records different bytes"),
-        "got: {message}"
+    let live: Vec<_> = live.iter().map(|(id, path)| (*id, path.as_str())).collect();
+    assert_eq!(
+        live,
+        [
+            (2, "library/one.mkv"),
+            (2, "library/two.mkv"),
+            (2, "library/three.mkv")
+        ]
     );
-    // The failed completion rolls back its own publication attempt only.
-    assert_eq!(table_count(&cp, "file_assets").await, 1);
 }
 
 #[tokio::test]

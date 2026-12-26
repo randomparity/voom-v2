@@ -69,6 +69,35 @@ pub(crate) async fn select_location(
     single_live_rooted(file_version_id, rooted_locations)
 }
 
+/// Where a file version was last, for one whose file is gone or changed.
+pub(crate) async fn last_rooted_location(
+    cp: &ControlPlane,
+    file_version_id: FileVersionId,
+) -> Result<FileLocation, VoomError> {
+    cp.identity()
+        .list_file_locations_by_version(file_version_id)
+        .await?
+        .into_iter()
+        .rfind(|location| matches!(location.address, FileLocationAddress::Rooted { .. }))
+        .ok_or_else(|| {
+            VoomError::NotFound(format!(
+                "file_version {file_version_id} never had a rooted location"
+            ))
+        })
+}
+
+/// Whether a scan found the file of this version gone or changed.
+pub(crate) async fn has_no_live_location(
+    cp: &ControlPlane,
+    file_version_id: FileVersionId,
+) -> Result<bool, VoomError> {
+    Ok(cp
+        .identity()
+        .list_live_file_locations_by_version(file_version_id)
+        .await?
+        .is_empty())
+}
+
 /// [`select_location`] on the caller's transaction, without an explicit
 /// location id. Commit preparation needs it: inside commit recovery the same
 /// transaction has just retired the aborted attempt's staging location, and a
@@ -161,6 +190,23 @@ pub(crate) async fn resolve_rooted_existing_path(
     let (storage_root_id, relative_locator) = location.rooted_address()?;
     resolve_root_relative_existing_path(cp, operation_label, storage_root_id, relative_locator)
         .await
+}
+
+/// The path of a workflow input, for the layout of its output. Only a file that a scan
+/// found gone may be missing: it must not stop the work on the other files.
+pub(crate) async fn resolve_workflow_source_path(
+    cp: &ControlPlane,
+    location: &FileLocation,
+) -> Result<PathBuf, VoomError> {
+    let label = "workflow source";
+    match resolve_rooted_existing_path(cp, label, location).await {
+        Err(_) if location.retired_at.is_some() => {
+            let (root, locator) = location.rooted_address()?;
+            let root = require_local_root_path(cp, label, root).await?;
+            Ok(root.join(locator.as_str()))
+        }
+        found => found,
+    }
 }
 
 pub(crate) async fn resolve_root_relative_existing_path(

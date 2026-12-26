@@ -3141,7 +3141,7 @@ where
 
 /// Batch-time publication and mixed-ledger completion (ADR 0144).
 mod batch_publication {
-    use voom_core::{FileVersionId, MediaSnapshotId, ScanObservationEvidence};
+    use voom_core::{FileVersionId, MediaSnapshotId, ScanObservationEvidence, ScanSidecarEvidence};
     use voom_store::repo::scan::sessions::{NewScanObservationBatch, SqliteScanSessionRepo};
 
     use super::*;
@@ -3168,6 +3168,218 @@ mod batch_publication {
                 }),
                 hash_source: None,
             }),
+        }
+    }
+
+    fn with_sidecar(mut file: ScanObservation, locator: &str, content: char) -> ScanObservation {
+        file.evidence
+            .as_mut()
+            .unwrap()
+            .sidecars
+            .push(ScanSidecarEvidence {
+                provider_relative_locator: locator.to_owned(),
+                role: "external_subtitle".to_owned(),
+                blake3_hex: content.to_string().repeat(64),
+                size_bytes: 1,
+            });
+        file
+    }
+
+    /// Starts a scan that finds `files`.
+    async fn find(fixture: &Fixture, files: Vec<ScanObservation>) -> ScanSessionId {
+        let session = fixture
+            .cp
+            .request_scan_session(fixture.root_id, 30)
+            .await
+            .unwrap()
+            .id;
+        let key = |step: &str| format!("{step}-{session}");
+        fixture
+            .cp
+            .start_scan_session(start_input(fixture, session, &key("start")))
+            .await
+            .unwrap();
+        fixture
+            .cp
+            .accept_scan_observation_batch(batch_of(fixture, session, 0, &key("batch"), files))
+            .await
+            .unwrap();
+        session
+    }
+
+    /// Runs a scan that is stopped before it looks for missing files.
+    async fn scan(fixture: &Fixture, files: Vec<ScanObservation>) {
+        let session = find(fixture, files).await;
+        let stop = ScanTerminalReason::new("enough").unwrap();
+        fixture.cp.cancel_scan_session(session, stop).await.unwrap();
+    }
+
+    /// Runs a whole scan and returns how many missing files it found.
+    async fn whole_scan(fixture: &Fixture, files: Vec<ScanObservation>) -> u64 {
+        let count = u64::try_from(files.len()).unwrap();
+        let session = find(fixture, files).await;
+        let key = format!("done-{session}");
+        fixture
+            .cp
+            .complete_scan_session(complete_input(fixture, session, &key, Some(0), count))
+            .await
+            .unwrap()
+            .retired_location_count
+    }
+
+    /// Every location as `<path> <first letter of the hash> <file asset>`, with the main file of
+    /// its bundle, and `-` in front when it is retired.
+    async fn files(cp: &crate::ControlPlane) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT iif(location.retired_at IS NULL, '', '-') || provider_relative_locator || ' ' \
+             || substr(content_hash, 8, 1) || ' ' || version.file_asset_id || coalesce( \
+               (SELECT ' of ' || main.file_asset_id FROM asset_bundle_members AS member \
+                JOIN asset_bundle_members AS main ON main.bundle_id = member.bundle_id \
+                AND main.role = 'primary_video' \
+                WHERE member.file_asset_id = version.file_asset_id), '') \
+             FROM file_locations AS location \
+             JOIN file_versions AS version ON version.id = file_version_id ORDER BY location.id",
+        )
+        .fetch_all(cp.pool_for_test())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn changed_files_become_new_files_and_the_scan_goes_on() {
+        let fixture = fixture().await;
+        let main = |content| seen("a.mkv", content, Some("a"));
+        let other = || seen("b.mkv", 'b', Some("b"));
+        scan(
+            &fixture,
+            vec![with_sidecar(main('a'), "a.srt", '5'), other()],
+        )
+        .await;
+        assert_eq!(
+            files(&fixture.cp).await,
+            ["a.mkv a 1 of 1", "a.srt 5 2 of 1", "b.mkv b 3"]
+        );
+
+        // The main file changed, and its sidecar goes with the new one.
+        scan(
+            &fixture,
+            vec![with_sidecar(main('c'), "a.srt", '5'), other()],
+        )
+        .await;
+        assert_eq!(
+            files(&fixture.cp).await,
+            [
+                "-a.mkv a 1 of 1",
+                "a.srt 5 2 of 4",
+                "b.mkv b 3",
+                "a.mkv c 4 of 4"
+            ]
+        );
+
+        // The sidecar changed.
+        let same = || with_sidecar(main('c'), "a.srt", '7');
+        scan(&fixture, vec![same(), other()]).await;
+        let expected = [
+            "-a.mkv a 1 of 1",
+            "-a.srt 5 2 of 4",
+            "b.mkv b 3",
+            "a.mkv c 4 of 4",
+            "a.srt 7 5 of 4",
+        ];
+        assert_eq!(files(&fixture.cp).await, expected);
+        scan(&fixture, vec![same(), other()]).await;
+        assert_eq!(files(&fixture.cp).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_stays_when_its_file_is_replaced_under_another_name() {
+        let fixture = fixture().await;
+        let old = with_sidecar(seen("a.avi", 'a', Some("old")), "a.srt", '5');
+        scan(&fixture, vec![old]).await;
+
+        let new = with_sidecar(seen("a.mkv", 'b', Some("new")), "a.srt", '5');
+        scan(&fixture, vec![new]).await;
+
+        assert_eq!(
+            files(&fixture.cp).await,
+            ["a.avi a 1 of 1", "a.srt 5 2 of 3", "a.mkv b 3 of 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_in_use_is_recorded_by_a_later_scan() {
+        let fixture = fixture().await;
+        let file = |content| with_sidecar(seen("a.mkv", content, Some("a")), "a.srt", '5');
+        let other = |content| with_sidecar(seen("b.mkv", 'b', Some("b")), "b.srt", content);
+        scan(&fixture, vec![file('a'), other('7')]).await;
+        let before = files(&fixture.cp).await;
+        assert_eq!(before.len(), 4);
+        let intent = seed_completion_artifact_intent(&fixture, 1, "pending").await;
+        // The delivery uses only location 1, then only version 1, and then the sidecar.
+        for (location, version, main, sidecar) in
+            [(1, 3, 'c', '7'), (3, 1, 'c', '7'), (4, 4, 'a', 'c')]
+        {
+            sqlx::query(
+                "UPDATE artifact_commit_intents SET staging_location_id = ?, \
+                 source_file_version_id = ? WHERE id = ?",
+            )
+            .bind(location)
+            .bind(version)
+            .bind(intent)
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+
+            scan(&fixture, vec![file(main), other(sidecar)]).await;
+
+            assert_eq!(files(&fixture.cp).await, before, "location {location}");
+        }
+        sqlx::query("DELETE FROM artifact_commit_intents")
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+
+        scan(&fixture, vec![file('c'), other('c')]).await;
+
+        assert_eq!(files(&fixture.cp).await.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_whole_scan_records_a_changed_file_unless_a_replacement_needs_it() {
+        let fixture = fixture().await;
+        whole_scan(&fixture, vec![seen("a.mkv", 'a', Some("a"))]).await;
+        let missing = whole_scan(&fixture, vec![seen("a.mkv", 'c', Some("c"))]).await;
+        assert_eq!(missing, 0);
+        let before = files(&fixture.cp).await;
+        sqlx::query(
+            "INSERT INTO original_swaps (id, state, stuck, reason, file_asset_id, \
+             original_version_id, converted_version_id, check_ticket_id, storage_root_id, \
+             original_locator, held_locator, converted_root_id, converted_locator, title_locator, \
+             undone_locator, requested_at, changed_at) \
+             SELECT 1, 'replacing', 1, 'stopped', 2, 2, 2, 1, id, 'a.mkv', 'h', id, 'c', 'a.mkv', \
+             'u', ?1, ?1 FROM library_roots WHERE id = ?2",
+        )
+        .bind(SEED_AT)
+        .bind(i64::try_from(fixture.root_id.0).unwrap())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+
+        assert_eq!(before, ["-a.mkv a 1", "a.mkv c 2"]);
+        for state in ["replacing", "held", "deleting", "deleted"] {
+            let set = "UPDATE original_swaps SET state = ?1, stuck = ?1 = 'replacing', \
+                       held_at = requested_at";
+            sqlx::query(set)
+                .bind(state)
+                .execute(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+
+            let missing = whole_scan(&fixture, vec![seen("a.mkv", 'b', Some("b"))]).await;
+
+            assert_eq!(missing, 0);
+            let kept = files(&fixture.cp).await == before;
+            assert_eq!(kept, state != "deleted", "{state}");
         }
     }
 
@@ -3424,7 +3636,7 @@ mod batch_publication {
                 session,
                 0,
                 "good",
-                vec![seen("a.mkv", 'a', Some("a0"))],
+                vec![with_sidecar(seen("a.mkv", 'a', Some("a0")), "a.srt", '5')],
             ))
             .await
             .unwrap();
@@ -3445,7 +3657,7 @@ mod batch_publication {
             .await
             .unwrap();
         let events = total_event_count(&fixture.cp).await;
-        // The first row is publishable; the second contradicts recorded bytes.
+        // The first row is publishable; the second has the main file of another one as a sidecar.
         let rejected = batch_of(
             &fixture,
             requested,
@@ -3453,7 +3665,7 @@ mod batch_publication {
             "conflict",
             vec![
                 seen("new.mkv", 'c', Some("new")),
-                seen("a.mkv", 'b', Some("changed")),
+                with_sidecar(seen("b.mkv", 'b', Some("wrong")), "a.mkv", 'a'),
             ],
         );
 
@@ -3465,13 +3677,13 @@ mod batch_publication {
                 .unwrap_err();
             assert_eq!(error.error_code(), ErrorCode::Conflict);
             assert!(
-                error.to_string().contains("different bytes"),
+                error.to_string().contains("is the main file of bundle"),
                 "unexpected: {error}"
             );
             assert_eq!(scan_progress(&fixture.cp, requested).await, (0, 0, 0));
             assert!(marks(&fixture.cp, requested).await.is_empty());
             assert_eq!(observation_count(&fixture.cp, requested).await, 0);
-            assert_eq!(live_locators(&fixture.cp).await, ["a.mkv"]);
+            assert_eq!(live_locators(&fixture.cp).await, ["a.mkv", "a.srt"]);
             assert_eq!(published(&fixture.cp).await, ["a0"]);
             assert_eq!(total_event_count(&fixture.cp).await, events);
             assert_eq!(replay_rows_for_key(&fixture.cp, "conflict").await, 1);
