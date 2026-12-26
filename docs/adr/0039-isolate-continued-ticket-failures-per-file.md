@@ -109,3 +109,8 @@ corruption.
 
 Rejected because an earlier artifact from a file that later failed is not that
 run's successful terminal output.
+
+## Later decision (2026-12-26, #1313)
+
+Decision 6 holds only for files that the planner blocked. A resume tries a file with a failed ticket
+again; see the later decision in [ADR 0009](0009-resume-opens-new-job-reconciles-prior-rows.md).

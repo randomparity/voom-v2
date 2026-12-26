@@ -182,3 +182,23 @@ read-only reconciliation source addressed by an explicit `prior_job_id`.**
   Rejected: a no-op is indistinguishable at runtime from "handled", so a future
   regression that half-implements `continue` would pass silently. A hard reject
   at resolve time is the testable guard the spec asks for.
+
+## Later decision (2026-12-26, #1313)
+
+A file that a failed step blocked is no longer left out of a resume. The causes of such failures
+often pass, such as a lost network share or a missing worker, and without this the file could only be
+tried again in a new run over the whole input set.
+
+- The last row of such a file is `Blocked` and lists a failed ticket. The file enters the new job at
+  the phase of that row, as if the phase had not begun: all steps of this phase are planned again.
+  The rows of earlier phases are carried forward as before.
+- The failed row stays in the prior job only. If the step fails again, the new job records and
+  reports it. If it succeeds, the new job has no failure.
+- A `Blocked` row without a failed ticket comes from the planner. That file stays terminal.
+- A phase that made a new version of the file is finished only if all its steps succeeded. If one
+  failed, or had not ended when the run stopped, the resume leaves this file out: a second try would
+  start with the new version, and could end without delivering it. The file stays `Blocked` and
+  terminal in the new job and in every later resume. The other files go on, and the run ends with an
+  error that names the file, unless something else fails.
+- The same rule holds for a successful verification. As it makes no new version, the resume begins
+  that phase again.

@@ -929,9 +929,14 @@ wrote are removed separately; see "Worker output in staging" below.
   Use the latest attempt's job ID from its success or partial-error data.
   Resume opens a new job and reconciles the recorded per-file phases: completed
   work and verification evidence are carried forward rather than repeated.
-  A file recorded as `blocked` is not tried again. If a failed step blocked it, the
-  resume finishes the other files, then ends with that step's error and exit code 2.
-  Files that the policy blocked do not make a run fail.
+  A file that a failed step blocked is tried again, from the phase of that step. If the
+  step fails again, the run ends with its error and exit code 2. With `on_error: continue`
+  it finishes the other files first. Without it, it takes no further files. A file that
+  the policy blocked stays `blocked` and does not make a run fail.
+  A file is left out if one step of a phase made a new version of it, and another step of
+  that phase failed or had not ended. The resume goes on with the other files and ends with
+  "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
+  delivered. To avoid this, give each step that changes the file its own phase.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time

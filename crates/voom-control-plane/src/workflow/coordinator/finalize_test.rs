@@ -19,6 +19,7 @@ use voom_store::repo::media::identity::{
 };
 
 use super::*;
+use crate::workflow::coordinator::tests::phase_node_ticket;
 use crate::workflow::coordinator::{Disposition, PhaseFile};
 use voom_store::tx::{begin_read_then_write, begin_write_first};
 
@@ -786,6 +787,38 @@ async fn failed_phase_reports_only_exact_job_commit_evidence() {
         active_version_id(&cp, unrelated_source).await,
         unrelated_tip
     );
+}
+
+/// A row would let a resume go on after this phase, and the other step would be left out.
+#[tokio::test]
+async fn a_new_version_does_not_finish_a_stopped_phase_with_an_open_step() {
+    for state in [
+        TicketState::Failed,
+        TicketState::Ready,
+        TicketState::Pending,
+    ] {
+        new_version_with_other_step(state).await;
+    }
+}
+
+async fn new_version_with_other_step(state: TicketState) {
+    let (cp, _tmp) = crate::cases::cp().await;
+    let source = seed_version(&cp, "/library/half.mkv", "half-source").await;
+    let file = phase_file(&cp, source, "half").await;
+    let job = open_policy_job(&cp).await;
+    activate_file_progress(&cp, job.id, &file).await;
+    seed_committed_ticket_evidence(&cp, job.id, source, "half").await;
+    phase_node_ticket(&cp, job.id, 0, "other", source.0, state).await;
+    let disposition = Disposition::Planned {
+        node_ids: vec![NODE_ID.to_owned(), "other".to_owned()],
+    };
+
+    let row = cp
+        .finalize_failed_file_phase(job.id, 0, &file, &disposition)
+        .await
+        .unwrap();
+
+    assert!(row.is_none(), "{state:?}: {row:?}");
 }
 
 #[expect(
