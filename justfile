@@ -264,6 +264,11 @@ test-serial *ARGS:
 test-parallel *ARGS:
     cargo nextest run --workspace --all-features {{ ARGS }}
 
+# Exercise disk exhaustion on a private capped Linux tmpfs.
+test-enospc:
+    cargo build --locked -p voom-backup-worker
+    bash scripts/test-enospc.sh
+
 # Reach for `test-repeat` first: constraints did not separate the cells for the
 # one race measured so far, and this is for what repetition cannot reach
 # (memory pressure, slow storage). See `scripts/run-constrained.sh --help`.

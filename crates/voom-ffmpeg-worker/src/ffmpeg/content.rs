@@ -15,6 +15,10 @@ const TOLERANCE_MS: i64 = 500;
 /// Times are rounded to milliseconds, and some audio frames last longer than their packets say.
 const PAUSE_MS: i64 = 50;
 
+/// A pause of the original that is longer than this is still a pause after a conversion, which can
+/// make it a packet shorter.
+const LASTING_PAUSE_MS: i64 = 100;
+
 /// `FFmpeg` marks packets with this that an edit list hides.
 const HIDDEN_PACKET: u32 = 4;
 
@@ -58,6 +62,7 @@ pub(crate) async fn decode_original(
                 stored.frames = decoded.frames;
             }
             stored.pauses_ms = decoded.pauses_ms;
+            stored.pauses.clone_from(&decoded.pauses);
         }
     }
     Ok(())
@@ -207,8 +212,8 @@ struct Track {
     end: Option<i64>,
     /// The time of the line before.
     last: Option<i64>,
-    /// The pauses of a decoded audio track.
-    pauses_ms: i64,
+    /// The start and end of each pause of a decoded audio track.
+    pauses: Vec<(i64, i64)>,
 }
 
 impl Track {
@@ -265,9 +270,12 @@ impl Listing {
             }
             // Packets do not show pauses reliably: MP4 stores one as a longer packet before it.
             (Some(StreamKind::Audio), Some(_)) if self.reading == Reading::Decode => {
-                let gap = time.saturating_sub(track.end.unwrap_or(time));
-                let gap = track.milliseconds(gap).filter(|gap| *gap > PAUSE_MS);
-                track.pauses_ms += gap.unwrap_or(0);
+                let from = track.milliseconds(track.end.unwrap_or(time));
+                if let (Some(from), Some(to)) = (from, track.milliseconds(time))
+                    && to - from > PAUSE_MS
+                {
+                    track.pauses.push((from, to));
+                }
             }
             _ => {}
         }
@@ -316,7 +324,8 @@ impl Listing {
                 frames: track.frames,
                 start_ms: track.milliseconds(track.start.unwrap_or(0))?,
                 end_ms: track.milliseconds(track.end.unwrap_or(0))?,
-                pauses_ms: track.pauses_ms,
+                pauses_ms: track.pauses.iter().map(|(from, to)| to - from).sum(),
+                pauses: track.pauses,
             })
         };
         self.tracks.into_values().filter_map(content).collect()
@@ -423,13 +432,20 @@ fn audio_problems(
     }
     let mut problems = Vec::new();
     for (position, new) in new.iter().enumerate() {
+        // A track made from one with pauses has them too, unless they were filled. Without them it
+        // was made from another track, and its own pauses are a loss.
+        let origin_is_clear = old.len() == 1 || new.pauses_ms <= TOLERANCE_MS;
         let complete = old.iter().any(|old| {
             (new.end_ms - old.end_ms).abs() <= TOLERANCE_MS
                 && new.start_ms <= old.start_ms + TOLERANCE_MS
                 && new.pauses_ms <= old.pauses_ms + TOLERANCE_MS
+                && outside(&new.pauses, &old.pauses) <= TOLERANCE_MS
+                && longer_pause(&new.pauses, &old.pauses).is_none()
+                && (origin_is_clear || outside(&lasting(&old.pauses), &new.pauses) <= TOLERANCE_MS)
         });
         if !complete {
-            let old: Vec<String> = old.iter().map(times).collect();
+            let compared = |old| times(old) + &different_pause(new, old);
+            let old: Vec<String> = old.iter().map(compared).collect();
             problems.push(format!(
                 "audio track {} has sound {}, those of the original {}",
                 position + 1,
@@ -441,12 +457,60 @@ fn audio_problems(
     problems
 }
 
-/// `from 0.000 s to 60.020 s with pauses of 2.000 s`
-fn times(track: &StreamContent) -> String {
-    let pauses = match track.pauses_ms {
-        0 => String::new(),
-        pauses => format!(" with pauses of {}", seconds(pauses)),
+fn lasting(pauses: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let long = |(start, end): &(i64, i64)| end - start > LASTING_PAUSE_MS;
+    pauses.iter().copied().filter(long).collect()
+}
+
+/// How many milliseconds of `pauses` lie outside `others`. An edge may be off by the tolerance.
+fn outside(pauses: &[(i64, i64)], others: &[(i64, i64)]) -> i64 {
+    let mut sum = 0;
+    for &(start, end) in pauses {
+        let first = others.partition_point(|(_, to)| to + TOLERANCE_MS <= start);
+        let mut at = start;
+        for (from, to) in &others[first..] {
+            if from - TOLERANCE_MS >= end {
+                break;
+            }
+            sum += (from - TOLERANCE_MS - at).max(0);
+            at = at.max(to + TOLERANCE_MS);
+        }
+        sum += (end - at).max(0);
+    }
+    sum
+}
+
+/// The first of `pauses` that is longer than all pauses of `others` at its place together. Many short
+/// ones close to each other leave nothing outside, but do not make one long pause.
+fn longer_pause(pauses: &[(i64, i64)], others: &[(i64, i64)]) -> Option<(i64, i64)> {
+    pauses.iter().copied().find(|(start, end)| {
+        let first = others.partition_point(|(_, to)| to + TOLERANCE_MS <= *start);
+        let near = others[first..].iter();
+        let near = near.take_while(|(from, _)| from - TOLERANCE_MS < *end);
+        end - start - near.map(|(from, to)| to - from).sum::<i64>() > TOLERANCE_MS
+    })
+}
+
+/// ` (not the same pause at 45.000 s)`, for the first pause that only one of the tracks has.
+fn different_pause(new: &StreamContent, old: &StreamContent) -> String {
+    let only = |pauses: &[(i64, i64)], others: &[(i64, i64)]| {
+        let mut pauses = pauses.iter().copied();
+        pauses.find(|pause| outside(&[*pause], others) > 0)
     };
+    only(&new.pauses, &old.pauses)
+        .or_else(|| longer_pause(&new.pauses, &old.pauses))
+        .or_else(|| only(&lasting(&old.pauses), &new.pauses))
+        .map_or_else(String::new, |(start, _)| {
+            format!(" (not the same pause at {})", seconds(start))
+        })
+}
+
+/// `from 0.000 s to 60.020 s with pauses of 2.000 s, the first at 12.000 s`
+fn times(track: &StreamContent) -> String {
+    let pauses = track.pauses.first().map_or_else(String::new, |(first, _)| {
+        let (length, first) = (seconds(track.pauses_ms), seconds(*first));
+        format!(" with pauses of {length}, the first at {first}")
+    });
     let (start, end) = (seconds(track.start_ms), seconds(track.end_ms));
     format!("from {start} to {end}{pauses}")
 }
@@ -457,6 +521,11 @@ fn of_kind(content: &FileContent, kind: StreamKind, base: i64) -> Vec<StreamCont
     same.map(|stream| StreamContent {
         start_ms: stream.start_ms - base,
         end_ms: stream.end_ms - base,
+        pauses: stream
+            .pauses
+            .iter()
+            .map(|(from, to)| (from - base, to - base))
+            .collect(),
         ..stream.clone()
     })
     .collect()

@@ -287,3 +287,54 @@ async fn journal_mode(pool: &sqlx::SqlitePool) -> String {
         .unwrap();
     mode.to_ascii_lowercase()
 }
+
+#[tokio::test]
+async fn pool_handles_auto_rollback() {
+    let db = voom_test_support::TempDatabase::new().unwrap();
+    let disk = format!("sqlite://{}", db.path().display());
+    for url in [
+        disk.as_str(),
+        "sqlite://file::memory:",
+        "sqlite://demo?mode=%6demory",
+    ] {
+        let pool = connect_or_create(url).await.unwrap();
+        // Force the next checkout through the slot that saw rollback.
+        let mut held = Vec::new();
+        for _ in 1..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let store = StorePool::wrap(&pool);
+        assert_eq!(
+            journal_mode(&pool).await,
+            if url == disk { "wal" } else { "memory" }
+        );
+        sqlx::query("CREATE TABLE marker(id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO marker VALUES (1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = crate::tx::begin_write_first(&store, "seed").await.unwrap();
+        let err = sqlx::query("INSERT OR ROLLBACK INTO marker VALUES (2), (1)")
+            .execute(tx.raw_conn())
+            .await
+            .unwrap_err();
+        assert!(err.as_database_error().unwrap().is_unique_violation());
+        drop(tx);
+        if url == disk {
+            crate::tx::begin_serialized_read(&store, "retry")
+                .await
+                .unwrap()
+                .rollback()
+                .await
+                .unwrap();
+        }
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT id FROM marker")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [1], "{url}");
+    }
+}
