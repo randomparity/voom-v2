@@ -22,6 +22,7 @@ fn primary_file(locator: &str) -> ScanCandidateFile {
 #[test]
 fn request_round_trips_and_rejects_unknown_fields() {
     let request = ScanLibraryRequest {
+        scope: voom_core::ScanScope::Full,
         provider_locator: "/media/library".to_owned(),
         extension_allowlist: vec!["mkv".to_owned()],
     };

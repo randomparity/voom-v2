@@ -183,6 +183,7 @@ define_id!(BackupId);
 define_id!(LibraryId);
 define_id!(StorageRootId);
 define_id!(ScanSessionId);
+define_id!(InventoryEntryId);
 
 // --- External system (Sprint 17, T15) ---
 define_id!(ExternalSystemId);

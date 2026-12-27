@@ -428,6 +428,34 @@ VideoToolbox keeps claim/crash/retirement checks in a separate database.
 
 ### 3. Scan the library
 
+For a large first import, start with metadata. Back up an existing database
+before applying migration 0059 with `voom init`. Deploy protocol 18 on the
+API, agents and workers together.
+
+```
+voom scan --root <storage-root-id> --inventory-only
+voom inventory list --root <storage-root-id> --limit 100
+voom inventory verify --id <inventory-entry-id>
+voom scan-session show --id <scan-session-id>
+```
+
+Inventory reads directory and file metadata. It lists primary files as batches
+commit. Use `--no-wait` to return immediately and browse during the walk.
+Pass the list envelope's `next_cursor` to `--after-id` for another page.
+An inventory ID identifies a path under a root. A null `verified_at` means
+the inventory has no current verification for that entry. A timestamp records
+the last proof. Matching metadata alone cannot establish unchanged content.
+
+Wait for the root to be idle before requesting verification. The request
+returns a session ID and ticket ID. The owner rechecks the directory tree for
+sidecar matches, then processes only the chosen movie and its sidecars. Check
+the session for success. No background sweep starts on its own. An inventory
+that encounters unreadable directories fails and retains accepted sightings.
+
+Inventory withholds changed and missing addresses from new policy inputs until verified again. To verify
+the whole root, refresh snapshots and reconcile missing locations, run a
+full scan. This can read the entire library several times.
+
 ```
 voom scan --root <storage-root-id>
 ```
@@ -444,7 +472,7 @@ Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
 how to select one file. Publishing starts no work by itself.
 
-Only a successful scan tells you what is missing. It marks unseen files of that
+Only a successful full scan reconciles verified locations. It marks unseen files of that
 root as absent. A failed, cancelled or stale scan keeps what it published, marks
 nothing as absent, and can leave the root partly refreshed. `voom scan` and
 `voom scan-session cancel` print a warning that says so. `observation_count`

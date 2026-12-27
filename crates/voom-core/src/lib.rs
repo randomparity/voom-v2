@@ -79,10 +79,10 @@ pub mod ids {
         ArtifactVerificationId, AudioExtractDispatchAttemptId, AudioExtractOperationId,
         AudioSynthesisDispatchAttemptId, AudioSynthesisOperationId, BackupId, BundleId, EventId,
         EvidenceId, ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId,
-        FileLocationId, FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId,
-        MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, OriginalSwapId, PolicyDocumentId,
-        PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId,
-        TicketId, UseLeaseId, WorkerId,
+        FileLocationId, FileVersionId, InventoryEntryId, IssueId, JobId, LeaseId, LibraryId,
+        MediaSnapshotId, MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, OriginalSwapId,
+        PolicyDocumentId, PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId,
+        ScanSessionId, StorageRootId, TicketId, UseLeaseId, WorkerId,
     };
 }
 
@@ -103,7 +103,7 @@ pub mod remux {
 
 pub mod storage {
     pub use crate::taxonomy::storage::{
-        ProviderLocator, ProviderRelativeLocator, StorageProviderKind, StorageRootState,
+        ProviderLocator, ProviderRelativeLocator, ScanScope, StorageProviderKind, StorageRootState,
     };
 }
 
@@ -158,10 +158,10 @@ pub use ids::{
     ArtifactHandleId, ArtifactLocationId, AudioExtractDispatchAttemptId, AudioExtractOperationId,
     AudioSynthesisDispatchAttemptId, AudioSynthesisOperationId, BackupId, BundleId, EventId,
     EvidenceId, ExternalPathMappingId, ExternalSystemId, ExternalSystemLinkId, FileAssetId,
-    FileLocationId, FileVersionId, IssueId, JobId, LeaseId, LibraryId, MediaSnapshotId,
-    MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId, PolicyInputSetId,
-    PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId, TicketId, UseLeaseId,
-    WorkerId,
+    FileLocationId, FileVersionId, InventoryEntryId, IssueId, JobId, LeaseId, LibraryId,
+    MediaSnapshotId, MediaVariantId, MediaWorkId, NodeId, NodeIncarnationId, PolicyDocumentId,
+    PolicyInputSetId, PolicySyntheticTargetId, PolicyVersionId, ScanSessionId, StorageRootId,
+    TicketId, UseLeaseId, WorkerId,
 };
 pub use issue::{IssuePriority, IssueSeverity};
 pub use operation_kind::OperationKind;
@@ -177,7 +177,7 @@ pub use remux::{
     is_supported_remux_container,
 };
 pub use storage::{
-    ProviderLocator, ProviderRelativeLocator, StorageProviderKind, StorageRootState,
+    ProviderLocator, ProviderRelativeLocator, ScanScope, StorageProviderKind, StorageRootState,
 };
 pub use taxonomy::execution_vocab::{
     NodeIncarnationEndReason, NodeIncarnationStatus, NodeKind, NodeStatus, WorkerKind,
@@ -220,4 +220,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;

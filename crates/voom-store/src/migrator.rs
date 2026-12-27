@@ -114,6 +114,7 @@ const MIGRATION_0057_SQL: &str = include_str!("../../../migrations/0057_original
 /// Migration 0058 (physical version 20): deleting held files, and the free space of storage roots
 /// (issue #1291, ADR 0185). Rebuilds `original_swaps`; see the file header.
 const MIGRATION_0058_SQL: &str = include_str!("../../../migrations/0058_purge_held_originals.sql");
+const MIGRATION_0059_SQL: &str = include_str!("../../../migrations/0059_inventory.sql");
 
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
@@ -268,6 +269,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("purge_held_originals"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0058_SQL),
+            false,
+        ),
+        Migration::new(
+            21,
+            Cow::Borrowed("inventory"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0059_SQL),
             false,
         ),
     ]),

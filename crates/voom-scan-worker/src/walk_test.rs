@@ -425,6 +425,16 @@ fn depth_overflow_degrades_to_a_counted_skip() {
     // instead of recursing without bound.
     assert!(outcome.candidates.is_empty());
     assert!(outcome.skipped_count >= 1);
+    // A skipped subtree cannot justify marking unseen inventory entries missing.
+    let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+    let incomplete = walk_root(
+        dir.path(),
+        &[],
+        &AtomicU64::new(0),
+        &voom_core::ScanScope::Inventory,
+        Some(sender),
+    );
+    assert!(incomplete.is_err());
 }
 
 #[test]
@@ -557,6 +567,8 @@ fn a_file_that_cannot_be_looked_at_is_named() {
 fn walker(root: &Path) -> Walker<'_> {
     static PROGRESS: AtomicU64 = AtomicU64::new(0);
     Walker {
+        inventory: None,
+        coverage_errors: 0,
         canonical_root: root.canonicalize().unwrap(),
         extension_allowlist: &[],
         progress: &PROGRESS,
