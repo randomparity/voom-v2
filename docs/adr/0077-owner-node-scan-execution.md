@@ -171,6 +171,7 @@ files.
 - This needs the main file that the sidecar is recorded with. If another main file without evidence
   took its place or appeared beside it, the sidecar is still retired, and the next scan with evidence
   adds it as a new file.
+- The same happens to a sidecar outside a folder that could not be read, if its main file is inside.
 - Files that earlier scans recorded twice are not merged.
 
 ## Considered & rejected
