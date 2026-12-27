@@ -1293,7 +1293,12 @@ start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 The run replaces only originals that it converted itself. A run with `--resume-job-id` also replaces
 those that the interrupted run converted, also if that one had no `--replace-originals`. It does this
 one file after the other, before it converts anything, which can take long for many files. Use
-`voom original replace --job <job_id>` for files that another job converted.
+`voom original replace --job <job_id>` for files that another job converted. A file that is listed under
+`unfinished` is refused as "not a finished file" until the job named there is resumed and finishes it.
+Files that the policy blocked partway are refused as well, although `unfinished` does not list them.
+So are files that were converted in the same phase as a `verify artifact` step, or in a phase with
+another step that failed, and a resume does not change that. Give `verify artifact` and each step that
+changes the file a phase of its own.
 
 ### Delete held originals
 
