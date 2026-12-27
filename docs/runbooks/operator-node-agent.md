@@ -368,7 +368,7 @@ When the deadline abandons settlement, the agent still attempts the deactivation
 incarnation can be recorded `retired` with reason `graceful_shutdown` while the leases it held
 were abandoned mid-settlement and stay live until the lease TTL expires. Nothing in the
 incarnation record distinguishes that from a clean stop. The signals are the agent's non-zero
-exit and its stderr naming a shutdown budget — and the agent has no log output, so a supervisor
+exit and its stderr naming a shutdown budget — and the agent logs nothing else, so a supervisor
 that records only exit status keeps no trace of which it was. When reading incarnation history,
 check for held leases rather than inferring them from the reason.
 
@@ -376,7 +376,7 @@ check for held leases rather than inferring them from the reason.
 leave a worker process behind: a child the kernel cannot kill is abandoned 1 s after `SIGKILL`,
 and if the whole sequence overruns its bound the agent aborts mid-reap and the child is
 `SIGKILL`ed without its grace. In both cases the process is reparented to init, the error the
-supervisor returns is discarded, and the agent has no log output — so after an unexplained stop,
+supervisor returns is discarded, and the agent does not log it — so after an unexplained stop,
 or any exit reporting a shutdown budget or the tail bound, check for leftover worker processes
 holding a GPU, a mount, or a port before starting a replacement agent. See
 [ADR 0088](../adr/0088-bounded-node-agent-shutdown.md).
@@ -405,9 +405,17 @@ After any stop that reports the tail bound:
    whether the commit can be finished or needs a human, and it is the only thing that will tell
    you which of the candidates was actually mid-commit.
 
-The agent has no log output and the backstop error names no artifact, so this search is the
+The agent does not log the abandoned drive and the backstop error names no artifact, so this search is the
 whole detection path. Keep the candidate set small by not stopping an agent during a large
 commit when that is avoidable.
+
+**A commit that the control plane refuses does not stop the agent.** When the lease of a job ends
+while its result is being committed, that job fails and the agent logs the warning
+`commit_intent_set_aside` with the `intent_id` and the reason. It goes on with its other work and
+leaves this commit alone. A commit that the agent had started (receipt `applying` or `applied`)
+cannot be finished or abandoned after that: `voom artifact recover-commit` returns `CONFLICT`
+("lease N is …, not held" or "requires an operator"), and later runs refuse the same source file with
+"multiple live rooted source locations". The source file itself is unchanged.
 
 **An extraction group that can never finish is released as a whole, never member by member.**
 The outputs of one audio extraction share one commit group. `recover-commit` on a member only

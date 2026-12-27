@@ -235,6 +235,7 @@ async fn read_prepare_inputs(
     let (target_storage_root_id, target_relative_locator, resolved_target_path) =
         crate::operation_source::resolve_pre_promotion_target(
             cp,
+            tx,
             "artifact commit",
             source.source_storage_root_id,
             &input.target_path,
@@ -321,7 +322,7 @@ async fn agree_commit_scope(
     resolved_target_path: PathBuf,
 ) -> Result<AgreedCommitScope, PrepareCommitError> {
     let (staging_root_id, staging_locator, staging_root_owner) =
-        resolve_staging_rooted_address(cp, staged_path, context).await?;
+        resolve_staging_rooted_address(cp, tx, staged_path, context).await?;
     let target_root = cp
         .libraries()
         .get_library_root_in_tx(tx, inputs_target_storage_root_id)
@@ -670,6 +671,7 @@ pub(super) fn expected_facts_from_verification(
 /// canonicalized but bytes are never opened.
 async fn resolve_staging_rooted_address(
     cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
     staged_path: &Path,
     context: &PreMutationContext,
 ) -> Result<
@@ -681,7 +683,8 @@ async fn resolve_staging_rooted_address(
     PrepareCommitError,
 > {
     let roots = cp
-        .list_library_roots(None)
+        .libraries()
+        .list_library_roots_in_tx(tx)
         .await
         .map_err(|err| pre_mutation_error(context, &err))?;
     let mut best: Option<(usize, &LibraryRoot)> = None;
