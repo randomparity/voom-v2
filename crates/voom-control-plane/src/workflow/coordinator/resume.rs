@@ -440,7 +440,7 @@ impl ControlPlane {
 
     /// The result of the prior run is gone, and the file is back at an earlier version. The phases
     /// that made the result are recorded as done, so only a new run can do them again. A file that
-    /// was finished stays finished.
+    /// was finished stays finished, also one that the policy blocked, which has no tickets.
     async fn lost_result(
         &self,
         prior_job_id: JobId,
@@ -448,11 +448,16 @@ impl ControlPlane {
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
     ) -> Result<LeftOut, VoomError> {
+        let mut ended = false;
         let blocked = match prior.rows.last() {
             Some(last) if last.outcome == FilePhaseOutcome::Blocked => {
+                ended = last.ticket_ids.is_empty();
                 Some((last.phase_ordinal, last.ticket_ids.clone()))
             }
-            _ if state.phase_complete => None,
+            _ if state.phase_complete => {
+                ended = true;
+                None
+            }
             _ => {
                 let ordinal = state.next_ordinal;
                 let ticket_ids = self
@@ -461,7 +466,7 @@ impl ControlPlane {
                 Some((ordinal, ticket_ids))
             }
         };
-        let finished = prior.progress.state == FileProgressState::Terminal && blocked.is_none();
+        let finished = prior.progress.state == FileProgressState::Terminal && ended;
         let reason = (!finished).then(|| {
             format!(
                 "its converted file, version {}, is gone or has changed; a new run works on \

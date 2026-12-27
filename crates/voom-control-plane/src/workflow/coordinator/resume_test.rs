@@ -719,8 +719,9 @@ async fn a_lost_result_blocks_the_phase_after_it() {
     record_file_phase(&cp, prior, 0, "movie", committed, Some(made)).await;
     retire_version(&cp, made).await;
 
-    for ended in [false, true] {
-        if ended {
+    // The run was interrupted, the policy blocked the file, or a step failed.
+    for run in ["interrupted", "blocked", "failed"] {
+        if run == "blocked" {
             record_file_phase(&cp, prior, 1, "movie", blocked, None).await;
             let progress = cp.workflow_progress();
             progress
@@ -732,20 +733,32 @@ async fn a_lost_result_blocks_the_phase_after_it() {
                 .await
                 .unwrap();
         }
+        if run == "failed" {
+            let state = TicketState::Failed;
+            let ticket = phase_node_ticket(&cp, prior, 1, "movie", made.0, state).await;
+            sqlx::query(
+                "UPDATE workflow_file_phase_summaries SET ticket_ids = json_array(?) \
+                 WHERE phase_ordinal = 1",
+            )
+            .bind(i64::try_from(ticket.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        }
         let prepared = cp
             .prepare_resume(prior, vec![phase_file(&cp, source, "movie").await], 3)
             .await
             .unwrap();
 
-        assert!(prepared.files.is_empty(), "{ended}");
-        assert!(prepared.left_out.is_some(), "{ended}");
+        assert!(prepared.files.is_empty(), "{run}");
+        assert_eq!(prepared.left_out.is_some(), run != "blocked", "{run}");
         assert_eq!(prepared.run_starts[0].starting_file_version_id, made);
         let seeds: Vec<_> = prepared
             .seeds
             .iter()
             .map(|seed| (seed.phase_ordinal, seed.outcome))
             .collect();
-        assert_eq!(seeds, [(0, committed), (1, blocked)], "{ended}");
+        assert_eq!(seeds, [(0, committed), (1, blocked)], "{run}");
     }
 }
 

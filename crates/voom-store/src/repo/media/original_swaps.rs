@@ -33,15 +33,18 @@ pub enum OriginalSwapState {
     Deleted,
 }
 
-/// What still works on a version of a file, as a table for a `WITH`.
-const WORK: &str = "work(what, version_id) AS MATERIALIZED ( \
+/// What still works on a version of a file, as a table for a `WITH`. A ticket that waits is never
+/// leased once its job has ended, so it is no work.
+const WORK: &str = "live(id, payload) AS ( \
+     SELECT tickets.id, payload FROM tickets LEFT JOIN jobs ON jobs.id = job_id \
+     WHERE tickets.state = 'leased' \
+        OR (tickets.state IN ('pending', 'ready') AND (job_id IS NULL OR jobs.state = 'open'))), \
+     work(what, version_id) AS MATERIALIZED ( \
      SELECT 'record ' || id, \
-            json_extract(payload, '$.rendered_payload.source_file_version_id') \
-     FROM tickets WHERE state IN ('pending', 'ready', 'leased') \
+            json_extract(payload, '$.rendered_payload.source_file_version_id') FROM live \
      UNION ALL \
      SELECT 'record ' || id, \
-            json_extract(payload, '$.rendered_payload.original_file_version_id') \
-     FROM tickets WHERE state IN ('pending', 'ready', 'leased') \
+            json_extract(payload, '$.rendered_payload.original_file_version_id') FROM live \
      UNION ALL \
      SELECT 'job ' || jobs.id, starts.starting_file_version_id FROM jobs \
      JOIN workflow_file_run_starts starts ON starts.job_id = jobs.id \

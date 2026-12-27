@@ -277,9 +277,11 @@ async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
     let raw = crate::test_support::fresh_initialized_pool_at(tmp.path())
         .await
         .unwrap();
-    crate::test_support::seed_synthetic_rooted_locations(&raw, 1, 10)
-        .await
-        .unwrap();
+    for (first, count) in [(1, 10), (200, 5)] {
+        crate::test_support::seed_synthetic_rooted_locations(&raw, first, count)
+            .await
+            .unwrap();
+    }
     let pool: StorePool = raw.into();
     let repo = SqliteOriginalSwapRepo::new(pool.clone());
     let at = OffsetDateTime::from_unix_timestamp(100).unwrap();
@@ -293,25 +295,37 @@ async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
         "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
          produced_from_version_id, created_at) \
          SELECT value, value / 10, value, 1, 'transcode', value / 10, '2026-01-01T00:00:00Z' \
-         FROM json_each('[11, 12, 21, 22, 31, 32, 41, 51, 61, 71, 81, 91, 92]')",
-        // Every converted file is gone, but for the last one of file 2. The original of file 3 is
+         FROM json_each('[11, 12, 21, 22, 31, 41, 51, 61, 71, 81, 82, 91, 92, 101, 2031, 2041]')",
+        // The converted files are gone, but for the last one of file 2 and the first one of file 9.
+        "UPDATE file_locations SET file_version_id = 22 WHERE id = 200",
+        "UPDATE file_locations SET file_version_id = 91 WHERE id = 201",
+        // Version 12 of file 1 and the original of file 3 were retired. The original of file 10 is
         // gone too.
-        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 3",
-        "UPDATE file_locations SET file_version_id = 22 WHERE id = 9",
-        // The first of the two later versions of file 9 is still there.
-        "UPDATE file_locations SET file_version_id = 91 WHERE id = 10",
-        // Something works on files 4, 5 and 6.
+        "UPDATE file_locations SET file_version_id = 12 WHERE id = 202",
+        "UPDATE file_versions SET retired_at = '2026-01-01T00:00:00Z' WHERE id IN (12, 3)",
+        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 10",
+        // Something works on files 4, 5, 6, 203 and 204.
         "INSERT INTO tickets (id, kind, state, payload, next_eligible_at, created_at, \
-         state_changed_at) VALUES (1, 'test', 'ready', \
+         state_changed_at, job_id) VALUES (1, 'test', 'ready', \
          '{\"rendered_payload\": {\"source_file_version_id\": 41}}', \
-         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1), \
          (2, 'test', 'ready', '{\"rendered_payload\": {\"original_file_version_id\": 5}}', \
-         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
         "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
          VALUES (1, 'test', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         "INSERT INTO workflow_file_run_starts \
          (job_id, branch_id, starting_file_version_id, starting_phase_ordinal) \
          VALUES (1, 'six', 6, 0)",
+        "INSERT INTO artifact_commit_intents (id, commit_record_id, artifact_handle_id, \
+         source_file_version_id, verification_id, staging_location_id, staging_location_epoch, \
+         source_storage_root_id, source_provider_relative_locator, target_storage_root_id, \
+         target_root_epoch, target_provider_relative_locator, owner_node_id, expected_facts, \
+         state, requested_at, authorized_at, terminal_at, commit_fence, owner_incarnation_id) \
+         SELECT value, value, value, value, value, value, 0, 1, value, 1, 0, value, 1, '{}', \
+         iif(value = 203, 'authorized', 'recovery_required'), '2026-01-01T00:00:00Z', \
+         '2026-01-01T00:00:00Z', iif(value = 203, NULL, '2026-01-01T00:00:00Z'), \
+         zeroblob(32), 'agent' \
+         FROM json_each('[203, 204]')",
     ] {
         sqlx::query(sql).execute(tx.raw_conn()).await.unwrap();
     }
@@ -330,9 +344,18 @@ async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
     }
 
     for (sql, expected) in [
-        ("SELECT 1", vec![11, 12, 81, 92]),
-        ("UPDATE tickets SET state = 'failed'", vec![41, 51]),
+        ("SELECT 1", vec![11, 81, 82, 92]),
+        ("UPDATE tickets SET state = 'pending'", vec![]),
+        ("UPDATE tickets SET state = 'leased'", vec![]),
         ("UPDATE jobs SET state = 'failed'", vec![61]),
+        // The job of the first one has ended.
+        ("UPDATE tickets SET state = 'ready'", vec![41]),
+        ("UPDATE tickets SET state = 'failed'", vec![51]),
+        (
+            "UPDATE artifact_commit_intents SET state = 'completed', commit_fence = NULL, \
+             terminal_at = requested_at",
+            vec![2031, 2041],
+        ),
         ("UPDATE original_swaps SET state = 'deleted'", vec![71]),
     ] {
         sqlx::query(sql).execute(tx.raw_conn()).await.unwrap();
