@@ -64,19 +64,24 @@ pub(super) async fn abort_commit(
     let started = intent.state == ArtifactCommitIntentState::RecoveryRequired
         || intent.receipt.is_some()
         || intent.supplemental_receipt.is_some();
-    if started
-        && !crate::artifact::publication::job_lease_ended_in_tx(
+    if started {
+        let lease_ended = crate::artifact::publication::job_lease_ended_in_tx(
             cp,
             &mut tx,
             intent.verification_id,
             now,
         )
-        .await?
-    {
-        return Err(VoomError::Conflict(format!(
-            "commit intent {intent_id} has started and can still be finished; it can be aborted \
-             only after the lease of its job has ended"
-        )));
+        .await?;
+        let reason = match lease_ended {
+            Some(true) => None,
+            Some(false) => Some("it can be aborted only after the lease of its job has ended"),
+            None => Some("it belongs to no job of a node, so recover it without aborting it"),
+        };
+        if let Some(reason) = reason {
+            return Err(VoomError::Conflict(format!(
+                "commit intent {intent_id} has started and can still be finished; {reason}"
+            )));
+        }
     }
     // Prepare and authorize are the only pre-journal transitions (epochs
     // zero and one). A surviving later epoch contradicts a missing receipt.
@@ -219,9 +224,10 @@ pub(super) async fn abandon_extraction_group(
 fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomError> {
     let expected = match intent.state {
         ArtifactCommitIntentState::Pending => 0,
-        ArtifactCommitIntentState::Authorized => 1,
+        // A refused authorization aborts a pending member.
+        ArtifactCommitIntentState::Authorized | ArtifactCommitIntentState::Aborted => 1,
         ArtifactCommitIntentState::RecoveryRequired => 2,
-        ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted => return Ok(()),
+        ArtifactCommitIntentState::Completed => return Ok(()),
     };
     if intent.receipt.is_none()
         && intent.supplemental_receipt.is_none()

@@ -1005,20 +1005,20 @@ fn stored_compatibility_settings(
 }
 
 /// Whether the job that made the verified file has lost its lease. The commit can then no longer be
-/// finished, because `guard_context_in_tx` refuses it. `false` for a commit without a job.
+/// finished, because `guard_context_in_tx` refuses it. `None` for a commit without a job.
 pub(crate) async fn job_lease_ended_in_tx(
     cp: &ControlPlane,
     tx: &mut StoreTx<'_>,
     verification_id: voom_core::ids::ArtifactVerificationId,
     now: OffsetDateTime,
-) -> Result<bool, VoomError> {
+) -> Result<Option<bool>, VoomError> {
     let verification = cp
         .artifacts()
         .get_verification_in_tx(tx, verification_id)
         .await?
         .ok_or_else(|| VoomError::database("commit verification missing".to_owned()))?;
     if verification.report.get("remote_completion").is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let context: RemoteMediaCompletionContext =
         decode_report(&verification.report, "remote_completion")?;
@@ -1027,7 +1027,9 @@ pub(crate) async fn job_lease_ended_in_tx(
         .get_in_tx(tx, context.lease_id)
         .await?
         .ok_or_else(|| VoomError::database(format!("commit lease {} missing", context.lease_id)))?;
-    Ok(lease.state != LeaseState::Held || lease.expires_at <= now)
+    Ok(Some(
+        lease.state != LeaseState::Held || lease.expires_at <= now,
+    ))
 }
 
 async fn guard_context_in_tx(

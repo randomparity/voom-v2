@@ -395,8 +395,8 @@ async fn recover_commit(
 fn abort_warning(report: &CommitArtifactReport) -> Option<String> {
     report.target_may_exist.then(|| {
         format!(
-            "a new file can be at `{}`; VOOM left it there and does not record it. If it is the \
-             file that VOOM made and you do not need it, delete it yourself",
+            "a new file can be at `{}`; VOOM left it there and does not record it. If VOOM made \
+             it, delete it or move it away before you run the policy again",
             report.target_path.display()
         )
     })

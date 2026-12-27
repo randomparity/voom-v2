@@ -83,7 +83,8 @@ finished nor abandoned, and its staging location blocked every later run of the 
 - The effects are the same as for a receiptless commit: the intent is aborted, the record fails, the staging
   location is retired, and no bytes are touched.
 - The new file can be at the target path. The report says so and the command prints the path in a warning.
-  The catalog does not record the file, and the operator decides about it.
+  The catalog does not record the file. The operator must delete it or move it before the policy runs again,
+  because a rerun of an added audio track reuses its target path and refuses other bytes there.
 - While the lease is held, the commit can still be finished, so the command refuses it. A started commit
   without a remote job stays refused too.
 - The check of the pre-journal epoch applies only to a commit that has not started.

@@ -106,3 +106,6 @@ record open. The group could then never finish, and abandonment refused it becau
 A member without receipts whose intent is `aborted` is now admitted. Its intent stays as it is; its record
 fails and its staging pin is retired with the others. A `completed` member, and an `aborted` one with a
 receipt, are still refused.
+
+Not solved: once the lease of the job has ended, the agent can no longer re-observe a target. A group with a
+started member that has no such report by then can be neither finished nor abandoned.
