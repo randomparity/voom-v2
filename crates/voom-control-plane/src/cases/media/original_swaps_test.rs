@@ -527,6 +527,10 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
             "UPDATE workflow_file_progress SET state = 'terminal', terminal_at = admitted_at",
         ),
         (
+            "UPDATE workflow_file_progress SET next_phase_ordinal = 0",
+            "UPDATE workflow_file_progress SET next_phase_ordinal = 1",
+        ),
+        (
             "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 3",
             "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 2",
         ),
@@ -542,17 +546,44 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
         run(&library.cp, revert).await;
     }
 
-    // Another job went on from there and had nothing left to do.
+    // #1355: a new run found the half-converted file, had nothing to do and checked it.
     for sql in [
         blocked,
         "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
          VALUES (91, 'k', 'succeeded', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-        "INSERT INTO workflow_file_run_starts VALUES (91, 'film', 2, 1)",
+        "INSERT INTO workflow_file_run_starts VALUES (91, 'film', 2, 0)",
         "INSERT INTO workflow_file_progress VALUES (91, 'film', 1, 1, 'terminal', 2, \
          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO artifact_handles (id, privacy_class, durability_class, allowed_access_modes, \
+             mutability, created_at) \
+         VALUES (92, 'p', 'd', '[]', 'immutable', '2026-01-01T00:00:00Z')",
+        "INSERT INTO artifact_locations (id, artifact_handle_id, kind, value, observed_at) \
+         VALUES (92, 92, 'local_path', '/out/Film-1.mkv', '2026-01-01T00:00:00Z')",
+        "INSERT INTO artifact_verifications (id, artifact_handle_id, artifact_location_id, path, \
+             worker_id, status, expected_size_bytes, expected_checksum, observed_size_bytes, \
+             observed_checksum, report, started_at, finished_at) \
+         SELECT 92, 92, 92, '/out/Film-1.mkv', MIN(id), 'succeeded', 1, 'c', 1, 'c', '{}', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z' FROM workers",
+        "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
+             ticket_ids, produced_file_version_id, produced_file_location_id, \
+             artifact_handle_id, artifact_verification_id, reprobe_snapshot_id, outcome, \
+             created_at) \
+         VALUES (92, 91, 1, 'film', '[91]', 2, 2, 92, 92, 90, 'verified', \
+             '2026-01-01T00:00:00Z')",
     ] {
         run(&library.cp, sql).await;
     }
+    let refused = library.cp.replace_checked_original(record).await;
+    assert_refused(refused, ErrorCode::Conflict, "is not a finished file");
+
+    // A resume of job 90 has its rows.
+    let copied = "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
+             ticket_ids, produced_file_version_id, produced_file_location_id, \
+             reprobe_snapshot_id, outcome, created_at) \
+         SELECT 93, 91, 0, branch_id, ticket_ids, produced_file_version_id, \
+             produced_file_location_id, reprobe_snapshot_id, outcome, created_at \
+         FROM workflow_file_phase_summaries WHERE id = 90";
+    run(&library.cp, copied).await;
     library.cp.replace_checked_original(record).await.unwrap();
 }
 

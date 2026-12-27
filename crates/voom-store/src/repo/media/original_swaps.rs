@@ -514,7 +514,10 @@ impl SqliteOriginalSwapRepo {
         .map_err(|error| VoomError::database_context("work on a file", error))
     }
 
-    /// Whether a job got through all phases of its policy with this version as the result.
+    /// Whether a job made this version and got through all phases of its policy with it. A resume has
+    /// the rows of the job before it. A run that began with the version and had nothing to do does not
+    /// count: an earlier job can have left the file half converted. The cursor of a file that a resume
+    /// left out is at the first phase.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
@@ -527,17 +530,16 @@ impl SqliteOriginalSwapRepo {
             "SELECT EXISTS (SELECT 1 FROM workflow_file_run_starts run \
              JOIN workflow_file_progress progress \
                  ON progress.job_id = run.job_id AND progress.branch_id = run.branch_id \
-             WHERE progress.state = 'terminal' \
+             WHERE progress.state = 'terminal' AND progress.next_phase_ordinal > 0 \
                AND NOT EXISTS (SELECT 1 FROM workflow_file_phase_summaries phase \
                    WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
                      AND phase.outcome = 'blocked') \
-               AND ?1 = COALESCE( \
-                   (SELECT phase.produced_file_version_id \
-                    FROM workflow_file_phase_summaries phase \
-                    WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
-                      AND phase.produced_file_version_id IS NOT NULL \
-                    ORDER BY phase.phase_ordinal DESC LIMIT 1), \
-                   run.starting_file_version_id))",
+               AND ?1 = (SELECT phase.produced_file_version_id \
+                   FROM workflow_file_phase_summaries phase \
+                   WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
+                     AND phase.outcome = 'committed' \
+                     AND phase.produced_file_version_id IS NOT NULL \
+                   ORDER BY phase.phase_ordinal DESC LIMIT 1))",
         )
         .bind(number(version.0)?)
         .fetch_one(tx.raw_conn())

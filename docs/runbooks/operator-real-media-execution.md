@@ -1293,7 +1293,8 @@ start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 The run replaces only originals that it converted itself. A run with `--resume-job-id` also replaces
 those that the interrupted run converted, also if that one had no `--replace-originals`. It does this
 one file after the other, before it converts anything, which can take long for many files. Use
-`voom original replace --job <job_id>` for files that another job converted.
+`voom original replace --job <job_id>` for files that another job converted. A file that is listed under
+`unfinished` is refused as "not a finished file" until the job named there is resumed and finishes it.
 
 ### Delete held originals
 

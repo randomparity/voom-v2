@@ -78,3 +78,13 @@ A converted file can be compared with its original (ADR 0183), and scans leave o
 - **Have the agent try a stuck replacement again by itself.** judgment: it would move files at a moment
   nobody chose, perhaps during a scan, and the cause usually needs a person.
 - **Record the moves as events.** judgment: the row has the same facts, and `voom file explain` shows it.
+
+## Later decision: a run with nothing to do finishes no file (2026-12-27, #1355)
+
+- Point 2 counted the version that a run began with as its result if the run made no new one. So a file
+  that an earlier job had left half converted became replaceable once a new run had skipped it.
+- Only a job that made the version counts now, or a resume of that job, which has its rows. A file that
+  a resume left out (ADR 0009) does not count either.
+- To replace such a file, resume the job that made it. If that job cannot finish the file, for example
+  because its policy blocked it, VOOM does not replace the original with this version, also when a run
+  with another policy has nothing to do for it.
