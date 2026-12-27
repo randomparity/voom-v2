@@ -1000,6 +1000,7 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
     ];
     let mut sql = "INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) \
                    SELECT 2, kind, state, priority, created_at, updated_at FROM jobs; \
+         UPDATE jobs SET policy_version_id = 4; \
          INSERT INTO file_versions \
              (id, file_asset_id, content_hash, size_bytes, produced_by, created_at) \
          SELECT value, 1, 'hash-' || value, 100, 'ingest', created_at \
@@ -1014,7 +1015,7 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
                 sql,
                 "INSERT INTO workflow_file_run_starts VALUES ({job}, '{branch}', {version}, 0); \
                  INSERT INTO workflow_file_progress VALUES ({job}, '{branch}', {ordinal}, 0, \
-                     '{state}', 0, 'then', iif('{state}' = 'terminal', 'then', NULL)); "
+                     '{state}', 1, 'then', iif('{state}' = 'terminal', 'then', NULL)); "
             )
             .unwrap();
         }
@@ -1041,10 +1042,29 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
     });
     assert_eq!(found, expected);
 
-    // Job 2 copied version 5 from job 1, whose step made it.
-    for (job, other, versions) in [(1, 2, 8..=8), (2, 1, 2..=7)] {
+    // Job 2 copied version 5 from job 1, whose step made it. What a job did for another policy, or for
+    // an unknown one, does not finish a file.
+    for (job, other, versions, done, policy) in [
+        (1, 2, 8..=8, 8, "4"),
+        (2, 1, 2..=7, 3, "4"),
+        (2, 1, 2..=7, 0, "5"),
+        (2, 1, 2..=7, 0, "NULL"),
+    ] {
+        let sql = format!("UPDATE jobs SET policy_version_id = {policy} WHERE id = 2");
+        sqlx::raw_sql(&sql).execute(&repo.pool).await.unwrap();
         let made = repo.versions_made_by_other_jobs(JobId(job)).await.unwrap();
-        let expected = versions.map(|version| (FileVersionId(version), JobId(other)));
+        let expected = versions.map(|version| {
+            let finished = version == done;
+            let job_id = JobId(other);
+            (FileVersionId(version), OtherResult { job_id, finished })
+        });
         assert_eq!(made, expected.collect());
     }
+
+    // The cursor of a file whose result was lost is at the first phase.
+    let sql = "UPDATE jobs SET policy_version_id = 4; \
+         UPDATE workflow_file_progress SET next_phase_ordinal = 0";
+    sqlx::raw_sql(sql).execute(&repo.pool).await.unwrap();
+    let made = repo.versions_made_by_other_jobs(JobId(1)).await.unwrap();
+    assert!(made.values().all(|other| !other.finished));
 }

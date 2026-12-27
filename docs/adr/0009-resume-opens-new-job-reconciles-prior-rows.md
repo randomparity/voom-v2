@@ -240,7 +240,11 @@ other files of the interrupted job could not be finished.
 
 - The resume leaves such a file out, names the other job and goes on with the other files. It is
   marked like a lost result, so later resumes name it too, and only a new run works on it again.
-- The proof is a committed phase row of another job for the present version. If the ticket of such a
+- If the other job finished the file for the same policy version, nothing is left to do. The file is
+  left out without a message and does not make the resume fail. After a large new run, the error
+  would otherwise name each file of the library.
+- The proof is a committed phase row of another job for the present version, which must be newer than the
+  result of the resumed job. If the ticket of such a
   row belongs to the resumed job itself, a resume copied the row, and it does not count.
 - A version without such proof still makes the resume fail, for example if the other job stopped
   before it recorded the phase.

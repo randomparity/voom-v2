@@ -13,7 +13,7 @@ use voom_store::repo::execution::workflow_progress::{
 };
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, FilePhaseSummary, FileRunHistory, FileRunStart, NewFileRunHistory,
-    NewFileRunStart,
+    NewFileRunStart, OtherResult,
 };
 use voom_store::repo::media::identity::FileLocationAddress;
 
@@ -67,8 +67,8 @@ struct PriorBranch<'a> {
     progress: &'a FileProgress,
     rows: &'a [&'a FilePhaseSummary],
     inherited: &'a [&'a FileRunHistory],
-    /// Another job that made the present version of the file.
-    made_since: Option<JobId>,
+    /// What another job did, if it made the present version of the file.
+    made_since: Option<OtherResult>,
 }
 
 struct PreparedResumeBranch {
@@ -435,19 +435,29 @@ impl ControlPlane {
         state: &PriorBranchState,
     ) -> Result<Option<LeftOut>, VoomError> {
         let changed = file.version_id != state.recorded_tip;
-        let made_since = prior.made_since.filter(|_| changed).map(|job| {
-            let version = file.version_id;
+        let made_since = prior
+            .made_since
+            .filter(|_| file.version_id > state.recorded_tip);
+        if made_since.is_some_and(|other| other.finished) {
+            // Nothing is left to do for the file, and this run has nothing to deliver.
+            return Ok(Some(LeftOut {
+                blocked: None,
+                reason: None,
+                needs_new_run: false,
+            }));
+        }
+        let made_since = made_since.map(|other| {
             format!(
-                "job {job} has made its version {version} since; a new run goes on with that one"
+                "job {} recorded a newer version of it, {}; resume that job if it was interrupted, \
+                 otherwise start a new run",
+                other.job_id, file.version_id
             )
         });
         if needs_new_run(prior.progress, state) {
             let reason = made_since.unwrap_or_else(|| {
-                format!(
-                    "an earlier resume found its converted file, version {}, gone or changed; a \
-                     new run works on version {} again",
-                    state.recorded_tip, file.version_id
-                )
+                "an earlier resume left it out, because the result of its phases was lost or \
+                 outdated; start a new run"
+                    .to_owned()
             });
             return Ok(Some(LeftOut {
                 blocked: None,
@@ -903,8 +913,8 @@ fn validate_prior_row_shape(
     })
 }
 
-/// Whether an earlier resume left the file out because its result was lost or outdated. [`leave_out`] put the
-/// cursor back to the first phase then, although all phases are recorded.
+/// Whether an earlier resume left the file out because its result was lost or outdated. [`leave_out`]
+/// put the cursor back to the first phase then, although all phases are recorded.
 fn needs_new_run(progress: &FileProgress, state: &PriorBranchState) -> bool {
     progress.state == FileProgressState::Terminal
         && progress.next_phase_ordinal == 0

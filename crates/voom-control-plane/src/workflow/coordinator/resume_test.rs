@@ -737,11 +737,9 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
         let expected = [
             "its converted file, version 5, is gone or has changed; a new run works on version 2 \
              again",
-            "an earlier resume found its converted file, version 5, gone or changed; a new run \
-             works on version 2 again",
-            "an earlier resume found its converted file, version 5, gone or changed; a new run \
-             works on version 5 again",
-        ][attempt];
+            "an earlier resume left it out, because the result of its phases was lost or outdated; \
+             start a new run",
+        ][attempt.min(1)];
         let expected = format!("file unfinished cannot be resumed: {expected}");
         assert!(reason.contains(&expected), "{reason}");
         prior = error.partial.unwrap().job_id;
@@ -758,7 +756,7 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
 #[tokio::test]
 async fn a_resume_leaves_out_files_that_another_job_has_converted_since() {
     let (cp, _tmp) = cp().await;
-    let branches = ["finished", "next", "waiting"];
+    let branches = ["finished", "next", "waiting", "done"];
     let mut versions = Vec::new();
     let mut starts = Vec::new();
     for branch in branches {
@@ -772,21 +770,27 @@ async fn a_resume_leaves_out_files_that_another_job_has_converted_since() {
         });
     }
     let mut prior = open_workflow_job(&cp).await;
-    record_run_starts(&cp, prior, starts).await;
+    record_run_starts(&cp, prior, starts.clone()).await;
     for branch in &branches[..2] {
         record_file_phase(&cp, prior, 0, branch, FilePhaseOutcome::Skipped, None).await;
     }
-    cp.workflow_progress()
-        .begin_file_terminalization(prior, "finished")
-        .await
-        .unwrap();
-    cp.workflow_progress()
-        .mark_file_terminal(prior, "finished", T0)
-        .await
-        .unwrap();
-
     let other = open_workflow_job(&cp).await;
-    for index in [0, 2] {
+    record_run_starts(&cp, other, starts).await;
+    for (job, branch) in [(prior, "finished"), (other, "done")] {
+        let progress = cp.workflow_progress();
+        progress
+            .begin_file_terminalization(job, branch)
+            .await
+            .unwrap();
+        progress.mark_file_terminal(job, branch, T0).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE workflow_file_progress SET next_phase_ordinal = 1 WHERE state = 'terminal'",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    for index in [0, 2, 3] {
         let hash = format!("{index}-new");
         let made = advance_chain_tip(&cp, versions[index], &hash, reprobe_payload("hevc")).await;
         let committed = FilePhaseOutcome::Committed;
@@ -801,6 +805,10 @@ async fn a_resume_leaves_out_files_that_another_job_has_converted_since() {
             files.push(phase_file(&cp, *version, branch).await);
         }
         let snapshot = files[1].snapshot.clone();
+        sqlx::query("UPDATE jobs SET policy_version_id = 1")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
         let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
         let going_on = preparation.files.iter().map(|file| &file.branch_id);
         let going_on: Vec<_> = going_on.collect();
@@ -822,11 +830,12 @@ async fn a_resume_leaves_out_files_that_another_job_has_converted_since() {
             .unwrap_err();
         let reason = error.source.to_string();
         let expected = format!(
-            "file waiting cannot be resumed: job {other} has made its version {} since; a new run \
-             goes on with that one",
+            "file waiting cannot be resumed: job {other} recorded a newer version of it, {}; resume \
+             that job if it was interrupted, otherwise start a new run",
             versions[2]
         );
         assert!(reason.contains(&expected), "{reason}");
+        assert!(!reason.contains("file done"), "{reason}");
         prior = error.partial.unwrap().job_id;
     }
 }
@@ -843,6 +852,9 @@ async fn a_lost_result_blocks_the_phase_after_it() {
     let (committed, blocked) = (FilePhaseOutcome::Committed, FilePhaseOutcome::Blocked);
     record_file_phase(&cp, prior, 0, "movie", committed, Some(made)).await;
     retire_version(&cp, made).await;
+    // An earlier job made the version that the file is back at.
+    let earlier = open_workflow_job(&cp).await;
+    record_file_phase(&cp, earlier, 0, "movie", committed, Some(source)).await;
 
     // The run was interrupted, the policy blocked the file, or a step failed.
     for run in ["interrupted", "blocked", "failed"] {
@@ -877,6 +889,12 @@ async fn a_lost_result_blocks_the_phase_after_it() {
 
         assert!(prepared.files.is_empty(), "{run}");
         assert_eq!(prepared.left_out.is_some(), run != "blocked", "{run}");
+        if let Some(left_out) = &prepared.left_out {
+            assert!(
+                left_out.to_string().contains("is gone or has changed"),
+                "{left_out}"
+            );
+        }
         assert_eq!(prepared.run_starts[0].starting_file_version_id, made);
         let seeds: Vec<_> = prepared
             .seeds

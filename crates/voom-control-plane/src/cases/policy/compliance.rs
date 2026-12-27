@@ -483,7 +483,8 @@ fn progress_counts<'a>(
             Some(FilePhaseOutcome::Committed | FilePhaseOutcome::Verified) if finished => {
                 counts.completed += 1;
             }
-            Some(FilePhaseOutcome::Skipped) if finished => counts.skipped += 1,
+            // Another job finished a file that has no phase here.
+            Some(FilePhaseOutcome::Skipped) | None if finished => counts.skipped += 1,
             _ => counts.remaining += 1,
         }
     }

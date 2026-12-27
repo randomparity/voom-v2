@@ -220,6 +220,15 @@ pub struct UnfinishedFile {
     pub unfinished_job_id: JobId,
 }
 
+/// What another job did with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherResult {
+    /// The latest job that recorded the version.
+    pub job_id: JobId,
+    /// One of the jobs that recorded it got through all phases of the same policy version.
+    pub finished: bool,
+}
+
 /// One prior phase outcome copied into a new phase-barrier job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFileRunHistory {
@@ -782,18 +791,29 @@ impl SqliteWorkflowSummaryRepo {
             .collect()
     }
 
-    /// The file versions that other jobs made, each with the latest job that recorded it. A resume
-    /// copies the results of the job before it, so a result of this job's own steps does not count.
+    /// The file versions that other jobs made. A resume copies the results of the job before it, so a
+    /// result of this job's own steps does not count.
     ///
     /// # Errors
     /// Propagates repository reads and malformed persisted values.
     pub async fn versions_made_by_other_jobs(
         &self,
         job_id: JobId,
-    ) -> Result<BTreeMap<FileVersionId, JobId>, VoomError> {
-        let rows: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT phase.produced_file_version_id, MAX(phase.job_id) \
+    ) -> Result<BTreeMap<FileVersionId, OtherResult>, VoomError> {
+        let rows: Vec<(i64, i64, bool)> = sqlx::query_as(
+            "WITH failed AS MATERIALIZED ( \
+                 SELECT job_id, branch_id FROM workflow_file_phase_summaries \
+                 WHERE outcome = 'blocked' AND ticket_ids != '[]'), \
+             same_policy AS MATERIALIZED ( \
+                 SELECT id FROM jobs WHERE policy_version_id = \
+                     (SELECT policy_version_id FROM jobs WHERE id = ?1)) \
+             SELECT phase.produced_file_version_id, MAX(phase.job_id), \
+                 MAX((progress.state = 'terminal' AND progress.next_phase_ordinal > 0 \
+                     AND (phase.job_id, phase.branch_id) NOT IN failed \
+                     AND phase.job_id IN same_policy) IS TRUE) \
              FROM workflow_file_phase_summaries phase \
+             LEFT JOIN workflow_file_progress progress \
+                 ON progress.job_id = phase.job_id AND progress.branch_id = phase.branch_id \
              WHERE phase.outcome = 'committed' AND phase.produced_file_version_id IS NOT NULL \
                AND phase.job_id <> ?1 \
                AND NOT EXISTS (SELECT 1 FROM json_each(phase.ticket_ids) step \
@@ -805,10 +825,11 @@ impl SqliteWorkflowSummaryRepo {
         .await
         .map_err(|error| VoomError::database_context("versions made by other jobs", error))?;
         rows.into_iter()
-            .map(|(version, job)| {
+            .map(|(version, job, finished)| {
+                let job_id = JobId(u64_from_i64(job, module_path!())?);
                 Ok((
                     FileVersionId(u64_from_i64(version, module_path!())?),
-                    JobId(u64_from_i64(job, module_path!())?),
+                    OtherResult { job_id, finished },
                 ))
             })
             .collect()
