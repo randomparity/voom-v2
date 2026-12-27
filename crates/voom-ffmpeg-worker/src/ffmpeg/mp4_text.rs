@@ -29,7 +29,8 @@ pub(super) fn tracks(probe: &Value) -> Vec<Mp4TextTrack> {
 
 fn name(stream: &Value) -> Option<&str> {
     let tags = &stream["tags"];
-    tags["name"].as_str().filter(|_| tags["title"].is_null())
+    let name = tags["name"].as_str().filter(|name| !name.is_empty())?;
+    tags["title"].is_null().then_some(name)
 }
 
 /// The facts of a source stream as they must be in Matroska.
@@ -58,3 +59,7 @@ pub(super) fn track_args(tracks: &[Mp4TextTrack], container: &str) -> Vec<String
     }
     args
 }
+
+#[cfg(test)]
+#[path = "mp4_text_test.rs"]
+mod tests;

@@ -2934,6 +2934,17 @@ async fn cover_art_fixture(
 ) -> (PathBuf, Vec<Vec<u8>>) {
     let base = dir.join("base.mkv");
     generate_h264_fixture(&preflight.ffmpeg_path, &base);
+    cover_art_fixture_from(preflight, dir, &base, codecs, generic_attachment, container).await
+}
+
+async fn cover_art_fixture_from(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    dir: &Path,
+    base: &Path,
+    codecs: &[&str],
+    generic_attachment: bool,
+    container: &str,
+) -> (PathBuf, Vec<Vec<u8>>) {
     let mut images = Vec::new();
     let mut originals = Vec::new();
     for (ordinal, codec) in codecs.iter().enumerate() {
@@ -2992,7 +3003,9 @@ async fn cover_art_fixture(
             .arg(format!("-metadata:s:t:{attachment}"))
             .arg(format!("mimetype={mime}"))
             .arg(format!("-metadata:s:t:{attachment}"))
-            .arg(format!("title=Cover {ordinal}"));
+            .arg(format!("title=Cover {ordinal}"))
+            .arg(format!("-metadata:s:t:{attachment}"))
+            .arg("language=ger");
     }
     flac_command(command.arg(&source)).await;
     if container == "mkv" {
@@ -3101,6 +3114,149 @@ async fn cover_art_transcode_preserves_generated_images() {
         },
     )
     .await;
+}
+
+async fn cover_audio_request(
+    case: &str,
+    input: &Path,
+    output: &Path,
+    streams: usize,
+) -> TranscodeAudioRequest {
+    let channels = match case {
+        "convert" => None,
+        "companion" => Some(1),
+        _ => Some(2),
+    };
+    let mut request = lossless_request("aac", input, output, channels).await;
+    if case == "compatibility" {
+        request.audio.compatibility = Some(AudioCompatibilitySettings {
+            retained_streams: (0..u32::try_from(streams).unwrap())
+                .map(|index| CompatibilityStreamIdentity {
+                    snapshot_stream_id: format!("stream-{index}"),
+                    provider_stream_index: index,
+                })
+                .collect(),
+            source_snapshot_stream_id: "stream-1".to_owned(),
+            source_channels: 2,
+            source_channel_layout: "stereo".to_owned(),
+            target_channel_layout: "stereo".to_owned(),
+        });
+    }
+    request
+}
+
+/// Issue #1335: an audio step wrote covers as ordinary video tracks, or failed beside a font.
+#[tokio::test]
+async fn audio_steps_keep_covers_and_fonts() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let codecs = ["mjpeg", "png", "gif", "tiff"];
+    for generic in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("with-audio.mkv");
+        generate_flac_source(&preflight, &base, "stereo", 16, 48_000).await;
+        let (input, originals) =
+            cover_art_fixture_from(&preflight, dir.path(), &base, &codecs, generic, "mkv").await;
+        let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+        let source = before["streams"].as_array().unwrap();
+        for case in ["convert", "companion", "compatibility"] {
+            let output = dir.path().join(format!("{case}.mkv"));
+            let request = cover_audio_request(case, &input, &output, source.len()).await;
+            handle_transcode_audio(&request, &config).await.unwrap();
+            let after =
+                assert_cover_art_output(&preflight, &output, &originals, &codecs, generic).await;
+            let streams = after["streams"].as_array().unwrap();
+            assert_eq!(streams.len(), source.len() + usize::from(case != "convert"));
+            let attached = |streams: &[serde_json::Value]| -> Vec<_> {
+                streams
+                    .iter()
+                    .filter(|stream| !stream["tags"]["filename"].is_null())
+                    .map(|stream| {
+                        ["filename", "mimetype", "title", "LANGUAGE"]
+                            .map(|tag| stream["tags"][tag].clone())
+                    })
+                    .collect()
+            };
+            assert_eq!(attached(streams), attached(source), "{case}");
+            assert_eq!(attached(source).len(), codecs.len() + usize::from(generic));
+            assert_eq!(attached(source)[usize::from(generic)][3], "ger");
+        }
+        assert!(
+            !std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("voom-")),
+            "temporary cover files must be removed"
+        );
+    }
+}
+
+/// An MP4 file with a video, a stereo track and covers, which have no file name or type there.
+async fn mp4_audio_cover_fixture(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    dir: &Path,
+    images: &[&str],
+) -> (PathBuf, Vec<Vec<u8>>) {
+    let input = dir.join("source.mp4");
+    let mut command = tokio::process::Command::new(&preflight.ffmpeg_path);
+    command
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=64x64:rate=10:duration=1")
+        // Whole 32 ms frames that start at zero: stock FFmpeg copies them exactly.
+        .args(["-f", "lavfi", "-i"])
+        .arg("anullsrc=cl=stereo:r=48000,atrim=end_sample=48896");
+    let mut originals = Vec::new();
+    for image in images {
+        let path = dir.join(image);
+        flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .args(["testsrc=size=16x16:rate=2", "-frames:v", "1"])
+                .arg(&path),
+        )
+        .await;
+        originals.push(std::fs::read(&path).unwrap());
+        command.arg("-i").arg(path);
+    }
+    for index in 0..images.len() + 2 {
+        command.args(["-map", &index.to_string()]);
+    }
+    command.args(["-c:v", "copy", "-c:v:0", "libx264", "-bf", "0"]);
+    command.args(["-c:a", "eac3", "-use_editlist", "0"]);
+    for ordinal in 1..=images.len() {
+        command.args([&format!("-disposition:v:{ordinal}"), "attached_pic"]);
+    }
+    flac_command(command.arg(&input)).await;
+    (input, originals)
+}
+
+#[tokio::test]
+async fn audio_steps_keep_mp4_covers_and_refuse_a_format_matroska_lacks() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let (input, originals) =
+        mp4_audio_cover_fixture(&preflight, dir.path(), &["a.png", "b.jpg"]).await;
+    let refused = tempfile::tempdir().unwrap();
+    let (bitmap, _) = mp4_audio_cover_fixture(&preflight, refused.path(), &["a.bmp"]).await;
+    for case in ["convert", "companion", "compatibility"] {
+        let output = dir.path().join(format!("{case}.mkv"));
+        let request = cover_audio_request(case, &input, &output, 4).await;
+        handle_transcode_audio(&request, &config).await.unwrap();
+        assert_cover_art_output(&preflight, &output, &originals, &["png", "mjpeg"], false).await;
+
+        let output = refused.path().join(format!("{case}.mkv"));
+        let request = cover_audio_request(case, &bitmap, &output, 3).await;
+        let error = handle_transcode_audio(&request, &config).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mkv cannot preserve cover art codec `bmp`"),
+            "{error}"
+        );
+        assert!(!output.exists());
+    }
 }
 
 #[tokio::test]

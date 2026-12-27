@@ -1353,6 +1353,9 @@ or produce library-wide before/after reports.
   italic, bold and underline. Other styling, positioning, speaker names, cue names and
   cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
+- Video and audio conversions to MKV keep JPEG, PNG, GIF and TIFF covers as attachments, after the
+  other attachments. An MP4 file with a cover in another format, such as BMP, is refused. In MKV,
+  images of other formats are ordinary attachments and are kept.
 - Matroska cannot hold the text subtitles of an MP4 file (`mov_text`). A video or audio conversion
   to MKV turns them into SRT. Text, timing, language, title, flags, italic, bold, underline,
   colour and size are kept. Positions are lost. FFmpeg 8.0 and older do not read the title of an
