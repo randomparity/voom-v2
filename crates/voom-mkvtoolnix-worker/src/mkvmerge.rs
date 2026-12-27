@@ -88,6 +88,7 @@ pub(crate) struct MkvmergeTrack {
     pub(crate) default: bool,
     pub(crate) forced: bool,
     pub(crate) commentary: Option<bool>,
+    pub(crate) named: bool,
     pub(crate) fingerprint: MkvmergeTrackFingerprint,
 }
 
@@ -111,6 +112,7 @@ impl MkvmergeTrackMapping {
                             default: false,
                             forced: false,
                             commentary: None,
+                            named: false,
                             fingerprint: MkvmergeTrackFingerprint::synthetic(
                                 MkvmergeTrackKind::Video,
                             ),
@@ -215,6 +217,7 @@ pub fn track_mapping_from_identify(
                 default,
                 forced,
                 commentary,
+                named: track.pointer("/properties/track_name").is_some(),
                 fingerprint: MkvmergeTrackFingerprint::from_identify(track),
             },
         );
@@ -244,6 +247,7 @@ pub fn track_mapping_from_identify(
                 default: false,
                 forced: false,
                 commentary: None,
+                named: false,
                 fingerprint: MkvmergeTrackFingerprint::from_attachment(attachment)?,
             },
         );
@@ -335,6 +339,7 @@ pub fn build_mkvmerge_args(
     );
     extend_default_flags(&mut args, &request.selection, mapping)?;
     extend_forced_flags(&mut args, &request.selection, mapping)?;
+    extend_unnamed_tracks(&mut args, &request.selection, mapping);
     if let Some(track_order) = track_order(&request.selection, mapping)? {
         args.push("--track-order".to_owned());
         args.push(track_order);
@@ -573,6 +578,30 @@ fn extend_default_flags(
         }
     }
     Ok(())
+}
+
+/// `mkvmerge` gives an unnamed MP4 track the name of the named track before it (seen with 104.0), so
+/// a track without a name gets an explicit empty one, which leaves the name out.
+fn extend_unnamed_tracks(
+    args: &mut Vec<String>,
+    selection: &RemuxSelection,
+    mapping: &MkvmergeTrackMapping,
+) {
+    if !mapping
+        .tracks_by_provider_index
+        .values()
+        .any(|track| track.named)
+    {
+        return;
+    }
+    let unnamed = selection
+        .keep_streams
+        .iter()
+        .filter_map(|stream| mapping.track_for_provider_index(stream.provider_stream_index))
+        .filter(|track| !track.named && track.kind != MkvmergeTrackKind::Attachment);
+    for track in unnamed {
+        args.extend(["--track-name".to_owned(), format!("{}:", track.id)]);
+    }
 }
 
 fn extend_forced_flags(
