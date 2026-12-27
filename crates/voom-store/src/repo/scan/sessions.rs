@@ -1040,8 +1040,36 @@ const RECONCILIATION_INVALID_SQL: &str = "SELECT EXISTS(SELECT 1 FROM file_locat
      OR EXISTS(SELECT 1 FROM scan_observations AS o WHERE o.scan_session_id = ? \
      AND o.provider_relative_locator = l.provider_relative_locator)))";
 
+/// Only main files have observations. A sidecar was seen if the evidence of its main file lists it, or
+/// if its main file was seen without evidence, so that nothing is known about its sidecars.
 const COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_root_id, scan_session_id, high_watermark_id) AS \
-     (VALUES (?, ?, ?)) \
+     (VALUES (?, ?, ?)), \
+     seen_sidecars(locator) AS MATERIALIZED ( \
+         SELECT json_extract(sidecar.value, '$.provider_relative_locator') \
+         FROM completion_scope AS scope \
+         JOIN scan_observations AS observation \
+             ON observation.scan_session_id = scope.scan_session_id \
+         JOIN json_each(observation.evidence_json, '$.sidecars') AS sidecar \
+         UNION ALL \
+         SELECT beside.provider_relative_locator \
+         FROM completion_scope AS scope \
+         JOIN scan_observations AS observation \
+             ON observation.scan_session_id = scope.scan_session_id \
+            AND observation.evidence_json IS NULL \
+         JOIN file_locations AS found \
+             ON found.storage_root_id = scope.storage_root_id \
+            AND found.provider_relative_locator = observation.provider_relative_locator \
+            AND found.address_state = 'rooted' AND found.retired_at IS NULL \
+         JOIN file_versions AS found_version ON found_version.id = found.file_version_id \
+         JOIN asset_bundle_members AS main \
+             ON main.file_asset_id = found_version.file_asset_id AND main.role = 'primary_video' \
+         JOIN asset_bundle_members AS member \
+             ON member.bundle_id = main.bundle_id AND member.role != 'primary_video' \
+         JOIN file_versions AS version ON version.file_asset_id = member.file_asset_id \
+         JOIN file_locations AS beside \
+             ON beside.file_version_id = version.id AND beside.retired_at IS NULL \
+            AND beside.storage_root_id = scope.storage_root_id \
+            AND beside.address_state = 'rooted') \
      SELECT l.id, l.provider_relative_locator FROM file_locations AS l \
      CROSS JOIN completion_scope AS scope \
      WHERE l.storage_root_id = scope.storage_root_id \
@@ -1054,6 +1082,7 @@ const COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_root_id, 
            WHERE observation.scan_session_id = scope.scan_session_id \
              AND observation.provider_relative_locator = l.provider_relative_locator \
        ) \
+       AND l.provider_relative_locator NOT IN (SELECT locator FROM seen_sidecars) \
      ORDER BY l.id ASC";
 
 const RETIRE_COMPLETION_CANDIDATES_SQL: &str = "UPDATE file_locations \
