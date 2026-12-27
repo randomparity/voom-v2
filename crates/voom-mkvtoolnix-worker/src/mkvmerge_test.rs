@@ -451,6 +451,56 @@ fn build_args_pins_source_order_when_no_reorder_was_requested() {
     assert_eq!(first_arg_value(&args, "--track-order"), Some("0:12,0:7"));
 }
 
+fn track_name_args(audio_names: [Option<&str>; 2], keep: &[u32]) -> Vec<String> {
+    let audio = |id: u64, name: Option<&str>| {
+        let mut track = serde_json::json!({"id": id, "type": "audio", "properties": {}});
+        if let Some(name) = name {
+            track["properties"]["track_name"] = name.into();
+        }
+        track
+    };
+    let mapping = track_mapping_from_identify(&serde_json::json!({
+        "tracks": [
+            {"id": 0, "type": "video", "properties": {}},
+            audio(1, audio_names[0]),
+            audio(2, audio_names[1])
+        ],
+        "attachments": [
+            {"id": 1, "file_name": "a.ttf", "content_type": "font/ttf", "size": 26}
+        ]
+    }))
+    .unwrap();
+    let request = remux_request(base_selection(keep.iter().copied().map(stream).collect()));
+    build_mkvmerge_args(&request, &mapping, None)
+        .unwrap()
+        .windows(2)
+        .filter(|pair| pair[0] == "--track-name")
+        .map(|pair| pair[1].clone())
+        .collect()
+}
+
+#[test]
+fn an_unnamed_track_beside_a_named_one_gets_an_empty_name() {
+    assert_eq!(
+        track_name_args([Some("Main"), None], &[0, 1, 2, 3]),
+        ["0:", "2:"]
+    );
+    assert_eq!(
+        track_name_args([Some("Main"), None], &[0, 2]),
+        ["0:", "2:"],
+        "a name of a track that is left out must not move either"
+    );
+}
+
+#[test]
+fn a_named_track_keeps_its_name_and_a_source_without_names_needs_nothing() {
+    assert!(track_name_args([None, None], &[0, 1, 2, 3]).is_empty());
+    assert_eq!(
+        track_name_args([Some("Main"), Some("Other")], &[0, 1, 2]),
+        ["0:"]
+    );
+}
+
 fn stream(provider_stream_index: u32) -> RemuxStreamRef {
     RemuxStreamRef {
         snapshot_stream_id: format!("stream-{provider_stream_index}"),
