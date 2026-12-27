@@ -483,8 +483,9 @@ new run works on that one. This is the original, or a result of an earlier run o
 that is still in staging. An edited file needs usable probe evidence for this, as described above.
 A converted file that is still in the library becomes a new file of its own, and the new result gets
 another name if that one is taken. This waits for a later scan while a job still works on the file.
-An interrupted job that is still `open` counts too, also after you resumed it, until you end it with
-`voom job cancel`. So does a delivery that needs recovery, until it is recovered.
+An interrupted job that is still `open` counts too, until you resume it or end it with
+`voom job cancel`. So does a delivery that needs recovery, until it is recovered, and a check of the
+converted file that you asked for and that no node has run yet.
 
 A scan that cannot read a folder or a file leaves what it knows in there as it is, and scans the
 rest. The log of the node agent names what it could not list after `the scan could not read these
@@ -981,9 +982,15 @@ wrote are removed separately; see "Worker output in staging" below.
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
   delivered. To avoid this, give each step that changes the file its own phase.
   A file is also left out if a scan went back to an earlier version because its converted file is
-  gone or has changed. Start a new run to convert it again.
-  The caller must ensure the prior executor is stopped; the flag does not fence
-  a concurrent executor. Omitting the flag starts fresh execution.
+  gone or has changed. Each later resume leaves it out too, also if the converted file is back, and
+  ends with the same error. Start a new run to convert it again.
+  If the prior job is still `open`, for example after a power cut, the resume cancels it with the
+  reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
+  already runs is not stopped and can still finish, beside the same step of the new job. So stop the
+  prior executor first, and also the node agent if it still works on such a step.
+  If a resume was interrupted too, resume that newest job, not the first one again: only the job
+  that you name is ended.
+  Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time
   and moves almost no data for that long, the step fails with "froze" and is tried again (ADR
   [0179](../adr/0179-a-frozen-tool-is-stopped.md)). This
@@ -1134,7 +1141,7 @@ Worker output that VOOM kept (see "Worker output in staging") is outside `.commi
 
 A run that was interrupted or crashed may leave its job `open` instead, and its
 ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`.
-If the job is still open and nothing is running it, cancel it with
+If the job is still open and nothing is running it, resume it, which also ends it, or cancel it with
 `voom job cancel --job-id <JOB_ID> --reason <REASON>`.
 
 ### Find out why a file was changed, skipped or blocked
@@ -1241,9 +1248,9 @@ result lists those it tried to replace under `replacements`. One with an `error`
 this does not fail the run. Every library root of the files needs a holding time, or the run does not
 start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 
-The run replaces only originals that it converted itself. If it is interrupted, files that were
-already finished are not replaced when you resume it. Use `voom original replace --job <job_id>` for
-these, and for files that an earlier job converted.
+The run replaces only originals that it converted itself. A run with `--resume-job-id` also replaces
+those that the interrupted run converted, also if that one had no `--replace-originals`. Use
+`voom original replace --job <job_id>` for files that another job converted.
 
 ### Delete held originals
 

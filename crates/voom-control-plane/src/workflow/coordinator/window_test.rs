@@ -365,6 +365,111 @@ async fn a_resumed_file_is_no_longer_half_finished() {
     assert_eq!(repo.unfinished_files_for_job(job).await.unwrap(), []);
 }
 
+/// Issue #1339: the interrupted job stayed open, and nothing replaced the originals of the files
+/// that it had finished.
+#[tokio::test]
+async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_finished_files() {
+    let run_ = Run::new().await;
+    let cp = &run_.library.cp;
+    let interrupted = ComplianceExecutionOptions {
+        replace_originals: false,
+        ..run_.resuming().await
+    };
+    let prior = interrupted.prior_job_id.unwrap();
+    let finished = format!(
+        "UPDATE workflow_file_progress SET state = 'terminal', terminal_at = \
+             '2026-01-01T00:00:00Z' WHERE job_id = {prior}; \
+         UPDATE jobs SET state = 'open' WHERE id = {prior}"
+    );
+    sqlx::raw_sql(&finished)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let refused = ComplianceExecutionOptions {
+        max_in_flight_files: 1,
+        ..interrupted.clone()
+    };
+    run_.execute(refused).await.unwrap_err();
+    assert_eq!(job_state(cp, prior).await, "open");
+
+    // The prior job ends only together with the start of the new one.
+    let fail = "CREATE TRIGGER fail BEFORE INSERT ON workflow_file_run_starts \
+                BEGIN SELECT RAISE(ABORT, 'no space'); END";
+    run(cp, fail).await;
+    run_.execute(interrupted.clone()).await.unwrap_err();
+    run(cp, "DROP TRIGGER fail").await;
+    assert_eq!(job_state(cp, prior).await, "open");
+
+    let unasked = run_.execute(interrupted).await.unwrap();
+    assert_eq!(unasked.replacements, []);
+    assert_eq!(job_state(cp, prior).await, "cancelled");
+    let next = JobId(unasked.summary.job_id);
+    assert!(was_finished_at_start(cp, next).await);
+    let reason: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'job.cancelled'",
+    )
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(reason, format!("continued by job {next}"));
+
+    // The resume was interrupted before it came to a file that needed only its delivery.
+    let waiting = format!(
+        "UPDATE workflow_file_progress SET state = 'pending', admitted_at = NULL, \
+             terminal_at = NULL WHERE job_id = {next}"
+    );
+    sqlx::raw_sql(&waiting)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let again = ComplianceExecutionOptions {
+        prior_job_id: Some(next),
+        ..ComplianceExecutionOptions::default()
+    };
+    let again = run_.execute(again).await.unwrap();
+    assert_eq!(job_state(cp, next).await, "succeeded");
+    let next = JobId(again.summary.job_id);
+
+    // Nothing is delivered again, so a converted file that is not there does not matter.
+    let made = unasked.file_phases[0].produced_file_version_id.unwrap();
+    let converted = run_.library.live(voom_core::FileVersionId(made)).await;
+    std::fs::remove_file(run_.folder.path().join(&converted[0])).unwrap();
+    let runs = async {
+        let options = ComplianceExecutionOptions {
+            prior_job_id: Some(next),
+            ..replacing()
+        };
+        let first = run_.execute(options).await.unwrap();
+        let options = ComplianceExecutionOptions {
+            prior_job_id: Some(JobId(first.summary.job_id)),
+            ..replacing()
+        };
+        (first, run_.execute(options).await.unwrap())
+    };
+    let (first, second) = tokio::select! {
+        done = runs => done,
+        () = run_.library.obliging_agent() => unreachable!(),
+    };
+    assert_eq!(first.replacements.len(), 1);
+    let moved = &first.replacements[0];
+    assert_eq!(moved.error, None);
+    assert_eq!(moved.replacement.as_ref().unwrap().state, "held");
+    assert!(was_finished_at_start(cp, JobId(first.summary.job_id)).await);
+    assert_eq!(second.replacements, []);
+    assert!(was_finished_at_start(cp, JobId(second.summary.job_id)).await);
+}
+
+async fn was_finished_at_start(cp: &crate::ControlPlane, job: JobId) -> bool {
+    sqlx::query_scalar(
+        "SELECT progress.terminal_at = jobs.created_at FROM workflow_file_progress progress \
+         JOIN jobs ON jobs.id = progress.job_id WHERE jobs.id = ?",
+    )
+    .bind(i64::try_from(job.0).unwrap())
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn an_original_that_cannot_be_replaced_does_not_fail_the_run() {
     let run_ = Run::new().await;
@@ -392,6 +497,14 @@ async fn an_original_stays_when_a_phase_of_its_file_was_blocked() {
     let outcomes = data.file_phases.iter().map(|phase| phase.outcome);
     assert_eq!(outcomes.collect::<Vec<_>>(), ["committed", "blocked"]);
     assert_eq!(data.replacements, []);
+    let resumed = ComplianceExecutionOptions {
+        prior_job_id: Some(JobId(data.summary.job_id)),
+        ..replacing()
+    };
+    let resumed = run_.execute(resumed).await.unwrap();
+    assert_eq!(resumed.replacements, []);
+    let job = JobId(resumed.summary.job_id);
+    assert!(was_finished_at_start(&run_.library.cp, job).await);
     assert_eq!(run_.library.cp.list_original_swaps().await.unwrap(), []);
 }
 
