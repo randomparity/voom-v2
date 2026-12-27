@@ -211,4 +211,6 @@ now cancels the prior one if it is still open. The event names the new job. A re
 before that leaves the prior job as it is. A job that already ended keeps its state.
 
 This also stops a prior run that still executes, at its next look at the job, but it is not a fence:
-that run can still commit a result while the new one starts. The single-writer rule stays.
+that run can still commit a result while the new one starts, and a node finishes a step that it
+already has (ADR 0046). The single-writer rule stays. Only the job that is resumed ends. If its
+resume was interrupted as well, the newest job is the one to resume.

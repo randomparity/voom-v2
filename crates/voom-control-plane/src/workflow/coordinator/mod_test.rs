@@ -643,7 +643,6 @@ pub(super) async fn phase_file(
         admission_tier: FileAdmissionTier::Pending,
         resume_ordinal: 0,
         phase_history: BTreeMap::new(),
-        finished_before: false,
     }
 }
 
@@ -800,7 +799,6 @@ pub(super) fn synthetic_phase_file(version: u64) -> PhaseFile {
         admission_tier: FileAdmissionTier::Pending,
         resume_ordinal: 0,
         phase_history: BTreeMap::new(),
-        finished_before: false,
     }
 }
 

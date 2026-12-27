@@ -983,8 +983,11 @@ wrote are removed separately; see "Worker output in staging" below.
   A file is also left out if a scan went back to an earlier version because its converted file is
   gone or has changed. Start a new run to convert it again.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
-  reason "continued by job N". Steps of it that wait or run then stop. You must still stop the
-  prior executor first: the resume does not wait for what it is doing.
+  reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
+  already runs is not stopped and can still finish, beside the same step of the new job. So stop the
+  prior executor first, and also the node agent if it still works on such a step.
+  If a resume was interrupted too, resume that newest job, not the first one again: only the job
+  that you name is ended.
   Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time
   and moves almost no data for that long, the step fails with "froze" and is tried again (ADR

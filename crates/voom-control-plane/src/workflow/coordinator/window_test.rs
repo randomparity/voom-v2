@@ -279,6 +279,14 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
     run_.execute(refused).await.unwrap_err();
     assert_eq!(job_state(cp, prior).await, "open");
 
+    // The prior job ends only together with the start of the new one.
+    let fail = "CREATE TRIGGER fail BEFORE INSERT ON workflow_file_run_starts \
+                BEGIN SELECT RAISE(ABORT, 'no space'); END";
+    run(cp, fail).await;
+    run_.execute(interrupted.clone()).await.unwrap_err();
+    run(cp, "DROP TRIGGER fail").await;
+    assert_eq!(job_state(cp, prior).await, "open");
+
     let unasked = run_.execute(interrupted).await.unwrap();
     assert_eq!(unasked.replacements, []);
     assert_eq!(job_state(cp, prior).await, "cancelled");
@@ -292,7 +300,7 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
     .unwrap();
     assert_eq!(reason, format!("continued by job {next}"));
 
-    // The resume was interrupted before it came to the file.
+    // The resume was interrupted before it came to a file that needed only its delivery.
     let waiting = format!(
         "UPDATE workflow_file_progress SET state = 'pending', admitted_at = NULL, \
              terminal_at = NULL WHERE job_id = {next}"
@@ -309,7 +317,7 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
     assert_eq!(job_state(cp, next).await, "succeeded");
     let next = JobId(again.summary.job_id);
 
-    // The files of a finished file are not looked at again before its original is replaced.
+    // Nothing is delivered again, so a converted file that is not there does not matter.
     let made = unasked.file_phases[0].produced_file_version_id.unwrap();
     let converted = run_.library.live(voom_core::FileVersionId(made)).await;
     std::fs::remove_file(run_.folder.path().join(&converted[0])).unwrap();
@@ -333,7 +341,7 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
     let moved = &first.replacements[0];
     assert_eq!(moved.error, None);
     assert_eq!(moved.replacement.as_ref().unwrap().state, "held");
-    assert!(!was_finished_at_start(cp, JobId(first.summary.job_id)).await);
+    assert!(was_finished_at_start(cp, JobId(first.summary.job_id)).await);
     assert_eq!(second.replacements, []);
     assert!(was_finished_at_start(cp, JobId(second.summary.job_id)).await);
 }

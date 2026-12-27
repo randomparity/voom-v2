@@ -61,7 +61,6 @@ pub(super) struct PhaseLoop<'a> {
     last_run: Option<crate::workflow::WorkflowRunSummary>,
     continued_error: Option<VoomError>,
     promotable_branches: BTreeSet<String>,
-    finished_before: bool,
     branch_id: Option<String>,
     asset_id: Option<FileAssetId>,
     promotion_source_root: PathBuf,
@@ -101,7 +100,6 @@ impl<'a> PhaseLoop<'a> {
             .map(|file| file.branch_id.clone())
             .collect();
         let branch_id = inputs.files.first().map(|file| file.branch_id.clone());
-        let finished_before = inputs.files.iter().all(|file| file.finished_before);
         Self {
             control_plane,
             job_id: inputs.job_id,
@@ -117,7 +115,6 @@ impl<'a> PhaseLoop<'a> {
             last_run: None,
             continued_error: None,
             promotable_branches,
-            finished_before,
             branch_id,
             asset_id,
             promotion_source_root,
@@ -357,7 +354,7 @@ impl<'a> PhaseLoop<'a> {
             .begin_file_terminalization(self.job_id, &branch_id)
             .await
             .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
-        if self.promotable_branches.contains(&branch_id) && !self.finished_before {
+        if self.promotable_branches.contains(&branch_id) {
             self.control_plane
                 .validated_committed_location_ids_for_rows(&self.file_phases)
                 .await
