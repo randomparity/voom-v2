@@ -157,6 +157,7 @@ async fn handler_rejects_no_video_selection() {
     let fixture = remux_fixture().await;
     let mut request = fixture.request;
     request.selection = RemuxSelection {
+        source_streams: vec![],
         audio_head_stream: None,
         keep_streams: vec![audio_ref("stream-1", 1)],
         default_streams: vec![],
@@ -171,6 +172,38 @@ async fn handler_rejects_no_video_selection() {
 
     assert_eq!(err.error_code(), ErrorCode::WorkerConfigInvalid);
     assert!(err.to_string().contains("at least one video stream"));
+}
+
+/// Issue #1371: mkvmerge left out a track that it cannot read, here between video and audio.
+#[tokio::test]
+async fn handler_rejects_a_source_of_which_mkvmerge_lists_other_tracks() {
+    use RemuxTrackGroup::{Attachment, Audio, Subtitle, Video};
+    for (source_streams, accepted) in [
+        (vec![], true),
+        (vec![Video, Audio], true),
+        (vec![Video, Audio, Attachment], true),
+        (vec![Video, Subtitle, Audio], false),
+        (vec![Video, Audio, Audio], false),
+        (vec![Video, Subtitle], false),
+        (vec![Video, Attachment, Audio], false),
+        (vec![Video], false),
+    ] {
+        let fixture = remux_fixture().await;
+        let mut request = fixture.request;
+        request.selection.source_streams.clone_from(&source_streams);
+
+        let result = handle_remux(&request, &fixture.config).await;
+
+        assert_eq!(result.is_ok(), accepted, "{source_streams:?}: {result:?}");
+        if let Err(error) = result {
+            assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
+            assert!(
+                error.to_string().contains("mkvmerge lists the tracks"),
+                "{error}"
+            );
+            assert!(!Path::new(&request.output.path).exists());
+        }
+    }
 }
 
 #[tokio::test]
@@ -1126,6 +1159,7 @@ async fn request_for_paths(
             overwrite: false,
         },
         selection: RemuxSelection {
+            source_streams: vec![],
             audio_head_stream: None,
             keep_streams: vec![video_ref("stream-0", 0), audio_ref("stream-1", 1)],
             default_streams: vec![audio_ref("stream-1", 1)],

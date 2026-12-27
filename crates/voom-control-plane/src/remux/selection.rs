@@ -4,7 +4,7 @@ use serde_json::Value;
 use voom_core::VoomError;
 use voom_plan::planner::remux::{
     DATA_STREAM, RemuxOperationPayload, RemuxPlanningBlock, SnapshotFact, SnapshotStreamFact,
-    resolve_track_keep_ids, stream_facts,
+    remux_track_group, resolve_track_keep_ids, stream_facts,
 };
 use voom_policy::{DefaultStrategy, TrackTarget};
 use voom_store::repo::media::identity::MediaSnapshot;
@@ -89,6 +89,10 @@ pub fn selection_from_payload_and_snapshot(
         head_streams,
         forced_streams,
         clear_forced_streams,
+        source_streams: facts
+            .iter()
+            .map(|stream| remux_track_group(stream.kind))
+            .collect(),
     };
     reject_attachment_placements(&selection, &facts)?;
     Ok(selection)
@@ -121,6 +125,7 @@ fn reject_attachment_placements(
 ) -> Result<(), VoomError> {
     let RemuxSelection {
         keep_streams: _,
+        source_streams: _,
         track_order: _,
         default_streams,
         clear_default_streams,

@@ -1010,6 +1010,7 @@ fn attachment_placement_guard_names_each_list() {
         provider_stream_index: 1,
     };
     let empty = RemuxSelection {
+        source_streams: vec![],
         audio_head_stream: None,
         keep_streams: vec![cover.clone()],
         default_streams: Vec::new(),
@@ -1152,6 +1153,7 @@ fn indexes_count_only_the_streams_that_mkvmerge_lists() {
             ],
             "{kinds:?}"
         );
+        assert_eq!(json!(selection.source_streams), json!(tracks), "{kinds:?}");
     }
 }
 

@@ -626,7 +626,8 @@ fn track_action_payload(
     }
 }
 
-fn remux_track_group(target: TrackTarget) -> voom_core::RemuxTrackGroup {
+#[must_use]
+pub fn remux_track_group(target: TrackTarget) -> voom_core::RemuxTrackGroup {
     match target {
         TrackTarget::Video => voom_core::RemuxTrackGroup::Video,
         TrackTarget::Audio => voom_core::RemuxTrackGroup::Audio,

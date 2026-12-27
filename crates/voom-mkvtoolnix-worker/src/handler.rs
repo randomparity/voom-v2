@@ -195,6 +195,7 @@ pub async fn handle_remux(
     let input_mapping = identify_tracks(config, &input_path)
         .await
         .map_err(MkvtoolnixWorkerError::from)?;
+    validate_source_streams(&request.selection.source_streams, &input_mapping)?;
     if !request.selection.keep_streams.iter().any(|stream| {
         input_mapping
             .track_for_provider_index(stream.provider_stream_index)
@@ -387,6 +388,33 @@ async fn reject_existing_output_path(output_path: &Path) -> Result<(), Mkvtoolni
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(config_invalid("output_path", err.to_string())),
     }
+}
+
+/// mkvmerge leaves out tracks that it cannot read, and the indexes of the request then name other
+/// tracks. It lists the attachments behind the tracks.
+fn validate_source_streams(
+    expected: &[RemuxTrackGroup],
+    input_mapping: &crate::mkvmerge::MkvmergeTrackMapping,
+) -> Result<(), MkvtoolnixWorkerError> {
+    let listed = input_mapping.kinds_without_attachments();
+    let same = expected.len() >= listed.len()
+        && listed.iter().zip(expected).all(|(kind, group)| {
+            *kind == crate::mkvmerge::MkvmergeTrackKind::Other || kind.matches_group(*group)
+        })
+        && expected
+            .iter()
+            .skip(listed.len())
+            .all(|group| *group == RemuxTrackGroup::Attachment);
+    if expected.is_empty() || same {
+        return Ok(());
+    }
+    Err(config_invalid(
+        "selection",
+        format!(
+            "unsupported media shape: mkvmerge lists the tracks {listed:?}, but the scan found \
+             {expected:?}, so a track could be taken for another one"
+        ),
+    ))
 }
 
 fn validate_all_source_video_streams_kept(

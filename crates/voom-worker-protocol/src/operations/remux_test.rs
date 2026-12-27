@@ -46,6 +46,7 @@ fn remux_request_serializes_wire_shape() {
             overwrite: false,
         },
         selection: RemuxSelection {
+            source_streams: vec![],
             audio_head_stream: None,
             keep_streams: vec![RemuxStreamRef {
                 snapshot_stream_id: "stream-0".to_owned(),
@@ -109,6 +110,9 @@ fn remux_selection_defaults_new_stream_lists_when_absent() {
     assert!(selection.head_streams.is_empty());
     assert!(selection.forced_streams.is_empty());
     assert!(selection.clear_forced_streams.is_empty());
+    assert!(selection.source_streams.is_empty());
+    let same = serde_json::to_value(&selection).unwrap();
+    assert!(same.get("source_streams").is_none(), "{same}");
 }
 
 #[test]

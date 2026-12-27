@@ -61,6 +61,11 @@ pub struct RemuxSelection {
     /// mirroring `clear_default_streams`. Additive since ADR 0023 (#277).
     #[serde(default)]
     pub clear_forced_streams: Vec<RemuxStreamRef>,
+    /// The kind of each source stream, in the order of the provider indexes. The worker refuses a
+    /// source of which its tool lists other tracks (ADR 0111, #1371). Empty in older payloads, which
+    /// are not checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_streams: Vec<RemuxTrackGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
