@@ -26,6 +26,7 @@ use crate::artifact::verify::{
     NoVerifyArtifactHooks, VerifyArtifactDispatcher, VerifyArtifactInput,
     verify_artifact_with_dispatcher,
 };
+use crate::cases::on_one_connection;
 use voom_worker_protocol::{
     ObservedFileFacts, VerifyArtifactRequest, VerifyArtifactResult, VerifyArtifactStatus,
 };
@@ -177,7 +178,7 @@ async fn conflicting_target_is_reported_mismatched_and_requires_recovery() {
     node_report_applying(&cp, &node, intent_id).await.unwrap();
     std::fs::write(&target, b"concurrent writer").unwrap();
     let conflicting = std::fs::read(&target).unwrap();
-    node_report_outcome(
+    let report = node_report_outcome(
         &cp,
         &node,
         intent_id,
@@ -185,9 +186,8 @@ async fn conflicting_target_is_reported_mismatched_and_requires_recovery() {
             reason: "target already exists with different bytes".to_owned(),
             observed: Some(voom_test_support::commit_node::observed_facts(&conflicting)),
         }),
-    )
-    .await
-    .unwrap();
+    );
+    on_one_connection(&cp, report).await.unwrap();
 
     let err = driver.await.unwrap().unwrap_err();
     assert_eq!(err.code(), ErrorCode::ArtifactChecksumMismatch);
@@ -1123,16 +1123,15 @@ async fn prepare_for_abort(
     staged: &VerifiedStage,
     dir: &Path,
 ) -> PreparedCommit {
-    super::prepare::prepare_commit(
+    let prepare = super::prepare::prepare_commit(
         cp,
         CommitArtifactInput {
             artifact_handle_id: staged.artifact_handle_id,
             target_path: dir.join("abandoned.bin"),
             placement_intent: CommitPlacementIntent::Retained,
         },
-    )
-    .await
-    .unwrap()
+    );
+    on_one_connection(cp, prepare).await.unwrap()
 }
 
 async fn assert_abort_scope_lease_available(cp: &ControlPlane, version: FileVersionId) {
@@ -2187,10 +2186,8 @@ async fn replayed_complete_returns_identical_stored_outcome() {
         request_hash: "sim-complete-replay-hash".to_owned(),
         fence_hex: authorized.fence_hex.clone(),
     };
-    let first = cp
-        .remote_complete_commit_intent(complete_input.clone())
-        .await
-        .unwrap();
+    let complete = Box::pin(cp.remote_complete_commit_intent(complete_input.clone()));
+    let first = on_one_connection(&cp, complete).await.unwrap();
     let second = cp
         .remote_complete_commit_intent(complete_input)
         .await

@@ -367,7 +367,10 @@ impl ControlPlane {
             Some(swap) if swap.is_replaced() || swap.state.is_moving() => return Ok(None),
             _ => {}
         }
-        let versions = self.identity().list_file_versions_by_asset(asset).await?;
+        let versions = self
+            .identity()
+            .list_file_versions_by_asset_in_tx(tx, asset)
+            .await?;
         let converted = versions.iter().rev().find(|version| {
             version.retired_at.is_none() && version.produced_from_version_id.is_some()
         });
@@ -820,7 +823,7 @@ impl ControlPlane {
         tx: &mut StoreTx<'_>,
         job: JobId,
     ) -> Result<Vec<FileAssetId>, VoomError> {
-        if self.jobs().get(job).await?.is_none() {
+        if self.jobs().get_in_tx(tx, job).await?.is_none() {
             return Err(VoomError::NotFound(format!("job {job}")));
         }
         self.original_swaps().files_of_job_in_tx(tx, job).await

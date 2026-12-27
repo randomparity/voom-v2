@@ -64,6 +64,7 @@ class Bootstrap:
         self.env = dict(os.environ, VOOM_LOG_LEVEL="info")
         self.children = []
         self.credential_directory = None
+        self.token = None
         self.closed = False
         self.ready = False
         self.stopping = False
@@ -85,14 +86,31 @@ class Bootstrap:
                 self.close()
             finally:
                 self.signals.close()
+                self.print_agent_log()
             raise
         return self
 
-    def __exit__(self, *_exception):
+    def __exit__(self, exception, *_details):
         try:
             self.close()
+        except BaseException:
+            exception = True
+            raise
         finally:
             self.signals.close()
+            if exception:
+                self.print_agent_log()
+
+    def print_agent_log(self):
+        """The evidence directory of a failed CI run is gone, so say why the agent stopped."""
+        log = self.evidence / "voom-node-agent.stderr"
+        if not log.exists():
+            return
+        text = log.read_text(encoding="utf-8", errors="replace")
+        if self.token:
+            text = text.replace(self.token, "<credential>")
+        for line in text.splitlines()[-40:]:
+            print(f"voom-node-agent: {line}", file=sys.stderr)
 
     def request_stop(self, _signal, _frame):
         self.stopping = True
@@ -428,7 +446,8 @@ class Bootstrap:
             "60",
         )["data"]
         self.node_id = registered["node"]["id"]
-        credential = self.write_credential(registered["token"])
+        self.token = registered["token"]
+        credential = self.write_credential(self.token)
         self.env["VOOM_LOCAL_NODE_ID"] = str(self.node_id)
         self.library_id = self.voom(
             "library",

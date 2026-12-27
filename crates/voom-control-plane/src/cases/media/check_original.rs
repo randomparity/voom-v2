@@ -13,7 +13,7 @@ use voom_store::StoreTx;
 use voom_store::repo::execution::file_history::VersionRecord;
 use voom_store::repo::execution::tickets::{NewTicket, Ticket, TicketState};
 use voom_store::repo::media::identity::{FileLocation, FileVersion};
-use voom_store::tx::begin_read_then_write;
+use voom_store::tx::{begin_read_only, begin_read_then_write};
 use voom_worker_protocol::{
     CheckFinishedFileResult, MediaCheckFinishedFileDispatch, MediaDispatch, MediaSourceRef,
     VerifyArtifactExpectedFacts,
@@ -82,7 +82,7 @@ impl ControlPlane {
                 original.path, finished.path
             )));
         }
-        self.require_checker(owner).await?;
+        self.require_checker_in_tx(&mut tx, owner).await?;
         let now = self.clock().now();
         let ticket = NewTicket {
             job_id: None,
@@ -119,7 +119,9 @@ impl ControlPlane {
         match ticket.state {
             TicketState::Pending | TicketState::Leased => Ok(OriginalCheckState::Unfinished),
             TicketState::Ready => {
-                self.require_checker(checking_node(&ticket)?).await?;
+                let mut tx = begin_read_only(&self.pool, "original checker").await?;
+                self.require_checker_in_tx(&mut tx, checking_node(&ticket)?)
+                    .await?;
                 Ok(OriginalCheckState::Unfinished)
             }
             TicketState::Succeeded => {
@@ -249,10 +251,18 @@ impl ControlPlane {
         })
     }
 
-    async fn require_checker(&self, node: NodeId) -> Result<(), VoomError> {
+    async fn require_checker_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        node: NodeId,
+    ) -> Result<(), VoomError> {
         let operation = TicketOperation::from(OPERATION);
-        for candidate in self.workers().operation_candidates(&operation).await? {
-            let worker = self.workers().get(candidate.worker_id).await?;
+        for candidate in self
+            .workers()
+            .operation_candidates_in_tx(tx, &operation)
+            .await?
+        {
+            let worker = self.workers().get_in_tx(tx, candidate.worker_id).await?;
             if worker.is_some_and(|worker| worker.node_id == Some(node)) {
                 return Ok(());
             }

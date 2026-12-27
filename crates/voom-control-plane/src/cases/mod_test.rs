@@ -36,6 +36,26 @@ pub(crate) async fn cp() -> (crate::ControlPlane, voom_test_support::TempDatabas
     (cp, tmp)
 }
 
+/// Run `work` with one connection left in the pool. A call that holds a transaction and reads
+/// through the pool never gets a second one, so it does not end (#1367).
+pub(crate) async fn on_one_connection<T>(
+    cp: &crate::ControlPlane,
+    work: impl Future<Output = T>,
+) -> T {
+    let pool = cp.pool_for_test();
+    let mut others = Vec::new();
+    for _ in 1..pool.options().get_max_connections() {
+        others.push(pool.acquire().await.unwrap());
+    }
+    assert!(!others.is_empty(), "the pool must have more than one");
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), work).await;
+    assert!(
+        ended.is_ok(),
+        "a call that holds a transaction waits for a second connection"
+    );
+    ended.unwrap()
+}
+
 /// A `terminal_failure` issue row, projected for the execution-case tests
 /// that assert the auto-open path stamped the right severity/priority/status.
 #[derive(Debug, PartialEq, Eq)]

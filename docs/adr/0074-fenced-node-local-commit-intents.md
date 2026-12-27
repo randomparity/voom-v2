@@ -275,3 +275,24 @@ registered in `docs/payload-contract-inventory.md` and
   contradict the supplemental-receipt design above, which lets the current
   root owner file evidence "even when it was not the authorized node"
   (issue #524).
+
+## Later decision: a refused receipt or completion ends one commit (2026-12-27, #1367)
+
+The coordinator stopped the whole agent when the control plane refused the completion of a commit
+because the lease of its job had ended. It now logs a warning (`commit_intent_set_aside`) and goes
+on without that intent: the refusal concerns one commit, it changes nothing in the store, and the
+coordinator writes no more bytes for it. This holds for every `Conflict` and `NotFound` that a
+receipt, a completion, a group completion or a re-observation gets. A refused member sets its
+extraction group aside.
+
+- The intent stays `authorized` and listed. The agent does not drive it again until it is
+  `recovery_required`, or the agent restarts.
+- Recovery passes the same lease check, so a commit with an `applied` receipt can then be neither
+  finished nor aborted, and its staged copy blocks later runs of the same source version. This was so
+  before; this change does not solve it.
+- A refusal that concerns the whole node, such as a replaced incarnation, also refuses the next
+  listing. That still stops the agent, and so do transport and file errors.
+
+The lease had ended because a transaction that held the write lock read through the pool and waited
+for a second connection, while the other connections waited for that lock. A function that has a
+transaction reads through it.

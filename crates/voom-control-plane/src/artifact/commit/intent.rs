@@ -1093,7 +1093,7 @@ async fn complete_mutation_inner(
 ) -> Result<RemoteCommitCompleteOutcome, VoomError> {
     let intent = require_authorized_intent_in_tx(cp, tx, input.intent_id, input.node_id).await?;
     validate_fence_and_evidence(&intent, &input.fence_hex)?;
-    let record = require_commit_record(cp, &intent).await?;
+    let record = require_commit_record_in_tx(cp, tx, &intent).await?;
     if voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo::operation_for_commit_in_tx(tx, record.id).await?.is_some() {
         return Err(VoomError::Conflict("extraction member requires complete grouped proof".to_owned()));
     }
@@ -1512,7 +1512,7 @@ async fn record_receipt_in_tx(
         } else {
             (FailureClass::CommitFailure, ErrorCode::CommitFailure)
         };
-        let record = require_commit_record(cp, intent).await?;
+        let record = require_commit_record_in_tx(cp, tx, intent).await?;
         let recovery_reason = format!("intent_receipt_{kind}");
         let message = format!("commit intent {} reported {kind}", intent.id);
         mark_recovery_required_with_event_in_tx(
@@ -1548,15 +1548,17 @@ async fn record_receipt_in_tx(
     Ok(())
 }
 
-/// Load the intent's commit record (pool-level read; the row is only mutated
-/// by the finalize that follows inside the caller's transaction).
-async fn require_commit_record(
+/// Load the intent's commit record on the caller's connection. The caller holds
+/// the write lock, so a read through the pool can wait for a connection that
+/// another writer keeps while it waits for that same lock (#1367).
+async fn require_commit_record_in_tx(
     cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
     intent: &ArtifactCommitIntent,
 ) -> Result<ArtifactCommitRecord, VoomError> {
     let commit_record_id = intent.commit_record_id;
     cp.artifacts()
-        .get_commit_record(commit_record_id)
+        .get_commit_record_in_tx(tx, commit_record_id)
         .await?
         .ok_or_else(|| VoomError::NotFound(format!("artifact_commit_records {commit_record_id}")))
 }

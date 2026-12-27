@@ -273,6 +273,16 @@ async fn invalid_output_locator_leaves_all_missing_parents_absent() {
     assert!(!missing.exists());
 }
 
+async fn pre_promotion_target(
+    cp: &ControlPlane,
+    label: &'static str,
+    source: StorageRootId,
+    target: &Path,
+) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
+    let mut tx = voom_store::tx::begin_read_only(&cp.pool, label).await?;
+    resolve_pre_promotion_target(cp, &mut tx, label, source, target).await
+}
+
 /// ADR 0097: a commit (pre-promotion) address is contained by the staging root,
 /// not the output root. Staging and output are siblings here — the layout ADR
 /// 0097 declares correct — so measuring against the output root, as the old
@@ -289,17 +299,16 @@ async fn pre_promotion_target_is_contained_by_the_staging_root() {
     set_defaults(&cp, source, Some(staging), Some(output)).await;
 
     let (root, locator, path) =
-        resolve_pre_promotion_target(&cp, "test commit", source, &dirs[1].join("t1-out.mkv"))
+        pre_promotion_target(&cp, "test commit", source, &dirs[1].join("t1-out.mkv"))
             .await
             .unwrap();
     assert_eq!(root, staging);
     assert_eq!(locator.as_str(), "t1-out.mkv");
     assert_eq!(path, dirs[1].join("t1-out.mkv"));
 
-    let error =
-        resolve_pre_promotion_target(&cp, "test commit", source, &dirs[2].join("t1-out.mkv"))
-            .await
-            .unwrap_err();
+    let error = pre_promotion_target(&cp, "test commit", source, &dirs[2].join("t1-out.mkv"))
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), "CONFIG_INVALID");
     assert!(
         error
@@ -320,10 +329,9 @@ async fn pre_promotion_target_without_staging_default_fails_closed() {
     let source = active_root(&cp, library_id, &dirs[0], "source").await;
     set_defaults(&cp, source, None, Some(source)).await;
 
-    let error =
-        resolve_pre_promotion_target(&cp, "test commit", source, &dirs[0].join("t1-out.mkv"))
-            .await
-            .unwrap_err();
+    let error = pre_promotion_target(&cp, "test commit", source, &dirs[0].join("t1-out.mkv"))
+        .await
+        .unwrap_err();
 
     assert_eq!(error.code(), "CONFIG_INVALID");
     let message = error.to_string();
@@ -354,7 +362,7 @@ async fn chained_phase_staging_root_resolves_to_itself() {
     set_defaults(&cp, source, Some(staging), None).await;
 
     let (root, _, _) =
-        resolve_pre_promotion_target(&cp, "test commit", staging, &dirs[1].join("t2-out.mkv"))
+        pre_promotion_target(&cp, "test commit", staging, &dirs[1].join("t2-out.mkv"))
             .await
             .unwrap();
 
@@ -407,10 +415,9 @@ async fn pre_promotion_target_rejects_cross_library_staging_root() {
         .await
         .unwrap();
 
-    let error =
-        resolve_pre_promotion_target(&cp, "test commit", source, &dirs[1].join("t1-out.mkv"))
-            .await
-            .unwrap_err();
+    let error = pre_promotion_target(&cp, "test commit", source, &dirs[1].join("t1-out.mkv"))
+        .await
+        .unwrap_err();
 
     assert!(matches!(error, VoomError::Database { .. }), "got: {error}");
     assert!(
@@ -444,7 +451,7 @@ async fn output_recovery_accepts_configured_alias_but_staging_stays_add_only() {
     .await
     .unwrap();
     assert_eq!(resolved, target);
-    resolve_pre_promotion_target(&cp, "staging", root, &target)
+    pre_promotion_target(&cp, "staging", root, &target)
         .await
         .unwrap_err();
 }

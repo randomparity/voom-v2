@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise acceptance setup at its subprocess and filesystem boundaries."""
 
+import contextlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -390,6 +392,16 @@ acceptance_stop
             self.stack.voom("scan", "--root", "1")
         command.assert_not_called()
 
+    def test_printed_agent_log_ends_the_same_and_hides_the_credential(self):
+        lines = [f"line {number}" for number in range(50)] + [f"token {TOKEN}"]
+        (self.stack.evidence / "voom-node-agent.stderr").write_text("\n".join(lines))
+        self.stack.token = TOKEN
+        with contextlib.redirect_stderr(io.StringIO()) as printed:
+            self.stack.print_agent_log()
+        shown = printed.getvalue().splitlines()
+        self.assertEqual(len(shown), 40)
+        self.assertEqual(shown[-1], "voom-node-agent: token <credential>")
+
     def test_failed_agent_or_activation_timeout_prevents_scan_and_reaps_children(self):
         handlers = {
             kind: bootstrap.signal.getsignal(kind)
@@ -448,6 +460,8 @@ acceptance_stop
                             kwargs["stderr"].flush()
                         elif agent_exits:
                             self.returncode = 2
+                            kwargs["stderr"].write("why it stopped\n")
+                            kwargs["stderr"].flush()
                         children.append(self)
 
                     def poll(self):
@@ -477,9 +491,13 @@ acceptance_stop
                         bootstrap.time, "monotonic", side_effect=lambda clock=clock: clock[0]
                     ),
                     patch.object(bootstrap.time, "sleep", side_effect=advance),
+                    contextlib.redirect_stderr(io.StringIO()) as printed,
                     self.assertRaisesRegex(RuntimeError, "activation"),
                 ):
                     bootstrap.smoke(args)
+                self.assertEqual(
+                    "voom-node-agent: why it stopped" in printed.getvalue(), agent_exits
+                )
                 self.assertFalse(any(command[0] == "scan" for command in commands))
                 self.assertEqual(len(children), 2)
                 self.assertTrue(all(child.poll() is not None for child in children))

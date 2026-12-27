@@ -249,6 +249,20 @@ impl SqliteLibraryRepo {
         rows.iter().map(row_to_root).collect()
     }
 
+    /// Every library root, in the order of [`Self::list_library_roots`].
+    pub async fn list_library_roots_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+    ) -> Result<Vec<LibraryRoot>, VoomError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {ROOT_COLS} FROM library_roots r ORDER BY r.created_at, r.id"
+        ))
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("library_roots list in transaction", error))?;
+        rows.iter().map(row_to_root).collect()
+    }
+
     pub async fn list_library_roots(
         &self,
         library_id: Option<LibraryId>,

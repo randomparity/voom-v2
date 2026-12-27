@@ -87,8 +87,8 @@ struct FakeCommitControlPlane {
     open_error: Mutex<bool>,
     authorize: Mutex<Option<CommitAuthorizeOutcome>>,
     authorize_conflict: Mutex<Option<String>>,
-    /// When set, the complete route rejects with this conflict.
-    complete_conflict: Mutex<Option<String>>,
+    /// The call that is refused, as it is named in `calls`.
+    refused: Mutex<Option<&'static str>>,
     calls: Mutex<Vec<String>>,
     /// When set, `commit_open` blocks on it, standing in for the retrying client
     /// against an unresponsive control plane.
@@ -101,6 +101,17 @@ struct FakeCommitControlPlane {
     authorize_keys: Mutex<Vec<String>>,
     evidences: Mutex<Vec<CommitOutcomeEvidence>>,
     fences_sent_to_complete: Mutex<Vec<String>>,
+}
+
+impl FakeCommitControlPlane {
+    async fn refuse(&self, call: &str) -> Result<(), VoomError> {
+        if *self.refused.lock().await == Some(call) {
+            return Err(VoomError::Conflict(
+                "media completion lost its held source lease".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -232,6 +243,7 @@ impl ControlPlaneApi for FakeCommitControlPlane {
         _request: &RetryRequest<CommitApplyingRequest>,
     ) -> Result<CommitApplyingOutcome, VoomError> {
         self.calls.lock().await.push("applying".to_owned());
+        self.refuse("applying").await?;
         Ok(CommitApplyingOutcome { intent_id })
     }
 
@@ -248,11 +260,22 @@ impl ControlPlaneApi for FakeCommitControlPlane {
         let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
         let evidence: CommitOutcomeEvidence =
             serde_json::from_value(body["evidence"].clone()).unwrap();
+        self.refuse("outcome").await?;
         self.evidences.lock().await.push(evidence);
         Ok(crate::client::CommitReceiptOutcome {
             intent_id,
             kind: "reported".to_owned(),
         })
+    }
+
+    async fn complete_commit_group(
+        &self,
+        _operation_id: voom_core::AudioExtractOperationId,
+        _request: &RetryRequest<CommitGroupCompleteRequest>,
+    ) -> Result<voom_worker_protocol::CommitGroupCompleteOutcome, VoomError> {
+        self.calls.lock().await.push("complete".to_owned());
+        self.refuse("complete").await?;
+        Err(VoomError::Internal("unused".to_owned()))
     }
 
     async fn complete_commit_intent(
@@ -266,9 +289,7 @@ impl ControlPlaneApi for FakeCommitControlPlane {
             .lock()
             .await
             .push(body["fence_hex"].as_str().unwrap().to_owned());
-        if let Some(conflict) = self.complete_conflict.lock().await.clone() {
-            return Err(VoomError::Conflict(conflict));
-        }
+        self.refuse("complete").await?;
         Ok(CommitCompleteOutcome {
             intent_id,
             commit_record_id: ArtifactCommitRecordId(9),
@@ -285,6 +306,7 @@ struct Fixture {
     /// Survives across `drive` calls exactly as the coordinator's own
     /// per-incarnation cache does.
     authorize_requests: Mutex<HashMap<u64, RetryRequest<CommitAuthorizeRequest>>>,
+    set_aside: Mutex<SetAside>,
 }
 
 fn fixture_with_bytes(staging_bytes: &[u8]) -> Fixture {
@@ -309,6 +331,7 @@ fn fixture_with_bytes(staging_bytes: &[u8]) -> Fixture {
         context,
         root,
         authorize_requests: Mutex::new(HashMap::new()),
+        set_aside: Mutex::default(),
     }
 }
 
@@ -344,7 +367,14 @@ impl Fixture {
     async fn drive(&self) -> Result<(), VoomError> {
         let mut authorize_requests = self.authorize_requests.lock().await;
         let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownKind::Running);
-        let pass = drive_open_intents(&self.context, &shutdown_rx, &mut authorize_requests).await?;
+        let mut set_aside = self.set_aside.lock().await;
+        let pass = drive_open_intents(
+            &self.context,
+            &shutdown_rx,
+            &mut authorize_requests,
+            &mut set_aside,
+        )
+        .await?;
         assert_eq!(
             pass,
             DrivePass::Drained,
@@ -552,25 +582,95 @@ async fn absent_staging_with_drifting_source_reports_mismatched() {
     );
 }
 
+/// The lease of the job can end at any step of a commit (#1367). Only that commit ends.
 #[tokio::test]
-async fn fence_mismatch_surfaces_error() {
-    let bytes = b"fenced-bytes".to_vec();
+async fn a_refused_receipt_or_completion_ends_only_its_own_commit() {
+    let whole_commit = ["authorize", "applying", "outcome", "complete"];
+    for (refused, made_calls) in [("applying", 2), ("outcome", 3), ("complete", 4)] {
+        let bytes = b"lease-ended".to_vec();
+        let f = fixture_with_bytes(&bytes);
+        *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
+        *f.api.refused.lock().await = Some(refused);
+        f.queue_listing(open_intent("pending", &bytes)).await;
+        f.drive().await.unwrap();
+        let first = [&["open"], &whole_commit[..made_calls]].concat();
+        assert_eq!(f.calls().await, first, "{refused}");
+        assert_eq!(f.target_path().exists(), refused != "applying");
+
+        // The refusal changed nothing in the store, so the commit is listed again. Another one
+        // comes along with it.
+        *f.api.refused.lock().await = None;
+        f.api.calls.lock().await.clear();
+        let mut other = open_intent("pending", &bytes);
+        other.id = ArtifactCommitIntentId(INTENT_ID + 1);
+        f.api.open_queue.lock().await.push_back(CommitOpenOutcome {
+            intents: vec![open_intent("authorized", &bytes), other],
+        });
+        f.drive().await.unwrap();
+        let next = [&["open"], &whole_commit[..]].concat();
+        assert_eq!(f.calls().await, next, "{refused}");
+
+        // An operator's recovery needs what the owner sees at the target.
+        f.api.calls.lock().await.clear();
+        f.queue_listing(open_intent("recovery_required", &bytes))
+            .await;
+        f.drive().await.unwrap();
+        assert_eq!(f.calls().await, ["open", "outcome"], "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_group_is_not_driven_again() {
+    let bytes = b"lease-ended".to_vec();
+    let member = |ordinal: u32, state| {
+        let mut intent = open_intent(state, &bytes);
+        intent.id = ArtifactCommitIntentId(INTENT_ID + u64::from(ordinal));
+        intent.group = Some(voom_worker_protocol::OpenCommitGroupMember {
+            group: voom_worker_protocol::CommitGroupIdentity {
+                operation_id: voom_core::AudioExtractOperationId(1),
+                generation: 1,
+                claim_lease_id: LeaseId(1),
+                claim_token: "claim".to_owned(),
+                output_count: 2,
+            },
+            ordinal,
+        });
+        intent
+    };
+    let each = ["applying", "outcome"];
+    for (refused, reports) in [("applying", &each[..1]), ("complete", &each.repeat(2)[..])] {
+        let f = fixture_with_bytes(&bytes);
+        *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
+        *f.api.refused.lock().await = Some(refused);
+        for state in ["pending", "authorized"] {
+            f.api.open_queue.lock().await.push_back(CommitOpenOutcome {
+                intents: vec![member(0, state), member(1, state)],
+            });
+            f.drive().await.unwrap();
+        }
+        let mut expected = vec!["open", "authorize", "authorize"];
+        expected.extend(reports);
+        expected.extend((refused == "complete").then_some("complete"));
+        expected.push("open");
+        assert_eq!(f.calls().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_observation_for_a_recovery_is_not_sent_at_every_poll() {
+    let bytes = b"lease-ended".to_vec();
     let f = fixture_with_bytes(&bytes);
-    *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
-    *f.api.complete_conflict.lock().await =
-        Some("commit fence does not match the minted fence".to_owned());
-    f.queue_listing(open_intent("pending", &bytes)).await;
+    *f.api.refused.lock().await = Some("outcome");
+    for _ in 0..2 {
+        f.queue_listing(open_intent("recovery_required", &bytes))
+            .await;
+        f.drive().await.unwrap();
+    }
+    assert_eq!(f.calls().await, ["open", "outcome", "open"]);
 
-    let error = f.drive().await.unwrap_err();
-
-    assert!(
-        matches!(&error, VoomError::Conflict(message) if message.contains("commit fence")),
-        "fence mismatch must surface as a conflict, got {error:?}"
-    );
-    assert_eq!(
-        f.calls().await,
-        vec!["open", "authorize", "applying", "outcome", "complete"]
-    );
+    // Nothing is listed: the commit is over, and the agent forgets it.
+    f.drive().await.unwrap();
+    assert!(f.set_aside.lock().await.in_recovery.is_empty());
 }
 
 #[tokio::test]

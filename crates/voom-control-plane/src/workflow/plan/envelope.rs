@@ -238,16 +238,36 @@ pub(crate) async fn destination_root(
     role: media_dispatch::DestinationRole,
     configured_root_id: StorageRootId,
 ) -> Result<StorageRootId, VoomError> {
-    if let Some(root) = cp.libraries().get_library_root(configured_root_id).await?
-        && let Some(direct) = root_default(&root, role)
-    {
-        return Ok(direct);
-    }
     let roots = cp.libraries().list_library_roots(None).await?;
+    destination_root_among(&roots, role, configured_root_id)
+}
+
+/// [`destination_root`] in the caller's transaction.
+pub(crate) async fn destination_root_in_tx(
+    cp: &ControlPlane,
+    tx: &mut voom_store::StoreTx<'_>,
+    role: media_dispatch::DestinationRole,
+    configured_root_id: StorageRootId,
+) -> Result<StorageRootId, VoomError> {
+    let roots = cp.libraries().list_library_roots_in_tx(tx).await?;
+    destination_root_among(&roots, role, configured_root_id)
+}
+
+fn destination_root_among(
+    roots: &[LibraryRoot],
+    role: media_dispatch::DestinationRole,
+    configured_root_id: StorageRootId,
+) -> Result<StorageRootId, VoomError> {
     roots
         .iter()
-        .filter(|root| names_default(root, configured_root_id, role))
-        .find_map(|owner| root_default(owner, role))
+        .find(|root| root.id == configured_root_id)
+        .and_then(|root| root_default(root, role))
+        .or_else(|| {
+            roots
+                .iter()
+                .filter(|root| names_default(root, configured_root_id, role))
+                .find_map(|owner| root_default(owner, role))
+        })
         .ok_or_else(|| {
             VoomError::Config(format!(
                 "no default {role} root configured for storage root {configured_root_id}; \

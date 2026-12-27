@@ -17,7 +17,7 @@ use crate::artifact::fs::{
     canonical_promotion_leaf_no_symlink, reject_symlink_components,
 };
 use crate::workflow::plan::binding::media_dispatch::DestinationRole;
-use crate::workflow::plan::envelope::destination_root;
+use crate::workflow::plan::envelope::destination_root_in_tx;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedSource {
@@ -337,19 +337,29 @@ pub(crate) async fn resolve_original_promotion_path(
 /// default fails closed.
 pub(crate) async fn resolve_pre_promotion_target(
     cp: &ControlPlane,
+    tx: &mut StoreTx<'_>,
     operation_label: &'static str,
     source_storage_root_id: StorageRootId,
     requested_target: &std::path::Path,
 ) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
-    let source = library_root(cp, source_storage_root_id).await?;
+    let source = cp
+        .libraries()
+        .get_library_root_in_tx(tx, source_storage_root_id)
+        .await?
+        .ok_or_else(|| VoomError::NotFound(format!("storage root {source_storage_root_id}")))?;
     let staging_root_id =
-        destination_root(cp, DestinationRole::Staging, source_storage_root_id).await?;
+        destination_root_in_tx(cp, tx, DestinationRole::Staging, source_storage_root_id).await?;
+    let staging = cp
+        .libraries()
+        .effective_library_root_in_tx(tx, staging_root_id)
+        .await?
+        .ok_or_else(|| VoomError::NotFound(format!("storage root {staging_root_id}")))?;
     resolve_target_in_root(
         cp,
         operation_label,
         DestinationRole::Staging,
         &source,
-        staging_root_id,
+        &staging,
         requested_target,
         false,
     )
@@ -377,12 +387,16 @@ pub(crate) async fn resolve_output_target(
              --output-root <id>`"
         ))
     })?;
+    let output = cp
+        .effective_library_root(output_root_id)
+        .await?
+        .ok_or_else(|| VoomError::NotFound(format!("storage root {output_root_id}")))?;
     resolve_target_in_root(
         cp,
         operation_label,
         DestinationRole::Output,
         &root,
-        output_root_id,
+        &output,
         requested_target,
         create_parents,
     )
@@ -394,14 +408,11 @@ async fn resolve_target_in_root(
     operation_label: &'static str,
     role: DestinationRole,
     naming: &LibraryRoot,
-    target_storage_root_id: StorageRootId,
+    target: &EffectiveLibraryRoot,
     requested_target: &std::path::Path,
     create_parents: bool,
 ) -> Result<(StorageRootId, ProviderRelativeLocator, PathBuf), VoomError> {
-    let target = cp
-        .effective_library_root(target_storage_root_id)
-        .await?
-        .ok_or_else(|| VoomError::NotFound(format!("storage root {target_storage_root_id}")))?;
+    let target_storage_root_id = target.root.id;
     if target.root.library_id != naming.library_id {
         return Err(VoomError::database(format!(
             "storage root {} default {} root {target_storage_root_id} \
@@ -412,7 +423,7 @@ async fn resolve_target_in_root(
             naming.library_id
         )));
     }
-    let root_path = require_effective_local_root_path(cp, operation_label, &target).await?;
+    let root_path = require_effective_local_root_path(cp, operation_label, target).await?;
     let canonical_target = if role == DestinationRole::Output {
         prepare_promotion_target(
             operation_label,
