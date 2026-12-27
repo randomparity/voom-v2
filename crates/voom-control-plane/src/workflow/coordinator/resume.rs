@@ -68,10 +68,12 @@ struct PreparedResumeBranch {
     left_out: Option<VoomError>,
 }
 
-/// A phase that made a new version of its file although not all of its steps succeeded.
-struct HalfDonePhase {
-    ordinal: u32,
-    ticket_ids: Vec<TicketId>,
+/// A file that cannot go on, or that has nothing left to do.
+struct LeftOut {
+    /// The phase that blocks it, with its tickets.
+    blocked: Option<(u32, Vec<TicketId>)>,
+    /// Why it cannot go on.
+    reason: Option<String>,
 }
 
 impl ControlPlane {
@@ -299,11 +301,11 @@ impl ControlPlane {
         let mut state =
             validate_prior_row_shape(prior.start, prior.rows, &phase_history, phase_count)?;
         validate_prior_progress(prior.start, prior.progress, &state)?;
-        if let Some(half_done) = self
-            .half_done_phase(prior_job_id, &file, &prior, &state)
+        if let Some(left_out) = self
+            .file_to_leave_out(prior_job_id, &file, &prior, &state)
             .await?
         {
-            return leave_out(&file, &prior, half_done, &state, phase_history, phase_count);
+            return leave_out(&file, &prior, left_out, &state, phase_history, phase_count);
         }
         let retry = self
             .enter_failed_phase_again(&mut prior, &mut state, &mut phase_history)
@@ -390,27 +392,36 @@ impl ControlPlane {
         })
     }
 
-    /// The phase of a file that has a new version, if a step of that phase did not succeed. The
-    /// step cannot be made up for: it would start with the new version, and that version would
-    /// never be delivered if the step made none itself.
-    async fn half_done_phase(
+    /// A file has a new version although a step of its phase did not succeed. The step cannot be made
+    /// up for: it would start with the new version, and that version would never be delivered if the
+    /// step made none itself.
+    async fn file_to_leave_out(
         &self,
         prior_job_id: JobId,
         file: &PhaseFile,
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
-    ) -> Result<Option<HalfDonePhase>, VoomError> {
+    ) -> Result<Option<LeftOut>, VoomError> {
         if file.version_id == state.recorded_tip {
             return Ok(None);
         }
+        if self.is_retired(state.recorded_tip).await? {
+            let left_out = self.lost_result(prior_job_id, file, prior, state).await?;
+            return Ok(Some(left_out));
+        }
+        let half_done = |ordinal, ticket_ids| LeftOut {
+            blocked: Some((ordinal, ticket_ids)),
+            reason: Some(format!(
+                "phase {ordinal} made its version {}, but not every step of the phase succeeded",
+                file.version_id
+            )),
+        };
         if let Some(last) = prior.rows.last()
             && last.outcome == FilePhaseOutcome::Blocked
         {
             // The planner blocks a file without tickets.
-            return Ok((!last.ticket_ids.is_empty()).then(|| HalfDonePhase {
-                ordinal: last.phase_ordinal,
-                ticket_ids: last.ticket_ids.clone(),
-            }));
+            return Ok((!last.ticket_ids.is_empty())
+                .then(|| half_done(last.phase_ordinal, last.ticket_ids.clone())));
         }
         if state.phase_complete {
             return Ok(None);
@@ -418,11 +429,52 @@ impl ControlPlane {
         let ticket_ids = self
             .ticket_ids_for_phase_file(prior_job_id, state.next_ordinal, state.recorded_tip)
             .await?;
-        let half_done = !self.all_succeeded(&ticket_ids).await?;
-        Ok(half_done.then_some(HalfDonePhase {
-            ordinal: state.next_ordinal,
-            ticket_ids,
-        }))
+        let succeeded = self.all_succeeded(&ticket_ids).await?;
+        Ok((!succeeded).then(|| half_done(state.next_ordinal, ticket_ids)))
+    }
+
+    async fn is_retired(&self, version: FileVersionId) -> Result<bool, VoomError> {
+        let version = self.identity().get_file_version(version).await?;
+        Ok(version.is_some_and(|version| version.retired_at.is_some()))
+    }
+
+    /// The result of the prior run is gone, and the file is back at an earlier version. The phases
+    /// that made the result are recorded as done, so only a new run can do them again. A file that
+    /// was finished stays finished, also one that the policy blocked, which has no tickets.
+    async fn lost_result(
+        &self,
+        prior_job_id: JobId,
+        file: &PhaseFile,
+        prior: &PriorBranch<'_>,
+        state: &PriorBranchState,
+    ) -> Result<LeftOut, VoomError> {
+        let mut ended = false;
+        let blocked = match prior.rows.last() {
+            Some(last) if last.outcome == FilePhaseOutcome::Blocked => {
+                ended = last.ticket_ids.is_empty();
+                Some((last.phase_ordinal, last.ticket_ids.clone()))
+            }
+            _ if state.phase_complete => {
+                ended = true;
+                None
+            }
+            _ => {
+                let ordinal = state.next_ordinal;
+                let ticket_ids = self
+                    .ticket_ids_for_phase_file(prior_job_id, ordinal, state.recorded_tip)
+                    .await?;
+                Some((ordinal, ticket_ids))
+            }
+        };
+        let finished = prior.progress.state == FileProgressState::Terminal && ended;
+        let reason = (!finished).then(|| {
+            format!(
+                "its converted file, version {}, is gone or has changed; a new run works on \
+                 version {} again",
+                state.recorded_tip, file.version_id
+            )
+        });
+        Ok(LeftOut { blocked, reason })
     }
 
     /// Whether a failed step blocked the file. Its phase then counts as not begun, so that the step
@@ -506,35 +558,33 @@ impl ControlPlane {
     }
 }
 
-/// Carries a half-done file on as blocked and terminal, so that the other files can go on. The run
-/// starts with the version before the half-done phase. That lets the next resume see it again.
+/// Carries a file on as terminal, so that the other files can go on. The run starts with the version
+/// that the prior run recorded last. That lets the next resume see it again.
 fn leave_out(
     file: &PhaseFile,
     prior: &PriorBranch<'_>,
-    half_done: HalfDonePhase,
+    left_out: LeftOut,
     state: &PriorBranchState,
     mut phase_history: BTreeMap<u32, FilePhaseOutcome>,
     phase_count: u32,
 ) -> Result<PreparedResumeBranch, VoomError> {
-    let HalfDonePhase {
-        ordinal,
-        ticket_ids,
-    } = half_done;
-    let outcome = FilePhaseOutcome::Blocked;
     merge_prior_rows(&file.branch_id, &mut phase_history, prior.rows)?;
-    merge_phase_outcome(&file.branch_id, &mut phase_history, ordinal, outcome)?;
     let mut seeds = prior_row_seeds(&file.branch_id, prior.rows);
-    if seeds
-        .last()
-        .is_none_or(|seed| seed.phase_ordinal != ordinal)
-    {
-        seeds.push(PreparedResumeSeed {
-            phase_ordinal: ordinal,
-            branch_id: file.branch_id.clone(),
-            ticket_ids,
-            produced: ProducedRefs::default(),
-            outcome,
-        });
+    if let Some((ordinal, ticket_ids)) = left_out.blocked {
+        let outcome = FilePhaseOutcome::Blocked;
+        merge_phase_outcome(&file.branch_id, &mut phase_history, ordinal, outcome)?;
+        if seeds
+            .last()
+            .is_none_or(|seed| seed.phase_ordinal != ordinal)
+        {
+            seeds.push(PreparedResumeSeed {
+                phase_ordinal: ordinal,
+                branch_id: file.branch_id.clone(),
+                ticket_ids,
+                produced: ProducedRefs::default(),
+                outcome,
+            });
+        }
     }
     Ok(PreparedResumeBranch {
         survivor: None,
@@ -546,11 +596,12 @@ fn leave_out(
         history: history_rows(&file.branch_id, &phase_history),
         seeds,
         terminal_progress: Some(terminal_resume_progress(prior.progress, file, phase_count)),
-        left_out: Some(VoomError::PolicyExecution(format!(
-            "file {} cannot be resumed: phase {ordinal} made its version {}, but not every step \
-             of the phase succeeded",
-            file.branch_id, file.version_id
-        ))),
+        left_out: left_out.reason.map(|reason| {
+            VoomError::PolicyExecution(format!(
+                "file {} cannot be resumed: {reason}",
+                file.branch_id
+            ))
+        }),
     })
 }
 
