@@ -339,6 +339,17 @@ pub(crate) fn deserialize_stored_compiled_policy(
     {
         return Err(VoomError::PlanGeneration(diagnostic.message));
     }
+    if let Some(phase) = policy
+        .phases
+        .iter()
+        .find(|phase| phase.mixes_verification())
+    {
+        return Err(VoomError::PlanGeneration(format!(
+            "policy version {} cannot run: {}, and store the policy again",
+            version.id,
+            voom_policy::compiled::verification_needs_own_phase(&phase.name)
+        )));
+    }
     policy.apply_execution_defaults();
     Ok(policy)
 }
