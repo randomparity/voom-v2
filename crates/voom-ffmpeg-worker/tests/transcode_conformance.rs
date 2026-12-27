@@ -1374,16 +1374,26 @@ async fn add_track_synthesis_places_stereo_companion_after_surround() {
 }
 
 /// MP4 stores an unlabelled audio language as `und`; `FFmpeg` drops that tag
-/// when it writes Matroska (#1226).
+/// when it writes Matroska (#1226). The chapters of MP4 are also a data stream, which Matroska
+/// cannot hold (#1356).
 #[tokio::test]
-async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
+async fn mp4_audio_with_chapters_and_no_language_converts_and_gains_a_companion() {
     let preflight = preflight_from_process_env()
         .expect("preflight failed — ensure ffmpeg and ffprobe are available");
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("source.mp4");
+    let chapters = dir.path().join("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=100\ntitle=One\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=100\nEND=250\ntitle=Two\n",
+    )
+    .unwrap();
     let generated = Command::new(&preflight.ffmpeg_path)
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
         .arg("anullsrc=channel_layout=5.1:sample_rate=48000")
+        .arg("-i")
+        .arg(&chapters)
         // Eight whole 32 ms frames that start at zero: stock FFmpeg copies them exactly.
         .args(["-af", "atrim=end_sample=12032", "-c:a", "eac3"])
         .args(["-use_editlist", "0"])
@@ -1440,6 +1450,18 @@ async fn mp4_audio_without_a_language_converts_and_gains_a_companion() {
             Some(target_channels.map_or(6, u64::from)),
             "{name}"
         );
+        let probe = Command::new(&preflight.ffprobe_path)
+            .args(["-v", "error", "-show_chapters", "-of", "json"])
+            .args(["-show_entries", "stream=codec_type"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        for (chapter, title) in ["One", "Two"].into_iter().enumerate() {
+            assert_eq!(probe["chapters"][chapter]["tags"]["title"], title, "{name}");
+        }
+        let streams = probe["streams"].as_array().unwrap();
+        assert!(streams.iter().all(|stream| stream["codec_type"] == "audio"));
     }
 }
 
