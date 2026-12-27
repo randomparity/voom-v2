@@ -88,3 +88,6 @@ A converted file can be compared with its original (ADR 0183), and scans leave o
 - To replace such a file, resume the job that made it. If that job cannot finish the file, for example
   because its policy blocked it, VOOM does not replace the original with this version, also when a run
   with another policy has nothing to do for it.
+- The same holds for a version from a phase that mixed several steps, if the phase also had
+  `verify artifact`, or if another step of it failed. Its row does not name the version that the phase
+  made.

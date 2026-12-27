@@ -576,7 +576,15 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
     let refused = library.cp.replace_checked_original(record).await;
     assert_refused(refused, ErrorCode::Conflict, "is not a finished file");
 
-    // A resume of job 90 has its rows.
+    // Job 90 was interrupted before it ended instead. A resume of it has its rows.
+    for sql in [
+        "DELETE FROM workflow_file_phase_summaries WHERE id = 91",
+        "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL WHERE job_id = 90",
+    ] {
+        run(&library.cp, sql).await;
+    }
+    let refused = library.cp.replace_checked_original(record).await;
+    assert_refused(refused, ErrorCode::Conflict, "is not a finished file");
     let copied = "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
              ticket_ids, produced_file_version_id, produced_file_location_id, \
              reprobe_snapshot_id, outcome, created_at) \
