@@ -3445,6 +3445,7 @@ async fn mp4_text_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: 
             .args(["-use_editlist", "0"])
             .args(["-metadata:s:s:0", "language=ger"])
             .args(["-metadata:s:s:1", "language=eng"])
+            .args(["-metadata:s:s:1", "title=Signs & songs"])
             .args(["-disposition:s:0", "0"])
             .args(["-disposition:s:1", "default+forced"])
             .arg(&input),
@@ -3471,6 +3472,9 @@ async fn text_subtitles(
     for (ordinal, (language, marked)) in [("ger", 0), ("eng", 1)].into_iter().enumerate() {
         assert_eq!(subtitles[ordinal]["codec_name"], codec);
         assert_eq!(subtitles[ordinal]["tags"]["language"], language);
+        let title = if codec == "mov_text" { "name" } else { "title" };
+        let expected = (marked == 1).then_some("Signs & songs");
+        assert_eq!(subtitles[ordinal]["tags"][title].as_str(), expected);
         assert_eq!(subtitles[ordinal]["disposition"]["forced"], marked);
         assert_eq!(subtitles[ordinal]["disposition"]["default"], marked);
         let text = flac_command(
@@ -3510,9 +3514,26 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
         handle_transcode_video(&request, &config).await.unwrap();
         assert_eq!(text_subtitles(&preflight, &output, codec).await, texts);
     }
-    for synthesis in [None, Some(1)] {
-        let output = dir.path().join(format!("audio-{synthesis:?}.mkv"));
-        let request = lossless_request("opus", &input, &output, synthesis).await;
+    let compatibility = AudioCompatibilitySettings {
+        retained_streams: (0..4)
+            .map(|index| CompatibilityStreamIdentity {
+                snapshot_stream_id: format!("stream-{index}"),
+                provider_stream_index: index,
+            })
+            .collect(),
+        source_snapshot_stream_id: "stream-1".to_owned(),
+        source_channels: 2,
+        source_channel_layout: "stereo".to_owned(),
+        target_channel_layout: "stereo".to_owned(),
+    };
+    for (codec, synthesis, compatibility) in [
+        ("opus", None, None),
+        ("opus", Some(1), None),
+        ("aac", Some(2), Some(compatibility)),
+    ] {
+        let output = dir.path().join(format!("audio-{codec}-{synthesis:?}.mkv"));
+        let mut request = lossless_request(codec, &input, &output, synthesis).await;
+        request.audio.compatibility = compatibility;
         handle_transcode_audio(&request, &config).await.unwrap();
         assert_eq!(text_subtitles(&preflight, &output, "subrip").await, texts);
     }

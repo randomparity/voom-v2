@@ -50,8 +50,8 @@ pub async fn run_ffmpeg_transcode_audio(
         .arg("0")
         .arg("-c")
         .arg("copy")
-        .args(mp4_text::codec_args(
-            &mp4_text::ordinals(&input_probe),
+        .args(mp4_text::track_args(
+            &mp4_text::tracks(&input_probe),
             &request.output.container,
         ));
 
@@ -147,8 +147,8 @@ async fn run_ffmpeg_synthesize_audio(
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
         .args(["-c", "copy"])
-        .args(mp4_text::codec_args(
-            &mp4_text::ordinals(&input_probe),
+        .args(mp4_text::track_args(
+            &mp4_text::tracks(&input_probe),
             &request.output.container,
         ));
     let (through_audio, after_audio) = split_after_last_audio(&input_probe)?;
@@ -541,6 +541,7 @@ fn verify_compatibility_identities(
         return Err(invalid());
     }
     for (source, identity) in retained {
+        let source = &mp4_text::in_matroska(source);
         let matches = streams
             .iter()
             .filter(|stream| {

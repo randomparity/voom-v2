@@ -23,6 +23,7 @@ pub use args::{container_args, cpu_filter_args, video_codec_args};
 pub use audio::{run_ffmpeg_extract_audio, run_ffmpeg_transcode_audio};
 pub(crate) use audio_args::{audio_encoder, pcm_precision};
 pub use cover_art::CoverArt;
+pub use mp4_text::Mp4TextTrack;
 pub use probe::probe_input;
 pub(crate) use quality::{convert_to_target, quality_test_graphs};
 pub use tag::SourceTags;
@@ -405,8 +406,7 @@ pub struct InputProbe {
     pub attachment_count: usize,
     pub forced_subtitle_ordinals: Vec<usize>,
     pub has_unnamed_subtitles: bool,
-    /// Places of the `mov_text` tracks among the subtitles.
-    pub mp4_text_subtitles: Vec<usize>,
+    pub mp4_text_subtitles: Vec<Mp4TextTrack>,
     pub statistics_tags: Vec<String>,
     /// Colour properties the video stream does not state, by their `setparams` option name.
     pub unstated_colour: Vec<&'static str>,
@@ -431,8 +431,7 @@ pub struct VideoTranscodeInput<'a> {
     pub pixel_format: &'a str,
     pub forced_subtitle_ordinals: &'a [usize],
     pub has_unnamed_subtitles: bool,
-    /// Places of the `mov_text` tracks among the subtitles.
-    pub mp4_text_subtitles: &'a [usize],
+    pub mp4_text_subtitles: &'a [Mp4TextTrack],
     pub cover_art: &'a [CoverArt],
     pub attachment_count: usize,
     pub statistics_tags: &'a [String],
