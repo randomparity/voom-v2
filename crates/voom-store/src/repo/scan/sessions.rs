@@ -14,7 +14,9 @@ use super::super::common::{
 };
 use crate::repo::execution::leases::Lease;
 use crate::repo::media::artifact_commit_intents::consult_scan_reconciliation_artifact_intent_lock_in_tx;
-use crate::repo::media::original_swaps::SqliteOriginalSwapRepo;
+use crate::repo::media::original_swaps::{
+    SqliteOriginalSwapRepo, return_to_earlier_versions_in_tx,
+};
 use crate::tx::begin_read_only;
 
 pub const MAX_SCAN_SESSION_OBSERVATIONS: u64 = 100_000;
@@ -590,6 +592,7 @@ impl SqliteScanSessionRepo {
             )));
         }
         retire_completion_candidates_in_tx(tx, &session, &input, candidates.len()).await?;
+        return_to_earlier_versions_in_tx(tx, input.completed_at).await?;
         let session =
             mark_completion_succeeded_in_tx(tx, &session, &input, candidates.len()).await?;
         update_completion_root_pointer_in_tx(tx, &session, &input).await?;

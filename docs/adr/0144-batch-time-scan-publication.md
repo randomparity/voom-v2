@@ -103,7 +103,33 @@ for a new one keeps its file asset, and so do two files that swap their names.
 
 This does not hold for a file that a completed scan found gone, under this name or a later one,
 because that file was deleted. Nor does it hold for an original that VOOM replaced, unless it was put
-back. A live record comes before a retired one, and among retired ones the last one counts. No scan
-notices when a file is overwritten by another one, so its record is used again if the same bytes with
-the same inode are found later. A file that VOOM wrote has no recorded inode, so it is a new file
-under another name.
+back. A live record comes before a retired one, and among retired ones the last one counts. Once a
+scan saw other bytes at a file's place, no later scan marks that file as gone if it was overwritten,
+deleted or moved out of the library before a scan saw its new name. Its record is
+therefore used again whenever the same bytes with the same inode are found. A file that VOOM wrote
+has no recorded inode, so it is a new file under another name.
+
+## Later decision (2026-12-26, #1323)
+
+Runs work on the newest version of a file that is not retired. When a converted file was deleted or
+edited, that version had no place any more, and the original could not be converted again.
+
+- A successful scan now ends by retiring the versions that have no place and are newer than one that
+  still has a place. Runs then work on that earlier version again, as after an undo (ADR 0184). It is
+  the newest one that is left, so not always the original. A result in staging has a place too, also
+  one of a file that failed in a later phase: runs already start from such a result, and the lost
+  file was made from it. The history of the retired versions stays. This looks at all files and not only at the scanned root, so
+  it also repairs files that were left like this before.
+- A file of which no version has a place keeps its versions, and a run over it fails as before.
+- A file that a job, a step or a delivery works on, and one with an open replacement, waits for a
+  later scan. Steps that an ended job left behind do not count, because they never start. This also
+  holds for replacing an original.
+- A scan skips a folder that it cannot read, and takes the files in it as gone. If converted files are
+  in it, the next run converts their originals again, and a later scan records the unread files as new
+  ones.
+- A resume does not convert such a file again, because the phases that made the lost file are
+  recorded as done. It leaves the file out and goes on with the other files. Its error names the first
+  such file. This includes a file that the earlier run had not begun, if the version it was to start
+  with is lost. A file that the earlier run had finished stays finished, also one that the policy
+  blocked. If a file had been through all phases, but was not yet recorded as finished, the first
+  resume names it and records it as finished, so a second one does not mention it.
