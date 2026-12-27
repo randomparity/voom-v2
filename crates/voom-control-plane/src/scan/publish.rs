@@ -193,6 +193,7 @@ async fn publish_one(
 fn role_from_evidence(role: &str) -> Result<BundleMemberRole, VoomError> {
     match role {
         "external_subtitle" => Ok(BundleMemberRole::ExternalSubtitle),
+        "external_audio" => Ok(BundleMemberRole::ExternalAudio),
         "nfo" => Ok(BundleMemberRole::Nfo),
         "poster" => Ok(BundleMemberRole::Poster),
         "trailer" => Ok(BundleMemberRole::Trailer),
@@ -237,6 +238,16 @@ async fn persist_bundle_sidecars(
     sidecars: Vec<PublishedSidecar>,
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
+    let (audio, sidecars): (Vec<_>, Vec<_>) = sidecars
+        .into_iter()
+        .partition(|sidecar| sidecar.role == BundleMemberRole::ExternalAudio);
+    for file in audio {
+        // The extraction recorded this file, its role and the film it belongs to (#1359). A scan
+        // only retires the record when the content is another one.
+        let content = (file.content_hash.as_str(), file.size_bytes);
+        let address = (storage_root_id, &file.provider_relative_locator);
+        record_at_address_in_tx(control_plane, tx, address, content, now).await?;
+    }
     if sidecars.is_empty() {
         return Ok(());
     }

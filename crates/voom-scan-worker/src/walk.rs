@@ -16,7 +16,9 @@ use time::OffsetDateTime;
 use voom_core::{ProviderRelativeLocator, format_iso8601};
 use voom_worker_protocol::MAX_PROGRESS_PAYLOAD_BYTES;
 
-use crate::discover::{best_sidecar_candidate, classify_sidecar, matches_media_extension};
+use crate::discover::{
+    SidecarKind, best_sidecar_candidate, classify_sidecar, matches_media_extension,
+};
 /// Maximum directory depth the walk descends before counting deeper entries
 /// as skipped. Bounds recursion on adversarially deep trees.
 const MAX_WALK_DEPTH: usize = 64;
@@ -59,7 +61,7 @@ pub struct WalkFile {
     pub size_bytes: u64,
     /// RFC 3339 modification timestamp.
     pub modified_at: String,
-    /// Sidecar role (`external_subtitle` | `nfo` | `poster` | `trailer`);
+    /// Sidecar role (`external_subtitle` | `external_audio` | `nfo` | `poster` | `trailer`);
     /// [`None`] for primaries.
     pub kind: Option<&'static str>,
 }
@@ -317,7 +319,11 @@ impl Walker<'_> {
         let provider_object_identity = object_identity(&metadata)
             .ok_or_else(|| io::Error::other("the file has no inode number"))?;
         let size_bytes = metadata.len();
-        if let Some(kind) = classify_sidecar(Path::new(relative)) {
+        let is_media = matches_media_extension(Path::new(relative), self.extension_allowlist);
+        // A library of sound files can allow `ogg` for its main files.
+        let sidecar = classify_sidecar(Path::new(relative))
+            .filter(|kind| *kind != SidecarKind::Audio || !is_media);
+        if let Some(kind) = sidecar {
             // Associations need the complete primary set. Resolve them during verification.
             if self.inventory.is_some() {
                 return Ok(());
@@ -332,7 +338,7 @@ impl Walker<'_> {
                     kind: Some(kind.role()),
                 },
             ));
-        } else if matches_media_extension(Path::new(relative), self.extension_allowlist) {
+        } else if is_media {
             let primary = WalkFile {
                 locator,
                 provider_object_identity,

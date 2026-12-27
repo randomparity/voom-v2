@@ -174,6 +174,22 @@ files.
 - The same happens to a sidecar outside a folder that could not be read, if its main file is inside.
 - Files that earlier scans recorded twice are not merged.
 
+## Later decision: extracted audio is a sidecar (2026-12-27, #1359)
+
+`extract audio` delivers `.ogg` files, which scans did not know. So a scan with evidence for the film
+retired the audio file beside it.
+
+- A scan lists an `.ogg` file whose name extends the name of a main file, with the role
+  `external_audio`. In a library root that allows `ogg` for main files it stays a main file.
+- The extraction has recorded the file, its role and its film. A scan keeps this record as it is, even
+  if another film is beside the file now, and retires it only if the file is gone or has other content.
+- A scan does not record `.ogg` files that VOOM did not make.
+- Extracted audio without a main file of that name in the library root is still retired by a full scan.
+  This happens in a root for output that has only the extracted audio.
+- When films in several folders have the same name, the audio can be listed with one that has no
+  evidence. Then a full scan still retires it.
+- An older node agent or control plane refuses the new role, so the scan fails and retires nothing.
+
 ## Considered & rejected
 
 - **Execute scan/hash inside the node-agent process.** judgment: simplest wiring, but it

@@ -3402,6 +3402,112 @@ mod batch_publication {
         );
     }
 
+    fn with_audio(film: ScanObservation, content: char) -> ScanObservation {
+        let mut film = with_sidecar(film, AUDIO, content);
+        let sidecars = &mut film.evidence.as_mut().unwrap().sidecars;
+        sidecars.last_mut().unwrap().role = "external_audio".to_owned();
+        film
+    }
+
+    const AUDIO: &str = "s2/a.audio-1.opus.ogg";
+
+    /// Records file 2 as the finished extraction of a commentary of file 1. The output row refers to
+    /// the bundle member, so that this cannot be deleted.
+    async fn extracted(fixture: &Fixture) {
+        let rows = "UPDATE asset_bundle_members SET role = 'commentary_audio' \
+               WHERE file_asset_id = 2; \
+             INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) \
+               VALUES (900, 2, '1970-01-01T00:00:00Z', '{}'); \
+             INSERT INTO audio_extract_operations (id, operation_key, source_file_version_id, \
+               source_bundle_id, source_media_snapshot_id, state, created_at, finished_at) \
+               SELECT 900, 'k', 1, bundle_id, (SELECT min(id) FROM media_snapshots), 'committed', \
+               '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z' \
+               FROM asset_bundle_members WHERE file_asset_id = 2; \
+             INSERT INTO audio_extract_operation_outputs (operation_id, ordinal, \
+               source_snapshot_stream_id, source_provider_stream_index, bundle_role, target_path, \
+               result_file_asset_id, result_file_version_id, result_file_location_id, \
+               result_media_snapshot_id, bundle_member_id) \
+               SELECT 900, 0, 's', 0, 'commentary_audio', '/t/a.ogg', 2, 2, 2, 900, id \
+               FROM asset_bundle_members WHERE file_asset_id = 2;";
+        sqlx::raw_sql(rows)
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+    }
+
+    /// Issue #1359: scans did not list extracted audio, so they retired it.
+    #[tokio::test]
+    async fn extracted_audio_keeps_its_record_until_the_file_is_gone() {
+        let fixture = fixture().await;
+        let film = |content| seen("s2/a.mkv", content, Some("a"));
+        whole_scan(&fixture, vec![with_sidecar(film('a'), AUDIO, '5')]).await;
+        extracted(&fixture).await;
+        let audio = format!("{AUDIO} 5 2 of 1");
+
+        // Unchanged, found beside a film of the same name in another folder, and after another film
+        // took the place of the old one.
+        let other = || seen("s1/a.mkv", 'b', Some("b"));
+        for (retired, scanned) in [
+            (0, vec![with_audio(film('a'), '5')]),
+            (0, vec![with_audio(other(), '5'), film('a')]),
+            (0, vec![other(), with_audio(film('c'), '5')]),
+        ] {
+            assert_eq!(whole_scan(&fixture, scanned).await, retired);
+            assert!(files(&fixture.cp).await.contains(&audio));
+        }
+        let role: String =
+            sqlx::query_scalar("SELECT role FROM asset_bundle_members WHERE file_asset_id = 2")
+                .fetch_one(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+        assert_eq!(role, "commentary_audio");
+
+        assert_eq!(whole_scan(&fixture, vec![other(), film('c')]).await, 1);
+        assert!(files(&fixture.cp).await.contains(&format!("-{audio}")));
+    }
+
+    #[tokio::test]
+    async fn only_known_audio_beside_a_film_is_recorded() {
+        let fixture = fixture().await;
+        let film = || seen("s2/a.mkv", 'a', Some("a"));
+        whole_scan(&fixture, vec![with_audio(film(), '5')]).await;
+        assert_eq!(files(&fixture.cp).await, ["s2/a.mkv a 1"]);
+
+        whole_scan(&fixture, vec![with_sidecar(film(), AUDIO, '5')]).await;
+        extracted(&fixture).await;
+        whole_scan(&fixture, vec![with_audio(film(), '6')]).await;
+        assert_eq!(
+            files(&fixture.cp).await,
+            ["s2/a.mkv a 1 of 1".to_owned(), format!("-{AUDIO} 5 2 of 1")]
+        );
+    }
+
+    /// The film was converted beside itself and has a newer version. Its audio does not stop a scan.
+    #[tokio::test]
+    async fn audio_beside_a_film_with_a_newer_version_does_not_stop_the_scan() {
+        let fixture = fixture().await;
+        let film = || seen("s2/a.mkv", 'a', Some("a"));
+        whole_scan(&fixture, vec![with_sidecar(film(), AUDIO, '5')]).await;
+        extracted(&fixture).await;
+        let newer = "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, \
+               produced_by, produced_from_version_id, created_at) \
+               VALUES (900, 1, 'blake3:cc', 1, 'transcode', 1, '1970-01-01T00:00:00Z'); \
+             INSERT INTO file_locations (id, file_version_id, observed_at, address_state, \
+               storage_root_id, provider_relative_locator) \
+               SELECT 900, 900, observed_at, address_state, storage_root_id, 's2/a.2.mkv' \
+               FROM file_locations WHERE id = 1";
+        sqlx::raw_sql(newer)
+            .execute(fixture.cp.pool_for_test())
+            .await
+            .unwrap();
+        scan(&fixture, vec![with_audio(film(), '5')]).await;
+        assert!(
+            files(&fixture.cp)
+                .await
+                .contains(&format!("{AUDIO} 5 2 of 1"))
+        );
+    }
+
     #[tokio::test]
     async fn a_sidecar_stays_when_its_file_is_replaced_under_another_name() {
         let fixture = fixture().await;

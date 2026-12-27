@@ -23,7 +23,7 @@ pub struct HashFileRequest {
 #[serde(deny_unknown_fields)]
 pub struct HashedSidecar {
     pub provider_relative_locator: String,
-    /// Sidecar role (`external_subtitle|nfo|poster|trailer`).
+    /// Sidecar role (`external_subtitle|external_audio|nfo|poster|trailer`).
     pub role: String,
     pub blake3_hex: String,
     pub size_bytes: u64,

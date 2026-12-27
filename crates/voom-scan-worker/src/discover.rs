@@ -22,6 +22,8 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarKind {
     Subtitle,
+    /// What `extract audio` delivers.
+    Audio,
     Nfo,
     Poster,
     Trailer,
@@ -33,6 +35,7 @@ impl SidecarKind {
     pub const fn role(self) -> &'static str {
         match self {
             Self::Subtitle => "external_subtitle",
+            Self::Audio => "external_audio",
             Self::Nfo => "nfo",
             Self::Poster => "poster",
             Self::Trailer => "trailer",
@@ -78,6 +81,9 @@ pub fn classify_sidecar(path: &Path) -> Option<SidecarKind> {
     let ext = path.extension().and_then(std::ffi::OsStr::to_str)?;
     if ext.eq_ignore_ascii_case("srt") || ext.eq_ignore_ascii_case("ass") {
         return Some(SidecarKind::Subtitle);
+    }
+    if ext.eq_ignore_ascii_case("ogg") {
+        return Some(SidecarKind::Audio);
     }
     if ext.eq_ignore_ascii_case("nfo") {
         return Some(SidecarKind::Nfo);

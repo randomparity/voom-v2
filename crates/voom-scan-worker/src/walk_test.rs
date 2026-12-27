@@ -709,3 +709,20 @@ fn more_unread_folders_than_a_result_can_name_fail_the_scan() {
         );
     }
 }
+
+#[test]
+fn a_library_of_sound_files_keeps_ogg_files_as_main_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["film.mkv", "film.audio-1.opus.ogg"] {
+        std::fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    for (allowlist, main_files, sidecars) in [
+        (vec![], 1, 1),
+        (vec!["mkv".to_owned(), "ogg".to_owned()], 2, 0),
+    ] {
+        let found = scan(dir.path(), &allowlist).unwrap().candidates;
+        assert_eq!(found.len(), main_files);
+        let count: usize = found.iter().map(|film| film.sidecars.len()).sum();
+        assert_eq!(count, sidecars);
+    }
+}
