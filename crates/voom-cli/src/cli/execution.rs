@@ -261,8 +261,8 @@ pub enum ArtifactCommand {
     RecoverCommit {
         #[arg(long)]
         artifact_handle_id: u64,
-        /// Abandon this exact receiptless pending/authorized intent without
-        /// preparing a successor. The artifact becomes failed (ADR 0139).
+        /// Abandon this exact intent without preparing a successor, if it has not started or its
+        /// job has lost its lease. The artifact becomes failed and no file is touched (ADR 0139).
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=i64::MAX.unsigned_abs()))]
         abort_intent: Option<u64>,
     },

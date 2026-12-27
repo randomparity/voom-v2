@@ -668,6 +668,7 @@ async fn abort_commit_releases_retired_source_and_inactive_root_attempts() {
             .unwrap();
         assert_eq!(report.state, ArtifactCommitState::Failed);
         assert_eq!(report.commit_record_id, prepared.record.id);
+        assert!(!report.target_may_exist);
         assert_eq!(intent_state(&cp, prepared.intent_id).await, "aborted");
         assert!(
             file_location_retired(&cp, prepared.finalize.staging_file_location.unwrap().0).await
@@ -763,13 +764,12 @@ async fn abort_commit_rejects_wrong_handle_receipts_and_stale_generation() {
     tx.commit().await.unwrap();
     node_authorize(&cp, &node, intent.id).await.unwrap();
     node_report_applying(&cp, &node, intent.id).await.unwrap();
-    assert_eq!(
-        cp.abort_commit(staged.artifact_handle_id, intent.id)
-            .await
-            .unwrap_err()
-            .error_code(),
-        ErrorCode::Conflict
-    );
+    let error = cp
+        .abort_commit(staged.artifact_handle_id, intent.id)
+        .await
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::Conflict);
+    assert!(error.to_string().contains("belongs to no job"), "{error}");
     assert_eq!(intent_state(&cp, intent.id).await, "authorized");
     assert_eq!(
         record_state(&cp, successor.commit_record_id).await,
@@ -3843,6 +3843,85 @@ async fn abandon_extraction_group_releases_every_member_and_the_claim() {
                 .unwrap_err()
                 .error_code(),
             ErrorCode::Conflict
+        );
+    }
+}
+
+/// #1370: the control plane aborts a member whose authorization it refuses, and leaves its record to
+/// the group.
+#[tokio::test]
+async fn abandon_extraction_group_admits_a_refused_member_but_not_a_completed_one() {
+    let absent = r#"supplemental_receipt = '{"kind":"outcome_unknown","reason":"target_absent_no_temp_sibling","reported_at":"1970-01-01T00:00:00Z"}'"#;
+    for (state, change, refusal) in [
+        ("aborted", "", None),
+        (
+            "aborted",
+            "intent_epoch = 4",
+            Some("has epoch 4 instead of 1"),
+        ),
+        ("aborted", absent, Some("is not abandonable")),
+        ("completed", "", Some("is not abandonable")),
+        ("completed", absent, Some("is not abandonable")),
+    ] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let group = stranded_group(&cp, dir.path()).await;
+        let member = group.prepared[1].intent_id;
+        node_authorize(&cp, &node, group.prepared[0].intent_id)
+            .await
+            .unwrap();
+        if state == "completed" {
+            node_authorize(&cp, &node, member).await.unwrap();
+            sqlx::query(
+                "UPDATE artifact_commit_intents SET state = 'completed', commit_fence = NULL, \
+                 intent_epoch = 2, terminal_at = '1970-01-01T00:00:00Z' WHERE id = ?",
+            )
+            .bind(i64::try_from(member.0).unwrap())
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        } else {
+            // What a refused authorization does to a group member.
+            let mut tx = voom_store::tx::begin_write_first(
+                &StorePool::wrap(cp.pool_for_test()),
+                "test: refused member",
+            )
+            .await
+            .unwrap();
+            cp.artifact_commit_intents()
+                .mark_aborted_in_tx(&mut tx, member, OffsetDateTime::UNIX_EPOCH)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        if !change.is_empty() {
+            sqlx::query(&format!(
+                "UPDATE artifact_commit_intents SET {change} WHERE id = {member}"
+            ))
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        }
+        bind_group(&cp, &group, "prepared").await;
+
+        let result = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await;
+
+        let error = result.as_ref().err().map(ToString::to_string);
+        assert_eq!(
+            error.is_some(),
+            refusal.is_some(),
+            "{state} {change}: {error:?}"
+        );
+        if let (Some(error), Some(refusal)) = (error, refusal) {
+            assert!(error.contains(refusal), "{state} {change}: {error}");
+        }
+        let terminal = ("aborted".to_owned(), "failed".to_owned(), true);
+        assert_eq!(
+            member_states(&cp, &group).await == [terminal.clone(), terminal],
+            result.is_ok(),
+            "{state} {change}"
         );
     }
 }
