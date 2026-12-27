@@ -57,3 +57,82 @@ fn unknown_hash_source_is_a_database_error() {
     );
     assert!(ScanObservationEvidence::parse_database(&encoded).is_err());
 }
+
+fn inventory_member(path: &str, kind: Option<&str>) -> InventoryMember {
+    InventoryMember {
+        provider_relative_locator: crate::ProviderRelativeLocator::new(path.to_owned()).unwrap(),
+        provider_object_identity: format!("object-{path}"),
+        size_bytes: 1,
+        modified_at: "2026-01-01T00:00:00Z".to_owned(),
+        kind: kind.map(str::to_owned),
+    }
+}
+
+#[test]
+fn inventory_records_reject_unexpected_content_and_invalid_locators() {
+    let group = InventoryGroup {
+        primary: inventory_member("A/movie.mkv", None),
+        sidecars: vec![
+            inventory_member("B/movie.ogg", Some("external_audio")),
+            inventory_member("B/movie.srt", Some("external_subtitle")),
+        ],
+    };
+    group.validate().unwrap();
+    let encoded = serde_json::to_value(&group).unwrap();
+    assert_eq!(
+        serde_json::from_value::<InventoryGroup>(encoded.clone()).unwrap(),
+        group
+    );
+    for pointer in ["", "/primary", "/sidecars/0"] {
+        let mut value = encoded.clone();
+        value.pointer_mut(pointer).unwrap()["payload"] = true.into();
+        assert!(serde_json::from_value::<InventoryGroup>(value).is_err());
+    }
+    let mut invalid = encoded;
+    invalid["primary"]["provider_relative_locator"] = "../movie.mkv".into();
+    assert!(serde_json::from_value::<InventoryGroup>(invalid).is_err());
+}
+
+#[test]
+fn inventory_membership_is_bounded_and_unambiguous() {
+    let mut group = InventoryGroup {
+        primary: inventory_member("movie.mkv", None),
+        sidecars: vec![],
+    };
+    group.validate().unwrap();
+    group.sidecars = (0..MAX_EVIDENCE_SIDECARS)
+        .map(|i| inventory_member(&format!("{i:03}.srt"), Some("external_subtitle")))
+        .collect();
+    group.validate().unwrap();
+    group.sidecars.push(inventory_member("z.nfo", Some("nfo")));
+    assert!(group.validate().is_err());
+    group.sidecars.truncate(2);
+    group.sidecars.swap(0, 1);
+    assert!(group.validate().is_err());
+    group.sidecars[1] = group.sidecars[0].clone();
+    assert!(group.validate().is_err());
+    for member in [
+        inventory_member("movie.mkv", Some("trailer")),
+        inventory_member("movie.nfo", None),
+        inventory_member("movie.nfo", Some("unknown")),
+        inventory_member("A/.VOOM-held/movie.nfo", Some("nfo")),
+        InventoryMember {
+            size_bytes: u64::MAX,
+            ..inventory_member("p.jpg", Some("poster"))
+        },
+        InventoryMember {
+            modified_at: "invalid".into(),
+            ..inventory_member("p.jpg", Some("poster"))
+        },
+        InventoryMember {
+            provider_object_identity: String::new(),
+            ..inventory_member("p.jpg", Some("poster"))
+        },
+    ] {
+        group.sidecars = vec![member];
+        assert!(group.validate().is_err());
+    }
+    group.sidecars.clear();
+    group.primary.kind = Some("poster".to_owned());
+    assert!(group.validate().is_err());
+}

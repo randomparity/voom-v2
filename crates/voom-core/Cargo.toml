@@ -19,7 +19,7 @@ rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-time = { workspace = true, features = ["serde"] }
+time = { workspace = true, features = ["serde", "parsing"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
