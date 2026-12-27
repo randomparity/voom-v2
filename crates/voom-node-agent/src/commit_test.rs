@@ -81,14 +81,16 @@ fn authorize_outcome(bytes: &[u8]) -> CommitAuthorizeOutcome {
     }
 }
 
+type Refusal = fn(String) -> VoomError;
+
 #[derive(Debug, Default)]
 struct FakeCommitControlPlane {
     open_queue: Mutex<VecDeque<CommitOpenOutcome>>,
     open_error: Mutex<bool>,
     authorize: Mutex<Option<CommitAuthorizeOutcome>>,
     authorize_conflict: Mutex<Option<String>>,
-    /// The call that is refused, as it is named in `calls`.
-    refused: Mutex<Option<&'static str>>,
+    /// The call that is refused, as it is named in `calls`, and the error.
+    refused: Mutex<Option<(&'static str, Refusal)>>,
     calls: Mutex<Vec<String>>,
     /// When set, `commit_open` blocks on it, standing in for the retrying client
     /// against an unresponsive control plane.
@@ -105,12 +107,12 @@ struct FakeCommitControlPlane {
 
 impl FakeCommitControlPlane {
     async fn refuse(&self, call: &str) -> Result<(), VoomError> {
-        if *self.refused.lock().await == Some(call) {
-            return Err(VoomError::Conflict(
+        match *self.refused.lock().await {
+            Some((refused, error)) if refused == call => Err(error(
                 "media completion lost its held source lease".to_owned(),
-            ));
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -586,11 +588,17 @@ async fn absent_staging_with_drifting_source_reports_mismatched() {
 #[tokio::test]
 async fn a_refused_receipt_or_completion_ends_only_its_own_commit() {
     let whole_commit = ["authorize", "applying", "outcome", "complete"];
-    for (refused, made_calls) in [("applying", 2), ("outcome", 3), ("complete", 4)] {
+    let refusals: [(_, Refusal, _); 4] = [
+        ("applying", VoomError::Conflict, 2),
+        ("outcome", VoomError::Conflict, 3),
+        ("complete", VoomError::Conflict, 4),
+        ("complete", VoomError::NotFound, 4),
+    ];
+    for (refused, error, made_calls) in refusals {
         let bytes = b"lease-ended".to_vec();
         let f = fixture_with_bytes(&bytes);
         *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
-        *f.api.refused.lock().await = Some(refused);
+        *f.api.refused.lock().await = Some((refused, error));
         f.queue_listing(open_intent("pending", &bytes)).await;
         f.drive().await.unwrap();
         let first = [&["open"], &whole_commit[..made_calls]].concat();
@@ -619,32 +627,94 @@ async fn a_refused_receipt_or_completion_ends_only_its_own_commit() {
     }
 }
 
+/// An error that is not about one commit stops the agent.
+#[tokio::test]
+async fn an_unauthorized_receipt_or_completion_is_fatal() {
+    let bytes = b"revoked".to_vec();
+    for refused in ["applying", "outcome", "complete"] {
+        let f = fixture_with_bytes(&bytes);
+        *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
+        *f.api.refused.lock().await = Some((refused, VoomError::Unauthorized));
+        f.queue_listing(open_intent("pending", &bytes)).await;
+        let error = f.drive().await.unwrap_err();
+        assert!(matches!(error, VoomError::Unauthorized(_)), "{refused}");
+    }
+}
+
+fn group_member(ordinal: u32, state: &str, bytes: &[u8]) -> OpenCommitIntent {
+    let mut intent = open_intent(state, bytes);
+    intent.id = ArtifactCommitIntentId(INTENT_ID + u64::from(ordinal));
+    intent.group = Some(voom_worker_protocol::OpenCommitGroupMember {
+        group: voom_worker_protocol::CommitGroupIdentity {
+            operation_id: voom_core::AudioExtractOperationId(1),
+            generation: 1,
+            claim_lease_id: LeaseId(1),
+            claim_token: "claim".to_owned(),
+            output_count: 2,
+        },
+        ordinal,
+    });
+    intent
+}
+
+/// The control plane ends the member whose authorization it refuses. The others stay listed.
+#[tokio::test]
+async fn a_group_that_lost_a_member_does_not_stop_other_commits() {
+    let bytes = b"lease-ended".to_vec();
+    let f = fixture_with_bytes(&bytes);
+    *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
+    let mut other = open_intent("pending", &bytes);
+    other.id = ArtifactCommitIntentId(INTENT_ID + 9);
+    f.api.open_queue.lock().await.push_back(CommitOpenOutcome {
+        intents: vec![group_member(1, "authorized", &bytes), other],
+    });
+    f.drive().await.unwrap();
+    let one_commit = ["open", "authorize", "applying", "outcome", "complete"];
+    assert_eq!(f.calls().await, one_commit);
+    let set_aside = f.set_aside.lock().await;
+    assert!(set_aside.contains(&group_member(1, "authorized", &bytes)));
+}
+
+#[tokio::test]
+async fn a_group_with_too_many_members_is_fatal() {
+    let bytes = b"too-many".to_vec();
+    let f = fixture_with_bytes(&bytes);
+    f.api.open_queue.lock().await.push_back(CommitOpenOutcome {
+        intents: (0..3).map(|n| group_member(n, "pending", &bytes)).collect(),
+    });
+    assert!(matches!(f.drive().await, Err(VoomError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn a_refused_observation_for_a_group_is_not_sent_at_every_poll() {
+    let bytes = b"lease-ended".to_vec();
+    let f = fixture_with_bytes(&bytes);
+    *f.api.refused.lock().await = Some(("outcome", VoomError::Conflict));
+    for _ in 0..2 {
+        f.api.open_queue.lock().await.push_back(CommitOpenOutcome {
+            intents: (0..2)
+                .map(|n| group_member(n, "recovery_required", &bytes))
+                .collect(),
+        });
+        f.drive().await.unwrap();
+    }
+    assert_eq!(f.calls().await, ["open", "outcome", "outcome", "open"]);
+}
+
 #[tokio::test]
 async fn a_refused_group_is_not_driven_again() {
     let bytes = b"lease-ended".to_vec();
-    let member = |ordinal: u32, state| {
-        let mut intent = open_intent(state, &bytes);
-        intent.id = ArtifactCommitIntentId(INTENT_ID + u64::from(ordinal));
-        intent.group = Some(voom_worker_protocol::OpenCommitGroupMember {
-            group: voom_worker_protocol::CommitGroupIdentity {
-                operation_id: voom_core::AudioExtractOperationId(1),
-                generation: 1,
-                claim_lease_id: LeaseId(1),
-                claim_token: "claim".to_owned(),
-                output_count: 2,
-            },
-            ordinal,
-        });
-        intent
-    };
     let each = ["applying", "outcome"];
     for (refused, reports) in [("applying", &each[..1]), ("complete", &each.repeat(2)[..])] {
         let f = fixture_with_bytes(&bytes);
         *f.api.authorize.lock().await = Some(authorize_outcome(&bytes));
-        *f.api.refused.lock().await = Some(refused);
+        *f.api.refused.lock().await = Some((refused, VoomError::Conflict));
         for state in ["pending", "authorized"] {
             f.api.open_queue.lock().await.push_back(CommitOpenOutcome {
-                intents: vec![member(0, state), member(1, state)],
+                intents: vec![
+                    group_member(0, state, &bytes),
+                    group_member(1, state, &bytes),
+                ],
             });
             f.drive().await.unwrap();
         }
@@ -660,7 +730,7 @@ async fn a_refused_group_is_not_driven_again() {
 async fn a_refused_observation_for_a_recovery_is_not_sent_at_every_poll() {
     let bytes = b"lease-ended".to_vec();
     let f = fixture_with_bytes(&bytes);
-    *f.api.refused.lock().await = Some("outcome");
+    *f.api.refused.lock().await = Some(("outcome", VoomError::Conflict));
     for _ in 0..2 {
         f.queue_listing(open_intent("recovery_required", &bytes))
             .await;

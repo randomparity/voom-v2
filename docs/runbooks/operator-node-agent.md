@@ -412,10 +412,10 @@ commit when that is avoidable.
 **A commit that the control plane refuses does not stop the agent.** When the lease of a job ends
 while its result is being committed, that job fails and the agent logs the warning
 `commit_intent_set_aside` with the `intent_id` and the reason. It goes on with its other work and
-leaves this commit alone. A commit that already reported its result (`applied`) cannot be finished or
-abandoned after that: `voom artifact recover-commit` returns `CONFLICT` ("lease N is expired, not
-held"), and later runs refuse the same source file with "multiple live rooted source locations". The
-source file itself is unchanged.
+leaves this commit alone. A commit that the agent had started (receipt `applying` or `applied`)
+cannot be finished or abandoned after that: `voom artifact recover-commit` returns `CONFLICT`
+("lease N is …, not held" or "requires an operator"), and later runs refuse the same source file with
+"multiple live rooted source locations". The source file itself is unchanged.
 
 **An extraction group that can never finish is released as a whole, never member by member.**
 The outputs of one audio extraction share one commit group. `recover-commit` on a member only

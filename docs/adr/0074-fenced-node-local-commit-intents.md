@@ -283,12 +283,13 @@ because the lease of its job had ended. It now logs a warning (`commit_intent_se
 on without that intent: the refusal concerns one commit, it changes nothing in the store, and the
 coordinator writes no more bytes for it. This holds for every `Conflict` and `NotFound` that a
 receipt, a completion, a group completion or a re-observation gets. A refused member sets its
-extraction group aside.
+extraction group aside. When the control plane ends a member because it refuses the authorization, the
+listed rest of the group is set aside too.
 
 - The intent stays `authorized` and listed. The agent does not drive it again until it is
   `recovery_required`, or the agent restarts.
-- Recovery passes the same lease check, so a commit with an `applied` receipt can then be neither
-  finished nor aborted, and its staged copy blocks later runs of the same source version. This was so
+- Recovery passes the same lease check, so a commit with an `applying` or `applied` receipt can then be
+  neither finished nor aborted, and its staged copy blocks later runs of the same source version. This was so
   before; this change does not solve it.
 - A refusal that concerns the whole node, such as a replaced incarnation, also refuses the next
   listing. That still stops the agent, and so do transport and file errors.

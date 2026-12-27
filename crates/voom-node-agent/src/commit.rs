@@ -146,8 +146,8 @@ enum DrivePass {
 }
 
 /// The intents that this incarnation does not drive any more, because the control
-/// plane refused a receipt or the completion of them, mostly because the lease of
-/// their job ended (#1367). A refusal changes nothing in the store, so the intent
+/// plane refused a receipt or the completion of them, or ended another member of
+/// their group, mostly because the lease of their job ended (#1367). A refusal changes nothing in the store, so the intent
 /// stays listed and would be refused again at every poll. Its next state, which
 /// `voom artifact recover-commit` sets, is driven again. A refusal that is about
 /// the whole node, such as a replaced incarnation, also refuses the next listing,
@@ -162,6 +162,23 @@ impl SetAside {
     fn add(&mut self, intent: &OpenCommitIntent) {
         self.in_recovery
             .insert(intent.id.0, intent.state == RECOVERY_REQUIRED);
+    }
+
+    /// The control plane ends a member whose authorization it refuses, mostly because
+    /// the lease of the job ended. The group cannot be completed without that member.
+    fn add_incomplete_group(&mut self, members: &[OpenCommitIntent], outputs: usize) {
+        for intent in members {
+            if !self.contains(intent) {
+                tracing::warn!(
+                    event = "commit_intent_set_aside",
+                    intent_id = %intent.id,
+                    listed = members.len(),
+                    outputs,
+                    "the commit group of this commit is not complete; the agent goes on without it"
+                );
+                self.add(intent);
+            }
+        }
     }
 
     fn contains(&self, intent: &OpenCommitIntent) -> bool {
@@ -396,12 +413,15 @@ async fn drive_commit_group(
         .first()
         .and_then(|intent| Some((intent.id, intent.group.as_ref()?.group.clone())))
         .ok_or_else(|| VoomError::Internal("empty commit group listing".to_owned()))?;
-    if members.len() > voom_worker_protocol::MAX_COMMIT_GROUP_OUTPUTS
-        || usize::try_from(identity.output_count).ok() != Some(members.len())
-    {
+    let outputs = usize::try_from(identity.output_count).unwrap_or(usize::MAX);
+    if members.len() > voom_worker_protocol::MAX_COMMIT_GROUP_OUTPUTS || members.len() > outputs {
         return Err(VoomError::Conflict(
-            "open commit group is incomplete or exceeds bound".to_owned(),
+            "open commit group exceeds bound".to_owned(),
         ));
+    }
+    if members.len() < outputs {
+        set_aside.add_incomplete_group(&members, outputs);
+        return Ok(());
     }
     let mut ids = std::collections::BTreeSet::new();
     for (ordinal, intent) in members.iter().enumerate() {
