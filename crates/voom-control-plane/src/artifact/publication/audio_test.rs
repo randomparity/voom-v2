@@ -195,3 +195,20 @@ fn every_setting_of_an_added_track_changes_its_key() {
     assert_eq!(keys.len(), 7, "{keys:?}");
     assert_eq!(key(&rescanned, &[track(1)], false), first);
 }
+
+#[test]
+fn each_synthesis_generation_has_its_own_target() {
+    let stored = ".committed/audio/operation-a/out.mkv";
+    let targets: Vec<_> = (0..3)
+        .map(|generation| generation_target(stored, generation).unwrap())
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            stored,
+            ".committed/audio/operation-a-g1/out.mkv",
+            ".committed/audio/operation-a-g2/out.mkv",
+        ]
+    );
+    assert!(generation_target("out.mkv", 1).is_err());
+}
