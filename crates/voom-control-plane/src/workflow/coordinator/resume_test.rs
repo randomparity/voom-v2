@@ -737,11 +737,9 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
         let expected = [
             "its converted file, version 5, is gone or has changed; a new run works on version 2 \
              again",
-            "an earlier resume found its converted file, version 5, gone or changed; a new run \
-             works on version 2 again",
-            "an earlier resume found its converted file, version 5, gone or changed; a new run \
-             works on version 5 again",
-        ][attempt];
+            "an earlier resume left it out, because the result of its phases was lost or outdated; \
+             start a new run",
+        ][attempt.min(1)];
         let expected = format!("file unfinished cannot be resumed: {expected}");
         assert!(reason.contains(&expected), "{reason}");
         prior = error.partial.unwrap().job_id;
@@ -750,6 +748,95 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
             let state = progress.unwrap().unwrap().state;
             assert_eq!(state, FileProgressState::Terminal, "{branch}");
         }
+    }
+}
+
+/// Issue #1341: the output of a new run names a film to finish with a resume of the old job. That
+/// resume was refused when the new run had converted another film of the job.
+#[tokio::test]
+async fn a_resume_leaves_out_files_that_another_job_has_converted_since() {
+    let (cp, _tmp) = cp().await;
+    let branches = ["finished", "next", "waiting", "done"];
+    let mut versions = Vec::new();
+    let mut starts = Vec::new();
+    for branch in branches {
+        let path = format!("/lib/since/{branch}.mkv");
+        let version = seed_version(&cp, &path, branch, reprobe_payload("h264")).await;
+        versions.push(version);
+        starts.push(NewFileRunStart {
+            branch_id: branch.to_owned(),
+            starting_file_version_id: version,
+            starting_phase_ordinal: 0,
+        });
+    }
+    let mut prior = open_workflow_job(&cp).await;
+    record_run_starts(&cp, prior, starts.clone()).await;
+    for branch in &branches[..2] {
+        record_file_phase(&cp, prior, 0, branch, FilePhaseOutcome::Skipped, None).await;
+    }
+    let other = open_workflow_job(&cp).await;
+    record_run_starts(&cp, other, starts).await;
+    for (job, branch) in [(prior, "finished"), (other, "done")] {
+        let progress = cp.workflow_progress();
+        progress
+            .begin_file_terminalization(job, branch)
+            .await
+            .unwrap();
+        progress.mark_file_terminal(job, branch, T0).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE workflow_file_progress SET next_phase_ordinal = 1 WHERE state = 'terminal'",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+    for index in [0, 2, 3] {
+        let hash = format!("{index}-new");
+        let made = advance_chain_tip(&cp, versions[index], &hash, reprobe_payload("hevc")).await;
+        let committed = FilePhaseOutcome::Committed;
+        record_file_phase(&cp, other, 0, branches[index], committed, Some(made)).await;
+        versions[index] = made;
+    }
+
+    // The second resume starts from the job that left the files out.
+    for attempt in 0..2 {
+        let mut files = Vec::new();
+        for (version, branch) in versions.iter().zip(branches) {
+            files.push(phase_file(&cp, *version, branch).await);
+        }
+        let snapshot = files[1].snapshot.clone();
+        sqlx::query("UPDATE jobs SET policy_version_id = 1")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
+        let going_on = preparation.files.iter().map(|file| &file.branch_id);
+        let going_on: Vec<_> = going_on.collect();
+        let expected: &[&str] = if attempt == 0 { &["next"] } else { &[] };
+        assert_eq!(going_on, expected);
+
+        let error = cp
+            .run_prepared_resume_phase_barrier(
+                PreparedResumeRunInputs {
+                    policy: policy_with_on_error(None),
+                    context: voom_plan::PlanningContext::default(),
+                    base_draft: file_draft("since", &[snapshot]),
+                    preparation,
+                },
+                ComplianceExecutionOptions::default(),
+                crate::workflow::WorkerRuntimeRegistry::new(),
+            )
+            .await
+            .unwrap_err();
+        let reason = error.source.to_string();
+        let expected = format!(
+            "file waiting cannot be resumed: job {other} recorded a newer version of it, {}; resume \
+             that job if it was interrupted, otherwise start a new run",
+            versions[2]
+        );
+        assert!(reason.contains(&expected), "{reason}");
+        assert!(!reason.contains("file done"), "{reason}");
+        prior = error.partial.unwrap().job_id;
     }
 }
 
@@ -765,6 +852,9 @@ async fn a_lost_result_blocks_the_phase_after_it() {
     let (committed, blocked) = (FilePhaseOutcome::Committed, FilePhaseOutcome::Blocked);
     record_file_phase(&cp, prior, 0, "movie", committed, Some(made)).await;
     retire_version(&cp, made).await;
+    // An earlier job made the version that the file is back at.
+    let earlier = open_workflow_job(&cp).await;
+    record_file_phase(&cp, earlier, 0, "movie", committed, Some(source)).await;
 
     // The run was interrupted, the policy blocked the file, or a step failed.
     for run in ["interrupted", "blocked", "failed"] {
@@ -799,6 +889,12 @@ async fn a_lost_result_blocks_the_phase_after_it() {
 
         assert!(prepared.files.is_empty(), "{run}");
         assert_eq!(prepared.left_out.is_some(), run != "blocked", "{run}");
+        if let Some(left_out) = &prepared.left_out {
+            assert!(
+                left_out.to_string().contains("is gone or has changed"),
+                "{left_out}"
+            );
+        }
         assert_eq!(prepared.run_starts[0].starting_file_version_id, made);
         let seeds: Vec<_> = prepared
             .seeds
@@ -809,6 +905,53 @@ async fn a_lost_result_blocks_the_phase_after_it() {
         let cursor = prepared.terminal_progress[0].next_phase_ordinal;
         assert_eq!(cursor, if run == "blocked" { 3 } else { 0 }, "{run}");
     }
+}
+
+/// #1341: the result of the other job can be lost later. The version that this job left half finished
+/// must not count as finished then.
+#[tokio::test]
+async fn a_half_done_file_that_another_job_finished_is_not_recorded_as_finished() {
+    let (cp, _tmp) = cp().await;
+    let source = seed_version(&cp, "/lib/two/movie.mkv", "two", reprobe_payload("h264")).await;
+    let half = advance_chain_tip(&cp, source, "two-half", reprobe_payload("hevc")).await;
+    let (prior, other) = (open_workflow_job(&cp).await, open_workflow_job(&cp).await);
+    record_run_start(&cp, prior, "movie", source, 0).await;
+    let (committed, blocked) = (FilePhaseOutcome::Committed, FilePhaseOutcome::Blocked);
+    record_file_phase(&cp, prior, 0, "movie", committed, Some(half)).await;
+    let done = advance_chain_tip(&cp, half, "two-done", reprobe_payload("hevc")).await;
+    record_run_start(&cp, other, "movie", half, 0).await;
+    record_file_phase(&cp, other, 1, "movie", committed, Some(done)).await;
+    let progress = cp.workflow_progress();
+    progress
+        .begin_file_terminalization(other, "movie")
+        .await
+        .unwrap();
+    progress
+        .mark_file_terminal(other, "movie", T0)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE workflow_file_progress SET next_phase_ordinal = 2 WHERE state = 'terminal'; \
+         UPDATE jobs SET policy_version_id = 1",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, done, "movie").await], 2)
+        .await
+        .unwrap();
+
+    assert!(prepared.files.is_empty());
+    assert!(prepared.left_out.is_none());
+    let seeds: Vec<_> = prepared
+        .seeds
+        .iter()
+        .map(|seed| (seed.phase_ordinal, seed.outcome))
+        .collect();
+    assert_eq!(seeds, [(0, committed), (1, blocked)]);
+    assert_eq!(prepared.terminal_progress[0].next_phase_ordinal, 0);
 }
 
 /// The phases that a half-done file had finished before stay recorded.

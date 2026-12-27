@@ -13,7 +13,7 @@ use voom_store::repo::execution::workflow_progress::{
 };
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, FilePhaseSummary, FileRunHistory, FileRunStart, NewFileRunHistory,
-    NewFileRunStart,
+    NewFileRunStart, OtherResult,
 };
 use voom_store::repo::media::identity::FileLocationAddress;
 
@@ -67,6 +67,8 @@ struct PriorBranch<'a> {
     progress: &'a FileProgress,
     rows: &'a [&'a FilePhaseSummary],
     inherited: &'a [&'a FileRunHistory],
+    /// What another job did, if it made the present version of the file.
+    made_since: Option<OtherResult>,
 }
 
 struct PreparedResumeBranch {
@@ -86,7 +88,7 @@ struct LeftOut {
     blocked: Option<(u32, Vec<TicketId>)>,
     /// Why it cannot go on.
     reason: Option<String>,
-    /// Its result is lost, so each later resume leaves it out as well and says so.
+    /// Its result is lost or outdated, so each later resume leaves it out as well and says so.
     needs_new_run: bool,
 }
 
@@ -195,18 +197,16 @@ impl ControlPlane {
             .workflow_summaries()
             .file_run_history_for_job(prior_job_id)
             .await?;
-        let window = self
-            .workflow_progress()
-            .file_window(prior_job_id)
-            .await?
-            .ok_or_else(|| {
-                resume_incomplete(format!("missing file window for job {prior_job_id}"))
-            })?;
+        let max_in_flight_files = self.prior_file_window(prior_job_id).await?;
         let progress = self
             .workflow_progress()
             .file_progress_for_job(prior_job_id)
             .await?;
         validate_branch_sets(&files, &starts, &rows, &inherited, &progress)?;
+        let made_by_others = self
+            .workflow_summaries()
+            .versions_made_by_other_jobs(prior_job_id)
+            .await?;
 
         let starts = starts
             .into_iter()
@@ -238,6 +238,7 @@ impl ControlPlane {
                 .get(file.branch_id.as_str())
                 .map_or(&[][..], Vec::as_slice);
             let asset_id = file.asset_id;
+            let made_since = made_by_others.get(&file.version_id).copied();
             let prepared = self
                 .prepare_resume_branch(
                     prior_job_id,
@@ -247,6 +248,7 @@ impl ControlPlane {
                         progress,
                         rows: branch_rows,
                         inherited: inherited_rows,
+                        made_since,
                     },
                     phase_count,
                 )
@@ -278,8 +280,15 @@ impl ControlPlane {
             terminal_progress,
             left_out: (!left_out.is_empty())
                 .then(|| VoomError::PolicyExecution(left_out.join("; "))),
-            max_in_flight_files: window.max_in_flight_files,
+            max_in_flight_files,
         })
+    }
+
+    async fn prior_file_window(&self, prior_job_id: JobId) -> Result<u32, VoomError> {
+        let window = self.workflow_progress().file_window(prior_job_id).await?;
+        window
+            .map(|window| window.max_in_flight_files)
+            .ok_or_else(|| resume_incomplete(format!("missing file window for job {prior_job_id}")))
     }
 
     /// Gives each file the branch id of the prior run. A file can be at another path since then.
@@ -425,22 +434,47 @@ impl ControlPlane {
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
     ) -> Result<Option<LeftOut>, VoomError> {
+        let changed = file.version_id != state.recorded_tip;
+        let made_since = prior
+            .made_since
+            .filter(|_| file.version_id > state.recorded_tip);
+        // Then nothing is left to do for the file, and the user need not hear of it.
+        let done = made_since.is_some_and(|other| other.finished);
+        let made_since = made_since.map(|other| {
+            format!(
+                "job {} recorded a newer version of it, {}; resume that job if it was interrupted, \
+                 otherwise start a new run",
+                other.job_id, file.version_id
+            )
+        });
         if needs_new_run(prior.progress, state) {
+            let reason = made_since.unwrap_or_else(|| {
+                "an earlier resume left it out, because the result of its phases was lost or \
+                 outdated; start a new run"
+                    .to_owned()
+            });
             return Ok(Some(LeftOut {
                 blocked: None,
-                reason: Some(format!(
-                    "an earlier resume found its converted file, version {}, gone or changed; a \
-                     new run works on version {} again",
-                    state.recorded_tip, file.version_id
-                )),
+                reason: (!done).then_some(reason),
                 needs_new_run: true,
             }));
         }
-        if file.version_id == state.recorded_tip {
+        if !changed {
             return Ok(None);
         }
-        if self.is_retired(state.recorded_tip).await? {
-            let left_out = self.lost_result(prior_job_id, file, prior, state).await?;
+        let superseded = match made_since {
+            None if self.is_retired(state.recorded_tip).await? => Some(format!(
+                "its converted file, version {}, is gone or has changed; a new run works on \
+                 version {} again",
+                state.recorded_tip, file.version_id
+            )),
+            made_since => made_since,
+        };
+        if let Some(reason) = superseded {
+            let mut left_out = self
+                .superseded_result(prior_job_id, prior, state, reason)
+                .await?;
+            left_out.reason.take_if(|_| done);
             return Ok(Some(left_out));
         }
         let half_done = |ordinal, ticket_ids| LeftOut {
@@ -473,15 +507,16 @@ impl ControlPlane {
         Ok(version.is_some_and(|version| version.retired_at.is_some()))
     }
 
-    /// The result of the prior run is gone, and the file is back at an earlier version. The phases
-    /// that made the result are recorded as done, so only a new run can do them again. A file that
-    /// was finished stays finished, also one that the policy blocked, which has no tickets.
-    async fn lost_result(
+    /// The result of the prior run is gone and the file is back at an earlier version, or another job
+    /// has made a newer one. The phases that the prior run recorded do not hold for that version, so
+    /// only a new run can go on with it. A file that was finished stays finished, also one that the
+    /// policy blocked, which has no tickets.
+    async fn superseded_result(
         &self,
         prior_job_id: JobId,
-        file: &PhaseFile,
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
+        reason: String,
     ) -> Result<LeftOut, VoomError> {
         let mut ended = false;
         let blocked = match prior.rows.last() {
@@ -502,16 +537,9 @@ impl ControlPlane {
             }
         };
         let finished = prior.progress.state == FileProgressState::Terminal && ended;
-        let reason = (!finished).then(|| {
-            format!(
-                "its converted file, version {}, is gone or has changed; a new run works on \
-                 version {} again",
-                state.recorded_tip, file.version_id
-            )
-        });
         Ok(LeftOut {
             blocked,
-            reason,
+            reason: (!finished).then_some(reason),
             needs_new_run: !finished,
         })
     }
@@ -880,8 +908,8 @@ fn validate_prior_row_shape(
     })
 }
 
-/// Whether an earlier resume left the file out because its result was lost. [`leave_out`] put the
-/// cursor back to the first phase then, although all phases are recorded.
+/// Whether an earlier resume left the file out because its result was lost or outdated. [`leave_out`]
+/// put the cursor back to the first phase then, although all phases are recorded.
 fn needs_new_run(progress: &FileProgress, state: &PriorBranchState) -> bool {
     progress.state == FileProgressState::Terminal
         && progress.next_phase_ordinal == 0

@@ -1013,6 +1013,14 @@ wrote are removed separately; see "Worker output in staging" below.
   A file is also left out if a scan went back to an earlier version because its converted file is
   gone or has changed. Each later resume leaves it out too, also if the converted file is back, and
   ends with the same error. Start a new run to convert it again.
+  The same goes for a file that another job has converted since the prior job. The error names that
+  job. If it was interrupted, resume it. Otherwise a new run goes on with the newer version. A file
+  that the other job finished for the same policy version is left out without an error, but still
+  counts as `failed` in the resumed job, which did not finish it. It is delivered as the other job was
+  told to, not with the output folder of the resumed job.
+  If the other job stopped after it converted a file but before it recorded that phase, the whole
+  resume is still refused. Resume that other job first. If another step of that phase had failed, this
+  does not help, and only a new run goes on.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
   reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
   already runs is not stopped and can still finish, beside the same step of the new job. So stop the
@@ -1093,12 +1101,27 @@ read-only while the run is in flight — reads never block the running writer.
 
   `total` is every input file. A file that finished the whole policy counts as
   `completed` or, when its last phase had nothing to do, `skipped`. A file whose
-  latest phase was blocked, or that a resume left out because its converted file is gone, counts as
+  latest phase was blocked, or that a resume left out as described above, counts as
   `failed`. `remaining` is every other file: not started, stopped partway, or not yet delivered. It is
   `0` for a successful run.
   When a failure stops the whole run (the default), the file that failed also
   counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.
+
+  A new run does not make up for phases that an earlier job missed. If that job converted a file
+  and was then interrupted, or a later step failed, the new run finds the converted version, may have
+  nothing to do and counts the file as `skipped`. Its output then lists the file under `unfinished`:
+
+  ```json
+  "unfinished": [{ "branch_id": "movie.mkv", "file_version_id": 42, "unfinished_job_id": 7 }]
+  ```
+
+  Resume that job with `--resume-job-id 7` to do the missing phases and deliver the file. Use the
+  settings of that job, as described above for a resume, not those of the new run. This does not make
+  the new run fail. That resume leaves out, without an error, the files that the new run finished for
+  the same policy version. Only `execute` shows this list, not `report --job-id`. A file is not listed if the
+  earlier job stopped inside the phase that converted it. If another step of that phase was still
+  missing, a resume leaves the file out as well.
 
   `summary.dispatch_count` is how many times work was handed to a worker, on any node.
   A second attempt after a crash counts again, and so does an audio extraction or synthesis that reuses an

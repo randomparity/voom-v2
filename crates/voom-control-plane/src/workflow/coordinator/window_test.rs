@@ -1,4 +1,5 @@
 use voom_core::{JobId, StorageRootId};
+use voom_store::repo::execution::workflow_summaries::UnfinishedFile;
 use voom_worker_protocol::{OriginalSwapResult, StorageSpaceReport};
 
 use crate::cases::cp;
@@ -250,6 +251,118 @@ async fn a_run_replaces_the_original_of_each_finished_file_once() {
     assert_eq!(resumed.replacements, []);
     let branches = [&first, &second].map(|data| data.file_phases[0].branch_id.clone());
     assert_eq!(branches[0], branches[1]);
+}
+
+/// Issue #1341: the new run counted the film as `skipped`, and nothing said that phases are missing.
+#[tokio::test]
+async fn a_new_run_names_the_files_that_an_earlier_job_left_half_finished() {
+    let run_ = Run::new().await;
+    let cp = &run_.library.cp;
+    // An earlier job got through all phases with the present version.
+    let finished = run_.execute(ComplianceExecutionOptions::default()).await;
+    assert_eq!(finished.unwrap().unfinished, []);
+
+    let interrupted = run_.resuming().await;
+    let earlier = interrupted.prior_job_id.unwrap();
+    let made: i64 = sqlx::query_scalar(
+        "SELECT produced_file_version_id FROM workflow_file_phase_summaries WHERE job_id = ? \
+         AND phase_ordinal = 0",
+    )
+    .bind(i64::try_from(earlier.0).unwrap())
+    .fetch_one(cp.pool_for_test())
+    .await
+    .unwrap();
+    let expected = |branch: &str| UnfinishedFile {
+        branch_id: branch.to_owned(),
+        file_version_id: voom_core::FileVersionId(u64::try_from(made).unwrap()),
+        unfinished_job_id: earlier,
+    };
+    // The second new run does not take the first one for the job to go on with.
+    for _ in 0..2 {
+        let data = run_
+            .execute(ComplianceExecutionOptions::default())
+            .await
+            .unwrap();
+        let branch = data.file_phases[0].branch_id.clone();
+        assert_eq!(data.unfinished, [expected(&branch)]);
+    }
+
+    // The policy blocked the file, which no resume changes. Then a step failed.
+    let set = |outcome: &str, tickets: &str| {
+        format!(
+            "UPDATE workflow_file_progress SET state = 'terminal', terminal_at = admitted_at \
+                 WHERE job_id = {earlier}; \
+             INSERT OR REPLACE INTO workflow_file_phase_summaries \
+                 (job_id, phase_ordinal, branch_id, outcome, ticket_ids, created_at) \
+             SELECT job_id, 1, branch_id, '{outcome}', {tickets}, created_at \
+                 FROM workflow_file_phase_summaries WHERE job_id = {earlier} AND phase_ordinal = 0"
+        )
+    };
+    for (outcome, tickets, is_named) in [
+        ("blocked", "'[]'", false),
+        ("blocked", "ticket_ids", true),
+        ("skipped", "'[]'", false),
+    ] {
+        sqlx::raw_sql(&set(outcome, tickets))
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let data = run_
+            .execute(ComplianceExecutionOptions::default())
+            .await
+            .unwrap();
+        let named = !data.unfinished.is_empty();
+        assert_eq!(named, is_named, "{outcome} {tickets}");
+    }
+}
+
+/// Issue #1341: a resume finishes the file, also if the missing phases have nothing to do.
+#[tokio::test]
+async fn a_resumed_file_is_no_longer_half_finished() {
+    let run_ = Run::new().await;
+    let interrupted = ComplianceExecutionOptions {
+        replace_originals: false,
+        ..run_.resuming().await
+    };
+    let mut data = run_.execute(interrupted).await.unwrap();
+    assert_eq!(data.unfinished, []);
+    for _ in 0..2 {
+        data = run_
+            .execute(ComplianceExecutionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(data.unfinished, []);
+    }
+
+    // The resume was interrupted too: it is the job to go on with.
+    let resume: i64 = sqlx::query_scalar("SELECT MAX(job_id) FROM workflow_file_run_history")
+        .fetch_one(run_.library.cp.pool_for_test())
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!(
+        "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL WHERE job_id = {resume}"
+    ))
+    .execute(run_.library.cp.pool_for_test())
+    .await
+    .unwrap();
+    let repo = run_.library.cp.workflow_summaries();
+    let job = JobId(data.summary.job_id);
+    let [named] = &repo.unfinished_files_for_job(job).await.unwrap()[..] else {
+        unreachable!("one file");
+    };
+    assert_eq!(i64::try_from(named.unfinished_job_id.0).unwrap(), resume);
+    let no_such_job = repo.unfinished_files_for_job(JobId(job.0 + 1)).await;
+    assert_eq!(no_such_job.unwrap(), []);
+
+    // A new run that did something with the file takes over.
+    sqlx::raw_sql(&format!(
+        "UPDATE workflow_file_phase_summaries SET outcome = 'blocked' WHERE job_id = {}",
+        job.0
+    ))
+    .execute(run_.library.cp.pool_for_test())
+    .await
+    .unwrap();
+    assert_eq!(repo.unfinished_files_for_job(job).await.unwrap(), []);
 }
 
 /// Issue #1339: the interrupted job stayed open, and nothing replaced the originals of the files
