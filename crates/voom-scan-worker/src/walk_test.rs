@@ -617,6 +617,30 @@ fn many_unread_files_of_one_folder_are_named_by_the_folder() {
 }
 
 #[test]
+fn unread_folders_in_many_places_do_not_hide_what_lies_around_them() {
+    let dir = TempDir::new().unwrap();
+    let extras: Vec<_> = (0..=MAX_UNREAD_PER_FOLDER)
+        .map(|number| dir.path().join(format!("movies/{number:0>2}/extras")))
+        .collect();
+    for extra in &extras {
+        fs::create_dir_all(extra).unwrap();
+        fs::set_permissions(extra, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let is_locked = fs::read_dir(&extras[0]).is_err();
+
+    let outcome = scan(dir.path(), &[]);
+    for extra in &extras {
+        unlock(extra);
+    }
+
+    if is_locked {
+        let unread = outcome.unwrap().unread;
+        assert_eq!(unread.len(), extras.len());
+        assert_eq!(unread[0].as_str(), "movies/00/extras");
+    }
+}
+
+#[test]
 fn a_path_that_does_not_exist_any_more_is_not_named() {
     let dir = TempDir::new().unwrap();
     let mut walker = walker(dir.path());

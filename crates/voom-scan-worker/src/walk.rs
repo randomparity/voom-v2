@@ -26,7 +26,7 @@ const MAX_WALK_DEPTH: usize = 64;
 /// because one storage root can lie inside another.
 const HOLDING_FOLDER: &str = ".voom-held";
 
-/// When more paths than this below one folder cannot be read, only the folder is named.
+/// When more entries of one folder than this cannot be read, only the folder is named.
 const MAX_UNREAD_PER_FOLDER: usize = 16;
 
 /// Outcome of one completed root walk.
@@ -199,13 +199,15 @@ impl Walker<'_> {
         }
         entries.sort_by_key(std::fs::DirEntry::file_name);
         let named_before = self.outcome.unread.len();
+        let mut unread_here = 0;
         for entry in &entries {
             if let Err(error) = self.walk_entry(entry, relative_dir, depth) {
                 self.skip_unread(&relative_dir.join(entry.file_name()), &error);
+                unread_here += usize::from(error.kind() != io::ErrorKind::NotFound);
             }
             self.progress.fetch_add(1, Ordering::Relaxed);
         }
-        if depth > 0 && self.outcome.unread.len() - named_before > MAX_UNREAD_PER_FOLDER {
+        if depth > 0 && unread_here > MAX_UNREAD_PER_FOLDER {
             self.outcome.unread.truncate(named_before);
             return Err(io::Error::other("many entries could not be read"));
         }

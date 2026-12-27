@@ -3,6 +3,8 @@
 //! `ControlPlane` behind the production axum router, so start/batch/complete/
 //! fail exercise the durable session state machine, not a mock of it.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -459,6 +461,8 @@ enum ScanFrame {
     Unread(&'static str),
     /// The storage root goes away, or leads to other storage; the next frame follows.
     ReplaceRoot(std::path::PathBuf, Option<&'static str>),
+    /// The storage root cannot be read any more; the next frame follows.
+    LockRoot(std::path::PathBuf),
     Crash,
     /// The stream ends without a terminal frame.
     GoAway,
@@ -514,6 +518,9 @@ impl ClientHandle for ScriptedScanWorker {
                         if let Some(other) = other {
                             std::os::unix::fs::symlink(other, &root).unwrap();
                         }
+                    }
+                    ScanFrame::LockRoot(root) => {
+                        std::fs::set_permissions(&root, Permissions::from_mode(0o000)).unwrap();
                     }
                     ScanFrame::Unread(path) => {
                         write_frame(
@@ -1260,6 +1267,28 @@ async fn storage_that_goes_away_during_the_scan_fails_it() {
         };
         assert_eq!(class, FailureClass::ExternalSystemUnavailable);
         assert!(reason.contains("went away during the scan"), "{reason}");
+        assert_eq!(known_files(&fixture).await, ["locked/a.mkv", "open/b.mkv"]);
+    }
+}
+
+#[tokio::test]
+async fn a_storage_root_that_cannot_be_read_at_the_end_fails_the_scan() {
+    let fixture = pump_fixture().await;
+    seed_two_known_files(&fixture).await;
+    let context = fixture.context();
+    let root = fixture.root_directory.path();
+    let frames = vec![
+        ScanFrame::LockRoot(root.to_owned()),
+        ScanFrame::Result(0, 0),
+    ];
+
+    let outcome = fixture.scan(&context, frames).await.0;
+    let is_locked = std::fs::read_dir(root).is_err();
+    std::fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
+
+    // The system's administrator can read it anyway.
+    if is_locked {
+        assert!(matches!(outcome, LeaseOutcome::Failure(..)));
         assert_eq!(known_files(&fixture).await, ["locked/a.mkv", "open/b.mkv"]);
     }
 }

@@ -390,10 +390,10 @@ async fn run_pump(
     })))
 }
 
-/// Device of a folder that can be read. Network file systems can give the same folder a new inode
-/// number, so that number is not used.
+/// Device of a folder whose entries can be read; a network file system can answer the rest from its
+/// cache. It can also give the same folder a new inode number, so that number is not used.
 async fn root_device(root: &str) -> std::io::Result<u64> {
-    drop(tokio::fs::read_dir(root).await?);
+    tokio::fs::read_dir(root).await?.next_entry().await?;
     Ok(tokio::fs::metadata(root).await?.dev())
 }
 

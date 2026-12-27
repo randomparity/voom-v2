@@ -491,7 +491,9 @@ rest. The log of the node agent names what it could not list after `the scan cou
 files and folders`, and each file whose content it could not use after `the scan got no usable facts
 from this file`. The scan fails, and marks nothing as gone, if it cannot read the top folder of the
 storage root, if that folder went away or came to lead to other storage during the scan, or if there
-are too many such paths to list.
+are too many such paths to list. Until a scan can read a folder that the log names, it also does not
+notice files that you delete or move in there. Correct the permissions, or remove the unreadable
+entries.
 
 A folder where storage is not mounted is empty, and a scan takes the files in it as gone. Check that
 the whole storage is there before you scan. Otherwise new runs can convert files again whose
