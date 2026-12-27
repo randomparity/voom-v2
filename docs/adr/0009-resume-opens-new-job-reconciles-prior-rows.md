@@ -229,6 +229,6 @@ the next resume succeeded without a word about it, although the file was never c
 - The error names every file that was left out, not only the first one. The progress counts of the
   job show a file with the mark as failed.
 - If the new version of a half-done file (#1313) is gone, the file is back at the start of that phase,
-  so the resume begins the phase again. This holds for each `Blocked` row that lists a step which did
-  not succeed, also if none failed.
+  so the resume begins the phase again. This holds for each `Blocked` row that lists steps, also if
+  none of them failed. The planner blocks a file only before it has steps.
 - A job that was resumed before this change has no mark. Its lost files need a new run.

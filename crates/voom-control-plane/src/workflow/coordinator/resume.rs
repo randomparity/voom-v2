@@ -329,9 +329,7 @@ impl ControlPlane {
         {
             return leave_out(&file, &prior, left_out, &state, phase_history, phase_count);
         }
-        let retry = self
-            .enter_failed_phase_again(&mut prior, &mut state, &mut phase_history)
-            .await?;
+        let retry = Self::enter_failed_phase_again(&mut prior, &mut state, &mut phase_history);
         let terminal = !retry && prior.progress.state == FileProgressState::Terminal;
         merge_prior_rows(&file.branch_id, &mut phase_history, prior.rows)?;
         let mut seeds = prior_row_seeds(&file.branch_id, prior.rows);
@@ -518,27 +516,25 @@ impl ControlPlane {
         })
     }
 
-    /// Whether a step that did not succeed blocked the file, which is still at the version that the
-    /// phase began with. The phase then counts as not begun, so that the step is tried again (ADR 0009).
-    async fn enter_failed_phase_again(
-        &self,
+    /// Whether a phase with steps blocked the file, which is still at the version that the phase began
+    /// with. The phase then counts as not begun, so that its steps are tried again (ADR 0009).
+    fn enter_failed_phase_again(
         prior: &mut PriorBranch<'_>,
         state: &mut PriorBranchState,
         phase_history: &mut BTreeMap<u32, FilePhaseOutcome>,
-    ) -> Result<bool, VoomError> {
+    ) -> bool {
         let Some((last, finished)) = prior.rows.split_last() else {
-            return Ok(false);
+            return false;
         };
         // The planner blocks a file without tickets.
-        if last.outcome != FilePhaseOutcome::Blocked || self.all_succeeded(&last.ticket_ids).await?
-        {
-            return Ok(false);
+        if last.outcome != FilePhaseOutcome::Blocked || last.ticket_ids.is_empty() {
+            return false;
         }
         phase_history.remove(&last.phase_ordinal);
         prior.rows = finished;
         state.next_ordinal = last.phase_ordinal;
         state.phase_complete = false;
-        Ok(true)
+        true
     }
 
     async fn validate_resume_lineage(
