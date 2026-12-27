@@ -11,6 +11,13 @@ use voom_store::StorePool;
 use voom_store::repo::media::audio_extract_operations::SqliteAudioExtractOperationRepo;
 use voom_store::repo::media::audio_synthesis_operations::SqliteAudioSynthesisOperationRepo;
 
+use voom_core::ids::ArtifactCommitIntentId;
+
+use crate::artifact::commit::intent::{
+    CommitOutcomeEvidence, OutcomeUnknownEvidence, RemoteCommitApplyingInput,
+    RemoteCommitAuthorizeInput, RemoteCommitOutcomeInput,
+};
+
 use crate::workflow::plan::binding::media_dispatch::ticket_output_dir;
 
 #[test]
@@ -592,6 +599,8 @@ async fn report_tool_run(
         MediaTool, NodeToolRun, ToolRunBatch, ToolRunEnd, ToolRunReport, ToolRunStart,
     };
     let run_id = format!("{}-{output}-{exit_code:?}", purpose.as_str());
+    // A run id has a size limit, and the locator of an extraction attempt is long.
+    let run_id = run_id[run_id.len().saturating_sub(48)..].to_owned();
     let start = ToolRunReport::Started(ToolRunStart {
         run_id: run_id.clone(),
         purpose,
@@ -1153,11 +1162,19 @@ impl WaitFixture {
 /// Re-point ticket 1 at an extract-audio workflow operation over the waiter
 /// fixture's source, whose pinned snapshot carries one non-commentary audio stream.
 async fn extraction_ticket(fixture: &WaitFixture) {
-    let snapshot = json!({"container": "mkv", "streams": [
-        {"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"},
-        {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "eac3", "channels": 6,
-            "language": "eng", "disposition": {"default": true, "forced": false, "commentary": false}}
-    ]});
+    extraction_ticket_of(fixture, &[("a-1", "eng")]).await;
+}
+
+/// [`extraction_ticket`] over a snapshot with one audio stream of each `(id, language)`.
+async fn extraction_ticket_of(fixture: &WaitFixture, audio: &[(&str, &str)]) {
+    let video = json!({"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"});
+    let audio = (1..).zip(audio).map(|(index, (id, language))| {
+        json!({"id": id, "index": index, "kind": "audio", "codec_name": "eac3", "channels": 6,
+            "language": language,
+            "disposition": {"default": index == 1, "forced": false, "commentary": false}})
+    });
+    let streams: Vec<_> = std::iter::once(video).chain(audio).collect();
+    let snapshot = json!({"container": "mkv", "streams": streams});
     sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
         .bind(snapshot.to_string()).execute(&fixture.publisher).await.unwrap();
     plan_extraction_ticket(fixture, "node-extraction").await;
@@ -1179,9 +1196,23 @@ async fn plan_extraction_ticket(fixture: &WaitFixture, operation_id: &str) {
         "opus",
     )
     .unwrap();
-    let [descriptor] = outputs.as_slice() else {
-        panic!("one selected stream plans one output: {outputs:?}");
-    };
+    let dispatched: Vec<_> = (1..)
+        .zip(&outputs)
+        .map(|(index, output)| {
+            let number = if index == 1 {
+                String::new()
+            } else {
+                index.to_string()
+            };
+            let locator = format!("extract-stage/out{number}.eng.opus");
+            json!({"output_id": output.output_id,
+                "selection": {"snapshot_stream_id": output.source_snapshot_stream_id,
+                    "provider_stream_index": index},
+                "audio_codec": "opus",
+                "output": {"storage_root_id": 9_000_001, "provider_relative_locator": locator,
+                    "overwrite": false}})
+        })
+        .collect();
     let audio_payload = json!({"type": "extract_audio", "target_codec": "opus", "container": "ogg",
         "source_media_snapshot_id": 9_100_001, "operation_id": operation_id,
         "outputs": outputs});
@@ -1191,11 +1222,7 @@ async fn plan_extraction_ticket(fixture: &WaitFixture, operation_id: &str) {
         "expected": {"size_bytes": 1024, "content_hash": "blake3:workflow-fixture",
             "modified_at": null, "local_file_key": null},
         "output_container": "ogg",
-        "outputs": [{"output_id": descriptor.output_id,
-            "selection": {"snapshot_stream_id": "a-1", "provider_stream_index": 1},
-            "audio_codec": "opus",
-            "output": {"storage_root_id": 9_000_001,
-                "provider_relative_locator": "extract-stage/out.eng.opus", "overwrite": false}}],
+        "outputs": dispatched,
     });
     let payload = WorkflowTicketPayload::new_for_test(
         "workflow", "plan", "node", "branch", OperationKind::ExtractAudio,
@@ -2198,4 +2225,242 @@ async fn only_a_video_step_can_keep_its_original() {
         "treated as a remux without a finished tool run: {refused:?}"
     );
     assert!(kept_by_owner(&fixture).await.is_empty());
+}
+
+/// One output of [`owner_extraction`]: the worker's result entry and the owner's observation.
+fn extracted_output(
+    attempt_path: &str,
+    index: u32,
+    locator: &str,
+    output_id: &str,
+    stream: (&str, &str),
+) -> (Value, Value) {
+    let (stream_id, language) = stream;
+    let facts = json!({"size_bytes": 2000 + index, "content_hash": format!("blake3:{stream_id}"),
+        "modified_at": null, "local_file_key": null});
+    let reported = json!({"output_id": output_id,
+        "selection": {"snapshot_stream_id": stream_id, "provider_stream_index": index},
+        "path": attempt_path, "output": facts, "output_container": "ogg",
+        "output_audio_codec": "opus", "output_language": language, "output_title": null});
+    let snapshot = json!({"container": {"format_name": "ogg"}, "streams": [
+        {"index": 0, "kind": "audio", "codec_name": "opus", "channels": 6, "language": language}]});
+    let observed = json!({"provider_relative_locator": locator, "facts": facts,
+        "probe": {"worker_id": 1, "result": {"status": "probed", "provider": "test",
+            "provider_version": "1", "pre_probe": facts, "post_probe": facts,
+            "snapshot": snapshot}}});
+    (reported, observed)
+}
+
+/// Lease 1 extracted two audio tracks and reported them, so one group of two commits is prepared.
+async fn owner_extraction() -> (WaitFixture, [ArtifactCommitIntentId; 2]) {
+    const STREAMS: [(&str, &str); 2] = [("a-1", "eng"), ("a-2", "fre")];
+    let fixture = owner_remux().await;
+    extraction_ticket_of(&fixture, &STREAMS).await;
+    let locators = admit_extraction(&fixture.cp, LeaseId(1)).await.unwrap();
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM audio_extract_dispatch_attempt_paths ORDER BY ordinal",
+    )
+    .fetch_all(&fixture.publisher)
+    .await
+    .unwrap();
+    let ticket = fixture
+        .cp
+        .tickets()
+        .get(TicketId(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let planned = &ticket.payload["rendered_payload"]["media_dispatch"]["outputs"];
+    let mut reported = Vec::new();
+    let mut observed = Vec::new();
+    for (index, (locator, stream)) in (1..).zip(locators.iter().zip(STREAMS)) {
+        let at = usize::try_from(index - 1).unwrap();
+        let output_id = planned[at]["output_id"].as_str().unwrap();
+        report_tool_run(&fixture, ToolRunPurpose::Encode, locator, Some(0)).await;
+        let (result, seen) = extracted_output(&paths[at], index, locator, output_id, stream);
+        reported.push(result);
+        observed.push(seen);
+    }
+    let facts = json!({"size_bytes": 1024, "content_hash": "blake3:workflow-fixture",
+        "modified_at": null, "local_file_key": null});
+    let mut input = owner_completion_input(&fixture.owner);
+    input.result = json!({
+        "status": "extracted", "provider": "test", "provider_version": "1",
+        "input_pre": facts, "input_post": facts, "output": reported[0]["output"],
+        "output_container": "ogg", "output_audio_codec": "opus",
+        "selected_snapshot_stream_id": "a-1", "output_language": "eng", "output_title": null,
+        "outputs": reported,
+        "agent_observed": {"input_pre": facts, "input_post": facts, "outputs": observed},
+    });
+    let pending = complete_owner_step(&fixture, &input)
+        .await
+        .unwrap()
+        .unwrap();
+    let intents: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM artifact_commit_intents ORDER BY commit_record_id")
+            .fetch_all(&fixture.publisher)
+            .await
+            .unwrap();
+    assert_eq!(pending.commits.len(), 2);
+    let intents =
+        [intents[0], intents[1]].map(|id| ArtifactCommitIntentId(u64::try_from(id).unwrap()));
+    (fixture, intents)
+}
+
+async fn group_states(pool: &sqlx::SqlitePool) -> (String, Vec<(String, String)>) {
+    let operation = sqlx::query_scalar("SELECT state FROM audio_extract_operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let members = sqlx::query_as(
+        "SELECT intent.state, record.state FROM artifact_commit_intents intent \
+         JOIN artifact_commit_records record ON record.id = intent.commit_record_id \
+         ORDER BY record.id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (operation, members)
+}
+
+/// #1370: the node journaled `applying` for the first of two members when the lease of the job
+/// ended. Neither the node nor its restart can report on the target any more, so the group can
+/// only be given up, and the file that may be at that target is named to the operator.
+#[tokio::test]
+async fn a_started_group_can_be_given_up_only_after_the_lease_of_its_job_has_ended() {
+    let expire = "UPDATE leases SET expires_at = '1970-01-01T00:00:00Z' WHERE id = 1";
+    for (restarted, end_lease) in [(false, RELEASE_LEASE), (true, expire)] {
+        let (fixture, intents) = owner_extraction().await;
+        let cp = &fixture.cp;
+        start_first_member(&fixture, intents).await;
+        let incarnation = if restarted {
+            restart_owner(&fixture).await
+        } else {
+            fixture.owner.incarnation_id
+        };
+        let (operation_id, generation): (i64, u32) =
+            sqlx::query_as("SELECT id, dispatch_generation FROM audio_extract_operations")
+                .fetch_one(&fixture.publisher)
+                .await
+                .unwrap();
+        let operation_id = AudioExtractOperationId(u64::try_from(operation_id).unwrap());
+
+        let held = cp
+            .abandon_extraction_group(operation_id, generation)
+            .await
+            .unwrap_err();
+        assert!(held.to_string().contains("is not abandonable"), "{held}");
+
+        sqlx::raw_sql(end_lease)
+            .execute(&fixture.publisher)
+            .await
+            .unwrap();
+        let report = report_target_absent(&fixture, intents[0], incarnation).await;
+        assert!(matches!(report, Err(VoomError::Conflict(_))), "{report:?}");
+
+        // An ended lease does not open a member that is already closed.
+        for closed in ["completed", "aborted"] {
+            set_intent_state(&fixture, intents[0], closed).await;
+            let refused = cp
+                .abandon_extraction_group(operation_id, generation)
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("is not abandonable"),
+                "{refused}"
+            );
+        }
+        set_intent_state(&fixture, intents[0], "authorized").await;
+
+        let group = cp
+            .abandon_extraction_group(operation_id, generation)
+            .await
+            .unwrap();
+
+        let may_exist: Vec<bool> = group.members.iter().map(|m| m.target_may_exist).collect();
+        assert_eq!(may_exist, [true, false]);
+        let settled = ("aborted".to_owned(), "failed".to_owned());
+        assert_eq!(
+            group_states(&fixture.publisher).await,
+            ("abandoned".to_owned(), vec![settled.clone(), settled])
+        );
+    }
+}
+
+/// Authorize both members and journal `applying` for the first.
+async fn start_first_member(fixture: &WaitFixture, intents: [ArtifactCommitIntentId; 2]) {
+    let (cp, owner) = (&fixture.cp, &fixture.owner);
+    for intent in intents {
+        cp.remote_authorize_commit_intent(RemoteCommitAuthorizeInput {
+            intent_id: intent,
+            node_id: owner.node_id,
+            token: owner.token.clone(),
+            incarnation_id: owner.incarnation_id,
+            idempotency_key: format!("authorize-{intent}"),
+            request_hash: format!("authorize-{intent}"),
+        })
+        .await
+        .unwrap();
+    }
+    cp.remote_report_commit_applying(RemoteCommitApplyingInput {
+        intent_id: intents[0],
+        node_id: owner.node_id,
+        token: owner.token.clone(),
+        incarnation_id: owner.incarnation_id,
+        idempotency_key: "applying".to_owned(),
+        request_hash: "applying".to_owned(),
+    })
+    .await
+    .unwrap();
+}
+
+/// Replace the owner's incarnation, as a restart of its agent does.
+async fn restart_owner(fixture: &WaitFixture) -> NodeIncarnationId {
+    let new = NodeIncarnationId::generate().unwrap();
+    sqlx::raw_sql(&format!(
+        "UPDATE node_incarnations SET status = 'retired', ended_at = '1970-01-01T00:00:00Z'; \
+         INSERT INTO node_incarnations (incarnation_id, node_id, status, started_at, \
+         last_seen_at) VALUES ('{new}', 9000001, 'active', '1970-01-01T00:00:00Z', \
+         '1970-01-01T00:00:00Z'); \
+         UPDATE nodes SET active_incarnation_id = '{new}' WHERE id = 9000001"
+    ))
+    .execute(&fixture.publisher)
+    .await
+    .unwrap();
+    new
+}
+
+async fn report_target_absent(
+    fixture: &WaitFixture,
+    intent_id: ArtifactCommitIntentId,
+    incarnation_id: NodeIncarnationId,
+) -> Result<(), VoomError> {
+    fixture
+        .cp
+        .remote_report_commit_outcome(RemoteCommitOutcomeInput {
+            intent_id,
+            node_id: fixture.owner.node_id,
+            token: fixture.owner.token.clone(),
+            incarnation_id,
+            idempotency_key: "observed-absent".to_owned(),
+            request_hash: "observed-absent".to_owned(),
+            evidence: CommitOutcomeEvidence::OutcomeUnknown(OutcomeUnknownEvidence {
+                reason: "target_absent_no_temp_sibling".to_owned(),
+            }),
+        })
+        .await
+        .map(|_| ())
+}
+
+async fn set_intent_state(fixture: &WaitFixture, intent: ArtifactCommitIntentId, state: &str) {
+    sqlx::query(
+        "UPDATE artifact_commit_intents SET state = ?1, \
+         commit_fence = iif(?1 = 'authorized', randomblob(32), NULL), \
+         terminal_at = iif(?1 = 'authorized', NULL, '1970-01-01T00:00:00Z') WHERE id = ?2",
+    )
+    .bind(state)
+    .bind(i64::try_from(intent.0).unwrap())
+    .execute(&fixture.publisher)
+    .await
+    .unwrap();
 }
