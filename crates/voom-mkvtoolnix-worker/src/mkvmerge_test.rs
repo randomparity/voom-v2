@@ -297,6 +297,7 @@ fn build_args_rejects_missing_track_mapping() {
             overwrite: false,
         },
         selection: RemuxSelection {
+            source_streams: vec![],
             audio_head_stream: None,
             keep_streams: vec![RemuxStreamRef {
                 snapshot_stream_id: "stream-0".to_owned(),
@@ -337,6 +338,7 @@ fn build_args_disable_unselected_audio_subtitles_and_attachments() {
             overwrite: false,
         },
         selection: RemuxSelection {
+            source_streams: vec![],
             audio_head_stream: None,
             keep_streams: vec![RemuxStreamRef {
                 snapshot_stream_id: "stream-0".to_owned(),
@@ -480,6 +482,7 @@ fn remux_request(selection: RemuxSelection) -> RemuxRequest {
 
 fn base_selection(keep: Vec<RemuxStreamRef>) -> RemuxSelection {
     RemuxSelection {
+        source_streams: vec![],
         audio_head_stream: None,
         keep_streams: keep,
         default_streams: vec![],

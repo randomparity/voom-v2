@@ -152,6 +152,14 @@ impl MkvmergeTrackMapping {
             .collect()
     }
 
+    pub(crate) fn kinds_without_attachments(&self) -> Vec<MkvmergeTrackKind> {
+        self.tracks_by_provider_index
+            .values()
+            .map(|track| track.kind)
+            .filter(|kind| *kind != MkvmergeTrackKind::Attachment)
+            .collect()
+    }
+
     pub(crate) fn provider_indexes_matching_identity(
         &self,
         kind: MkvmergeTrackKind,

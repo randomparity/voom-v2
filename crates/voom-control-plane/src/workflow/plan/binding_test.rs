@@ -861,6 +861,7 @@ fn staging_envelopes_round_trip_with_overwrite_false_outputs() {
     assert!(!decoded.output.overwrite);
 
     let remux_selection = RemuxSelection {
+        source_streams: vec![],
         audio_head_stream: None,
         keep_streams: vec![],
         default_streams: vec![],

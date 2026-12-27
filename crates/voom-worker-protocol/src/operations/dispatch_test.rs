@@ -73,6 +73,7 @@ fn decode_rejects_unknown_fields_on_content_struct() {
         output_container: "mkv".to_owned(),
         output: planned(8, "staging/a.mkv"),
         selection: crate::operations::remux::RemuxSelection {
+            source_streams: vec![],
             audio_head_stream: None,
             keep_streams: vec![],
             default_streams: vec![],
