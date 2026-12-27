@@ -46,5 +46,6 @@ voom-test-support = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tokio-rustls = { workspace = true }
 tower = { version = "0.5.3", features = ["util"] }
+voom-control-plane = { workspace = true, features = ["test"] }
 voom-store = { workspace = true, features = ["test"] }
 voom-events = { workspace = true }
