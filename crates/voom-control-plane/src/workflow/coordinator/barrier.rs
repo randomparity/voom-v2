@@ -8,7 +8,7 @@ use super::{
 };
 
 use time::OffsetDateTime;
-use voom_core::{JobId, PolicyInputSetId, PolicyVersionId, VoomError};
+use voom_core::{FileAssetId, FileVersionId, JobId, PolicyInputSetId, PolicyVersionId, VoomError};
 use voom_plan::{ExecutionPlan, PlanningContext};
 use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::{JobState, NewJob};
@@ -185,12 +185,12 @@ impl ControlPlane {
             preparation:
                 ResumePreparation {
                     prior_job_id,
-                    mut files,
+                    files,
                     finished,
                     run_starts,
                     history,
                     seeds,
-                    mut terminal_progress,
+                    terminal_progress,
                     left_out,
                     max_in_flight_files: prior_max_in_flight_files,
                 },
@@ -201,14 +201,6 @@ impl ControlPlane {
                  {prior_max_in_flight_files}"
             ))
             .into());
-        }
-        if options.replace_originals {
-            for file in finished {
-                if self.has_original_to_replace(&file, &seeds).await? {
-                    terminal_progress.retain(|row| row.branch_id != file.branch_id);
-                    files.push(file);
-                }
-            }
         }
         let resumed = ResumedJob {
             prior_job_id,
@@ -224,22 +216,49 @@ impl ControlPlane {
                 max_in_flight_files,
             )
             .await?;
+        let finished = if options.replace_originals {
+            finished
+        } else {
+            Vec::new()
+        };
+        let inputs = PhaseLoopInputs {
+            job_id: job.id,
+            policy,
+            context,
+            base_draft,
+            files,
+            seed_file_phases,
+            options,
+            runtimes,
+        };
         let result = self
-            .drive_phase_loop(
-                PhaseLoopInputs {
-                    job_id: job.id,
-                    policy,
-                    context,
-                    base_draft,
-                    files,
-                    seed_file_phases,
-                    options,
-                    runtimes,
-                },
-                left_out,
-            )
+            .replace_originals_and_drive_phase_loop(inputs, finished, left_out)
             .await;
         self.finish_phase_barrier_job(job.id, result).await
+    }
+
+    /// First replaces the originals of the files that an earlier run `finished`. They need no phase
+    /// and take no place in the file window.
+    async fn replace_originals_and_drive_phase_loop(
+        &self,
+        inputs: PhaseLoopInputs,
+        finished: Vec<(FileAssetId, Vec<FileVersionId>)>,
+        left_out: Option<VoomError>,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        let mut replacements = Vec::new();
+        for (asset, made) in finished {
+            let moved = self.replace_original_in_run(inputs.job_id, asset, &made);
+            replacements.extend(moved.await?);
+        }
+        let mut result = self.drive_phase_loop(inputs, left_out).await;
+        let outcome = match &mut result {
+            Ok(outcome) => Some(outcome),
+            Err(error) => error.partial.as_mut(),
+        };
+        if let Some(outcome) = outcome {
+            outcome.replacements.splice(0..0, replacements);
+        }
+        result
     }
 
     /// Prepare all shared phase-barrier inputs that are independent of the new
@@ -478,21 +497,6 @@ impl ControlPlane {
             self.cancel_job_in_tx(tx, prior, reason, now).await?;
         }
         Ok(())
-    }
-
-    /// Whether the phases of the file, which the `seeds` carry on, made a converted file whose
-    /// original is still there.
-    async fn has_original_to_replace(
-        &self,
-        file: &PhaseFile,
-        seeds: &[PreparedResumeSeed],
-    ) -> Result<bool, VoomError> {
-        let made = seeds
-            .iter()
-            .filter(|seed| seed.branch_id == file.branch_id)
-            .filter_map(|seed| seed.produced.file_version_id)
-            .collect::<Vec<_>>();
-        self.can_replace_original(file.asset_id, &made).await
     }
 
     pub(super) async fn finish_phase_barrier_job(

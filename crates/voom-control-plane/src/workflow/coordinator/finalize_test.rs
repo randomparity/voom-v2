@@ -1390,7 +1390,6 @@ async fn phase_file(
         admission_tier: FileAdmissionTier::Pending,
         resume_ordinal: 0,
         phase_history: BTreeMap::new(),
-        finished_before: false,
     }
 }
 
