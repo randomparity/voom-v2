@@ -1053,7 +1053,8 @@ wrote are removed separately; see "Worker output in staging" below.
   media step is refused with `verification_needs_own_phase`, and a stored version
   like that no longer runs. Put it in a later phase that depends on the other one.
   Finish or resume jobs with such a policy before an update that brings this rule: they cannot be
-  resumed after it, and a file that they had already converted then stays under `unfinished`.
+  resumed after it, and a file that they had already converted is then not delivered. `unfinished` lists
+  it only if the phase that converted it was recorded.
   In that report, `file_phases[*].outcome` and produced artifact IDs are the
   execution results. `phases[*].report` is the compliance snapshot captured for
   that phase, and `latest_phase_index` points at the highest-ordinal phase
