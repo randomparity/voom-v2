@@ -1396,7 +1396,7 @@ or produce library-wide before/after reports.
   them, so that a policy can recognise a commentary track by its title. FFmpeg 8.0 and older do not
   read these titles, so they are lost with them. A title that only the handler name of the track
   states is not used. A file scanned by an older version has no such titles in its record until it
-  is probed again.
+  is probed again. MKV files that an older version converted have lost the titles.
 - Extracted audio of same-stem, different-extension siblings in one directory can
   still collide at output promotion. Scope the run to one sibling or choose an
   output directory that does not already contain the rendered artifact name.

@@ -16,13 +16,7 @@ pub struct Mp4Track {
     name: Option<String>,
 }
 
-/// The tracks of the output of a video step, which keeps only the first video track.
-pub(super) fn tracks_with_one_video(probe: &Value) -> Vec<Mp4Track> {
-    let mut found = tracks(probe);
-    found.retain(|track| !track.specifier.starts_with('v') || track.specifier == "v:0");
-    found
-}
-
+/// Covers are left out: the steps write them in their own way.
 pub(super) fn tracks(probe: &Value) -> Vec<Mp4Track> {
     let mut found = Vec::new();
     let (mut videos, mut audios, mut subtitles) = (0, 0, 0);
@@ -55,7 +49,8 @@ fn name(stream: &Value) -> Option<&str> {
     let name = stream["tags"]["name"]
         .as_str()
         .filter(|name| !name.is_empty())?;
-    stream_tag(stream, "title").is_none().then_some(name)
+    let is_track = stream["codec_type"] != "attachment";
+    (is_track && stream_tag(stream, "title").is_none()).then_some(name)
 }
 
 /// The title of a stream, which is its name in MP4.

@@ -55,14 +55,25 @@ fn names_count_per_kind_and_leave_covers_out() {
             "title=Second angle",
         ]
     );
-    // A video step puts the cover where the second video track would be.
-    assert_eq!(
-        track_args(&tracks_with_one_video(&probe), "mp4"),
-        [
-            "-metadata:s:v:0",
-            "title=Film",
-            "-metadata:s:a:1",
-            "title=Commentary",
-        ]
-    );
+}
+
+/// The pictures of MP4 chapters are a track with a name, but `FFmpeg` reports them as a cover.
+#[test]
+fn a_cover_gets_the_title_that_is_expected_of_it() {
+    let picture = json!({
+        "index": 0,
+        "codec_type": "video",
+        "codec_name": "mjpeg",
+        "tags": {"name": "Chapter pictures"},
+        "disposition": {"attached_pic": 1},
+    });
+    let covers = super::super::cover_art::from_probe(&json!({"streams": [picture]})).unwrap();
+    assert_eq!(covers[0].title.as_deref(), Some("Chapter pictures"));
+    assert_eq!(in_matroska(&picture)["tags"]["title"], "Chapter pictures");
+}
+
+#[test]
+fn the_name_of_an_attachment_is_no_title() {
+    let font = json!({"codec_type": "attachment", "tags": {"name": "Font"}});
+    assert_eq!(in_matroska(&font), font);
 }
