@@ -563,6 +563,7 @@ fn complete_input(
         request_hash: format!("{PRIVATE_REQUEST_HASH}-complete"),
         last_sequence: None,
         observation_count: 0,
+        unread: Vec::new(),
     }
 }
 

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::StorePool;
 use crate::StoreTx;
 use serde::{Deserialize, Serialize};
@@ -575,15 +577,9 @@ impl SqliteScanSessionRepo {
         prepared: PreparedScanCompletion,
     ) -> Result<ScanCompletionRecord, VoomError> {
         let PreparedScanCompletion { session, input, .. } = prepared;
-        let candidates = completion_candidates_in_tx(tx, &session).await?;
+        let candidates = completion_candidates_in_tx(tx, &session, &input.unread).await?;
         if let Some((intent_id, state, location_id)) =
-            consult_scan_reconciliation_artifact_intent_lock_in_tx(
-                tx,
-                session.storage_root_id,
-                session.id,
-                session.location_high_watermark_id,
-            )
-            .await?
+            consult_scan_reconciliation_artifact_intent_lock_in_tx(tx, &candidates).await?
         {
             return Err(VoomError::Conflict(format!(
                 "{COMPLETION_COMMIT_LOCK_PREFIX}scan session {} cannot retire location {} \
@@ -591,7 +587,7 @@ impl SqliteScanSessionRepo {
                 session.id, location_id, intent_id, state
             )));
         }
-        retire_completion_candidates_in_tx(tx, &session, &input, candidates.len()).await?;
+        retire_completion_candidates_in_tx(tx, &session, &input, &candidates).await?;
         return_to_earlier_versions_in_tx(tx, input.completed_at).await?;
         let session =
             mark_completion_succeeded_in_tx(tx, &session, &input, candidates.len()).await?;
@@ -902,6 +898,8 @@ pub struct CompleteScanSessionInput {
     pub expected_owner_incarnation_id: NodeIncarnationId,
     pub last_sequence: Option<u64>,
     pub observation_count: u64,
+    /// Files and folders that the scan could not read. Nothing at or below them counts as gone.
+    pub unread: Vec<ProviderRelativeLocator>,
     pub completed_at: OffsetDateTime,
 }
 
@@ -1058,20 +1056,9 @@ const COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_root_id, 
        ) \
      ORDER BY l.id ASC";
 
-const RETIRE_COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_root_id, scan_session_id, high_watermark_id) AS \
-     (VALUES (?, ?, ?)) \
-     UPDATE file_locations SET retired_at = ?, retired_by_scan_session_id = ?, epoch = epoch + 1 \
-     WHERE storage_root_id = (SELECT storage_root_id FROM completion_scope) \
-       AND address_state = 'rooted' \
-       AND retired_at IS NULL \
-       AND (SELECT high_watermark_id FROM completion_scope) IS NOT NULL \
-       AND id <= (SELECT high_watermark_id FROM completion_scope) \
-       AND NOT EXISTS ( \
-           SELECT 1 FROM scan_observations AS observation \
-           WHERE observation.scan_session_id = \
-                 (SELECT scan_session_id FROM completion_scope) \
-             AND observation.provider_relative_locator = file_locations.provider_relative_locator \
-       )";
+const RETIRE_COMPLETION_CANDIDATES_SQL: &str = "UPDATE file_locations \
+     SET retired_at = ?, retired_by_scan_session_id = ?, epoch = epoch + 1 \
+     WHERE retired_at IS NULL AND id IN (SELECT value FROM json_each(?))";
 
 const COMPLETION_LEDGER_PAGE_SIZE: i64 = 256;
 const COMPLETION_BATCH_PAGE_SQL: &str = "SELECT sequence, request_hash, observation_count, \
@@ -1429,6 +1416,7 @@ async fn validate_completion_high_watermark_in_tx(
 async fn completion_candidates_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
+    unread: &[ProviderRelativeLocator],
 ) -> Result<Vec<FileLocationId>, VoomError> {
     let rows = sqlx::query(COMPLETION_CANDIDATES_SQL)
         .bind(i64_from_u64(
@@ -1440,6 +1428,7 @@ async fn completion_candidates_in_tx(
         .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan completion candidates", error))?;
+    let unread: HashSet<&str> = unread.iter().map(ProviderRelativeLocator::as_str).collect();
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
         let id: i64 = row
@@ -1452,6 +1441,13 @@ async fn completion_candidates_in_tx(
             "file_locations.provider_relative_locator",
             &locator,
         )?;
+        let folders = locator.match_indices('/').map(|(end, _)| &locator[..end]);
+        if folders
+            .chain([locator.as_str()])
+            .any(|path| unread.contains(path))
+        {
+            continue;
+        }
         candidates.push(FileLocationId(u64_from_i64(
             id,
             "scan completion candidate location ID",
@@ -1471,21 +1467,16 @@ async fn retire_completion_candidates_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
     input: &CompleteScanSessionInput,
-    candidate_count: usize,
+    candidates: &[FileLocationId],
 ) -> Result<(), VoomError> {
     let result = sqlx::query(RETIRE_COMPLETION_CANDIDATES_SQL)
-        .bind(i64_from_u64(
-            session.storage_root_id.0,
-            "scan completion storage root ID",
-        )?)
-        .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
-        .bind(completion_high_watermark(session)?)
         .bind(iso8601(input.completed_at)?)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
+        .bind(serialize_json(candidates, "scan completion candidates")?)
         .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("retire scan completion candidates", error))?;
-    let expected = u64::try_from(candidate_count)
+    let expected = u64::try_from(candidates.len())
         .map_err(|error| VoomError::database_context("scan completion candidate count", error))?;
     if result.rows_affected() != expected {
         return Err(VoomError::database(format!(

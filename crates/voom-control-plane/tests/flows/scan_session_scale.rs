@@ -73,6 +73,7 @@ async fn empty_scan_reconciles_100k() {
         request_hash: "scale-complete-body".to_owned(),
         last_sequence: None,
         observation_count: 0,
+        unread: Vec::new(),
     };
     let fixture_preparation = fixture_started.elapsed();
     let completion_started = Instant::now();
@@ -135,6 +136,7 @@ async fn max_ledger_reconciles_100k() {
         request_hash: "max-scale-complete-body".to_owned(),
         last_sequence: Some(LOCATION_COUNT - 1),
         observation_count: LOCATION_COUNT,
+        unread: Vec::new(),
     };
     let fixture_preparation = fixture_started.elapsed();
     let completion_started = Instant::now();

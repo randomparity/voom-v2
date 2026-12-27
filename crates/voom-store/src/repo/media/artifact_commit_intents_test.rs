@@ -749,9 +749,7 @@ async fn scan_reconciliation_lock_refuses_retiring_a_pinned_staging_location() {
     let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(
         &mut tx,
-        StorageRootId(9_000_001),
-        voom_core::ids::ScanSessionId(1),
-        Some(voom_core::FileLocationId(STAGING_LOCATION_ID)),
+        &[voom_core::FileLocationId(STAGING_LOCATION_ID)],
     )
     .await
     .unwrap();
@@ -761,14 +759,18 @@ async fn scan_reconciliation_lock_refuses_retiring_a_pinned_staging_location() {
         Some((intent.id, "pending".to_owned(), STAGING_LOCATION_ID))
     );
 
+    let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
+    let other = [voom_core::FileLocationId(STAGING_LOCATION_ID + 1)];
+    let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(&mut tx, &other).await;
+    tx.rollback().await.unwrap();
+    assert_eq!(hit.unwrap(), None, "the scan keeps the pinned location");
+
     // The fence stays blocking through authorization and recovery.
     let intent = authorize(&pool, intent.id).await;
     let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(
         &mut tx,
-        StorageRootId(9_000_001),
-        voom_core::ids::ScanSessionId(1),
-        Some(voom_core::FileLocationId(STAGING_LOCATION_ID)),
+        &[voom_core::FileLocationId(STAGING_LOCATION_ID)],
     )
     .await
     .unwrap();
@@ -788,9 +790,7 @@ async fn scan_reconciliation_lock_refuses_retiring_a_pinned_staging_location() {
     let mut tx = crate::test_support::begin_test_tx(&pool).await.unwrap();
     let hit = consult_scan_reconciliation_artifact_intent_lock_in_tx(
         &mut tx,
-        StorageRootId(9_000_001),
-        voom_core::ids::ScanSessionId(1),
-        Some(voom_core::FileLocationId(STAGING_LOCATION_ID)),
+        &[voom_core::FileLocationId(STAGING_LOCATION_ID)],
     )
     .await
     .unwrap();

@@ -1058,6 +1058,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
         incarnation_id: INCARNATION.parse().unwrap(),
         last_sequence: Some(3),
         observation_count: 4,
+        unread: Vec::new(),
     };
     let first =
         stable_request_hash("POST", "/v1/scan/node/1/session/7/complete", &request).unwrap();
@@ -1071,6 +1072,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
                 incarnation_id: OTHER_INCARNATION.parse().unwrap(),
                 last_sequence: Some(3),
                 observation_count: 4,
+                unread: Vec::new(),
             },
         )
         .unwrap(),
@@ -1081,6 +1083,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
                 incarnation_id: INCARNATION.parse().unwrap(),
                 last_sequence: None,
                 observation_count: 4,
+                unread: Vec::new(),
             },
         )
         .unwrap(),
@@ -1091,6 +1094,7 @@ fn scan_complete_hash_binds_node_session_and_every_body_field() {
                 incarnation_id: INCARNATION.parse().unwrap(),
                 last_sequence: Some(3),
                 observation_count: 5,
+                unread: Vec::new(),
             },
         )
         .unwrap(),

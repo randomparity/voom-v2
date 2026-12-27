@@ -216,6 +216,7 @@ async fn waited_scan(failure: Option<&str>) -> (serde_json::Value, Option<i32>) 
             request_hash: DRIVER_REQUEST_HASH.to_owned(),
             last_sequence: None,
             observation_count: 0,
+            unread: Vec::new(),
         })
         .await
         .unwrap();

@@ -496,6 +496,7 @@ fn completion(
         request_hash: format!("{key}-{}-body", id.0),
         last_sequence,
         observation_count,
+        unread: Vec::new(),
     }
 }
 
@@ -914,6 +915,7 @@ async fn scan_recovery_preserves_generic_requeued_and_succeeded_work() {
                     request_hash: "recovery-complete".to_owned(),
                     last_sequence: None,
                     observation_count: 0,
+                    unread: Vec::new(),
                 })
                 .await
                 .unwrap();

@@ -486,9 +486,18 @@ another name if that one is taken. This waits for a later scan while a job still
 An interrupted job that is still `open` counts too, also after you resumed it, until you end it with
 `voom job cancel`. So does a delivery that needs recovery, until it is recovered.
 
-A scan that cannot read a folder still succeeds, and takes the files in it as gone. Check that the
-whole storage is there before you scan, above all on a network share. Otherwise new runs can convert
-files again whose converted files are in that folder.
+A scan that cannot read a folder or a file leaves what it knows in there as it is, and scans the
+rest. The log of the node agent names what it could not list after `the scan could not read these
+files and folders`, and each file whose content it could not use after `the scan got no usable facts
+from this file`. The scan fails, and marks nothing as gone, if it cannot read the top folder of the
+storage root, if that folder went away or came to lead to other storage during the scan, or if there
+are too many such paths to list. Until a scan can read a folder that the log names, it also does not
+notice files that you delete or move in there. Correct the permissions, or remove the unreadable
+entries.
+
+A folder where storage is not mounted is empty, and a scan takes the files in it as gone. Check that
+the whole storage is there before you scan. Otherwise new runs can convert files again whose
+converted files are on it.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an

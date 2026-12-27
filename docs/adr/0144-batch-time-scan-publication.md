@@ -124,9 +124,10 @@ edited, that version had no place any more, and the original could not be conver
 - A file that a job, a step or a delivery works on, and one with an open replacement, waits for a
   later scan. Steps that an ended job left behind do not count, because they never start. This also
   holds for replacing an original.
-- A scan skips a folder that it cannot read, and takes the files in it as gone. If converted files are
-  in it, the next run converts their originals again, and a later scan records the unread files as new
-  ones.
+- A scan does not take the files in a folder that it cannot read as gone (ADR 0077, #1325). An empty
+  folder where storage should be mounted can be read, so the files in it do count as gone. If
+  converted files are in it, the next run converts their originals again, and a later scan records
+  the files as new ones.
 - A resume does not convert such a file again, because the phases that made the lost file are
   recorded as done. It leaves the file out and goes on with the other files. Its error names the first
   such file. This includes a file that the earlier run had not begun, if the version it was to start

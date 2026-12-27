@@ -1558,6 +1558,39 @@ async fn complete_retires_only_unobserved_pre_start_locations_from_the_session_r
 }
 
 #[tokio::test]
+async fn complete_keeps_the_locations_that_the_scan_could_not_read() {
+    let fixture = fixture().await;
+    let mut locations = Vec::new();
+    for (locator, stays) in [
+        ("shows/one/a.mkv", true),
+        ("shows", true),
+        ("films/b%_.mkv", true),
+        ("\u{e9}t\u{e9}/c.mkv", true),
+        ("shows2/d.mkv", false),
+        ("Shows/e.mkv", false),
+        ("films/b%_.mkv2", false),
+        ("films/bxx.mkv", false),
+        ("other/shows/f.mkv", false),
+    ] {
+        let location = seed_rooted_location(&fixture.cp, fixture.root_id, locator).await;
+        locations.push((locator, location, stays));
+    }
+    let running = running_session(&fixture, 30).await;
+
+    let mut input = complete_input(&fixture, running.id, "complete-unread", None, 0);
+    input.unread = ["shows", "films/b%_.mkv", "\u{e9}t\u{e9}"]
+        .map(|path| ProviderRelativeLocator::new(path.to_owned()).unwrap())
+        .to_vec();
+    let outcome = fixture.cp.complete_scan_session(input).await.unwrap();
+
+    assert_eq!(outcome.retired_location_count, 5);
+    for (locator, location, stays) in locations {
+        let retired_at = location_retirement(&fixture.cp, location).await.0;
+        assert_eq!(retired_at.is_none(), stays, "{locator}");
+    }
+}
+
+#[tokio::test]
 async fn complete_rejects_wrong_root_high_watermark_without_any_mutation() {
     let fixture = fixture().await;
     let pre_start = seed_rooted_location(&fixture.cp, fixture.root_id, "pre-start.mkv").await;
@@ -2580,6 +2613,7 @@ fn complete_input(
         request_hash: format!("{key}-route-instance"),
         last_sequence,
         observation_count,
+        unread: Vec::new(),
     }
 }
 
