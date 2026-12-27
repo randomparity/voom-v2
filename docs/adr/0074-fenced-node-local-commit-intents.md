@@ -297,3 +297,8 @@ listed rest of the group is set aside too.
 The lease had ended because a transaction that held the write lock read through the pool and waited
 for a second connection, while the other connections waited for that lock. A function that has a
 transaction reads through it.
+
+## Later decision: a started commit whose lease has ended can be given up (2026-12-27, #1370)
+
+The section above says that such a commit can be neither finished nor aborted. ADR 0139 now lets an operator
+abandon it by its intent ID. Automatic recovery is unchanged.

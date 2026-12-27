@@ -16,7 +16,8 @@ use voom_store::repo::media::artifacts::{ArtifactCommitState, ArtifactVerificati
 
 use super::{
     ArtifactDetailData, ArtifactEnvelopeData, ArtifactSummaryData, CommitArtifactData,
-    VerifyArtifactData, artifact_state_to_control_plane, command_error_code, path_wire,
+    VerifyArtifactData, abort_warning, artifact_state_to_control_plane, command_error_code,
+    path_wire,
 };
 use crate::cli::{ArtifactCommand, ArtifactStateArg, Cli, Command};
 use crate::envelope::{Envelope, Status};
@@ -444,6 +445,18 @@ fn verify_report_fixture() -> VerifyArtifactReport {
     }
 }
 
+#[test]
+fn an_abort_names_the_file_that_a_started_commit_may_have_left() {
+    let mut report = commit_report_fixture();
+    assert_eq!(abort_warning(&report), None);
+    report.target_may_exist = true;
+    let warning = abort_warning(&report).unwrap();
+    assert!(
+        warning.contains(&format!("`{}`", report.target_path.display())),
+        "{warning}"
+    );
+}
+
 fn commit_report_fixture() -> CommitArtifactReport {
     CommitArtifactReport {
         commit_record_id: ArtifactCommitRecordId(60),
@@ -465,5 +478,6 @@ fn commit_report_fixture() -> CommitArtifactReport {
             result_file_version_id: Some(FileVersionId(70)),
             result_file_location_id: Some(FileLocationId(80)),
         }),
+        target_may_exist: false,
     }
 }

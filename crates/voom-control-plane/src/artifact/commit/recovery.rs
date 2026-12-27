@@ -45,27 +45,43 @@ pub(super) async fn abort_commit(
         .await?;
     let scope = read_receiptless_scope_in_tx(cp, &mut tx, &intent).await?;
     let (record, location) = (&scope.record, &scope.location);
+    let now = cp.clock().now();
     if intent.artifact_handle_id != artifact_handle_id
         || scope.extraction_member
         || !matches!(
             record.state,
             ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
         )
-        || !matches!(
+        || matches!(
             intent.state,
-            ArtifactCommitIntentState::Pending | ArtifactCommitIntentState::Authorized
+            ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted
         )
-        || intent.receipt.is_some()
-        || intent.supplemental_receipt.is_some()
     {
         return Err(VoomError::Conflict(format!(
-            "intent {intent_id} is not a receiptless pending or authorized standalone commit for artifact_handle {artifact_handle_id}"
+            "intent {intent_id} is not an open standalone commit for artifact_handle {artifact_handle_id}"
+        )));
+    }
+    let started = intent.state == ArtifactCommitIntentState::RecoveryRequired
+        || intent.receipt.is_some()
+        || intent.supplemental_receipt.is_some();
+    if started
+        && !crate::artifact::publication::job_lease_ended_in_tx(
+            cp,
+            &mut tx,
+            intent.verification_id,
+            now,
+        )
+        .await?
+    {
+        return Err(VoomError::Conflict(format!(
+            "commit intent {intent_id} has started and can still be finished; it can be aborted \
+             only after the lease of its job has ended"
         )));
     }
     // Prepare and authorize are the only pre-journal transitions (epochs
     // zero and one). A surviving later epoch contradicts a missing receipt.
     let pre_journal_epoch = u64::from(intent.state == ArtifactCommitIntentState::Authorized);
-    if intent.intent_epoch != pre_journal_epoch {
+    if !started && intent.intent_epoch != pre_journal_epoch {
         return Err(VoomError::database(format!(
             "receiptless intent {intent_id} has epoch {} instead of {pre_journal_epoch}",
             intent.intent_epoch
@@ -79,7 +95,7 @@ pub(super) async fn abort_commit(
     if location.retired_at.is_some() {
         guard_retired_staging_in_tx(&mut tx, &intent, &scope.prepared_address).await?;
     }
-    let now = cp.clock().now();
+    let kind = if started { "started" } else { "receiptless" };
     let failed = settle_receiptless_in_tx(
         cp,
         &mut tx,
@@ -89,18 +105,20 @@ pub(super) async fn abort_commit(
             failure_class: FailureClass::CommitFailure,
             error_code: ErrorCode::CommitFailure,
             message: format!(
-                "operator abandoned receiptless commit intent {intent_id}; no successor prepared"
+                "operator abandoned {kind} commit intent {intent_id}; no successor prepared"
             ),
             finished_at: now,
         },
     )
     .await?;
     cp.commit_and_wake(tx).await?;
-    Ok(super::finalize::report_from_record(
+    let mut report = super::finalize::report_from_record(
         &failed,
         std::path::Path::new(&failed.target_path),
         None,
-    ))
+    );
+    report.target_may_exist = started;
+    Ok(report)
 }
 
 /// Abandon one stranded extraction group (#959): fence the operation, read and
@@ -222,30 +240,31 @@ fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomEr
 /// A receipt-bearing member is eligible only while its owner's latest re-observation
 /// (the supplemental slot, written only on a `recovery_required` intent) found its
 /// target absent with no temp sibling.
+/// A receiptless member can be `aborted` already, because the control plane refused its
+/// authorization (#1370).
 fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
 ) -> Result<(), VoomError> {
-    let receipt_evidence_allows = match (&intent.receipt, &intent.supplemental_receipt) {
-        (None, None) => true,
+    let state_and_evidence_allow = match (&intent.receipt, &intent.supplemental_receipt) {
+        (None, None) => intent.state != ArtifactCommitIntentState::Completed,
         (_, Some(CommitReceipt::OutcomeUnknown(unknown))) => {
             unknown.reason == RESOLVED_NOT_APPLIED_REASON
+                && !matches!(
+                    intent.state,
+                    ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted
+                )
         }
         _ => false,
     };
     if !matches!(
         scope.record.state,
         ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
-    ) || !matches!(
-        intent.state,
-        ArtifactCommitIntentState::Pending
-            | ArtifactCommitIntentState::Authorized
-            | ArtifactCommitIntentState::RecoveryRequired
-    ) || !receipt_evidence_allows
+    ) || !state_and_evidence_allow
     {
         return Err(VoomError::Conflict(format!(
-            "extraction member intent {} is not abandonable: it must be a pending, authorized \
-             or recovery_required commit that is receiptless or whose latest re-observation \
+            "extraction member intent {} is not abandonable: it must be an open commit that is \
+             receiptless, or was refused before it started, or whose latest re-observation \
              found its target absent with no temp sibling (state {}, receipt {:?}, \
              supplemental {:?})",
             intent.id,
@@ -312,7 +331,7 @@ pub(super) async fn read_receiptless_scope_in_tx(
 
 /// Abort `intent`, fail its record, return a bound synthesis producer to a fresh
 /// dispatch generation (#936) and retire its staging pin when that pin is still
-/// live at the intent's pinned epoch, in the caller's transaction.
+/// live at the intent's pinned epoch, in the caller's transaction. The intent can be aborted already.
 pub(super) async fn settle_receiptless_in_tx(
     cp: &ControlPlane,
     tx: &mut StoreTx<'_>,
@@ -321,9 +340,11 @@ pub(super) async fn settle_receiptless_in_tx(
     failure: ArtifactCommitFailure,
 ) -> Result<ArtifactCommitRecord, VoomError> {
     let now = failure.finished_at;
-    cp.artifact_commit_intents()
-        .mark_aborted_in_tx(tx, intent.id, now)
-        .await?;
+    if intent.state != ArtifactCommitIntentState::Aborted {
+        cp.artifact_commit_intents()
+            .mark_aborted_in_tx(tx, intent.id, now)
+            .await?;
+    }
     let failed = cp
         .artifacts()
         .mark_commit_failed_in_tx(tx, scope.record.id, failure)
@@ -580,6 +601,7 @@ async fn recover_extraction_group(
         result_file_version_id: Some(result.result_file_version_id),
         result_file_location_id: Some(result.result_file_location_id),
         recovery_required: None,
+        target_may_exist: false,
     };
     cp.commit_and_wake(tx).await?;
     Ok(report)
@@ -739,6 +761,7 @@ async fn finalize_recovered(
         result_file_version_id: outcome.result_file_version_id,
         result_file_location_id: outcome.result_file_location_id,
         recovery_required: None,
+        target_may_exist: false,
     })
 }
 
@@ -831,6 +854,7 @@ pub(super) async fn abort_and_reprepare_report(
         result_file_version_id: None,
         result_file_location_id: None,
         recovery_required: None,
+        target_may_exist: false,
     })
 }
 

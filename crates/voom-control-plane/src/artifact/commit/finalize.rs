@@ -107,5 +107,6 @@ pub(super) fn report_from_record(
         result_file_version_id: record.result_file_version_id,
         result_file_location_id: record.result_file_location_id,
         recovery_required: recovery,
+        target_may_exist: false,
     }
 }

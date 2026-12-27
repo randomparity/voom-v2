@@ -3847,6 +3847,46 @@ async fn abandon_extraction_group_releases_every_member_and_the_claim() {
     }
 }
 
+/// #1370: the control plane aborts a member whose authorization it refuses, and leaves its record to
+/// the group.
+#[tokio::test]
+async fn abandon_extraction_group_admits_a_refused_member_but_not_a_completed_one() {
+    for (state, abandoned) in [("aborted", true), ("completed", false)] {
+        let (cp, _db, dir) = fixture().await;
+        let node = simulated_node(&cp).await;
+        let group = stranded_group(&cp, dir.path()).await;
+        let authorized = if abandoned { 1 } else { 2 };
+        for member in &group.prepared[..authorized] {
+            node_authorize(&cp, &node, member.intent_id).await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE artifact_commit_intents SET state = ?, commit_fence = NULL, \
+             intent_epoch = intent_epoch + 1, terminal_at = '1970-01-01T00:00:00Z' WHERE id = ?",
+        )
+        .bind(state)
+        .bind(i64::try_from(group.prepared[1].intent_id.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+        bind_group(&cp, &group, "prepared").await;
+
+        let result = cp
+            .abandon_extraction_group(AudioExtractOperationId(900), 2)
+            .await;
+
+        if let Err(error) = &result {
+            assert!(error.to_string().contains("is not abandonable"), "{error}");
+        }
+        assert_eq!(result.is_ok(), abandoned, "{state}");
+        let terminal = ("aborted".to_owned(), "failed".to_owned(), true);
+        assert_eq!(
+            member_states(&cp, &group).await == [terminal.clone(), terminal],
+            abandoned,
+            "{state}"
+        );
+    }
+}
+
 /// A node that stopped mid-promotion leaves member 1 with an `applying` receipt; the
 /// owner's re-observation then finds neither member's target nor a temp sibling, which
 /// is positive evidence that no target bytes exist (ADR 0151).

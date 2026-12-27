@@ -71,6 +71,9 @@ pub struct CommitArtifactReport {
     pub result_file_version_id: Option<FileVersionId>,
     pub result_file_location_id: Option<FileLocationId>,
     pub recovery_required: Option<CommitRecoveryReport>,
+    /// The operator aborted a commit that had started, so a file that VOOM does not record can be
+    /// at `target_path`.
+    pub target_may_exist: bool,
 }
 
 /// Durable recovery evidence for a stuck commit. The driver is byte-blind, so
@@ -212,8 +215,9 @@ impl ControlPlane {
         recovery::recover_commit(self, artifact_handle_id).await
     }
 
-    /// Abandon a named receiptless pending or authorized intent (ADR 0139).
-    /// Fails its record and retires its staging address without a successor.
+    /// Abandon a named receiptless pending or authorized intent, or one that has started and whose
+    /// job has lost its lease (ADR 0139).
+    /// Fails its record and retires its staging address without a successor. Touches no file.
     ///
     /// # Errors
     /// Returns `Conflict` for another handle, unsafe evidence/state, staging

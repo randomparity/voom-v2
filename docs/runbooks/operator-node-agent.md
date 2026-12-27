@@ -413,9 +413,28 @@ commit when that is avoidable.
 while its result is being committed, that job fails and the agent logs the warning
 `commit_intent_set_aside` with the `intent_id` and the reason. It goes on with its other work and
 leaves this commit alone. A commit that the agent had started (receipt `applying` or `applied`)
-cannot be finished or abandoned after that: `voom artifact recover-commit` returns `CONFLICT`
-("lease N is …, not held" or "requires an operator"), and later runs refuse the same source file with
-"multiple live rooted source locations". The source file itself is unchanged.
+cannot be finished after that: `voom artifact recover-commit` returns `CONFLICT` ("lease N is …, not
+held" or "requires an operator"), and later runs refuse the same source file with "multiple live rooted
+source locations". The source file itself is unchanged. Give the commit up:
+
+1. Read the `intent_id` from the warning and look up its artifact with a read-only query:
+
+   ```sh
+   sqlite3 -readonly /var/lib/voom/voom.db \
+     "SELECT artifact_handle_id FROM artifact_commit_intents WHERE id = <intent_id>;"
+   ```
+
+2. `voom artifact recover-commit --artifact-handle-id <handle> --abort-intent <intent_id>`. It ends the
+   commit, marks the artifact `failed` and touches no file. It is refused while the lease of the job is
+   still held, because the commit can then still be finished.
+3. The command warns that a new file can be at the target path and prints that path, normally below
+   `.committed/` in the staging root. VOOM does not record that file and does not delete it. Check it and
+   delete it yourself if you do not need it. If the agent was still copying, it can appear a little
+   later. The staged copy it was made from also stays in the staging root.
+
+A later run converts the source file again and uses new names. For an output of an audio extraction, use the group
+procedure below instead
+([ADR 0139](../adr/0139-operator-abort-receiptless-commit.md)).
 
 **An extraction group that can never finish is released as a whole, never member by member.**
 The outputs of one audio extraction share one commit group. `recover-commit` on a member only
@@ -455,14 +474,15 @@ Every refusal changes nothing:
 |---|---|---|
 | `NOT_FOUND` naming the operation | no such operation id | re-run the lookup |
 | `CONFLICT` "… is not a prepared or recovery_required group at generation N" | the generation is not current, or the group is not `prepared`/`recovery_required` | re-run the lookup: `abandoned` means it is already done, `committed` means it finished; otherwise retry with the current generation |
-| `CONFLICT` "extraction member intent N is not abandonable … (state T, receipt R, supplemental S)" | a member is already terminal, or carries a node receipt and its owner's latest re-observation did not find its target absent with no temp sibling | by supplemental `S`: `None` — restart the owning agent, wait one poll interval and retry; `applied` or `mismatched` — the target holds bytes, see the manual procedure below; `outcome_unknown` — a `.voom-tmp.` sibling sits beside the target, so a copy may still be in flight; `recover-commit` cannot resolve any of these |
+| `CONFLICT` "extraction member intent N is not abandonable … (state T, receipt R, supplemental S)" | a member is already completed, or carries a node receipt and its owner's latest re-observation did not find its target absent with no temp sibling | by supplemental `S`: `None` — restart the owning agent, wait one poll interval and retry; `applied` or `mismatched` — the target holds bytes, see the manual procedure below; `outcome_unknown` — a `.voom-tmp.` sibling sits beside the target, so a copy may still be in flight; `recover-commit` cannot resolve any of these |
 | `CONFLICT` "… staging location epoch changed" | a member's staging file changed since prepare | investigate the staging file; not abandonable as is |
 | `DB_UNREACHABLE` | the catalog contradicts itself (for example an output with no commit) | stop and investigate the named rows; do not edit them to force abandonment |
 
 A member whose node receipt is `applying` with no further result is admitted once its owner has
 re-observed the target as absent with no temp sibling, the same evidence on which standalone
 `recover-commit` re-drives a commit
-([ADR 0151](../adr/0151-abandon-group-on-target-absent-evidence.md)).
+([ADR 0151](../adr/0151-abandon-group-on-target-absent-evidence.md)). A member that the control plane
+refused before it started is `aborted` already and does not keep the rest of the group from being abandoned.
 
 No command abandons a group while a member's target holds bytes. Two shapes need a manual step
 first, and both end in the procedure above:
