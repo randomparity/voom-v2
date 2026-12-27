@@ -1,14 +1,16 @@
 //! Phase-barrier entry points and owning-job lifecycle.
 
 use super::planning::{initial_phase_files, reject_unpublished_on_error};
-use super::resume::{PreparedResumeSeed, ResumePreparation};
+use super::resume::{PreparedResumeSeed, ResumePreparation, ResumedJob};
 use super::{
     CoordinatorError, CoordinatorOutcome, PhaseBarrierRunInputs, PhaseFile, PhaseLoopInputs,
     PreparedResumeRunInputs, coordinator_cleanup_error, run_starts_for_files,
 };
 
+use time::OffsetDateTime;
 use voom_core::{JobId, PolicyInputSetId, PolicyVersionId, VoomError};
 use voom_plan::{ExecutionPlan, PlanningContext};
+use voom_store::StoreTx;
 use voom_store::repo::execution::jobs::{JobState, NewJob};
 use voom_store::repo::execution::workflow_progress::NewFileProgress;
 use voom_store::repo::execution::workflow_summaries::{
@@ -182,11 +184,13 @@ impl ControlPlane {
             base_draft,
             preparation:
                 ResumePreparation {
-                    files,
+                    prior_job_id,
+                    mut files,
+                    finished,
                     run_starts,
                     history,
                     seeds,
-                    terminal_progress,
+                    mut terminal_progress,
                     left_out,
                     max_in_flight_files: prior_max_in_flight_files,
                 },
@@ -198,13 +202,25 @@ impl ControlPlane {
             ))
             .into());
         }
+        if options.replace_originals {
+            for file in finished {
+                if self.has_original_to_replace(&file, &seeds).await? {
+                    terminal_progress.retain(|row| row.branch_id != file.branch_id);
+                    files.push(file);
+                }
+            }
+        }
+        let resumed = ResumedJob {
+            prior_job_id,
+            terminal_progress,
+        };
         let (job, seed_file_phases) = self
-            .open_sliding_file_job_with_terminal_progress(
+            .open_resumed_file_job(
                 &run_starts,
                 history,
                 seeds,
                 &files,
-                terminal_progress,
+                Some(resumed),
                 max_in_flight_files,
             )
             .await?;
@@ -361,24 +377,18 @@ impl ControlPlane {
         ),
         VoomError,
     > {
-        self.open_sliding_file_job_with_terminal_progress(
-            run_starts,
-            history,
-            seeds,
-            files,
-            Vec::new(),
-            max_in_flight_files,
-        )
-        .await
+        self.open_resumed_file_job(run_starts, history, seeds, files, None, max_in_flight_files)
+            .await
     }
 
-    pub(super) async fn open_sliding_file_job_with_terminal_progress(
+    /// With `resumed`, the job goes on with another one, and that one ends.
+    pub(super) async fn open_resumed_file_job(
         &self,
         run_starts: &[NewFileRunStart],
         history: Vec<NewFileRunHistory>,
         seeds: Vec<PreparedResumeSeed>,
         files: &[PhaseFile],
-        terminal_progress: Vec<NewFileProgress>,
+        resumed: Option<ResumedJob>,
         max_in_flight_files: u32,
     ) -> Result<
         (
@@ -388,11 +398,7 @@ impl ControlPlane {
         VoomError,
     > {
         let now = self.clock().now();
-        let mut tx = begin_write_first(
-            &self.pool,
-            "coordinator: open_sliding_file_job_with_terminal_progress",
-        )
-        .await?;
+        let mut tx = begin_write_first(&self.pool, "coordinator: open_resumed_file_job").await?;
         let job = self
             .open_job_in_tx(
                 &mut tx,
@@ -403,6 +409,12 @@ impl ControlPlane {
                 },
             )
             .await?;
+        let mut terminal_progress = Vec::new();
+        if let Some(resumed) = resumed {
+            self.end_resumed_job_in_tx(&mut tx, resumed.prior_job_id, job.id, now)
+                .await?;
+            terminal_progress = resumed.terminal_progress;
+        }
         self.workflow_summaries()
             .insert_file_run_starts_in_tx(&mut tx, job.id, run_starts)
             .await?;
@@ -449,6 +461,38 @@ impl ControlPlane {
         }
         commit_tx(tx).await?;
         Ok((job, rows))
+    }
+
+    /// An interrupted job stays open. Its steps would then still be given to nodes, and its files
+    /// would count as being worked on.
+    async fn end_resumed_job_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        prior: JobId,
+        next: JobId,
+        now: OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        let job = self.jobs().get_in_tx(tx, prior).await?;
+        if job.is_some_and(|job| job.state == JobState::Open) {
+            let reason = format!("continued by job {next}");
+            self.cancel_job_in_tx(tx, prior, reason, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the phases of the file, which the `seeds` carry on, made a converted file whose
+    /// original is still there.
+    async fn has_original_to_replace(
+        &self,
+        file: &PhaseFile,
+        seeds: &[PreparedResumeSeed],
+    ) -> Result<bool, VoomError> {
+        let made = seeds
+            .iter()
+            .filter(|seed| seed.branch_id == file.branch_id)
+            .filter_map(|seed| seed.produced.file_version_id)
+            .collect::<Vec<_>>();
+        self.can_replace_original(file.asset_id, &made).await
     }
 
     pub(super) async fn finish_phase_barrier_job(

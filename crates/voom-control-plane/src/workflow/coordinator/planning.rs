@@ -308,6 +308,7 @@ pub(super) fn initial_phase_files(
                 admission_tier: FileAdmissionTier::Pending,
                 resume_ordinal: 0,
                 phase_history: std::collections::BTreeMap::new(),
+                finished_before: false,
             })
         })
         .collect()

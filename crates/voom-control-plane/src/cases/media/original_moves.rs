@@ -197,6 +197,19 @@ impl ControlPlane {
         Ok(files)
     }
 
+    /// Whether [`Self::replace_original_in_run`] would replace an original.
+    pub(crate) async fn can_replace_original(
+        &self,
+        asset: FileAssetId,
+        made: &[FileVersionId],
+    ) -> Result<bool, VoomError> {
+        let mut tx = begin_read_only(&self.pool, "file to replace").await?;
+        let file = self
+            .file_to_replace_in_tx(&mut tx, asset, Some(made))
+            .await?;
+        Ok(file.is_some())
+    }
+
     /// Replace the original of a file that a run has finished by the converted file that it `made`.
     /// `None` when the newest converted file is not from this run, or the original was replaced
     /// before.

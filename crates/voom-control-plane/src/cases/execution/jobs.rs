@@ -113,17 +113,28 @@ impl ControlPlane {
     ) -> Result<Job, VoomError> {
         require_audit_field("reason", &reason)?;
         let mut tx = begin_write_first(&self.pool, "jobs: cancel_job").await?;
-        let job = self.jobs().cancel_in_tx(&mut tx, id, now).await?;
+        let job = self.cancel_job_in_tx(&mut tx, id, reason, now).await?;
+        commit_tx(tx).await?;
+        Ok(job)
+    }
+
+    pub(crate) async fn cancel_job_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: JobId,
+        reason: String,
+        now: OffsetDateTime,
+    ) -> Result<Job, VoomError> {
+        let job = self.jobs().cancel_in_tx(tx, id, now).await?;
         append_event(
             &self.events(),
-            &mut tx,
+            tx,
             SubjectType::Job,
             Some(id.0),
             now,
             Event::JobCancelled(JobCancelledPayload { job_id: id, reason }),
         )
         .await?;
-        commit_tx(tx).await?;
         Ok(job)
     }
 }

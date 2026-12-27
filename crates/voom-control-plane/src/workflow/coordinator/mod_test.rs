@@ -31,7 +31,7 @@ use crate::workflow::coordinator::PreparedResumeRunInputs;
 use crate::workflow::coordinator::admission::FileAdmissionGate;
 use crate::workflow::coordinator::phase_loop::PhaseLoop;
 use crate::workflow::coordinator::planning::zero_phase_summary;
-use crate::workflow::coordinator::resume::ResumePreparation;
+use crate::workflow::coordinator::resume::{ResumePreparation, ResumedJob};
 use crate::workflow::coordinator::run_starts_for_files;
 
 pub(super) const T0: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
@@ -119,7 +119,9 @@ where
         base_draft,
         preparation:
             ResumePreparation {
+                prior_job_id,
                 files,
+                finished: _,
                 run_starts,
                 history,
                 seeds,
@@ -130,12 +132,15 @@ where
     } = inputs;
     let limit = options.file_window_limit()?;
     let (job, seed_file_phases) = cp
-        .open_sliding_file_job_with_terminal_progress(
+        .open_resumed_file_job(
             &run_starts,
             history,
             seeds,
             &files,
-            terminal_progress,
+            Some(ResumedJob {
+                prior_job_id,
+                terminal_progress,
+            }),
             limit,
         )
         .await?;
@@ -638,6 +643,7 @@ pub(super) async fn phase_file(
         admission_tier: FileAdmissionTier::Pending,
         resume_ordinal: 0,
         phase_history: BTreeMap::new(),
+        finished_before: false,
     }
 }
 
@@ -794,6 +800,7 @@ pub(super) fn synthetic_phase_file(version: u64) -> PhaseFile {
         admission_tier: FileAdmissionTier::Pending,
         resume_ordinal: 0,
         phase_history: BTreeMap::new(),
+        finished_before: false,
     }
 }
 

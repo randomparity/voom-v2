@@ -69,6 +69,8 @@ struct PhaseFile {
     /// Committed/skipped outcomes by phase ordinal. Fresh runs build this map
     /// as phases finish; resumed runs restore the inherited durable projection.
     pub(super) phase_history: BTreeMap<u32, FilePhaseOutcome>,
+    /// An earlier run finished the file. Only its original is still to be replaced.
+    pub(super) finished_before: bool,
 }
 
 fn run_starts_for_files(files: &[PhaseFile]) -> Vec<NewFileRunStart> {
