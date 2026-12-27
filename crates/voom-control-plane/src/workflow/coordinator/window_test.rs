@@ -280,12 +280,28 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
     assert_eq!(job_state(cp, prior).await, "open");
 
     // The prior job ends only together with the start of the new one.
-    let fail = "CREATE TRIGGER fail BEFORE INSERT ON workflow_file_run_starts \
-                BEGIN SELECT RAISE(ABORT, 'no space'); END";
-    run(cp, fail).await;
-    run_.execute(interrupted.clone()).await.unwrap_err();
-    run(cp, "DROP TRIGGER fail").await;
-    assert_eq!(job_state(cp, prior).await, "open");
+    let jobs = jobs_ever(cp).await;
+    // A connection that still has the old schema refuses a second trigger with the same name.
+    for (name, table) in [
+        ("fail_start", "workflow_file_run_starts"),
+        ("fail_cancel", "events WHEN NEW.kind = 'job.cancelled'"),
+    ] {
+        let fail = format!(
+            "CREATE TRIGGER {name} BEFORE INSERT ON {table} \
+             BEGIN SELECT RAISE(ABORT, 'no space'); END"
+        );
+        sqlx::raw_sql(&fail)
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        run_.execute(interrupted.clone()).await.unwrap_err();
+        sqlx::raw_sql(&format!("DROP TRIGGER {name}"))
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        assert_eq!(job_state(cp, prior).await, "open");
+        assert_eq!(jobs_ever(cp).await, jobs);
+    }
 
     let unasked = run_.execute(interrupted).await.unwrap();
     assert_eq!(unasked.replacements, []);
@@ -344,6 +360,55 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
     assert!(was_finished_at_start(cp, JobId(first.summary.job_id)).await);
     assert_eq!(second.replacements, []);
     assert!(was_finished_at_start(cp, JobId(second.summary.job_id)).await);
+}
+
+async fn jobs_ever(cp: &crate::ControlPlane) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(cp.pool_for_test())
+        .await
+        .unwrap()
+}
+
+/// Issue #1339: such a run ended with an internal conflict and without the list of replacements.
+#[tokio::test]
+async fn a_resume_that_is_cancelled_while_it_replaces_originals_says_so() {
+    let run_ = Run::new().await;
+    let cp = &run_.library.cp;
+    let options = run_.resuming().await;
+    let prior = options.prior_job_id.unwrap();
+    let finished = format!(
+        "UPDATE workflow_file_progress SET state = 'terminal', terminal_at = admitted_at \
+         WHERE job_id = {prior}"
+    );
+    sqlx::raw_sql(&finished)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    // No agent answers, so the replacement waits until the job is cancelled.
+    let cancel = async {
+        loop {
+            let open: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM jobs WHERE state = 'open' AND id > ?")
+                    .bind(i64::try_from(prior.0).unwrap())
+                    .fetch_optional(cp.pool_for_test())
+                    .await
+                    .unwrap();
+            if let Some(job) = open {
+                let job = JobId(u64::try_from(job).unwrap());
+                return cp.cancel_job(job, "enough".to_owned(), T0).await.unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (ended, _) = tokio::join!(run_.execute(options), cancel);
+    let error = ended.unwrap_err();
+    assert_eq!(error.source.code(), "USER_CANCELLATION");
+    let partial = error.partial.unwrap();
+    assert_eq!(partial.file_phases.len(), 1);
+    let [moved] = &partial.replacements[..] else {
+        unreachable!("{:?}", partial.replacements);
+    };
+    assert_eq!(moved.replacement, None);
 }
 
 async fn was_finished_at_start(cp: &crate::ControlPlane, job: JobId) -> bool {
