@@ -375,3 +375,28 @@ async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
         assert_eq!(retired, expected, "{sql}");
     }
 }
+
+/// Issue #1372: with the files of the job first, one check took seconds in a large job.
+#[tokio::test]
+async fn the_check_of_a_result_begins_with_the_rows_that_made_it() {
+    let tmp = voom_test_support::TempDatabase::new().unwrap();
+    let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
+        .await
+        .unwrap();
+    let plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(&format!("EXPLAIN QUERY PLAN {IS_RESULT_OF_JOB_SQL}"))
+            .bind(1_i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let steps: Vec<_> = plan.into_iter().map(|(_, _, _, step)| step).collect();
+    let scans: Vec<_> = steps
+        .iter()
+        .filter(|step| step.starts_with("SCAN ") && *step != "SCAN CONSTANT ROW")
+        .collect();
+    assert_eq!(
+        scans,
+        ["SCAN workflow_file_phase_summaries", "SCAN made"],
+        "{steps:#?}"
+    );
+}

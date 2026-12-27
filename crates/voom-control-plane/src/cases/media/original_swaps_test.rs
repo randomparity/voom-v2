@@ -534,6 +534,15 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
             "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 3",
             "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 2",
         ),
+        (
+            "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
+                 ticket_ids, produced_file_version_id, produced_file_location_id, \
+                 reprobe_snapshot_id, outcome, created_at) \
+             SELECT 91, 90, phase_ordinal + 1, branch_id, ticket_ids, 3, \
+                 produced_file_location_id, reprobe_snapshot_id, outcome, created_at \
+             FROM workflow_file_phase_summaries WHERE id = 90",
+            "DELETE FROM workflow_file_phase_summaries WHERE id = 91",
+        ),
     ] {
         run(&library.cp, sql).await;
         assert_refused(
