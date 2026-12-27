@@ -214,3 +214,21 @@ This also stops a prior run that still executes, at its next look at the job, bu
 that run can still commit a result while the new one starts, and a node finishes a step that it
 already has (ADR 0046). The single-writer rule stays. Only the job that is resumed ends. If its
 resume was interrupted as well, the newest job is the one to resume.
+
+## Later decision: a lost result is named by each resume (2026-12-27, #1340)
+
+A resume leaves a file out when a scan found its result gone. It carried the file on as finished, so
+the next resume succeeded without a word about it, although the file was never converted.
+
+- The resume puts `next_phase_ordinal` of such a file back to 0 in its terminal progress row, while
+  its phase rows go further. No other row looks like this, so no new column is needed.
+- Every later resume leaves a file with this mark out again and ends with the error that names it,
+  also if the result is there again: its phases are recorded as done, so nothing would deliver it.
+- Only a new run works on the file again.
+- A file that was finished before its result was removed stays finished and is not named.
+- The error names every file that was left out, not only the first one. The progress counts of the
+  job show a file with the mark as failed.
+- If the new version of a half-done file (#1313) is gone, the file is back at the start of that phase,
+  so the resume begins the phase again. This holds for each `Blocked` row that lists steps, also if
+  none of them failed. The planner blocks a file only before it has steps.
+- A job that was resumed before this change has no mark. Its lost files need a new run.

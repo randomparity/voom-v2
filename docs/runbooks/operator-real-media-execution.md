@@ -512,7 +512,8 @@ that is still in staging. An edited file needs usable probe evidence for this, a
 A converted file that is still in the library becomes a new file of its own, and the new result gets
 another name if that one is taken. This waits for a later scan while a job still works on the file.
 An interrupted job that is still `open` counts too, until you resume it or end it with
-`voom job cancel`. So does a delivery that needs recovery, until it is recovered.
+`voom job cancel`. So does a delivery that needs recovery, until it is recovered, and a check of the
+converted file that you asked for and that no node has run yet.
 
 A scan that cannot read a folder or a file leaves what it knows in there as it is, and scans the
 rest. The log of the node agent names what it could not list after `the scan could not read these
@@ -1007,9 +1008,11 @@ wrote are removed separately; see "Worker output in staging" below.
   A file is left out if one step of a phase made a new version of it, and another step of
   that phase failed or had not ended. The resume goes on with the other files and ends with
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
-  delivered. To avoid this, give each step that changes the file its own phase.
+  delivered. To avoid this, give each step that changes the file its own phase. If a scan finds that
+  version gone, the next resume does the phase again.
   A file is also left out if a scan went back to an earlier version because its converted file is
-  gone or has changed. Start a new run to convert it again.
+  gone or has changed. Each later resume leaves it out too, also if the converted file is back, and
+  ends with the same error. Start a new run to convert it again.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
   reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
   already runs is not stopped and can still finish, beside the same step of the new job. So stop the
@@ -1090,8 +1093,9 @@ read-only while the run is in flight — reads never block the running writer.
 
   `total` is every input file. A file that finished the whole policy counts as
   `completed` or, when its last phase had nothing to do, `skipped`. A file whose
-  latest phase was blocked counts as `failed`. `remaining` is every other file: not
-  started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  latest phase was blocked, or that a resume left out because its converted file is gone, counts as
+  `failed`. `remaining` is every other file: not started, stopped partway, or not yet delivered. It is
+  `0` for a successful run.
   When a failure stops the whole run (the default), the file that failed also
   counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.

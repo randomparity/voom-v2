@@ -376,14 +376,21 @@ async fn a_failed_step_is_tried_again_after_the_finished_phases() {
     }
     let prior = open_workflow_job(&cp).await;
     record_run_starts(&cp, prior, starts).await;
-    for (branch, version, state) in [
-        ("failed", versions[0], TicketState::Failed),
-        ("refused", versions[1], TicketState::Succeeded),
-    ] {
+    for branch in ["failed", "refused"] {
         record_file_phase(&cp, prior, 0, branch, FilePhaseOutcome::Skipped, None).await;
         record_file_phase(&cp, prior, 1, branch, FilePhaseOutcome::Blocked, None).await;
-        end_with_ticket(&cp, prior, (1, branch), version, state).await;
     }
+    end_with_ticket(&cp, prior, (1, "failed"), versions[0], TicketState::Failed).await;
+    // The policy refused the other one before any step was planned.
+    let progress = cp.workflow_progress();
+    progress
+        .begin_file_terminalization(prior, "refused")
+        .await
+        .unwrap();
+    progress
+        .mark_file_terminal(prior, "refused", T0)
+        .await
+        .unwrap();
     let files = vec![
         phase_file(&cp, versions[0], "failed").await,
         phase_file(&cp, versions[1], "refused").await,
@@ -586,10 +593,10 @@ async fn a_half_done_file_is_left_out_of_each_resume_alone() {
             .unwrap_err();
 
         let reason = error.source.to_string();
-        assert!(
-            reason.contains("file recorded cannot be resumed: phase 0 made its version"),
-            "{reason}"
-        );
+        for branch in ["recorded", "stopped"] {
+            let named = format!("file {branch} cannot be resumed: phase 0 made its version");
+            assert!(reason.contains(&named), "{reason}");
+        }
         let partial = error.partial.unwrap();
         let outcomes: BTreeMap<_, _> = partial
             .file_phases
@@ -620,6 +627,26 @@ async fn a_half_done_file_is_left_out_of_each_resume_alone() {
         }
         prior = partial.job_id;
     }
+
+    // #1340: without the new versions the files are back at the start of the phase, also if a node
+    // finished the running step in the meantime.
+    sqlx::query("UPDATE tickets SET state = 'succeeded' WHERE state = 'leased'")
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE file_versions SET retired_at = created_at WHERE id > ?")
+        .bind(i64::try_from(versions[2].0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let files = half_done_phase_files(&cp, &versions).await;
+    let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
+    let going_on: Vec<_> = preparation
+        .files
+        .iter()
+        .map(|file| (file.branch_id.as_str(), file.resume_ordinal))
+        .collect();
+    assert_eq!(going_on, [("recorded", 0), ("stopped", 0)]);
 }
 
 async fn retire_version(cp: &crate::ControlPlane, version: FileVersionId) {
@@ -669,7 +696,15 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
         .await
         .unwrap();
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
+        if attempt == 2 {
+            // The result is there again. Its phases would never deliver it.
+            sqlx::query("UPDATE file_versions SET retired_at = NULL WHERE id = 5")
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            versions[1] = FileVersionId(5);
+        }
         let mut files = Vec::new();
         for (version, branch) in versions.iter().zip(branches) {
             files.push(phase_file(&cp, *version, branch).await);
@@ -681,9 +716,10 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
             .iter()
             .map(|file| &file.branch_id)
             .collect();
-        assert_eq!(going_on, ["next"][attempt..].iter().collect::<Vec<_>>());
+        let expected: &[&str] = if attempt == 0 { &["next"] } else { &[] };
+        assert_eq!(going_on, expected);
 
-        let result = cp
+        let error = cp
             .run_prepared_resume_phase_barrier(
                 PreparedResumeRunInputs {
                     policy: policy_with_on_error(None),
@@ -694,19 +730,21 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
                 ComplianceExecutionOptions::default(),
                 crate::workflow::WorkerRuntimeRegistry::new(),
             )
-            .await;
+            .await
+            .unwrap_err();
 
-        // It had been through all phases, so the first resume records it as finished.
-        prior = if attempt == 0 {
-            let error = result.unwrap_err();
-            let reason = error.source.to_string();
-            let expected = "file unfinished cannot be resumed: its converted file, version 5, is \
-                            gone or has changed; a new run works on version 2 again";
-            assert!(reason.contains(expected), "{reason}");
-            error.partial.unwrap().job_id
-        } else {
-            result.unwrap().job_id
-        };
+        let reason = error.source.to_string();
+        let expected = [
+            "its converted file, version 5, is gone or has changed; a new run works on version 2 \
+             again",
+            "an earlier resume found its converted file, version 5, gone or changed; a new run \
+             works on version 2 again",
+            "an earlier resume found its converted file, version 5, gone or changed; a new run \
+             works on version 5 again",
+        ][attempt];
+        let expected = format!("file unfinished cannot be resumed: {expected}");
+        assert!(reason.contains(&expected), "{reason}");
+        prior = error.partial.unwrap().job_id;
         for branch in branches {
             let progress = cp.workflow_progress().file_progress(prior, branch).await;
             let state = progress.unwrap().unwrap().state;
@@ -715,8 +753,8 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
     }
 }
 
-/// #1323: the phase that would have come next is recorded as blocked, so each later resume names the
-/// file again.
+/// #1323, #1340: the phase that would have come next is recorded as blocked. The cursor goes back to
+/// the first phase, so that each later resume names the file again.
 #[tokio::test]
 async fn a_lost_result_blocks_the_phase_after_it() {
     let (cp, _tmp) = cp().await;
@@ -768,6 +806,8 @@ async fn a_lost_result_blocks_the_phase_after_it() {
             .map(|seed| (seed.phase_ordinal, seed.outcome))
             .collect();
         assert_eq!(seeds, [(0, committed), (1, blocked)], "{run}");
+        let cursor = prepared.terminal_progress[0].next_phase_ordinal;
+        assert_eq!(cursor, if run == "blocked" { 3 } else { 0 }, "{run}");
     }
 }
 
@@ -913,6 +953,23 @@ async fn resume_validates_window_cursor_and_terminalization_state() {
         )
         .await
         .unwrap_err(),
+    );
+
+    // Only a file that a resume left out can be back at the first phase after a recorded one.
+    let (cp, _tmp) = crate::cases::cp().await;
+    let version = seed_version(&cp, "/lib/cursor/back.mkv", "back", reprobe_payload("h264")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "back", version, 0).await;
+    record_file_phase(&cp, prior, 0, "back", FilePhaseOutcome::Skipped, None).await;
+    sqlx::query("UPDATE workflow_file_progress SET next_phase_ordinal = 0 WHERE job_id = ?")
+        .bind(i64::try_from(prior.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_resume_incomplete(
+        &cp.prepare_resume(prior, vec![phase_file(&cp, version, "back").await], 2)
+            .await
+            .unwrap_err(),
     );
 }
 
