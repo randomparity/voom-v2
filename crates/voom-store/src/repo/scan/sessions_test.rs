@@ -3073,7 +3073,7 @@ async fn batch_observations_read_only_the_checked_batch() {
 
 mod inventory {
     use super::*;
-    use voom_core::{ScanObservationEvidence, ScanScope};
+    use voom_core::{InventoryGroup, InventoryMember, ScanObservationEvidence, ScanScope};
 
     const INC: &str = "abababababababababababababababab";
 
@@ -3651,5 +3651,315 @@ mod inventory {
         changed.modified_at += time::Duration::nanoseconds(1);
         w.legacy(changed, false).await;
         assert_eq!(w.proof().await, (None, Some(w.location)));
+    }
+
+    impl Walks {
+        async fn grouped(&mut self, files: Vec<ScanObservation>) -> ScanSessionId {
+            let id = self.start(ScanScope::Inventory).await;
+            // Only the future capture path binds a lease. Exercise the storage boundary directly.
+            sqlx::raw_sql(
+               "INSERT INTO workers(id,name,kind,status,node_id,registered_at,last_seen_at)
+               VALUES(5,'test-worker','remote','active',9000001,'1970-01-01T00:00:00Z','1970-01-01T00:00:00Z');
+               INSERT INTO tickets(id,kind,state,priority,payload,attempt,max_attempts,next_eligible_at,created_at,state_changed_at)
+               VALUES(7,'scan_library','leased',0,'{}',1,3,'1970-01-01T00:00:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z');
+               INSERT INTO leases(id,ticket_id,worker_id,state,acquired_at,expires_at,last_heartbeat_at,ttl_seconds)
+               VALUES(11,7,5,'held','1970-01-01T00:00:00Z','1970-01-01T00:01:00Z','1970-01-01T00:00:00Z',60);",
+            )
+            .execute(self.tx.raw_conn())
+            .await
+            .unwrap();
+            sqlx::query("UPDATE scan_sessions SET scoped_lease_id=11 WHERE id=?")
+                .bind(i64::try_from(id.0).unwrap())
+                .execute(self.tx.raw_conn())
+                .await
+                .unwrap();
+            self.record(id, files, false).await.unwrap();
+            id
+        }
+
+        async fn stage(
+            &mut self,
+            id: ScanSessionId,
+            groups: &[InventoryGroup],
+        ) -> Result<(), VoomError> {
+            self.repo
+                .stage_inventory_groups_in_tx(&mut self.tx, id, groups)
+                .await
+        }
+    }
+    fn member(path: &str, kind: Option<&str>) -> InventoryMember {
+        let o = observation(path);
+        InventoryMember {
+            provider_relative_locator: o.provider_relative_locator,
+            provider_object_identity: o.provider_object_identity,
+            size_bytes: o.size_bytes,
+            modified_at: crate::repo::common::iso8601(T0).unwrap(),
+            kind: kind.map(str::to_owned),
+        }
+    }
+
+    fn subtitled(path: &str) -> InventoryGroup {
+        InventoryGroup {
+            primary: member(path, None),
+            sidecars: vec![member("B/film.en.srt", Some("external_subtitle"))],
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_requires_bound_running_inventory() {
+        let mut w = Walks::new().await;
+        let groups = [subtitled("film.mkv")];
+        for scope in [ScanScope::Full, ScanScope::Inventory] {
+            let id = w.start(scope).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            assert!(matches!(
+                w.stage(id, &groups).await,
+                Err(VoomError::Conflict(_))
+            ));
+            w.finish(id).await;
+        }
+        let id = w.grouped(vec![film(1)]).await;
+        w.repo
+            .terminalize_in_tx(
+                &mut w.tx,
+                id,
+                ScanSessionStatus::Failed,
+                ScanTerminalReason::new("interrupted").unwrap(),
+                T0,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            w.stage(id, &groups).await,
+            Err(VoomError::Conflict(_))
+        ));
+
+        // Even a reference satisfying the foreign key must decode before status classification.
+        sqlx::raw_sql(
+            "UPDATE scan_sessions SET scoped_lease_id=NULL;
+            UPDATE leases SET id=-1 WHERE id=11;
+            UPDATE scan_sessions SET scoped_lease_id=-1 WHERE status='failed'",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert!(matches!(
+            w.stage(id, &groups).await,
+            Err(VoomError::Database { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn staging_matches_the_recorded_primary() {
+        let mut w = Walks::new().await;
+        let id = w.grouped(vec![film(1)]).await;
+        let good = subtitled("film.mkv");
+        for fault in 0..5 {
+            let mut bad = good.clone();
+            match fault {
+                0 => bad.primary = member("other.mkv", None),
+                1 => bad.primary.size_bytes += 1,
+                2 => bad.primary.provider_object_identity.push('x'),
+                3 => {
+                    bad.primary.modified_at =
+                        crate::repo::common::iso8601(T0 + time::Duration::nanoseconds(1)).unwrap();
+                }
+                _ => bad.sidecars.clear(),
+            }
+            assert!(
+                matches!(w.stage(id, &[bad]).await, Err(VoomError::Conflict(_))),
+                "fault {fault}"
+            );
+        }
+        for fault in 0..8 {
+            let mut bad = good.clone();
+            match fault {
+                0 => bad.primary.kind = Some("poster".to_owned()),
+                1 => bad.sidecars[0].kind = Some("invalid".to_owned()),
+                2 => bad.sidecars[0].modified_at = "bad".to_owned(),
+                3 => bad.sidecars[0].provider_object_identity.clear(),
+                4 => bad.sidecars[0].size_bytes = u64::MAX,
+                5 => bad.sidecars[0] = member("film.mkv", Some("nfo")),
+                6 => bad.sidecars.push(member("A/film.nfo", Some("nfo"))),
+                _ => bad.sidecars[0] = member(".voom-held/film.nfo", Some("nfo")),
+            }
+            assert!(
+                matches!(w.stage(id, &[bad]).await, Err(VoomError::Config(_))),
+                "fault {fault}"
+            );
+        }
+        w.stage(id, &[good]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn staging_keeps_typed_sidecars_but_confers_no_membership() {
+        let mut w = Walks::new().await;
+        let id = w.grouped(vec![film(1)]).await;
+        let proof = w.proof().await;
+        let mut group = subtitled("film.mkv");
+        group.primary.modified_at =
+            crate::repo::common::iso8601(T0.to_offset(time::UtcOffset::from_hms(1, 0, 0).unwrap()))
+                .unwrap();
+        group.sidecars = [
+            "external_audio",
+            "external_subtitle",
+            "nfo",
+            "poster",
+            "trailer",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, role)| member(&format!("other/{i}"), Some(role)))
+        .collect();
+        w.stage(id, std::slice::from_ref(&group)).await.unwrap();
+        w.repo
+            .terminalize_in_tx(
+                &mut w.tx,
+                id,
+                ScanSessionStatus::Failed,
+                ScanTerminalReason::new("interrupted").unwrap(),
+                T0,
+            )
+            .await
+            .unwrap();
+        let (json, current): (String, Option<i64>) = sqlx::query_as(
+            "SELECT g.sidecars_json, i.membership_session_id FROM inventory_groups g
+             JOIN inventory_entries i ON i.last_session_id=g.session_id
+             AND i.provider_relative_locator=g.primary_locator",
+        )
+        .fetch_one(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<InventoryMember>>(&json).unwrap(),
+            group.sidecars
+        );
+        assert_eq!(current, None);
+        assert_eq!(w.proof().await, proof);
+    }
+
+    #[tokio::test]
+    async fn staging_bounds() {
+        let mut w = Walks::new().await;
+        let paths: Vec<_> = (0..257).map(|i| format!("{i}.mkv")).collect();
+        let id = w
+            .grouped(paths.iter().map(|path| observation(path)).collect())
+            .await;
+        let mut groups: Vec<_> = paths
+            .iter()
+            .map(|path| InventoryGroup {
+                primary: member(path, None),
+                sidecars: vec![member(&format!("{path}.nfo"), Some("nfo"))],
+            })
+            .collect();
+        assert!(matches!(
+            w.stage(id, &[]).await,
+            Err(VoomError::Conflict(_))
+        ));
+        assert!(matches!(
+            w.stage(id, &groups).await,
+            Err(VoomError::Conflict(_))
+        ));
+        groups[0].sidecars = (0..65)
+            .map(|i| member(&format!("{i:02}.nfo"), Some("nfo")))
+            .collect();
+        assert!(matches!(
+            w.stage(id, &groups[..1]).await,
+            Err(VoomError::Config(_))
+        ));
+        groups[0].sidecars.pop();
+        w.stage(id, &groups[..256]).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM inventory_groups")
+                .fetch_one(w.tx.raw_conn())
+                .await
+                .unwrap(),
+            256
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_rejects_corrupt_rows_before_conflict() {
+        for damage in [
+            "UPDATE scan_observations SET ordinal=1",
+            "UPDATE scan_observations SET modified_at='bad'",
+            "UPDATE scan_observation_batches SET published_at_acceptance=0",
+            "UPDATE inventory_groups SET sidecars_json='[]'",
+            "UPDATE inventory_groups SET sidecars_json='[{}]'",
+            r#"UPDATE inventory_groups SET sidecars_json='[["x.nfo","identity-x.nfo",1,"1970-01-01T00:00:00Z","nfo"]]'"#,
+        ] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let id = w.grouped(vec![film(1)]).await;
+            let mut group = subtitled("film.mkv");
+            w.stage(id, std::slice::from_ref(&group)).await.unwrap();
+            w.tx.commit().await.unwrap();
+            assert_eq!(
+                sqlx::query(damage)
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            group.primary.size_bytes += 1;
+            let result = w.stage(id, &[group]).await;
+            assert!(
+                matches!(result, Err(VoomError::Database { .. })),
+                "{damage}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_page_rollback_survives_outer_commit() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w
+            .grouped(vec![film(1), observation("x.mkv"), observation("y.mkv")])
+            .await;
+        let first = subtitled("film.mkv");
+        w.stage(id, std::slice::from_ref(&first)).await.unwrap();
+        let mut next = subtitled("x.mkv");
+        next.sidecars[0] = member("x.nfo", Some("nfo"));
+        let mut mismatch = first.clone();
+        mismatch.primary = member("y.mkv", None);
+        mismatch.primary.size_bytes += 1;
+        for bad in [first, next.clone(), mismatch] {
+            assert!(matches!(
+                w.stage(id, &[next.clone(), bad]).await,
+                Err(VoomError::Conflict(_))
+            ));
+        }
+        w.tx.commit().await.unwrap();
+        let paths: Vec<String> = sqlx::query_scalar("SELECT primary_locator FROM inventory_groups")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(paths, ["film.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn staging_obeys_caller_rollback() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.grouped(vec![film(1)]).await;
+        w.tx.commit().await.unwrap();
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        w.stage(id, &[subtitled("film.mkv")]).await.unwrap();
+        w.tx.rollback().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM inventory_groups")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }
