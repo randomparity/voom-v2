@@ -13,8 +13,8 @@ pub use payload::{
     RemuxTrackActionKind,
 };
 pub use selection::{
-    RemuxFilterOperation, RemuxPlanningBlock, SnapshotFact, SnapshotStreamFact, evaluate_filter,
-    is_cover_art, resolve_track_keep_ids, stream_facts, title_says_commentary,
+    DATA_STREAM, RemuxFilterOperation, RemuxPlanningBlock, SnapshotFact, SnapshotStreamFact,
+    evaluate_filter, is_cover_art, resolve_track_keep_ids, stream_facts, title_says_commentary,
 };
 
 use crate::{NodeStatus, PlanOperationKind, PlanningDiagnostic, PlanningDiagnosticCode};

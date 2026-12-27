@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde_json::Value;
 use voom_core::VoomError;
 use voom_plan::planner::remux::{
-    RemuxOperationPayload, RemuxPlanningBlock, SnapshotFact, SnapshotStreamFact,
+    DATA_STREAM, RemuxOperationPayload, RemuxPlanningBlock, SnapshotFact, SnapshotStreamFact,
     resolve_track_keep_ids, stream_facts,
 };
 use voom_policy::{DefaultStrategy, TrackTarget};
@@ -31,6 +31,7 @@ pub fn selection_from_payload_and_snapshot(
     }
     let snapshot_input = crate::media_snapshot::planning_input(1, snapshot);
     let mut facts = stream_facts(&snapshot_input).map_err(remux_block_error)?;
+    skip_data_streams_in_indexes(&mut facts, &snapshot_input.stream_summary);
     facts.sort_by_key(|stream| stream.provider_stream_index);
     if !facts.iter().any(|stream| stream.kind == TrackTarget::Video) {
         return Err(VoomError::Config(
@@ -91,6 +92,24 @@ pub fn selection_from_payload_and_snapshot(
     };
     reject_attachment_placements(&selection, &facts)?;
     Ok(selection)
+}
+
+/// The worker finds a track by its position in the list of mkvmerge, which leaves data streams out.
+/// So the index of each stream behind a data stream gets smaller.
+fn skip_data_streams_in_indexes(facts: &mut [SnapshotStreamFact], stream_summary: &Value) {
+    let data_indexes: Vec<u64> = stream_summary["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|stream| stream["kind"] == DATA_STREAM)
+        .filter_map(|stream| stream["index"].as_u64())
+        .collect();
+    for fact in facts {
+        let own = u64::from(fact.provider_stream_index);
+        for _ in data_indexes.iter().filter(|index| **index < own) {
+            fact.provider_stream_index -= 1;
+        }
+    }
 }
 
 /// ADR 0125: the worker refuses attachments in flag and head lists, so a selection

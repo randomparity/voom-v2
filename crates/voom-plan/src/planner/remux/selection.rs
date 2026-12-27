@@ -61,6 +61,10 @@ pub enum RemuxPlanningBlock {
     },
 }
 
+/// The kind that a snapshot records for streams that a remux leaves out.
+pub const DATA_STREAM: &str = "data";
+
+/// The streams that a remux can keep.
 pub fn stream_facts(
     snapshot: &MediaSnapshotInput,
 ) -> Result<Vec<SnapshotStreamFact>, RemuxPlanningBlock> {
@@ -107,6 +111,8 @@ pub fn stream_facts(
             "audio" => TrackTarget::Audio,
             "subtitle" => TrackTarget::Subtitle,
             "attachment" => TrackTarget::Attachment,
+            // Matroska cannot hold data streams, such as the chapter titles of MP4 (ADR 0111).
+            DATA_STREAM => continue,
             _ => return Err(RemuxPlanningBlock::InsufficientSnapshotFacts),
         };
 

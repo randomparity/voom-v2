@@ -62,3 +62,9 @@ migration reservation 0045 remains consumed and unused.
 
 Matroska cannot hold data streams, such as the one in which MP4 has its chapter titles. The audio steps
 leave them out, and the plan does not list them as retained. The chapters themselves are kept.
+
+## Later decision: a remux leaves data streams out (2026-12-27, #1371)
+
+Remux planning blocked a file with a data stream. It now leaves the stream out, as the audio steps do.
+mkvmerge does not list data streams, and the remux worker finds a track by its position in that list. So
+the control plane counts only the other streams in the indexes that it sends to the worker.

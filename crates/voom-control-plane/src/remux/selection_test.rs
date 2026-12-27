@@ -1104,6 +1104,57 @@ fn cover_art_snapshot(cover: &serde_json::Value) -> MediaSnapshot {
     }
 }
 
+/// Issue #1371: mkvmerge does not list data streams, and the worker counts in its list.
+#[test]
+fn indexes_count_only_the_streams_that_mkvmerge_lists() {
+    let tracks = ["video", "audio", "audio", "subtitle"];
+    for at in [vec![], vec![0], vec![1], vec![2], vec![4], vec![0, 2, 2, 4]] {
+        let mut kinds: Vec<&str> = tracks.to_vec();
+        for position in at.iter().rev() {
+            kinds.insert(*position, "data");
+        }
+        let mut track = 0..;
+        let streams: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let id = if *kind == "data" {
+                    format!("data-{index}")
+                } else {
+                    format!("track-{}", track.next().unwrap())
+                };
+                json!({"id": id, "index": index, "kind": kind, "language": "eng"})
+            })
+            .collect();
+        let mut snapshot = snapshot_with_video_and_untagged_audio();
+        snapshot.payload = json!({"streams": streams});
+        let payload = json!({"type": "remux", "container": "mkv", "source_media_snapshot_id": 1,
+            "track_order": []});
+
+        let selection = selection_from_payload_and_snapshot(&payload, &snapshot).unwrap();
+        let kept: Vec<_> = selection
+            .keep_streams
+            .iter()
+            .map(|stream| {
+                (
+                    stream.snapshot_stream_id.as_str(),
+                    stream.provider_stream_index,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("track-0", 0),
+                ("track-1", 1),
+                ("track-2", 2),
+                ("track-3", 3)
+            ],
+            "{kinds:?}"
+        );
+    }
+}
+
 fn keep_audio_language_payload(values: &[&str]) -> serde_json::Value {
     json!({
         "type": "remux",
