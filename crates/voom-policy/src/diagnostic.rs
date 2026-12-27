@@ -30,6 +30,7 @@ pub enum DiagnosticCode {
     DeferredExecutionOperation,
     UnsupportedTranscodeShape,
     InvalidVideoProfileSetting,
+    VerificationNeedsOwnPhase,
 }
 
 impl DiagnosticCode {
@@ -64,6 +65,7 @@ impl DiagnosticCode {
             Self::DeferredExecutionOperation => "deferred_execution_operation",
             Self::UnsupportedTranscodeShape => "unsupported_transcode_shape",
             Self::InvalidVideoProfileSetting => "invalid_video_profile_setting",
+            Self::VerificationNeedsOwnPhase => "verification_needs_own_phase",
         }
     }
 }

@@ -89,3 +89,20 @@ new staging/commit semantics not present in the published operation.
 
 Rejected. The published operation is fieldless; the plan target and phase dependency determine the
 artifact.
+
+## Later decision: a verification has a phase of its own (2026-12-27, #1374)
+
+- The steps of one phase run side by side. A verification beside a conversion checked the version from
+  the start of the phase, or failed because that version was superseded, and the row of the phase did
+  not name the new version. The file then went on with the old one.
+- A policy with `verify artifact` and another media step in one phase is refused, also if one of them is
+  inside `when` or `rules`. The message names the phase. Tag steps make no new version and may stay.
+- This includes `rules first`, where only one of the two could run. The rule is easier to know this way.
+- A policy version that was stored earlier is refused when it is used, so a job with such a version
+  cannot be resumed. Store the corrected policy and start a new job.
+- A file that such a job had already converted when it stopped is not finished by the new job if nothing is
+  left to do for it: it is not delivered, and its original is not replaced. It is listed as unfinished only
+  if the phase that converted it was recorded, so not if that was the mixed phase itself.
+  Finish such jobs before the update.
+- Rejected: run the verification after the other steps of its phase. judgment: a second phase does the
+  same and shows the order in the policy.

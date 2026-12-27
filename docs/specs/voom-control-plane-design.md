@@ -699,6 +699,10 @@ extract audio [where <track-filter>]
 verify artifact
 ```
 
+`verify artifact` needs a phase of its own. A policy that has it in one phase with
+another media step is refused
+([ADR 0047](../adr/0047-policy-verification-is-a-durable-read-only-phase.md)).
+
 AC-3 (`ac3`) accepts known mono, stereo and 5.1 source layouts for ordinary
 transcodes, at 96/192/576 kbps respectively; unsupported or unknown layouts
 (including ordinary 7.1) fail before output creation. Explicit synthesis may

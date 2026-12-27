@@ -309,6 +309,52 @@ pub struct CompiledPhase {
     pub operations: Vec<CompiledOperation>,
 }
 
+impl CompiledPhase {
+    /// Whether the phase has a verification beside a step that can change media. New policies are
+    /// refused for this, but a version that was stored earlier can have it.
+    #[must_use]
+    pub fn mixes_verification(&self) -> bool {
+        let (verifies, changes_media) = verification_and_change(&self.operations);
+        verifies && changes_media
+    }
+}
+
+fn verification_and_change(operations: &[CompiledOperation]) -> (bool, bool) {
+    operations
+        .iter()
+        .fold((false, false), |(verifies, changes), operation| {
+            let (also_verifies, also_changes) = match operation {
+                CompiledOperation::VerifyArtifact(_) => (true, false),
+                CompiledOperation::SetTag(_)
+                | CompiledOperation::DeleteTag(_)
+                | CompiledOperation::ClearTags(_) => (false, false),
+                CompiledOperation::Conditional(nested) => {
+                    verification_and_change(&nested.operations)
+                }
+                CompiledOperation::Rules(rules) => {
+                    rules
+                        .rules
+                        .iter()
+                        .fold((false, false), |(verifies, changes), rule| {
+                            let nested = verification_and_change(&rule.operations);
+                            (verifies || nested.0, changes || nested.1)
+                        })
+                }
+                _ => (false, true),
+            };
+            (verifies || also_verifies, changes || also_changes)
+        })
+}
+
+/// The message for a phase that mixes a verification with other media steps.
+#[must_use]
+pub fn verification_needs_own_phase(phase: &str) -> String {
+    format!(
+        "phase `{phase}` has `verify artifact` beside another media step; put `verify artifact` \
+         in a later phase of its own, with `depends_on: [{phase}]`"
+    )
+}
+
 // payload-contract: exempt — Deserialize delegates to strict CompiledRunIfWire.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "CompiledRunIfWire", into = "CompiledRunIfWire")]
