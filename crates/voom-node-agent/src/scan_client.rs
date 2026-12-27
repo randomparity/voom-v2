@@ -49,6 +49,9 @@ pub struct ScanCompleteRequest {
     pub incarnation_id: NodeIncarnationId,
     pub last_sequence: Option<u64>,
     pub observation_count: u64,
+    /// Nothing at or below these paths is to count as gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<voom_core::ProviderRelativeLocator>,
 }
 
 /// Wire body of `POST .../fail`.

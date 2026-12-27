@@ -7,13 +7,14 @@
 //! leading-dash filenames pass through untouched and traversal components
 //! can never be smuggled into a locator.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+use std::{fs, io};
 
 use time::OffsetDateTime;
 use voom_core::{ProviderRelativeLocator, format_iso8601};
+use voom_worker_protocol::MAX_PROGRESS_PAYLOAD_BYTES;
 
 use crate::discover::{best_sidecar_candidate, classify_sidecar, matches_media_extension};
 /// Maximum directory depth the walk descends before counting deeper entries
@@ -34,6 +35,9 @@ pub struct WalkOutcome {
     /// Symlinks, non-UTF-8 names, invalid locators, unclassifiable files,
     /// unreadable entries, and depth overflows encountered along the way.
     pub skipped_count: u64,
+    /// Files and folders that are there but could not be read, relative to the root. Nothing at or
+    /// below them counts as gone (ADR 0077).
+    pub unread: Vec<ProviderRelativeLocator>,
 }
 
 /// One primary media file plus the sidecars grouped onto it.
@@ -58,8 +62,8 @@ pub struct WalkFile {
 }
 
 /// Root-level walk failure. Missing, unreadable, symlinked, and non-directory
-/// roots abort the whole scan; everything beneath the root degrades to a
-/// counted skip instead.
+/// roots abort the whole scan. Everything beneath the root degrades to a
+/// counted skip instead, as long as the result can name what was not read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct RootUnavailable {
@@ -73,7 +77,8 @@ pub struct RootUnavailable {
 /// # Errors
 ///
 /// Returns [`RootUnavailable`] when the root cannot be scanned at all: it is
-/// missing, unreadable, a symlink, or not a directory.
+/// missing, unreadable, a symlink, or not a directory, or when more paths below it cannot be read
+/// than one result can name.
 pub fn scan_root(
     root: &Path,
     extension_allowlist: &[String],
@@ -111,8 +116,19 @@ pub fn scan_root(
         pending_sidecars: Vec::new(),
     };
     let root_dir = walker.canonical_root.clone();
-    walker.walk_directory(&root_dir, Path::new(""), 0);
+    walker
+        .walk_directory(&root_dir, Path::new(""), 0)
+        .map_err(|err| root_unavailable(format!("cannot read {}: {err}", root.display())))?;
     walker.finish();
+    let unread = &walker.outcome.unread;
+    if serde_json::to_vec(unread).map_or(usize::MAX, |json| json.len()) > MAX_PROGRESS_PAYLOAD_BYTES
+    {
+        return Err(root_unavailable(format!(
+            "cannot read {} files and folders below {}",
+            unread.len(),
+            root.display()
+        )));
+    }
     Ok(walker.outcome)
 }
 
@@ -139,23 +155,29 @@ impl Walker<'_> {
         self.outcome.skipped_count += 1;
     }
 
-    fn walk_directory(&mut self, dir: &Path, relative_dir: &Path, depth: usize) {
+    /// Counts a path as skipped, and remembers it unless it does not exist any more.
+    fn skip_unread(&mut self, relative: &Path, error: &io::Error) {
+        self.skip();
+        if error.kind() != io::ErrorKind::NotFound
+            && let Some(Ok(locator)) = relative.to_str().map(build_relative_locator)
+        {
+            self.outcome.unread.push(locator);
+        }
+    }
+
+    /// Walks what can be read. The error says that `dir` was not read, or not to its end.
+    fn walk_directory(&mut self, dir: &Path, relative_dir: &Path, depth: usize) -> io::Result<()> {
         if depth >= MAX_WALK_DEPTH {
             self.skip();
-            return;
+            return Ok(());
         }
-        // An unreadable subdirectory degrades to a counted skip; only the
-        // pre-validated root itself can produce a root-level failure.
-        let Ok(read) = fs::read_dir(dir) else {
-            self.skip();
-            return;
-        };
         let mut entries = Vec::new();
-        for entry in read {
+        let mut result = Ok(());
+        for entry in fs::read_dir(dir)? {
             self.progress.fetch_add(1, Ordering::Relaxed);
             match entry {
                 Ok(entry) => entries.push(entry),
-                Err(_) => self.skip(),
+                Err(error) => result = Err(error),
             }
         }
         entries.sort_by_key(std::fs::DirEntry::file_name);
@@ -163,6 +185,7 @@ impl Walker<'_> {
             self.walk_entry(entry, relative_dir, depth);
             self.progress.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     fn walk_entry(&mut self, entry: &fs::DirEntry, relative_dir: &Path, depth: usize) {
@@ -172,9 +195,10 @@ impl Walker<'_> {
             self.skip();
             return;
         };
-        let Ok(file_type) = entry.file_type() else {
-            self.skip();
-            return;
+        let child_relative = relative_dir.join(name);
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => return self.skip_unread(&child_relative, &error),
         };
         if file_type.is_symlink() {
             // Never followed, whether the target lies inside or outside the
@@ -186,8 +210,9 @@ impl Walker<'_> {
             if name.eq_ignore_ascii_case(HOLDING_FOLDER) {
                 return;
             }
-            let child_relative = relative_dir.join(name);
-            self.walk_directory(&entry.path(), &child_relative, depth + 1);
+            if let Err(error) = self.walk_directory(&entry.path(), &child_relative, depth + 1) {
+                self.skip_unread(&child_relative, &error);
+            }
             return;
         }
         if !file_type.is_file() {
@@ -198,19 +223,18 @@ impl Walker<'_> {
         // Defense-in-depth: re-resolve the file and require it to still sit
         // beneath the canonical root, so a concurrent rename or symlink swap
         // cannot redirect the scan outside the tree being scanned.
-        let Ok(canonical_child) = fs::canonicalize(entry.path()) else {
-            self.skip();
-            return;
+        let canonical_child = match fs::canonicalize(entry.path()) {
+            Ok(canonical_child) => canonical_child,
+            Err(error) => return self.skip_unread(&child_relative, &error),
         };
         if joined_escapes_root(&self.canonical_root, &canonical_child) {
             self.skip();
             return;
         }
-        let Ok(metadata) = entry.metadata() else {
-            self.skip();
-            return;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => return self.skip_unread(&child_relative, &error),
         };
-        let child_relative = relative_dir.join(name);
         let Some(relative) = child_relative.to_str() else {
             self.skip();
             return;

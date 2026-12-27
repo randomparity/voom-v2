@@ -211,6 +211,7 @@ fn build_frames(
     let payload = serde_json::to_value(ScanLibraryResult {
         discovered_count,
         skipped_count: outcome.skipped_count,
+        unread: outcome.unread.clone(),
     })
     .map_err(|err| {
         malformed_worker_result("encode_result", &format!("scan result encode: {err}"))

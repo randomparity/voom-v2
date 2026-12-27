@@ -246,6 +246,7 @@ async fn every_remote_write_entry_point_refuses_bogus_tokens_before_the_write_lo
         request_hash: request_hash.clone(),
         last_sequence: None,
         observation_count: 0,
+        unread: Vec::new(),
     }))
     .await;
     // Every commit-intent route shares `begin_intent_case`; one stands for them.

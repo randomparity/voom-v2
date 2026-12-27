@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use tempfile::TempDir;
@@ -493,4 +493,127 @@ fn the_progress_goes_up_with_every_entry() {
 
     // Once when an entry is listed, once when it is done, and once when the sidecar is matched.
     assert_eq!(progress.into_inner(), 9);
+}
+
+/// Takes every right away from `path`. False when this user can read it all the same, as root can.
+fn lock(path: &Path) -> bool {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::read_dir(path).is_err()
+}
+
+fn unlock(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_is_named_and_the_others_are_scanned() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "a.mkv", b"x");
+    write_file(dir.path(), "shows/locked/b.mkv", b"x");
+    write_file(dir.path(), "shows/open/c.mkv", b"x");
+    let locked = dir.path().join("shows/locked");
+    let is_locked = lock(&locked);
+
+    let outcome = scan(dir.path(), &[]);
+    unlock(&locked);
+
+    if is_locked {
+        let outcome = outcome.unwrap();
+        assert_eq!(primary_locators(&outcome), ["a.mkv", "shows/open/c.mkv"]);
+        assert_eq!(outcome.skipped_count, 1);
+        let unread: Vec<_> = outcome
+            .unread
+            .iter()
+            .map(ProviderRelativeLocator::as_str)
+            .collect();
+        assert_eq!(unread, ["shows/locked"]);
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_looked_at_is_named() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "shows/a.mkv", b"x");
+    let shows = dir.path().join("shows");
+    // The names in the folder can be read, and nothing else about them.
+    fs::set_permissions(&shows, fs::Permissions::from_mode(0o400)).unwrap();
+    let is_locked = fs::metadata(shows.join("a.mkv")).is_err();
+
+    let outcome = scan(dir.path(), &[]);
+    unlock(&shows);
+
+    if is_locked {
+        let outcome = outcome.unwrap();
+        assert!(outcome.candidates.is_empty());
+        let unread: Vec<_> = outcome
+            .unread
+            .iter()
+            .map(ProviderRelativeLocator::as_str)
+            .collect();
+        assert_eq!(unread, ["shows/a.mkv"]);
+    }
+}
+
+#[test]
+fn a_path_that_does_not_exist_any_more_is_not_named() {
+    let dir = TempDir::new().unwrap();
+    let mut walker = Walker {
+        canonical_root: dir.path().to_owned(),
+        extension_allowlist: &[],
+        progress: &AtomicU64::new(0),
+        outcome: WalkOutcome::default(),
+        primary_locators: Vec::new(),
+        pending_sidecars: Vec::new(),
+    };
+    for (path, kind) in [
+        ("gone.mkv", io::ErrorKind::NotFound),
+        ("denied.mkv", io::ErrorKind::PermissionDenied),
+        ("lost.mkv", io::ErrorKind::HostUnreachable),
+    ] {
+        walker.skip_unread(Path::new(path), &io::Error::from(kind));
+    }
+    assert_eq!(walker.outcome.skipped_count, 3);
+    let unread = walker
+        .outcome
+        .unread
+        .iter()
+        .map(ProviderRelativeLocator::as_str);
+    assert_eq!(unread.collect::<Vec<_>>(), ["denied.mkv", "lost.mkv"]);
+}
+
+#[test]
+fn a_root_that_cannot_be_read_fails_the_scan() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "a.mkv", b"x");
+    let is_locked = lock(dir.path());
+    let result = scan_root(dir.path(), &[], &AtomicU64::new(0));
+    unlock(dir.path());
+    if is_locked {
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("cannot read "), "{message}");
+    }
+}
+
+#[test]
+fn more_unread_folders_than_a_result_can_name_fail_the_scan() {
+    let dir = TempDir::new().unwrap();
+    let folders: Vec<_> = (0..200)
+        .map(|number| dir.path().join(format!("{number:0>200}")))
+        .collect();
+    let mut is_locked = true;
+    for folder in &folders {
+        fs::create_dir(folder).unwrap();
+        is_locked = lock(folder);
+    }
+    let result = scan_root(dir.path(), &[], &AtomicU64::new(0));
+    for folder in &folders {
+        unlock(folder);
+    }
+    if is_locked {
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("cannot read 200 files and folders below"),
+            "{message}"
+        );
+    }
 }

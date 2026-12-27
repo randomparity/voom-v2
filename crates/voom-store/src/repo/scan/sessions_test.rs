@@ -2004,6 +2004,7 @@ async fn completion_global_backstop_rejects_deeper_batch_link_corruption() {
                 expected_owner_incarnation_id: incarnation_id,
                 last_sequence: Some(2),
                 observation_count: 3,
+                unread: Vec::new(),
                 completed_at: T0 + time::Duration::minutes(1),
             },
         )
@@ -2522,6 +2523,7 @@ async fn completion_compare_and_set_rejects_non_running_session_without_reconcil
                 expected_owner_incarnation_id: incarnation_id,
                 last_sequence: None,
                 observation_count: 0,
+                unread: Vec::new(),
                 completed_at: T0 + time::Duration::minutes(2),
             },
         )
@@ -2669,6 +2671,7 @@ async fn assert_completion_rejects_ledger_corruption(case: CompletionLedgerCorru
                 expected_owner_incarnation_id: incarnation_id,
                 last_sequence,
                 observation_count,
+                unread: Vec::new(),
                 completed_at: T0 + time::Duration::minutes(2),
             },
         )

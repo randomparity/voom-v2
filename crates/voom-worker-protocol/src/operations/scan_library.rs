@@ -50,11 +50,14 @@ pub struct ScanCandidateFile {
     pub kind: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanLibraryResult {
     pub discovered_count: u64,
     pub skipped_count: u64,
+    /// Files and folders that are there but could not be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<voom_core::ProviderRelativeLocator>,
 }
 
 /// A candidate progress payload failed its structural decode or bounds.

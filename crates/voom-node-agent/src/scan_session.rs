@@ -352,7 +352,15 @@ async fn run_pump(
         })?;
     }
     // Publish before claiming the selected plan was consumed.
-    batches.complete_session().await?;
+    let unread = enumeration.result.unread;
+    if !unread.is_empty() {
+        tracing::warn!(
+            scan_session_id = %session,
+            ?unread,
+            "the scan could not read these files and folders; what is known in them stays"
+        );
+    }
+    batches.complete_session(unread).await?;
 
     Ok(LeaseOutcome::Complete(json!({
         "scan_session_id": session.0.to_string(),
@@ -478,10 +486,7 @@ async fn dispatch_scan_library(
     .await?;
     let mut enumeration = Enumeration {
         candidate_frames: Vec::new(),
-        result: ScanLibraryResult {
-            discovered_count: 0,
-            skipped_count: 0,
-        },
+        result: ScanLibraryResult::default(),
     };
     loop {
         let frame = tokio::time::timeout(context.progress_timeout, stream.next_frame()).await;
@@ -1104,7 +1109,10 @@ impl<'a> BatchSubmitter<'a> {
         }
     }
 
-    async fn complete_session(mut self) -> Result<(), PumpFailure> {
+    async fn complete_session(
+        mut self,
+        unread: Vec<voom_core::ProviderRelativeLocator>,
+    ) -> Result<(), PumpFailure> {
         self.flush_if_nonempty().await?;
 
         let complete_request = RetryRequest::new(
@@ -1113,6 +1121,7 @@ impl<'a> BatchSubmitter<'a> {
                 incarnation_id: self.context.incarnation_id,
                 last_sequence: self.last_sequence(),
                 observation_count: self.cumulative,
+                unread,
             },
         )
         .map_err(|error| {

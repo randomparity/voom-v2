@@ -71,7 +71,11 @@ impl PumpFixture {
     }
 
     async fn empty_scan(&self, context: &ScanPumpContext) -> (LeaseOutcome, usize) {
-        let scan = ScriptedScanWorker::new(vec![ScanFrame::Result(0, 0)]);
+        self.scan(context, ScanFrame::Result(0, 0)).await
+    }
+
+    async fn scan(&self, context: &ScanPumpContext, last: ScanFrame) -> (LeaseOutcome, usize) {
+        let scan = ScriptedScanWorker::new(vec![last]);
         let registry = registry_with(
             scan.clone(),
             ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
@@ -447,6 +451,8 @@ enum ScanFrame {
     Candidates(Vec<ScanCandidate>),
     /// Terminal success with `(discovered, skipped)`.
     Result(u64, u64),
+    /// Terminal success with one skipped path, which could not be read.
+    Unread(&'static str),
     Crash,
     /// The stream ends without a terminal frame.
     GoAway,
@@ -497,6 +503,23 @@ impl ClientHandle for ScriptedScanWorker {
             let mut seq = 0_u64;
             while let Some(frame) = frames.pop_front() {
                 match frame {
+                    ScanFrame::Unread(path) => {
+                        write_frame(
+                            &mut writer,
+                            &ProgressFrame::Result {
+                                lease_id: request.lease_id,
+                                seq,
+                                emitted_at: time::OffsetDateTime::UNIX_EPOCH,
+                                payload: json!({
+                                    "discovered_count": 0,
+                                    "skipped_count": 1,
+                                    "unread": [path],
+                                }),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                     ScanFrame::Candidates(candidates) => {
                         let payload =
                             voom_worker_protocol::encode_candidate_progress(&candidates).unwrap();
@@ -1184,6 +1207,36 @@ async fn empty_enumeration_completes_with_null_last_sequence() {
     assert_eq!(summary["observed_count"], 0);
     assert_eq!(session_counters(&fixture).await, (0, 0));
     assert_eq!(session_status(&fixture).await, "succeeded");
+}
+
+#[tokio::test]
+async fn what_the_scan_could_not_read_stays_known() {
+    let fixture = pump_fixture().await;
+    // Known before the scan starts, in the root of the fixture.
+    voom_store::test_support::seed_synthetic_rooted_locations(&fixture.db, 501, 2)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE file_locations SET storage_root_id = ?, \
+         provider_relative_locator = iif(id = 501, 'locked/a.mkv', 'open/b.mkv')",
+    )
+    .bind(i64::try_from(fixture.root_id.0).unwrap())
+    .execute(&fixture.db)
+    .await
+    .unwrap();
+
+    let context = fixture.context();
+    let outcome = fixture.scan(&context, ScanFrame::Unread("locked")).await.0;
+
+    assert!(matches!(outcome, LeaseOutcome::Complete(_)));
+    assert_eq!(session_status(&fixture).await, "succeeded");
+    let known: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_relative_locator FROM file_locations WHERE retired_at IS NULL",
+    )
+    .fetch_all(&fixture.db)
+    .await
+    .unwrap();
+    assert_eq!(known, ["locked/a.mkv"]);
 }
 
 #[tokio::test]

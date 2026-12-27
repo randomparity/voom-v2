@@ -79,6 +79,8 @@ pub struct RemoteScanCompleteInput {
     pub request_hash: String,
     pub last_sequence: Option<u64>,
     pub observation_count: u64,
+    /// Files and folders that the scan could not read. Nothing at or below them counts as gone.
+    pub unread: Vec<voom_core::ProviderRelativeLocator>,
 }
 
 #[derive(Debug, Clone)]
@@ -545,6 +547,7 @@ impl ControlPlane {
                     expected_owner_incarnation_id: input.incarnation_id,
                     last_sequence: input.last_sequence,
                     observation_count: input.observation_count,
+                    unread: input.unread,
                     completed_at: now,
                 },
             )

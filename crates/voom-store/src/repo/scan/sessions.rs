@@ -573,7 +573,7 @@ impl SqliteScanSessionRepo {
         prepared: PreparedScanCompletion,
     ) -> Result<ScanCompletionRecord, VoomError> {
         let PreparedScanCompletion { session, input, .. } = prepared;
-        let candidates = completion_candidates_in_tx(tx, &session).await?;
+        let candidates = completion_candidates_in_tx(tx, &session, &input.unread).await?;
         if let Some((intent_id, state, location_id)) =
             consult_scan_reconciliation_artifact_intent_lock_in_tx(
                 tx,
@@ -899,6 +899,8 @@ pub struct CompleteScanSessionInput {
     pub expected_owner_incarnation_id: NodeIncarnationId,
     pub last_sequence: Option<u64>,
     pub observation_count: u64,
+    /// Files and folders that the scan could not read. Nothing at or below them counts as gone.
+    pub unread: Vec<ProviderRelativeLocator>,
     pub completed_at: OffsetDateTime,
 }
 
@@ -1053,6 +1055,11 @@ const COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_root_id, 
            WHERE observation.scan_session_id = scope.scan_session_id \
              AND observation.provider_relative_locator = l.provider_relative_locator \
        ) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM json_each(?) AS unread \
+           WHERE l.provider_relative_locator = unread.value \
+              OR substr(l.provider_relative_locator, 1, length(unread.value) + 1) = unread.value || '/' \
+       ) \
      ORDER BY l.id ASC";
 
 const RETIRE_COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_root_id, scan_session_id, high_watermark_id) AS \
@@ -1068,6 +1075,11 @@ const RETIRE_COMPLETION_CANDIDATES_SQL: &str = "WITH completion_scope(storage_ro
            WHERE observation.scan_session_id = \
                  (SELECT scan_session_id FROM completion_scope) \
              AND observation.provider_relative_locator = file_locations.provider_relative_locator \
+       ) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM json_each(?) AS unread \
+           WHERE file_locations.provider_relative_locator = unread.value \
+              OR substr(file_locations.provider_relative_locator, 1, length(unread.value) + 1) = unread.value || '/' \
        )";
 
 const COMPLETION_LEDGER_PAGE_SIZE: i64 = 256;
@@ -1426,6 +1438,7 @@ async fn validate_completion_high_watermark_in_tx(
 async fn completion_candidates_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
+    unread: &[ProviderRelativeLocator],
 ) -> Result<Vec<FileLocationId>, VoomError> {
     let rows = sqlx::query(COMPLETION_CANDIDATES_SQL)
         .bind(i64_from_u64(
@@ -1434,6 +1447,7 @@ async fn completion_candidates_in_tx(
         )?)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
         .bind(completion_high_watermark(session)?)
+        .bind(serialize_json(unread, "unread paths of a scan")?)
         .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("scan completion candidates", error))?;
@@ -1479,6 +1493,7 @@ async fn retire_completion_candidates_in_tx(
         .bind(completion_high_watermark(session)?)
         .bind(iso8601(input.completed_at)?)
         .bind(i64_from_u64(session.id.0, "scan completion session ID")?)
+        .bind(serialize_json(&input.unread, "unread paths of a scan")?)
         .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("retire scan completion candidates", error))?;

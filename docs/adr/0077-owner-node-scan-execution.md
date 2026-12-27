@@ -134,6 +134,24 @@ terminal and prints the outcome envelope.
   audio/remux/transcode source selection, workflow promotion) owned by #423 and successors
   and is not removed by this change.
 
+## Later decision (2026-12-26, #1325)
+
+The rule above, that a file which was not read does not count as gone, held only for single files
+that the walk had found. A folder that the walk could not read was counted as skipped, and all known
+files in it were retired.
+
+- The scan worker's result names the files and folders that are there but could not be read, relative
+  to the root. The completion request passes them on, and completion does not retire a location at or
+  below one of them. What does not exist any more is not named.
+- A folder that could be read only in part is named as a whole. The files that were found in it are
+  recorded as usual.
+- The scan succeeds and the agent's log names the paths. It fails, and retires nothing, if the root
+  itself cannot be read, or if the names take more than 32 KiB.
+- The field is left out when it is empty. An older control plane refuses a completion that has it, so
+  that scan fails and retires nothing. With an older worker or agent, unread folders are handled as
+  before.
+- An empty folder where storage should be mounted can be read, so the files in it still count as gone.
+
 ## Considered & rejected
 
 - **Execute scan/hash inside the node-agent process.** judgment: simplest wiring, but it
