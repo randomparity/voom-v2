@@ -7,6 +7,7 @@ pub(crate) mod content;
 mod copied_audio;
 pub(crate) mod cover_art;
 mod frozen;
+mod mp4_text;
 mod options;
 mod probe;
 mod process;
@@ -404,6 +405,8 @@ pub struct InputProbe {
     pub attachment_count: usize,
     pub forced_subtitle_ordinals: Vec<usize>,
     pub has_unnamed_subtitles: bool,
+    /// Places of the `mov_text` tracks among the subtitles.
+    pub mp4_text_subtitles: Vec<usize>,
     pub statistics_tags: Vec<String>,
     /// Colour properties the video stream does not state, by their `setparams` option name.
     pub unstated_colour: Vec<&'static str>,
@@ -428,6 +431,8 @@ pub struct VideoTranscodeInput<'a> {
     pub pixel_format: &'a str,
     pub forced_subtitle_ordinals: &'a [usize],
     pub has_unnamed_subtitles: bool,
+    /// Places of the `mov_text` tracks among the subtitles.
+    pub mp4_text_subtitles: &'a [usize],
     pub cover_art: &'a [CoverArt],
     pub attachment_count: usize,
     pub statistics_tags: &'a [String],
@@ -451,6 +456,7 @@ impl<'a> From<&'a InputProbe> for VideoTranscodeInput<'a> {
             pixel_format: &probe.pixel_format,
             forced_subtitle_ordinals: &probe.forced_subtitle_ordinals,
             has_unnamed_subtitles: probe.has_unnamed_subtitles,
+            mp4_text_subtitles: &probe.mp4_text_subtitles,
             cover_art: &probe.cover_art,
             attachment_count: probe.attachment_count,
             statistics_tags: &probe.statistics_tags,

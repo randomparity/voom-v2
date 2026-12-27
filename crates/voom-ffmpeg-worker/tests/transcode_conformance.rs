@@ -3412,6 +3412,112 @@ async fn webvtt_subtitles_become_srt_with_their_cues_and_flags() {
     );
 }
 
+/// An MP4 file with a video, an audio track and two text subtitle tracks.
+async fn mp4_text_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &Path) -> PathBuf {
+    let cues = dir.join("cues.srt");
+    std::fs::write(
+        &cues,
+        "1\n00:00:00,200 --> 00:00:00,700\nCaf\u{e9} & <i>tea</i>\n",
+    )
+    .unwrap();
+    let input = dir.join("source.mp4");
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=10:duration=1",
+            ])
+            // Whole 32 ms frames that start at zero: stock FFmpeg copies them exactly.
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=cl=stereo:r=48000,atrim=end_sample=48896",
+            ])
+            .arg("-i")
+            .arg(&cues)
+            .args(["-map", "0", "-map", "1", "-map", "2", "-map", "2"])
+            .args(["-c:v", "libx264", "-bf", "0"])
+            .args(["-c:a", "eac3", "-c:s", "mov_text"])
+            .args(["-use_editlist", "0"])
+            .args(["-metadata:s:s:0", "language=ger"])
+            .args(["-metadata:s:s:1", "language=eng"])
+            .args(["-disposition:s:0", "0"])
+            .args(["-disposition:s:1", "default+forced"])
+            .arg(&input),
+    )
+    .await;
+    input
+}
+
+/// Checks both subtitle tracks and returns their text with its times.
+async fn text_subtitles(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    path: &Path,
+    codec: &str,
+) -> Vec<String> {
+    let probe = flac_physical_probe(&preflight.ffprobe_path, path).await;
+    let subtitles: Vec<_> = probe["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stream| stream["codec_type"] == "subtitle")
+        .collect();
+    assert_eq!(subtitles.len(), 2);
+    let mut texts = Vec::new();
+    for (ordinal, (language, marked)) in [("ger", 0), ("eng", 1)].into_iter().enumerate() {
+        assert_eq!(subtitles[ordinal]["codec_name"], codec);
+        assert_eq!(subtitles[ordinal]["tags"]["language"], language);
+        assert_eq!(subtitles[ordinal]["disposition"]["forced"], marked);
+        assert_eq!(subtitles[ordinal]["disposition"]["default"], marked);
+        let text = flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-copyts", "-i"])
+                .arg(path)
+                .args(["-map", &format!("0:s:{ordinal}"), "-f", "srt", "-"]),
+        )
+        .await
+        .stdout;
+        texts.push(String::from_utf8(text).unwrap().replace('\r', ""));
+    }
+    texts
+}
+
+/// Issue #1334: Matroska cannot hold `mov_text`.
+#[tokio::test]
+async fn mp4_text_subtitles_become_srt_in_matroska() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let input = mp4_text_fixture(&preflight, dir.path()).await;
+    let texts = text_subtitles(&preflight, &input, "mov_text").await;
+    assert!(
+        texts[0].contains("\nCaf\u{e9} & <i>tea</i>\n"),
+        "{}",
+        texts[0]
+    );
+    for (container, codec) in [("mkv", "subrip"), ("mp4", "mov_text")] {
+        let output = dir.path().join(format!("video.{container}"));
+        let profile = TranscodeVideoProfile::default_hevc();
+        let request = with_real_expected(
+            basic_request(&input, &output, dir.path(), container, "hevc", profile),
+            &input,
+        )
+        .await;
+        handle_transcode_video(&request, &config).await.unwrap();
+        assert_eq!(text_subtitles(&preflight, &output, codec).await, texts);
+    }
+    for synthesis in [None, Some(1)] {
+        let output = dir.path().join(format!("audio-{synthesis:?}.mkv"));
+        let request = lossless_request("opus", &input, &output, synthesis).await;
+        handle_transcode_audio(&request, &config).await.unwrap();
+        assert_eq!(text_subtitles(&preflight, &output, "subrip").await, texts);
+    }
+}
+
 /// Frames of `path` whose picture looks interlaced, and all frames, whatever the file's mark says.
 fn interlaced_frames(ffmpeg: &Path, path: &Path) -> (u32, u32) {
     let output = Command::new(ffmpeg)

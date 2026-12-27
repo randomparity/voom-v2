@@ -16,6 +16,7 @@ use super::audio_verify::{
     verify_transcode_audio_probe,
 };
 use super::copied_audio;
+use super::mp4_text;
 use super::probe::{file_duration_ms, probe_json};
 use super::process::run_ffmpeg_command;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
@@ -48,7 +49,11 @@ pub async fn run_ffmpeg_transcode_audio(
         .arg("-map")
         .arg("0")
         .arg("-c")
-        .arg("copy");
+        .arg("copy")
+        .args(mp4_text::codec_args(
+            &mp4_text::ordinals(&input_probe),
+            &request.output.container,
+        ));
 
     for source in &selected {
         command
@@ -141,7 +146,11 @@ async fn run_ffmpeg_synthesize_audio(
     command
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
-        .args(["-c", "copy"]);
+        .args(["-c", "copy"])
+        .args(mp4_text::codec_args(
+            &mp4_text::ordinals(&input_probe),
+            &request.output.container,
+        ));
     let (through_audio, after_audio) = split_after_last_audio(&input_probe)?;
     map_source_streams(&mut command, &through_audio);
     append_synthesis_tracks(

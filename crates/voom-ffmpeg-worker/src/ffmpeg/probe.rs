@@ -6,6 +6,7 @@ use voom_worker_protocol::{MediaTool, ToolRunPurpose, TranscodeVideoProfile};
 
 use super::audio_probe::{disposition_bool, statistics_tags};
 use super::cover_art;
+use super::mp4_text;
 use super::process::{classify_process_failure, recorded_output};
 use super::webvtt::has_unnamed_subtitles;
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, SourceTags};
@@ -255,6 +256,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         }),
         forced_subtitle_ordinals,
         has_unnamed_subtitles: has_unnamed_subtitles(&json),
+        mp4_text_subtitles: mp4_text::ordinals(&json),
     })
 }
 
