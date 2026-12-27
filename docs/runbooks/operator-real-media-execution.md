@@ -1063,6 +1063,17 @@ read-only while the run is in flight — reads never block the running writer.
   counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.
 
+  A new run does not make up for phases that an earlier job missed. If that job converted a file
+  and was then interrupted, or a later step failed, the new run finds the converted version, may have
+  nothing to do and counts the file as `skipped`. Its output then lists the file under `unfinished`:
+
+  ```json
+  "unfinished": [{ "branch_id": "movie.mkv", "file_version_id": 42, "unfinished_job_id": 7 }]
+  ```
+
+  Resume that job with `--resume-job-id 7` to do the missing phases and deliver the file. This does
+  not make the new run fail. Only `execute` shows this list, not `report --job-id`.
+
   `summary.dispatch_count` is how many times work was handed to a worker, on any node.
   A second attempt after a crash counts again, and so does an audio extraction or synthesis that reuses an
   earlier result. `summary.per_operation` has the same count for each operation.

@@ -210,6 +210,15 @@ pub struct FileRunStart {
     pub starting_phase_ordinal: u32,
 }
 
+/// A file that a job did nothing for, although an earlier one made its version and did not finish it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnfinishedFile {
+    pub branch_id: String,
+    pub file_version_id: FileVersionId,
+    /// The latest job that worked on the file and did not finish it.
+    pub unfinished_job_id: JobId,
+}
+
 /// One prior phase outcome copied into a new phase-barrier job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFileRunHistory {
@@ -745,6 +754,31 @@ impl SqliteWorkflowSummaryRepo {
             .transpose()
     }
 
+    /// The files that this job made no new version of, although the job that made the present one did
+    /// not get through all phases, nor did a resume of it. A file that the policy blocked is finished.
+    ///
+    /// # Errors
+    /// Propagates repository reads and malformed persisted values.
+    pub async fn unfinished_files_for_job(
+        &self,
+        job_id: JobId,
+    ) -> Result<Vec<UnfinishedFile>, VoomError> {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(UNFINISHED_FILES_SQL)
+            .bind(i64_from_u64(job_id.0, module_path!())?)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| VoomError::database_context("unfinished files of a job", error))?;
+        rows.into_iter()
+            .map(|(branch_id, version, job)| {
+                Ok(UnfinishedFile {
+                    branch_id,
+                    file_version_id: FileVersionId(u64_from_i64(version, module_path!())?),
+                    unfinished_job_id: JobId(u64_from_i64(job, module_path!())?),
+                })
+            })
+            .collect()
+    }
+
     /// Inspect one job's inherited per-file phase outcomes.
     ///
     /// # Errors
@@ -767,6 +801,30 @@ impl SqliteWorkflowSummaryRepo {
         rows.iter().map(row_to_file_run_history).collect()
     }
 }
+
+/// `made` has each version that a job made of a file. A resumed job has the rows of the job before it.
+const UNFINISHED_FILES_SQL: &str = "\
+    WITH runs AS ( \
+        SELECT start.job_id, start.branch_id, start.starting_file_version_id AS version_id, \
+               progress.state = 'terminal' AND NOT EXISTS ( \
+                   SELECT 1 FROM workflow_file_phase_summaries phase \
+                   WHERE phase.job_id = start.job_id AND phase.branch_id = start.branch_id \
+                     AND phase.outcome = 'blocked' AND phase.ticket_ids != '[]') AS finished \
+        FROM workflow_file_run_starts start JOIN workflow_file_progress progress \
+            ON progress.job_id = start.job_id AND progress.branch_id = start.branch_id), \
+    made AS ( \
+        SELECT runs.job_id, runs.finished, phase.produced_file_version_id AS version_id \
+        FROM runs JOIN workflow_file_phase_summaries phase \
+            ON phase.job_id = runs.job_id AND phase.branch_id = runs.branch_id \
+        WHERE phase.outcome = 'committed') \
+    SELECT this.branch_id, this.version_id, MAX(made.job_id) \
+    FROM runs this JOIN made ON made.version_id = this.version_id \
+    WHERE this.job_id = ?1 \
+      AND NOT EXISTS ( \
+          SELECT 1 FROM workflow_file_phase_summaries phase \
+          WHERE phase.job_id = ?1 AND phase.branch_id = this.branch_id \
+            AND phase.outcome IN ('committed', 'blocked')) \
+    GROUP BY this.branch_id HAVING NOT MAX(made.finished) ORDER BY this.branch_id";
 
 async fn commit(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()

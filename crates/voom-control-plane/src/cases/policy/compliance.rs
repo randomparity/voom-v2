@@ -14,7 +14,9 @@ use voom_core::{
 use voom_events::{Event, SubjectType, payload::IssueLifecyclePayload};
 use voom_plan::PlanOperationKind;
 use voom_store::repo::execution::workflow_progress::{FileProgress, FileProgressState};
-use voom_store::repo::execution::workflow_summaries::{FilePhaseOutcome, FilePhaseSummary};
+use voom_store::repo::execution::workflow_summaries::{
+    FilePhaseOutcome, FilePhaseSummary, UnfinishedFile,
+};
 use voom_store::repo::issues::{
     PolicyIssueDraft, PolicyIssueMutation, PolicyIssueMutationKind, PolicyIssueStatus,
 };
@@ -26,7 +28,9 @@ use crate::cases::media::original_swaps::originals_are_not_replaced;
 use crate::cases::{append_event, commit_tx};
 use crate::local_worker::NVIDIA_STARTUP_TIMEOUT;
 use crate::workflow::WorkerRuntimeRegistry;
-use crate::workflow::coordinator::{PhaseBarrierRunInputs, PreparedResumeRunInputs};
+use crate::workflow::coordinator::{
+    CoordinatorOutcome, PhaseBarrierRunInputs, PreparedResumeRunInputs,
+};
 use crate::workflow::execution::executor::{WorkflowExecutorOptions, WorkflowQueueOptions};
 use crate::workflow::ticket_results::{OrderedTicketResult, ordered_ticket_result};
 use voom_store::tx::begin_read_then_write;
@@ -353,16 +357,20 @@ pub struct ComplianceExecuteData {
     /// What became of the originals with `--replace-originals`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replacements: Vec<MovedOriginal>,
+    /// Files that this run did nothing for, but that an earlier job left half finished.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<UnfinishedFile>,
 }
 
 impl ComplianceExecuteData {
     fn from_outcome(
         issues: IssueApplicationSummary,
-        outcome: &crate::workflow::coordinator::CoordinatorOutcome,
+        outcome: &CoordinatorOutcome,
         progress: ProgressCountsView,
         audio_extract_outputs: Vec<ComplianceAudioExtractOutput>,
         audio_synthesis_companions: Vec<ComplianceAudioSynthesisCompanion>,
         artifact_verifications: Vec<ArtifactVerificationView>,
+        unfinished: Vec<UnfinishedFile>,
     ) -> Self {
         let phases: Vec<PhaseSummaryView> =
             outcome.phases.iter().map(PhaseSummaryView::from).collect();
@@ -382,6 +390,7 @@ impl ComplianceExecuteData {
             audio_synthesis_companions,
             latest_phase_index,
             replacements: outcome.replacements.clone(),
+            unfinished,
         }
     }
 }
@@ -1101,60 +1110,18 @@ impl ControlPlane {
             }
         };
         match result {
-            Ok(outcome) => {
-                let progress = self
-                    .run_progress(outcome.job_id, &outcome.file_phases)
-                    .await
-                    .map_err(no_partial)?;
-                let outputs = self
-                    .audio_extract_outputs_for_job(outcome.job_id)
-                    .await
-                    .map_err(no_partial)?;
-                let companions = self
-                    .audio_synthesis_companions_for_job(outcome.job_id)
-                    .await
-                    .map_err(no_partial)?;
-                let artifact_verifications = self
-                    .artifact_verifications_for_job(outcome.job_id)
-                    .await
-                    .map_err(no_partial)?;
-                Ok(ComplianceExecuteData::from_outcome(
-                    issues,
-                    &outcome,
-                    progress,
-                    outputs,
-                    companions,
-                    artifact_verifications,
-                ))
-            }
+            Ok(outcome) => self
+                .execute_data(issues, &outcome)
+                .await
+                .map_err(no_partial),
             Err(err) => {
-                let partial = if let Some(outcome) = err.partial {
-                    let progress = self
-                        .run_progress(outcome.job_id, &outcome.file_phases)
-                        .await
-                        .map_err(no_partial)?;
-                    let outputs = self
-                        .audio_extract_outputs_for_job(outcome.job_id)
-                        .await
-                        .map_err(no_partial)?;
-                    let companions = self
-                        .audio_synthesis_companions_for_job(outcome.job_id)
-                        .await
-                        .map_err(no_partial)?;
-                    let artifact_verifications = self
-                        .artifact_verifications_for_job(outcome.job_id)
-                        .await
-                        .map_err(no_partial)?;
-                    Some(ComplianceExecuteData::from_outcome(
-                        issues,
-                        &outcome,
-                        progress,
-                        outputs,
-                        companions,
-                        artifact_verifications,
-                    ))
-                } else {
-                    None
+                let partial = match err.partial {
+                    Some(outcome) => Some(
+                        self.execute_data(issues, &outcome)
+                            .await
+                            .map_err(no_partial)?,
+                    ),
+                    None => None,
                 };
                 Err(ComplianceExecuteError {
                     source: err.source,
@@ -1162,6 +1129,25 @@ impl ControlPlane {
                 })
             }
         }
+    }
+
+    async fn execute_data(
+        &self,
+        issues: IssueApplicationSummary,
+        outcome: &CoordinatorOutcome,
+    ) -> Result<ComplianceExecuteData, VoomError> {
+        let job = outcome.job_id;
+        Ok(ComplianceExecuteData::from_outcome(
+            issues,
+            outcome,
+            self.run_progress(job, &outcome.file_phases).await?,
+            self.audio_extract_outputs_for_job(job).await?,
+            self.audio_synthesis_companions_for_job(job).await?,
+            self.artifact_verifications_for_job(job).await?,
+            self.workflow_summaries()
+                .unfinished_files_for_job(job)
+                .await?,
+        ))
     }
 
     #[cfg(test)]
