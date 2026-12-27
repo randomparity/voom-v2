@@ -2651,9 +2651,15 @@ async fn pcm_container_preserves_untouched_unknown_layout_stream() {
     assert_eq!(audio_expected(&input).await, request.input.expected);
 }
 
-// Cross-container rounding must fail even on probes that hide Matroska BlockDuration.
-#[tokio::test]
-async fn copied_audio_timing_native_rejects_unsafe_output() {
+/// Converts a silent WAV file whose original track is kept as a copy. Matroska rounds the packet
+/// times to milliseconds, also on probes that hide its `BlockDuration`.
+async fn convert_with_copied_wav(
+    rate: u32,
+    samples: u32,
+) -> (
+    Vec<serde_json::Value>,
+    Result<TranscodeAudioResult, voom_ffmpeg_worker::handler::TranscodeAudioError>,
+) {
     let preflight = voom_ffmpeg_worker::preflight_with_paths(
         &native_audio_tool("ffmpeg"),
         &native_audio_tool("ffprobe"),
@@ -2663,65 +2669,16 @@ async fn copied_audio_timing_native_rejects_unsafe_output() {
     let input = dir.path().join("source.wav");
     flac_command(
         tokio::process::Command::new(&preflight.ffmpeg_path)
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=48000:cl=stereo",
-                "-af",
-                "atrim=end_sample=700",
-                "-c:a",
-                "pcm_s24le",
-            ])
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("anullsrc=r={rate}:cl=stereo"))
+            .args(["-af", &format!("atrim=end_sample={samples}")])
+            .args(["-c:a", "pcm_s24le"])
             .arg(&input),
     )
     .await;
-    let control = dir.path().join("native-control.mkv");
-    flac_command(
-        tokio::process::Command::new(&preflight.ffmpeg_path)
-            .args(["-v", "error", "-copyts", "-i"])
-            .arg(&input)
-            .args([
-                "-map",
-                "0",
-                "-map",
-                "0:0",
-                "-c",
-                "copy",
-                "-c:a:1",
-                "alac",
-                "-ac:a:1",
-                "1",
-                "-avoid_negative_ts",
-                "disabled",
-            ])
-            .arg(&control),
-    )
-    .await;
-    let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
-    let after = flac_physical_probe(&preflight.ffprobe_path, &control).await;
-    let packets: Vec<_> = [&before, &after]
-        .into_iter()
-        .map(|probe| {
-            probe["packets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|packet| packet["stream_index"] == 0)
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(before["streams"][0]["time_base"], "1/48000");
-    assert_eq!(after["streams"][0]["time_base"], "1/1000");
-    assert_eq!(packets[0]["duration"], 700);
-    assert_eq!(packets[1]["duration"], 14);
-    for field in ["data_hash", "pts", "dts"] {
-        assert_eq!(packets[0][field], packets[1][field]);
-    }
-    let output = dir.path().join("encoded.mkv");
-    let mut request = lossless_request("alac", &input, &output, Some(1)).await;
+    let source = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+    let mut request =
+        lossless_request("alac", &input, &dir.path().join("encoded.mkv"), Some(1)).await;
     request.selection.selected_streams[0].provider_stream_index = 0;
     let config = FfmpegConfig::new(
         preflight.ffmpeg_path,
@@ -2730,12 +2687,28 @@ async fn copied_audio_timing_native_rejects_unsafe_output() {
         DEFAULT_PROCESS_TIMEOUT,
     );
     let result = handle_transcode_audio(&request, &config).await;
+    (source["packets"].as_array().unwrap().clone(), result)
+}
+
+#[tokio::test]
+async fn copied_audio_timing_native_rejects_unsafe_output() {
+    let (packets, result) = convert_with_copied_wav(44_100, 44_100).await;
+    assert!(packets.len() > 1, "one packet alone is the last one");
     assert!(
         matches!(&result, Err(voom_ffmpeg_worker::handler::TranscodeAudioError::MalformedWorkerResult {
             message, ..
         }) if message.contains("copied audio preservation")),
-        "unsafe copied duration must fail before a publishable worker result: {result:?}"
+        "changed copied packets must fail before a publishable worker result: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn copied_audio_may_end_with_another_packet_length() {
+    // 700 samples last 14.58 ms, and the copy states 14 ms.
+    let (packets, result) = convert_with_copied_wav(48_000, 700).await;
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0]["duration"], 700);
+    result.unwrap();
 }
 
 #[tokio::test]

@@ -17,7 +17,16 @@ use super::{FfmpegConfig, FfmpegError};
 const LINE_LIMIT: u64 = 1024;
 const STDERR_LIMIT: u64 = 16_384;
 const SIGPIPE: i32 = 13;
-type Fingerprint = (u64, [u8; 32]);
+type Time = Option<(i128, i128)>;
+
+/// What a copy must keep. `FFmpeg` 9 states another length for the last packet when it is shorter
+/// than a whole frame, so only the presence of that length counts (#1333).
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint {
+    packets: u64,
+    digest: [u8; 32],
+    last_has_duration: bool,
+}
 
 fn invalid(detail: &str) -> FfmpegError {
     FfmpegError::OutputFactsMismatch(format!("copied audio preservation: {detail}"))
@@ -43,7 +52,7 @@ impl TimeBase {
         Ok(Self(numerator, denominator))
     }
 
-    fn time(self, value: Option<&str>) -> Result<Option<(i128, i128)>, FfmpegError> {
+    fn time(self, value: Option<&str>) -> Result<Time, FfmpegError> {
         let Some(value) = value.filter(|value| *value != "N/A") else {
             return Ok(None);
         };
@@ -67,6 +76,7 @@ struct Stream {
     time_base: TimeBase,
     count: u64,
     hash: Sha256,
+    last_duration: Time,
 }
 
 impl Stream {
@@ -80,6 +90,7 @@ impl Stream {
             )?,
             count: 0,
             hash: Sha256::new(),
+            last_duration: None,
         })
     }
 
@@ -91,23 +102,37 @@ impl Stream {
         let mut bytes = [0; 32];
         hex::decode_to_slice(hash, &mut bytes)
             .map_err(|_| invalid("invalid SHA256 packet hash"))?;
-        self.hash.update(bytes);
-        for field in ["pts", "dts", "duration"] {
-            if let Some((numerator, denominator)) =
-                self.time_base.time(fields.get(field).copied())?
-            {
-                self.hash.update([1]);
-                self.hash.update(numerator.to_be_bytes());
-                self.hash.update(denominator.to_be_bytes());
-            } else {
-                self.hash.update([0]);
-            }
+        if self.count > 0 {
+            self.add_time(self.last_duration);
         }
+        self.hash.update(bytes);
+        for field in ["pts", "dts"] {
+            self.add_time(self.time_base.time(fields.get(field).copied())?);
+        }
+        self.last_duration = self.time_base.time(fields.get("duration").copied())?;
         self.count = self
             .count
             .checked_add(1)
             .ok_or_else(|| invalid("packet count overflow"))?;
         Ok(())
+    }
+
+    fn add_time(&mut self, time: Time) {
+        if let Some((numerator, denominator)) = time {
+            self.hash.update([1]);
+            self.hash.update(numerator.to_be_bytes());
+            self.hash.update(denominator.to_be_bytes());
+        } else {
+            self.hash.update([0]);
+        }
+    }
+
+    fn fingerprint(self) -> Fingerprint {
+        Fingerprint {
+            packets: self.count,
+            digest: self.hash.finalize().into(),
+            last_has_duration: self.last_duration.is_some(),
+        }
     }
 }
 
@@ -239,10 +264,7 @@ async fn packets(
             stream.packet(&fields)?;
         }
     }
-    Ok(streams
-        .into_iter()
-        .map(|stream| (stream.count, stream.hash.finalize().into()))
-        .collect())
+    Ok(streams.into_iter().map(Stream::fingerprint).collect())
 }
 
 async fn stderr(reader: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> Result<(), FfmpegError> {
