@@ -7,7 +7,7 @@ use voom_policy::{
 use voom_store::StoreTx;
 use voom_store::repo::{
     media::identity::{FileLocationAddress, FileVersion, MediaSnapshotFileVersionQuery},
-    policy::policy_inputs::{PolicyInputSet, PolicyInputSetSummary},
+    policy::policy_inputs::{PolicyInputSet, PolicyInputSetSummary, SqlitePolicyInputRepo},
 };
 
 use crate::ControlPlane;
@@ -468,7 +468,10 @@ impl ControlPlane {
                          {storage_root_id}"
                     ))
                 })?;
-            if effective.available {
+            if effective.available
+                && !SqlitePolicyInputRepo::inventory_withholds_location_in_tx(tx, location_id)
+                    .await?
+            {
                 return Ok(true);
             }
         }

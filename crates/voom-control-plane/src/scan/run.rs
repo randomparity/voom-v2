@@ -9,6 +9,9 @@
 //! drives the session from there.
 
 use serde_json::json;
+use voom_core::{InventoryEntryId, ScanScope};
+use voom_store::repo::scan::sessions::{InventoryEntry, SqliteScanSessionRepo};
+
 use voom_core::{
     LibraryId, OperationKind, ScanSessionId, StorageRootId, TicketId, TicketOperation, VoomError,
     WORKFLOW_OPERATION_NAMESPACE,
@@ -27,6 +30,31 @@ use crate::workflow::execution::timing::EffectiveTiming;
 use crate::workflow::plan::access_declaration::{TicketStorageSource, declaration_for};
 use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 use voom_store::tx::begin_read_then_write;
+
+enum Selection {
+    Full(StorageRootId),
+    Inventory(StorageRootId),
+    Verify(InventoryEntryId),
+}
+
+impl Selection {
+    async fn resolve_in_tx(
+        self,
+        tx: &mut voom_store::StoreTx<'_>,
+    ) -> Result<(StorageRootId, ScanScope), VoomError> {
+        Ok(match self {
+            Selection::Full(root) => (root, ScanScope::Full),
+            Selection::Inventory(root) => (root, ScanScope::Inventory),
+            Selection::Verify(id) => {
+                let item = SqliteScanSessionRepo::inventory_target_in_tx(tx, id).await?;
+                (
+                    item.storage_root_id,
+                    ScanScope::Verify(item.provider_relative_locator),
+                )
+            }
+        })
+    }
+}
 
 /// Ticket-kind suffix for scan runs. The ticket kind itself MUST be the
 /// namespaced form `{WORKFLOW_OPERATION_NAMESPACE}.scan_library`:
@@ -62,8 +90,47 @@ impl ControlPlane {
         storage_root_id: StorageRootId,
         idle_timeout_seconds: u32,
     ) -> Result<ScanRunOutcome, VoomError> {
+        self.request_selected_scan(Selection::Full(storage_root_id), idle_timeout_seconds)
+            .await
+    }
+
+    pub async fn request_inventory(
+        &self,
+        root: StorageRootId,
+        idle: u32,
+    ) -> Result<ScanRunOutcome, VoomError> {
+        self.request_selected_scan(Selection::Inventory(root), idle)
+            .await
+    }
+
+    pub async fn request_inventory_verification(
+        &self,
+        id: InventoryEntryId,
+        idle: u32,
+    ) -> Result<ScanRunOutcome, VoomError> {
+        self.request_selected_scan(Selection::Verify(id), idle)
+            .await
+    }
+
+    pub async fn inventory_page(
+        &self,
+        root: StorageRootId,
+        after: Option<InventoryEntryId>,
+        limit: u32,
+    ) -> Result<Vec<InventoryEntry>, VoomError> {
+        self.scan_session_repo()
+            .inventory_page(root, after, limit)
+            .await
+    }
+
+    async fn request_selected_scan(
+        &self,
+        selection: Selection,
+        idle_timeout_seconds: u32,
+    ) -> Result<ScanRunOutcome, VoomError> {
         validate_idle_timeout(idle_timeout_seconds)?;
         let mut tx = begin_read_then_write(&self.pool, "run: request_scan_run").await?;
+        let (storage_root_id, scope) = selection.resolve_in_tx(&mut tx).await?;
         let now = self.clock().now();
         let expired = self
             .scan_session_repo()
@@ -100,7 +167,7 @@ impl ControlPlane {
 
         let session = self
             .scan_session_repo()
-            .insert_requested_in_tx(
+            .insert_scoped_in_tx(
                 &mut tx,
                 NewScanSession {
                     storage_root_id,
@@ -110,6 +177,7 @@ impl ControlPlane {
                     progress_deadline_at: progress_deadline(now, idle_timeout_seconds)?,
                     requested_at: now,
                 },
+                &scope,
             )
             .await;
         let session = match session {
@@ -125,7 +193,7 @@ impl ControlPlane {
             "{WORKFLOW_OPERATION_NAMESPACE}{SCAN_RUN_TICKET_KIND}"
         ))?;
         let payload = scan_run_ticket_payload(
-            session.id,
+            &session,
             owner_node_id,
             storage_root_id,
             idle_timeout_seconds,
@@ -214,13 +282,14 @@ impl RootBlockReason {
 /// session id in `rendered_payload`, no `source_location_id` (the declaration
 /// addresses the whole root), and the canonical read-only declaration.
 fn scan_run_ticket_payload(
-    scan_session_id: ScanSessionId,
+    session: &super::ScanSession,
     owner_node_id: voom_core::NodeId,
     storage_root_id: StorageRootId,
     idle_timeout_seconds: u32,
     provider_locator: &str,
     extension_allowlist: &[String],
 ) -> Result<serde_json::Value, VoomError> {
+    let scan_session_id = session.id;
     let duration_ms = u64::from(idle_timeout_seconds) * 1_000;
     let declared_artifact_access = declaration_for(
         OperationKind::ScanLibrary,
@@ -236,6 +305,7 @@ fn scan_run_ticket_payload(
         operation: OperationKind::ScanLibrary,
         rendered_payload: json!({
             "operation": "scan_library",
+            "scope": session.scope,
             "source_storage_root_id": storage_root_id.0,
             "scan_session_id": scan_session_id.to_string(),
             "provider_locator": provider_locator,
