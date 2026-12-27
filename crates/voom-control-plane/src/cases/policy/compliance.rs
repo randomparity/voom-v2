@@ -434,8 +434,8 @@ impl WorkflowSummaryView {
 /// Per-file progress counts for a run. `total` is every input file. A file that has
 /// finished the policy is `completed` or `skipped` by its latest phase outcome;
 /// `skipped` is its own bucket because a compliant file is finished, not outstanding.
-/// A file whose latest phase was blocked is `failed`. Every other file is `remaining`,
-/// which is `0` for a successful run.
+/// A file whose latest phase was blocked, or whose result is lost, is `failed`. Every other file is
+/// `remaining`, which is `0` for a successful run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProgressCountsView {
     pub total: u32,
@@ -469,6 +469,8 @@ fn progress_counts<'a>(
             .map(|(_, outcome)| *outcome);
         match outcome {
             Some(FilePhaseOutcome::Blocked) => counts.failed += 1,
+            // A resume put it back to the first phase, because its result is lost (ADR 0009).
+            Some(_) if finished && file.next_phase_ordinal == 0 => counts.failed += 1,
             Some(FilePhaseOutcome::Committed | FilePhaseOutcome::Verified) if finished => {
                 counts.completed += 1;
             }

@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 
 use voom_core::{FileAssetId, FileVersionId, JobId, TicketId, VoomError};
-use voom_store::repo::execution::tickets::TicketState;
 use voom_store::repo::execution::workflow_progress::{
     FileAdmissionTier, FileProgress, FileProgressState, NewFileProgress,
 };
@@ -78,7 +77,7 @@ struct PreparedResumeBranch {
     history: Vec<NewFileRunHistory>,
     seeds: Vec<PreparedResumeSeed>,
     terminal_progress: Option<NewFileProgress>,
-    left_out: Option<VoomError>,
+    left_out: Option<String>,
 }
 
 /// A file that cannot go on, or that has nothing left to do.
@@ -224,7 +223,7 @@ impl ControlPlane {
         let mut history = Vec::new();
         let mut seeds = Vec::new();
         let mut terminal_progress = Vec::new();
-        let mut left_out = None;
+        let mut left_out = Vec::new();
         for file in files {
             let start = starts.get(&file.branch_id).ok_or_else(|| {
                 resume_incomplete(format!("missing start for branch {}", file.branch_id))
@@ -261,7 +260,7 @@ impl ControlPlane {
             }
             seeds.extend(prepared.seeds);
             terminal_progress.extend(prepared.terminal_progress);
-            left_out = left_out.or(prepared.left_out);
+            left_out.extend(prepared.left_out);
             survivors.extend(prepared.survivor);
         }
         history.sort_by(|left, right| {
@@ -277,7 +276,8 @@ impl ControlPlane {
             history,
             seeds,
             terminal_progress,
-            left_out,
+            left_out: (!left_out.is_empty())
+                .then(|| VoomError::PolicyExecution(left_out.join("; "))),
             max_in_flight_files: window.max_in_flight_files,
         })
     }
@@ -518,8 +518,8 @@ impl ControlPlane {
         })
     }
 
-    /// Whether a failed step blocked the file. Its phase then counts as not begun, so that the step
-    /// is tried again (ADR 0009).
+    /// Whether a step that did not succeed blocked the file, which is still at the version that the
+    /// phase began with. The phase then counts as not begun, so that the step is tried again (ADR 0009).
     async fn enter_failed_phase_again(
         &self,
         prior: &mut PriorBranch<'_>,
@@ -529,12 +529,8 @@ impl ControlPlane {
         let Some((last, finished)) = prior.rows.split_last() else {
             return Ok(false);
         };
-        // The planner blocks a file without a failed ticket.
-        if last.outcome != FilePhaseOutcome::Blocked
-            || !self
-                .ticket_states(&last.ticket_ids)
-                .await?
-                .contains(&TicketState::Failed)
+        // The planner blocks a file without tickets.
+        if last.outcome != FilePhaseOutcome::Blocked || self.all_succeeded(&last.ticket_ids).await?
         {
             return Ok(false);
         }
@@ -642,12 +638,9 @@ fn leave_out(
         history: history_rows(&file.branch_id, &phase_history),
         seeds,
         terminal_progress: Some(progress),
-        left_out: left_out.reason.map(|reason| {
-            VoomError::PolicyExecution(format!(
-                "file {} cannot be resumed: {reason}",
-                file.branch_id
-            ))
-        }),
+        left_out: left_out
+            .reason
+            .map(|reason| format!("file {} cannot be resumed: {reason}", file.branch_id)),
     })
 }
 
