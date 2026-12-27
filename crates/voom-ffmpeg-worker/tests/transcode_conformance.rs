@@ -3448,6 +3448,7 @@ async fn eac3_real_worker_blocks_unsupported_layouts() {
 
 /// Matroska with a `WebVTT` track between two SRT tracks, and a start time other than zero. `FFmpeg`
 /// 8.0 prints an error for its Opus track, which is sound (#1358).
+/// The sound is long enough that `FFprobe` reads the end only when it reads all packets.
 /// The last SRT track holds the same cues, so it shows the timing `FFmpeg` gives a copied track.
 async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &Path) -> PathBuf {
     let video = dir.join("video.mkv");
@@ -3469,7 +3470,7 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
     let audio = dir.join("audio.mkv");
     flac_command(
         tokio::process::Command::new(&preflight.ffmpeg_path)
-            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=2"])
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=8"])
             .args(["-c:a", "libopus"])
             .arg(&audio),
     )

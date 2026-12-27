@@ -520,41 +520,45 @@ async fn a_finished_file_that_cannot_be_opened_is_an_error() {
     files.check().await.unwrap_err();
 }
 
-/// Gives the third Opus packet of an MPEG transport stream an invalid header.
-fn damage_opus_packet(path: &Path) {
-    let mut bytes = std::fs::read(path).unwrap();
+/// The start of the first Opus packet of an MPEG transport stream.
+fn first_opus_packet(bytes: &[u8]) -> usize {
     // The start of a packet group of a private stream.
-    let groups = bytes.windows(4).enumerate();
-    let mut groups = groups.filter(|(_, start)| *start == [0, 0, 1, 0xbd]);
-    let (group, _) = groups.nth(2).unwrap();
+    let group = bytes.windows(4).position(|start| start == [0, 0, 1, 0xbd]);
+    let group = group.unwrap();
     let content = group + 9 + usize::from(bytes[group + 8]);
-    // The control header: a fixed mark, then the size, which ends with a byte below 255.
-    assert_eq!((bytes[content], bytes[content + 1] & 0xe0), (0x7f, 0xe0));
+    // The control header: a fixed mark, which also says that two bytes about the start of the sound
+    // follow the size. The size ends with a byte below 255.
+    assert_eq!(bytes[content..content + 2], [0x7f, 0xf0]);
     let size = bytes[content + 2..].iter().position(|byte| *byte < 255);
-    let packet = content + 3 + size.unwrap();
-    // Several frames in one packet, but their number is zero.
-    bytes[packet] |= 3;
-    bytes[packet + 1] = 0;
-    std::fs::write(path, bytes).unwrap();
+    content + 3 + size.unwrap() + 2
 }
 
-/// `FFmpeg` 8.0 prints a message for a sound Opus track in Matroska (#1358). In a transport stream
-/// the same message means damage.
+/// `FFmpeg` 8.0 prints a message for a sound Opus track in Matroska (#1358). It is the same as for a
+/// damaged packet, which it reports as another parser when it finds it while it opens the file.
 #[tokio::test]
-async fn a_damaged_opus_packet_in_a_transport_stream_is_a_problem() {
+async fn a_damaged_opus_packet_is_a_problem() {
     let files = Files::new();
     let video = "testsrc2=size=160x120:rate=25:duration=4";
     let inputs = ["-f", "lavfi", "-i", video, "-f", "lavfi", "-i"];
     let codecs = ["sine=duration=4", "-c:v", "libx264", "-c:a", "libopus"];
-    files.ffmpeg(&[&inputs[..], &codecs].concat(), "original.ts");
-    for damaged in [false, true] {
-        if damaged {
-            damage_opus_packet(&files.path("original.ts"));
-        }
-        std::fs::copy(files.path("original.ts"), files.path("original.mkv")).unwrap();
-        let codecs = ["-i", "original.ts", "-c:v", "libx264", "-c:a", "aac"];
-        files.ffmpeg(&codecs, "finished.mkv");
+    files.ffmpeg(&[&inputs[..], &codecs].concat(), "sound.ts");
+    files.ffmpeg(&["-i", "sound.ts", "-c", "copy"], "sound.mkv");
+    let codecs = ["-i", "sound.mkv", "-c:v", "libx264", "-c:a", "aac"];
+    files.ffmpeg(&codecs, "finished.mkv");
+    let stream = std::fs::read(files.path("sound.ts")).unwrap();
+    let packet = &stream[first_opus_packet(&stream)..][..32];
+    for source in ["sound.ts", "sound.mkv"] {
+        let mut bytes = std::fs::read(files.path(source)).unwrap();
+        std::fs::write(files.path("original.mkv"), &bytes).unwrap();
         let result = files.check().await.unwrap();
-        assert_eq!(!result.problems.is_empty(), damaged, "{result:?}");
+        assert_eq!(result.problems, Vec::<String>::new(), "{source}");
+
+        let start = bytes.windows(32).position(|start| start == packet).unwrap();
+        // Several frames in one packet, but their number is zero.
+        bytes[start] |= 3;
+        bytes[start + 1] = 0;
+        std::fs::write(files.path("original.mkv"), &bytes).unwrap();
+        let result = files.check().await.unwrap();
+        assert!(!result.problems.is_empty(), "{source}");
     }
 }

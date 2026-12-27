@@ -436,7 +436,14 @@ pub(super) async fn probe_json_with(
     }
     let messages = String::from_utf8_lossy(&output.stderr);
     let version = config.ffprobe_version.as_deref();
-    if !error_lines(&messages, version, path).await.is_empty() {
+    let failed = if sections.contains(&"-show_packets") {
+        !error_lines(config, &messages, version, path)
+            .await
+            .is_empty()
+    } else {
+        !messages.is_empty()
+    };
+    if failed {
         return Err(FfmpegError::FfprobeFailed(
             "ffprobe reported errors; check media integrity and configured ffprobe".to_owned(),
         ));

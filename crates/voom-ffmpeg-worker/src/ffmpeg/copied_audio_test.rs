@@ -141,12 +141,14 @@ fn probe_config(directory: &Path, body: &str) -> FfmpegConfig {
 }
 
 async fn observe(config: &FfmpegConfig) -> Result<Vec<Fingerprint>, FfmpegError> {
-    observe_file(config, Path::new("input.mkv")).await
-}
-
-async fn observe_file(config: &FfmpegConfig, path: &Path) -> Result<Vec<Fingerprint>, FfmpegError> {
     let metadata = serde_json::json!({"index":2,"time_base":"1/1000"});
-    collect(config, path, vec![stream(2)], &[&metadata]).await
+    collect(
+        config,
+        Path::new("input.mkv"),
+        vec![stream(2)],
+        &[&metadata],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -174,15 +176,14 @@ async fn the_opus_message_of_ffprobe_8_0_is_no_error() {
     {
         let directory = tempfile::tempdir().unwrap();
         let body = format!(
-            "printf '%s\\n' '{}'; echo '{message}' >&2; exit {status}",
+            "case \"$*\" in *show_packets*) printf '%s\\n' '{}'; echo '{message}' >&2; \
+             exit {status};; *) echo codec_name=opus; echo format_name=matroska,webm;; esac",
             record(2, Some(15)).trim_end()
         );
         let mut config = probe_config(directory.path(), &body)
             .with_ffprobe_version(format!("ffprobe version {version}"));
         config.process_timeout = Duration::from_secs(2);
-        let input = directory.path().join("input.mkv");
-        std::fs::write(&input, b"\x1a\x45\xdf\xa3").unwrap();
-        let observed = observe_file(&config, &input).await;
+        let observed = observe(&config).await;
         assert_eq!(observed.is_ok(), accepted, "{version} {status}");
     }
 }
