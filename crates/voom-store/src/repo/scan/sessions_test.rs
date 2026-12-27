@@ -3070,3 +3070,586 @@ async fn batch_observations_read_only_the_checked_batch() {
         .unwrap_err();
     assert!(error.to_string().contains("accepted count"));
 }
+
+mod inventory {
+    use super::*;
+    use voom_core::{ScanObservationEvidence, ScanScope};
+
+    const INC: &str = "abababababababababababababababab";
+
+    struct Walks {
+        tx: crate::StoreTx<'static>,
+        repo: SqliteScanSessionRepo,
+        root: StorageRootId,
+        location: i64,
+        _db: voom_test_support::TempDatabase,
+    }
+
+    impl Walks {
+        async fn new() -> Self {
+            let (pool, db) = fresh_pool().await;
+            Self::from_database(pool, db).await
+        }
+
+        async fn from_database(
+            pool: sqlx::SqlitePool,
+            db: voom_test_support::TempDatabase,
+        ) -> Self {
+            let root = seed_test_storage_root(&pool).await.unwrap();
+            let location = seed_rooted_location(&pool, root, "film.mkv").await;
+            seed_incarnation(&pool, INC).await;
+            Self {
+                tx: crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap(),
+                repo: SqliteScanSessionRepo::new(pool.into()),
+                root,
+                location,
+                _db: db,
+            }
+        }
+
+        async fn start(&mut self, scope: ScanScope) -> ScanSessionId {
+            let id = self
+                .repo
+                .insert_scoped_in_tx(&mut self.tx, new_session(self.root), &scope)
+                .await
+                .unwrap()
+                .id;
+            self.repo
+                .start_in_tx(
+                    &mut self.tx,
+                    id,
+                    INC.parse().unwrap(),
+                    T0 + time::Duration::minutes(5),
+                    T0,
+                )
+                .await
+                .unwrap();
+            id
+        }
+
+        async fn record(
+            &mut self,
+            id: ScanSessionId,
+            observations: Vec<ScanObservation>,
+            published: bool,
+        ) -> Result<(), VoomError> {
+            let verified: Vec<_> = observations
+                .iter()
+                .filter(|_| published)
+                .map(|o| o.provider_relative_locator.clone())
+                .collect();
+            let session = self.repo.get_in_tx(&mut self.tx, id).await?.unwrap();
+            let mut accepted = batch(id, session.next_sequence, 'a', observations);
+            if session.scope == ScanScope::Inventory {
+                accepted.accepted_at += time::Duration::seconds(5);
+            }
+            let now = accepted.accepted_at;
+            self.repo
+                .accepted_batch_in_tx(&mut self.tx, accepted)
+                .await?;
+            SqliteScanSessionRepo::record_inventory_in_tx(
+                &mut self.tx,
+                &session,
+                session.next_sequence,
+                &verified,
+                now,
+            )
+            .await
+        }
+
+        async fn prepare(
+            &mut self,
+            id: ScanSessionId,
+        ) -> crate::repo::scan::sessions::PreparedScanCompletion {
+            let session = self
+                .repo
+                .get_in_tx(&mut self.tx, id)
+                .await
+                .unwrap()
+                .unwrap();
+            self.repo
+                .prepare_completion_in_tx(
+                    &mut self.tx,
+                    CompleteScanSessionInput {
+                        scan_session_id: id,
+                        expected_storage_root_id: self.root,
+                        expected_root_epoch: 1,
+                        expected_owner_node_id: NodeId(9_000_001),
+                        expected_owner_incarnation_id: INC.parse().unwrap(),
+                        last_sequence: session.next_sequence.checked_sub(1),
+                        observation_count: session.observation_count,
+                        unread: vec![],
+                        completed_at: T0 + time::Duration::minutes(1),
+                    },
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn legacy(&mut self, file: ScanObservation, published: bool) {
+            let scope = if file.evidence.is_some() {
+                ScanScope::Full
+            } else {
+                ScanScope::Inventory
+            };
+            let id = self.start(scope).await;
+            self.record(id, vec![file], published).await.unwrap();
+            self.finish(id).await;
+        }
+
+        async fn proof(&mut self) -> (Option<String>, Option<i64>) {
+            sqlx::query_as(
+                "SELECT verified_at, withheld_location_id FROM inventory_entries
+                 WHERE provider_relative_locator='film.mkv'",
+            )
+            .fetch_one(self.tx.raw_conn())
+            .await
+            .unwrap()
+        }
+    }
+
+    fn film(size: u64) -> ScanObservation {
+        let mut o = observation("film.mkv");
+        o.size_bytes = size;
+        o
+    }
+
+    fn full(size: u64) -> ScanObservation {
+        let mut o = film(size);
+        o.evidence = Some(ScanObservationEvidence {
+            content_hash: format!("blake3:{size:064x}"),
+            size_bytes: size,
+            modified_at: crate::repo::common::iso8601(T0).unwrap(),
+            file_key: None,
+            sidecars: vec![],
+            probe_snapshot: serde_json::json!({}),
+            hash_source: None,
+        });
+        o
+    }
+
+    #[tokio::test]
+    async fn inventory_does_not_treat_an_unpublished_replacement_as_verified() {
+        let mut w = Walks::new().await;
+        w.legacy(full(1), true).await;
+        assert!(w.proof().await.0.is_some());
+        // A protected delivery makes publication return an empty verified set.
+        w.legacy(full(2), false).await;
+        assert_eq!(
+            w.proof().await,
+            (None, None),
+            "full scans preserve a protected address"
+        );
+        w.legacy(film(2), false).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.legacy(full(2), true).await;
+        let (time, hold) = w.proof().await;
+        assert!(time.is_some());
+        assert_eq!(hold, None);
+    }
+
+    #[tokio::test]
+    async fn inventory_preserves_legacy_size_exception_without_inventing_proof() {
+        for size in [1, 2] {
+            let mut w = Walks::new().await;
+            for _ in 0..2 {
+                w.legacy(film(size), false).await;
+                assert_eq!(w.proof().await, (None, (size == 2).then_some(w.location)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_only_inventory_cannot_claim_a_publication() {
+        let mut w = Walks::new().await;
+        let id = w.start(ScanScope::Inventory).await;
+        assert!(matches!(
+            w.record(id, vec![film(1)], true).await,
+            Err(VoomError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_compares_discovery_with_published_facts_before_reusing_proof() {
+        for (size, time, eligible) in [
+            (1, "1970-01-01T01:00:00+01:00", true),
+            (2, "1970-01-01T00:00:00Z", false),
+            (1, "1970-01-01T00:00:00.001Z", false),
+        ] {
+            let mut w = Walks::new().await;
+            let mut file = full(1);
+            let proof = file.evidence.as_mut().unwrap();
+            proof.size_bytes = size;
+            proof.modified_at = time.to_owned();
+            w.legacy(file, true).await;
+            let first = w.proof().await;
+            assert!(first.0.is_some());
+            w.legacy(film(1), false).await;
+            let expected = if eligible {
+                first
+            } else {
+                (None, Some(w.location))
+            };
+            assert_eq!(w.proof().await, expected, "size {size}, time {time}");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_published_time_is_corrupt_even_when_sizes_disagree() {
+        let mut w = Walks::new().await;
+        let mut file = full(1);
+        let proof = file.evidence.as_mut().unwrap();
+        proof.modified_at = "bad-time".to_owned();
+        proof.size_bytes = 2;
+        w.legacy(file, true).await;
+        let id = w.start(ScanScope::Inventory).await;
+        let err = w.record(id, vec![film(1)], false).await.unwrap_err();
+        assert!(matches!(err, VoomError::Database { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn inventory_rejects_a_latest_observation_from_another_root() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(full(1), true).await;
+        w.tx.commit().await.unwrap();
+        let other = seed_second_root(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let original = w.root;
+        w.root = other;
+        let foreign = w.start(ScanScope::Inventory).await;
+        w.record(foreign, vec![film(2)], false).await.unwrap();
+        w.finish(foreign).await;
+        w.root = original;
+        // A later sighting under another root does not supersede this source.
+        w.legacy(film(1), false).await;
+        sqlx::query("UPDATE inventory_entries SET last_session_id=? WHERE storage_root_id=?")
+            .bind(i64::try_from(foreign.0).unwrap())
+            .bind(i64::try_from(original.0).unwrap())
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let next = w.start(ScanScope::Inventory).await;
+        let err = w.record(next, vec![film(2)], false).await.unwrap_err();
+        assert!(matches!(err, VoomError::Database { .. }), "{err}");
+    }
+
+    impl Walks {
+        async fn selected(&mut self) {
+            let id = self
+                .start(ScanScope::Verify(film(1).provider_relative_locator))
+                .await;
+            self.record(id, vec![full(1)], true).await.unwrap();
+            self.finish(id).await;
+        }
+
+        async fn finish(&mut self, id: ScanSessionId) {
+            let prepared = self.prepare(id).await;
+            self.repo
+                .complete_in_tx(&mut self.tx, prepared)
+                .await
+                .unwrap();
+        }
+
+        async fn rejects_before_replacing(&mut self, damage: &str) {
+            sqlx::query(damage)
+                .execute(self.tx.raw_conn())
+                .await
+                .unwrap();
+            let id = self.start(ScanScope::Inventory).await;
+            let result = self.record(id, vec![film(1)], false).await;
+            assert!(
+                matches!(result, Err(VoomError::Database { .. })),
+                "{damage}: {result:?}"
+            );
+            let replaced: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM inventory_entries WHERE last_session_id=?",
+            )
+            .bind(i64::try_from(id.0).unwrap())
+            .fetch_one(self.tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(replaced, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_but_superseded_sighting_cannot_stand_in_for_the_latest_one() {
+        let mut w = Walks::new().await;
+        w.legacy(film(1), false).await;
+        w.legacy(full(2), false).await;
+        w.rejects_before_replacing(
+            "UPDATE inventory_entries SET last_session_id=(SELECT min(id) FROM scan_sessions)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inconsistent_selected_verification_is_not_replaced() {
+        for damage in [
+            "UPDATE scan_sessions SET target_locator='different.mkv'",
+            "UPDATE scan_observations SET ordinal=1",
+            "UPDATE scan_sessions SET observation_count=2",
+            "UPDATE scan_sessions SET root_epoch=2",
+            "UPDATE scan_sessions SET requested_at='bad-time'",
+            "UPDATE scan_sessions SET status='failed',terminal_reason='failed',started_at=NULL,
+             owner_incarnation_id=NULL,location_high_watermark_id=NULL",
+            "UPDATE scan_observations SET evidence_json=NULL",
+            "UPDATE inventory_entries SET missing=1",
+            "UPDATE inventory_entries SET verified_at=NULL",
+            "UPDATE inventory_entries SET verified_at='bad-time'",
+            "UPDATE inventory_entries SET verified_at='1970-01-01T00:00:01Z'",
+            "UPDATE scan_observations SET stability_confirmed_at='bad-time'",
+        ] {
+            let mut w = Walks::new().await;
+            w.selected().await;
+            w.rejects_before_replacing(damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_orphan_outside_the_accepted_batch_invalidates_selected_proof() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.selected().await;
+        w.tx.commit().await.unwrap();
+
+        // Simulate existing corruption without weakening the reader's connection.
+        let mut writer = pool.acquire().await.unwrap();
+        writer.close_on_drop();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let inserted = sqlx::query(
+            "INSERT INTO scan_observations (
+                scan_session_id, batch_sequence, ordinal, provider_relative_locator,
+                provider_object_identity, size_bytes, modified_at, stability_started_at,
+                stability_confirmed_at)
+             SELECT scan_session_id, 1, 0, 'orphan.mkv', 'orphan', size_bytes, modified_at,
+                    stability_started_at, stability_confirmed_at
+             FROM scan_observations WHERE provider_relative_locator='film.mkv'",
+        )
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+        writer.close().await.unwrap();
+
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let current = "SELECT last_session_id FROM inventory_entries WHERE provider_relative_locator='film.mkv'";
+        let prior: i64 = sqlx::query_scalar(current)
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let next = w.start(ScanScope::Inventory).await;
+        let err = w.record(next, vec![film(1)], false).await.unwrap_err();
+        assert!(matches!(err, VoomError::Database { .. }), "{err}");
+        let after: i64 = sqlx::query_scalar(current)
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+        assert_eq!(after, prior);
+    }
+
+    #[tokio::test]
+    async fn the_selected_target_must_be_the_only_observation_in_its_session() {
+        for multi_batch in [false, true] {
+            let mut w = Walks::new().await;
+            let id = w.start(ScanScope::Full).await;
+            if multi_batch {
+                w.record(id, vec![observation("other.mkv")], false)
+                    .await
+                    .unwrap();
+                w.record(id, vec![full(1)], true).await.unwrap();
+            } else {
+                let mut second = observation("other.mkv");
+                second.evidence = full(1).evidence;
+                w.record(id, vec![full(1), second], true).await.unwrap();
+            }
+            w.finish(id).await;
+            w.rejects_before_replacing(
+                "UPDATE scan_sessions SET scope='verify',target_locator='film.mkv'",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_requires_the_root_owner_but_allows_an_earlier_incarnation() {
+        let (pool, db) = fresh_pool().await;
+        seed_other_node_incarnation(&pool, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
+        let mut w = Walks::from_database(pool, db).await;
+        w.selected().await;
+        w.rejects_before_replacing(
+            "UPDATE scan_sessions SET owner_node_id=9000002,
+             owner_incarnation_id='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+        )
+        .await;
+
+        let mut w = Walks::new().await;
+        w.selected().await;
+        sqlx::raw_sql(
+            "INSERT INTO node_incarnations
+            (incarnation_id,node_id,status,started_at,last_seen_at,ended_at,end_reason)
+            VALUES ('cccccccccccccccccccccccccccccccc',9000001,'superseded',
+            '1970-01-01T00:00:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:01Z','superseded');
+            UPDATE scan_sessions SET owner_incarnation_id='cccccccccccccccccccccccccccccccc';",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let prior = w.proof().await;
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, prior);
+    }
+
+    #[tokio::test]
+    async fn a_past_root_epoch_is_valid_history_but_cannot_keep_current_proof() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        sqlx::query("UPDATE scan_sessions SET root_epoch=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+    }
+
+    #[tokio::test]
+    async fn accepted_sightings_survive_interruption_in_any_batch_position() {
+        for position in 0..3 {
+            let mut w = Walks::new().await;
+            let id = w.start(ScanScope::Full).await;
+            for index in 0..3 {
+                let file = if index == position {
+                    full(1)
+                } else {
+                    observation(&format!("{index}.mkv"))
+                };
+                w.record(id, vec![file], index == position).await.unwrap();
+            }
+            w.repo
+                .terminalize_in_tx(
+                    &mut w.tx,
+                    id,
+                    ScanSessionStatus::Failed,
+                    ScanTerminalReason::new("interrupted").unwrap(),
+                    T0,
+                )
+                .await
+                .unwrap();
+            let prior = w.proof().await;
+            assert!(prior.0.is_some());
+            w.legacy(film(1), false).await;
+            assert_eq!(w.proof().await, prior);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_final_batch_must_link_to_its_predecessor_even_when_the_parent_total_agrees() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(1)], false).await.unwrap();
+        w.record(id, vec![observation("other.mkv")], false)
+            .await
+            .unwrap();
+        w.finish(id).await;
+        sqlx::query("UPDATE scan_sessions SET observation_count=3")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.rejects_before_replacing(
+            "UPDATE scan_observation_batches SET cumulative_observation_count=3 WHERE sequence=1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_matching_row_cannot_hide_damage_to_the_batch_or_its_frontier() {
+        for damage in [
+            "UPDATE scan_observations SET ordinal=2 WHERE ordinal=1",
+            "DELETE FROM scan_observations WHERE ordinal=1",
+            "UPDATE scan_sessions SET next_sequence=3,batch_count=3",
+            "UPDATE scan_sessions SET observation_count=4",
+            "UPDATE scan_observation_batches SET accepted_at='bad' WHERE sequence=0",
+            "UPDATE scan_observation_batches SET cumulative_observation_count=3 WHERE sequence=0",
+            "UPDATE scan_observation_batches SET cumulative_observation_count=4 WHERE sequence=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1), observation("other.mkv")], false)
+                .await
+                .unwrap();
+            w.record(id, vec![observation("third.mkv")], false)
+                .await
+                .unwrap();
+            w.finish(id).await;
+            // Free the unrelated entry's FK so a missing ordinal can be simulated.
+            sqlx::query(
+                "DELETE FROM inventory_entries WHERE provider_relative_locator='other.mkv'",
+            )
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.rejects_before_replacing(damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn indexed_full_observations_require_acceptance_time_processing() {
+        for damage in [
+            "UPDATE scan_observation_batches SET published_at_acceptance=0",
+            "UPDATE scan_observations SET evidence_json=NULL",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            remove_batch_update_guard(&pool).await;
+            let mut w = Walks::from_database(pool, db).await;
+            w.legacy(full(1), true).await;
+            w.rejects_before_replacing(damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_selected_file_can_reappear_without_regaining_proof() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.finish(empty).await;
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.selected().await;
+        assert_eq!(
+            w.proof().await,
+            (Some(crate::repo::common::iso8601(T0).unwrap()), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_instants_preserve_selected_and_inherited_proof_without_renewal() {
+        let mut w = Walks::new().await;
+        w.selected().await;
+        let original = w.proof().await;
+        assert!(original.0.is_some());
+        let mut incoming = film(1);
+        incoming.modified_at = T0.to_offset(time::UtcOffset::from_hms(1, 0, 0).unwrap());
+        w.legacy(incoming, false).await;
+        assert_eq!(w.proof().await, original);
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, original);
+        let mut changed = film(1);
+        changed.modified_at += time::Duration::nanoseconds(1);
+        w.legacy(changed, false).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+    }
+}

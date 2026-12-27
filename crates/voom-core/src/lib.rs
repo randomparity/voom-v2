@@ -185,8 +185,8 @@ pub use taxonomy::execution_vocab::{
 };
 pub use taxonomy::scan::{ScanSessionStatus, ScanTerminalReason};
 pub use taxonomy::scan_evidence::{
-    FileKeyFacts, HashSource, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_SIDECARS, ScanObservationEvidence,
-    ScanSidecarEvidence,
+    FileKeyFacts, HashSource, InventoryGroup, InventoryMember, MAX_EVIDENCE_BYTES,
+    MAX_EVIDENCE_SIDECARS, ScanObservationEvidence, ScanSidecarEvidence,
 };
 pub use ticket_operation::{
     NormalizedTicketOperation, TicketOperation, WORKFLOW_OPERATION_NAMESPACE,

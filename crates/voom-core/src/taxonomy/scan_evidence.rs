@@ -11,6 +11,80 @@ use serde_json::Value;
 
 use crate::VoomError;
 
+/// Metadata observed without opening a file for content (ADR 0188).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryMember {
+    pub provider_relative_locator: crate::ProviderRelativeLocator,
+    pub provider_object_identity: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl InventoryMember {
+    /// Apply the walker's held-directory exclusion to singleton sightings too.
+    #[must_use]
+    pub fn allows_locator(locator: &crate::ProviderRelativeLocator) -> bool {
+        !locator
+            .as_str()
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(".voom-held"))
+    }
+}
+
+/// A primary and its sidecars as grouped by one completed inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryGroup {
+    pub primary: InventoryMember,
+    pub sidecars: Vec<InventoryMember>,
+}
+
+impl InventoryGroup {
+    /// Reject malformed, ambiguous or oversized groups before accessing a member.
+    pub fn validate(&self) -> Result<(), VoomError> {
+        if self.primary.kind.is_some() || self.sidecars.len() > MAX_EVIDENCE_SIDECARS {
+            return Err(VoomError::Config(
+                "invalid inventory primary or sidecar count".to_owned(),
+            ));
+        }
+        let mut previous = "";
+        for member in &self.sidecars {
+            let path = member.provider_relative_locator.as_str();
+            if !member.kind.as_deref().is_some_and(is_sidecar_role)
+                || path <= previous
+                || member.provider_relative_locator == self.primary.provider_relative_locator
+            {
+                return Err(VoomError::Config(
+                    "invalid inventory sidecar role or order".to_owned(),
+                ));
+            }
+            previous = path;
+        }
+        for member in std::iter::once(&self.primary).chain(&self.sidecars) {
+            let identity = &member.provider_object_identity;
+            if identity.is_empty()
+                || identity.len() > 4096
+                || identity.contains('\0')
+                || time::OffsetDateTime::parse(
+                    &member.modified_at,
+                    &time::format_description::well_known::Iso8601::DEFAULT,
+                )
+                .is_err()
+                || i64::try_from(member.size_bytes).is_err()
+                || !InventoryMember::allows_locator(&member.provider_relative_locator)
+            {
+                return Err(VoomError::Config(
+                    "invalid inventory member facts".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Inode facts that let the control plane resolve hardlinks without touching
 /// bytes (Unix only; absent on other platforms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,17 +124,22 @@ pub struct ScanSidecarEvidence {
     pub size_bytes: u64,
 }
 
+fn is_sidecar_role(role: &str) -> bool {
+    matches!(
+        role,
+        "external_subtitle" | "external_audio" | "nfo" | "poster" | "trailer"
+    )
+}
+
 impl ScanSidecarEvidence {
     /// Structural validation applied at every trust boundary (wire, database).
     pub fn validate(&self) -> Result<(), VoomError> {
         validate_locator(&self.provider_relative_locator)?;
-        match self.role.as_str() {
-            "external_subtitle" | "external_audio" | "nfo" | "poster" | "trailer" => {}
-            other => {
-                return Err(VoomError::Config(format!(
-                    "sidecar evidence role {other:?} not in sidecar role vocab"
-                )));
-            }
+        if !is_sidecar_role(&self.role) {
+            return Err(VoomError::Config(format!(
+                "sidecar evidence role {:?} not in sidecar role vocab",
+                self.role
+            )));
         }
         validate_blake3_hex(&self.blake3_hex)?;
         Ok(())

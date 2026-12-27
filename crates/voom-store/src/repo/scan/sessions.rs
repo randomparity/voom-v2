@@ -1365,6 +1365,22 @@ async fn validate_completion_observation_distribution_in_tx(
     Ok(())
 }
 
+fn observation_matches_scope(
+    scope: &ScanScope,
+    observation: &ScanObservation,
+    marked: bool,
+) -> bool {
+    match scope {
+        ScanScope::Full => true,
+        ScanScope::Inventory => marked && observation.evidence.is_none(),
+        ScanScope::Verify(target) => {
+            marked
+                && observation.evidence.is_some()
+                && &observation.provider_relative_locator == target
+        }
+    }
+}
+
 /// Decode every observation; return the row count and the evidence-bearing rows
 /// whose batch was not published at acceptance, in discovery order.
 async fn validate_completion_observations_in_tx(
@@ -1395,16 +1411,7 @@ async fn validate_completion_observations_in_tx(
         for row in &rows {
             let observation = decode_observation_row(row)?;
             let marked = published_at_acceptance(row)?;
-            let valid = match &session.scope {
-                ScanScope::Full => true,
-                ScanScope::Inventory => marked && observation.evidence.is_none(),
-                ScanScope::Verify(target) => {
-                    marked
-                        && observation.evidence.is_some()
-                        && &observation.provider_relative_locator == target
-                }
-            };
-            if !valid {
+            if !observation_matches_scope(&session.scope, &observation, marked) {
                 return Err(invalid_completion_ledger(
                     session,
                     "observation violates session scope",
@@ -2119,7 +2126,7 @@ async fn batch_with_predecessor_in_tx(
     sequence: i64,
 ) -> Result<Option<sqlx::sqlite::SqliteRow>, VoomError> {
     sqlx::query(
-        "SELECT batch.request_hash, batch.observation_count, \
+        "SELECT batch.request_hash, batch.observation_count AS batch_observation_count, \
          batch.cumulative_observation_count, batch.previous_sequence, batch.published_at_acceptance, \
          predecessor.sequence AS predecessor_sequence, \
          predecessor.cumulative_observation_count AS predecessor_cumulative_observation_count \
@@ -2345,7 +2352,7 @@ fn batch_outcome_from_row(
     let outcome = ScanBatchOutcome {
         scan_session_id,
         sequence,
-        accepted_observation_count: checked_u64(row, "observation_count")?,
+        accepted_observation_count: checked_u64(row, "batch_observation_count")?,
         cumulative_observation_count: checked_u64(row, "cumulative_observation_count")?,
     };
     if !(1..=1_000).contains(&outcome.accepted_observation_count)

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     StoreTx,
-    repo::common::{i64_from_u64, iso8601, map_row_err},
+    repo::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601},
 };
 use serde::Serialize;
 use sqlx::Row;
@@ -114,6 +114,21 @@ const SELECT_ENTRY: &str =
     JOIN scan_observations o ON o.scan_session_id = i.last_session_id
     AND o.provider_relative_locator = i.provider_relative_locator";
 
+fn entry_state(row: &sqlx::sqlite::SqliteRow) -> Result<(bool, Option<OffsetDateTime>), VoomError> {
+    let missing = match checked_u64(row, "missing")? {
+        0 => false,
+        1 => true,
+        _ => return Err(VoomError::database("invalid inventory missing flag")),
+    };
+    let verified_at = optional_timestamp_column(row, "verified_at")?;
+    if missing && verified_at.is_some() {
+        return Err(VoomError::database(
+            "missing inventory entry has current verification",
+        ));
+    }
+    Ok((missing, verified_at))
+}
+
 fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
     let root = StorageRootId(checked_u64(row, "storage_root_id")?);
     if root.0 != checked_u64(row, "observed_root")? {
@@ -121,19 +136,8 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
             "inventory observation belongs to another root",
         ));
     }
-    let missing = match checked_u64(row, "missing")? {
-        0 => false,
-        1 => true,
-        _ => return Err(VoomError::database("invalid inventory missing flag")),
-    };
-    let verified_at = optional_timestamp_column(row, "verified_at")?
-        .map(iso8601)
-        .transpose()?;
-    if missing && verified_at.is_some() {
-        return Err(VoomError::database(
-            "missing inventory entry has current verification",
-        ));
-    }
+    let (missing, verified_at) = entry_state(row)?;
+    let verified_at = verified_at.map(iso8601).transpose()?;
     let stale = checked_u64(row, "observed_epoch")? != checked_u64(row, "current_epoch")?;
     Ok(InventoryEntry {
         id: InventoryEntryId(checked_u64(row, "id")?),
@@ -149,6 +153,235 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<InventoryEntry, VoomError> {
         missing,
         stale_root: stale,
     })
+}
+
+/// A previous indexed sighting came from a started session. One active
+/// session per root means that source has ended, possibly by interruption.
+fn prior_session(
+    row: &sqlx::sqlite::SqliteRow,
+    current: &ScanSession,
+) -> Result<ScanSession, VoomError> {
+    let prior = super::row_to_mutation_session(row)?;
+    if prior.id.0 >= current.id.0
+        || prior.storage_root_id != current.storage_root_id
+        || prior.owner_node_id != current.owner_node_id
+        || prior.root_epoch > current.root_epoch
+        || !super::has_start_bindings(&prior)
+        || prior.terminal_at.is_none()
+        || checked_u64(row, "superseded")? != 0
+    {
+        return Err(VoomError::database(
+            "invalid or superseded inventory observation source",
+        ));
+    }
+    Ok(prior)
+}
+
+/// Check the referenced batch against both its actual positions and the
+/// session's last accepted batch. Completion audits the entire ledger.
+fn validate_prior_batch(
+    row: &sqlx::sqlite::SqliteRow,
+    session: &ScanSession,
+) -> Result<(), VoomError> {
+    let sequence = checked_u64(row, "batch_sequence")?;
+    let batch = super::validate_batch_link(row, session.id, sequence)?;
+    let count = batch.accepted_observation_count;
+    let ordinal = checked_u64(row, "ordinal")?;
+    let first = checked_u64(row, "first_ordinal")?;
+    let last = checked_u64(row, "last_ordinal")?;
+    let actual = checked_u64(row, "actual_count")?;
+    let frontier = checked_u64(row, "frontier_sequence")?;
+    let total = checked_u64(row, "frontier_total")?;
+    if !super::is_lowercase_sha256(&string_column(row, "request_hash")?)
+        || actual != count
+        || first != 0
+        || last != count - 1
+        || ordinal >= count
+        || frontier.checked_add(1) != Some(session.batch_count)
+        || total != session.observation_count
+        || sequence > frontier
+    {
+        return Err(VoomError::database(
+            "prior inventory batch does not match its accepted positions",
+        ));
+    }
+    // An orphan outside the declared batch can leave every counter intact.
+    if matches!(session.scope, ScanScope::Verify(_))
+        && (total != 1
+            || count != 1
+            || sequence != 0
+            || ordinal != 0
+            || checked_u64(row, "extra_selected_observation")? != 0)
+    {
+        return Err(VoomError::database(
+            "selected inventory source must contain one observation",
+        ));
+    }
+    // The predecessor counts before the source and between the source
+    // and frontier must be possible without rereading unrelated batches.
+    let prefix = batch.cumulative_observation_count - count;
+    if !(sequence..=sequence * 1_000).contains(&prefix) {
+        return Err(super::invalid_batch_link(session.id, sequence));
+    }
+    if sequence != frontier {
+        let previous = checked_u64(row, "frontier_previous")?;
+        let before = checked_u64(row, "before_frontier")?;
+        let last_count = checked_u64(row, "frontier_count")?;
+        let between = frontier - sequence - 1;
+        if previous != frontier - 1
+            || !(1..=1_000).contains(&last_count)
+            || before.checked_add(last_count) != Some(total)
+            || !before
+                .checked_sub(batch.cumulative_observation_count)
+                .is_some_and(|n| (between..=between * 1_000).contains(&n))
+        {
+            return Err(super::invalid_batch_link(session.id, frontier));
+        }
+    }
+    Ok(())
+}
+
+/// Only indexed sightings are considered. Historical full batches processed
+/// at completion never produced an inventory entry.
+fn supports_discovery(
+    row: &sqlx::sqlite::SqliteRow,
+    prior: &super::ScanObservation,
+    scope: &ScanScope,
+    missing: bool,
+    verified_at: Option<OffsetDateTime>,
+) -> Result<bool, VoomError> {
+    let processed = super::published_at_acceptance(row)?;
+    let accepted_at = timestamp_column(row, "accepted_at")?;
+    if !processed || !super::observation_matches_scope(scope, prior, processed) {
+        return Err(VoomError::database(
+            "indexed observation violates acceptance or session scope",
+        ));
+    }
+    if *scope == ScanScope::Inventory {
+        // An unchanged inventory may carry forward an older verification.
+        return Ok(true);
+    }
+    if verified_at.is_some_and(|at| at != accepted_at)
+        || (matches!(scope, ScanScope::Verify(_)) && !missing && verified_at.is_none())
+        || (verified_at.is_some() && prior.evidence.is_none())
+    {
+        return Err(VoomError::database(
+            "inventory verification contradicts direct publication",
+        ));
+    }
+    let Some(proof) = &prior.evidence else {
+        return Ok(false);
+    };
+    // Discovery can precede a replacement. Even a processed full batch
+    // can leave a protected location unpublished.
+    let modified_at = parse_iso8601(&proof.modified_at)?;
+    i64_from_u64(proof.size_bytes, "published inventory size")?;
+    Ok(verified_at.is_some()
+        && modified_at == prior.modified_at
+        && proof.size_bytes == prior.size_bytes)
+}
+
+/// Validate prior proof under the caller's write lock before replacing its
+/// observation reference. Compare instants without rounding or losing offsets.
+async fn unchanged_inventory_paths(
+    tx: &mut StoreTx<'_>,
+    session: &ScanSession,
+    sequence: u64,
+) -> Result<Vec<ProviderRelativeLocator>, VoomError> {
+    // Limit both payload reads and ordinal coverage to the sources this
+    // batch references. Many paths can share one prior batch.
+    let rows = sqlx::query(
+        "WITH prior AS MATERIALIZED (
+            SELECT a.*, i.id AS entry_id, i.verified_at, i.missing, i.withheld_location_id,
+                   o.ordinal AS incoming_ordinal, o.modified_at AS incoming_time,
+                   o.size_bytes AS incoming_size, o.provider_object_identity AS incoming_identity,
+                   EXISTS (SELECT 1 FROM scan_observations later
+                       CROSS JOIN scan_sessions newer ON newer.id=later.scan_session_id
+                       WHERE later.provider_relative_locator=i.provider_relative_locator
+                         AND later.scan_session_id>i.last_session_id
+                         AND later.scan_session_id<o.scan_session_id
+                         AND newer.storage_root_id=i.storage_root_id) AS superseded
+            FROM scan_observations o
+            CROSS JOIN inventory_entries i ON i.storage_root_id=?
+                AND i.provider_relative_locator=o.provider_relative_locator
+            LEFT JOIN scan_observations a ON a.scan_session_id=i.last_session_id
+                AND a.provider_relative_locator=i.provider_relative_locator
+            WHERE o.scan_session_id=? AND o.batch_sequence=?
+            ORDER BY o.ordinal
+         ), positions AS MATERIALIZED (
+            SELECT k.scan_session_id, k.batch_sequence, count(*) AS actual_count,
+                   min(n.ordinal) AS first_ordinal, max(n.ordinal) AS last_ordinal
+            FROM (SELECT DISTINCT scan_session_id, batch_sequence FROM prior) k
+            CROSS JOIN scan_observations n ON n.scan_session_id=k.scan_session_id
+                AND n.batch_sequence=k.batch_sequence
+            GROUP BY k.scan_session_id, k.batch_sequence
+         )
+         SELECT p.*, s.*, pos.actual_count, pos.first_ordinal, pos.last_ordinal,
+                incarnation.node_id=s.owner_node_id AS owner_incarnation_valid,
+                CASE WHEN s.scope='verify' THEN EXISTS (
+                    SELECT 1 FROM scan_observations extra
+                    WHERE extra.scan_session_id=s.id LIMIT 1 OFFSET 1
+                ) ELSE 0 END AS extra_selected_observation,
+                b.request_hash, b.observation_count AS batch_observation_count,
+                b.cumulative_observation_count, b.previous_sequence, b.published_at_acceptance,
+                b.accepted_at, prev.sequence AS predecessor_sequence,
+                prev.cumulative_observation_count AS predecessor_cumulative_observation_count,
+                frontier.sequence AS frontier_sequence,
+                frontier.cumulative_observation_count AS frontier_total,
+                frontier.previous_sequence AS frontier_previous,
+                frontier.observation_count AS frontier_count,
+                preceding.cumulative_observation_count AS before_frontier
+         FROM prior p
+         LEFT JOIN positions pos ON pos.scan_session_id=p.scan_session_id
+             AND pos.batch_sequence=p.batch_sequence
+         LEFT JOIN scan_sessions s ON s.id=p.scan_session_id
+         LEFT JOIN node_incarnations incarnation ON incarnation.incarnation_id=s.owner_incarnation_id
+         LEFT JOIN scan_observation_batches b ON b.scan_session_id=p.scan_session_id
+             AND b.sequence=p.batch_sequence
+         LEFT JOIN scan_observation_batches prev ON prev.scan_session_id=b.scan_session_id
+             AND prev.sequence=b.previous_sequence
+         LEFT JOIN scan_observation_batches frontier ON frontier.scan_session_id=s.id
+             AND frontier.sequence=(SELECT max(sequence) FROM scan_observation_batches
+                                    WHERE scan_session_id=s.id)
+         LEFT JOIN scan_observation_batches preceding ON preceding.scan_session_id=s.id
+             AND preceding.sequence=frontier.previous_sequence
+         ORDER BY p.incoming_ordinal",
+    )
+    .bind(i64_from_u64(session.storage_root_id.0, "inventory root")?)
+    .bind(i64_from_u64(session.id.0, "inventory session")?)
+    .bind(i64_from_u64(sequence, "inventory sequence")?)
+    .fetch_all(tx.raw_conn())
+    .await
+    .map_err(|e| VoomError::database_context("read prior inventory evidence", e))?;
+    let mut paths = Vec::new();
+    for row in rows {
+        checked_u64(&row, "entry_id")?;
+        let source = prior_session(&row, session)?;
+        validate_prior_batch(&row, &source)?;
+        let prior = super::decode_observation_row(&row)?;
+        let (missing, verified_at) = entry_state(&row)?;
+        let withheld = super::optional_file_location_id(&row, "withheld_location_id")?;
+        if withheld.is_some() && verified_at.is_some() {
+            return Err(VoomError::database(
+                "verified inventory location is withheld",
+            ));
+        }
+        let supported = supports_discovery(&row, &prior, &source.scope, missing, verified_at)?;
+        let modified_at = timestamp_column(&row, "incoming_time")?;
+        let size = checked_u64(&row, "incoming_size")?;
+        let identity = string_column(&row, "incoming_identity")?;
+        super::validate_provider_object_identity(&identity)?;
+        if supported
+            && !missing
+            && source.root_epoch == session.root_epoch
+            && prior.modified_at == modified_at
+            && prior.size_bytes == size
+            && prior.provider_object_identity == identity
+        {
+            paths.push(prior.provider_relative_locator);
+        }
+    }
+    Ok(paths)
 }
 
 impl SqliteScanSessionRepo {
@@ -199,6 +432,16 @@ impl SqliteScanSessionRepo {
         verified: &[ProviderRelativeLocator],
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
+        let unchanged = if session.scope == ScanScope::Inventory {
+            if !verified.is_empty() {
+                return Err(VoomError::Conflict(
+                    "inventory cannot publish verification".to_owned(),
+                ));
+            }
+            unchanged_inventory_paths(tx, session, sequence).await?
+        } else {
+            Vec::new()
+        };
         // An unchanged listing can retain the previous verification time, never renew it.
         // Keep the latest verified facts of pre-upgrade locations available unless
         // a sighting contradicts them. Withhold only the affected location, not its aliases.
@@ -206,16 +449,11 @@ impl SqliteScanSessionRepo {
             SELECT o.provider_relative_locator AS path, o.scan_session_id AS session_id,
                    i.verified_at, i.withheld_location_id, l.id AS live_location,
                    o.provider_relative_locator IN (SELECT value FROM json_each(?1)) AS published,
-                   i.missing = 0 AND s.root_epoch = ?2
-                     AND a.provider_object_identity = o.provider_object_identity
-                     AND a.size_bytes = o.size_bytes AND a.modified_at = o.modified_at AS unchanged,
+                   o.provider_relative_locator IN (SELECT value FROM json_each(?2)) AS unchanged,
                    i.id IS NULL AND v.size_bytes = o.size_bytes AS legacy_match
             FROM scan_observations o
             LEFT JOIN inventory_entries i ON i.storage_root_id = ?3
                 AND i.provider_relative_locator = o.provider_relative_locator
-            LEFT JOIN scan_observations a ON a.scan_session_id = i.last_session_id
-                AND a.provider_relative_locator = i.provider_relative_locator
-            LEFT JOIN scan_sessions s ON s.id = a.scan_session_id
             LEFT JOIN file_locations l ON l.storage_root_id = ?3 AND l.address_state = 'rooted'
                 AND l.provider_relative_locator = o.provider_relative_locator AND l.retired_at IS NULL
             LEFT JOIN file_versions v ON v.id = l.file_version_id
@@ -233,7 +471,10 @@ impl SqliteScanSessionRepo {
             withheld_location_id = excluded.withheld_location_id, verified_at = excluded.verified_at";
         sqlx::query(sql)
             .bind(super::serialize_json(verified, "verified scan locators")?)
-            .bind(i64_from_u64(session.root_epoch, "inventory root epoch")?)
+            .bind(super::serialize_json(
+                &unchanged,
+                "unchanged inventory locators",
+            )?)
             .bind(i64_from_u64(session.storage_root_id.0, "inventory root")?)
             .bind(i64_from_u64(session.id.0, "inventory session")?)
             .bind(i64_from_u64(sequence, "inventory sequence")?)

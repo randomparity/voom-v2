@@ -147,7 +147,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 17);
+    assert_eq!(report.migrations_applied, 18);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -157,7 +157,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     assert_eq!(
         applied,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
         ]
     );
 }
@@ -284,7 +284,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 15);
+    assert_eq!(report.migrations_applied, 16);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -351,7 +351,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 14);
+    assert_eq!(upgrade.migrations_applied, 15);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     // Upgrading a running session must preserve its original reconciliation authority.
@@ -663,7 +663,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 12);
+    assert_eq!(upgrade.migrations_applied, 13);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -759,7 +759,7 @@ async fn migration_0048_drops_empty_destructive_commit_tables() {
     apply_through_version(&pool, 10).await;
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 11);
+    assert_eq!(upgrade.migrations_applied, 12);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
          ('commit_intents', 'commit_intent_scope_members')",
@@ -877,7 +877,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
     );
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 10);
+    assert_eq!(upgrade.migrations_applied, 11);
     let after = unindexed(probe_plans(url.clone()).await);
     assert!(after.is_empty(), "FK probes still scan: {after:?}");
 
@@ -941,4 +941,48 @@ async fn migration_0058_keeps_every_replacement() {
         new,
         [(undone_at, None, 0), (None, None, 0), (None, None, 0)]
     );
+}
+
+#[tokio::test]
+async fn migration_0060_leaves_prior_inventory_ungrouped() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 21).await;
+    crate::test_support::seed_test_storage_root(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO node_incarnations (incarnation_id,node_id,status,started_at,last_seen_at)
+         VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',9000001,'active','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z');
+         INSERT INTO scan_sessions(id,storage_root_id,root_epoch,owner_node_id,owner_incarnation_id,status,
+         idle_timeout_seconds,progress_deadline_at,requested_at,started_at,next_sequence,batch_count,observation_count,scope)
+         VALUES (1,9000001,1,9000001,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','running',300,
+         '1970-01-01T00:05:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:01Z',1,1,1,'inventory');
+         INSERT INTO scan_observation_batches(scan_session_id,sequence,request_hash,observation_count,accepted_at,cumulative_observation_count,published_at_acceptance)
+         VALUES (1,0,printf('%064x',1),1,'1970-01-01T00:00:02Z',1,1);
+         INSERT INTO scan_observations(scan_session_id,batch_sequence,ordinal,provider_relative_locator,provider_object_identity,size_bytes,
+         modified_at,stability_started_at,stability_confirmed_at) VALUES (1,0,0,'one.mkv','one',1,'1970-01-01T00:00:00Z','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z');
+         INSERT INTO inventory_entries(storage_root_id,provider_relative_locator,last_session_id) VALUES (9000001,'one.mkv',1);"
+    ).execute(&pool).await.unwrap();
+    assert_eq!(
+        crate::init::init_on(&pool)
+            .await
+            .unwrap()
+            .migrations_applied,
+        1
+    );
+    let state: (String, String, Option<i64>, Option<i64>, i64) = sqlx::query_as(
+        "SELECT i.provider_relative_locator,o.provider_object_identity,
+                i.membership_session_id,s.scoped_lease_id,(SELECT count(*) FROM inventory_groups)
+         FROM inventory_entries i JOIN scan_sessions s ON s.id=i.last_session_id
+         JOIN scan_observations o ON o.scan_session_id=s.id
+             AND o.provider_relative_locator=i.provider_relative_locator WHERE i.id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("one.mkv".into(), "one".into(), None, None, 0));
 }
