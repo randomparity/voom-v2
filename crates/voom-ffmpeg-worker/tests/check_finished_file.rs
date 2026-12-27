@@ -140,7 +140,8 @@ async fn a_complete_conversion_passes() {
     files.original();
     // One of the two audio tracks is left out.
     let maps = ["-i", "original.mkv", "-map", "0:v", "-map", "0:a:0"];
-    let codecs = ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "aac"];
+    // FFmpeg 8.0 prints an error for a sound Opus track (#1358).
+    let codecs = ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "libopus"];
     files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
 
     let result = files.check().await.unwrap();

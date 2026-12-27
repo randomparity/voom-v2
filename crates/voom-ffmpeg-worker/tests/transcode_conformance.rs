@@ -151,6 +151,7 @@ fn ffmpeg_config(preflight: &voom_ffmpeg_worker::FfmpegPreflight) -> FfmpegConfi
         preflight.ffmpeg_version.clone(),
         DEFAULT_PROCESS_TIMEOUT,
     )
+    .with_ffprobe_version(preflight.ffprobe_version.clone())
     .with_pcm_wavex(preflight.pcm_wavex)
     .with_audio_duration(preflight.audio_duration)
     .with_deinterlace_filter(preflight.deinterlace_filter)
@@ -3693,6 +3694,7 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
     };
     for (codec, synthesis, compatibility) in [
         ("opus", None, None),
+        ("opus", Some(1), None),
         ("eac3", Some(1), None),
         ("aac", Some(2), Some(compatibility)),
     ] {

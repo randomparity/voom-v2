@@ -169,6 +169,25 @@ async fn zero_exit_probe_errors_cannot_authorize_packet_observations() {
 }
 
 #[tokio::test]
+async fn the_opus_message_of_ffprobe_8_0_is_no_error() {
+    let message = "[opus @ 0x55] Error parsing Opus packet header.";
+    for (version, status, accepted) in
+        [("8.0.1", 0, true), ("9.0.3", 0, false), ("8.0.1", 1, false)]
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let body = format!(
+            "printf '%s\\n' '{}'; echo '{message}' >&2; exit {status}",
+            record(2, Some(15)).trim_end()
+        );
+        let mut config = probe_config(directory.path(), &body)
+            .with_ffprobe_version(format!("ffprobe version {version}"));
+        config.process_timeout = Duration::from_secs(2);
+        let observed = observe(&config).await;
+        assert_eq!(observed.is_ok(), accepted, "{version} {status}");
+    }
+}
+
+#[tokio::test]
 async fn packet_probe_bounds_both_pipes_and_propagates_nonzero_exit() {
     for (body, expected) in [
         (

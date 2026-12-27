@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::process::{Output, Stdio};
 
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
@@ -28,6 +29,26 @@ fn is_malformed_media_stderr(stderr: &str) -> bool {
 }
 
 /// Classify an unsuccessful process exit. A signal kill is [`FfmpegError::Crashed`].
+/// The messages of a tool that report a fault of the media.
+///
+/// `FFmpeg` 8.0 gives an empty packet to the Opus parser at the end of a file, and so prints one error
+/// for each Opus track of a sound file (#1358). A damaged packet has the same message, but then it
+/// comes again for the same track.
+pub(super) fn error_lines<'a>(messages: &'a str, version: Option<&str>) -> Vec<&'a str> {
+    let from_8_0 = version
+        .and_then(|version| version.split_once(" version "))
+        .is_some_and(|(_, number)| number.trim_start_matches('n').starts_with("8.0"));
+    let mut excused = BTreeSet::new();
+    messages
+        .lines()
+        .filter(|line| {
+            let ending = line.starts_with("[opus @ 0x")
+                && line.ends_with("] Error parsing Opus packet header.");
+            !(line.trim().is_empty() || from_8_0 && ending && excused.insert(*line))
+        })
+        .collect()
+}
+
 /// A structural-input-fault stderr on a real exit is a permanent
 /// [`FfmpegError::MalformedMedia`]; anything else takes the caller's transient constructor
 /// (`FfmpegFailed`/`FfprobeFailed`).

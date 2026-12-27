@@ -237,3 +237,25 @@ async fn an_ffmpeg_that_works_longer_than_the_freeze_limit_is_not_stopped() {
     assert_eq!((result, recorded), (Ok(()), None));
     assert!(started.elapsed() > Duration::from_secs(1));
 }
+
+#[test]
+fn only_one_opus_message_per_track_of_ffmpeg_8_0_is_no_error() {
+    let first = "[opus @ 0x55ab262a2e80] Error parsing Opus packet header.";
+    let second = "[opus @ 0x555c8757e080] Error parsing Opus packet header.";
+    let other = "[matroska,webm @ 0x55ab26263000] Invalid track number 15878";
+    let stock = Some("ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025");
+    let built = Some("ffmpeg version n8.0 Copyright (c) 2000-2025");
+    let two = [first, "", second].join("\n");
+    let damaged = [first, second, other, first].join("\n");
+    for version in [stock, built] {
+        assert!(error_lines(&two, version).is_empty());
+        assert_eq!(error_lines(&damaged, version), [other, first]);
+    }
+    for version in [
+        None,
+        Some("ffmpeg version 8.1"),
+        Some("ffmpeg version 9.0.3"),
+    ] {
+        assert_eq!(error_lines(&two, version), [first, second]);
+    }
+}

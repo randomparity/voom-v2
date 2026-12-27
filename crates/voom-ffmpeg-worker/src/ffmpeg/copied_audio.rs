@@ -12,6 +12,7 @@ use voom_worker_protocol::{AudioStreamRef, MediaTool, ToolRunPurpose};
 
 use super::audio_probe::audio_stream_values;
 use super::probe::probe_json;
+use super::process::error_lines;
 use super::{FfmpegConfig, FfmpegError};
 
 const LINE_LIMIT: u64 = 1024;
@@ -267,7 +268,11 @@ async fn packets(
     Ok(streams.into_iter().map(Stream::fingerprint).collect())
 }
 
-async fn stderr(reader: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> Result<(), FfmpegError> {
+async fn stderr(
+    reader: impl AsyncRead + Unpin,
+    bytes: &mut Vec<u8>,
+    version: Option<&str>,
+) -> Result<(), FfmpegError> {
     reader
         .take(STDERR_LIMIT + 1)
         .read_to_end(bytes)
@@ -276,7 +281,7 @@ async fn stderr(reader: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> Result<(
     if bytes.len() as u64 > STDERR_LIMIT {
         return Err(invalid("probe diagnostic limit exceeded"));
     }
-    if !bytes.is_empty() {
+    if !error_lines(&String::from_utf8_lossy(bytes), version).is_empty() {
         return Err(invalid(
             "packet probe reported errors; check media integrity and configured ffprobe",
         ));
@@ -346,7 +351,7 @@ async fn collect(
     let outcome = timeout(config.process_timeout, async {
         tokio::try_join!(
             packets(stdout, streams, known),
-            stderr(errors, &mut log),
+            stderr(errors, &mut log, config.ffprobe_version.as_deref()),
             async {
                 child
                     .wait()
