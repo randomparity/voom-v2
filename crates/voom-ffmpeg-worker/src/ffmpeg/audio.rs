@@ -48,8 +48,9 @@ pub async fn run_ffmpeg_transcode_audio(
     command
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
-        .arg("-map")
-        .arg("0");
+        // Matroska cannot hold data streams, such as the chapter track of MP4. FFmpeg copies the
+        // chapters themselves.
+        .args(["-map", "0", "-map", "-0:d?"]);
     covers.append_exclusions(&mut command);
     command.arg("-c").arg("copy").args(mp4_text::track_args(
         &mp4_text::tracks(&input_probe),
@@ -247,7 +248,8 @@ fn validate_strict_downmix(
     Ok(())
 }
 
-/// The input indexes of all streams except attachments and covers, split after the last audio one.
+/// The input indexes of all streams except data, attachments and covers, split after the last audio
+/// one.
 fn split_after_last_audio(
     probe: &Value,
     covers: &AudioStepCovers,
@@ -261,7 +263,7 @@ fn split_after_last_audio(
         .flatten()
     {
         let kind = stream.get("codec_type").and_then(Value::as_str);
-        if kind == Some("attachment") {
+        if matches!(kind, Some("data" | "attachment")) {
             continue;
         }
         let index = stream.get("index").and_then(Value::as_u64).ok_or_else(|| {
@@ -446,7 +448,10 @@ fn retained_compatibility_streams<'a>(
     let streams = probe
         .get("streams")
         .and_then(Value::as_array)
-        .ok_or_else(invalid)?;
+        .ok_or_else(invalid)?
+        .iter()
+        .filter(|stream| stream["codec_type"] != "data")
+        .collect::<Vec<_>>();
     if streams.len() != settings.retained_streams.len() {
         return Err(invalid());
     }
@@ -460,7 +465,7 @@ fn retained_compatibility_streams<'a>(
         {
             return Err(invalid());
         }
-        let mut matches = streams.iter().filter(|stream| {
+        let mut matches = streams.iter().copied().filter(|stream| {
             stream.get("index").and_then(Value::as_u64)
                 == Some(u64::from(identity.provider_stream_index))
         });

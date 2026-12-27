@@ -57,3 +57,8 @@ migration reservation 0045 remains consumed and unused.
   unnecessary change to non-audio ordering for this requirement.
 - Do nothing. judgment: cannot meet #765's same-channel companions and
   deterministic primary-source placement requirements.
+
+## Later decision: data streams are not retained (2026-12-27, #1356)
+
+Matroska cannot hold data streams, such as the one in which MP4 has its chapter titles. The audio steps
+leave them out, and the plan does not list them as retained. The chapters themselves are kept.

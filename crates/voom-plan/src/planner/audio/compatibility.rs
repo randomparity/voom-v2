@@ -189,11 +189,15 @@ pub fn resolve_audio_compatibility(
                 "duplicate stream identity: {id}"
             )));
         }
-        retained_streams.push(CompatibilityStreamIdentity {
-            snapshot_stream_id: id.to_owned(),
-            provider_stream_index: index,
-        });
-        if text(stream, "kind")? != "audio" {
+        let kind = text(stream, "kind")?;
+        // Matroska cannot hold data streams, such as the chapter track of MP4.
+        if kind != "data" {
+            retained_streams.push(CompatibilityStreamIdentity {
+                snapshot_stream_id: id.to_owned(),
+                provider_stream_index: index,
+            });
+        }
+        if kind != "audio" {
             continue;
         }
         validate_present_audio_facts(stream)?;
