@@ -61,6 +61,9 @@ async fn packet_digest_proves_order_count_timing_and_missing_duration() {
         record(2, None) + &record(2, Some(20)),
         record(2, Some(15)) + &record(2, None),
         input.replace("SHA256:00", "SHA256:01"),
+        input.replacen("|pts=-7", "|pts=-6", 1),
+        input.replacen("dts=-7", "dts=-6", 1),
+        input.replacen("dts=-7|", "", 1),
     ] {
         let actual = packets(changed.as_bytes(), vec![stream(2)], BTreeSet::from([2]))
             .await
