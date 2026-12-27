@@ -342,6 +342,13 @@ fn insert_stream_tags(
             output.insert(output_key.to_owned(), Value::String(value.to_owned()));
         }
     }
+    // The title of an MP4 track. FFmpeg writes `title` as one, but reads it back as `name`.
+    if !output.contains_key("title")
+        && let Some(name) = tags.get("name").and_then(Value::as_str)
+        && !is_unknown_value(name)
+    {
+        output.insert("title".to_owned(), Value::String(name.to_owned()));
+    }
     for (tag, field) in [
         ("voom_compatibility_stream_id", "id"),
         (

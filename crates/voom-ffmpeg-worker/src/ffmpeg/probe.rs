@@ -11,7 +11,7 @@ use super::process::{classify_process_failure, recorded_output};
 use super::webvtt::has_unnamed_subtitles;
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, SourceTags};
 
-fn is_primary_video(stream: &Value) -> bool {
+pub(super) fn is_primary_video(stream: &Value) -> bool {
     stream.get("codec_type").and_then(Value::as_str) == Some("video")
         && disposition_bool(stream, "attached_pic") != Some(true)
 }
@@ -251,7 +251,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         attachment_count: cover_art::attachment_count(&json),
         forced_subtitle_ordinals,
         has_unnamed_subtitles: has_unnamed_subtitles(&json),
-        mp4_text_subtitles: mp4_text::tracks(&json),
+        mp4_tracks: mp4_text::tracks_with_one_video(&json),
     })
 }
 
