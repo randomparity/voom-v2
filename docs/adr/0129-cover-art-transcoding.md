@@ -45,3 +45,11 @@ projection/video-transcode paths; other readers are unchanged.
   despite the operator's preservation requirement.
 - **Create a scratch-lifecycle helper.** judgment: tempfile already supplies owned cleanup;
   promoting the installed workspace dependency is smaller than another filesystem abstraction.
+
+## Later decision: audio steps keep covers too (2026-12-27, #1335)
+
+An audio conversion copied everything else with `-map 0`, and a cover became an ordinary video track
+or, beside another attachment, made FFmpeg fail. Both kinds of audio step now leave covers out of
+their stream maps, attach them again after the other attachments and compare them, as a video
+conversion does. Their output is always Matroska, so they refuse the same cover formats before the
+audio is encoded.

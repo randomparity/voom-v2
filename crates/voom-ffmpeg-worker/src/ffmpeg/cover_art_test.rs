@@ -7,6 +7,7 @@ fn cover() -> CoverArt {
         filename: Some("cover.jpg".to_owned()),
         mime_type: Some("image/jpeg".to_owned()),
         title: Some("Poster".to_owned()),
+        language: None,
     }
 }
 

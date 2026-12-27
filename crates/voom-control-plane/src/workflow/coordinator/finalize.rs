@@ -38,7 +38,7 @@ use crate::workflow::ticket_results::PolicyVerificationTicketResult;
     reason = "fields mirror the NewFilePhaseSummary produced_*/reprobe_* id columns"
 )]
 pub(super) struct ProducedRefs {
-    file_version_id: Option<FileVersionId>,
+    pub(super) file_version_id: Option<FileVersionId>,
     file_location_id: Option<FileLocationId>,
     artifact_handle_id: Option<ArtifactHandleId>,
     artifact_verification_id: Option<ArtifactVerificationId>,

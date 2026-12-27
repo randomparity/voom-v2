@@ -511,8 +511,9 @@ new run works on that one. This is the original, or a result of an earlier run o
 that is still in staging. An edited file needs usable probe evidence for this, as described above.
 A converted file that is still in the library becomes a new file of its own, and the new result gets
 another name if that one is taken. This waits for a later scan while a job still works on the file.
-An interrupted job that is still `open` counts too, also after you resumed it, until you end it with
-`voom job cancel`. So does a delivery that needs recovery, until it is recovered.
+An interrupted job that is still `open` counts too, until you resume it or end it with
+`voom job cancel`. So does a delivery that needs recovery, until it is recovered, and a check of the
+converted file that you asked for and that no node has run yet.
 
 A scan that cannot read a folder or a file leaves what it knows in there as it is, and scans the
 rest. The log of the node agent names what it could not list after `the scan could not read these
@@ -1007,11 +1008,26 @@ wrote are removed separately; see "Worker output in staging" below.
   A file is left out if one step of a phase made a new version of it, and another step of
   that phase failed or had not ended. The resume goes on with the other files and ends with
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
-  delivered. To avoid this, give each step that changes the file its own phase.
+  delivered. To avoid this, give each step that changes the file its own phase. If a scan finds that
+  version gone, the next resume does the phase again.
   A file is also left out if a scan went back to an earlier version because its converted file is
-  gone or has changed. Start a new run to convert it again.
-  The caller must ensure the prior executor is stopped; the flag does not fence
-  a concurrent executor. Omitting the flag starts fresh execution.
+  gone or has changed. Each later resume leaves it out too, also if the converted file is back, and
+  ends with the same error. Start a new run to convert it again.
+  The same goes for a file that another job has converted since the prior job. The error names that
+  job. If it was interrupted, resume it. Otherwise a new run goes on with the newer version. A file
+  that the other job finished for the same policy version is left out without an error, but still
+  counts as `failed` in the resumed job, which did not finish it. It is delivered as the other job was
+  told to, not with the output folder of the resumed job.
+  If the other job stopped after it converted a file but before it recorded that phase, the whole
+  resume is still refused. Resume that other job first. If another step of that phase had failed, this
+  does not help, and only a new run goes on.
+  If the prior job is still `open`, for example after a power cut, the resume cancels it with the
+  reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
+  already runs is not stopped and can still finish, beside the same step of the new job. So stop the
+  prior executor first, and also the node agent if it still works on such a step.
+  If a resume was interrupted too, resume that newest job, not the first one again: only the job
+  that you name is ended. After a power cut, `voom job list --state open` shows it.
+  Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time
   and moves almost no data for that long, the step fails with "froze" and is tried again (ADR
   [0179](../adr/0179-a-frozen-tool-is-stopped.md)). This
@@ -1085,11 +1101,27 @@ read-only while the run is in flight — reads never block the running writer.
 
   `total` is every input file. A file that finished the whole policy counts as
   `completed` or, when its last phase had nothing to do, `skipped`. A file whose
-  latest phase was blocked counts as `failed`. `remaining` is every other file: not
-  started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  latest phase was blocked, or that a resume left out as described above, counts as
+  `failed`. `remaining` is every other file: not started, stopped partway, or not yet delivered. It is
+  `0` for a successful run.
   When a failure stops the whole run (the default), the file that failed also
   counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.
+
+  A new run does not make up for phases that an earlier job missed. If that job converted a file
+  and was then interrupted, or a later step failed, the new run finds the converted version, may have
+  nothing to do and counts the file as `skipped`. Its output then lists the file under `unfinished`:
+
+  ```json
+  "unfinished": [{ "branch_id": "movie.mkv", "file_version_id": 42, "unfinished_job_id": 7 }]
+  ```
+
+  Resume that job with `--resume-job-id 7` to do the missing phases and deliver the file. Use the
+  settings of that job, as described above for a resume, not those of the new run. This does not make
+  the new run fail. That resume leaves out, without an error, the files that the new run finished for
+  the same policy version. Only `execute` shows this list, not `report --job-id`. A file is not listed if the
+  earlier job stopped inside the phase that converted it. If another step of that phase was still
+  missing, a resume leaves the file out as well.
 
   `summary.dispatch_count` is how many times work was handed to a worker, on any node.
   A second attempt after a crash counts again, and so does an audio extraction or synthesis that reuses an
@@ -1151,7 +1183,7 @@ Worker output that VOOM kept (see "Worker output in staging") is outside `.commi
 
 A run that was interrupted or crashed may leave its job `open` instead, and its
 ready tickets can then still start. Check with `voom job show --job-id <JOB_ID>`.
-If the job is still open and nothing is running it, cancel it with
+If the job is still open and nothing is running it, resume it, which also ends it, or cancel it with
 `voom job cancel --job-id <JOB_ID> --reason <REASON>`.
 
 ### Find out why a file was changed, skipped or blocked
@@ -1258,9 +1290,10 @@ result lists those it tried to replace under `replacements`. One with an `error`
 this does not fail the run. Every library root of the files needs a holding time, or the run does not
 start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 
-The run replaces only originals that it converted itself. If it is interrupted, files that were
-already finished are not replaced when you resume it. Use `voom original replace --job <job_id>` for
-these, and for files that an earlier job converted.
+The run replaces only originals that it converted itself. A run with `--resume-job-id` also replaces
+those that the interrupted run converted, also if that one had no `--replace-originals`. It does this
+one file after the other, before it converts anything, which can take long for many files. Use
+`voom original replace --job <job_id>` for files that another job converted.
 
 ### Delete held originals
 
@@ -1353,6 +1386,13 @@ or produce library-wide before/after reports.
   italic, bold and underline. Other styling, positioning, speaker names, cue names and
   cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
+- Video and audio conversions to MKV keep JPEG, PNG, GIF and TIFF covers as attachments, after the
+  other attachments. An MP4 file with a cover in another format, such as BMP, is refused. In MKV,
+  images of other formats are ordinary attachments and are kept.
+- Matroska cannot hold the text subtitles of an MP4 file (`mov_text`). A video or audio conversion
+  to MKV turns them into SRT. Text, timing, language, title, flags, italic, bold, underline,
+  colour and size are kept. Positions are lost. FFmpeg 8.0 and older do not read the title of an
+  MP4 track, so it is lost with them.
 - Extracted audio of same-stem, different-extension siblings in one directory can
   still collide at output promotion. Scope the run to one sibling or choose an
   output directory that does not already contain the rendered artifact name.

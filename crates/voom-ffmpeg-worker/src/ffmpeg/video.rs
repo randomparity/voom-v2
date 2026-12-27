@@ -11,6 +11,7 @@ use super::args::{
     keyframe_args, video_codec_args,
 };
 use super::cover_art;
+use super::mp4_text;
 use super::options;
 use super::probe::probe_output;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
@@ -80,6 +81,7 @@ pub async fn run_ffmpeg_transcode(
         "-map_metadata",
         "0",
     ]);
+    command.args(mp4_text::track_args(source.mp4_text_subtitles, container));
     command.args(conversion_tag_args(request, source.tags, &codec_args));
     if !request.copy_video {
         for tag in source.statistics_tags {

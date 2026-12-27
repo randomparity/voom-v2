@@ -31,7 +31,8 @@ fn file_progress(branch_id: &str, state: FileProgressState) -> FileProgress {
         input_ordinal: 0,
         admission_tier: FileAdmissionTier::Pending,
         state,
-        next_phase_ordinal: 0,
+        // A resume puts a finished file whose result is lost back to the first phase.
+        next_phase_ordinal: u32::from(state == FileProgressState::Terminal),
         admitted_at: None,
         terminal_at: None,
     }
@@ -39,8 +40,9 @@ fn file_progress(branch_id: &str, state: FileProgressState) -> FileProgress {
 
 #[test]
 fn progress_counts_of_a_finished_run_use_the_latest_outcome_per_file() {
-    let files = ["a.mkv", "b.mkv", "c.mkv"]
+    let mut files = ["a.mkv", "b.mkv", "c.mkv", "lost.mkv"]
         .map(|branch| file_progress(branch, FileProgressState::Terminal));
+    files[3].next_phase_ordinal = 0;
     let counts = super::progress_counts(
         &files,
         [
@@ -48,14 +50,15 @@ fn progress_counts_of_a_finished_run_use_the_latest_outcome_per_file() {
             ("a.mkv", 0, FilePhaseOutcome::Skipped),
             ("b.mkv", 0, FilePhaseOutcome::Blocked),
             ("c.mkv", 0, FilePhaseOutcome::Skipped),
+            ("lost.mkv", 0, FilePhaseOutcome::Committed),
         ],
     );
     assert_eq!(
         counts,
         super::ProgressCountsView {
-            total: 3,
+            total: 4,
             completed: 1,
-            failed: 1,
+            failed: 2,
             skipped: 1,
             remaining: 0,
         }

@@ -7,14 +7,13 @@
 
 use std::collections::BTreeMap;
 
-use voom_core::{FileVersionId, JobId, TicketId, VoomError};
-use voom_store::repo::execution::tickets::TicketState;
+use voom_core::{FileAssetId, FileVersionId, JobId, TicketId, VoomError};
 use voom_store::repo::execution::workflow_progress::{
     FileAdmissionTier, FileProgress, FileProgressState, NewFileProgress,
 };
 use voom_store::repo::execution::workflow_summaries::{
     FilePhaseOutcome, FilePhaseSummary, FileRunHistory, FileRunStart, NewFileRunHistory,
-    NewFileRunStart,
+    NewFileRunStart, OtherResult,
 };
 use voom_store::repo::media::identity::FileLocationAddress;
 
@@ -36,7 +35,11 @@ pub(super) struct PreparedResumeSeed {
 
 #[derive(Debug)]
 pub(super) struct ResumePreparation {
+    pub(super) prior_job_id: JobId,
     pub(super) files: Vec<PhaseFile>,
+    /// The files that the prior run finished, with the versions that it made. Without those that a
+    /// phase blocked.
+    pub(super) finished: Vec<(FileAssetId, Vec<FileVersionId>)>,
     pub(super) run_starts: Vec<NewFileRunStart>,
     pub(super) history: Vec<NewFileRunHistory>,
     pub(super) seeds: Vec<PreparedResumeSeed>,
@@ -44,6 +47,13 @@ pub(super) struct ResumePreparation {
     /// Why the first of the half-done files is left out.
     pub(super) left_out: Option<VoomError>,
     pub(super) max_in_flight_files: u32,
+}
+
+/// What a resume adds to the job that it opens.
+pub(super) struct ResumedJob {
+    /// It ends if it is still open.
+    pub(super) prior_job_id: JobId,
+    pub(super) terminal_progress: Vec<NewFileProgress>,
 }
 
 /// The path that names a file, and whether the file is there now.
@@ -57,15 +67,19 @@ struct PriorBranch<'a> {
     progress: &'a FileProgress,
     rows: &'a [&'a FilePhaseSummary],
     inherited: &'a [&'a FileRunHistory],
+    /// What another job did, if it made the present version of the file.
+    made_since: Option<OtherResult>,
 }
 
 struct PreparedResumeBranch {
     survivor: Option<PhaseFile>,
+    /// No phase is left and none was blocked.
+    finished: bool,
     run_start: NewFileRunStart,
     history: Vec<NewFileRunHistory>,
     seeds: Vec<PreparedResumeSeed>,
     terminal_progress: Option<NewFileProgress>,
-    left_out: Option<VoomError>,
+    left_out: Option<String>,
 }
 
 /// A file that cannot go on, or that has nothing left to do.
@@ -74,6 +88,8 @@ struct LeftOut {
     blocked: Option<(u32, Vec<TicketId>)>,
     /// Why it cannot go on.
     reason: Option<String>,
+    /// Its result is lost or outdated, so each later resume leaves it out as well and says so.
+    needs_new_run: bool,
 }
 
 impl ControlPlane {
@@ -181,18 +197,16 @@ impl ControlPlane {
             .workflow_summaries()
             .file_run_history_for_job(prior_job_id)
             .await?;
-        let window = self
-            .workflow_progress()
-            .file_window(prior_job_id)
-            .await?
-            .ok_or_else(|| {
-                resume_incomplete(format!("missing file window for job {prior_job_id}"))
-            })?;
+        let max_in_flight_files = self.prior_file_window(prior_job_id).await?;
         let progress = self
             .workflow_progress()
             .file_progress_for_job(prior_job_id)
             .await?;
         validate_branch_sets(&files, &starts, &rows, &inherited, &progress)?;
+        let made_by_others = self
+            .workflow_summaries()
+            .versions_made_by_other_jobs(prior_job_id)
+            .await?;
 
         let starts = starts
             .into_iter()
@@ -204,11 +218,12 @@ impl ControlPlane {
             .collect::<BTreeMap<_, _>>();
         let (rows_by_branch, inherited_by_branch) = index_prior_rows(&rows, &inherited);
         let mut survivors = Vec::with_capacity(files.len());
+        let mut finished = Vec::new();
         let mut run_starts = Vec::with_capacity(files.len());
         let mut history = Vec::new();
         let mut seeds = Vec::new();
         let mut terminal_progress = Vec::new();
-        let mut left_out = None;
+        let mut left_out = Vec::new();
         for file in files {
             let start = starts.get(&file.branch_id).ok_or_else(|| {
                 resume_incomplete(format!("missing start for branch {}", file.branch_id))
@@ -222,6 +237,8 @@ impl ControlPlane {
             let inherited_rows = inherited_by_branch
                 .get(file.branch_id.as_str())
                 .map_or(&[][..], Vec::as_slice);
+            let asset_id = file.asset_id;
+            let made_since = made_by_others.get(&file.version_id).copied();
             let prepared = self
                 .prepare_resume_branch(
                     prior_job_id,
@@ -231,18 +248,22 @@ impl ControlPlane {
                         progress,
                         rows: branch_rows,
                         inherited: inherited_rows,
+                        made_since,
                     },
                     phase_count,
                 )
                 .await?;
             run_starts.push(prepared.run_start);
             history.extend(prepared.history);
+            if prepared.finished {
+                let versions = prepared.seeds.iter();
+                let made = versions.filter_map(|seed| seed.produced.file_version_id);
+                finished.push((asset_id, made.collect()));
+            }
             seeds.extend(prepared.seeds);
             terminal_progress.extend(prepared.terminal_progress);
-            left_out = left_out.or(prepared.left_out);
-            if let Some(file) = prepared.survivor {
-                survivors.push(file);
-            }
+            left_out.extend(prepared.left_out);
+            survivors.extend(prepared.survivor);
         }
         history.sort_by(|left, right| {
             left.branch_id
@@ -250,14 +271,24 @@ impl ControlPlane {
                 .then(left.phase_ordinal.cmp(&right.phase_ordinal))
         });
         Ok(ResumePreparation {
+            prior_job_id,
             files: survivors,
+            finished,
             run_starts,
             history,
             seeds,
             terminal_progress,
-            left_out,
-            max_in_flight_files: window.max_in_flight_files,
+            left_out: (!left_out.is_empty())
+                .then(|| VoomError::PolicyExecution(left_out.join("; "))),
+            max_in_flight_files,
         })
+    }
+
+    async fn prior_file_window(&self, prior_job_id: JobId) -> Result<u32, VoomError> {
+        let window = self.workflow_progress().file_window(prior_job_id).await?;
+        window
+            .map(|window| window.max_in_flight_files)
+            .ok_or_else(|| resume_incomplete(format!("missing file window for job {prior_job_id}")))
     }
 
     /// Gives each file the branch id of the prior run. A file can be at another path since then.
@@ -307,9 +338,7 @@ impl ControlPlane {
         {
             return leave_out(&file, &prior, left_out, &state, phase_history, phase_count);
         }
-        let retry = self
-            .enter_failed_phase_again(&mut prior, &mut state, &mut phase_history)
-            .await?;
+        let retry = Self::enter_failed_phase_again(&mut prior, &mut state, &mut phase_history);
         let terminal = !retry && prior.progress.state == FileProgressState::Terminal;
         merge_prior_rows(&file.branch_id, &mut phase_history, prior.rows)?;
         let mut seeds = prior_row_seeds(&file.branch_id, prior.rows);
@@ -375,6 +404,8 @@ impl ControlPlane {
         let history = history_rows(&file.branch_id, &phase_history);
         let terminal_progress =
             terminal.then(|| terminal_resume_progress(prior.progress, &file, phase_count));
+        let is_blocked = |outcome: &FilePhaseOutcome| *outcome == FilePhaseOutcome::Blocked;
+        let finished = terminal && !phase_history.values().any(is_blocked);
         let survivor = (!terminal).then(|| {
             file.ordinal = prior.progress.input_ordinal;
             file.admission_tier = resume_admission_tier(prior.progress);
@@ -384,6 +415,7 @@ impl ControlPlane {
         });
         Ok(PreparedResumeBranch {
             survivor,
+            finished,
             run_start,
             history,
             seeds,
@@ -402,11 +434,47 @@ impl ControlPlane {
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
     ) -> Result<Option<LeftOut>, VoomError> {
-        if file.version_id == state.recorded_tip {
+        let changed = file.version_id != state.recorded_tip;
+        let made_since = prior
+            .made_since
+            .filter(|_| file.version_id > state.recorded_tip);
+        // Then nothing is left to do for the file, and the user need not hear of it.
+        let done = made_since.is_some_and(|other| other.finished);
+        let made_since = made_since.map(|other| {
+            format!(
+                "job {} recorded a newer version of it, {}; resume that job if it was interrupted, \
+                 otherwise start a new run",
+                other.job_id, file.version_id
+            )
+        });
+        if needs_new_run(prior.progress, state) {
+            let reason = made_since.unwrap_or_else(|| {
+                "an earlier resume left it out, because the result of its phases was lost or \
+                 outdated; start a new run"
+                    .to_owned()
+            });
+            return Ok(Some(LeftOut {
+                blocked: None,
+                reason: (!done).then_some(reason),
+                needs_new_run: true,
+            }));
+        }
+        if !changed {
             return Ok(None);
         }
-        if self.is_retired(state.recorded_tip).await? {
-            let left_out = self.lost_result(prior_job_id, file, prior, state).await?;
+        let superseded = match made_since {
+            None if self.is_retired(state.recorded_tip).await? => Some(format!(
+                "its converted file, version {}, is gone or has changed; a new run works on \
+                 version {} again",
+                state.recorded_tip, file.version_id
+            )),
+            made_since => made_since,
+        };
+        if let Some(reason) = superseded {
+            let mut left_out = self
+                .superseded_result(prior_job_id, prior, state, reason)
+                .await?;
+            left_out.reason.take_if(|_| done);
             return Ok(Some(left_out));
         }
         let half_done = |ordinal, ticket_ids| LeftOut {
@@ -415,6 +483,7 @@ impl ControlPlane {
                 "phase {ordinal} made its version {}, but not every step of the phase succeeded",
                 file.version_id
             )),
+            needs_new_run: false,
         };
         if let Some(last) = prior.rows.last()
             && last.outcome == FilePhaseOutcome::Blocked
@@ -438,15 +507,16 @@ impl ControlPlane {
         Ok(version.is_some_and(|version| version.retired_at.is_some()))
     }
 
-    /// The result of the prior run is gone, and the file is back at an earlier version. The phases
-    /// that made the result are recorded as done, so only a new run can do them again. A file that
-    /// was finished stays finished, also one that the policy blocked, which has no tickets.
-    async fn lost_result(
+    /// The result of the prior run is gone and the file is back at an earlier version, or another job
+    /// has made a newer one. The phases that the prior run recorded do not hold for that version, so
+    /// only a new run can go on with it. A file that was finished stays finished, also one that the
+    /// policy blocked, which has no tickets.
+    async fn superseded_result(
         &self,
         prior_job_id: JobId,
-        file: &PhaseFile,
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
+        reason: String,
     ) -> Result<LeftOut, VoomError> {
         let mut ended = false;
         let blocked = match prior.rows.last() {
@@ -467,41 +537,32 @@ impl ControlPlane {
             }
         };
         let finished = prior.progress.state == FileProgressState::Terminal && ended;
-        let reason = (!finished).then(|| {
-            format!(
-                "its converted file, version {}, is gone or has changed; a new run works on \
-                 version {} again",
-                state.recorded_tip, file.version_id
-            )
-        });
-        Ok(LeftOut { blocked, reason })
+        Ok(LeftOut {
+            blocked,
+            reason: (!finished).then_some(reason),
+            needs_new_run: !finished,
+        })
     }
 
-    /// Whether a failed step blocked the file. Its phase then counts as not begun, so that the step
-    /// is tried again (ADR 0009).
-    async fn enter_failed_phase_again(
-        &self,
+    /// Whether a phase with steps blocked the file, which is still at the version that the phase began
+    /// with. The phase then counts as not begun, so that its steps are tried again (ADR 0009).
+    fn enter_failed_phase_again(
         prior: &mut PriorBranch<'_>,
         state: &mut PriorBranchState,
         phase_history: &mut BTreeMap<u32, FilePhaseOutcome>,
-    ) -> Result<bool, VoomError> {
+    ) -> bool {
         let Some((last, finished)) = prior.rows.split_last() else {
-            return Ok(false);
+            return false;
         };
-        // The planner blocks a file without a failed ticket.
-        if last.outcome != FilePhaseOutcome::Blocked
-            || !self
-                .ticket_states(&last.ticket_ids)
-                .await?
-                .contains(&TicketState::Failed)
-        {
-            return Ok(false);
+        // The planner blocks a file without tickets.
+        if last.outcome != FilePhaseOutcome::Blocked || last.ticket_ids.is_empty() {
+            return false;
         }
         phase_history.remove(&last.phase_ordinal);
         prior.rows = finished;
         state.next_ordinal = last.phase_ordinal;
         state.phase_complete = false;
-        Ok(true)
+        true
     }
 
     async fn validate_resume_lineage(
@@ -570,6 +631,10 @@ fn leave_out(
 ) -> Result<PreparedResumeBranch, VoomError> {
     merge_prior_rows(&file.branch_id, &mut phase_history, prior.rows)?;
     let mut seeds = prior_row_seeds(&file.branch_id, prior.rows);
+    let mut progress = terminal_resume_progress(prior.progress, file, phase_count);
+    if left_out.needs_new_run {
+        progress.next_phase_ordinal = 0;
+    }
     if let Some((ordinal, ticket_ids)) = left_out.blocked {
         let outcome = FilePhaseOutcome::Blocked;
         merge_phase_outcome(&file.branch_id, &mut phase_history, ordinal, outcome)?;
@@ -588,6 +653,7 @@ fn leave_out(
     }
     Ok(PreparedResumeBranch {
         survivor: None,
+        finished: false,
         run_start: NewFileRunStart {
             branch_id: file.branch_id.clone(),
             starting_file_version_id: state.recorded_tip,
@@ -595,13 +661,10 @@ fn leave_out(
         },
         history: history_rows(&file.branch_id, &phase_history),
         seeds,
-        terminal_progress: Some(terminal_resume_progress(prior.progress, file, phase_count)),
-        left_out: left_out.reason.map(|reason| {
-            VoomError::PolicyExecution(format!(
-                "file {} cannot be resumed: {reason}",
-                file.branch_id
-            ))
-        }),
+        terminal_progress: Some(progress),
+        left_out: left_out
+            .reason
+            .map(|reason| format!("file {} cannot be resumed: {reason}", file.branch_id)),
     })
 }
 
@@ -845,12 +908,20 @@ fn validate_prior_row_shape(
     })
 }
 
+/// Whether an earlier resume left the file out because its result was lost or outdated. [`leave_out`]
+/// put the cursor back to the first phase then, although all phases are recorded.
+fn needs_new_run(progress: &FileProgress, state: &PriorBranchState) -> bool {
+    progress.state == FileProgressState::Terminal
+        && progress.next_phase_ordinal == 0
+        && state.next_ordinal > 0
+}
+
 fn validate_prior_progress(
     start: &FileRunStart,
     progress: &FileProgress,
     state: &PriorBranchState,
 ) -> Result<(), VoomError> {
-    if progress.next_phase_ordinal != state.next_ordinal {
+    if progress.next_phase_ordinal != state.next_ordinal && !needs_new_run(progress, state) {
         return Err(resume_incomplete(format!(
             "branch {} cursor {} disagrees with phase-row tail {}",
             start.branch_id, progress.next_phase_ordinal, state.next_ordinal
@@ -858,7 +929,8 @@ fn validate_prior_progress(
     }
     match progress.state {
         FileProgressState::Pending => {
-            if state.next_ordinal != start.starting_phase_ordinal || state.phase_complete {
+            // A resume also takes in files that only need their delivery.
+            if state.next_ordinal != start.starting_phase_ordinal {
                 return Err(resume_incomplete(format!(
                     "pending branch {} already has completed phase work",
                     start.branch_id

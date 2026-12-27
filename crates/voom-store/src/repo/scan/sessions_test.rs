@@ -2437,6 +2437,49 @@ async fn reconciliation_page_sql_is_indexed_bounded_and_set_based() {
     );
 }
 
+/// Issue #1342: without statistics, `SQLite` compared all files of the library with each other.
+#[tokio::test]
+async fn completion_looks_each_file_up() {
+    let (pool, _tmp) = fresh_pool().await;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::COMPLETION_CANDIDATES_SQL
+    ))
+    .bind(1_i64)
+    .bind(1_i64)
+    .bind(1_i64)
+    .bind("[]")
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let steps: Vec<_> = plan.into_iter().map(|(_, _, _, step)| step).collect();
+    for step in &steps {
+        assert!(!step.contains("AUTOMATIC"), "{steps:#?}");
+        let whole_tables = [
+            "found",
+            "main",
+            "member",
+            "version",
+            "beside",
+            "observation",
+        ];
+        assert!(
+            whole_tables
+                .iter()
+                .all(|table| !step.starts_with(&format!("SCAN {table}"))),
+            "{steps:#?}"
+        );
+    }
+    for table in ["found", "beside"] {
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.starts_with(&format!("SEARCH {table} "))),
+            "{steps:#?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn lifecycle_and_batch_mutations_remain_owned_by_the_callers_transaction() {
     let (pool, _tmp) = fresh_pool().await;

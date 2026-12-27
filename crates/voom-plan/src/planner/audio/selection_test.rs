@@ -561,7 +561,8 @@ fn eac3_transcode_requires_layout_facts_only_when_encoding() {
     for (channels, layout) in [
         (serde_json::Value::Null, serde_json::json!("stereo")),
         (serde_json::json!(u64::MAX), serde_json::json!("stereo")),
-        (serde_json::json!(2), serde_json::Value::Null),
+        (serde_json::json!(3), serde_json::Value::Null),
+        (serde_json::json!(6), serde_json::Value::Null),
     ] {
         let mut snapshot = snapshot_with_audio_facts(vec![audio_fact(Some(false))]);
         snapshot.stream_summary["streams"][1]["channels"] = channels;
@@ -580,6 +581,20 @@ fn eac3_transcode_requires_layout_facts_only_when_encoding() {
             transcode_audio_shape(&snapshot, "eac3", AUDIO_TRANSCODE_CONTAINER, None),
             AudioPlanShape::NoOp,
             "a true no-op does not invoke the encoder"
+        );
+    }
+}
+
+#[test]
+fn eac3_transcode_takes_one_and_two_channels_without_a_layout() {
+    for channels in [1, 2] {
+        let mut snapshot = snapshot_with_audio_facts(vec![audio_fact(Some(false))]);
+        snapshot.stream_summary["streams"][1]["channels"] = serde_json::json!(channels);
+        snapshot.stream_summary["streams"][1]["channel_layout"] = serde_json::Value::Null;
+        assert_eq!(
+            transcode_audio_shape(&snapshot, "eac3", AUDIO_TRANSCODE_CONTAINER, None),
+            AudioPlanShape::Planned,
+            "{channels}"
         );
     }
 }

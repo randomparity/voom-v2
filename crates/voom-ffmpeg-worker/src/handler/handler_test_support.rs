@@ -156,5 +156,6 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,
+        mp4_text_subtitles: Vec::new(),
     }
 }

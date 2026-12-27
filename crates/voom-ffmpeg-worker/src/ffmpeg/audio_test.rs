@@ -731,7 +731,7 @@ async fn ordinary_companion_does_not_inherit_compatibility_identity() {
 async fn ac3_rejects_unsupported_source_facts_before_creating_output() {
     for (channels, layout) in [
         (None, Some("stereo")),
-        (Some(2), None),
+        (Some(6), None),
         (Some(0), Some("stereo")),
         (Some(2), Some("mono")),
         (Some(3), Some("3.0")),
@@ -835,7 +835,8 @@ async fn eac3_rejects_unsupported_source_facts_before_encoding() {
         (Some(2), Some("mono")),
         (Some(0), Some("stereo")),
         (None, Some("stereo")),
-        (Some(2), None),
+        (Some(3), None),
+        (Some(6), None),
         (Some(2), Some("")),
         (Some(6), Some("unknown")),
     ] {

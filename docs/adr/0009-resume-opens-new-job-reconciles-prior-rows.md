@@ -202,3 +202,50 @@ tried again in a new run over the whole input set.
   error that names the file, unless something else fails.
 - The same rule holds for a successful verification. As it makes no new version, the resume begins
   that phase again.
+
+## Later decision: the prior job ends (2026-12-27, #1339)
+
+An interrupted job stayed `Open` after its resume. Its ready steps could still be leased and ran
+beside the new job, and its files counted as being worked on. The transaction that opens the new job
+now cancels the prior one if it is still open. The event names the new job. A resume that is refused
+before that leaves the prior job as it is. A job that already ended keeps its state.
+
+This also stops a prior run that still executes, at its next look at the job, but it is not a fence:
+that run can still commit a result while the new one starts, and a node finishes a step that it
+already has (ADR 0046). The single-writer rule stays. Only the job that is resumed ends. If its
+resume was interrupted as well, the newest job is the one to resume.
+
+## Later decision: a lost result is named by each resume (2026-12-27, #1340)
+
+A resume leaves a file out when a scan found its result gone. It carried the file on as finished, so
+the next resume succeeded without a word about it, although the file was never converted.
+
+- The resume puts `next_phase_ordinal` of such a file back to 0 in its terminal progress row, while
+  its phase rows go further. No other row looks like this, so no new column is needed.
+- Every later resume leaves a file with this mark out again and ends with the error that names it,
+  also if the result is there again: its phases are recorded as done, so nothing would deliver it.
+- Only a new run works on the file again.
+- A file that was finished before its result was removed stays finished and is not named.
+- The error names every file that was left out, not only the first one. The progress counts of the
+  job show a file with the mark as failed.
+- If the new version of a half-done file (#1313) is gone, the file is back at the start of that phase,
+  so the resume begins the phase again. This holds for each `Blocked` row that lists steps, also if
+  none of them failed. The planner blocks a file only before it has steps.
+- A job that was resumed before this change has no mark. Its lost files need a new run.
+
+## Later decision: a file that another job converted is left out (2026-12-27, #1341)
+
+A resume was refused as a whole when a new run had converted one of its files in the meantime, so the
+other files of the interrupted job could not be finished.
+
+- The resume leaves such a file out, names the other job and goes on with the other files. It is
+  marked like a lost result, so later resumes name it too, and only a new run works on it again.
+- If the other job finished the file for the same policy version, it gets the same
+  mark, but no message, and does not make the resume fail. After a large new run, the error would
+  otherwise name each file of the library. A later resume names it if that result is gone again.
+- The proof is a committed phase row of another job for the present version, which must be newer than
+  the result of the resumed job. If the ticket of such a row belongs to the resumed job itself, a
+  resume copied the row, and it does not count.
+- A version without such proof still makes the resume fail, for example if the other job stopped
+  before it recorded the phase.
+- A file that the resumed job had finished stays finished and is not named.
