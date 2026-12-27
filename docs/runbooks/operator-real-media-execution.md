@@ -987,9 +987,12 @@ wrote are removed separately; see "Worker output in staging" below.
   ends with the same error. Start a new run to convert it again.
   The same goes for a file that another job has converted since the prior job. The error names that
   job. If it was interrupted, resume it. Otherwise a new run goes on with the newer version. A file
-  that the other job finished for the same policy version is left out without an error.
+  that the other job finished for the same policy version is left out without an error, but still
+  counts as `failed` in the resumed job, which did not finish it. It is delivered as the other job was
+  told to, not with the output folder of the resumed job.
   If the other job stopped after it converted a file but before it recorded that phase, the whole
-  resume is still refused. Resume that other job first.
+  resume is still refused. Resume that other job first. If another step of that phase had failed, this
+  does not help, and only a new run goes on.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
   reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
   already runs is not stopped and can still finish, beside the same step of the new job. So stop the
@@ -1070,7 +1073,7 @@ read-only while the run is in flight — reads never block the running writer.
 
   `total` is every input file. A file that finished the whole policy counts as
   `completed` or, when its last phase had nothing to do, `skipped`. A file whose
-  latest phase was blocked, or that a resume left out because its converted file is gone, counts as
+  latest phase was blocked, or that a resume left out as described above, counts as
   `failed`. `remaining` is every other file: not started, stopped partway, or not yet delivered. It is
   `0` for a successful run.
   When a failure stops the whole run (the default), the file that failed also

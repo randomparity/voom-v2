@@ -990,11 +990,11 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
             "active",
             "(1, 0, 'committed', 2, '[1]'), (2, 0, 'skipped', NULL, '[]')",
         ),
-        // Version 7 is gone, and a resume of job 1 would not make it again.
+        // Version 7 is gone, and a resume of job 1 would not make it again. Version 6 was not the end.
         (
             "lost",
             6,
-            "active",
+            "terminal",
             "(1, 0, 'committed', 6, '[1]'), (1, 1, 'committed', 7, '[1]')",
         ),
     ];
@@ -1045,26 +1045,29 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
     // Job 2 copied version 5 from job 1, whose step made it. What a job did for another policy, or for
     // an unknown one, does not finish a file.
     for (job, other, versions, done, policy) in [
-        (1, 2, 8..=8, 8, "4"),
-        (2, 1, 2..=7, 3, "4"),
-        (2, 1, 2..=7, 0, "5"),
-        (2, 1, 2..=7, 0, "NULL"),
+        (1, 2, 8..=8, vec![8], "4"),
+        (2, 1, 2..=7, vec![3, 7], "4"),
+        (2, 1, 2..=7, vec![], "5"),
+        (2, 1, 2..=7, vec![], "NULL"),
     ] {
         let sql = format!("UPDATE jobs SET policy_version_id = {policy} WHERE id = 2");
         sqlx::raw_sql(&sql).execute(&repo.pool).await.unwrap();
         let made = repo.versions_made_by_other_jobs(JobId(job)).await.unwrap();
         let expected = versions.map(|version| {
-            let finished = version == done;
+            let finished = done.contains(&version);
             let job_id = JobId(other);
             (FileVersionId(version), OtherResult { job_id, finished })
         });
         assert_eq!(made, expected.collect());
     }
 
-    // The cursor of a file whose result was lost is at the first phase.
+    // The cursor of a file that a resume left out is at the first phase.
     let sql = "UPDATE jobs SET policy_version_id = 4; \
          UPDATE workflow_file_progress SET next_phase_ordinal = 0";
     sqlx::raw_sql(sql).execute(&repo.pool).await.unwrap();
     let made = repo.versions_made_by_other_jobs(JobId(1)).await.unwrap();
     assert!(made.values().all(|other| !other.finished));
+    let found = repo.unfinished_files_for_job(JobId(2)).await.unwrap();
+    let found: Vec<_> = found.iter().map(|file| file.branch_id.as_str()).collect();
+    assert_eq!(found, ["done", "failed", "half"]);
 }

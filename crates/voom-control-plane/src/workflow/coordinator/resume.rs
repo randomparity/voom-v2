@@ -438,14 +438,8 @@ impl ControlPlane {
         let made_since = prior
             .made_since
             .filter(|_| file.version_id > state.recorded_tip);
-        if made_since.is_some_and(|other| other.finished) {
-            // Nothing is left to do for the file, and this run has nothing to deliver.
-            return Ok(Some(LeftOut {
-                blocked: None,
-                reason: None,
-                needs_new_run: false,
-            }));
-        }
+        // Then nothing is left to do for the file, and the user need not hear of it.
+        let done = made_since.is_some_and(|other| other.finished);
         let made_since = made_since.map(|other| {
             format!(
                 "job {} recorded a newer version of it, {}; resume that job if it was interrupted, \
@@ -461,7 +455,7 @@ impl ControlPlane {
             });
             return Ok(Some(LeftOut {
                 blocked: None,
-                reason: Some(reason),
+                reason: (!done).then_some(reason),
                 needs_new_run: true,
             }));
         }
@@ -477,9 +471,10 @@ impl ControlPlane {
             made_since => made_since,
         };
         if let Some(reason) = superseded {
-            let left_out = self
+            let mut left_out = self
                 .superseded_result(prior_job_id, prior, state, reason)
                 .await?;
+            left_out.reason.take_if(|_| done);
             return Ok(Some(left_out));
         }
         let half_done = |ordinal, ticket_ids| LeftOut {

@@ -907,6 +907,53 @@ async fn a_lost_result_blocks_the_phase_after_it() {
     }
 }
 
+/// #1341: the result of the other job can be lost later. The version that this job left half finished
+/// must not count as finished then.
+#[tokio::test]
+async fn a_half_done_file_that_another_job_finished_is_not_recorded_as_finished() {
+    let (cp, _tmp) = cp().await;
+    let source = seed_version(&cp, "/lib/two/movie.mkv", "two", reprobe_payload("h264")).await;
+    let half = advance_chain_tip(&cp, source, "two-half", reprobe_payload("hevc")).await;
+    let (prior, other) = (open_workflow_job(&cp).await, open_workflow_job(&cp).await);
+    record_run_start(&cp, prior, "movie", source, 0).await;
+    let (committed, blocked) = (FilePhaseOutcome::Committed, FilePhaseOutcome::Blocked);
+    record_file_phase(&cp, prior, 0, "movie", committed, Some(half)).await;
+    let done = advance_chain_tip(&cp, half, "two-done", reprobe_payload("hevc")).await;
+    record_run_start(&cp, other, "movie", half, 0).await;
+    record_file_phase(&cp, other, 1, "movie", committed, Some(done)).await;
+    let progress = cp.workflow_progress();
+    progress
+        .begin_file_terminalization(other, "movie")
+        .await
+        .unwrap();
+    progress
+        .mark_file_terminal(other, "movie", T0)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE workflow_file_progress SET next_phase_ordinal = 2 WHERE state = 'terminal'; \
+         UPDATE jobs SET policy_version_id = 1",
+    )
+    .execute(cp.pool_for_test())
+    .await
+    .unwrap();
+
+    let prepared = cp
+        .prepare_resume(prior, vec![phase_file(&cp, done, "movie").await], 2)
+        .await
+        .unwrap();
+
+    assert!(prepared.files.is_empty());
+    assert!(prepared.left_out.is_none());
+    let seeds: Vec<_> = prepared
+        .seeds
+        .iter()
+        .map(|seed| (seed.phase_ordinal, seed.outcome))
+        .collect();
+    assert_eq!(seeds, [(0, committed), (1, blocked)]);
+    assert_eq!(prepared.terminal_progress[0].next_phase_ordinal, 0);
+}
+
 /// The phases that a half-done file had finished before stay recorded.
 #[tokio::test]
 async fn a_half_done_file_keeps_its_finished_phases() {
