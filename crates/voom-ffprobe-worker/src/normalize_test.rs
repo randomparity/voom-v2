@@ -226,6 +226,29 @@ fn captures_mp4_handler_name_without_synthesizing_title() {
 }
 
 #[test]
+fn the_name_of_an_mp4_track_is_its_title() {
+    let title = |tags: serde_json::Value| {
+        let raw = serde_json::json!({
+            "format": { "format_name": "mov,mp4" },
+            "streams": [
+                { "index": 0, "codec_type": "audio", "codec_name": "aac", "tags": tags }
+            ]
+        });
+        let snapshot = normalize_ffprobe_json(raw, "9.0", "2026-05-24T00:00:00Z").unwrap();
+        snapshot["streams"][0].get("title").cloned()
+    };
+    assert_eq!(
+        title(serde_json::json!({ "name": "Commentary", "handler_name": "SoundHandler" })),
+        Some("Commentary".into())
+    );
+    assert_eq!(
+        title(serde_json::json!({ "name": "Commentary", "title": "Main" })),
+        Some("Main".into())
+    );
+    assert_eq!(title(serde_json::json!({ "name": "" })), None);
+}
+
+#[test]
 fn normalizes_stream_language_and_disposition_for_mp4() {
     let raw = serde_json::json!({
         "format": { "format_name": "mov,mp4" },

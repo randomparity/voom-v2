@@ -344,7 +344,7 @@ pub(super) fn video_source(
         pixel_format: "yuv420p",
         forced_subtitle_ordinals,
         has_unnamed_subtitles: false,
-        mp4_text_subtitles: &[],
+        mp4_tracks: &[],
         cover_art: &[],
         attachment_count: 0,
         statistics_tags: &[],

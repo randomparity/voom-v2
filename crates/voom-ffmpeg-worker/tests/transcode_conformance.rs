@@ -3626,6 +3626,8 @@ async fn mp4_text_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: 
             .args(["-c:v", "libx264", "-bf", "0"])
             .args(["-c:a", "eac3", "-c:s", "mov_text"])
             .args(["-use_editlist", "0"])
+            .args(["-metadata:s:v:0", "title=Main picture"])
+            .args(["-metadata:s:a:0", "title=Commentary"])
             .args(["-metadata:s:s:0", "language=ger"])
             .args(["-metadata:s:s:1", "language=eng"])
             .args(["-metadata:s:s:1", "title=Signs & songs"])
@@ -3673,7 +3675,22 @@ async fn text_subtitles(
     texts
 }
 
-/// Issue #1334: Matroska cannot hold `mov_text`.
+/// The names of the video track and of every audio track.
+async fn av_names(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    path: &Path,
+    tag: &str,
+) -> Vec<Option<String>> {
+    let probe = flac_physical_probe(&preflight.ffprobe_path, path).await;
+    let streams = probe["streams"].as_array().unwrap();
+    streams
+        .iter()
+        .filter(|stream| stream["codec_type"] != "subtitle")
+        .map(|stream| stream["tags"][tag].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Issue #1334: Matroska cannot hold `mov_text`. Issue #1357: the names of all tracks are kept.
 #[tokio::test]
 async fn mp4_text_subtitles_become_srt_in_matroska() {
     let preflight = preflight_from_process_env().unwrap();
@@ -3690,6 +3707,9 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
     if let Some(name) = &texts[1].1 {
         assert_eq!(name, "Signs & songs");
     }
+    let names = av_names(&preflight, &input, "name").await;
+    let known = |name: &str| texts[1].1.as_ref().map(|_| name.to_owned());
+    assert_eq!(names, [known("Main picture"), known("Commentary")]);
     for (container, codec) in [("mkv", "subrip"), ("mp4", "mov_text")] {
         let output = dir.path().join(format!("video.{container}"));
         let profile = TranscodeVideoProfile::default_hevc();
@@ -3700,6 +3720,8 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
         .await;
         handle_transcode_video(&request, &config).await.unwrap();
         assert_eq!(text_subtitles(&preflight, &output, codec).await, texts);
+        let tag = if container == "mkv" { "title" } else { "name" };
+        assert_eq!(av_names(&preflight, &output, tag).await, names);
     }
     let compatibility = AudioCompatibilitySettings {
         retained_streams: (0..4)
@@ -3723,6 +3745,11 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
         request.audio.compatibility = compatibility;
         handle_transcode_audio(&request, &config).await.unwrap();
         assert_eq!(text_subtitles(&preflight, &output, "subrip").await, texts);
+        let mut expected = names.clone();
+        if synthesis.is_some() {
+            expected.push(names[1].clone());
+        }
+        assert_eq!(av_names(&preflight, &output, "title").await, expected);
     }
 }
 

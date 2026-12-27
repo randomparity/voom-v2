@@ -1396,8 +1396,12 @@ or produce library-wide before/after reports.
   images of other formats are ordinary attachments and are kept.
 - Matroska cannot hold the text subtitles of an MP4 file (`mov_text`). A video or audio conversion
   to MKV turns them into SRT. Text, timing, language, title, flags, italic, bold, underline,
-  colour and size are kept. Positions are lost. FFmpeg 8.0 and older do not read the title of an
-  MP4 track, so it is lost with them.
+  colour and size are kept. Positions are lost.
+- Conversions keep the titles of video, audio and subtitle tracks of an MP4 file, and scans read
+  them, so that a policy can recognise a commentary track by its title. FFmpeg 8.0 and older do not
+  read these titles, so they are lost with them. A title that only the handler name of the track
+  states is not used. A file scanned by an older version has no such titles in its record until it
+  is probed again. MKV files that an older version converted have lost the titles.
 - Extracted audio of same-stem, different-extension siblings in one directory can
   still collide at output promotion. Scope the run to one sibling or choose an
   output directory that does not already contain the rendered artifact name.
