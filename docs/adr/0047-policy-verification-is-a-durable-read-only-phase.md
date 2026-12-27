@@ -100,5 +100,8 @@ artifact.
 - This includes `rules first`, where only one of the two could run. The rule is easier to know this way.
 - A policy version that was stored earlier is refused when it is used, so a job with such a version
   cannot be resumed. Store the corrected policy and start a new job.
+- A file that such a job had already converted when it stopped is not finished by the new job if nothing is
+  left to do for it: it stays listed as unfinished, is not delivered, and its original is not replaced.
+  Finish such jobs before the update.
 - Rejected: run the verification after the other steps of its phase. judgment: a second phase does the
   same and shows the order in the policy.

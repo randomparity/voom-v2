@@ -1302,10 +1302,22 @@ fn a_verification_without_another_media_step_is_accepted() {
     for phases in [
         "phase a { verify artifact }",
         "phase a { verify artifact set_tag \"title\" identity.title }",
+        "phase a { verify artifact delete_tag \"title\" }",
+        "phase a { verify artifact\nclear_tags\n }",
         "phase a { when exists audio { verify artifact } }",
         "phase a { container mkv } phase b { depends_on: [a] verify artifact }",
     ] {
-        let found = codes(&format!("policy \"p\" {{ {phases} }}"));
+        let source = format!("policy \"p\" {{ {phases} }}");
+        let found = codes(&source);
         assert!(found.is_empty(), "{phases}: {found:?}");
+        // A stored version is checked by its compiled form, which must agree.
+        let compiled = crate::compile_policy(&source).unwrap().policy;
+        assert!(
+            compiled
+                .phases
+                .iter()
+                .all(|phase| !phase.mixes_verification()),
+            "{phases}"
+        );
     }
 }

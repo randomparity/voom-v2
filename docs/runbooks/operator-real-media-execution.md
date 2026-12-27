@@ -1052,6 +1052,8 @@ wrote are removed separately; see "Worker output in staging" below.
   again. It needs a phase of its own: a policy that has it in one phase with another
   media step is refused with `verification_needs_own_phase`, and a stored version
   like that no longer runs. Put it in a later phase that depends on the other one.
+  Finish or resume jobs with such a policy before an update that brings this rule: they cannot be
+  resumed after it, and a file that they had already converted then stays under `unfinished`.
   In that report, `file_phases[*].outcome` and produced artifact IDs are the
   execution results. `phases[*].report` is the compliance snapshot captured for
   that phase, and `latest_phase_index` points at the highest-ordinal phase
@@ -1298,8 +1300,9 @@ one file after the other, before it converts anything, which can take long for m
 `voom original replace --job <job_id>` for files that another job converted. A file that is listed under
 `unfinished` is refused as "not a finished file" until the job named there is resumed and finishes it.
 Files that the policy blocked partway are refused as well, although `unfinished` does not list them.
-So are files that were converted in a phase with another step that failed, and a resume does not change
-that. Give each step that changes the file a phase of its own.
+So are files that were converted in a phase with another step that failed, or, by an earlier VOOM
+version, in the same phase as `verify artifact`. A resume does not change that. Give each step that
+changes the file a phase of its own.
 
 ### Delete held originals
 
