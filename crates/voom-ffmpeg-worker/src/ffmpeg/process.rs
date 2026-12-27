@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::{Output, Stdio};
 
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
@@ -25,6 +26,72 @@ fn is_malformed_media_stderr(stderr: &str) -> bool {
     SIGNATURES
         .iter()
         .any(|signature| lowered.contains(signature))
+}
+
+/// The messages of a tool that report a fault of the media in `path`, which it read to the end.
+///
+/// `FFmpeg` 8.0 to 8.0.3 give an empty packet to the Opus parser at the end of a Matroska or `WebM`
+/// file, and so print one error for each Opus track of a sound file (#1358). A damaged packet has the
+/// same message, so there is at least one more of them then. In other formats each one means damage.
+pub(super) async fn error_lines<'a>(
+    config: &FfmpegConfig,
+    messages: &'a str,
+    version: Option<&str>,
+    path: &Path,
+) -> Vec<&'a str> {
+    let is_opus = |line: &str| {
+        line.starts_with("[opus @ 0x") && line.ends_with("] Error parsing Opus packet header.")
+    };
+    let mut lines: Vec<_> = messages
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if ends_opus_with_an_error(version) && lines.iter().any(|line| is_opus(line)) {
+        let mut excused = opus_tracks_in_matroska(config, path).await;
+        lines.retain(|line| {
+            let excuse = excused > 0 && is_opus(line);
+            excused -= usize::from(excuse);
+            !excuse
+        });
+    }
+    lines
+}
+
+fn ends_opus_with_an_error(version: Option<&str>) -> bool {
+    let number = version
+        .and_then(|version| version.split_once(" version "))
+        .map(|(_, number)| number.trim_start_matches('n'))
+        .and_then(|number| {
+            number
+                .split(|character: char| character != '.' && !character.is_ascii_digit())
+                .next()
+        });
+    matches!(number, Some("8.0" | "8.0.1" | "8.0.2" | "8.0.3"))
+}
+
+/// Zero for another format, and for a file that cannot be read.
+async fn opus_tracks_in_matroska(config: &FfmpegConfig, path: &Path) -> usize {
+    let mut command = Command::new(&config.ffprobe_path);
+    command
+        .args(["-v", "error", "-show_entries"])
+        .args(["format=format_name:stream=codec_name"])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(path)
+        .kill_on_drop(true);
+    let failed = FfmpegError::FfprobeFailed;
+    let (purpose, tool) = (ToolRunPurpose::Probe, MediaTool::Ffprobe);
+    let Ok(output) = recorded_output(config, &mut command, purpose, tool, failed).await else {
+        return 0;
+    };
+    let facts = String::from_utf8_lossy(&output.stdout);
+    let is_matroska = facts
+        .lines()
+        .any(|line| line.starts_with("format_name=matroska"));
+    if !(output.status.success() && is_matroska) {
+        return 0;
+    }
+    let is_opus = |line: &&str| *line == "codec_name=opus";
+    facts.lines().filter(is_opus).count()
 }
 
 /// Classify an unsuccessful process exit. A signal kill is [`FfmpegError::Crashed`].

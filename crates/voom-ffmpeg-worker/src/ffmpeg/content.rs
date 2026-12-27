@@ -6,7 +6,7 @@ use std::path::Path;
 use tokio::process::Command;
 use voom_worker_protocol::{FileContent, MediaTool, StreamContent, StreamKind, ToolRunPurpose};
 
-use super::process::{classify_process_failure, recorded_lines, recorded_output};
+use super::process::{classify_process_failure, error_lines, recorded_lines, recorded_output};
 use super::{FfmpegConfig, FfmpegError};
 
 /// 44 finished files differed by at most 0.06 seconds from their originals.
@@ -174,7 +174,9 @@ async fn read_to_end(
         ));
     }
     let messages = String::from_utf8_lossy(&output.stderr);
-    let mut errors = messages.lines().filter(|line| !line.trim().is_empty());
+    let mut errors = error_lines(config, &messages, Some(&config.provider_version), path)
+        .await
+        .into_iter();
     let first_error = errors.next().map(without_address);
     let errors = errors.count() as u64 + u64::from(first_error.is_some());
     Ok(FileContent {

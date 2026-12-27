@@ -7,7 +7,7 @@ use voom_worker_protocol::{MediaTool, ToolRunPurpose, TranscodeVideoProfile};
 use super::audio_probe::{disposition_bool, statistics_tags};
 use super::cover_art;
 use super::mp4_text;
-use super::process::{classify_process_failure, recorded_output};
+use super::process::{classify_process_failure, error_lines, recorded_output};
 use super::webvtt::has_unnamed_subtitles;
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, SourceTags};
 
@@ -434,7 +434,16 @@ pub(super) async fn probe_json_with(
             FfmpegError::FfprobeFailed,
         ));
     }
-    if !output.stderr.is_empty() {
+    let messages = String::from_utf8_lossy(&output.stderr);
+    let version = config.ffprobe_version.as_deref();
+    let failed = if sections.contains(&"-show_packets") {
+        !error_lines(config, &messages, version, path)
+            .await
+            .is_empty()
+    } else {
+        !messages.is_empty()
+    };
+    if failed {
         return Err(FfmpegError::FfprobeFailed(
             "ffprobe reported errors; check media integrity and configured ffprobe".to_owned(),
         ));

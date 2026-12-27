@@ -151,6 +151,7 @@ fn ffmpeg_config(preflight: &voom_ffmpeg_worker::FfmpegPreflight) -> FfmpegConfi
         preflight.ffmpeg_version.clone(),
         DEFAULT_PROCESS_TIMEOUT,
     )
+    .with_ffprobe_version(preflight.ffprobe_version.clone())
     .with_pcm_wavex(preflight.pcm_wavex)
     .with_audio_duration(preflight.audio_duration)
     .with_deinterlace_filter(preflight.deinterlace_filter)
@@ -3467,7 +3468,9 @@ async fn eac3_real_worker_blocks_unsupported_layouts() {
     }
 }
 
-/// Matroska with a `WebVTT` track between two SRT tracks, and a start time other than zero.
+/// Matroska with a `WebVTT` track between two SRT tracks, and a start time other than zero. `FFmpeg`
+/// 8.0 prints an error for its Opus track, which is sound (#1358).
+/// The sound is long enough that `FFprobe` reads the end only when it reads all packets.
 /// The last SRT track holds the same cues, so it shows the timing `FFmpeg` gives a copied track.
 async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &Path) -> PathBuf {
     let video = dir.join("video.mkv");
@@ -3486,6 +3489,14 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
          2\n00:00:01,600 --> 00:00:01,900\n42\n",
     )
     .unwrap();
+    let audio = dir.join("audio.mkv");
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=8"])
+            .args(["-c:a", "libopus"])
+            .arg(&audio),
+    )
+    .await;
     let input = dir.join("webvtt.mkv");
     flac_command(
         tokio::process::Command::new("mkvmerge")
@@ -3494,6 +3505,8 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
             .arg(&input)
             .args(["--sync", "0:300"])
             .arg(&video)
+            .args(["--sync", "0:300"])
+            .arg(&audio)
             .args(["--default-track-flag", "0:0", "--language", "0:de"])
             .arg(dir.join("cues.srt"))
             .args([
@@ -3737,6 +3750,7 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
     };
     for (codec, synthesis, compatibility) in [
         ("opus", None, None),
+        ("opus", Some(1), None),
         ("eac3", Some(1), None),
         ("aac", Some(2), Some(compatibility)),
     ] {

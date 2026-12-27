@@ -237,3 +237,63 @@ async fn an_ffmpeg_that_works_longer_than_the_freeze_limit_is_not_stopped() {
     assert_eq!((result, recorded), (Ok(()), None));
     assert!(started.elapsed() > Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn one_opus_message_per_matroska_track_of_ffmpeg_8_0_is_no_error() {
+    let first = "[opus @ 0x55ab262a2e80] Error parsing Opus packet header.";
+    let second = "[opus @ 0x555c8757e080] Error parsing Opus packet header.";
+    let other = "[matroska,webm @ 0x55ab26263000] Invalid track number 15878";
+    let again = "    Last message repeated 1 times";
+    let directory = tempfile::tempdir().unwrap();
+    let config = |format: &str, codecs: &str, status: u8| {
+        let ffprobe = directory.path().join("ffprobe");
+        let script = format!(
+            "#!/bin/sh\nprintf 'codec_name=%s\\n' {codecs}\necho format_name={format}\nexit {status}\n"
+        );
+        voom_test_support::executable::write_executable(&ffprobe, script).unwrap();
+        FfmpegConfig::new(
+            "ffmpeg".into(),
+            ffprobe,
+            "test".to_owned(),
+            Duration::from_secs(10),
+        )
+    };
+    let stock = Some("ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025");
+    let film = Path::new("film.mkv");
+    let two = [first, "", second].join("\n");
+
+    let matroska = config("matroska,webm", "h264 opus aac opus", 0);
+    for version in [
+        stock,
+        Some("ffmpeg version n8.0 Copyright (c) 2000-2025"),
+        Some("ffprobe version 8.0.3"),
+    ] {
+        assert!(error_lines(&matroska, &two, version, film).await.is_empty());
+        // The damaged packet can have another address than the end of the same track.
+        let third = first.replace("e80", "f80");
+        for damage in [other, again, first, &third] {
+            let messages = [first, second, damage].join("\n");
+            let errors = error_lines(&matroska, &messages, version, film).await;
+            assert_eq!(errors, [damage]);
+        }
+    }
+    for version in [
+        None,
+        Some("ffmpeg version 8.0.4"),
+        Some("ffmpeg version 8.1"),
+        Some("ffmpeg version 9.0.3"),
+        Some("ffmpeg version 18.0"),
+        Some("ffmpeg version N-118000-g8.0"),
+    ] {
+        let errors = error_lines(&matroska, &two, version, film).await;
+        assert_eq!(errors, [first, second]);
+    }
+    for (format, codecs, status, errors) in [
+        ("mpegts", "opus opus", 0, 2),
+        ("matroska,webm", "h264 opus", 0, 1),
+        ("matroska,webm", "opus opus", 1, 2),
+    ] {
+        let config = config(format, codecs, status);
+        assert_eq!(error_lines(&config, &two, stock, film).await.len(), errors);
+    }
+}

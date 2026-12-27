@@ -140,7 +140,8 @@ async fn a_complete_conversion_passes() {
     files.original();
     // One of the two audio tracks is left out.
     let maps = ["-i", "original.mkv", "-map", "0:v", "-map", "0:a:0"];
-    let codecs = ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "aac"];
+    // FFmpeg 8.0 prints an error for a sound Opus track (#1358).
+    let codecs = ["-c:v", "libsvtav1", "-preset", "12", "-c:a", "libopus"];
     files.ffmpeg(&[&maps[..], &codecs].concat(), "finished.mkv");
 
     let result = files.check().await.unwrap();
@@ -517,4 +518,47 @@ async fn a_finished_file_that_cannot_be_opened_is_an_error() {
     files.original();
 
     files.check().await.unwrap_err();
+}
+
+/// The start of the first Opus packet of an MPEG transport stream.
+fn first_opus_packet(bytes: &[u8]) -> usize {
+    // The start of a packet group of a private stream.
+    let group = bytes.windows(4).position(|start| start == [0, 0, 1, 0xbd]);
+    let group = group.unwrap();
+    let content = group + 9 + usize::from(bytes[group + 8]);
+    // The control header: a fixed mark, which also says that two bytes about the start of the sound
+    // follow the size. The size ends with a byte below 255.
+    assert_eq!(bytes[content..content + 2], [0x7f, 0xf0]);
+    let size = bytes[content + 2..].iter().position(|byte| *byte < 255);
+    content + 3 + size.unwrap() + 2
+}
+
+/// `FFmpeg` 8.0 prints a message for a sound Opus track in Matroska (#1358). It is the same as for a
+/// damaged packet, which it reports as another parser when it finds it while it opens the file.
+#[tokio::test]
+async fn a_damaged_opus_packet_is_a_problem() {
+    let files = Files::new();
+    let video = "testsrc2=size=160x120:rate=25:duration=4";
+    let inputs = ["-f", "lavfi", "-i", video, "-f", "lavfi", "-i"];
+    let codecs = ["sine=duration=4", "-c:v", "libx264", "-c:a", "libopus"];
+    files.ffmpeg(&[&inputs[..], &codecs].concat(), "sound.ts");
+    files.ffmpeg(&["-i", "sound.ts", "-c", "copy"], "sound.mkv");
+    let codecs = ["-i", "sound.mkv", "-c:v", "libx264", "-c:a", "aac"];
+    files.ffmpeg(&codecs, "finished.mkv");
+    let stream = std::fs::read(files.path("sound.ts")).unwrap();
+    let packet = &stream[first_opus_packet(&stream)..][..32];
+    for source in ["sound.ts", "sound.mkv"] {
+        let mut bytes = std::fs::read(files.path(source)).unwrap();
+        std::fs::write(files.path("original.mkv"), &bytes).unwrap();
+        let result = files.check().await.unwrap();
+        assert_eq!(result.problems, Vec::<String>::new(), "{source}");
+
+        let start = bytes.windows(32).position(|start| start == packet).unwrap();
+        // Several frames in one packet, but their number is zero.
+        bytes[start] |= 3;
+        bytes[start + 1] = 0;
+        std::fs::write(files.path("original.mkv"), &bytes).unwrap();
+        let result = files.check().await.unwrap();
+        assert!(!result.problems.is_empty(), "{source}");
+    }
 }

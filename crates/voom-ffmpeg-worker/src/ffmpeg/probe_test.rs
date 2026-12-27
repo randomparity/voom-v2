@@ -74,6 +74,31 @@ fn video_probe_config(dir: &Path, video: &str) -> FfmpegConfig {
     )
 }
 
+/// A probe of the header alone can only have met a damaged packet (#1358).
+#[tokio::test]
+async fn the_opus_message_of_ffprobe_8_0_is_an_error_unless_all_packets_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let ffprobe = stub_bin(
+        dir.path(),
+        "ffprobe",
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *json*) echo '{}'; echo '[opus @ 0x55] Error parsing Opus packet header.' >&2;;\n\
+         *) echo codec_name=opus; echo format_name=matroska,webm;;\nesac\n",
+    );
+    let config = FfmpegConfig::new(
+        dir.path().join("ffmpeg"),
+        ffprobe,
+        "test".to_owned(),
+        DEFAULT_PROCESS_TIMEOUT,
+    )
+    .with_ffprobe_version("ffprobe version 8.0.1".to_owned());
+    for (sections, accepted) in [("-show_streams", false), ("-show_packets", true)] {
+        let path = dir.path().join("input.mkv");
+        let probe = probe_json_with(&config, &path, &[sections], ToolRunPurpose::Probe).await;
+        assert_eq!(probe.is_ok(), accepted, "{sections}");
+    }
+}
+
 #[tokio::test]
 async fn input_probe_lists_colour_properties_the_source_does_not_state() {
     for (colour, unstated) in [
