@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tokio::process::Command;
-use voom_worker_protocol::ToolRunPurpose;
+use voom_worker_protocol::{ToolRunPurpose, TranscodeAudioOutput};
 
 use super::audio_probe::{disposition_bool, stream_tag};
 use super::probe::probe_json;
@@ -82,6 +82,81 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+/// The covers of an audio step, whose output is always Matroska. They are left out of the stream
+/// maps, because `FFmpeg` would write them as ordinary video tracks.
+pub(super) struct AudioStepCovers {
+    covers: Vec<CoverArt>,
+    attachments: usize,
+    prepared: Option<PreparedCovers>,
+}
+
+impl AudioStepCovers {
+    pub(super) async fn prepare(
+        config: &FfmpegConfig,
+        input: &Path,
+        probe: &Value,
+        output: &TranscodeAudioOutput,
+    ) -> Result<Self, FfmpegError> {
+        let covers = from_probe(probe)?;
+        let attachments = attachment_count(probe);
+        let mut prepared = None;
+        if !covers.is_empty() {
+            validate(&covers, &output.container, attachments)?;
+            let staging = Path::new(&output.staging_root);
+            prepared = Some(PreparedCovers::prepare(config, input, staging, &covers).await?);
+        }
+        Ok(Self {
+            covers,
+            attachments,
+            prepared,
+        })
+    }
+
+    /// Takes the covers out of an earlier `-map 0`.
+    pub(super) fn append_exclusions(&self, command: &mut Command) {
+        for cover in &self.covers {
+            command.arg("-map").arg(format!("-0:{}", cover.index));
+        }
+    }
+
+    pub(super) fn is_cover(&self, index: u64) -> bool {
+        self.covers
+            .iter()
+            .any(|cover| u64::from(cover.index) == index)
+    }
+
+    /// Must follow the maps of all other attachments.
+    pub(super) fn append(&self, command: &mut Command, container: &str) {
+        if let Some(prepared) = &self.prepared {
+            prepared.append(command, &self.covers, container, self.attachments);
+        }
+    }
+
+    pub(super) async fn verify(
+        self,
+        config: &FfmpegConfig,
+        output: &Path,
+        container: &str,
+    ) -> Result<(), FfmpegError> {
+        let Some(prepared) = self.prepared else {
+            return Ok(());
+        };
+        prepared
+            .verify(config, output, &self.covers, container)
+            .await?;
+        prepared.close()
+    }
+}
+
+pub(super) fn attachment_count(probe: &Value) -> usize {
+    probe["streams"].as_array().map_or(0, |streams| {
+        streams
+            .iter()
+            .filter(|stream| stream["codec_type"] == "attachment")
+            .count()
+    })
 }
 
 fn metadata(cover: &CoverArt) -> (String, String) {

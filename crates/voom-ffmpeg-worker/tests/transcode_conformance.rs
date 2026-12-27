@@ -2929,6 +2929,17 @@ async fn cover_art_fixture(
 ) -> (PathBuf, Vec<Vec<u8>>) {
     let base = dir.join("base.mkv");
     generate_h264_fixture(&preflight.ffmpeg_path, &base);
+    cover_art_fixture_from(preflight, dir, &base, codecs, generic_attachment, container).await
+}
+
+async fn cover_art_fixture_from(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    dir: &Path,
+    base: &Path,
+    codecs: &[&str],
+    generic_attachment: bool,
+    container: &str,
+) -> (PathBuf, Vec<Vec<u8>>) {
     let mut images = Vec::new();
     let mut originals = Vec::new();
     for (ordinal, codec) in codecs.iter().enumerate() {
@@ -3096,6 +3107,69 @@ async fn cover_art_transcode_preserves_generated_images() {
         },
     )
     .await;
+}
+
+/// Issue #1335: an audio step wrote covers as ordinary video tracks, or failed beside a font.
+#[tokio::test]
+async fn audio_steps_keep_covers_and_fonts() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let codecs = ["mjpeg", "png", "gif", "tiff"];
+    for generic in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("with-audio.mkv");
+        generate_flac_source(&preflight, &base, "stereo", 16, 48_000).await;
+        let (input, originals) =
+            cover_art_fixture_from(&preflight, dir.path(), &base, &codecs, generic, "mkv").await;
+        let before = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+        let source = before["streams"].as_array().unwrap();
+        for case in ["convert", "companion", "compatibility"] {
+            let output = dir.path().join(format!("{case}.mkv"));
+            let companion = (case != "convert").then_some(if case == "companion" { 1 } else { 2 });
+            let mut request = lossless_request("aac", &input, &output, companion).await;
+            if case == "compatibility" {
+                request.audio.compatibility = Some(AudioCompatibilitySettings {
+                    retained_streams: (0..u32::try_from(source.len()).unwrap())
+                        .map(|index| CompatibilityStreamIdentity {
+                            snapshot_stream_id: format!("stream-{index}"),
+                            provider_stream_index: index,
+                        })
+                        .collect(),
+                    source_snapshot_stream_id: "stream-1".to_owned(),
+                    source_channels: 2,
+                    source_channel_layout: "stereo".to_owned(),
+                    target_channel_layout: "stereo".to_owned(),
+                });
+            }
+            handle_transcode_audio(&request, &config).await.unwrap();
+            let after =
+                assert_cover_art_output(&preflight, &output, &originals, &codecs, generic).await;
+            let streams = after["streams"].as_array().unwrap();
+            assert_eq!(
+                streams.len(),
+                source.len() + usize::from(companion.is_some())
+            );
+            let attached = |streams: &[serde_json::Value]| -> Vec<_> {
+                streams
+                    .iter()
+                    .filter(|stream| !stream["tags"]["filename"].is_null())
+                    .map(|stream| {
+                        ["filename", "mimetype", "title"].map(|tag| stream["tags"][tag].clone())
+                    })
+                    .collect()
+            };
+            assert_eq!(attached(streams), attached(source), "{case}");
+            assert_eq!(attached(source).len(), codecs.len() + usize::from(generic));
+        }
+        assert!(
+            !std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("voom-")),
+            "temporary cover files must be removed"
+        );
+    }
 }
 
 #[tokio::test]

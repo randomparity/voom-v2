@@ -247,12 +247,7 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         time_base: fraction(video_stream, "time_base"),
         duration_ms: video_duration_ms(&json, video_stream),
         tags: SourceTags::from_probe(&json),
-        attachment_count: json["streams"].as_array().map_or(0, |streams| {
-            streams
-                .iter()
-                .filter(|stream| stream["codec_type"] == "attachment")
-                .count()
-        }),
+        attachment_count: cover_art::attachment_count(&json),
         forced_subtitle_ordinals,
         has_unnamed_subtitles: has_unnamed_subtitles(&json),
     })

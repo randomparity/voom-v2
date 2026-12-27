@@ -16,6 +16,7 @@ use super::audio_verify::{
     verify_transcode_audio_probe,
 };
 use super::copied_audio;
+use super::cover_art::AudioStepCovers;
 use super::probe::{file_duration_ms, probe_json};
 use super::process::run_ffmpeg_command;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
@@ -36,6 +37,7 @@ pub async fn run_ffmpeg_transcode_audio(
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
     validate_ac3_source_facts(request, &selected)?;
     validate_eac3_source_facts(request, &selected)?;
+    let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
     command.args(["-copyts"]);
     if pcm_precision(&request.audio.target_codec).is_some() {
@@ -46,9 +48,9 @@ pub async fn run_ffmpeg_transcode_audio(
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
         .arg("-map")
-        .arg("0")
-        .arg("-c")
-        .arg("copy");
+        .arg("0");
+    covers.append_exclusions(&mut command);
+    command.arg("-c").arg("copy");
 
     for source in &selected {
         command
@@ -64,6 +66,7 @@ pub async fn run_ffmpeg_transcode_audio(
     if config.has_audio_duration() {
         command.args(["-preserve_audio_duration", "1"]);
     }
+    covers.append(&mut command, &request.output.container);
     command
         .arg("-map_metadata")
         .arg("0")
@@ -93,6 +96,9 @@ pub async fn run_ffmpeg_transcode_audio(
         request,
         &probe,
     )?;
+    covers
+        .verify(config, output, &request.output.container)
+        .await?;
     copied_audio::verify(
         config,
         input,
@@ -132,6 +138,7 @@ async fn run_ffmpeg_synthesize_audio(
     }
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
     validate_ac3_source_facts(request, &selected)?;
+    let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
     command.args(["-copyts"]);
     if pcm_precision(&request.audio.target_codec).is_some() {
@@ -142,7 +149,7 @@ async fn run_ffmpeg_synthesize_audio(
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
         .args(["-c", "copy"]);
-    let (through_audio, after_audio) = split_after_last_audio(&input_probe)?;
+    let (through_audio, after_audio) = split_after_last_audio(&input_probe, &covers)?;
     map_source_streams(&mut command, &through_audio);
     append_synthesis_tracks(
         &mut command,
@@ -162,9 +169,9 @@ async fn run_ffmpeg_synthesize_audio(
     if config.has_audio_duration() {
         command.args(["-preserve_audio_duration", "1"]);
     }
+    command.arg("-map").arg("0:t?");
+    covers.append(&mut command, &request.output.container);
     command
-        .arg("-map")
-        .arg("0:t?")
         .arg("-map_metadata")
         .arg("0")
         .args(tag_args(
@@ -192,6 +199,9 @@ async fn run_ffmpeg_synthesize_audio(
         let actual = probe_json(config, output).await?;
         verify_compatibility_identities(&input_probe, &actual, compatibility, request)?;
     }
+    covers
+        .verify(config, output, &request.output.container)
+        .await?;
     copied_audio::verify(
         config,
         input,
@@ -229,8 +239,11 @@ fn validate_strict_downmix(
     Ok(())
 }
 
-/// The input indexes of all streams except attachments, split after the last audio one.
-fn split_after_last_audio(probe: &Value) -> Result<(Vec<u64>, Vec<u64>), FfmpegError> {
+/// The input indexes of all streams except attachments and covers, split after the last audio one.
+fn split_after_last_audio(
+    probe: &Value,
+    covers: &AudioStepCovers,
+) -> Result<(Vec<u64>, Vec<u64>), FfmpegError> {
     let mut indexes = Vec::new();
     let mut through_audio = 0;
     for stream in probe
@@ -243,9 +256,13 @@ fn split_after_last_audio(probe: &Value) -> Result<(Vec<u64>, Vec<u64>), FfmpegE
         if kind == Some("attachment") {
             continue;
         }
-        indexes.push(stream.get("index").and_then(Value::as_u64).ok_or_else(|| {
+        let index = stream.get("index").and_then(Value::as_u64).ok_or_else(|| {
             FfmpegError::OutputFactsMismatch("source stream has no index".to_owned())
-        })?);
+        })?;
+        if covers.is_cover(index) {
+            continue;
+        }
+        indexes.push(index);
         if kind == Some("audio") {
             through_audio = indexes.len();
         }
@@ -449,9 +466,10 @@ fn retained_compatibility_streams<'a>(
         pairs.push((stream, identity));
         previous = Some(identity.provider_stream_index);
     }
-    // Synthesis keeps source order but maps attachments last.
+    // Synthesis keeps source order but writes attachments last, and covers after the other ones.
     pairs.sort_by_key(|(stream, identity)| {
         (
+            disposition_bool(stream, "attached_pic") == Some(true),
             stream.get("codec_type").and_then(Value::as_str) == Some("attachment"),
             identity.provider_stream_index,
         )
