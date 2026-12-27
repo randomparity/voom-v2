@@ -572,7 +572,12 @@ fn verify_compatibility_identities(
             return Err(invalid());
         }
         for key in ["title", "filename", "mimetype"] {
-            if stream_tag(source, key) != stream_tag(observed, key) {
+            let tag = stream_tag(source, key);
+            // MP4 and FLAC covers have no file name or type, but a Matroska attachment needs both.
+            let given = tag.is_none()
+                && key != "title"
+                && disposition_bool(source, "attached_pic") == Some(true);
+            if !given && tag != stream_tag(observed, key) {
                 return Err(invalid());
             }
         }

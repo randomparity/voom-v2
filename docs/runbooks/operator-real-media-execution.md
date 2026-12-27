@@ -1326,7 +1326,8 @@ or produce library-wide before/after reports.
   cues that last no time are lost. The worker reads the source once more for each
   such track. An audio conversion of a file with such a track still fails.
 - Video and audio conversions to MKV keep JPEG, PNG, GIF and TIFF covers as attachments, after the
-  other attachments. A file with a cover in another format, such as WebP, is refused.
+  other attachments. An MP4 file with a cover in another format, such as BMP, is refused. In MKV,
+  images of other formats are ordinary attachments and are kept.
 - Extracted audio of same-stem, different-extension siblings in one directory can
   still collide at output promotion. Scope the run to one sibling or choose an
   output directory that does not already contain the rendered artifact name.
