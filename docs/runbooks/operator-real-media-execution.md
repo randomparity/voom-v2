@@ -1020,7 +1020,8 @@ wrote are removed separately; see "Worker output in staging" below.
   told to, not with the output folder of the resumed job.
   If the other job stopped after it converted a file but before it recorded that phase, the whole
   resume is still refused. Resume that other job first. If another step of that phase had failed, this
-  does not help, and only a new run goes on.
+  does not help: that job cannot be resumed any more, also not for its other files. A new run works
+  on the present version of each file, but does not make up for the phases that the job missed.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
   reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
   already runs is not stopped and can still finish, beside the same step of the new job. So stop the
@@ -1124,9 +1125,17 @@ read-only while the run is in flight — reads never block the running writer.
   Resume that job with `--resume-job-id 7` to do the missing phases and deliver the file. Use the
   settings of that job, as described above for a resume, not those of the new run. This does not make
   the new run fail. That resume leaves out, without an error, the files that the new run finished for
-  the same policy version. Only `execute` shows this list, not `report --job-id`. A file is not listed if the
-  earlier job stopped inside the phase that converted it. If another step of that phase was still
-  missing, a resume leaves the file out as well.
+  the same policy version. It can also be refused as a whole, as described above. The job named is
+  never a resume that left the file out because its result was lost or outdated, so it can be an
+  earlier one than the latest attempt. Only `execute` shows this list, not `report --job-id`. A file
+  is not listed if the earlier job stopped inside the phase that converted it. If another step of
+  that phase was still missing, a resume leaves the file out as well. A resume also does not list a
+  file that has a newer version than the one the resume knows.
+
+  A file that the policy blocked after an earlier phase had converted it is not listed either, if the
+  job got to the end of that file. The result of that job shows it as `blocked`. A resume does not
+  try the blocked phase again. A new run can count the file as `skipped`, for example when the
+  blocked phase runs only after an earlier phase has changed the file.
 
   `summary.dispatch_count` is how many times work was handed to a worker, on any node.
   A second attempt after a crash counts again, and so does an audio extraction or synthesis that reuses an
