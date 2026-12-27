@@ -978,6 +978,7 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
              (2, 1, 'committed', 8, '[2]')",
         ),
         ("done", 3, "terminal", "(1, 0, 'committed', 3, '[1]')"),
+        // Version 9 of this film is gone too, so version 4 is still its newest.
         (
             "failed",
             4,
@@ -1005,9 +1006,10 @@ async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
          SELECT value, created_at FROM file_assets, json_each('[2, 3, 4, 5, 6, 8]'); \
          INSERT INTO file_versions \
              (id, file_asset_id, content_hash, size_bytes, produced_by, created_at) \
-         SELECT value, iif(value = 7, 6, value), 'hash-' || value, 100, 'ingest', created_at \
-             FROM file_versions, json_each('[2, 3, 4, 5, 6, 7, 8]'); \
-         UPDATE file_versions SET retired_at = created_at WHERE id = 7; \
+         SELECT value, CASE value WHEN 7 THEN 6 WHEN 9 THEN 4 ELSE value END, \
+             'hash-' || value, 100, 'ingest', created_at \
+             FROM file_versions, json_each('[2, 3, 4, 5, 6, 7, 8, 9]'); \
+         UPDATE file_versions SET retired_at = created_at WHERE id IN (7, 9); \
          INSERT INTO tickets (id, job_id, kind, state, payload, state_changed_at, next_eligible_at, \
              created_at) \
          SELECT id, id, 'step', 'succeeded', '{}', created_at, created_at, created_at FROM jobs; "

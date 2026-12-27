@@ -1020,8 +1020,9 @@ wrote are removed separately; see "Worker output in staging" below.
   told to, not with the output folder of the resumed job.
   If the other job stopped after it converted a file but before it recorded that phase, the whole
   resume is still refused. Resume that other job first. If another step of that phase had failed, this
-  does not help: that job cannot be resumed any more, also not for its other files. A new run works
-  on the present version of each file, but does not make up for the phases that the job missed.
+  does not help: the prior job cannot be resumed any more, also not for its other files. The other job
+  can still be resumed for its other files. A new run works on the present version of each file, but
+  does not make up for the phases that were missed.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
   reason "continued by job N". Nodes then get none of its waiting steps any more. A step that a node
   already runs is not stopped and can still finish, beside the same step of the new job. So stop the
