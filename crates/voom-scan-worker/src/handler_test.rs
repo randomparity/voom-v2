@@ -22,6 +22,7 @@ fn operation_request(operation: OperationKind, payload: serde_json::Value) -> Op
 
 fn scan_request_payload(provider_locator: &str) -> serde_json::Value {
     serde_json::to_value(ScanLibraryRequest {
+        scope: voom_core::ScanScope::Full,
         provider_locator: provider_locator.to_owned(),
         extension_allowlist: Vec::new(),
     })
@@ -151,6 +152,7 @@ fn slow_walk(root: std::path::PathBuf, moving: u64) -> OperationHandler {
                 OffsetDateTime::now_utc(),
                 request.progress_idle_deadline_ms,
                 Arc::clone(&progress),
+                tokio::sync::mpsc::channel(1).1,
                 async move {
                     for elapsed in (0..2_200).step_by(100) {
                         if elapsed < moving {
@@ -163,6 +165,49 @@ fn slow_walk(root: std::path::PathBuf, moving: u64) -> OperationHandler {
             ))
         })
     })
+}
+
+#[tokio::test]
+async fn inventory_streams_primaries_and_targeted_verification_groups_sidecars() {
+    let dir = TempDir::new().unwrap();
+    seed_media(dir.path());
+    let mut payload = scan_request_payload(dir.path().to_str().unwrap());
+    for (scope, count) in [
+        (serde_json::json!("inventory"), 2),
+        (serde_json::json!({"verify":"movie/movie.mkv"}), 1),
+    ] {
+        payload["scope"] = scope;
+        let request = operation_request(OperationKind::ScanLibrary, payload.clone());
+        let frames = frames_in_time(operation_handler(), request).await;
+        let Some(ProgressFrame::Result {
+            payload: result, ..
+        }) = frames.last()
+        else {
+            unreachable!("no successful terminal result")
+        };
+        assert_eq!(result["discovered_count"], count);
+        let mut candidates = Vec::new();
+        for frame in &frames {
+            if let ProgressFrame::Progress {
+                payload: Some(value),
+                ..
+            } = frame
+            {
+                candidates.extend(decode_candidate_progress(value).unwrap());
+            }
+        }
+        assert_eq!(candidates.len(), count);
+        if count == 1 {
+            assert_eq!(
+                candidates[0].primary.provider_relative_locator,
+                "movie/movie.mkv"
+            );
+            assert_eq!(
+                candidates[0].sidecars[0].provider_relative_locator,
+                "movie/movie.srt"
+            );
+        }
+    }
 }
 
 #[tokio::test]

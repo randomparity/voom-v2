@@ -2,6 +2,27 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::VoomError;
 
+/// Only a full scan can assert the absence of verified locations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanScope {
+    #[default]
+    Full,
+    Inventory,
+    Verify(ProviderRelativeLocator),
+}
+
+impl ScanScope {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Inventory => "inventory",
+            Self::Verify(_) => "verify",
+        }
+    }
+}
+
 const MAX_LOCATOR_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

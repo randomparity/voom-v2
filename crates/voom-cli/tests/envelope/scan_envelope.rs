@@ -51,6 +51,41 @@ async fn scan_request_outputs_durable_session_and_ticket() {
 }
 
 #[tokio::test]
+async fn inventory_request_uses_the_distinct_scope_without_changing_full_scan_defaults() {
+    let seeded = seed().await;
+    let output = scan_command(&seeded)
+        .args(["--inventory-only", "--no-wait"])
+        .output()
+        .unwrap();
+    assert_status(&output, Some(0));
+    let requested = envelope(output.stdout);
+    assert_eq!(requested["status"], "ok");
+    let cp = ControlPlane::open(&seeded.url).await.unwrap();
+    let session = cp
+        .scan_session(voom_core::ScanSessionId(
+            requested["data"]["scan_session_id"].as_u64().unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.scope, voom_core::ScanScope::Inventory);
+    let output = Command::new(env!("CARGO_BIN_EXE_voom"))
+        .args([
+            "--database-url",
+            &seeded.url,
+            "inventory",
+            "list",
+            "--root",
+            &session.storage_root_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_status(&output, Some(0));
+    let listing = envelope(output.stdout);
+    assert_eq!(listing["command"], "inventory list");
+    assert_eq!(listing["data"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn scan_blocked_root_emits_blocked_envelope() {
     let seeded = seed().await;
     let pool = voom_store::connect(&seeded.url).await.unwrap();

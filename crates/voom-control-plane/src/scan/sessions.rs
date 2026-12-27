@@ -2,7 +2,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use voom_core::{
-    FileLocationId, NodeId, NodeIncarnationId, ScanSessionId, ScanSessionStatus,
+    FileLocationId, NodeId, NodeIncarnationId, ScanScope, ScanSessionId, ScanSessionStatus,
     ScanTerminalReason, StorageRootId, VoomError,
 };
 use voom_events::payload::{
@@ -609,6 +609,23 @@ impl ControlPlane {
                 .stale_remote_scan(tx, &replay, session, error, now)
                 .await;
         }
+        let valid = match &session.scope {
+            ScanScope::Full => true,
+            ScanScope::Inventory => input.observations.iter().all(|o| o.evidence.is_none()),
+            ScanScope::Verify(path) => matches!(input.observations.as_slice(), [one] if
+                input.sequence == 0 && &one.provider_relative_locator == path && one.evidence.is_some()),
+        };
+        if !valid {
+            return self
+                .finish_scan_error(
+                    tx,
+                    &replay,
+                    VoomError::Conflict(
+                        "observations do not match requested scan scope".to_owned(),
+                    ),
+                )
+                .await;
+        }
         let batch = NewScanObservationBatch {
             scan_session_id: input.scan_session_id,
             sequence: input.sequence,
@@ -624,7 +641,7 @@ impl ControlPlane {
         let mut mutation =
             voom_store::tx::begin_savepoint(&mut tx, "scan batch publication savepoint").await?;
         let outcome = match self
-            .persist_and_publish_batch_in_tx(&mut mutation, batch, session.storage_root_id, now)
+            .persist_and_publish_batch_in_tx(&mut mutation, batch, &session, now)
             .await
         {
             Ok(outcome) => {
@@ -648,20 +665,32 @@ impl ControlPlane {
         &self,
         tx: &mut StoreTx<'_>,
         batch: NewScanObservationBatch,
-        storage_root_id: StorageRootId,
+        session: &ScanSession,
         now: OffsetDateTime,
     ) -> Result<RemoteScanBatchOutcome, VoomError> {
-        let session = batch.scan_session_id;
         let accepted = self
             .scan_session_repo()
             .accepted_batch_in_tx(tx, batch)
             .await?;
         let observations = SqliteScanSessionRepo::batch_observations_in_tx(tx, &accepted).await?;
-        super::publish::publish_evidence_in_tx(
+        let summary = super::publish::publish_evidence_in_tx(
             self,
             tx,
             &observations,
-            (session, storage_root_id),
+            (session.id, session.storage_root_id),
+            now,
+        )
+        .await?;
+        if matches!(session.scope, ScanScope::Verify(_)) && summary.published != 1 {
+            return Err(VoomError::Conflict(
+                "verification blocked by a protected location".to_owned(),
+            ));
+        }
+        SqliteScanSessionRepo::record_inventory_in_tx(
+            tx,
+            session,
+            accepted.sequence,
+            &summary.verified,
             now,
         )
         .await?;

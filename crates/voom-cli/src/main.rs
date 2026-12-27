@@ -206,10 +206,21 @@ async fn dispatch(cli: Cli) -> Result<Exit> {
             })
             .await
         }
-        Command::Scan { root, no_wait } => {
-            let (root, no_wait) = (*root, *no_wait);
+        Command::Inventory(command) => {
+            let command = command.clone();
+            run_local(cli, "inventory", |db_url, local| async move {
+                scan::inventory(&db_url, local, command).await
+            })
+            .await
+        }
+        Command::Scan {
+            root,
+            no_wait,
+            inventory_only,
+        } => {
+            let (root, no_wait, inventory_only) = (*root, *no_wait, *inventory_only);
             run_local(cli, "scan", |db_url, local| async move {
-                scan::run(&db_url, local, root, no_wait).await
+                scan::run(&db_url, local, root, no_wait, inventory_only).await
             })
             .await
         }

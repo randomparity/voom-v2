@@ -19,7 +19,8 @@ use tokio::time::Instant;
 use voom_core::{
     ArtifactAccessDeclaration, ArtifactAccessRight, ArtifactAccessTarget, ErrorCode, FailureClass,
     HashSource, LeaseId, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_SIDECARS, NodeIncarnationId,
-    OperationKind, ScanObservationEvidence, ScanSessionId, ScanSidecarEvidence, StorageRootId,
+    OperationKind, ScanObservationEvidence, ScanScope, ScanSessionId, ScanSidecarEvidence,
+    StorageRootId,
 };
 use voom_worker_protocol::{
     ClientHandle, HashFileRequest, HashFileResult, NdjsonOutcome, ObservedFileFacts,
@@ -293,7 +294,20 @@ async fn run_pump(
         .await
         .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
 
+    let scope = dispatch.dispatch_payload["rendered_payload"]
+        .get("scope")
+        .map(|value| serde_json::from_value::<ScanScope>(value.clone()))
+        .transpose()
+        .map_err(|e| {
+            PumpFailure::for_session(
+                session,
+                FailureClass::MalformedWorkerResult,
+                format!("invalid scan scope: {e}"),
+            )
+        })?
+        .unwrap_or_default();
     start_scan_run(scan_client, context, session).await?;
+    let mut batches = BatchSubmitter::new(scan_client, context, session);
 
     // Enumerate the root through the scan worker's own child.
     let enumeration = dispatch_scan_library(
@@ -302,6 +316,8 @@ async fn run_pump(
         context,
         &provider_locator,
         &extension_allowlist,
+        &scope,
+        &mut batches,
     )
     .await
     .map_err(|mut failure| {
@@ -309,9 +325,8 @@ async fn run_pump(
         failure
     })?;
 
-    let mut batches = BatchSubmitter::new(scan_client, context, session);
     let mut pipelines = tokio::task::JoinSet::new();
-    let mut observed_count = 0_u64;
+    let mut observed_count = batches.cumulative;
     let mut failed_content_count = 0_u64;
     let mut degraded_evidence_count = 0_u64;
     for frame in enumeration.candidate_frames {
@@ -447,12 +462,90 @@ struct Enumeration {
     result: ScanLibraryResult,
 }
 
+impl Enumeration {
+    async fn accept_candidates(
+        &mut self,
+        scope: &ScanScope,
+        candidates: Vec<ScanCandidate>,
+        batches: &mut BatchSubmitter<'_>,
+        flushed: &mut Instant,
+    ) -> Result<(), PumpFailure> {
+        if *scope == ScanScope::Inventory {
+            for candidate in candidates {
+                // An instantaneous metadata sighting makes no stability or identity claim.
+                let observed = voom_core::format_iso8601(time::OffsetDateTime::now_utc());
+                let file = candidate.primary;
+                batches.push(ScanObservationWire {
+                    provider_relative_locator: file.provider_relative_locator,
+                    provider_object_identity: file.provider_object_identity,
+                    size_bytes: file.size_bytes,
+                    modified_at: file.modified_at,
+                    stability_started_at: observed.clone(),
+                    stability_confirmed_at: observed,
+                    evidence: None,
+                });
+                if batches.next_sequence == 0
+                    || batches.buffer.len() >= 256
+                    || batches.should_flush()
+                    || flushed.elapsed() >= Duration::from_millis(500)
+                {
+                    batches.flush().await?;
+                    *flushed = Instant::now();
+                }
+            }
+        } else {
+            if let ScanScope::Verify(locator) = scope
+                && candidates
+                    .iter()
+                    .any(|c| c.primary.provider_relative_locator != locator.as_str())
+            {
+                return Err(PumpFailure::new(
+                    FailureClass::MalformedWorkerResult,
+                    "worker returned an unrequested verification target",
+                ));
+            }
+            if !candidates.is_empty() {
+                self.candidate_frames.push(candidates);
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_count(
+        &self,
+        scope: &ScanScope,
+        batches: &mut BatchSubmitter<'_>,
+    ) -> Result<(), PumpFailure> {
+        if *scope == ScanScope::Inventory {
+            batches.flush_if_nonempty().await?;
+            if batches.cumulative != self.result.discovered_count {
+                return Err(PumpFailure::new(
+                    FailureClass::MalformedWorkerResult,
+                    "inventory count differs from worker tally",
+                ));
+            }
+        } else if matches!(scope, ScanScope::Verify(_))
+            && (self.result.discovered_count != 1
+                || self.candidate_frames.iter().map(Vec::len).sum::<usize>() != 1)
+        {
+            return Err(PumpFailure::new(
+                FailureClass::MalformedWorkerResult,
+                "verification requires one primary",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 async fn dispatch_scan_library(
     scan_child: &dyn ClientHandle,
     credentials: &WorkerCredentials,
     context: &ScanPumpContext,
     provider_locator: &str,
     extension_allowlist: &[String],
+    scope: &ScanScope,
+    batches: &mut BatchSubmitter<'_>,
 ) -> Result<Enumeration, PumpFailure> {
     let request = OperationRequest {
         operation: OperationKind::ScanLibrary,
@@ -460,6 +553,7 @@ async fn dispatch_scan_library(
         payload: json!({
             "provider_locator": provider_locator,
             "extension_allowlist": extension_allowlist,
+            "scope": scope,
         }),
         heartbeat_deadline_ms: context.lease_ttl_ms,
         progress_idle_deadline_ms: duration_millis_u32(context.progress_timeout),
@@ -476,6 +570,7 @@ async fn dispatch_scan_library(
         context.progress_timeout,
     )
     .await?;
+    let mut flushed = Instant::now();
     let mut enumeration = Enumeration {
         candidate_frames: Vec::new(),
         result: ScanLibraryResult {
@@ -513,7 +608,9 @@ async fn dispatch_scan_library(
                         .map_err(|error| {
                             PumpFailure::new(FailureClass::MalformedWorkerResult, error.to_string())
                         })?;
-                enumeration.candidate_frames.push(candidates);
+                enumeration
+                    .accept_candidates(scope, candidates, batches, &mut flushed)
+                    .await?;
             }
             Ok(Ok(NdjsonOutcome::Frame(_))) => {
                 return Err(PumpFailure::new(
@@ -536,6 +633,7 @@ async fn dispatch_scan_library(
                         format!("decode scan_library result: {error}"),
                     )
                 })?;
+                enumeration.check_count(scope, batches).await?;
                 return Ok(enumeration);
             }
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Error { class, message, .. }))) => {

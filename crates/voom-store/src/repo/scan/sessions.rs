@@ -1,8 +1,11 @@
+mod inventory;
 use crate::StorePool;
 use crate::StoreTx;
+pub use inventory::InventoryEntry;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use time::OffsetDateTime;
+use voom_core::ScanScope;
 use voom_core::{
     FileLocationId, NodeId, NodeIncarnationId, ProviderRelativeLocator, ScanObservationEvidence,
     ScanSessionId, ScanSessionStatus, ScanTerminalReason, StorageRootId, VoomError,
@@ -48,7 +51,7 @@ impl SqliteScanSessionRepo {
         let row = sqlx::query(
             "SELECT last_scan_session_id, \
              (SELECT MAX(id) FROM scan_sessions WHERE storage_root_id = library_roots.id \
-              AND status = 'succeeded') AS latest_succeeded_id \
+              AND status = 'succeeded' AND scope = 'full') AS latest_succeeded_id \
              FROM library_roots WHERE id = ?",
         )
         .bind(i64_from_u64(storage_root_id.0, "library_roots.id")?)
@@ -88,6 +91,15 @@ impl SqliteScanSessionRepo {
         tx: &mut StoreTx<'_>,
         input: NewScanSession,
     ) -> Result<ScanSession, VoomError> {
+        self.insert_scoped_in_tx(tx, input, &ScanScope::Full).await
+    }
+
+    pub async fn insert_scoped_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        input: NewScanSession,
+        scope: &ScanScope,
+    ) -> Result<ScanSession, VoomError> {
         validate_new_session(&input)?;
         // A scan would take a file that is being moved for a missing or a new one.
         let swaps = SqliteOriginalSwapRepo::new(StorePool::wrap(&self.pool));
@@ -103,8 +115,8 @@ impl SqliteScanSessionRepo {
         }
         let row = sqlx::query(&format!(
             "INSERT INTO scan_sessions (storage_root_id, root_epoch, owner_node_id, status, \
-             idle_timeout_seconds, progress_deadline_at, requested_at) \
-             VALUES (?, ?, ?, 'requested', ?, ?, ?) RETURNING {SCAN_SESSION_COLS}"
+             idle_timeout_seconds, progress_deadline_at, requested_at, scope, target_locator) \
+             VALUES (?, ?, ?, 'requested', ?, ?, ?, ?, ?) RETURNING {SCAN_SESSION_COLS}"
         ))
         .bind(i64_from_u64(
             input.storage_root_id.0,
@@ -118,6 +130,11 @@ impl SqliteScanSessionRepo {
         .bind(i64::from(input.idle_timeout_seconds))
         .bind(iso8601(input.progress_deadline_at)?)
         .bind(iso8601(input.requested_at)?)
+        .bind(scope.as_str())
+        .bind(match scope {
+            ScanScope::Verify(locator) => Some(locator.as_str()),
+            _ => None,
+        })
         .fetch_one(tx.raw_conn())
         .await;
         match row {
@@ -573,6 +590,14 @@ impl SqliteScanSessionRepo {
         prepared: PreparedScanCompletion,
     ) -> Result<ScanCompletionRecord, VoomError> {
         let PreparedScanCompletion { session, input, .. } = prepared;
+        if session.scope != ScanScope::Full {
+            inventory::finish_in_tx(tx, &session).await?;
+            let session = mark_completion_succeeded_in_tx(tx, &session, &input, 0).await?;
+            return Ok(ScanCompletionRecord {
+                session,
+                retired_location_ids: Vec::new(),
+            });
+        }
         let candidates = completion_candidates_in_tx(tx, &session).await?;
         if let Some((intent_id, state, location_id)) =
             consult_scan_reconciliation_artifact_intent_lock_in_tx(
@@ -590,6 +615,7 @@ impl SqliteScanSessionRepo {
             )));
         }
         retire_completion_candidates_in_tx(tx, &session, &input, candidates.len()).await?;
+        inventory::finish_in_tx(tx, &session).await?;
         let session =
             mark_completion_succeeded_in_tx(tx, &session, &input, candidates.len()).await?;
         update_completion_root_pointer_in_tx(tx, &session, &input).await?;
@@ -740,6 +766,11 @@ impl SqliteScanSessionRepo {
                 session.id
             )));
         }
+        if session.scope != ScanScope::Full {
+            return Err(VoomError::Conflict(
+                "this scan scope does not reconcile locations".to_owned(),
+            ));
+        }
         self.reject_invalid_reconciliation_locations_in_tx(tx, session, session_id)
             .await
     }
@@ -836,6 +867,7 @@ impl Repository for SqliteScanSessionRepo {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanSession {
+    pub scope: ScanScope,
     pub id: ScanSessionId,
     pub storage_root_id: StorageRootId,
     pub root_epoch: u64,
@@ -970,12 +1002,12 @@ pub struct ScanReconciliationEvidence {
     pub retired_epoch: u64,
 }
 
-const SCAN_SESSION_COLS: &str = "id, storage_root_id, root_epoch, owner_node_id, \
+const SCAN_SESSION_COLS: &str = "id, scope, target_locator, storage_root_id, root_epoch, owner_node_id, \
     owner_incarnation_id, status, next_sequence, batch_count, observation_count, \
     idle_timeout_seconds, progress_deadline_at, location_high_watermark_id, requested_at, \
     started_at, terminal_at, terminal_reason, retired_location_count";
 
-const SELECT_SCAN_SESSION_COLS: &str = "SELECT id, storage_root_id, root_epoch, owner_node_id, \
+const SELECT_SCAN_SESSION_COLS: &str = "SELECT id, scope, target_locator, storage_root_id, root_epoch, owner_node_id, \
     owner_incarnation_id, status, next_sequence, batch_count, observation_count, \
     idle_timeout_seconds, progress_deadline_at, location_high_watermark_id, requested_at, \
     started_at, terminal_at, terminal_reason, retired_location_count, \
@@ -983,7 +1015,7 @@ const SELECT_SCAN_SESSION_COLS: &str = "SELECT id, storage_root_id, root_epoch, 
      WHERE retired_by_scan_session_id = scan_sessions.id) AS attributed_location_count \
     FROM scan_sessions WHERE id = ?";
 
-const MUTATION_SCAN_SESSION_COLS: &str = "session.id AS id, \
+const MUTATION_SCAN_SESSION_COLS: &str = "session.id AS id, session.scope AS scope, session.target_locator AS target_locator, \
     session.storage_root_id AS storage_root_id, session.root_epoch AS root_epoch, \
     session.owner_node_id AS owner_node_id, \
     session.owner_incarnation_id AS owner_incarnation_id, session.status AS status, \
@@ -999,7 +1031,7 @@ const MUTATION_SCAN_SESSION_COLS: &str = "session.id AS id, \
          THEN 1 ELSE 0 END AS owner_incarnation_valid";
 
 const MUTATION_SELECT_SCAN_SESSION: &str = "SELECT \
-    session.id AS id, session.storage_root_id AS storage_root_id, \
+    session.id AS id, session.scope AS scope, session.target_locator AS target_locator, session.storage_root_id AS storage_root_id, \
     session.root_epoch AS root_epoch, session.owner_node_id AS owner_node_id, \
     session.owner_incarnation_id AS owner_incarnation_id, session.status AS status, \
     session.next_sequence AS next_sequence, session.batch_count AS batch_count, \
@@ -1336,7 +1368,23 @@ async fn validate_completion_observations_in_tx(
         }
         for row in &rows {
             let observation = decode_observation_row(row)?;
-            if !published_at_acceptance(row)? && observation.evidence.is_some() {
+            let marked = published_at_acceptance(row)?;
+            let valid = match &session.scope {
+                ScanScope::Full => true,
+                ScanScope::Inventory => marked && observation.evidence.is_none(),
+                ScanScope::Verify(target) => {
+                    marked
+                        && observation.evidence.is_some()
+                        && &observation.provider_relative_locator == target
+                }
+            };
+            if !valid {
+                return Err(invalid_completion_ledger(
+                    session,
+                    "observation violates session scope",
+                ));
+            }
+            if !marked && observation.evidence.is_some() {
                 unpublished.push(observation);
             }
             let sequence = checked_u64(row, "batch_sequence")?;
@@ -1584,6 +1632,7 @@ async fn update_completion_root_pointer_in_tx(
 
 fn row_to_scan_session(row: &sqlx::sqlite::SqliteRow) -> Result<ScanSession, VoomError> {
     let session = ScanSession {
+        scope: inventory::decode_scope(row)?,
         id: ScanSessionId(checked_u64(row, "id")?),
         storage_root_id: StorageRootId(checked_u64(row, "storage_root_id")?),
         root_epoch: checked_u64(row, "root_epoch")?,
@@ -1671,7 +1720,9 @@ fn validate_scan_session(session: &ScanSession) -> Result<(), VoomError> {
             session.idle_timeout_seconds
         )));
     }
-    if session.status != ScanSessionStatus::Succeeded && session.retired_location_count != 0 {
+    if (session.status != ScanSessionStatus::Succeeded || session.scope != ScanScope::Full)
+        && session.retired_location_count != 0
+    {
         return Err(VoomError::database(format!(
             "scan_sessions {} has retired locations before succeeding",
             session.id.0

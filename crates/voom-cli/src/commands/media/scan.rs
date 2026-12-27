@@ -5,9 +5,12 @@
 use std::io;
 use std::time::Duration;
 
+use crate::cli::InventoryCommand;
+use crate::commands::common::emit_voom_error;
+use crate::envelope::emit_ok_page;
 use serde::Serialize;
 use voom_control_plane::scan::{RootScanBlocked, ScanRunOutcome};
-use voom_core::{ErrorCode, StorageRootId};
+use voom_core::{ErrorCode, InventoryEntryId, StorageRootId};
 
 use crate::commands::common::open_control_plane;
 use crate::commands::scan_session::RETAINED_SCAN_WARNING;
@@ -59,24 +62,98 @@ impl From<RootScanBlocked> for BlockedData {
     }
 }
 
-pub async fn run(database_url: &str, local: Local, root: u64, no_wait: bool) -> io::Result<i32> {
-    run_root(database_url, local, StorageRootId(root), no_wait).await
-}
-
-async fn run_root(
+pub async fn inventory(
     database_url: &str,
     local: Local,
-    root_id: StorageRootId,
-    no_wait: bool,
+    command: InventoryCommand,
 ) -> io::Result<i32> {
+    let label = match command {
+        InventoryCommand::List { .. } => "inventory list",
+        InventoryCommand::Verify { .. } => "inventory verify",
+    };
+    let cp = match open_control_plane(label, database_url, &local).await? {
+        Ok(cp) => cp,
+        Err(code) => return Ok(code),
+    };
+    match command {
+        InventoryCommand::List {
+            root,
+            after_id,
+            limit,
+        } => {
+            match cp
+                .inventory_page(
+                    StorageRootId(root),
+                    after_id.map(InventoryEntryId),
+                    limit + 1,
+                )
+                .await
+            {
+                Ok(mut items) => {
+                    let cursor = if items.len() > limit as usize {
+                        items.pop();
+                        items.last().map(|item| item.id.0)
+                    } else {
+                        None
+                    };
+                    emit_ok_page(label, items, cursor, Some(local), Vec::new()).map(|()| 0)
+                }
+                Err(e) => emit_voom_error(label, &e, local),
+            }
+        }
+        InventoryCommand::Verify { id } => {
+            match cp
+                .request_inventory_verification(InventoryEntryId(id), DEFAULT_IDLE_TIMEOUT_SECONDS)
+                .await
+            {
+                Ok(ScanRunOutcome::Requested(r)) => emit_ok(
+                    label,
+                    ScanRequestData {
+                        scan_session_id: r.scan_session_id.0,
+                        ticket_id: r.ticket_id.0,
+                    },
+                    Some(local),
+                    Vec::new(),
+                )
+                .map(|()| 0),
+                Ok(ScanRunOutcome::Blocked(blocked)) => {
+                    emit_err_with_data_and_warnings(
+                        label,
+                        BlockedData::from(blocked),
+                        ErrorCode::Blocked.as_str(),
+                        "verification root is blocked".to_owned(),
+                        None,
+                        Some(local),
+                        Vec::new(),
+                    )?;
+                    Ok(2)
+                }
+                Err(e) => emit_voom_error(label, &e, local),
+            }
+        }
+    }
+}
+
+pub async fn run(
+    database_url: &str,
+    local: Local,
+    root: u64,
+    no_wait: bool,
+    inventory_only: bool,
+) -> io::Result<i32> {
+    let root_id = StorageRootId(root);
     let cp = match open_control_plane("scan", database_url, &local).await? {
         Ok(cp) => cp,
         Err(code) => return Ok(code),
     };
-    match cp
-        .request_scan_run(root_id, DEFAULT_IDLE_TIMEOUT_SECONDS)
-        .await
-    {
+    let outcome = if inventory_only {
+        cp.request_inventory(root_id, DEFAULT_IDLE_TIMEOUT_SECONDS)
+            .await
+    } else {
+        cp.request_scan_run(root_id, DEFAULT_IDLE_TIMEOUT_SECONDS)
+            .await
+    };
+    match outcome {
         Ok(ScanRunOutcome::Requested(requested)) => {
             if no_wait {
                 return emit_ok(
@@ -139,6 +216,36 @@ async fn wait_for_terminal(
                 if is_terminal(session.status) {
                     let status = session.status.as_str().to_owned();
                     let succeeded = status == "succeeded";
+                    if session.scope == voom_core::ScanScope::Inventory {
+                        let data = serde_json::json!({
+                            "scan_session_id":scan_session_id,
+                            "scope":"inventory",
+                            "status":status,
+                            "observation_count":session.observation_count,
+                            "retired_location_count":0,
+                            "coverage_complete":succeeded,
+                        });
+                        if succeeded {
+                            return emit_ok("scan", data, Some(local), Vec::new()).map(|()| 0);
+                        }
+                        let detail = session
+                            .terminal_reason
+                            .as_ref()
+                            .map_or("incomplete inventory", |reason| reason.as_str());
+                        return emit_err_with_data_and_warnings(
+                            "scan",
+                            data,
+                            ErrorCode::Blocked.as_str(),
+                            detail.to_owned(),
+                            None,
+                            Some(local),
+                            vec![
+                                "Accepted sightings remain visible. No absence was inferred."
+                                    .to_owned(),
+                            ],
+                        )
+                        .map(|()| 2);
+                    }
                     let warnings = if succeeded {
                         Vec::new()
                     } else {

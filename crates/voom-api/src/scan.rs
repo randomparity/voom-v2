@@ -96,6 +96,8 @@ struct ReconciliationQuery {
 
 #[derive(Debug, Serialize)]
 struct ScanSessionResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
     id: ScanSessionId,
     storage_root_id: StorageRootId,
     root_epoch: u64,
@@ -650,6 +652,7 @@ fn not_configured_response(command: &'static str) -> Response {
 impl From<ScanSession> for ScanSessionResponse {
     fn from(session: ScanSession) -> Self {
         Self {
+            scope: (session.scope != voom_core::ScanScope::Full).then_some(session.scope.as_str()),
             id: session.id,
             storage_root_id: session.storage_root_id,
             root_epoch: session.root_epoch,

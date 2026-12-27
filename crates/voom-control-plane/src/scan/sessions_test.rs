@@ -3798,6 +3798,238 @@ mod batch_publication {
     }
 
     #[tokio::test]
+    async fn first_inventory_preserves_legacy_inputs_unless_the_size_contradicts_them() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        whole_scan(
+            &fixture,
+            vec![
+                seen("same.mkv", 'a', Some("old")),
+                seen("changed.mkv", 'b', Some("other")),
+            ],
+        )
+        .await;
+        // Simulate the old catalog immediately after 0059, with evidence but no inventory.
+        sqlx::query("DELETE FROM inventory_entries")
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
+        let crate::scan::ScanRunOutcome::Requested(request) =
+            cp.request_inventory(fixture.root_id, 30).await.unwrap()
+        else {
+            unreachable!()
+        };
+        let id = request.scan_session_id;
+        cp.start_scan_session(start_input(&fixture, id, "legacy-start"))
+            .await
+            .unwrap();
+        let mut changed = seen("changed.mkv", 'b', None);
+        changed.size_bytes += 1;
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "legacy-batch",
+            vec![seen("same.mkv", 'a', None), changed],
+        ))
+        .await
+        .unwrap();
+        cp.complete_scan_session(complete_input(&fixture, id, "legacy-done", Some(0), 2))
+            .await
+            .unwrap();
+        let withheld:Vec<String>=sqlx::query_scalar("SELECT provider_relative_locator FROM inventory_entries WHERE withheld_location_id IS NOT NULL")
+            .fetch_all(cp.pool_for_test()).await.unwrap();
+        assert_eq!(withheld, ["changed.mkv"]);
+        assert!(
+            cp.inventory_page(fixture.root_id, None, 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|item| item.verified_at.is_none())
+        );
+        assert_eq!(published(cp).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inventory_changes_withhold_only_stale_locations_and_never_refresh_proof() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        whole_scan(
+            &fixture,
+            vec![
+                seen("a.mkv", 'a', Some("first")),
+                seen("b.mkv", 'b', Some("second")),
+            ],
+        )
+        .await;
+        let before = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
+        assert_eq!(before.len(), 2);
+        let (snapshot, version): (i64, i64) =
+            sqlx::query_as("SELECT id,file_version_id FROM media_snapshots ORDER BY id LIMIT 1")
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+        let version = FileVersionId(u64::try_from(version).unwrap());
+        let available = || async {
+            cp.policy_inputs()
+                .list_live_rooted_locations_for_versions(&[version])
+                .await
+                .unwrap()
+                .len()
+        };
+        assert_eq!(available().await, 1);
+        let pointer = reconciliation_pointer(cp, fixture.root_id).await;
+        let crate::scan::ScanRunOutcome::Requested(run) =
+            cp.request_inventory(fixture.root_id, 30).await.unwrap()
+        else {
+            unreachable!()
+        };
+        let id = run.scan_session_id;
+        cp.start_scan_session(start_input(&fixture, id, "partial-start"))
+            .await
+            .unwrap();
+        let mut changed = seen("a.mkv", 'a', None);
+        changed.size_bytes += 1;
+        cp.accept_scan_observation_batch(batch_of(&fixture, id, 0, "partial-seen", vec![changed]))
+            .await
+            .unwrap();
+        cp.fail_scan_session(fail_input(&fixture, id, "partial-failed"))
+            .await
+            .unwrap();
+        let after = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
+        assert_eq!(after[0].id, before[0].id);
+        assert!(after[0].verified_at.is_none());
+        assert_eq!(available().await, 0);
+        assert!(
+            cp.create_policy_input_set_from_scan(PolicyInputFromScanInput {
+                slug: "stale".to_owned(),
+                file_version_id: version,
+                media_snapshot_id: MediaSnapshotId(u64::try_from(snapshot).unwrap()),
+                container: "mkv".to_owned(),
+                video_codec: "h264".to_owned()
+            })
+            .await
+            .is_err()
+        );
+        assert!(!after[1].missing, "a partial walk cannot claim absence");
+        assert!(after[1].verified_at.is_some());
+        assert_eq!(reconciliation_pointer(cp, fixture.root_id).await, pointer);
+        assert_eq!(live_locators(cp).await, ["a.mkv", "b.mkv"]);
+        whole_scan(&fixture, vec![seen("a.mkv", 'a', Some("verified"))]).await;
+        assert_eq!(available().await, 1);
+        let end = cp
+            .inventory_page(fixture.root_id, Some(before[0].id), 1)
+            .await
+            .unwrap();
+        assert!(end[0].missing);
+        assert!(
+            cp.request_inventory_verification(end[0].id, 30)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_is_visible_before_completion_without_publishing_or_reconciling() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let old = seed_rooted_location(cp, fixture.root_id, "unrelated.mkv").await;
+        let crate::scan::ScanRunOutcome::Requested(request) =
+            cp.request_inventory(fixture.root_id, 30).await.unwrap()
+        else {
+            panic!("blocked")
+        };
+        let id = request.scan_session_id;
+        cp.start_scan_session(start_input(&fixture, id, "inventory-start"))
+            .await
+            .unwrap();
+        let batch = batch_of(
+            &fixture,
+            id,
+            0,
+            "inventory",
+            vec![seen("new.mkv", 'a', None)],
+        );
+        let first = cp
+            .accept_scan_observation_batch(batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            cp.accept_scan_observation_batch(batch).await.unwrap()
+        );
+        let entries = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].provider_relative_locator.as_str(), "new.mkv");
+        assert!(entries[0].verified_at.is_none());
+        assert!(
+            cp.accept_scan_observation_batch(batch_of(
+                &fixture,
+                id,
+                1,
+                "injected",
+                vec![seen("other.mkv", 'b', Some("injected"))]
+            ))
+            .await
+            .is_err()
+        );
+        let done = complete_input(&fixture, id, "inventory-done", Some(0), 1);
+        let outcome = cp.complete_scan_session(done.clone()).await.unwrap();
+        assert_eq!(outcome, cp.complete_scan_session(done).await.unwrap());
+        assert_eq!(outcome.retired_location_count, 0);
+        assert!(location_retirement(cp, old).await.0.is_none());
+        assert!(
+            cp.scan_session_repo()
+                .latest_succeeded_for_root(fixture.root_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(published(cp).await.is_empty());
+
+        let crate::scan::ScanRunOutcome::Requested(request) = cp
+            .request_inventory_verification(entries[0].id, 30)
+            .await
+            .unwrap()
+        else {
+            panic!("blocked")
+        };
+        let id = request.scan_session_id;
+        cp.start_scan_session(start_input(&fixture, id, "verify-start"))
+            .await
+            .unwrap();
+        assert!(
+            cp.accept_scan_observation_batch(batch_of(
+                &fixture,
+                id,
+                0,
+                "wrong-file",
+                vec![seen("other.mkv", 'b', Some("wrong"))]
+            ))
+            .await
+            .is_err()
+        );
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "right-file",
+            vec![seen("new.mkv", 'a', Some("right"))],
+        ))
+        .await
+        .unwrap();
+        cp.complete_scan_session(complete_input(&fixture, id, "verify-done", Some(0), 1))
+            .await
+            .unwrap();
+        assert!(location_retirement(cp, old).await.0.is_none());
+        assert!(reconciliation_pointer(cp, fixture.root_id).await.is_none());
+        let after = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
+        assert_eq!(entries[0].id, after[0].id);
+        assert!(after[0].verified_at.is_some());
+        assert_eq!(published(cp).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn batch_publication_presence_without_identity() {
         let fixture = fixture().await;
         let known = seed_rooted_location(&fixture.cp, fixture.root_id, "known.mkv").await;

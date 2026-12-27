@@ -47,6 +47,7 @@ impl SqlitePolicyInputRepo {
              FROM file_locations \
              WHERE retired_at IS NULL AND address_state = 'rooted' \
                AND file_version_id IN (SELECT value FROM json_each(?)) \
+               AND NOT EXISTS (SELECT 1 FROM inventory_entries i WHERE i.withheld_location_id = file_locations.id) \
              ORDER BY id ASC",
         )
         .bind(encode_version_ids(versions)?)
@@ -54,6 +55,20 @@ impl SqlitePolicyInputRepo {
         .await
         .map_err(|e| VoomError::database_context("file_locations live rooted for versions", e))?;
         rows.iter().map(row_to_live_rooted_location).collect()
+    }
+
+    /// Apply the same inventory exclusion for single-version policy selection.
+    pub async fn inventory_withholds_location_in_tx(
+        tx: &mut crate::StoreTx<'_>,
+        id: FileLocationId,
+    ) -> Result<bool, VoomError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM inventory_entries WHERE withheld_location_id = ?)",
+        )
+        .bind(i64_from_u64(id.0, "file location ID")?)
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("inventory location eligibility", e))
     }
 
     /// The highest-id media snapshot of each version in `versions` that has
