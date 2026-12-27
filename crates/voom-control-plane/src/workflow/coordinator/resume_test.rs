@@ -376,14 +376,21 @@ async fn a_failed_step_is_tried_again_after_the_finished_phases() {
     }
     let prior = open_workflow_job(&cp).await;
     record_run_starts(&cp, prior, starts).await;
-    for (branch, version, state) in [
-        ("failed", versions[0], TicketState::Failed),
-        ("refused", versions[1], TicketState::Succeeded),
-    ] {
+    for branch in ["failed", "refused"] {
         record_file_phase(&cp, prior, 0, branch, FilePhaseOutcome::Skipped, None).await;
         record_file_phase(&cp, prior, 1, branch, FilePhaseOutcome::Blocked, None).await;
-        end_with_ticket(&cp, prior, (1, branch), version, state).await;
     }
+    end_with_ticket(&cp, prior, (1, "failed"), versions[0], TicketState::Failed).await;
+    // The policy refused the other one before any step was planned.
+    let progress = cp.workflow_progress();
+    progress
+        .begin_file_terminalization(prior, "refused")
+        .await
+        .unwrap();
+    progress
+        .mark_file_terminal(prior, "refused", T0)
+        .await
+        .unwrap();
     let files = vec![
         phase_file(&cp, versions[0], "failed").await,
         phase_file(&cp, versions[1], "refused").await,
@@ -621,7 +628,12 @@ async fn a_half_done_file_is_left_out_of_each_resume_alone() {
         prior = partial.job_id;
     }
 
-    // #1340: without the new versions the files are back at the start of the phase.
+    // #1340: without the new versions the files are back at the start of the phase, also if a node
+    // finished the running step in the meantime.
+    sqlx::query("UPDATE tickets SET state = 'succeeded' WHERE state = 'leased'")
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
     sqlx::query("UPDATE file_versions SET retired_at = created_at WHERE id > ?")
         .bind(i64::try_from(versions[2].0).unwrap())
         .execute(cp.pool_for_test())

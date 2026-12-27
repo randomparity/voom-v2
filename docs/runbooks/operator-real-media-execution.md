@@ -992,7 +992,7 @@ wrote are removed separately; see "Worker output in staging" below.
   already runs is not stopped and can still finish, beside the same step of the new job. So stop the
   prior executor first, and also the node agent if it still works on such a step.
   If a resume was interrupted too, resume that newest job, not the first one again: only the job
-  that you name is ended.
+  that you name is ended. After a power cut, `voom job list --state open` shows it.
   Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time
   and moves almost no data for that long, the step fails with "froze" and is tried again (ADR
@@ -1256,7 +1256,8 @@ this does not fail the run. Every library root of the files needs a holding time
 start. With `--safety-policy`, the policy must allow the commit mode `replace`.
 
 The run replaces only originals that it converted itself. A run with `--resume-job-id` also replaces
-those that the interrupted run converted, also if that one had no `--replace-originals`. Use
+those that the interrupted run converted, also if that one had no `--replace-originals`. It does this
+one file after the other, before it converts anything, which can take long for many files. Use
 `voom original replace --job <job_id>` for files that another job converted.
 
 ### Delete held originals
