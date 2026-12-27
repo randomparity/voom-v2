@@ -554,17 +554,72 @@ fn a_file_that_cannot_be_looked_at_is_named() {
     }
 }
 
-#[test]
-fn a_path_that_does_not_exist_any_more_is_not_named() {
-    let dir = TempDir::new().unwrap();
-    let mut walker = Walker {
-        canonical_root: dir.path().to_owned(),
+fn walker(root: &Path) -> Walker<'_> {
+    static PROGRESS: AtomicU64 = AtomicU64::new(0);
+    Walker {
+        canonical_root: root.canonicalize().unwrap(),
         extension_allowlist: &[],
-        progress: &AtomicU64::new(0),
+        progress: &PROGRESS,
         outcome: WalkOutcome::default(),
         primary_locators: Vec::new(),
         pending_sidecars: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn a_folder_that_is_read_in_part_is_an_error_and_its_files_count() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "a.mkv", b"x");
+    write_file(dir.path(), "b.mkv", b"x");
+    let mut walker = walker(dir.path());
+    let mut entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+    entries.insert(1, Err(io::Error::from(io::ErrorKind::HostUnreachable)));
+
+    let result = walker.walk_entries(entries.into_iter(), Path::new(""), 0);
+
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::HostUnreachable);
+    assert_eq!(primary_locators(&walker.outcome), ["a.mkv", "b.mkv"]);
+}
+
+#[test]
+fn a_file_whose_date_cannot_be_used_is_named() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "old.mkv", b"x");
+    let file = fs::File::open(dir.path().join("old.mkv")).unwrap();
+    file.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(9))
+        .unwrap();
+    let outcome = scan(dir.path(), &[]).unwrap();
+    assert!(outcome.candidates.is_empty());
+    let unread = outcome.unread.iter().map(ProviderRelativeLocator::as_str);
+    assert_eq!(unread.collect::<Vec<_>>(), ["old.mkv"]);
+}
+
+#[test]
+fn many_unread_files_of_one_folder_are_named_by_the_folder() {
+    let dir = TempDir::new().unwrap();
+    let shows = dir.path().join("shows/one");
+    for number in 0..=MAX_UNREAD_PER_FOLDER {
+        write_file(&shows, &format!("{number}.mkv"), b"x");
+    }
+    write_file(dir.path(), "shows/two.mkv", b"x");
+    fs::set_permissions(&shows, fs::Permissions::from_mode(0o400)).unwrap();
+    let is_locked = fs::metadata(shows.join("0.mkv")).is_err();
+
+    let outcome = scan(dir.path(), &[]);
+    unlock(&shows);
+
+    if is_locked {
+        let outcome = outcome.unwrap();
+        assert_eq!(primary_locators(&outcome), ["shows/two.mkv"]);
+        let unread = outcome.unread.iter().map(ProviderRelativeLocator::as_str);
+        assert_eq!(unread.collect::<Vec<_>>(), ["shows/one"]);
+    }
+}
+
+#[test]
+fn a_path_that_does_not_exist_any_more_is_not_named() {
+    let dir = TempDir::new().unwrap();
+    let mut walker = walker(dir.path());
     for (path, kind) in [
         ("gone.mkv", io::ErrorKind::NotFound),
         ("denied.mkv", io::ErrorKind::PermissionDenied),
@@ -612,7 +667,8 @@ fn more_unread_folders_than_a_result_can_name_fail_the_scan() {
     if is_locked {
         let message = result.unwrap_err().to_string();
         assert!(
-            message.contains("cannot read 200 files and folders below"),
+            message.contains("cannot read 200 files and folders below")
+                && message.contains(&format!("such as [\"{:0>200}\"", 0)),
             "{message}"
         );
     }

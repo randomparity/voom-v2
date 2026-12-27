@@ -143,13 +143,18 @@ files in it were retired.
 - The scan worker's result names the files and folders that are there but could not be read, relative
   to the root. The completion request passes them on, and completion does not retire a location at or
   below one of them. What does not exist any more is not named.
-- A folder that could be read only in part is named as a whole. The files that were found in it are
-  recorded as usual.
+- A folder that could be read only in part is named as a whole, and so is one below the root in which
+  more than 16 paths could not be read. The files that were found in it are recorded as usual.
+- Files on storage that went away look the same as deleted files. The scan therefore also fails if
+  its root cannot be read at the end, or is then on another device than at the start. Inode numbers
+  are not compared, because network file systems can give the same folder a new one. This does not
+  notice another file system that is mounted below the root and goes away.
+- The agent's log also names each file that was found but gave no usable facts.
 - The scan succeeds and the agent's log names the paths. It fails, and retires nothing, if the root
   itself cannot be read, or if the names take more than 32 KiB.
 - The field is left out when it is empty. An older control plane refuses a completion that has it, so
-  that scan fails and retires nothing. With an older worker or agent, unread folders are handled as
-  before.
+  that scan fails and retires nothing. An older agent refuses a worker's result that has it, with the
+  same effect. With an older worker, unread folders are handled as before.
 - An empty folder where storage should be mounted can be read, so the files in it still count as gone.
 
 ## Considered & rejected

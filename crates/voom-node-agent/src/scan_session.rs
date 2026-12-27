@@ -10,6 +10,7 @@
 //! duplicate-locator conflicts.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -293,6 +294,7 @@ async fn run_pump(
         .await
         .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
 
+    let root_before = root_device(&provider_locator).await;
     start_scan_run(scan_client, context, session).await?;
 
     // Enumerate the root through the scan worker's own child.
@@ -360,6 +362,18 @@ async fn run_pump(
             "the scan could not read these files and folders; what is known in them stays"
         );
     }
+    // Files on storage that went away look the same as deleted files.
+    let root_after = root_device(&provider_locator).await;
+    if root_before.as_ref().ok() != root_after.as_ref().ok() || root_after.is_err() {
+        return Err(PumpFailure::for_session(
+            session,
+            FailureClass::ExternalSystemUnavailable,
+            format!(
+                "the storage below {provider_locator} was changed or went away during the scan: \
+                 {root_before:?} before, {root_after:?} after"
+            ),
+        ));
+    }
     batches.complete_session(unread).await?;
 
     Ok(LeaseOutcome::Complete(json!({
@@ -374,6 +388,13 @@ async fn run_pump(
             "access_evidence": dispatch.artifact_access_plan.access_evidence,
         },
     })))
+}
+
+/// Device of a folder that can be read. Network file systems can give the same folder a new inode
+/// number, so that number is not used.
+async fn root_device(root: &str) -> std::io::Result<u64> {
+    drop(tokio::fs::read_dir(root).await?);
+    Ok(tokio::fs::metadata(root).await?.dev())
 }
 
 /// Join one finished candidate pipeline into the counters and batch buffer.
@@ -983,6 +1004,10 @@ fn evidence_less(
     contribution: &mut CandidateContribution,
     primary: &ScanCandidateFile,
 ) -> CandidateContribution {
+    tracing::warn!(
+        path = primary.provider_relative_locator.as_str(),
+        "the scan got no usable facts from this file; what is known about it stays"
+    );
     contribution.failed_content = true;
     contribution.observation = Some(ScanObservationWire {
         provider_relative_locator: primary.provider_relative_locator.as_str().to_owned(),

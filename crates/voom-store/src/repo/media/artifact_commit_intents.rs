@@ -852,54 +852,22 @@ pub(crate) async fn consult_artifact_intent_lock_in_tx(
         "artifact_commit_intent {intent_id} ({state}) pins the requested scope"
     )))
 }
-/// Scan-completion retirement lock for fenced commit intents: returns the
-/// first non-terminal intent whose pinned staging location the supplied
-/// scan completion would retire: a rooted, live location on the completing
-/// root, at or below the session's high watermark, that the session did not
-/// observe. Without it a scan completing on a staging root could retire a
-/// pinned staging address out from under a live fence.
-pub(crate) const SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL: &str = "WITH \
-     completion_scope(storage_root_id, scan_session_id, high_watermark_id) AS \
-     (VALUES (?, ?, ?)) \
-     SELECT i.id AS intent_id, i.state AS intent_state, l.id AS location_id \
-     FROM artifact_commit_intents AS i \
-     JOIN file_locations AS l ON l.id = i.staging_location_id \
-     CROSS JOIN completion_scope AS scope \
-     WHERE i.state IN ('pending', 'authorized', 'recovery_required') \
-       AND l.storage_root_id = scope.storage_root_id \
-       AND l.address_state = 'rooted' \
-       AND l.retired_at IS NULL \
-       AND scope.high_watermark_id IS NOT NULL \
-       AND l.id <= scope.high_watermark_id \
-       AND NOT EXISTS ( \
-           SELECT 1 FROM scan_observations AS observation \
-           WHERE observation.scan_session_id = scope.scan_session_id \
-             AND observation.provider_relative_locator = l.provider_relative_locator \
-       ) \
-     ORDER BY i.id ASC, l.id ASC LIMIT 1";
-
-/// Consult [`SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL`] on the caller's
-/// transaction.
+/// Scan-completion retirement lock for fenced commit intents: returns the first non-terminal intent
+/// whose pinned staging location is in `locations`, which the scan completion is about to retire.
+/// Without it a scan completing on a staging root could retire a pinned staging address out from
+/// under a live fence.
 pub(crate) async fn consult_scan_reconciliation_artifact_intent_lock_in_tx(
     tx: &mut StoreTx<'_>,
-    storage_root_id: StorageRootId,
-    scan_session_id: voom_core::ids::ScanSessionId,
-    location_high_watermark_id: Option<voom_core::FileLocationId>,
+    locations: &[voom_core::FileLocationId],
 ) -> Result<Option<(ArtifactCommitIntentId, String, u64)>, VoomError> {
-    let row = sqlx::query_as::<_, (i64, String, i64)>(SCAN_RECONCILIATION_ARTIFACT_INTENT_LOCK_SQL)
-        .bind(i64_from_u64(
-            storage_root_id.0,
-            "scan reconciliation storage root ID",
-        )?)
-        .bind(i64_from_u64(
-            scan_session_id.0,
-            "scan reconciliation session ID",
-        )?)
-        .bind(
-            location_high_watermark_id
-                .map(|id| i64_from_u64(id.0, "scan reconciliation high-water location ID"))
-                .transpose()?,
-        )
+    let locations = serde_json::to_string(locations)
+        .map_err(|e| VoomError::database_context("scan reconciliation locations", e))?;
+    let sql = "SELECT id, state, staging_location_id FROM artifact_commit_intents \
+         WHERE state IN ('pending', 'authorized', 'recovery_required') \
+           AND staging_location_id IN (SELECT value FROM json_each(?)) \
+         ORDER BY id ASC LIMIT 1";
+    let row = sqlx::query_as::<_, (i64, String, i64)>(sql)
+        .bind(locations)
         .fetch_optional(tx.raw_conn())
         .await
         .map_err(|e| {

@@ -26,6 +26,9 @@ const MAX_WALK_DEPTH: usize = 64;
 /// because one storage root can lie inside another.
 const HOLDING_FOLDER: &str = ".voom-held";
 
+/// When more paths than this below one folder cannot be read, only the folder is named.
+const MAX_UNREAD_PER_FOLDER: usize = 16;
+
 /// Outcome of one completed root walk.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WalkOutcome {
@@ -123,8 +126,13 @@ pub fn scan_root(
     let unread = &walker.outcome.unread;
     if serde_json::to_vec(unread).map_or(usize::MAX, |json| json.len()) > MAX_PROGRESS_PAYLOAD_BYTES
     {
+        let first: Vec<_> = unread
+            .iter()
+            .take(3)
+            .map(ProviderRelativeLocator::as_str)
+            .collect();
         return Err(root_unavailable(format!(
-            "cannot read {} files and folders below {}",
+            "cannot read {} files and folders below {}, such as {first:?}",
             unread.len(),
             root.display()
         )));
@@ -171,9 +179,18 @@ impl Walker<'_> {
             self.skip();
             return Ok(());
         }
+        self.walk_entries(fs::read_dir(dir)?, relative_dir, depth)
+    }
+
+    fn walk_entries(
+        &mut self,
+        directory: impl Iterator<Item = io::Result<fs::DirEntry>>,
+        relative_dir: &Path,
+        depth: usize,
+    ) -> io::Result<()> {
         let mut entries = Vec::new();
         let mut result = Ok(());
-        for entry in fs::read_dir(dir)? {
+        for entry in directory {
             self.progress.fetch_add(1, Ordering::Relaxed);
             match entry {
                 Ok(entry) => entries.push(entry),
@@ -181,76 +198,73 @@ impl Walker<'_> {
             }
         }
         entries.sort_by_key(std::fs::DirEntry::file_name);
+        let named_before = self.outcome.unread.len();
         for entry in &entries {
-            self.walk_entry(entry, relative_dir, depth);
+            if let Err(error) = self.walk_entry(entry, relative_dir, depth) {
+                self.skip_unread(&relative_dir.join(entry.file_name()), &error);
+            }
             self.progress.fetch_add(1, Ordering::Relaxed);
+        }
+        if depth > 0 && self.outcome.unread.len() - named_before > MAX_UNREAD_PER_FOLDER {
+            self.outcome.unread.truncate(named_before);
+            return Err(io::Error::other("many entries could not be read"));
         }
         result
     }
 
-    fn walk_entry(&mut self, entry: &fs::DirEntry, relative_dir: &Path, depth: usize) {
+    /// An error says that the entry is there but could not be read, or that it is gone.
+    fn walk_entry(
+        &mut self,
+        entry: &fs::DirEntry,
+        relative_dir: &Path,
+        depth: usize,
+    ) -> io::Result<()> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             // Locators are Strings: a non-UTF-8 filename cannot be named.
             self.skip();
-            return;
+            return Ok(());
         };
         let child_relative = relative_dir.join(name);
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => return self.skip_unread(&child_relative, &error),
-        };
+        let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             // Never followed, whether the target lies inside or outside the
             // root: the walk descends real directories only.
             self.skip();
-            return;
+            return Ok(());
         }
         if file_type.is_dir() {
             if name.eq_ignore_ascii_case(HOLDING_FOLDER) {
-                return;
+                return Ok(());
             }
-            if let Err(error) = self.walk_directory(&entry.path(), &child_relative, depth + 1) {
-                self.skip_unread(&child_relative, &error);
-            }
-            return;
+            return self.walk_directory(&entry.path(), &child_relative, depth + 1);
         }
         if !file_type.is_file() {
             // FIFOs, sockets, and devices are not scan candidates.
             self.skip();
-            return;
+            return Ok(());
         }
         // Defense-in-depth: re-resolve the file and require it to still sit
         // beneath the canonical root, so a concurrent rename or symlink swap
         // cannot redirect the scan outside the tree being scanned.
-        let canonical_child = match fs::canonicalize(entry.path()) {
-            Ok(canonical_child) => canonical_child,
-            Err(error) => return self.skip_unread(&child_relative, &error),
-        };
+        let canonical_child = fs::canonicalize(entry.path())?;
         if joined_escapes_root(&self.canonical_root, &canonical_child) {
             self.skip();
-            return;
+            return Ok(());
         }
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) => return self.skip_unread(&child_relative, &error),
-        };
+        let metadata = entry.metadata()?;
         let Some(relative) = child_relative.to_str() else {
             self.skip();
-            return;
+            return Ok(());
         };
         let Ok(locator) = build_relative_locator(relative) else {
             self.skip();
-            return;
+            return Ok(());
         };
-        let Some(modified_at) = modified_at(&metadata) else {
-            self.skip();
-            return;
-        };
-        let Some(provider_object_identity) = object_identity(&metadata) else {
-            self.skip();
-            return;
-        };
+        let modified_at = modified_at(&metadata)
+            .ok_or_else(|| io::Error::other("the modification time cannot be used"))?;
+        let provider_object_identity = object_identity(&metadata)
+            .ok_or_else(|| io::Error::other("the file has no inode number"))?;
         let size_bytes = metadata.len();
         if let Some(kind) = classify_sidecar(Path::new(relative)) {
             self.pending_sidecars.push((
@@ -279,6 +293,7 @@ impl Walker<'_> {
             // Neither primary media nor a known sidecar role.
             self.skip();
         }
+        Ok(())
     }
 
     /// Attach every queued sidecar now that the full primary set is known,

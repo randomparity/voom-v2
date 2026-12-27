@@ -71,11 +71,15 @@ impl PumpFixture {
     }
 
     async fn empty_scan(&self, context: &ScanPumpContext) -> (LeaseOutcome, usize) {
-        self.scan(context, ScanFrame::Result(0, 0)).await
+        self.scan(context, vec![ScanFrame::Result(0, 0)]).await
     }
 
-    async fn scan(&self, context: &ScanPumpContext, last: ScanFrame) -> (LeaseOutcome, usize) {
-        let scan = ScriptedScanWorker::new(vec![last]);
+    async fn scan(
+        &self,
+        context: &ScanPumpContext,
+        frames: Vec<ScanFrame>,
+    ) -> (LeaseOutcome, usize) {
+        let scan = ScriptedScanWorker::new(frames);
         let registry = registry_with(
             scan.clone(),
             ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
@@ -453,6 +457,8 @@ enum ScanFrame {
     Result(u64, u64),
     /// Terminal success with one skipped path, which could not be read.
     Unread(&'static str),
+    /// The storage root goes away, or leads to other storage; the next frame follows.
+    ReplaceRoot(std::path::PathBuf, Option<&'static str>),
     Crash,
     /// The stream ends without a terminal frame.
     GoAway,
@@ -503,6 +509,12 @@ impl ClientHandle for ScriptedScanWorker {
             let mut seq = 0_u64;
             while let Some(frame) = frames.pop_front() {
                 match frame {
+                    ScanFrame::ReplaceRoot(root, other) => {
+                        std::fs::rename(&root, root.with_extension("away")).unwrap();
+                        if let Some(other) = other {
+                            std::os::unix::fs::symlink(other, &root).unwrap();
+                        }
+                    }
                     ScanFrame::Unread(path) => {
                         write_frame(
                             &mut writer,
@@ -1212,7 +1224,46 @@ async fn empty_enumeration_completes_with_null_last_sequence() {
 #[tokio::test]
 async fn what_the_scan_could_not_read_stays_known() {
     let fixture = pump_fixture().await;
-    // Known before the scan starts, in the root of the fixture.
+    seed_two_known_files(&fixture).await;
+
+    let context = fixture.context();
+    let frames = vec![ScanFrame::Unread("locked")];
+    let outcome = fixture.scan(&context, frames).await.0;
+
+    assert!(matches!(outcome, LeaseOutcome::Complete(_)));
+    assert_eq!(session_status(&fixture).await, "succeeded");
+    assert_eq!(known_files(&fixture).await, ["locked/a.mkv"]);
+}
+
+#[tokio::test]
+async fn storage_that_goes_away_during_the_scan_fails_it() {
+    for other in [None, Some("/dev")] {
+        let fixture = pump_fixture().await;
+        seed_two_known_files(&fixture).await;
+        let context = fixture.context();
+        let root = fixture.root_directory.path().to_owned();
+        let frames = vec![
+            ScanFrame::ReplaceRoot(root.clone(), other),
+            ScanFrame::Result(0, 0),
+        ];
+
+        let outcome = fixture.scan(&context, frames).await.0;
+        if other.is_some() {
+            std::fs::remove_file(&root).unwrap();
+        }
+        std::fs::rename(root.with_extension("away"), &root).unwrap();
+
+        let LeaseOutcome::Failure(class, reason, _) = outcome else {
+            unreachable!("the scan must not succeed")
+        };
+        assert_eq!(class, FailureClass::ExternalSystemUnavailable);
+        assert!(reason.contains("went away during the scan"), "{reason}");
+        assert_eq!(known_files(&fixture).await, ["locked/a.mkv", "open/b.mkv"]);
+    }
+}
+
+/// Two files that are known before the scan starts, in the root of the fixture.
+async fn seed_two_known_files(fixture: &PumpFixture) {
     voom_store::test_support::seed_synthetic_rooted_locations(&fixture.db, 501, 2)
         .await
         .unwrap();
@@ -1224,19 +1275,15 @@ async fn what_the_scan_could_not_read_stays_known() {
     .execute(&fixture.db)
     .await
     .unwrap();
+}
 
-    let context = fixture.context();
-    let outcome = fixture.scan(&context, ScanFrame::Unread("locked")).await.0;
-
-    assert!(matches!(outcome, LeaseOutcome::Complete(_)));
-    assert_eq!(session_status(&fixture).await, "succeeded");
-    let known: Vec<String> = sqlx::query_scalar(
-        "SELECT provider_relative_locator FROM file_locations WHERE retired_at IS NULL",
+async fn known_files(fixture: &PumpFixture) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT provider_relative_locator FROM file_locations WHERE retired_at IS NULL ORDER BY id",
     )
     .fetch_all(&fixture.db)
     .await
-    .unwrap();
-    assert_eq!(known, ["locked/a.mkv"]);
+    .unwrap()
 }
 
 #[tokio::test]
