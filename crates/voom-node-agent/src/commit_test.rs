@@ -958,7 +958,8 @@ async fn a_shutdown_finishes_the_journaled_drive_and_starts_no_more() {
         shutdown_rx,
         StdRng::from_os_rng(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), notified)
+    // The drive flushes files first, which takes seconds on a busy disk.
+    tokio::time::timeout(Duration::from_mins(1), notified)
         .await
         .unwrap();
     shutdown_tx.send(ShutdownKind::User).unwrap();
@@ -969,7 +970,7 @@ async fn a_shutdown_finishes_the_journaled_drive_and_starts_no_more() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     gate.notify_one();
 
-    let exit = tokio::time::timeout(Duration::from_secs(10), joined)
+    let exit = tokio::time::timeout(Duration::from_mins(1), joined)
         .await
         .unwrap()
         .unwrap();

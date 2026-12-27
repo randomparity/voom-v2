@@ -79,3 +79,11 @@ Free space is known only on the node that owns the storage (ADR 0050).
 - **Pause a run until there is space.** judgment: it can wait for days without anybody noticing, while
   a failed run says why and can be resumed.
 - **Measure the free space in the control plane.** judgment: it need not have the storage (ADR 0050).
+
+## Later decision: a resume replaces the originals of finished files (2026-12-27, #1339)
+
+Files that finished before a run was interrupted needed `voom original replace --job`, and nothing
+said so. A resumed run with `--replace-originals` now replaces them as well, one after the other,
+before it starts with the other files. They stay finished: nothing is delivered again, and they take
+no place in the file window. The conditions for the replacement are the same as before. Files that a phase blocked, and files that the resume
+leaves out, keep their originals.

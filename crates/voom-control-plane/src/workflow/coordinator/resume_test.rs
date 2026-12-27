@@ -19,7 +19,7 @@ use crate::cases::policy::compliance::ComplianceExecutionOptions;
 use crate::workflow::coordinator::PhaseLoopInputs;
 use crate::workflow::coordinator::PreparedResumeRunInputs;
 use crate::workflow::coordinator::finalize::ProducedRefs;
-use crate::workflow::coordinator::resume::PreparedResumeSeed;
+use crate::workflow::coordinator::resume::{PreparedResumeSeed, ResumedJob};
 use crate::workflow::coordinator::tests::*;
 
 #[tokio::test]
@@ -298,12 +298,15 @@ async fn repeated_resume_preserves_completed_and_incomplete_branch_sets() {
     assert_eq!(first_preparation.run_starts.len(), 2);
     assert_eq!(first_preparation.files.len(), 1);
     let (second_job, _) = cp
-        .open_sliding_file_job_with_terminal_progress(
+        .open_resumed_file_job(
             &first_preparation.run_starts,
             first_preparation.history,
             first_preparation.seeds,
             &first_preparation.files,
-            first_preparation.terminal_progress,
+            Some(ResumedJob {
+                prior_job_id: first_preparation.prior_job_id,
+                terminal_progress: first_preparation.terminal_progress,
+            }),
             4,
         )
         .await
@@ -424,12 +427,15 @@ async fn a_failed_step_is_tried_again_after_the_finished_phases() {
 
     // The run that this opens can be interrupted and resumed as well.
     let (next, _) = cp
-        .open_sliding_file_job_with_terminal_progress(
+        .open_resumed_file_job(
             &prepared.run_starts,
             prepared.history,
             prepared.seeds,
             &prepared.files,
-            prepared.terminal_progress,
+            Some(ResumedJob {
+                prior_job_id: prepared.prior_job_id,
+                terminal_progress: prepared.terminal_progress,
+            }),
             4,
         )
         .await
@@ -452,7 +458,7 @@ async fn a_failure_that_an_earlier_resume_carried_on_is_tried_again() {
     let ticket = phase_node_ticket(&cp, first, 1, "movie", version.0, TicketState::Failed).await;
     let outcome = FilePhaseOutcome::Blocked;
     let (prior, _) = cp
-        .open_sliding_file_job_with_terminal_progress(
+        .open_resumed_file_job(
             &[NewFileRunStart {
                 branch_id: "movie".to_owned(),
                 starting_file_version_id: version,
@@ -471,12 +477,15 @@ async fn a_failure_that_an_earlier_resume_carried_on_is_tried_again() {
                 outcome,
             }],
             &[],
-            vec![NewFileProgress {
-                branch_id: "movie".to_owned(),
-                input_ordinal: 0,
-                admission_tier: FileAdmissionTier::Pending,
-                next_phase_ordinal: 3,
-            }],
+            Some(ResumedJob {
+                prior_job_id: first,
+                terminal_progress: vec![NewFileProgress {
+                    branch_id: "movie".to_owned(),
+                    input_ordinal: 0,
+                    admission_tier: FileAdmissionTier::Pending,
+                    next_phase_ordinal: 3,
+                }],
+            }),
             4,
         )
         .await
