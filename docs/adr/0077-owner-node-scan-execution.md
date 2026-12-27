@@ -166,8 +166,11 @@ observations only, so every second scan retired all sidecars and the next one ad
 files.
 
 - Completion does not retire a location that the evidence of this session lists as a sidecar.
-- A main file that was seen without evidence says nothing about its sidecars. The known ones in its
-  bundle stay until a scan gets evidence for the main file again.
+- A main file that was seen without evidence, or that could not be read, says nothing about its
+  sidecars. The known ones in its bundle stay until a scan gets evidence for the main file again.
+- This needs the main file that the sidecar is recorded with. If another main file without evidence
+  took its place or appeared beside it, the sidecar is still retired, and the next scan with evidence
+  adds it as a new file.
 - Files that earlier scans recorded twice are not merged.
 
 ## Considered & rejected

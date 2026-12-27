@@ -3378,6 +3378,14 @@ mod batch_publication {
         assert_eq!(whole_scan(&fixture, vec![unusable, other()]).await, 0);
         assert_eq!(files(&fixture.cp).await, expected);
 
+        // The same holds for a main file that could not be read.
+        let session = find(&fixture, vec![other()]).await;
+        let mut input = complete_input(&fixture, session, "unread", Some(0), 1);
+        input.unread = vec![ProviderRelativeLocator::new("a.mkv".to_owned()).unwrap()];
+        let completed = fixture.cp.complete_scan_session(input).await.unwrap();
+        assert_eq!(completed.retired_location_count, 0);
+        assert_eq!(files(&fixture.cp).await, expected);
+
         // One sidecar was deleted, and then the other main file with its sidecar.
         let one = || with_sidecar(main(), "a.srt", '5');
         assert_eq!(whole_scan(&fixture, vec![one(), other()]).await, 1);
