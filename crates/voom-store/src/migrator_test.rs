@@ -845,8 +845,12 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
             .map(|(table, cols, _)| format!("{table}({})", cols.join(", ")))
             .collect()
     };
-    // The phase tag keeps sqlx from reusing a statement prepared before the upgrade.
-    let probe_plans = |pool: sqlx::SqlitePool, phase: &'static str| async move {
+    // SQLite does not look for a newer schema before it explains a statement, so a connection from
+    // before the upgrade can still give the old plan.
+    let probe_plans = |url: String| async move {
+        let pool = crate::test_support::create_uninitialized_pool(&url)
+            .await
+            .unwrap();
         let mut plans = Vec::new();
         for (table, cols) in delete_target_foreign_keys(&pool).await {
             let predicate = cols
@@ -855,7 +859,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
                 .collect::<Vec<_>>()
                 .join(" AND ");
             let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
-                "EXPLAIN QUERY PLAN SELECT /* {phase} */ 1 FROM {table} WHERE {predicate}"
+                "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {predicate}"
             ))
             .fetch_all(&pool)
             .await
@@ -866,7 +870,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
         plans
     };
 
-    let before = unindexed(probe_plans(pool.clone(), "before").await);
+    let before = unindexed(probe_plans(url.clone()).await);
     assert!(
         before.len() >= 9,
         "pre-0050 schema should expose the unindexed set, got {before:?}"
@@ -874,7 +878,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(upgrade.migrations_applied, 10);
-    let after = unindexed(probe_plans(pool.clone(), "after").await);
+    let after = unindexed(probe_plans(url.clone()).await);
     assert!(after.is_empty(), "FK probes still scan: {after:?}");
 
     for index in [

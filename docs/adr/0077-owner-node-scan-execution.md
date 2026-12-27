@@ -159,6 +159,21 @@ files in it were retired.
   same effect. With an older worker, unread folders are handled as before.
 - An empty folder where storage should be mounted can be read, so the files in it still count as gone.
 
+## Later decision: sidecars count as seen (2026-12-27, #1342)
+
+Only main files have observations; their sidecars are listed in the evidence. Completion looked for
+observations only, so every second scan retired all sidecars and the next one added them as new
+files.
+
+- Completion does not retire a location that the evidence of this session lists as a sidecar.
+- A main file that was seen without evidence, or that could not be read, says nothing about its
+  sidecars. The known ones in its bundle stay until a scan gets evidence for the main file again.
+- This needs the main file that the sidecar is recorded with. If another main file without evidence
+  took its place or appeared beside it, the sidecar is still retired, and the next scan with evidence
+  adds it as a new file.
+- The same happens to a sidecar outside a folder that could not be read, if its main file is inside.
+- Files that earlier scans recorded twice are not merged.
+
 ## Considered & rejected
 
 - **Execute scan/hash inside the node-agent process.** judgment: simplest wiring, but it

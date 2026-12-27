@@ -3354,6 +3354,54 @@ mod batch_publication {
         );
     }
 
+    /// Issue #1342: the second scan retired the sidecars, and the third one added them as new files.
+    #[tokio::test]
+    async fn sidecars_keep_their_records_over_repeated_scans() {
+        let fixture = fixture().await;
+        let main = || seen("a.mkv", 'a', Some("a"));
+        let both = || with_sidecar(with_sidecar(main(), "a.srt", '5'), "a.de.srt", '6');
+        let other = || with_sidecar(seen("b.mkv", 'b', Some("b")), "b.srt", '7');
+        let expected = [
+            "a.mkv a 1 of 1",
+            "a.srt 5 2 of 1",
+            "a.de.srt 6 3 of 1",
+            "b.mkv b 4 of 4",
+            "b.srt 7 5 of 4",
+        ];
+        for _ in 0..3 {
+            assert_eq!(whole_scan(&fixture, vec![both(), other()]).await, 0);
+            assert_eq!(files(&fixture.cp).await, expected);
+        }
+
+        // Without usable facts of the main file, nothing is known about its sidecars.
+        let unusable = seen("a.mkv", 'a', None);
+        assert_eq!(whole_scan(&fixture, vec![unusable, other()]).await, 0);
+        assert_eq!(files(&fixture.cp).await, expected);
+
+        // The same holds for a main file that could not be read.
+        let session = find(&fixture, vec![other()]).await;
+        let mut input = complete_input(&fixture, session, "unread", Some(0), 1);
+        input.unread = vec![ProviderRelativeLocator::new("a.mkv".to_owned()).unwrap()];
+        let completed = fixture.cp.complete_scan_session(input).await.unwrap();
+        assert_eq!(completed.retired_location_count, 0);
+        assert_eq!(files(&fixture.cp).await, expected);
+
+        // One sidecar was deleted, and then the other main file with its sidecar.
+        let one = || with_sidecar(main(), "a.srt", '5');
+        assert_eq!(whole_scan(&fixture, vec![one(), other()]).await, 1);
+        assert_eq!(whole_scan(&fixture, vec![one()]).await, 2);
+        assert_eq!(
+            files(&fixture.cp).await,
+            [
+                "a.mkv a 1 of 1",
+                "a.srt 5 2 of 1",
+                "-a.de.srt 6 3 of 1",
+                "-b.mkv b 4 of 4",
+                "-b.srt 7 5 of 4"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_sidecar_stays_when_its_file_is_replaced_under_another_name() {
         let fixture = fixture().await;
