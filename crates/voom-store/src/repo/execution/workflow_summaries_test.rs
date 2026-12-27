@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::fmt::Write as _;
 use std::time::Duration;
 use time::OffsetDateTime;
 use voom_core::ids::ArtifactVerificationId;
@@ -956,4 +957,94 @@ async fn rollback_leaves_file_run_asset_projection_unchanged() {
         repo.file_run_asset_id(JOB, "alpha").await.unwrap(),
         Some(voom_core::FileAssetId(1))
     );
+}
+
+/// Issue #1341: each file is judged by itself.
+#[tokio::test]
+async fn unfinished_files_are_found_among_other_files_of_the_same_jobs() {
+    let tmp = voom_test_support::TempDatabase::new().unwrap();
+    let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
+        .await
+        .unwrap();
+    seed_refs(&pool).await;
+    // The starting version in job 2, the state in job 1, then the phase rows of each job as phase,
+    // outcome, version and tickets.
+    let files = [
+        (
+            "acted",
+            5,
+            "active",
+            "(1, 0, 'committed', 5, '[1]'), (2, 0, 'committed', 5, '[1]'), \
+             (2, 1, 'committed', 8, '[2]')",
+        ),
+        ("done", 3, "terminal", "(1, 0, 'committed', 3, '[1]')"),
+        (
+            "failed",
+            4,
+            "terminal",
+            "(1, 0, 'committed', 4, '[1]'), (1, 1, 'blocked', NULL, '[1]')",
+        ),
+        (
+            "half",
+            2,
+            "active",
+            "(1, 0, 'committed', 2, '[1]'), (2, 0, 'skipped', NULL, '[]')",
+        ),
+        // Version 7 is gone, and a resume of job 1 would not make it again.
+        (
+            "lost",
+            6,
+            "active",
+            "(1, 0, 'committed', 6, '[1]'), (1, 1, 'committed', 7, '[1]')",
+        ),
+    ];
+    let mut sql = "INSERT INTO jobs (id, kind, state, priority, created_at, updated_at) \
+                   SELECT 2, kind, state, priority, created_at, updated_at FROM jobs; \
+         INSERT INTO file_versions \
+             (id, file_asset_id, content_hash, size_bytes, produced_by, created_at) \
+         SELECT value, 1, 'hash-' || value, 100, 'ingest', created_at \
+             FROM file_versions, json_each('[2, 3, 4, 5, 6, 7, 8]'); \
+         INSERT INTO tickets (id, job_id, kind, state, payload, state_changed_at, next_eligible_at, \
+             created_at) \
+         SELECT id, id, 'step', 'succeeded', '{}', created_at, created_at, created_at FROM jobs; "
+        .to_owned();
+    for (ordinal, (branch, version, state, rows)) in files.into_iter().enumerate() {
+        for (job, state) in [(1, state), (2, "terminal")] {
+            write!(
+                sql,
+                "INSERT INTO workflow_file_run_starts VALUES ({job}, '{branch}', {version}, 0); \
+                 INSERT INTO workflow_file_progress VALUES ({job}, '{branch}', {ordinal}, 0, \
+                     '{state}', 0, 'then', iif('{state}' = 'terminal', 'then', NULL)); "
+            )
+            .unwrap();
+        }
+        write!(
+            sql,
+            "WITH new(job, phase, outcome, version, tickets) AS (VALUES {rows}) \
+             INSERT INTO workflow_file_phase_summaries (job_id, phase_ordinal, branch_id, ticket_ids, \
+                 produced_file_version_id, produced_file_location_id, reprobe_snapshot_id, outcome, \
+                 created_at) \
+             SELECT job, phase, '{branch}', tickets, version, iif(version, 1, NULL), \
+                 iif(version, 1, NULL), outcome, 'then' FROM new; "
+        )
+        .unwrap();
+    }
+    sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
+
+    let repo = SqliteWorkflowSummaryRepo::new(pool.into());
+    let found = repo.unfinished_files_for_job(JobId(2)).await.unwrap();
+
+    let expected = [("failed", 4), ("half", 2)].map(|(branch, version)| UnfinishedFile {
+        branch_id: branch.to_owned(),
+        file_version_id: FileVersionId(version),
+        unfinished_job_id: JOB,
+    });
+    assert_eq!(found, expected);
+
+    // Job 2 copied version 5 from job 1, whose step made it.
+    for (job, other, versions) in [(1, 2, 8..=8), (2, 1, 2..=7)] {
+        let made = repo.versions_made_by_other_jobs(JobId(job)).await.unwrap();
+        let expected = versions.map(|version| (FileVersionId(version), JobId(other)));
+        assert_eq!(made, expected.collect());
+    }
 }

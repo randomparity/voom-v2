@@ -232,3 +232,16 @@ the next resume succeeded without a word about it, although the file was never c
   so the resume begins the phase again. This holds for each `Blocked` row that lists a step which did
   not succeed, also if none failed.
 - A job that was resumed before this change has no mark. Its lost files need a new run.
+
+## Later decision: a file that another job converted is left out (2026-12-27, #1341)
+
+A resume was refused as a whole when a new run had converted one of its files in the meantime, so the
+other files of the interrupted job could not be finished.
+
+- The resume leaves such a file out, names the other job and goes on with the other files. It is
+  marked like a lost result, so later resumes name it too, and only a new run works on it again.
+- The proof is a committed phase row of another job for the present version. If the ticket of such a
+  row belongs to the resumed job itself, a resume copied the row, and it does not count.
+- A version without such proof still makes the resume fail, for example if the other job stopped
+  before it recorded the phase.
+- A file that the resumed job had finished stays finished and is not named.

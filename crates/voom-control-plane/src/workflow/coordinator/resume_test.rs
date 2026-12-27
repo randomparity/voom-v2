@@ -741,6 +741,84 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
     }
 }
 
+/// Issue #1341: the output of a new run names a film to finish with a resume of the old job. That
+/// resume was refused when the new run had converted another film of the job.
+#[tokio::test]
+async fn a_resume_leaves_out_files_that_another_job_has_converted_since() {
+    let (cp, _tmp) = cp().await;
+    let branches = ["finished", "next", "waiting"];
+    let mut versions = Vec::new();
+    let mut starts = Vec::new();
+    for branch in branches {
+        let path = format!("/lib/since/{branch}.mkv");
+        let version = seed_version(&cp, &path, branch, reprobe_payload("h264")).await;
+        versions.push(version);
+        starts.push(NewFileRunStart {
+            branch_id: branch.to_owned(),
+            starting_file_version_id: version,
+            starting_phase_ordinal: 0,
+        });
+    }
+    let mut prior = open_workflow_job(&cp).await;
+    record_run_starts(&cp, prior, starts).await;
+    for branch in &branches[..2] {
+        record_file_phase(&cp, prior, 0, branch, FilePhaseOutcome::Skipped, None).await;
+    }
+    cp.workflow_progress()
+        .begin_file_terminalization(prior, "finished")
+        .await
+        .unwrap();
+    cp.workflow_progress()
+        .mark_file_terminal(prior, "finished", T0)
+        .await
+        .unwrap();
+
+    let other = open_workflow_job(&cp).await;
+    for index in [0, 2] {
+        let hash = format!("{index}-new");
+        let made = advance_chain_tip(&cp, versions[index], &hash, reprobe_payload("hevc")).await;
+        let committed = FilePhaseOutcome::Committed;
+        record_file_phase(&cp, other, 0, branches[index], committed, Some(made)).await;
+        versions[index] = made;
+    }
+
+    // The second resume starts from the job that left the files out.
+    for attempt in 0..2 {
+        let mut files = Vec::new();
+        for (version, branch) in versions.iter().zip(branches) {
+            files.push(phase_file(&cp, *version, branch).await);
+        }
+        let snapshot = files[1].snapshot.clone();
+        let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
+        let going_on = preparation.files.iter().map(|file| &file.branch_id);
+        let going_on: Vec<_> = going_on.collect();
+        let expected: &[&str] = if attempt == 0 { &["next"] } else { &[] };
+        assert_eq!(going_on, expected);
+
+        let error = cp
+            .run_prepared_resume_phase_barrier(
+                PreparedResumeRunInputs {
+                    policy: policy_with_on_error(None),
+                    context: voom_plan::PlanningContext::default(),
+                    base_draft: file_draft("since", &[snapshot]),
+                    preparation,
+                },
+                ComplianceExecutionOptions::default(),
+                crate::workflow::WorkerRuntimeRegistry::new(),
+            )
+            .await
+            .unwrap_err();
+        let reason = error.source.to_string();
+        let expected = format!(
+            "file waiting cannot be resumed: job {other} has made its version {} since; a new run \
+             goes on with that one",
+            versions[2]
+        );
+        assert!(reason.contains(&expected), "{reason}");
+        prior = error.partial.unwrap().job_id;
+    }
+}
+
 /// #1323, #1340: the phase that would have come next is recorded as blocked. The cursor goes back to
 /// the first phase, so that each later resume names the file again.
 #[tokio::test]

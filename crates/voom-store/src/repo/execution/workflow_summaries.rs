@@ -10,6 +10,7 @@
 
 use crate::StorePool;
 use crate::StoreTx;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -756,6 +757,8 @@ impl SqliteWorkflowSummaryRepo {
 
     /// The files that this job made no new version of, although the job that made the present one did
     /// not get through all phases, nor did a resume of it. A file that the policy blocked is finished.
+    /// If that job stopped inside the phase that made the version, there is no row for the phase, and
+    /// the file is not listed.
     ///
     /// # Errors
     /// Propagates repository reads and malformed persisted values.
@@ -775,6 +778,38 @@ impl SqliteWorkflowSummaryRepo {
                     file_version_id: FileVersionId(u64_from_i64(version, module_path!())?),
                     unfinished_job_id: JobId(u64_from_i64(job, module_path!())?),
                 })
+            })
+            .collect()
+    }
+
+    /// The file versions that other jobs made, each with the latest job that recorded it. A resume
+    /// copies the results of the job before it, so a result of this job's own steps does not count.
+    ///
+    /// # Errors
+    /// Propagates repository reads and malformed persisted values.
+    pub async fn versions_made_by_other_jobs(
+        &self,
+        job_id: JobId,
+    ) -> Result<BTreeMap<FileVersionId, JobId>, VoomError> {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT phase.produced_file_version_id, MAX(phase.job_id) \
+             FROM workflow_file_phase_summaries phase \
+             WHERE phase.outcome = 'committed' AND phase.produced_file_version_id IS NOT NULL \
+               AND phase.job_id <> ?1 \
+               AND NOT EXISTS (SELECT 1 FROM json_each(phase.ticket_ids) step \
+                   CROSS JOIN tickets ON tickets.id = step.value WHERE tickets.job_id = ?1) \
+             GROUP BY phase.produced_file_version_id",
+        )
+        .bind(i64_from_u64(job_id.0, module_path!())?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| VoomError::database_context("versions made by other jobs", error))?;
+        rows.into_iter()
+            .map(|(version, job)| {
+                Ok((
+                    FileVersionId(u64_from_i64(version, module_path!())?),
+                    JobId(u64_from_i64(job, module_path!())?),
+                ))
             })
             .collect()
     }
@@ -802,29 +837,29 @@ impl SqliteWorkflowSummaryRepo {
     }
 }
 
-/// `made` has each version that a job made of a file. A resumed job has the rows of the job before it.
+/// `made` has the last version that each job made of a file (`SQLite` takes it from the row with the
+/// highest phase). A resumed job has the rows of the job before it. The phase rows have no index for a
+/// branch of a job, so each set is read once.
 const UNFINISHED_FILES_SQL: &str = "\
-    WITH runs AS ( \
-        SELECT start.job_id, start.branch_id, start.starting_file_version_id AS version_id, \
-               progress.state = 'terminal' AND NOT EXISTS ( \
-                   SELECT 1 FROM workflow_file_phase_summaries phase \
-                   WHERE phase.job_id = start.job_id AND phase.branch_id = start.branch_id \
-                     AND phase.outcome = 'blocked' AND phase.ticket_ids != '[]') AS finished \
-        FROM workflow_file_run_starts start JOIN workflow_file_progress progress \
-            ON progress.job_id = start.job_id AND progress.branch_id = start.branch_id), \
-    made AS ( \
-        SELECT runs.job_id, runs.finished, phase.produced_file_version_id AS version_id \
-        FROM runs JOIN workflow_file_phase_summaries phase \
-            ON phase.job_id = runs.job_id AND phase.branch_id = runs.branch_id \
-        WHERE phase.outcome = 'committed') \
-    SELECT this.branch_id, this.version_id, MAX(made.job_id) \
-    FROM runs this JOIN made ON made.version_id = this.version_id \
-    WHERE this.job_id = ?1 \
-      AND NOT EXISTS ( \
-          SELECT 1 FROM workflow_file_phase_summaries phase \
-          WHERE phase.job_id = ?1 AND phase.branch_id = this.branch_id \
-            AND phase.outcome IN ('committed', 'blocked')) \
-    GROUP BY this.branch_id HAVING NOT MAX(made.finished) ORDER BY this.branch_id";
+    WITH acted AS MATERIALIZED ( \
+        SELECT branch_id FROM workflow_file_phase_summaries \
+        WHERE job_id = ?1 AND outcome IN ('committed', 'blocked')), \
+    failed AS MATERIALIZED ( \
+        SELECT job_id, branch_id FROM workflow_file_phase_summaries \
+        WHERE outcome = 'blocked' AND ticket_ids != '[]'), \
+    made AS MATERIALIZED ( \
+        SELECT job_id, branch_id, produced_file_version_id AS version_id, MAX(phase_ordinal) \
+        FROM workflow_file_phase_summaries WHERE outcome = 'committed' \
+        GROUP BY job_id, branch_id) \
+    SELECT this.branch_id, this.starting_file_version_id, MAX(made.job_id) \
+    FROM workflow_file_run_starts this \
+    CROSS JOIN made ON made.version_id = this.starting_file_version_id \
+    CROSS JOIN workflow_file_progress progress \
+        ON progress.job_id = made.job_id AND progress.branch_id = made.branch_id \
+    WHERE this.job_id = ?1 AND this.branch_id NOT IN acted \
+    GROUP BY this.branch_id \
+    HAVING NOT MAX(progress.state = 'terminal' AND (made.job_id, made.branch_id) NOT IN failed) \
+    ORDER BY this.branch_id";
 
 async fn commit(tx: crate::StoreTx<'_>) -> Result<(), VoomError> {
     tx.commit()
