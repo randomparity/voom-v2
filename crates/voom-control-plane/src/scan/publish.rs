@@ -34,8 +34,9 @@ use crate::ControlPlane;
 use crate::cases::append_event;
 
 /// What one call published.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublicationSummary {
+    pub verified: Vec<ProviderRelativeLocator>,
     pub published: u64,
     pub hardlinked: u64,
 }
@@ -52,6 +53,7 @@ pub(crate) async fn publish_evidence_in_tx(
     now: OffsetDateTime,
 ) -> Result<PublicationSummary, VoomError> {
     let mut summary = PublicationSummary {
+        verified: Vec::new(),
         published: 0,
         hardlinked: 0,
     };
@@ -64,6 +66,9 @@ pub(crate) async fn publish_evidence_in_tx(
         else {
             continue;
         };
+        summary
+            .verified
+            .push(observation.provider_relative_locator.clone());
         summary.published += 1;
         if hardlink {
             summary.hardlinked += 1;

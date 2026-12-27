@@ -20,6 +20,9 @@ pub const MAX_PROGRESS_PAYLOAD_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanLibraryRequest {
+    /// Inventory streams primaries immediately. Verification still groups all sidecars.
+    #[serde(default)]
+    pub scope: voom_core::ScanScope,
     /// Canonical filesystem path of the storage root this run addresses.
     pub provider_locator: String,
     /// Primary-media extension allowlist; empty means the built-in defaults.

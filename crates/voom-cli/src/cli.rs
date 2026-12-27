@@ -49,6 +49,24 @@ pub struct Cli {
     pub command: Command,
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum InventoryCommand {
+    /// List inventory observations, including missing entries.
+    List {
+        #[arg(long)]
+        root: u64,
+        #[arg(long)]
+        after_id: Option<u64>,
+        #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+    },
+    /// Request full verification of one inventory entry and its sidecars.
+    Verify {
+        #[arg(long)]
+        id: u64,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Print build version, semver, git SHA, and dirty flag.
@@ -100,7 +118,13 @@ pub enum Command {
         /// Exit after requesting; do not poll the session to its terminal state.
         #[arg(long)]
         no_wait: bool,
+        /// Record metadata without reading media payloads or reconciling verified locations.
+        #[arg(long)]
+        inventory_only: bool,
     },
+    /// Browse or verify movies discovered by a storage owner.
+    #[command(subcommand)]
+    Inventory(InventoryCommand),
     /// Request, inspect, reconcile, or cancel durable scan sessions.
     #[command(subcommand)]
     ScanSession(ScanSessionCommand),

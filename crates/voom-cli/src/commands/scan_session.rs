@@ -55,6 +55,8 @@ struct SessionData {
     terminal_at: Option<String>,
     terminal_reason: Option<String>,
     retired_location_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
     reconciliation_applied: bool,
 }
 
@@ -80,7 +82,9 @@ impl From<ScanSession> for SessionData {
                 .terminal_reason
                 .map(|reason| reason.as_str().to_owned()),
             retired_location_count: session.retired_location_count,
-            reconciliation_applied: session.status == ScanSessionStatus::Succeeded,
+            scope: (session.scope != voom_core::ScanScope::Full).then_some(session.scope.as_str()),
+            reconciliation_applied: session.status == ScanSessionStatus::Succeeded
+                && session.scope == voom_core::ScanScope::Full,
         }
     }
 }
