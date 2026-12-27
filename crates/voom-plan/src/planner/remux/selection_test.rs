@@ -113,6 +113,33 @@ fn remux_stream_facts_classify_attached_pictures_as_attachments() {
     assert!(!facts[2].attached_picture);
 }
 
+/// Issue #1371: the chapter titles of an MP4 file are a data stream.
+#[test]
+fn remux_stream_facts_leave_data_streams_out() {
+    let kinds = |last: &str| {
+        let streams = json!([
+            {"id": "main", "index": 0, "kind": "video"},
+            {"id": "timecode", "index": 1, "kind": "data", "codec_name": null},
+            {"id": "sound", "index": 2, "kind": "audio"},
+            {"id": "last", "index": 3, "kind": last}
+        ]);
+        stream_facts(&snapshot_with_streams(&streams)).map(|facts| {
+            facts
+                .iter()
+                .map(|fact| (fact.snapshot_stream_id.clone(), fact.provider_stream_index))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        kinds("data"),
+        Ok(vec![("main".to_owned(), 0), ("sound".to_owned(), 2)])
+    );
+    assert_eq!(
+        kinds("unknown"),
+        Err(RemuxPlanningBlock::InsufficientSnapshotFacts)
+    );
+}
+
 #[test]
 fn remux_stream_facts_block_on_malformed_attached_pic() {
     let streams = json!([

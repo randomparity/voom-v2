@@ -24,6 +24,22 @@ impl ValidationResult {
     }
 }
 
+/// The steps of a phase, with those inside `when` and `rules`.
+fn collect_steps<'a>(statements: &'a [StatementAst], steps: &mut Vec<&'a StatementAst>) {
+    for statement in statements {
+        match statement {
+            StatementAst::Block {
+                keyword,
+                statements,
+                ..
+            } if matches!(keyword.value.as_str(), "when" | "rules" | "rule") => {
+                collect_steps(statements, steps);
+            }
+            _ => steps.push(statement),
+        }
+    }
+}
+
 #[must_use]
 pub fn validate_policy_ast(source: &str, ast: &PolicyAst) -> ValidationResult {
     let mut validator = Validator::new(source, ast);
@@ -467,6 +483,30 @@ impl<'a> Validator<'a> {
                 DiagnosticCode::AmbiguousTagOperationConflict,
                 phase.name.span,
                 format!("set_tag and delete_tag both target `{key}`"),
+            );
+        }
+        self.validate_own_phase_of_verification(phase);
+    }
+
+    /// The steps of one phase run side by side, so a verification could miss the version that
+    /// another step makes, and the phase would then lose it (#1374).
+    fn validate_own_phase_of_verification(&mut self, phase: &PhaseAst) {
+        let mut steps = Vec::new();
+        collect_steps(&phase.operations, &mut steps);
+        let verification = steps.iter().find(|step| step.keyword().value == "verify");
+        let changes_media = steps.iter().any(|step| {
+            !matches!(
+                step.keyword().value.as_str(),
+                "verify" | "set_tag" | "delete_tag" | "clear_tags"
+            )
+        });
+        if let Some(verification) = verification
+            && changes_media
+        {
+            self.error(
+                DiagnosticCode::VerificationNeedsOwnPhase,
+                verification.span(),
+                crate::compiled::verification_needs_own_phase(&phase.name.value),
             );
         }
     }

@@ -623,6 +623,49 @@ async fn stored_policy_loader_applies_legacy_execution_defaults() {
     );
 }
 
+/// #1374: such a version can only come from a time before the policy language refused it.
+#[tokio::test]
+async fn stored_policy_with_a_verification_beside_a_conversion_does_not_run() {
+    let (cp, _tmp) = cp().await;
+    let created = cp
+        .create_policy_document(
+            "mixed",
+            "policy \"mixed\" { phase convert { container mkv } phase verify { \
+             depends_on: [convert] verify artifact } }",
+        )
+        .await
+        .unwrap();
+    let version = created.version;
+    deserialize_stored_compiled_policy(&version).unwrap();
+    let steps = &version.compiled_json["phases"];
+    let (convert, verify) = (&steps[0]["operations"][0], &steps[1]["operations"][0]);
+    for operations in [
+        serde_json::json!([convert, verify]),
+        serde_json::json!([verify, {
+            "type": "conditional",
+            "condition": {"type": "exists", "target": "audio", "filter": null},
+            "operations": [convert],
+        }]),
+        serde_json::json!([convert, {
+            "type": "rules",
+            "mode": "first",
+            "rules": [{"name": "a", "condition": null, "operations": [verify]}],
+        }]),
+    ] {
+        let mut mixed = version.clone();
+        mixed.compiled_json["phases"][0]["operations"] = operations;
+
+        let error = deserialize_stored_compiled_policy(&mixed)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("phase `convert` has `verify artifact` beside another media step"),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn stored_policy_loader_rejects_raw_and_typed_unpublished_stream_shapes() {
     let (cp, _tmp) = cp().await;

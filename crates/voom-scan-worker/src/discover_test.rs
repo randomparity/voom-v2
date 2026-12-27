@@ -127,6 +127,36 @@ fn equal_length_matches_tie_break_deterministically() {
     assert_eq!(best_sidecar_candidate(&candidates, "c/movie.srt"), Some(1));
 }
 
+/// Issue #1373: episodes of several seasons often have the same names.
+#[test]
+fn a_match_in_the_folder_of_the_sidecar_wins() {
+    let candidates = [
+        "s1/e01.mkv",
+        "s2/e01.mkv",
+        "s1/e01.en.mkv",
+        "e01.mkv",
+        "a/e01.mkv",
+    ]
+    .map(str::to_owned);
+    for (sidecar, film) in [
+        ("s1/e01.srt", 0),
+        ("s2/e01.srt", 1),
+        ("e01.srt", 3),
+        // The longer name in another folder does not take it away.
+        ("s2/e01.en.srt", 1),
+        ("s1/e01.en.srt", 2),
+        // No film of that name is in the folder.
+        ("s2/subs/e01.srt", 4),
+        ("s2/subs/e01.en.srt", 2),
+    ] {
+        assert_eq!(
+            best_sidecar_candidate(&candidates, sidecar),
+            Some(film),
+            "{sidecar}"
+        );
+    }
+}
+
 #[test]
 fn unmatched_sidecar_yields_none_so_the_walker_can_count_it() {
     let candidates = vec!["dir/movie.mkv".to_owned()];

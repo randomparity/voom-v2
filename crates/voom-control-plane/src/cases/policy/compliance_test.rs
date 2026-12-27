@@ -1605,57 +1605,6 @@ async fn a_resume_tries_a_failed_file_again() {
     );
 }
 
-/// The verification of the phase succeeded, but its other step failed.
-async fn a_verified_file_with_a_failed_step_is_tried_again(on_error: &str) {
-    ensure_policy_verify_worker();
-    let (cp, _tmp) = cp().await;
-    sqlx::query("UPDATE library_roots SET default_staging_root_id = id WHERE id = ?")
-        .bind(i64::try_from(voom_store::test_support::TEST_STORAGE_ROOT_ID.0).unwrap())
-        .execute(cp.pool_for_test())
-        .await
-        .unwrap();
-    let media_dir = tempfile::tempdir().unwrap();
-    scan_japanese_and_english_files(&cp, media_dir.path()).await;
-    let policy = cp
-        .create_policy_document(
-            "both",
-            &format!(
-                "policy \"both\" {{ phase both {{ verify artifact \
-                 keep audio where language in [\"eng\"] {on_error} }} }}"
-            ),
-        )
-        .await
-        .unwrap();
-    let input = cp
-        .create_policy_input_set_from_whole_scan(WholeScanInput {
-            slug: "both".to_owned(),
-        })
-        .await
-        .unwrap();
-    let run = (policy.version.id, input.input_set_id);
-    let first = run_or_resume(&cp, run, None).await.unwrap_err();
-    let first = first.partial.unwrap();
-    assert!(count(&cp, EventKind::ArtifactVerificationSucceeded).await > 0);
-
-    let prior = voom_core::JobId(first.summary.job_id);
-    let error = run_or_resume(&cp, run, Some(prior)).await.unwrap_err();
-
-    let reason = error.source.to_string();
-    assert!(reason.contains("no audio track survived"), "{reason}");
-    assert_eq!(error.partial.unwrap().summary.progress.completed, 1);
-}
-
-#[tokio::test]
-async fn a_continued_phase_is_not_finished_by_one_of_its_steps() {
-    a_verified_file_with_a_failed_step_is_tried_again("on_error: continue").await;
-}
-
-/// The first failure ends this run, so the file gets no row.
-#[tokio::test]
-async fn a_stopped_phase_is_not_finished_by_one_of_its_steps() {
-    a_verified_file_with_a_failed_step_is_tried_again("").await;
-}
-
 /// Scan one file whose only audio is Japanese and one whose only audio is
 /// English, returning their versions in that order.
 async fn scan_japanese_and_english_files(

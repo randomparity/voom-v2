@@ -1268,3 +1268,56 @@ fn settings_that_do_not_fit_a_goal_are_rejected() {
         assert!(found.contains(expected), "{settings}: {found}");
     }
 }
+
+/// #1374
+#[test]
+fn a_verification_beside_another_media_step_is_refused() {
+    for steps in [
+        "container mkv verify artifact",
+        "verify artifact transcode video to hevc",
+        "verify artifact\nextract audio",
+        "verify artifact when exists audio { container mkv }",
+        "when exists audio { verify artifact } container mkv",
+        "rules first { rule \"a\" when exists audio { verify artifact } \
+         rule \"b\" when exists subtitle { container mkv } }",
+    ] {
+        let source = format!("policy \"p\" {{ phase convert {{ {steps} }} }}");
+        let ast = parse_policy_source(&source).unwrap();
+        let diagnostics = validate_policy_ast(&source, &ast).diagnostics;
+
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("{steps}: {diagnostics:?}");
+        };
+        assert_eq!(diagnostic.code, "verification_needs_own_phase", "{steps}");
+        assert_eq!(
+            diagnostic.message,
+            "phase `convert` has `verify artifact` beside another media step; put \
+             `verify artifact` in a later phase of its own, with `depends_on: [convert]`"
+        );
+    }
+}
+
+#[test]
+fn a_verification_without_another_media_step_is_accepted() {
+    for phases in [
+        "phase a { verify artifact }",
+        "phase a { verify artifact set_tag \"title\" identity.title }",
+        "phase a { verify artifact delete_tag \"title\" }",
+        "phase a { verify artifact\nclear_tags\n }",
+        "phase a { when exists audio { verify artifact } }",
+        "phase a { container mkv } phase b { depends_on: [a] verify artifact }",
+    ] {
+        let source = format!("policy \"p\" {{ {phases} }}");
+        let found = codes(&source);
+        assert!(found.is_empty(), "{phases}: {found:?}");
+        // A stored version is checked by its compiled form, which must agree.
+        let compiled = crate::compile_policy(&source).unwrap().policy;
+        assert!(
+            compiled
+                .phases
+                .iter()
+                .all(|phase| !phase.mixes_verification()),
+            "{phases}"
+        );
+    }
+}

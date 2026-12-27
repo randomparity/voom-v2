@@ -74,7 +74,8 @@ file (which then becomes a primary candidate).
 sidecar stem equals the media stem or extends it after a `.` separator. Extend
 the separator set to also accept `-`, so `Movie-poster.jpg`, `Movie-fanart.jpg`,
 and `Movie-trailer.mkv` attach to `Movie.mkv`, and `Movie.en.srt` continues to.
-The existing longest-matching-stem tie-break is unchanged.
+A match in the folder of the sidecar wins, then the one with the longest stem
+([ADR 0022](../adr/0022-sidecar-role-classification.md)).
 
 An orphan sidecar (no matching media in the directory) is reported in `skipped`
 exactly as an orphan `.srt` is today — no silent drop.

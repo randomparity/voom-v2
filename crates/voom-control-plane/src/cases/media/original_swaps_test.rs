@@ -517,22 +517,43 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
     let blocked = "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, \
              branch_id, ticket_ids, outcome, created_at) \
          VALUES (91, 90, 1, 'film', '[]', 'blocked', '2026-01-01T00:00:00Z')";
+    // Another film of the job has ended and does not count for this one.
+    for sql in [
+        "INSERT INTO workflow_file_run_starts VALUES (90, 'other', 3, 0)",
+        "INSERT INTO workflow_file_progress VALUES (90, 'other', 2, 1, 'terminal', 2, \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
+             ticket_ids, outcome, created_at) \
+         VALUES (94, 90, 1, 'other', '[]', 'blocked', '2026-01-01T00:00:00Z')",
+    ] {
+        run(&library.cp, sql).await;
+    }
     for (sql, revert) in [
         (
             blocked,
             "DELETE FROM workflow_file_phase_summaries WHERE id = 91",
         ),
         (
-            "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL",
+            "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL \
+             WHERE branch_id = 'film'",
             "UPDATE workflow_file_progress SET state = 'terminal', terminal_at = admitted_at",
         ),
         (
-            "UPDATE workflow_file_progress SET next_phase_ordinal = 0",
+            "UPDATE workflow_file_progress SET next_phase_ordinal = 0 WHERE branch_id = 'film'",
             "UPDATE workflow_file_progress SET next_phase_ordinal = 1",
         ),
         (
-            "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 3",
-            "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 2",
+            "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 3 WHERE id = 90",
+            "UPDATE workflow_file_phase_summaries SET produced_file_version_id = 2 WHERE id = 90",
+        ),
+        (
+            "INSERT INTO workflow_file_phase_summaries (id, job_id, phase_ordinal, branch_id, \
+                 ticket_ids, produced_file_version_id, produced_file_location_id, \
+                 reprobe_snapshot_id, outcome, created_at) \
+             SELECT 91, 90, phase_ordinal + 1, branch_id, ticket_ids, 3, \
+                 produced_file_location_id, reprobe_snapshot_id, outcome, created_at \
+             FROM workflow_file_phase_summaries WHERE id = 90",
+            "DELETE FROM workflow_file_phase_summaries WHERE id = 91",
         ),
     ] {
         run(&library.cp, sql).await;
@@ -579,7 +600,8 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
     // Job 90 was interrupted before it ended instead. A resume of it has its rows.
     for sql in [
         "DELETE FROM workflow_file_phase_summaries WHERE id = 91",
-        "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL WHERE job_id = 90",
+        "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL \
+         WHERE job_id = 90 AND branch_id = 'film'",
     ] {
         run(&library.cp, sql).await;
     }
@@ -592,6 +614,8 @@ async fn only_the_result_of_a_whole_job_replaces_an_original() {
              produced_file_location_id, reprobe_snapshot_id, outcome, created_at \
          FROM workflow_file_phase_summaries WHERE id = 90";
     run(&library.cp, copied).await;
+    // What stopped job 90 does not count for the job that finished the file.
+    run(&library.cp, blocked).await;
     library.cp.replace_checked_original(record).await.unwrap();
 }
 

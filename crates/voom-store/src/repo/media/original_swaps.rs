@@ -55,6 +55,22 @@ const WORK: &str = "live(id, payload) AS ( \
      SELECT 'delivery ' || id, source_file_version_id FROM artifact_commit_intents \
      WHERE state IN ('pending', 'authorized', 'recovery_required'))";
 
+/// It begins with the rows that made the version. A query that began with the files of the jobs would
+/// read the phases of a whole job for each of its files (#1372). `CROSS JOIN` keeps that order.
+const IS_RESULT_OF_JOB_SQL: &str = "WITH made AS MATERIALIZED ( \
+         SELECT job_id, branch_id, phase_ordinal FROM workflow_file_phase_summaries \
+         WHERE produced_file_version_id = ?1 AND outcome = 'committed') \
+     SELECT EXISTS (SELECT 1 FROM made \
+         CROSS JOIN workflow_file_progress progress \
+             ON progress.job_id = made.job_id AND progress.branch_id = made.branch_id \
+         WHERE progress.state = 'terminal' AND progress.next_phase_ordinal > 0 \
+           AND NOT EXISTS (SELECT 1 FROM workflow_file_phase_summaries phase \
+               WHERE phase.job_id = made.job_id AND phase.branch_id = made.branch_id \
+                 AND (phase.outcome = 'blocked' \
+                      OR (phase.outcome = 'committed' \
+                          AND phase.produced_file_version_id IS NOT NULL \
+                          AND phase.phase_ordinal > made.phase_ordinal))))";
+
 impl OriginalSwapState {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -526,25 +542,11 @@ impl SqliteOriginalSwapRepo {
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
     ) -> Result<bool, VoomError> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM workflow_file_run_starts run \
-             JOIN workflow_file_progress progress \
-                 ON progress.job_id = run.job_id AND progress.branch_id = run.branch_id \
-             WHERE progress.state = 'terminal' AND progress.next_phase_ordinal > 0 \
-               AND NOT EXISTS (SELECT 1 FROM workflow_file_phase_summaries phase \
-                   WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
-                     AND phase.outcome = 'blocked') \
-               AND ?1 = (SELECT phase.produced_file_version_id \
-                   FROM workflow_file_phase_summaries phase \
-                   WHERE phase.job_id = run.job_id AND phase.branch_id = run.branch_id \
-                     AND phase.outcome = 'committed' \
-                     AND phase.produced_file_version_id IS NOT NULL \
-                   ORDER BY phase.phase_ordinal DESC LIMIT 1))",
-        )
-        .bind(number(version.0)?)
-        .fetch_one(tx.raw_conn())
-        .await
-        .map_err(|error| VoomError::database_context("result of a job", error))
+        sqlx::query_scalar(IS_RESULT_OF_JOB_SQL)
+            .bind(number(version.0)?)
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|error| VoomError::database_context("result of a job", error))
     }
 
     /// Whether a step on the way from the original to this version chose its tracks.
