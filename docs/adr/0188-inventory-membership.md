@@ -4,6 +4,12 @@
 
 Proposed. Extends [ADR 0187](0187-inventory-first-scans.md).
 
+The split of #1366 revises the rollout below. #1366 stages pages
+of nonempty groups in the caller’s transaction. A rejected page
+leaves no partial writes. #1376 owns grouped completion, including
+overlap, location holds and history. Protocol 18 has no producer
+for these pages. #1354 owns authenticated delivery.
+
 ## Context
 
 A primary can appear before the walker finds a stronger match for its

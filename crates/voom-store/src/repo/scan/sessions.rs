@@ -1,4 +1,5 @@
 mod inventory;
+mod membership;
 use std::collections::HashSet;
 
 use crate::StorePool;
