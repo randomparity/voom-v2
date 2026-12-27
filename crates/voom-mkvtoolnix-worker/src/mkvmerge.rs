@@ -88,6 +88,8 @@ pub(crate) struct MkvmergeTrack {
     pub(crate) default: bool,
     pub(crate) forced: bool,
     pub(crate) commentary: Option<bool>,
+    /// Matroska only. `mkvmerge` keeps it in the new file.
+    pub(crate) uid: Option<u64>,
     pub(crate) fingerprint: MkvmergeTrackFingerprint,
 }
 
@@ -111,6 +113,7 @@ impl MkvmergeTrackMapping {
                             default: false,
                             forced: false,
                             commentary: None,
+                            uid: None,
                             fingerprint: MkvmergeTrackFingerprint::synthetic(
                                 MkvmergeTrackKind::Video,
                             ),
@@ -215,6 +218,7 @@ pub fn track_mapping_from_identify(
                 default,
                 forced,
                 commentary,
+                uid: track.pointer("/properties/uid").and_then(Value::as_u64),
                 fingerprint: MkvmergeTrackFingerprint::from_identify(track),
             },
         );
@@ -244,6 +248,7 @@ pub fn track_mapping_from_identify(
                 default: false,
                 forced: false,
                 commentary: None,
+                uid: None,
                 fingerprint: MkvmergeTrackFingerprint::from_attachment(attachment)?,
             },
         );
@@ -286,6 +291,10 @@ fn collect_fingerprint_fields(track: &Value, fields: &mut Vec<String>) {
         }
     }
     if let Some(properties) = track.get("properties").and_then(Value::as_object) {
+        // Some containers state no language. The new file then has `und`.
+        if !properties.contains_key("language") {
+            fields.push("/properties/language=\"und\"".to_owned());
+        }
         for key in TRACK_PROPERTY_FINGERPRINT_FIELDS {
             if let Some(value) = properties.get(*key) {
                 if *key == "flag_commentary" && value.as_bool() == Some(false) {
