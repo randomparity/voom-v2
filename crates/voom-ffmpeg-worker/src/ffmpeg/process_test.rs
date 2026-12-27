@@ -238,8 +238,8 @@ async fn an_ffmpeg_that_works_longer_than_the_freeze_limit_is_not_stopped() {
     assert!(started.elapsed() > Duration::from_secs(1));
 }
 
-#[test]
-fn only_one_opus_message_per_track_of_ffmpeg_8_0_is_no_error() {
+#[tokio::test]
+async fn only_one_opus_message_per_matroska_track_of_ffmpeg_8_0_is_no_error() {
     let first = "[opus @ 0x55ab262a2e80] Error parsing Opus packet header.";
     let second = "[opus @ 0x555c8757e080] Error parsing Opus packet header.";
     let other = "[matroska,webm @ 0x55ab26263000] Invalid track number 15878";
@@ -247,15 +247,29 @@ fn only_one_opus_message_per_track_of_ffmpeg_8_0_is_no_error() {
     let built = Some("ffmpeg version n8.0 Copyright (c) 2000-2025");
     let two = [first, "", second].join("\n");
     let damaged = [first, second, other, first].join("\n");
+    let directory = tempfile::tempdir().unwrap();
+    let matroska = directory.path().join("film.mkv");
+    std::fs::write(&matroska, b"\x1a\x45\xdf\xa3 and more").unwrap();
     for version in [stock, built] {
-        assert!(error_lines(&two, version).is_empty());
-        assert_eq!(error_lines(&damaged, version), [other, first]);
+        assert!(error_lines(&two, version, &matroska).await.is_empty());
+        assert_eq!(
+            error_lines(&damaged, version, &matroska).await,
+            [other, first]
+        );
     }
     for version in [
         None,
         Some("ffmpeg version 8.1"),
         Some("ffmpeg version 9.0.3"),
+        Some("ffmpeg version 18.0"),
+        Some("ffmpeg version N-118000-g8.0"),
     ] {
-        assert_eq!(error_lines(&two, version), [first, second]);
+        assert_eq!(error_lines(&two, version, &matroska).await, [first, second]);
+    }
+    // The content decides, not the name.
+    let transport_stream = directory.path().join("other.mkv");
+    std::fs::write(&transport_stream, b"\x47\x40\x11\x10").unwrap();
+    for path in [transport_stream, directory.path().join("missing.mkv")] {
+        assert_eq!(error_lines(&two, stock, &path).await, [first, second]);
     }
 }

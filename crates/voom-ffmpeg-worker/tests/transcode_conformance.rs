@@ -3446,7 +3446,8 @@ async fn eac3_real_worker_blocks_unsupported_layouts() {
     }
 }
 
-/// Matroska with a `WebVTT` track between two SRT tracks, and a start time other than zero.
+/// Matroska with a `WebVTT` track between two SRT tracks, and a start time other than zero. `FFmpeg`
+/// 8.0 prints an error for its Opus track, which is sound (#1358).
 /// The last SRT track holds the same cues, so it shows the timing `FFmpeg` gives a copied track.
 async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &Path) -> PathBuf {
     let video = dir.join("video.mkv");
@@ -3465,6 +3466,14 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
          2\n00:00:01,600 --> 00:00:01,900\n42\n",
     )
     .unwrap();
+    let audio = dir.join("audio.mkv");
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=2"])
+            .args(["-c:a", "libopus"])
+            .arg(&audio),
+    )
+    .await;
     let input = dir.join("webvtt.mkv");
     flac_command(
         tokio::process::Command::new("mkvmerge")
@@ -3473,6 +3482,8 @@ async fn webvtt_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &P
             .arg(&input)
             .args(["--sync", "0:300"])
             .arg(&video)
+            .args(["--sync", "0:300"])
+            .arg(&audio)
             .args(["--default-track-flag", "0:0", "--language", "0:de"])
             .arg(dir.join("cues.srt"))
             .args([

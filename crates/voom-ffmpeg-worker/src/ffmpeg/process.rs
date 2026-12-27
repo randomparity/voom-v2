@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::{Output, Stdio};
 
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
@@ -28,27 +29,46 @@ fn is_malformed_media_stderr(stderr: &str) -> bool {
         .any(|signature| lowered.contains(signature))
 }
 
-/// Classify an unsuccessful process exit. A signal kill is [`FfmpegError::Crashed`].
-/// The messages of a tool that report a fault of the media.
+/// The messages of a tool that report a fault of the media in `path`.
 ///
-/// `FFmpeg` 8.0 gives an empty packet to the Opus parser at the end of a file, and so prints one error
-/// for each Opus track of a sound file (#1358). A damaged packet has the same message, but then it
-/// comes again for the same track.
-pub(super) fn error_lines<'a>(messages: &'a str, version: Option<&str>) -> Vec<&'a str> {
+/// `FFmpeg` 8.0 gives an empty packet to the Opus parser at the end of a Matroska or `WebM` file,
+/// and so prints one error for each Opus track of a sound file (#1358). A damaged packet has the
+/// same message, but then it comes again for the same track. In other formats each such message
+/// means damage.
+pub(super) async fn error_lines<'a>(
+    messages: &'a str,
+    version: Option<&str>,
+    path: &Path,
+) -> Vec<&'a str> {
     let from_8_0 = version
         .and_then(|version| version.split_once(" version "))
         .is_some_and(|(_, number)| number.trim_start_matches('n').starts_with("8.0"));
+    let excusable = from_8_0 && !messages.is_empty() && is_matroska(path).await;
     let mut excused = BTreeSet::new();
     messages
         .lines()
         .filter(|line| {
             let ending = line.starts_with("[opus @ 0x")
                 && line.ends_with("] Error parsing Opus packet header.");
-            !(line.trim().is_empty() || from_8_0 && ending && excused.insert(*line))
+            !(line.trim().is_empty() || excusable && ending && excused.insert(*line))
         })
         .collect()
 }
 
+/// Whether a file starts as Matroska and `WebM` do. The name can state another format.
+async fn is_matroska(path: &Path) -> bool {
+    let start = async {
+        let mut start = [0; 4];
+        let mut file = tokio::fs::File::open(path).await?;
+        file.read_exact(&mut start).await?;
+        Ok::<_, std::io::Error>(start)
+    };
+    start
+        .await
+        .is_ok_and(|start| start == [0x1a, 0x45, 0xdf, 0xa3])
+}
+
+/// Classify an unsuccessful process exit. A signal kill is [`FfmpegError::Crashed`].
 /// A structural-input-fault stderr on a real exit is a permanent
 /// [`FfmpegError::MalformedMedia`]; anything else takes the caller's transient constructor
 /// (`FfmpegFailed`/`FfprobeFailed`).

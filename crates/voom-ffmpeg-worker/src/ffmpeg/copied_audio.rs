@@ -272,6 +272,7 @@ async fn stderr(
     reader: impl AsyncRead + Unpin,
     bytes: &mut Vec<u8>,
     version: Option<&str>,
+    path: &Path,
 ) -> Result<(), FfmpegError> {
     reader
         .take(STDERR_LIMIT + 1)
@@ -281,7 +282,8 @@ async fn stderr(
     if bytes.len() as u64 > STDERR_LIMIT {
         return Err(invalid("probe diagnostic limit exceeded"));
     }
-    if !error_lines(&String::from_utf8_lossy(bytes), version).is_empty() {
+    let messages = String::from_utf8_lossy(bytes);
+    if !error_lines(&messages, version, path).await.is_empty() {
         return Err(invalid(
             "packet probe reported errors; check media integrity and configured ffprobe",
         ));
@@ -351,7 +353,7 @@ async fn collect(
     let outcome = timeout(config.process_timeout, async {
         tokio::try_join!(
             packets(stdout, streams, known),
-            stderr(errors, &mut log, config.ffprobe_version.as_deref()),
+            stderr(errors, &mut log, config.ffprobe_version.as_deref(), path),
             async {
                 child
                     .wait()

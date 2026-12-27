@@ -174,7 +174,9 @@ async fn read_to_end(
         ));
     }
     let messages = String::from_utf8_lossy(&output.stderr);
-    let mut errors = error_lines(&messages, Some(&config.provider_version)).into_iter();
+    let mut errors = error_lines(&messages, Some(&config.provider_version), path)
+        .await
+        .into_iter();
     let first_error = errors.next().map(without_address);
     let errors = errors.count() as u64 + u64::from(first_error.is_some());
     Ok(FileContent {
