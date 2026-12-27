@@ -3879,8 +3879,55 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn staging_rejects_progress_beyond_the_last_accepted_batch() {
+        let mut w = Walks::new().await;
+        let id = w.grouped(vec![film(1)]).await;
+        // Two observations would fit in one batch, but only one was accepted.
+        sqlx::query("UPDATE scan_sessions SET observation_count=2")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let result = w.stage(id, &[subtitled("film.mkv")]).await;
+        assert!(
+            matches!(result, Err(VoomError::Database { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_checks_progress_on_both_sides_of_an_earlier_batch() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        let id = w.grouped(vec![observation("first.mkv")]).await;
+        w.record(id, vec![film(1)], false).await.unwrap();
+        w.record(id, vec![observation("last.mkv")], false)
+            .await
+            .unwrap();
+        let group = subtitled("film.mkv");
+        // A total of one leaves nothing for the first batch, three nothing for the last.
+        for total in [1, 3, 2] {
+            sqlx::query("UPDATE scan_observation_batches SET cumulative_observation_count=? WHERE sequence=1")
+                .bind(total).execute(w.tx.raw_conn()).await.unwrap();
+            let result = w.stage(id, std::slice::from_ref(&group)).await;
+            if total == 2 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(VoomError::Database { .. })),
+                    "{total}: {result:?}"
+                );
+            }
+        }
+        let mut last = subtitled("last.mkv");
+        last.sidecars[0] = member("last.nfo", Some("nfo"));
+        w.stage(id, &[last]).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn staging_rejects_corrupt_rows_before_conflict() {
         for damage in [
+            "UPDATE scan_sessions SET observation_count=2",
             "UPDATE scan_observations SET ordinal=1",
             "UPDATE scan_observations SET modified_at='bad'",
             "UPDATE scan_observation_batches SET published_at_acceptance=0",

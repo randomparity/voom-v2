@@ -71,12 +71,16 @@ async fn stage_group(
     let row = sqlx::query(
         "SELECT o.*, g.session_id AS staged_session, g.sidecars_json,
                 b.observation_count AS batch_observation_count,
-                b.cumulative_observation_count, b.published_at_acceptance
+                b.cumulative_observation_count, b.published_at_acceptance, b.previous_sequence,
+                prev.sequence AS predecessor_sequence,
+                prev.cumulative_observation_count AS predecessor_cumulative_observation_count
          FROM (SELECT ? AS session, ? AS path) k
          LEFT JOIN scan_observations o ON o.scan_session_id=k.session
              AND o.provider_relative_locator=k.path
          LEFT JOIN scan_observation_batches b ON b.scan_session_id=o.scan_session_id
              AND b.sequence=o.batch_sequence
+         LEFT JOIN scan_observation_batches prev ON prev.scan_session_id=b.scan_session_id
+             AND prev.sequence=b.previous_sequence
          LEFT JOIN inventory_groups g ON g.session_id=k.session AND g.primary_locator=k.path",
     )
     .bind(id)
@@ -90,10 +94,9 @@ async fn stage_group(
     }
     let observed = super::decode_observation_row(&row)?;
     let sequence = checked_u64(&row, "batch_sequence")?;
-    let batch = super::batch_outcome_from_row(&row, session.id, sequence)?;
+    let batch = super::validate_batch_link(&row, session.id, sequence)?;
     if sequence >= session.batch_count
         || checked_u64(&row, "ordinal")? >= batch.accepted_observation_count
-        || batch.cumulative_observation_count > session.observation_count
         || !super::observation_matches_scope(
             &session.scope,
             &observed,
@@ -103,6 +106,22 @@ async fn stage_group(
         return Err(VoomError::database(
             "invalid inventory sighting position or scope",
         ));
+    }
+
+    // Every accepted batch contributes 1–1,000 observations. A final batch
+    // leaves zero batches and must therefore account for the full session.
+    let before = batch.cumulative_observation_count - batch.accepted_observation_count;
+    let remaining = session.batch_count - sequence - 1;
+    if !(sequence..=sequence * 1_000).contains(&before)
+        || !session
+            .observation_count
+            .checked_sub(batch.cumulative_observation_count)
+            .is_some_and(|n| (remaining..=remaining * 1_000).contains(&n))
+    {
+        return Err(super::invalid_batch_link(session.id, sequence));
+    }
+    if remaining != 0 {
+        super::validate_batch_replay_parent_frontier_in_tx(tx, session, &batch).await?;
     }
 
     if staged {
