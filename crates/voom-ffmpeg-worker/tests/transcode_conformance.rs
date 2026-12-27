@@ -3532,7 +3532,7 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
     };
     for (codec, synthesis, compatibility) in [
         ("opus", None, None),
-        ("opus", Some(1), None),
+        ("eac3", Some(1), None),
         ("aac", Some(2), Some(compatibility)),
     ] {
         let output = dir.path().join(format!("audio-{codec}-{synthesis:?}.mkv"));
