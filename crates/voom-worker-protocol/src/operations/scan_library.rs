@@ -48,7 +48,7 @@ pub struct ScanCandidateFile {
     pub size_bytes: u64,
     /// RFC 3339 modification time observed at discovery time.
     pub modified_at: String,
-    /// Sidecar role (`external_subtitle|nfo|poster|trailer`); `None` for primaries.
+    /// Sidecar role (`external_subtitle|external_audio|nfo|poster|trailer`); `None` for primaries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }

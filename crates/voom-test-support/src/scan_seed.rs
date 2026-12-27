@@ -53,7 +53,7 @@ pub struct SeedFile<'a> {
 pub struct SeedSidecar {
     /// Root-relative `/`-joined locator; must match the fixture's name on disk.
     pub locator: String,
-    /// Sidecar role: `external_subtitle`, `nfo`, `poster`, or `trailer`.
+    /// Sidecar role: `external_subtitle`, `external_audio`, `nfo`, `poster`, or `trailer`.
     pub role: String,
     /// Absolute path of the sidecar on disk (hashed for evidence).
     pub path: std::path::PathBuf,

@@ -44,7 +44,7 @@ impl FileKeyFacts {
 #[serde(deny_unknown_fields)]
 pub struct ScanSidecarEvidence {
     pub provider_relative_locator: String,
-    /// Sidecar role vocabulary: `external_subtitle`, `nfo`, `poster`, `trailer`.
+    /// Sidecar role vocabulary: `external_subtitle`, `external_audio`, `nfo`, `poster`, `trailer`.
     pub role: String,
     pub blake3_hex: String,
     pub size_bytes: u64,
@@ -55,7 +55,7 @@ impl ScanSidecarEvidence {
     pub fn validate(&self) -> Result<(), VoomError> {
         validate_locator(&self.provider_relative_locator)?;
         match self.role.as_str() {
-            "external_subtitle" | "nfo" | "poster" | "trailer" => {}
+            "external_subtitle" | "external_audio" | "nfo" | "poster" | "trailer" => {}
             other => {
                 return Err(VoomError::Config(format!(
                     "sidecar evidence role {other:?} not in sidecar role vocab"

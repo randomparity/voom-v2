@@ -59,7 +59,7 @@ pub struct WalkFile {
     pub size_bytes: u64,
     /// RFC 3339 modification timestamp.
     pub modified_at: String,
-    /// Sidecar role (`external_subtitle` | `nfo` | `poster` | `trailer`);
+    /// Sidecar role (`external_subtitle` | `external_audio` | `nfo` | `poster` | `trailer`);
     /// [`None`] for primaries.
     pub kind: Option<&'static str>,
 }

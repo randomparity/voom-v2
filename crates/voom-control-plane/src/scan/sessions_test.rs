@@ -3402,6 +3402,54 @@ mod batch_publication {
         );
     }
 
+    /// Issue #1359: scans did not list extracted audio, so they retired it.
+    #[tokio::test]
+    async fn extracted_audio_keeps_its_record_and_its_role() {
+        let fixture = fixture().await;
+        let audio = |mut film: ScanObservation, locator: &str, content| {
+            film = with_sidecar(film, locator, content);
+            let sidecars = &mut film.evidence.as_mut().unwrap().sidecars;
+            sidecars.last_mut().unwrap().role = "external_audio".to_owned();
+            film
+        };
+        let film = |content| {
+            let film = seen("a.mkv", content, Some("a"));
+            audio(
+                audio(film, "a.audio-1.opus.ogg", '5'),
+                "a.audio-2.opus.ogg",
+                '6',
+            )
+        };
+        let roles = "SELECT group_concat(role, ' ') FROM (SELECT role FROM asset_bundle_members \
+             WHERE role != 'primary_video' ORDER BY file_asset_id)";
+        whole_scan(&fixture, vec![film('a')]).await;
+        // As the extraction of a commentary records it.
+        sqlx::query(
+            "UPDATE asset_bundle_members SET role = 'commentary_audio' WHERE file_asset_id = 3",
+        )
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+
+        // The second film is another one with the same name.
+        for (content, main) in [('a', 1), ('b', 4)] {
+            whole_scan(&fixture, vec![film(content)]).await;
+            let recorded = files(&fixture.cp).await;
+            assert!(recorded.contains(&format!("a.audio-1.opus.ogg 5 2 of {main}")));
+            assert!(recorded.contains(&format!("a.audio-2.opus.ogg 6 3 of {main}")));
+            let found: String = sqlx::query_scalar(roles)
+                .fetch_one(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+            assert_eq!(found, "external_audio commentary_audio");
+        }
+
+        assert_eq!(
+            whole_scan(&fixture, vec![seen("a.mkv", 'b', Some("a"))]).await,
+            2
+        );
+    }
+
     #[tokio::test]
     async fn a_sidecar_stays_when_its_file_is_replaced_under_another_name() {
         let fixture = fixture().await;

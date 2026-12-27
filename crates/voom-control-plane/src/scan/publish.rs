@@ -193,6 +193,7 @@ async fn publish_one(
 fn role_from_evidence(role: &str) -> Result<BundleMemberRole, VoomError> {
     match role {
         "external_subtitle" => Ok(BundleMemberRole::ExternalSubtitle),
+        "external_audio" => Ok(BundleMemberRole::ExternalAudio),
         "nfo" => Ok(BundleMemberRole::Nfo),
         "poster" => Ok(BundleMemberRole::Poster),
         "trailer" => Ok(BundleMemberRole::Trailer),
@@ -476,12 +477,18 @@ async fn require_sidecar_membership(
     file_asset_id: FileAssetId,
     observed_at: OffsetDateTime,
 ) -> Result<(), VoomError> {
-    let role = sidecar.role;
+    let mut role = sidecar.role;
     if let Some(member) = control_plane
         .bundles()
         .get_member_by_file_asset_in_tx(tx, file_asset_id)
         .await?
     {
+        // Only the extraction knows that the audio is a commentary.
+        if member.role == BundleMemberRole::CommentaryAudio
+            && role == BundleMemberRole::ExternalAudio
+        {
+            role = member.role;
+        }
         if member.bundle_id == bundle_id && member.role == role {
             return Ok(());
         }

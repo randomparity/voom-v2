@@ -53,6 +53,10 @@ fn sidecar_classification_maps_extensions_to_roles() {
         classify_sidecar(Path::new("poster.tbn")),
         Some(SidecarKind::Poster)
     );
+    assert_eq!(
+        classify_sidecar(Path::new("movie.audio-1.opus.ogg")),
+        Some(SidecarKind::Audio)
+    );
     assert_eq!(classify_sidecar(Path::new("movie.mkv")), None);
     assert_eq!(classify_sidecar(Path::new("archive.zip")), None);
 }
@@ -78,6 +82,7 @@ fn trailer_suffix_rule_requires_dash_or_dot_suffix_on_media_extension() {
 #[test]
 fn sidecar_roles_use_wire_vocabulary() {
     assert_eq!(SidecarKind::Subtitle.role(), "external_subtitle");
+    assert_eq!(SidecarKind::Audio.role(), "external_audio");
     assert_eq!(SidecarKind::Nfo.role(), "nfo");
     assert_eq!(SidecarKind::Poster.role(), "poster");
     assert_eq!(SidecarKind::Trailer.role(), "trailer");
