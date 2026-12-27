@@ -1558,6 +1558,39 @@ async fn complete_retires_only_unobserved_pre_start_locations_from_the_session_r
 }
 
 #[tokio::test]
+async fn complete_keeps_the_locations_that_the_scan_could_not_read() {
+    let fixture = fixture().await;
+    let mut locations = Vec::new();
+    for (locator, stays) in [
+        ("shows/one/a.mkv", true),
+        ("shows", true),
+        ("films/b%_.mkv", true),
+        ("\u{e9}t\u{e9}/c.mkv", true),
+        ("shows2/d.mkv", false),
+        ("Shows/e.mkv", false),
+        ("films/b%_.mkv2", false),
+        ("films/bxx.mkv", false),
+        ("other/shows/f.mkv", false),
+    ] {
+        let location = seed_rooted_location(&fixture.cp, fixture.root_id, locator).await;
+        locations.push((locator, location, stays));
+    }
+    let running = running_session(&fixture, 30).await;
+
+    let mut input = complete_input(&fixture, running.id, "complete-unread", None, 0);
+    input.unread = ["shows", "films/b%_.mkv", "\u{e9}t\u{e9}"]
+        .map(|path| ProviderRelativeLocator::new(path.to_owned()).unwrap())
+        .to_vec();
+    let outcome = fixture.cp.complete_scan_session(input).await.unwrap();
+
+    assert_eq!(outcome.retired_location_count, 5);
+    for (locator, location, stays) in locations {
+        let retired_at = location_retirement(&fixture.cp, location).await.0;
+        assert_eq!(retired_at.is_none(), stays, "{locator}");
+    }
+}
+
+#[tokio::test]
 async fn complete_rejects_wrong_root_high_watermark_without_any_mutation() {
     let fixture = fixture().await;
     let pre_start = seed_rooted_location(&fixture.cp, fixture.root_id, "pre-start.mkv").await;
@@ -2580,6 +2613,7 @@ fn complete_input(
         request_hash: format!("{key}-route-instance"),
         last_sequence,
         observation_count,
+        unread: Vec::new(),
     }
 }
 
@@ -3412,6 +3446,57 @@ mod batch_publication {
         }
     }
 
+    #[tokio::test]
+    async fn a_whole_scan_goes_back_to_the_original_of_a_lost_converted_file() {
+        for (left, now_there) in [
+            (None, vec!["a.mkv a 1", "-out/a.mkv b 1"]),
+            (
+                Some(seen("out/a.mkv", 'c', Some("c"))),
+                vec!["a.mkv a 1", "-out/a.mkv b 1", "out/a.mkv c 2"],
+            ),
+        ] {
+            let fixture = fixture().await;
+            let original = || seen("a.mkv", 'a', Some("a"));
+            whole_scan(&fixture, vec![original()]).await;
+            for sql in [
+                "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, \
+                 produced_by, produced_from_version_id, created_at) \
+                 SELECT 2, 1, 'blake3:' || replace(substr(content_hash, 8), 'a', 'b'), 1, 'transcode', 1, created_at \
+                 FROM file_versions",
+                "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+                 provider_relative_locator, observed_at) \
+                 SELECT 2, 'rooted', storage_root_id, 'out/a.mkv', observed_at \
+                 FROM file_locations",
+            ] {
+                sqlx::query(sql)
+                    .execute(fixture.cp.pool_for_test())
+                    .await
+                    .unwrap();
+            }
+            let active = || async {
+                let asset = voom_core::FileAssetId(1);
+                let found = fixture
+                    .cp
+                    .identity()
+                    .list_file_versions_by_asset(asset)
+                    .await;
+                let live = found
+                    .unwrap()
+                    .into_iter()
+                    .filter(|v| v.retired_at.is_none());
+                live.map(|version| version.id.0).max()
+            };
+            let converted = || seen("out/a.mkv", 'b', Some("b"));
+            whole_scan(&fixture, vec![original(), converted()]).await;
+            assert_eq!(active().await, Some(2));
+
+            whole_scan(&fixture, [original()].into_iter().chain(left).collect()).await;
+
+            assert_eq!(active().await, Some(1));
+            assert_eq!(files(&fixture.cp).await, now_there);
+        }
+    }
+
     fn batch_of(
         fixture: &Fixture,
         session: ScanSessionId,
@@ -3795,6 +3880,56 @@ mod batch_publication {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn full_scan_preserves_unverified_sightings_below_unread_paths_only() {
+        let fixture = fixture().await;
+        let cp = &fixture.cp;
+        let crate::scan::ScanRunOutcome::Requested(request) =
+            cp.request_inventory(fixture.root_id, 30).await.unwrap()
+        else {
+            panic!("blocked")
+        };
+        let id = request.scan_session_id;
+        cp.start_scan_session(start_input(&fixture, id, "inventory-start"))
+            .await
+            .unwrap();
+        let sightings =
+            ["shows/a.mkv", "shows2/a.mkv", "b.mkv"].map(|locator| seen(locator, 'a', None));
+        cp.accept_scan_observation_batch(batch_of(
+            &fixture,
+            id,
+            0,
+            "inventory",
+            sightings.to_vec(),
+        ))
+        .await
+        .unwrap();
+        cp.complete_scan_session(complete_input(&fixture, id, "done", Some(0), 3))
+            .await
+            .unwrap();
+        assert!(published(cp).await.is_empty());
+
+        let full = running_session(&fixture, 30).await;
+        let mut input = complete_input(&fixture, full.id, "partial-full", None, 0);
+        input.unread = ["shows", "b.mkv"]
+            .map(|path| ProviderRelativeLocator::new(path.to_owned()).unwrap())
+            .to_vec();
+        cp.complete_scan_session(input).await.unwrap();
+        let entries = cp.inventory_page(fixture.root_id, None, 10).await.unwrap();
+        let states: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.provider_relative_locator.as_str(), entry.missing))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("shows/a.mkv", false),
+                ("shows2/a.mkv", true),
+                ("b.mkv", false)
+            ]
+        );
     }
 
     #[tokio::test]

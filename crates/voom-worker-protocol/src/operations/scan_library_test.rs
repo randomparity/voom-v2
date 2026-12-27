@@ -44,9 +44,21 @@ fn result_round_trips() {
     let result = ScanLibraryResult {
         discovered_count: 3,
         skipped_count: 1,
+        unread: Vec::new(),
+    };
+    // Another version of the agent or the worker sends and takes a result without the list.
+    let plain = json!({"discovered_count": 3, "skipped_count": 1});
+    assert_eq!(serde_json::to_value(&result).unwrap(), plain);
+    assert_eq!(
+        serde_json::from_value::<ScanLibraryResult>(plain).unwrap(),
+        result
+    );
+    let result = ScanLibraryResult {
+        unread: vec![voom_core::ProviderRelativeLocator::new("locked".to_owned()).unwrap()],
+        ..result
     };
     let decoded: ScanLibraryResult =
-        serde_json::from_value(serde_json::to_value(result).unwrap()).unwrap();
+        serde_json::from_value(serde_json::to_value(&result).unwrap()).unwrap();
     assert_eq!(decoded, result);
 }
 

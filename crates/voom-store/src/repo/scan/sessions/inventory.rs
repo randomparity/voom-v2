@@ -47,20 +47,50 @@ pub(super) fn decode_scope(row: &sqlx::sqlite::SqliteRow) -> Result<ScanScope, V
 pub(super) async fn finish_in_tx(
     tx: &mut StoreTx<'_>,
     session: &ScanSession,
+    unread: &[ProviderRelativeLocator],
 ) -> Result<(), VoomError> {
     match session.scope {
         ScanScope::Inventory | ScanScope::Full => {
-            // Sessions are serialized by root. Only a complete inventory can infer absence.
+            // A full scan can finish with unread subtrees. Protect sightings there
+            // even when they have never had a verified file location.
+            let root = i64_from_u64(session.storage_root_id.0, "inventory root")?;
+            let scan = i64_from_u64(session.id.0, "inventory session")?;
+            let mut protected = Vec::new();
+            if !unread.is_empty() {
+                let paths = unread.iter().map(ProviderRelativeLocator::as_str).collect();
+                let unseen = sqlx::query(
+                    "SELECT id, provider_relative_locator FROM inventory_entries
+                     WHERE storage_root_id = ? AND last_session_id < ? AND missing = 0",
+                )
+                .bind(root)
+                .bind(scan)
+                .fetch_all(tx.raw_conn())
+                .await
+                .map_err(|e| VoomError::database_context("inventory unread paths", e))?;
+                for row in unseen {
+                    let id = checked_u64(&row, "id")?;
+                    let path = string_column(&row, "provider_relative_locator")?;
+                    ProviderRelativeLocator::parse_database(
+                        "inventory_entries.provider_relative_locator",
+                        &path,
+                    )?;
+                    if super::path_unread(&path, &paths) {
+                        protected.push(id);
+                    }
+                }
+            }
             sqlx::query(
                 "UPDATE inventory_entries SET missing = 1, verified_at = NULL,
                 withheld_location_id = (SELECT id FROM file_locations l
                     WHERE l.storage_root_id = inventory_entries.storage_root_id
                     AND l.address_state = 'rooted' AND l.retired_at IS NULL
                     AND l.provider_relative_locator = inventory_entries.provider_relative_locator)
-                WHERE storage_root_id = ? AND last_session_id < ? AND missing = 0",
+                WHERE storage_root_id = ? AND last_session_id < ? AND missing = 0
+                AND id NOT IN (SELECT value FROM json_each(?))",
             )
-            .bind(i64_from_u64(session.storage_root_id.0, "inventory root")?)
-            .bind(i64_from_u64(session.id.0, "inventory session")?)
+            .bind(root)
+            .bind(scan)
+            .bind(super::serialize_json(&protected, "unread inventory IDs")?)
             .execute(tx.raw_conn())
             .await
             .map_err(|e| VoomError::database_context("inventory coverage", e))?;

@@ -501,9 +501,31 @@ the other files if the policy says `on_error: continue`. If the policy has nothi
 file, the run does not report the change. Make a new input set to work on the new file.
 
 If you renamed the old file to make room for the new one, the old file keeps its record under its new
-name, and runs over the older input set work on it there. This needs inode numbers that stay the same
-when a file is renamed. It does not work for a file that VOOM wrote, such as a converted file: that
-one becomes a new file.
+name. Once a scan has recorded the new file, runs over the older input set work on the old one under
+its new name. This needs inode numbers that stay the same when a file is renamed. It does not work
+for a file that VOOM wrote, such as a converted file: that one becomes a new file.
+
+If you delete, edit, move or rename a converted file while its original is still in the library, the
+end of the next successful scan goes back to the newest earlier version that is still there, and a
+new run works on that one. This is the original, or a result of an earlier run or phase, also one
+that is still in staging. An edited file needs usable probe evidence for this, as described above.
+A converted file that is still in the library becomes a new file of its own, and the new result gets
+another name if that one is taken. This waits for a later scan while a job still works on the file.
+An interrupted job that is still `open` counts too, also after you resumed it, until you end it with
+`voom job cancel`. So does a delivery that needs recovery, until it is recovered.
+
+A scan that cannot read a folder or a file leaves what it knows in there as it is, and scans the
+rest. The log of the node agent names what it could not list after `the scan could not read these
+files and folders`, and each file whose content it could not use after `the scan got no usable facts
+from this file`. The scan fails, and marks nothing as gone, if it cannot read the top folder of the
+storage root, if that folder went away or came to lead to other storage during the scan, or if there
+are too many such paths to list. Until a scan can read a folder that the log names, it also does not
+notice files that you delete or move in there. Correct the permissions, or remove the unreadable
+entries.
+
+A folder where storage is not mounted is empty, and a scan takes the files in it as gone. Check that
+the whole storage is there before you scan. Otherwise new runs can convert files again whose
+converted files are on it.
 
 Historical snapshots and stored input-set references remain intact. Newly
 generated plans use the current active snapshot, including when generated from an
@@ -986,6 +1008,8 @@ wrote are removed separately; see "Worker output in staging" below.
   that phase failed or had not ended. The resume goes on with the other files and ends with
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
   delivered. To avoid this, give each step that changes the file its own phase.
+  A file is also left out if a scan went back to an earlier version because its converted file is
+  gone or has changed. Start a new run to convert it again.
   The caller must ensure the prior executor is stopped; the flag does not fence
   a concurrent executor. Omitting the flag starts fresh execution.
 - **A frozen tool is stopped after ten minutes.** When FFmpeg or ffprobe uses almost no processor time

@@ -284,10 +284,12 @@ fn frames_carry_decodable_candidates_then_the_result_counts() {
 
     let walked = scan_root(dir.path(), &[], &AtomicU64::new(0));
     assert!(walked.is_ok(), "walk failed: {:?}", walked.as_ref().err());
-    let Some(outcome) = walked.ok() else {
+    let Some(mut outcome) = walked.ok() else {
         return;
     };
 
+    let locked = voom_core::ProviderRelativeLocator::new("locked".to_owned()).unwrap();
+    outcome.unread.push(locked);
     let built = build_frames(LeaseId(42), 0, &outcome);
     assert!(built.is_ok(), "frame build failed");
     let Some(frames) = built.ok() else {
@@ -317,6 +319,7 @@ fn frames_carry_decodable_candidates_then_the_result_counts() {
             let expected = serde_json::json!({
                 "discovered_count": 2,
                 "skipped_count": 0,
+                "unread": ["locked"],
             });
             assert_eq!(payload, &expected);
             assert_eq!(*seq, u64::try_from(frames.len() - 1).unwrap_or(u64::MAX));

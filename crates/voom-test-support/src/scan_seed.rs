@@ -305,6 +305,7 @@ async fn complete_session(
             last_sequence: Some(0),
             observation_count: u64::try_from(count)
                 .map_err(|error| format!("count fits u64: {error}"))?,
+            unread: Vec::new(),
         })
         .await?;
     if outcome.status != voom_core::ScanSessionStatus::Succeeded {

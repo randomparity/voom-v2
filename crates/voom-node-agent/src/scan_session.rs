@@ -10,6 +10,7 @@
 //! duplicate-locator conflicts.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -279,6 +280,21 @@ async fn start_scan_run(
     }
 }
 
+fn scan_scope(dispatch: &LeaseDispatch, session: ScanSessionId) -> Result<ScanScope, PumpFailure> {
+    Ok(dispatch.dispatch_payload["rendered_payload"]
+        .get("scope")
+        .map(|value| serde_json::from_value::<ScanScope>(value.clone()))
+        .transpose()
+        .map_err(|e| {
+            PumpFailure::for_session(
+                session,
+                FailureClass::MalformedWorkerResult,
+                format!("invalid scan scope: {e}"),
+            )
+        })?
+        .unwrap_or_default())
+}
+
 async fn run_pump(
     dispatch: &LeaseDispatch,
     scan_child: Arc<dyn ClientHandle>,
@@ -294,18 +310,8 @@ async fn run_pump(
         .await
         .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
 
-    let scope = dispatch.dispatch_payload["rendered_payload"]
-        .get("scope")
-        .map(|value| serde_json::from_value::<ScanScope>(value.clone()))
-        .transpose()
-        .map_err(|e| {
-            PumpFailure::for_session(
-                session,
-                FailureClass::MalformedWorkerResult,
-                format!("invalid scan scope: {e}"),
-            )
-        })?
-        .unwrap_or_default();
+    let scope = scan_scope(dispatch, session)?;
+    let root_before = root_device(&provider_locator).await;
     start_scan_run(scan_client, context, session).await?;
     let mut batches = BatchSubmitter::new(scan_client, context, session);
 
@@ -367,7 +373,27 @@ async fn run_pump(
         })?;
     }
     // Publish before claiming the selected plan was consumed.
-    batches.complete_session().await?;
+    let unread = enumeration.result.unread;
+    if !unread.is_empty() {
+        tracing::warn!(
+            scan_session_id = %session,
+            ?unread,
+            "the scan could not read these files and folders; what is known in them stays"
+        );
+    }
+    // Files on storage that went away look the same as deleted files.
+    let root_after = root_device(&provider_locator).await;
+    if root_before.as_ref().ok() != root_after.as_ref().ok() || root_after.is_err() {
+        return Err(PumpFailure::for_session(
+            session,
+            FailureClass::ExternalSystemUnavailable,
+            format!(
+                "the storage below {provider_locator} was changed or went away during the scan: \
+                 {root_before:?} before, {root_after:?} after"
+            ),
+        ));
+    }
+    batches.complete_session(unread).await?;
 
     Ok(LeaseOutcome::Complete(json!({
         "scan_session_id": session.0.to_string(),
@@ -381,6 +407,13 @@ async fn run_pump(
             "access_evidence": dispatch.artifact_access_plan.access_evidence,
         },
     })))
+}
+
+/// Device of a folder whose entries can be read; a network file system can answer the rest from its
+/// cache. It can also give the same folder a new inode number, so that number is not used.
+async fn root_device(root: &str) -> std::io::Result<u64> {
+    tokio::fs::read_dir(root).await?.next_entry().await?;
+    Ok(tokio::fs::metadata(root).await?.dev())
 }
 
 /// Join one finished candidate pipeline into the counters and batch buffer.
@@ -511,11 +544,19 @@ impl Enumeration {
         Ok(())
     }
 
-    async fn check_count(
+    async fn validate_result(
         &self,
         scope: &ScanScope,
         batches: &mut BatchSubmitter<'_>,
     ) -> Result<(), PumpFailure> {
+        // Scoped scans need complete coverage for absence or sidecar grouping.
+        // Reject a partial result before dispatching any content work.
+        if *scope != ScanScope::Full && !self.result.unread.is_empty() {
+            return Err(PumpFailure::new(
+                FailureClass::MalformedWorkerResult,
+                "scoped scan returned unread paths",
+            ));
+        }
         if *scope == ScanScope::Inventory {
             batches.flush_if_nonempty().await?;
             if batches.cumulative != self.result.discovered_count {
@@ -573,10 +614,7 @@ async fn dispatch_scan_library(
     let mut flushed = Instant::now();
     let mut enumeration = Enumeration {
         candidate_frames: Vec::new(),
-        result: ScanLibraryResult {
-            discovered_count: 0,
-            skipped_count: 0,
-        },
+        result: ScanLibraryResult::default(),
     };
     loop {
         let frame = tokio::time::timeout(context.progress_timeout, stream.next_frame()).await;
@@ -633,7 +671,7 @@ async fn dispatch_scan_library(
                         format!("decode scan_library result: {error}"),
                     )
                 })?;
-                enumeration.check_count(scope, batches).await?;
+                enumeration.validate_result(scope, batches).await?;
                 return Ok(enumeration);
             }
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Error { class, message, .. }))) => {
@@ -1076,6 +1114,10 @@ fn evidence_less(
     contribution: &mut CandidateContribution,
     primary: &ScanCandidateFile,
 ) -> CandidateContribution {
+    tracing::warn!(
+        path = primary.provider_relative_locator.as_str(),
+        "the scan got no usable facts from this file; what is known about it stays"
+    );
     contribution.failed_content = true;
     contribution.observation = Some(ScanObservationWire {
         provider_relative_locator: primary.provider_relative_locator.as_str().to_owned(),
@@ -1202,7 +1244,10 @@ impl<'a> BatchSubmitter<'a> {
         }
     }
 
-    async fn complete_session(mut self) -> Result<(), PumpFailure> {
+    async fn complete_session(
+        mut self,
+        unread: Vec<voom_core::ProviderRelativeLocator>,
+    ) -> Result<(), PumpFailure> {
         self.flush_if_nonempty().await?;
 
         let complete_request = RetryRequest::new(
@@ -1211,6 +1256,7 @@ impl<'a> BatchSubmitter<'a> {
                 incarnation_id: self.context.incarnation_id,
                 last_sequence: self.last_sequence(),
                 observation_count: self.cumulative,
+                unread,
             },
         )
         .map_err(|error| {

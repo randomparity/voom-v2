@@ -152,15 +152,14 @@ pub async fn record_scan_fact_in_tx(
 }
 
 /// Find the local `file_location` that shares this `(dev, ino)` and content — another name
-/// of the same physical file, or the one it was moved from. Links of a file that was edited in place keep the old content until the
-/// scan comes to them, so they do not match. `provider_relative_locator` is the
+/// of the same physical file, or the one it was moved from. Links of a file that was edited in
+/// place keep the old content until the scan comes to them, so they do not match. `provider_relative_locator` is the
 /// candidate's own address; excluding a live location there leaves same-location re-scans to
 /// the normal ingest path. A byte-identical copy on a different inode does not match either.
 ///
-/// The earliest live location comes first. Without one, the location that was retired last
-/// counts if a scan retired it because other bytes were there. A file is deleted if a completed
-/// scan did not see it (`retired_by_scan_session_id`), then or later under another name. An
-/// original that VOOM replaced is held or deleted.
+/// The earliest live location comes first. Without one, the location that was retired last counts,
+/// unless a completed scan found the file gone after that (`retired_by_scan_session_id`), or VOOM
+/// replaced it and has not put it back.
 pub async fn find_linked_location_in_tx(
     tx: &mut StoreTx<'_>,
     dev: u64,

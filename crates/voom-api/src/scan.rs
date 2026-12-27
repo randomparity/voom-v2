@@ -71,6 +71,8 @@ struct CompleteRequest {
     incarnation_id: NodeIncarnationId,
     last_sequence: Option<u64>,
     observation_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unread: Vec<voom_core::ProviderRelativeLocator>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -302,6 +304,7 @@ async fn complete(
             request_hash,
             last_sequence: request.last_sequence,
             observation_count: request.observation_count,
+            unread: request.unread,
         })
         .await
     {

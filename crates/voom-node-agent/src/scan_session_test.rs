@@ -3,6 +3,8 @@
 //! `ControlPlane` behind the production axum router, so start/batch/complete/
 //! fail exercise the durable session state machine, not a mock of it.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,7 +73,15 @@ impl PumpFixture {
     }
 
     async fn empty_scan(&self, context: &ScanPumpContext) -> (LeaseOutcome, usize) {
-        let scan = ScriptedScanWorker::new(vec![ScanFrame::Result(0, 0)]);
+        self.scan(context, vec![ScanFrame::Result(0, 0)]).await
+    }
+
+    async fn scan(
+        &self,
+        context: &ScanPumpContext,
+        frames: Vec<ScanFrame>,
+    ) -> (LeaseOutcome, usize) {
+        let scan = ScriptedScanWorker::new(frames);
         let registry = registry_with(
             scan.clone(),
             ScriptedSingleFileWorker::new(OperationKind::HashFile, SingleFileBehavior::Agree),
@@ -455,6 +465,12 @@ enum ScanFrame {
     Candidates(Vec<ScanCandidate>),
     /// Terminal success with `(discovered, skipped)`.
     Result(u64, u64),
+    /// Terminal success with one skipped path, which could not be read.
+    Unread(&'static str),
+    /// The storage root goes away, or leads to other storage; the next frame follows.
+    ReplaceRoot(std::path::PathBuf, Option<&'static str>),
+    /// The storage root cannot be read any more; the next frame follows.
+    LockRoot(std::path::PathBuf),
     Crash,
     /// The stream ends without a terminal frame.
     GoAway,
@@ -505,6 +521,32 @@ impl ClientHandle for ScriptedScanWorker {
             let mut seq = 0_u64;
             while let Some(frame) = frames.pop_front() {
                 match frame {
+                    ScanFrame::ReplaceRoot(root, other) => {
+                        std::fs::rename(&root, root.with_extension("away")).unwrap();
+                        if let Some(other) = other {
+                            std::os::unix::fs::symlink(other, &root).unwrap();
+                        }
+                    }
+                    ScanFrame::LockRoot(root) => {
+                        std::fs::set_permissions(&root, Permissions::from_mode(0o000)).unwrap();
+                    }
+                    ScanFrame::Unread(path) => {
+                        write_frame(
+                            &mut writer,
+                            &ProgressFrame::Result {
+                                lease_id: request.lease_id,
+                                seq,
+                                emitted_at: time::OffsetDateTime::UNIX_EPOCH,
+                                payload: json!({
+                                    "discovered_count": 0,
+                                    "skipped_count": 1,
+                                    "unread": [path],
+                                }),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                     ScanFrame::Candidates(candidates) => {
                         let payload =
                             voom_worker_protocol::encode_candidate_progress(&candidates).unwrap();
@@ -1221,6 +1263,110 @@ async fn empty_enumeration_completes_with_null_last_sequence() {
     assert_eq!(summary["observed_count"], 0);
     assert_eq!(session_counters(&fixture).await, (0, 0));
     assert_eq!(session_status(&fixture).await, "succeeded");
+}
+
+#[tokio::test]
+async fn partial_worker_results_cannot_complete_an_inventory() {
+    let fixture = scoped_pump_fixture(true).await;
+    let context = fixture.context();
+    let outcome = fixture
+        .scan(&context, vec![ScanFrame::Unread("locked")])
+        .await
+        .0;
+    let LeaseOutcome::Failure(class, reason, _) = outcome else {
+        unreachable!("partial coverage must not authorize inventory reconciliation")
+    };
+    assert_eq!(class, FailureClass::MalformedWorkerResult);
+    assert!(reason.contains("unread paths"), "{reason}");
+}
+
+#[tokio::test]
+async fn what_the_scan_could_not_read_stays_known() {
+    for unread in ["locked", "locked/a.mkv"] {
+        let fixture = pump_fixture().await;
+        seed_two_known_files(&fixture).await;
+
+        let context = fixture.context();
+        let frames = vec![ScanFrame::Unread(unread)];
+        let outcome = fixture.scan(&context, frames).await.0;
+
+        assert!(matches!(outcome, LeaseOutcome::Complete(_)));
+        assert_eq!(session_status(&fixture).await, "succeeded");
+        assert_eq!(known_files(&fixture).await, ["locked/a.mkv"], "{unread}");
+    }
+}
+
+#[tokio::test]
+async fn storage_that_goes_away_during_the_scan_fails_it() {
+    for other in [None, Some("/dev")] {
+        let fixture = pump_fixture().await;
+        seed_two_known_files(&fixture).await;
+        let context = fixture.context();
+        let root = fixture.root_directory.path().to_owned();
+        let frames = vec![
+            ScanFrame::ReplaceRoot(root.clone(), other),
+            ScanFrame::Result(0, 0),
+        ];
+
+        let outcome = fixture.scan(&context, frames).await.0;
+        if other.is_some() {
+            std::fs::remove_file(&root).unwrap();
+        }
+        std::fs::rename(root.with_extension("away"), &root).unwrap();
+
+        let LeaseOutcome::Failure(class, reason, _) = outcome else {
+            unreachable!("the scan must not succeed")
+        };
+        assert_eq!(class, FailureClass::ExternalSystemUnavailable);
+        assert!(reason.contains("went away during the scan"), "{reason}");
+        assert_eq!(known_files(&fixture).await, ["locked/a.mkv", "open/b.mkv"]);
+    }
+}
+
+#[tokio::test]
+async fn a_storage_root_that_cannot_be_read_at_the_end_fails_the_scan() {
+    let fixture = pump_fixture().await;
+    seed_two_known_files(&fixture).await;
+    let context = fixture.context();
+    let root = fixture.root_directory.path();
+    let frames = vec![
+        ScanFrame::LockRoot(root.to_owned()),
+        ScanFrame::Result(0, 0),
+    ];
+
+    let outcome = fixture.scan(&context, frames).await.0;
+    let is_locked = std::fs::read_dir(root).is_err();
+    std::fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
+
+    // The system's administrator can read it anyway.
+    if is_locked {
+        assert!(matches!(outcome, LeaseOutcome::Failure(..)));
+        assert_eq!(known_files(&fixture).await, ["locked/a.mkv", "open/b.mkv"]);
+    }
+}
+
+/// Two files that are known before the scan starts, in the root of the fixture.
+async fn seed_two_known_files(fixture: &PumpFixture) {
+    voom_store::test_support::seed_synthetic_rooted_locations(&fixture.db, 501, 2)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE file_locations SET storage_root_id = ?, \
+         provider_relative_locator = iif(id = 501, 'locked/a.mkv', 'open/b.mkv')",
+    )
+    .bind(i64::try_from(fixture.root_id.0).unwrap())
+    .execute(&fixture.db)
+    .await
+    .unwrap();
+}
+
+async fn known_files(fixture: &PumpFixture) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT provider_relative_locator FROM file_locations WHERE retired_at IS NULL ORDER BY id",
+    )
+    .fetch_all(&fixture.db)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
