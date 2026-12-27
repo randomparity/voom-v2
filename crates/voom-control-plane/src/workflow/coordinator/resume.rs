@@ -84,6 +84,8 @@ struct LeftOut {
     blocked: Option<(u32, Vec<TicketId>)>,
     /// Why it cannot go on.
     reason: Option<String>,
+    /// Its result is lost, so each later resume leaves it out as well and says so.
+    needs_new_run: bool,
 }
 
 impl ControlPlane {
@@ -418,6 +420,17 @@ impl ControlPlane {
         prior: &PriorBranch<'_>,
         state: &PriorBranchState,
     ) -> Result<Option<LeftOut>, VoomError> {
+        if needs_new_run(prior.progress, state) {
+            return Ok(Some(LeftOut {
+                blocked: None,
+                reason: Some(format!(
+                    "an earlier resume found its converted file, version {}, gone or changed; a \
+                     new run works on version {} again",
+                    state.recorded_tip, file.version_id
+                )),
+                needs_new_run: true,
+            }));
+        }
         if file.version_id == state.recorded_tip {
             return Ok(None);
         }
@@ -431,6 +444,7 @@ impl ControlPlane {
                 "phase {ordinal} made its version {}, but not every step of the phase succeeded",
                 file.version_id
             )),
+            needs_new_run: false,
         };
         if let Some(last) = prior.rows.last()
             && last.outcome == FilePhaseOutcome::Blocked
@@ -490,7 +504,11 @@ impl ControlPlane {
                 state.recorded_tip, file.version_id
             )
         });
-        Ok(LeftOut { blocked, reason })
+        Ok(LeftOut {
+            blocked,
+            reason,
+            needs_new_run: !finished,
+        })
     }
 
     /// Whether a failed step blocked the file. Its phase then counts as not begun, so that the step
@@ -586,6 +604,10 @@ fn leave_out(
 ) -> Result<PreparedResumeBranch, VoomError> {
     merge_prior_rows(&file.branch_id, &mut phase_history, prior.rows)?;
     let mut seeds = prior_row_seeds(&file.branch_id, prior.rows);
+    let mut progress = terminal_resume_progress(prior.progress, file, phase_count);
+    if left_out.needs_new_run {
+        progress.next_phase_ordinal = 0;
+    }
     if let Some((ordinal, ticket_ids)) = left_out.blocked {
         let outcome = FilePhaseOutcome::Blocked;
         merge_phase_outcome(&file.branch_id, &mut phase_history, ordinal, outcome)?;
@@ -611,7 +633,7 @@ fn leave_out(
         },
         history: history_rows(&file.branch_id, &phase_history),
         seeds,
-        terminal_progress: Some(terminal_resume_progress(prior.progress, file, phase_count)),
+        terminal_progress: Some(progress),
         left_out: left_out.reason.map(|reason| {
             VoomError::PolicyExecution(format!(
                 "file {} cannot be resumed: {reason}",
@@ -861,12 +883,20 @@ fn validate_prior_row_shape(
     })
 }
 
+/// Whether an earlier resume left the file out because its result was lost. [`leave_out`] put the
+/// cursor back to the first phase then, although all phases are recorded.
+fn needs_new_run(progress: &FileProgress, state: &PriorBranchState) -> bool {
+    progress.state == FileProgressState::Terminal
+        && progress.next_phase_ordinal == 0
+        && state.next_ordinal > 0
+}
+
 fn validate_prior_progress(
     start: &FileRunStart,
     progress: &FileProgress,
     state: &PriorBranchState,
 ) -> Result<(), VoomError> {
-    if progress.next_phase_ordinal != state.next_ordinal {
+    if progress.next_phase_ordinal != state.next_ordinal && !needs_new_run(progress, state) {
         return Err(resume_incomplete(format!(
             "branch {} cursor {} disagrees with phase-row tail {}",
             start.branch_id, progress.next_phase_ordinal, state.next_ordinal

@@ -212,3 +212,15 @@ before that leaves the prior job as it is. A job that already ended keeps its st
 
 This also stops a prior run that still executes, at its next look at the job, but it is not a fence:
 that run can still commit a result while the new one starts. The single-writer rule stays.
+
+## Later decision: a lost result is named by each resume (2026-12-27, #1340)
+
+A resume leaves a file out when a scan found its result gone. It carried the file on as finished, so
+the next resume succeeded without a word about it, although the file was never converted.
+
+- The resume puts `next_phase_ordinal` of such a file back to 0 in its terminal progress row, while
+  its phase rows go further. No other row looks like this, so no new column is needed.
+- Every later resume leaves a file with this mark out again and ends with the error that names it,
+  also if the result is there again: its phases are recorded as done, so nothing would deliver it.
+- Only a new run works on the file again.
+- A file that was finished before its result was removed stays finished and is not named.

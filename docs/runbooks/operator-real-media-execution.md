@@ -484,7 +484,8 @@ that is still in staging. An edited file needs usable probe evidence for this, a
 A converted file that is still in the library becomes a new file of its own, and the new result gets
 another name if that one is taken. This waits for a later scan while a job still works on the file.
 An interrupted job that is still `open` counts too, until you resume it or end it with
-`voom job cancel`. So does a delivery that needs recovery, until it is recovered.
+`voom job cancel`. So does a delivery that needs recovery, until it is recovered, and a check of the
+converted file that you asked for and that no node has run yet.
 
 A scan that cannot read a folder or a file leaves what it knows in there as it is, and scans the
 rest. The log of the node agent names what it could not list after `the scan could not read these
@@ -981,7 +982,8 @@ wrote are removed separately; see "Worker output in staging" below.
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
   delivered. To avoid this, give each step that changes the file its own phase.
   A file is also left out if a scan went back to an earlier version because its converted file is
-  gone or has changed. Start a new run to convert it again.
+  gone or has changed. Each later resume leaves it out too, also if the converted file is back, and
+  ends with the same error. Start a new run to convert it again.
   If the prior job is still `open`, for example after a power cut, the resume cancels it with the
   reason "continued by job N". Steps of it that wait or run then stop. You must still stop the
   prior executor first: the resume does not wait for what it is doing.

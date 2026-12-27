@@ -356,6 +356,8 @@ async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
              terminal_at = requested_at",
             vec![2031, 2041],
         ),
+        // The held file may still be there.
+        ("UPDATE original_swaps SET state = 'deleting'", vec![]),
         ("UPDATE original_swaps SET state = 'deleted'", vec![71]),
     ] {
         sqlx::query(sql).execute(tx.raw_conn()).await.unwrap();

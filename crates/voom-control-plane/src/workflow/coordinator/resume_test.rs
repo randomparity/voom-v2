@@ -669,7 +669,15 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
         .await
         .unwrap();
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
+        if attempt == 2 {
+            // The result is there again. Its phases would never deliver it.
+            sqlx::query("UPDATE file_versions SET retired_at = NULL WHERE id = 5")
+                .execute(cp.pool_for_test())
+                .await
+                .unwrap();
+            versions[1] = FileVersionId(5);
+        }
         let mut files = Vec::new();
         for (version, branch) in versions.iter().zip(branches) {
             files.push(phase_file(&cp, *version, branch).await);
@@ -681,9 +689,10 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
             .iter()
             .map(|file| &file.branch_id)
             .collect();
-        assert_eq!(going_on, ["next"][attempt..].iter().collect::<Vec<_>>());
+        let expected: &[&str] = if attempt == 0 { &["next"] } else { &[] };
+        assert_eq!(going_on, expected);
 
-        let result = cp
+        let error = cp
             .run_prepared_resume_phase_barrier(
                 PreparedResumeRunInputs {
                     policy: policy_with_on_error(None),
@@ -694,19 +703,21 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
                 ComplianceExecutionOptions::default(),
                 crate::workflow::WorkerRuntimeRegistry::new(),
             )
-            .await;
+            .await
+            .unwrap_err();
 
-        // It had been through all phases, so the first resume records it as finished.
-        prior = if attempt == 0 {
-            let error = result.unwrap_err();
-            let reason = error.source.to_string();
-            let expected = "file unfinished cannot be resumed: its converted file, version 5, is \
-                            gone or has changed; a new run works on version 2 again";
-            assert!(reason.contains(expected), "{reason}");
-            error.partial.unwrap().job_id
-        } else {
-            result.unwrap().job_id
-        };
+        let reason = error.source.to_string();
+        let expected = [
+            "its converted file, version 5, is gone or has changed; a new run works on version 2 \
+             again",
+            "an earlier resume found its converted file, version 5, gone or changed; a new run \
+             works on version 2 again",
+            "an earlier resume found its converted file, version 5, gone or changed; a new run \
+             works on version 5 again",
+        ][attempt];
+        let expected = format!("file unfinished cannot be resumed: {expected}");
+        assert!(reason.contains(&expected), "{reason}");
+        prior = error.partial.unwrap().job_id;
         for branch in branches {
             let progress = cp.workflow_progress().file_progress(prior, branch).await;
             let state = progress.unwrap().unwrap().state;
@@ -715,8 +726,8 @@ async fn a_file_whose_result_is_lost_is_left_out_of_each_resume() {
     }
 }
 
-/// #1323: the phase that would have come next is recorded as blocked, so each later resume names the
-/// file again.
+/// #1323, #1340: the phase that would have come next is recorded as blocked. The cursor goes back to
+/// the first phase, so that each later resume names the file again.
 #[tokio::test]
 async fn a_lost_result_blocks_the_phase_after_it() {
     let (cp, _tmp) = cp().await;
@@ -768,6 +779,8 @@ async fn a_lost_result_blocks_the_phase_after_it() {
             .map(|seed| (seed.phase_ordinal, seed.outcome))
             .collect();
         assert_eq!(seeds, [(0, committed), (1, blocked)], "{run}");
+        let cursor = prepared.terminal_progress[0].next_phase_ordinal;
+        assert_eq!(cursor, if run == "blocked" { 3 } else { 0 }, "{run}");
     }
 }
 
