@@ -19,7 +19,9 @@ typed IDs, caller transaction ownership, protocol 18 and byte ownership.
 - Require nonempty ordered sidecars. Reuse core validation, including
   the five roles and the 64-sidecar limit. Match the primary to its
   recorded observation by locator, identity, size and modification
-  instant. Store only the typed sidecar list.
+  instant. Check that the sighting belongs to a marked inventory batch
+  within session progress and its ordinal falls inside the accepted
+  batch count. An impossible link is a database error. Store only the typed sidecar list.
 - Validate a stored observation and existing group at that key before
   treating the request as a duplicate or mismatch. Malformed persisted
   facts, positional members and empty staged lists are database errors.
