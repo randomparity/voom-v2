@@ -10,9 +10,9 @@ use voom_test_support::commit_node::SimulatedOwnerNode;
 use voom_worker_protocol::StorageSpaceReport;
 
 use super::*;
-use crate::cases::cp;
 use crate::cases::media::check_original::tests::{checking_worker, converted_file, finish, run};
 use crate::cases::media::explain::ExplainSubject;
+use crate::cases::{cp, on_one_connection};
 use crate::file::OriginalMove;
 use crate::scan::publish::publish_evidence_in_tx;
 use time::Duration;
@@ -815,8 +815,8 @@ async fn a_job_names_the_files_to_replace_and_to_put_back() {
         run(&library.cp, sql).await;
     }
     let job = JobId(5);
-    let to_replace = || library.cp.job_files_to_replace(job);
-    let to_undo = || library.cp.job_files_to_undo(job);
+    let to_replace = || on_one_connection(&library.cp, library.cp.job_files_to_replace(job));
+    let to_undo = || on_one_connection(&library.cp, library.cp.job_files_to_undo(job));
     let file = |path: &str| (path.to_owned(), TEST_STORAGE_ROOT_ID);
 
     assert_eq!(to_replace().await.unwrap(), [file("/out/Film-1.mkv")]);

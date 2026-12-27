@@ -912,6 +912,19 @@ impl SqliteWorkerRepo {
         row.as_ref().map(row_to_worker).transpose()
     }
 
+    /// Look up a worker by id in the caller's transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::Database`] when the row cannot be read or decoded.
+    pub async fn get_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: WorkerId,
+    ) -> Result<Option<Worker>, VoomError> {
+        get_in_tx(tx, id).await
+    }
+
     /// Look up a worker by name in the caller's transaction.
     ///
     /// # Errors
@@ -1437,7 +1450,12 @@ impl SqliteWorkerRepo {
         Ok(capabilities)
     }
 
-    async fn operation_candidates_in_tx(
+    /// [`Self::operation_candidates`] in the caller's transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VoomError::Database`] when the rows cannot be read or decoded.
+    pub async fn operation_candidates_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         operation: &TicketOperation,

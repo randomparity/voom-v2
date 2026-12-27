@@ -35,8 +35,8 @@ mod tests;
     reason = "execution tests infer this fixture type but its crate-visible API must be preserved"
 )]
 pub(crate) use tests::{
-    TerminalFailureIssueRow, count, cp, issue_link_targets, terminal_failure_issues,
-    transcodable_input,
+    TerminalFailureIssueRow, count, cp, issue_link_targets, on_one_connection,
+    terminal_failure_issues, transcodable_input,
 };
 
 pub(crate) async fn commit_tx(tx: StoreTx<'_>) -> Result<(), VoomError> {

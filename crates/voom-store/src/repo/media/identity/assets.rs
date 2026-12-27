@@ -215,6 +215,27 @@ impl SqliteIdentityRepo {
         rows.iter().map(row_to_file_version).collect()
     }
 
+    /// The versions of a file asset, oldest first, as the caller's transaction sees them.
+    pub async fn list_file_versions_by_asset_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset_id: FileAssetId,
+    ) -> Result<Vec<FileVersion>, VoomError> {
+        let rows = sqlx::query(
+            "SELECT id, file_asset_id, content_hash, size_bytes, produced_by, \
+                    produced_from_version_id, created_at, retired_at, epoch \
+             FROM file_versions WHERE file_asset_id = ? ORDER BY id ASC",
+        )
+        .bind(i64_from_u64(
+            asset_id.0,
+            concat!(module_path!(), ": ", stringify!(asset_id.0)),
+        )?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("file_versions list in transaction", e))?;
+        rows.iter().map(row_to_file_version).collect()
+    }
+
     /// Read the greatest live version id for one file asset and the greatest
     /// snapshot id belonging to that exact version in one database statement.
     pub async fn get_active_version_with_snapshot(

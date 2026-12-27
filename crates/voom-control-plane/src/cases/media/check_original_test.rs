@@ -2,8 +2,8 @@ use voom_core::ErrorCode;
 use voom_store::test_support::{TEST_STORAGE_ROOT_ID, seed_synthetic_rooted_locations};
 
 use super::*;
-use crate::cases::cp;
 use crate::cases::media::explain::ExplainSubject;
+use crate::cases::{cp, on_one_connection};
 
 pub(crate) async fn run(cp: &ControlPlane, sql: &'static str) {
     sqlx::query(sql).execute(cp.pool_for_test()).await.unwrap();
@@ -112,7 +112,9 @@ async fn of_several_finished_files_the_named_or_the_newest_is_checked() {
         ("/synthetic-2.mkv", "/synthetic-2.mkv"),
         ("/synthetic-3.mkv", "/synthetic-3.mkv"),
     ] {
-        let requested = cp.request_original_check(path, None).await.unwrap();
+        let requested = on_one_connection(&cp, cp.request_original_check(path, None))
+            .await
+            .unwrap();
         assert_eq!(requested.original.path, "/synthetic-1.mkv");
         assert_eq!(requested.finished.path, finished);
     }

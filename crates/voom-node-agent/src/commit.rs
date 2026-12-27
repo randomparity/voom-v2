@@ -49,6 +49,8 @@ const TEMP_SIBLING_PREFIX: &str = ".voom-tmp.";
 /// evidence that promotion never happened. Must match the control plane's
 /// `RESOLVED_NOT_APPLIED_REASON`.
 const RESOLVED_NOT_APPLIED_REASON: &str = "target_absent_no_temp_sibling";
+/// The listed state of an intent that waits for the owner's re-observation.
+const RECOVERY_REQUIRED: &str = "recovery_required";
 const READ_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -83,10 +85,11 @@ enum InstallError {
 /// drift evidence), then sleeps a jittered poll interval. One conflict is
 /// classified instead of fatal: an authorize refused as `not pending` (an
 /// `authorized` intent minted by a prior incarnation) is skipped and left to
-/// control-plane recovery. Any other case error — transport exhaustion after
-/// client retries, protocol conflict, fence mismatch, filesystem failure —
-/// stands the executor down fatally rather than risking un-journaled
-/// mutation.
+/// control-plane recovery. A receipt or completion that the control plane
+/// refuses ends that intent alone: it is set aside (see [`SetAside`]). Any other
+/// case error — transport exhaustion after client retries, a refused listing,
+/// filesystem failure — stands the executor down fatally rather than risking
+/// un-journaled mutation.
 pub(crate) async fn run_commit_coordinator(
     context: CommitCoordinatorContext,
     mut shutdown: watch::Receiver<ShutdownKind>,
@@ -96,8 +99,10 @@ pub(crate) async fn run_commit_coordinator(
     // idempotency key makes a re-drive of an already-authorized intent hit
     // the control plane's replay path, which returns the same fence.
     let mut authorize_requests: HashMap<u64, RetryRequest<CommitAuthorizeRequest>> = HashMap::new();
+    let mut set_aside = SetAside::default();
     loop {
-        match drive_open_intents(&context, &shutdown, &mut authorize_requests).await {
+        match drive_open_intents(&context, &shutdown, &mut authorize_requests, &mut set_aside).await
+        {
             Ok(DrivePass::Drained) => {}
             Ok(DrivePass::ShutdownObserved) => {
                 return CoordinatorExit::Shutdown(shutdown_settlement(*shutdown.borrow()));
@@ -140,6 +145,72 @@ enum DrivePass {
     ShutdownObserved,
 }
 
+/// The intents that this incarnation does not drive any more, because the control
+/// plane refused a receipt or the completion of them, or ended another member of
+/// their group, mostly because the lease of their job ended (#1367). A refusal changes nothing in the store, so the intent
+/// stays listed and would be refused again at every poll. Its next state, which
+/// `voom artifact recover-commit` sets, is driven again. A refusal that is about
+/// the whole node, such as a replaced incarnation, also refuses the next listing,
+/// and that stops the executor.
+#[derive(Debug, Default)]
+struct SetAside {
+    /// Whether the intent was set aside in `recovery_required`, by intent id.
+    in_recovery: HashMap<u64, bool>,
+}
+
+impl SetAside {
+    fn add(&mut self, intent: &OpenCommitIntent) {
+        self.in_recovery
+            .insert(intent.id.0, intent.state == RECOVERY_REQUIRED);
+    }
+
+    /// The control plane ends a member whose authorization it refuses, mostly because
+    /// the lease of the job ended. The group cannot be completed without that member.
+    fn add_incomplete_group(&mut self, members: &[OpenCommitIntent], outputs: usize) {
+        for intent in members {
+            if !self.contains(intent) {
+                tracing::warn!(
+                    event = "commit_intent_set_aside",
+                    intent_id = %intent.id,
+                    listed = members.len(),
+                    outputs,
+                    "the commit group of this commit is not complete; the agent goes on without it"
+                );
+                self.add(intent);
+            }
+        }
+    }
+
+    fn contains(&self, intent: &OpenCommitIntent) -> bool {
+        self.in_recovery.get(&intent.id.0) == Some(&(intent.state == RECOVERY_REQUIRED))
+    }
+
+    fn keep_listed(&mut self, listed: &[OpenCommitIntent]) {
+        self.in_recovery
+            .retain(|id, _| listed.iter().any(|intent| intent.id.0 == *id));
+    }
+}
+
+/// `None` when the control plane refused this request about one intent.
+fn unless_refused<T>(
+    intent_id: ArtifactCommitIntentId,
+    answer: Result<T, VoomError>,
+) -> Result<Option<T>, VoomError> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error @ (VoomError::Conflict(_) | VoomError::NotFound(_))) => {
+            tracing::warn!(
+                event = "commit_intent_set_aside",
+                %intent_id,
+                %error,
+                "the control plane refused this commit; the agent goes on without it"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Drive one listing, standing down for a shutdown only where that is free.
 ///
 /// The listing call is raced rather than awaited bare: this task shares the `JoinSet`
@@ -163,6 +234,7 @@ async fn drive_open_intents(
     context: &CommitCoordinatorContext,
     shutdown: &watch::Receiver<ShutdownKind>,
     authorize_requests: &mut HashMap<u64, RetryRequest<CommitAuthorizeRequest>>,
+    set_aside: &mut SetAside,
 ) -> Result<DrivePass, VoomError> {
     let Some(listing) = until_shutdown(shutdown, open_commit_intents(context)).await else {
         return Ok(DrivePass::ShutdownObserved);
@@ -171,7 +243,9 @@ async fn drive_open_intents(
         voom_core::AudioExtractOperationId,
         Vec<OpenCommitIntent>,
     >::new();
-    for intent in listing?.intents {
+    let intents = listing?.intents;
+    set_aside.keep_listed(&intents);
+    for intent in intents {
         if *shutdown.borrow() != ShutdownKind::Running {
             return Ok(DrivePass::ShutdownObserved);
         }
@@ -182,11 +256,14 @@ async fn drive_open_intents(
                 .push(intent);
             continue;
         }
+        if set_aside.contains(&intent) {
+            continue;
+        }
         match intent.state.as_str() {
             "pending" | "authorized" => {
-                drive_commit_intent(context, intent.id, authorize_requests).await?;
+                drive_commit_intent(context, &intent, authorize_requests, set_aside).await?;
             }
-            "recovery_required" => drive_recovery_intent(context, &intent).await?,
+            RECOVERY_REQUIRED => drive_recovery_intent(context, &intent, set_aside).await?,
             other => {
                 return Err(VoomError::Internal(format!(
                     "commit intent {} reports unknown open state {other:?}",
@@ -199,7 +276,7 @@ async fn drive_open_intents(
         if *shutdown.borrow() != ShutdownKind::Running {
             return Ok(DrivePass::ShutdownObserved);
         }
-        drive_commit_group(context, members, authorize_requests).await?;
+        drive_commit_group(context, members, authorize_requests, set_aside).await?;
     }
     Ok(DrivePass::Drained)
 }
@@ -211,22 +288,33 @@ async fn drive_open_intents(
 /// completion; nothing but the journaled receipt precedes byte mutation.
 async fn drive_commit_intent(
     context: &CommitCoordinatorContext,
-    intent_id: ArtifactCommitIntentId,
+    intent: &OpenCommitIntent,
     authorize_requests: &mut HashMap<u64, RetryRequest<CommitAuthorizeRequest>>,
+    set_aside: &mut SetAside,
 ) -> Result<(), VoomError> {
-    let Some(authorized) = authorize_intent(context, intent_id, authorize_requests).await? else {
+    let Some(authorized) = authorize_intent(context, intent.id, authorize_requests).await? else {
         // A prior incarnation's authorization or a fresh rejection whose exact
         // intent is no longer actionable cannot grant byte work. Keep polling;
         // publication failure settles through the source completion separately.
         return Ok(());
     };
 
-    if let Some(proof) = apply_authorized_intent(context, intent_id, &authorized).await? {
-        complete_commit(context, intent_id, &proof.fence_hex).await?;
+    let completed = match apply_authorized_intent(context, intent.id, &authorized).await? {
+        Some(proof) => unless_refused(
+            intent.id,
+            complete_commit(context, intent.id, &proof.fence_hex).await,
+        )?,
+        None => None,
+    };
+    if completed.is_none() {
+        set_aside.add(intent);
     }
     Ok(())
 }
 
+/// Journal `applying`, promote the staged bytes and report the evidence. `None`
+/// when nothing is left to complete: the evidence says that the bytes differ, or
+/// the control plane refused a receipt.
 async fn apply_authorized_intent(
     context: &CommitCoordinatorContext,
     intent_id: ArtifactCommitIntentId,
@@ -239,10 +327,13 @@ async fn apply_authorized_intent(
             incarnation_id: context.incarnation_id,
         },
     )?;
-    context
+    let journaled = context
         .api
         .report_commit_applying(intent_id, &applying_request)
-        .await?;
+        .await;
+    if unless_refused(intent_id, journaled)?.is_none() {
+        return Ok(None);
+    }
 
     let expected = CommitObservedFacts {
         size_bytes: authorized.expected_size_bytes,
@@ -271,7 +362,7 @@ async fn apply_authorized_intent(
         Materialize::SourceMismatch { reason, observed } => {
             // The pinned source cannot produce the pinned staged bytes: file
             // the typed drift evidence instead of promoting anything.
-            report_outcome(
+            let reported = report_outcome(
                 context,
                 intent_id,
                 CommitOutcomeEvidence::Mismatched(CommitMismatchedEvidence {
@@ -279,7 +370,8 @@ async fn apply_authorized_intent(
                     observed: Some(observed),
                 }),
             )
-            .await?;
+            .await;
+            unless_refused(intent_id, reported)?;
             return Ok(None);
         }
         Materialize::Present | Materialize::Materialized => {}
@@ -292,8 +384,10 @@ async fn apply_authorized_intent(
             CommitOutcomeEvidence::Mismatched(CommitMismatchedEvidence { reason, observed })
         }
     };
-    report_outcome(context, intent_id, evidence.clone()).await?;
-    if let CommitOutcomeEvidence::Applied(applied) = evidence {
+    let reported = report_outcome(context, intent_id, evidence.clone()).await;
+    if unless_refused(intent_id, reported)?.is_some()
+        && let CommitOutcomeEvidence::Applied(applied) = evidence
+    {
         return Ok(Some(voom_worker_protocol::CommitGroupMemberProof {
             intent_id,
             fence_hex: authorized.fence_hex.clone(),
@@ -312,19 +406,22 @@ async fn drive_commit_group(
     context: &CommitCoordinatorContext,
     mut members: Vec<OpenCommitIntent>,
     authorize_requests: &mut HashMap<u64, RetryRequest<CommitAuthorizeRequest>>,
+    set_aside: &mut SetAside,
 ) -> Result<(), VoomError> {
     members.sort_by_key(|intent| intent.group.as_ref().map(|member| member.ordinal));
-    let identity = members
+    let (first, identity) = members
         .first()
-        .and_then(|intent| intent.group.as_ref())
-        .map(|member| member.group.clone())
+        .and_then(|intent| Some((intent.id, intent.group.as_ref()?.group.clone())))
         .ok_or_else(|| VoomError::Internal("empty commit group listing".to_owned()))?;
-    if members.len() > voom_worker_protocol::MAX_COMMIT_GROUP_OUTPUTS
-        || usize::try_from(identity.output_count).ok() != Some(members.len())
-    {
+    let outputs = usize::try_from(identity.output_count).unwrap_or(usize::MAX);
+    if members.len() > voom_worker_protocol::MAX_COMMIT_GROUP_OUTPUTS || members.len() > outputs {
         return Err(VoomError::Conflict(
-            "open commit group is incomplete or exceeds bound".to_owned(),
+            "open commit group exceeds bound".to_owned(),
         ));
+    }
+    if members.len() < outputs {
+        set_aside.add_incomplete_group(&members, outputs);
+        return Ok(());
     }
     let mut ids = std::collections::BTreeSet::new();
     for (ordinal, intent) in members.iter().enumerate() {
@@ -343,14 +440,20 @@ async fn drive_commit_group(
     }
     if members
         .iter()
-        .any(|intent| intent.state == "recovery_required")
+        .any(|intent| intent.state == RECOVERY_REQUIRED)
     {
         for intent in members
             .iter()
-            .filter(|intent| intent.state == "recovery_required")
+            .filter(|intent| intent.state == RECOVERY_REQUIRED)
         {
-            drive_recovery_intent(context, intent).await?;
+            if !set_aside.contains(intent) {
+                drive_recovery_intent(context, intent, set_aside).await?;
+            }
         }
+        return Ok(());
+    }
+    // One output that cannot be completed keeps the whole group from completing.
+    if members.iter().any(|intent| set_aside.contains(intent)) {
         return Ok(());
     }
     // Obtain every member's own authorization before the first apply. A prior
@@ -371,6 +474,7 @@ async fn drive_commit_group(
     let mut proofs = Vec::with_capacity(members.len());
     for (intent, authorized) in members.iter().zip(&authorized) {
         let Some(proof) = apply_authorized_intent(context, intent.id, authorized).await? else {
+            set_aside.add(intent);
             return Ok(());
         };
         proofs.push(proof);
@@ -387,10 +491,15 @@ async fn drive_commit_group(
             },
         },
     )?;
-    context
+    let completed = context
         .api
         .complete_commit_group(operation_id, &request)
-        .await?;
+        .await;
+    if unless_refused(first, completed)?.is_none() {
+        for intent in &members {
+            set_aside.add(intent);
+        }
+    }
     Ok(())
 }
 
@@ -453,6 +562,7 @@ async fn authorize_intent(
 async fn drive_recovery_intent(
     context: &CommitCoordinatorContext,
     intent: &OpenCommitIntent,
+    set_aside: &mut SetAside,
 ) -> Result<(), VoomError> {
     let expected = CommitObservedFacts {
         size_bytes: intent.expected_facts.size_bytes,
@@ -480,8 +590,10 @@ async fn drive_recovery_intent(
             },
         }),
     };
-    report_outcome(context, intent.id, evidence).await?;
-
+    let reported = report_outcome(context, intent.id, evidence).await;
+    if unless_refused(intent.id, reported)?.is_none() {
+        set_aside.add(intent);
+    }
     Ok(())
 }
 
