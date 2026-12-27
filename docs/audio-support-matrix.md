@@ -21,6 +21,9 @@ copying and an already-compliant no-op do not establish encoding availability.
 | `pcm_s16le` | `pcm_s16le` + project `pcm_wavex` mux capability | Signed integer 16-bit; mono, stereo, back/side 5.1, 7.1 | Strict targets mono/stereo/back 5.1 | Rejects 24 → 16 precision reduction; paired project container tools required |
 | `pcm_s24le` | `pcm_s24le` + project `pcm_wavex` mux capability | Signed integer 16/24-bit source; mono, stereo, back/side 5.1, 7.1 | Strict targets mono/stereo/back 5.1 | Emits 24-bit; 16 → 24 padding preserves samples; paired project container tools required |
 
+Matroska stores no channel layout for PCM. For `eac3` and `ac3`, a source without a stated layout
+counts as mono with one channel and as stereo with two. With more channels it is rejected.
+
 The lossless rows require observed positive sample rate, matching channel count
 and exact layout, signed s16/s16p or s32/s32p representation, and known 16/24-bit
 significant precision. Decoder storage width is not precision. Missing,

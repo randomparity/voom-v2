@@ -262,9 +262,13 @@ pub fn transcode_audio_shape(
     }
     if target_codec == "eac3" {
         for stream in &selected {
-            let (Some(channels), Some(layout)) =
-                (stream.channels, stream.channel_layout.as_deref())
-            else {
+            // Matroska states no layout for PCM. One and two channels have only one usual meaning.
+            let layout = match (stream.channels, stream.channel_layout.as_deref()) {
+                (Some(1), None) => Some("mono"),
+                (Some(2), None) => Some("stereo"),
+                (_, layout) => layout,
+            };
+            let (Some(channels), Some(layout)) = (stream.channels, layout) else {
                 return AudioPlanShape::Blocked(AudioPlanningBlock::InsufficientSnapshotFacts);
             };
             if !matches!(

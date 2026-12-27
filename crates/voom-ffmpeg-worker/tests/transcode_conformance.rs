@@ -2651,6 +2651,38 @@ async fn pcm_container_preserves_untouched_unknown_layout_stream() {
     assert_eq!(audio_expected(&input).await, request.input.expected);
 }
 
+#[tokio::test]
+async fn pcm_without_a_stated_layout_becomes_dolby_audio() {
+    let preflight = preflight_from_process_env().unwrap();
+    for (channels, layout) in [(1, "mono"), (2, "stereo")] {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = dir.path().join("generated.mkv");
+        let input = dir.path().join("pcm.mkv");
+        generate_flac_source(&preflight, &generated, layout, 24, 48_000).await;
+        flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-i"])
+                .arg(&generated)
+                .args(["-map", "0", "-c", "copy", "-c:a:0", "pcm_s16le"])
+                .arg(&input),
+        )
+        .await;
+        let source = flac_physical_probe(&preflight.ffprobe_path, &input).await;
+        assert!(source["streams"][1]["channel_layout"].is_null());
+        for codec in ["eac3", "ac3"] {
+            let output = dir.path().join(format!("{codec}.mkv"));
+            let request = lossless_request(codec, &input, &output, None).await;
+            handle_transcode_audio(&request, &ffmpeg_config(&preflight))
+                .await
+                .unwrap();
+            let after = flac_physical_probe(&preflight.ffprobe_path, &output).await;
+            assert_eq!(after["streams"][1]["codec_name"], codec);
+            assert_eq!(after["streams"][1]["channels"], channels);
+            assert_eq!(after["streams"][1]["channel_layout"], layout);
+        }
+    }
+}
+
 // Cross-container rounding must fail even on probes that hide Matroska BlockDuration.
 #[tokio::test]
 async fn copied_audio_timing_native_rejects_unsafe_output() {
