@@ -1223,16 +1223,18 @@ async fn empty_enumeration_completes_with_null_last_sequence() {
 
 #[tokio::test]
 async fn what_the_scan_could_not_read_stays_known() {
-    let fixture = pump_fixture().await;
-    seed_two_known_files(&fixture).await;
+    for unread in ["locked", "locked/a.mkv"] {
+        let fixture = pump_fixture().await;
+        seed_two_known_files(&fixture).await;
 
-    let context = fixture.context();
-    let frames = vec![ScanFrame::Unread("locked")];
-    let outcome = fixture.scan(&context, frames).await.0;
+        let context = fixture.context();
+        let frames = vec![ScanFrame::Unread(unread)];
+        let outcome = fixture.scan(&context, frames).await.0;
 
-    assert!(matches!(outcome, LeaseOutcome::Complete(_)));
-    assert_eq!(session_status(&fixture).await, "succeeded");
-    assert_eq!(known_files(&fixture).await, ["locked/a.mkv"]);
+        assert!(matches!(outcome, LeaseOutcome::Complete(_)));
+        assert_eq!(session_status(&fixture).await, "succeeded");
+        assert_eq!(known_files(&fixture).await, ["locked/a.mkv"], "{unread}");
+    }
 }
 
 #[tokio::test]
