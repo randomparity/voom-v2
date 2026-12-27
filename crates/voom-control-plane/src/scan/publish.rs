@@ -252,7 +252,7 @@ async fn persist_bundle_sidecars(
         return Ok(());
     }
     let bundle_id = control_plane
-        .resolve_or_create_primary_bundle_in_tx(tx, file_version_id, display_path, now)
+        .resolve_or_create_asset_bundle_in_tx(tx, file_version_id, display_path, now)
         .await?
         .bundle_id;
     for sidecar in sidecars {

@@ -28,6 +28,7 @@ pub(crate) struct PrimaryBundleResolution {
 }
 
 impl ControlPlane {
+    /// The bundle of the asset of the active version of a file, for work that reads this version.
     pub(crate) async fn resolve_or_create_primary_bundle_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
@@ -35,12 +36,37 @@ impl ControlPlane {
         source_path: &Path,
         observed_at: OffsetDateTime,
     ) -> Result<PrimaryBundleResolution, VoomError> {
-        let (file_asset_id, bundle_id) = self
-            .primary_bundle_for_file_version_in_tx(tx, file_version_id)
+        let file_asset_id = self.asset_of_version_in_tx(tx, file_version_id).await?;
+        self.identity()
+            .require_active_file_versions_in_tx(tx, &[(file_asset_id, file_version_id)])
             .await?;
-        if let Some(bundle_id) = bundle_id {
+        self.resolve_or_create_asset_bundle_in_tx(tx, file_version_id, source_path, observed_at)
+            .await
+    }
+
+    /// The bundle of the asset of a file version, which need not be the active one: a scan also
+    /// finds the original that stays beside a converted file.
+    pub(crate) async fn resolve_or_create_asset_bundle_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        file_version_id: FileVersionId,
+        source_path: &Path,
+        observed_at: OffsetDateTime,
+    ) -> Result<PrimaryBundleResolution, VoomError> {
+        let file_asset_id = self.asset_of_version_in_tx(tx, file_version_id).await?;
+        let member = self
+            .bundles()
+            .get_member_by_file_asset_in_tx(tx, file_asset_id)
+            .await?;
+        if let Some(member) = member {
+            if member.role != BundleMemberRole::PrimaryVideo {
+                return Err(VoomError::Conflict(format!(
+                    "primary asset {file_asset_id} is already a {:?} bundle member",
+                    member.role
+                )));
+            }
             return Ok(PrimaryBundleResolution {
-                bundle_id,
+                bundle_id: member.bundle_id,
                 created: false,
             });
         }
@@ -58,33 +84,17 @@ impl ControlPlane {
         })
     }
 
-    async fn primary_bundle_for_file_version_in_tx(
+    async fn asset_of_version_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         file_version_id: FileVersionId,
-    ) -> Result<(FileAssetId, Option<BundleId>), VoomError> {
+    ) -> Result<FileAssetId, VoomError> {
         let version = self
             .identity()
             .get_file_version_in_tx(tx, file_version_id)
             .await?
             .ok_or_else(|| VoomError::NotFound(format!("file_version {file_version_id}")))?;
-        self.identity()
-            .require_active_file_versions_in_tx(tx, &[(version.file_asset_id, file_version_id)])
-            .await?;
-        let member = self
-            .bundles()
-            .get_member_by_file_asset_in_tx(tx, version.file_asset_id)
-            .await?;
-        let Some(member) = member else {
-            return Ok((version.file_asset_id, None));
-        };
-        if member.role != BundleMemberRole::PrimaryVideo {
-            return Err(VoomError::Conflict(format!(
-                "primary asset {} is already a {:?} bundle member",
-                version.file_asset_id, member.role
-            )));
-        }
-        Ok((version.file_asset_id, Some(member.bundle_id)))
+        Ok(version.file_asset_id)
     }
 
     /// Create an `AssetBundle`. Emits `asset_bundle.created`.
