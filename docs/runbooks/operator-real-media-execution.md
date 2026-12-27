@@ -980,7 +980,8 @@ wrote are removed separately; see "Worker output in staging" below.
   A file is left out if one step of a phase made a new version of it, and another step of
   that phase failed or had not ended. The resume goes on with the other files and ends with
   "file … cannot be resumed" and exit code 2. The new version stays in staging and is not
-  delivered. To avoid this, give each step that changes the file its own phase.
+  delivered. To avoid this, give each step that changes the file its own phase. If a scan finds that
+  version gone, the next resume does the phase again.
   A file is also left out if a scan went back to an earlier version because its converted file is
   gone or has changed. Each later resume leaves it out too, also if the converted file is back, and
   ends with the same error. Start a new run to convert it again.
@@ -1064,8 +1065,9 @@ read-only while the run is in flight — reads never block the running writer.
 
   `total` is every input file. A file that finished the whole policy counts as
   `completed` or, when its last phase had nothing to do, `skipped`. A file whose
-  latest phase was blocked counts as `failed`. `remaining` is every other file: not
-  started, stopped partway, or not yet delivered. It is `0` for a successful run.
+  latest phase was blocked, or that a resume left out because its converted file is gone, counts as
+  `failed`. `remaining` is every other file: not started, stopped partway, or not yet delivered. It is
+  `0` for a successful run.
   When a failure stops the whole run (the default), the file that failed also
   counts as `remaining`: it did not finish, and a resumed run tries it again.
   The same `progress` object is in the `execute` command's own output.

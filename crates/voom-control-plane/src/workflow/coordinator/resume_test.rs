@@ -586,10 +586,10 @@ async fn a_half_done_file_is_left_out_of_each_resume_alone() {
             .unwrap_err();
 
         let reason = error.source.to_string();
-        assert!(
-            reason.contains("file recorded cannot be resumed: phase 0 made its version"),
-            "{reason}"
-        );
+        for branch in ["recorded", "stopped"] {
+            let named = format!("file {branch} cannot be resumed: phase 0 made its version");
+            assert!(reason.contains(&named), "{reason}");
+        }
         let partial = error.partial.unwrap();
         let outcomes: BTreeMap<_, _> = partial
             .file_phases
@@ -620,6 +620,21 @@ async fn a_half_done_file_is_left_out_of_each_resume_alone() {
         }
         prior = partial.job_id;
     }
+
+    // #1340: without the new versions the files are back at the start of the phase.
+    sqlx::query("UPDATE file_versions SET retired_at = created_at WHERE id > ?")
+        .bind(i64::try_from(versions[2].0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let files = half_done_phase_files(&cp, &versions).await;
+    let preparation = cp.prepare_resume(prior, files, 1).await.unwrap();
+    let going_on: Vec<_> = preparation
+        .files
+        .iter()
+        .map(|file| (file.branch_id.as_str(), file.resume_ordinal))
+        .collect();
+    assert_eq!(going_on, [("recorded", 0), ("stopped", 0)]);
 }
 
 async fn retire_version(cp: &crate::ControlPlane, version: FileVersionId) {
@@ -926,6 +941,23 @@ async fn resume_validates_window_cursor_and_terminalization_state() {
         )
         .await
         .unwrap_err(),
+    );
+
+    // Only a file that a resume left out can be back at the first phase after a recorded one.
+    let (cp, _tmp) = crate::cases::cp().await;
+    let version = seed_version(&cp, "/lib/cursor/back.mkv", "back", reprobe_payload("h264")).await;
+    let prior = open_workflow_job(&cp).await;
+    record_run_start(&cp, prior, "back", version, 0).await;
+    record_file_phase(&cp, prior, 0, "back", FilePhaseOutcome::Skipped, None).await;
+    sqlx::query("UPDATE workflow_file_progress SET next_phase_ordinal = 0 WHERE job_id = ?")
+        .bind(i64::try_from(prior.0).unwrap())
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    assert_resume_incomplete(
+        &cp.prepare_resume(prior, vec![phase_file(&cp, version, "back").await], 2)
+            .await
+            .unwrap_err(),
     );
 }
 
