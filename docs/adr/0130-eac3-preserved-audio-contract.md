@@ -45,3 +45,10 @@ unavailable title failure, which requires an explicit operator completion dispos
 - **Drop channel/title postchecks.** judgment: hides data loss instead of preventing it.
 - **Change title mapping speculatively.** judgment: current native title-preservation controls
   do not establish the original title failure's cause; retain the contract and report limits.
+
+## Later decision: sources without a stated layout (2026-12-27, #1336)
+
+Matroska stores no channel layout for PCM, so mono and stereo PCM tracks were refused. For E-AC-3, a
+source without a stated layout now counts as mono with one channel and as stereo with two, as FFmpeg
+takes it by default. With more channels it is still refused, because there is more than one
+arrangement. The lossless targets still require a stated layout (ADR 0114).

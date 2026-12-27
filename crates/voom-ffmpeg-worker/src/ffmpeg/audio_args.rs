@@ -198,6 +198,16 @@ pub(super) fn verify_lossless_output(
     Ok(())
 }
 
+/// The stated layout. Matroska states none for PCM: one channel is then mono and two are stereo, as
+/// `FFmpeg` takes them. More channels can be arranged in several ways.
+fn usual_layout(source: &SourceAudioFact) -> Option<&str> {
+    match (source.channels, source.channel_layout.as_deref()) {
+        (Some(1), None) => Some("mono"),
+        (Some(2), None) => Some("stereo"),
+        (_, layout) => layout,
+    }
+}
+
 pub(super) fn validate_eac3_source_facts(
     request: &TranscodeAudioRequest,
     sources: &[SourceAudioFact],
@@ -205,7 +215,7 @@ pub(super) fn validate_eac3_source_facts(
     if request.audio.target_codec == "eac3"
         && sources.iter().any(|source| {
             !matches!(
-                (source.channels, source.channel_layout.as_deref()),
+                (source.channels, usual_layout(source)),
                 (Some(1), Some("mono"))
                     | (Some(2), Some("stereo" | "2 channels (FC+LFE)"))
                     | (Some(3), Some("2.1" | "3.0" | "3.0(back)"))
@@ -236,7 +246,7 @@ pub(super) fn validate_ac3_source_facts(
 ) -> Result<(), FfmpegError> {
     if request.audio.target_codec == "ac3"
         && sources.iter().any(|source| {
-            !(valid_ac3_layout(source.channels, source.channel_layout.as_deref())
+            !(valid_ac3_layout(source.channels, usual_layout(source))
                 || (request.audio.add_track
                     && source.channels == Some(8)
                     && source.channel_layout.as_deref() == Some("7.1")))

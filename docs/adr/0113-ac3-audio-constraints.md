@@ -42,3 +42,10 @@ Video/muxer prerequisites and compatibility-track behavior remain unchanged.
   FFmpeg 8.1.3 generated 48kHz MKV AC-3 encodes from both layouts at 576k,
   probed with `ffprobe -show_entries stream=channel_layout`, return 5.1(side).
 - Leave AC-3 unsupported: judgment: leaves #759's requested experiment blocked.
+
+## Later decision: sources without a stated layout (2026-12-27, #1336)
+
+Matroska stores no channel layout for PCM, so mono and stereo PCM tracks were refused. For AC-3, a
+source without a stated layout now counts as mono with one channel and as stereo with two, as FFmpeg
+takes it by default. With more channels it is still refused, because there is more than one
+arrangement. The lossless targets still require a stated layout (ADR 0114).
