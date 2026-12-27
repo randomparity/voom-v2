@@ -528,19 +528,33 @@ impl AdmittedAudio {
         normalize_synthesis_snapshot(&record.companions, raw, snapshot)
     }
 
-    pub(super) fn target_path(&self, ordinal: usize) -> Result<&str, VoomError> {
+    pub(super) fn target_path(&self, ordinal: usize) -> Result<String, VoomError> {
         match self {
             Self::Extraction(record, _) => record
                 .outputs
                 .get(ordinal)
-                .map(|output| output.target_path.as_str())
+                .map(|output| output.target_path.clone())
                 .ok_or_else(|| VoomError::database("extraction ordinal absent".to_owned())),
-            Self::Synthesis(record, _) if ordinal == 0 => Ok(&record.operation.target_path),
+            Self::Synthesis(record, claim) if ordinal == 0 => {
+                generation_target(&record.operation.target_path, claim.expected_generation)
+            }
             Self::Synthesis(_, _) => Err(VoomError::database(
                 "synthesis has multiple files".to_owned(),
             )),
         }
     }
+}
+
+/// Where one generation of a synthesis publishes. An abandoned generation can leave its file at its
+/// target, so each later one has its own folder beside the stored target's (ADR 0043).
+fn generation_target(stored: &str, generation: u32) -> Result<String, VoomError> {
+    if generation == 0 {
+        return Ok(stored.to_owned());
+    }
+    let (directory, name) = stored
+        .rsplit_once('/')
+        .ok_or_else(|| VoomError::database("synthesis target has no directory".to_owned()))?;
+    Ok(format!("{directory}-g{generation}/{name}"))
 }
 
 pub(super) fn normalize_synthesis_snapshot(

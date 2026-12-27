@@ -1285,7 +1285,7 @@ async fn stage_output_in_tx(
         _ => "audio",
     };
     let target = if let Some(audio) = &admitted_audio {
-        audio::rooted_path_in_tx(cp, tx, output.storage_root_id, audio.target_path(index)?).await?
+        audio::rooted_path_in_tx(cp, tx, output.storage_root_id, &audio.target_path(index)?).await?
     } else {
         ProviderRelativeLocator::new(format!(".committed/{family}/t{}-{name}", context.ticket_id))?
     };

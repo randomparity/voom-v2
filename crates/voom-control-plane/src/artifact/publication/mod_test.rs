@@ -588,6 +588,16 @@ async fn report_tool_run(
     output: &str,
     exit_code: Option<i32>,
 ) {
+    report_lease_tool_run(fixture, LeaseId(1), purpose, output, exit_code).await;
+}
+
+async fn report_lease_tool_run(
+    fixture: &WaitFixture,
+    lease: LeaseId,
+    purpose: ToolRunPurpose,
+    output: &str,
+    exit_code: Option<i32>,
+) {
     use voom_worker_protocol::{
         MediaTool, NodeToolRun, ToolRunBatch, ToolRunEnd, ToolRunReport, ToolRunStart,
     };
@@ -616,7 +626,7 @@ async fn report_tool_run(
         .chain(end)
         .map(|report| NodeToolRun {
             worker_id: WorkerId(1),
-            lease_id: Some(LeaseId(1)),
+            lease_id: Some(lease),
             scan_path: None,
             report,
         })
@@ -958,29 +968,29 @@ async fn owner_backed_prepared_address_is_checked() {
 
 /// Re-point ticket 1 at a synthesize-audio workflow operation over the owner
 /// fixture's source, whose pinned snapshot carries one 6-channel source stream.
-async fn synthesis_ticket(owned: &OwnerCommit) {
+async fn synthesis_ticket(fixture: &WaitFixture) {
     let snapshot = json!({"container": "mkv", "streams": [
         {"id": "v-1", "index": 0, "kind": "video", "codec_name": "h264"},
         {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "eac3", "channels": 6,
             "language": "eng", "disposition": {"default": true, "forced": false, "commentary": false}}
     ]});
-    insert_synthesis_snapshot(owned, &snapshot).await;
+    insert_synthesis_snapshot(fixture, &snapshot).await;
     let companion = voom_plan::planner::audio::synthesis_companion_id("node-synthesis", "a-1");
-    set_synthesis_payload(owned, json!({"type": "synthesize_audio", "target_codec": "aac", "container": "mkv",
+    set_synthesis_payload(fixture, json!({"type": "synthesize_audio", "target_codec": "aac", "container": "mkv",
         "source_media_snapshot_id": 9_100_001, "filter": {"type": "channels", "op": "gte", "value": 6},
         "target_channels": 2, "operation_id": "node-synthesis",
         "companions": [{"companion_id": companion, "source_snapshot_stream_id": "a-1",
             "source_provider_stream_index": 1, "result_snapshot_stream_id": companion}]})).await;
 }
 
-async fn insert_synthesis_snapshot(owned: &OwnerCommit, snapshot: &Value) {
+async fn insert_synthesis_snapshot(fixture: &WaitFixture, snapshot: &Value) {
     sqlx::query("INSERT INTO media_snapshots (id, file_version_id, probed_at, payload) VALUES (9100001, 9000001, '1970-01-01T00:00:00Z', ?)")
-        .bind(snapshot.to_string()).execute(&owned.fixture.publisher).await.unwrap();
+        .bind(snapshot.to_string()).execute(&fixture.publisher).await.unwrap();
 }
 
-async fn set_synthesis_payload(owned: &OwnerCommit, audio_payload: Value) {
+async fn set_synthesis_payload(fixture: &WaitFixture, audio_payload: Value) {
     let pinned = voom_store::repo::media::identity::SqliteIdentityRepo::get_media_snapshot(
-        &owned.fixture.cp.identity(),
+        &fixture.cp.identity(),
         voom_core::MediaSnapshotId(9_100_001),
     )
     .await
@@ -1015,7 +1025,7 @@ async fn set_synthesis_payload(owned: &OwnerCommit, audio_payload: Value) {
     .to_ticket_payload()
     .unwrap();
     sqlx::query("UPDATE tickets SET kind = 'synthetic.workflow.operation.transcode_audio', payload = ? WHERE id = 1")
-        .bind(payload.to_string()).execute(&owned.fixture.publisher).await.unwrap();
+        .bind(payload.to_string()).execute(&fixture.publisher).await.unwrap();
 }
 
 /// Admit ticket 1's synthesis under `lease`, as remote acquisition does.
@@ -1040,7 +1050,7 @@ async fn admit_synthesis(cp: &ControlPlane, lease: LeaseId) -> Result<(), VoomEr
 #[tokio::test]
 async fn abandoned_synthesis_commit_readmits_a_fresh_generation() {
     let owned = owner_commit().await;
-    synthesis_ticket(&owned).await;
+    synthesis_ticket(&owned.fixture).await;
     let cp = &owned.fixture.cp;
     admit_synthesis(cp, LeaseId(1)).await.unwrap();
     // Stage the admitted generation on the owner-published commit the way a
@@ -1135,6 +1145,311 @@ async fn abandoned_synthesis_commit_readmits_a_fresh_generation() {
         repeated.to_string().contains("already dispatched"),
         "{repeated}"
     );
+}
+
+/// Complete the synthesis that `lease` holds with `bytes` as its staged output, and return the
+/// handle of the commit that waits for the owner.
+async fn complete_synthesis(
+    fixture: &WaitFixture,
+    lease: LeaseId,
+    bytes: &[u8],
+) -> (PendingMedia, voom_core::ArtifactHandleId) {
+    let pool = &fixture.publisher;
+    let root: String =
+        sqlx::query_scalar("SELECT provider_locator FROM library_roots WHERE id = 9000001")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let staging: String = sqlx::query_scalar(
+        "SELECT staging_path FROM audio_synthesis_dispatch_attempts WHERE dispatch_lease_id = ?",
+    )
+    .bind(i64::try_from(lease.0).unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    tokio::fs::create_dir_all(std::path::Path::new(&staging).parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&staging, bytes).await.unwrap();
+    let locator = staging
+        .strip_prefix(&format!("{root}/"))
+        .unwrap()
+        .to_owned();
+    report_lease_tool_run(fixture, lease, ToolRunPurpose::Encode, &locator, Some(0)).await;
+    let input = synthesis_completion_input(fixture, lease, &locator, bytes);
+    let ticket = fixture
+        .cp
+        .tickets()
+        .get(TicketId(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx =
+        voom_store::tx::begin_read_then_write(&StorePool::wrap(pool), "test: complete synthesis")
+            .await
+            .unwrap();
+    let pending = stage_in_tx(
+        &fixture.cp,
+        &mut tx,
+        &input,
+        &ticket,
+        OffsetDateTime::UNIX_EPOCH,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tx.commit().await.unwrap();
+    let handle: i64 =
+        sqlx::query_scalar("SELECT artifact_handle_id FROM artifact_commit_records WHERE id = ?")
+            .bind(i64::try_from(pending.commits[0].0).unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let handle = voom_core::ArtifactHandleId(u64::try_from(handle).unwrap());
+    (pending, handle)
+}
+
+fn synthesis_completion_input(
+    fixture: &WaitFixture,
+    lease: LeaseId,
+    locator: &str,
+    bytes: &[u8],
+) -> RemoteCompleteInput {
+    let companion = voom_plan::planner::audio::synthesis_companion_id("node-synthesis", "a-1");
+    let source = json!({"size_bytes": 1024, "content_hash": "blake3:workflow-fixture"});
+    let output = json!(voom_test_support::commit_node::observed_facts(bytes));
+    let disposition = json!({"default": false, "forced": false, "commentary": false});
+    let snapshot = json!({"container": {"format_name": "matroska"}, "streams": [
+        {"index": 0, "kind": "video", "codec_name": "h264"},
+        {"index": 1, "kind": "audio", "codec_name": "eac3", "channels": 6, "language": "eng",
+            "disposition": {"default": true, "forced": false, "commentary": false}},
+        {"index": 2, "kind": "audio", "codec_name": "aac", "channels": 2, "language": "eng",
+            "disposition": disposition}
+    ]});
+    RemoteCompleteInput {
+        node_id: fixture.owner.node_id,
+        token: fixture.owner.token.clone(),
+        incarnation_id: fixture.owner.incarnation_id,
+        worker_id: WorkerId(1),
+        lease_id: lease,
+        idempotency_key: format!("synthesis-completion-{lease}"),
+        request_hash: format!("synthesis-completion-hash-{lease}"),
+        result: json!({
+            "artifact_access": {"validated": true, "owner_node_id": fixture.owner.node_id,
+                "access_evidence": {"declaration": [{"target": {"kind": "storage_root",
+                    "storage_root_id": 9_000_001}, "rights": ["read"]}],
+                    "root_epochs": [{"storage_root_id": 9_000_001, "root_epoch": 1}]}},
+            "status": "transcoded", "provider": "test", "provider_version": "1",
+            "input_pre": source, "input_post": source, "output": output,
+            "output_container": "mkv", "selected_snapshot_stream_ids": [companion],
+            "output_audio_codecs": ["aac"],
+            "selected_output_streams": [{"snapshot_stream_id": companion,
+                "output_provider_stream_index": 2, "codec": "aac", "channels": 2,
+                "language": "eng", "title": null, "default": false, "disposition": disposition}],
+            "agent_observed": {"input_pre": source, "input_post": source, "outputs": [{
+                "provider_relative_locator": locator, "facts": output,
+                "probe": {"worker_id": 1, "result": {"status": "probed", "provider": "test",
+                    "provider_version": "1", "pre_probe": output, "post_probe": output,
+                    "snapshot": snapshot}},
+            }]},
+        }),
+    }
+}
+
+async fn commit_target(fixture: &WaitFixture, pending: &PendingMedia) -> std::path::PathBuf {
+    let target: String =
+        sqlx::query_scalar("SELECT target_path FROM artifact_commit_records WHERE id = ?")
+            .bind(i64::try_from(pending.commits[0].0).unwrap())
+            .fetch_one(&fixture.publisher)
+            .await
+            .unwrap();
+    target.into()
+}
+
+/// Authorize `intent` and journal that its owner is about to write.
+async fn start_commit(
+    fixture: &WaitFixture,
+    intent_id: voom_core::ids::ArtifactCommitIntentId,
+) -> crate::artifact::commit::intent::AuthorizeCommitOutcome {
+    let owner = &fixture.owner;
+    let outcome = fixture
+        .cp
+        .remote_authorize_commit_intent(
+            crate::artifact::commit::intent::RemoteCommitAuthorizeInput {
+                intent_id,
+                node_id: owner.node_id,
+                token: owner.token.clone(),
+                incarnation_id: owner.incarnation_id,
+                idempotency_key: format!("authorize-{intent_id}"),
+                request_hash: format!("authorize-hash-{intent_id}"),
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .cp
+        .remote_report_commit_applying(crate::artifact::commit::intent::RemoteCommitApplyingInput {
+            intent_id,
+            node_id: owner.node_id,
+            token: owner.token.clone(),
+            incarnation_id: owner.incarnation_id,
+            idempotency_key: format!("applying-{intent_id}"),
+            request_hash: format!("applying-hash-{intent_id}"),
+        })
+        .await
+        .unwrap();
+    outcome
+}
+
+/// Publish as the owner node does: add the target, or refuse other bytes that are there.
+async fn drive_commit(fixture: &WaitFixture, handle: voom_core::ArtifactHandleId) {
+    use crate::artifact::commit::intent::{
+        AppliedEvidence, CommitOutcomeEvidence, MismatchedEvidence, RemoteCommitCompleteInput,
+        RemoteCommitOutcomeInput,
+    };
+    use voom_test_support::commit_node::observed_facts;
+
+    let intent: i64 = sqlx::query_scalar(
+        "SELECT id FROM artifact_commit_intents WHERE artifact_handle_id = ? AND state = 'pending'",
+    )
+    .bind(i64::try_from(handle.0).unwrap())
+    .fetch_one(&fixture.publisher)
+    .await
+    .unwrap();
+    let intent_id = voom_core::ids::ArtifactCommitIntentId(u64::try_from(intent).unwrap());
+    let outcome = start_commit(fixture, intent_id).await;
+    let root: String =
+        sqlx::query_scalar("SELECT provider_locator FROM library_roots WHERE id = 9000001")
+            .fetch_one(&fixture.publisher)
+            .await
+            .unwrap();
+    let root = std::path::Path::new(&root);
+    let staged = tokio::fs::read(root.join(&outcome.staging_provider_relative_locator))
+        .await
+        .unwrap();
+    let target = root.join(&outcome.target_provider_relative_locator);
+    let existing = tokio::fs::read(&target).await.ok();
+    let applies = existing.as_ref().is_none_or(|bytes| *bytes == staged);
+    let evidence = if applies {
+        tokio::fs::create_dir_all(target.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&target, &staged).await.unwrap();
+        CommitOutcomeEvidence::Applied(AppliedEvidence {
+            observed: observed_facts(&staged),
+        })
+    } else {
+        CommitOutcomeEvidence::Mismatched(MismatchedEvidence {
+            reason: "target already exists with different bytes".to_owned(),
+            observed: existing.as_deref().map(observed_facts),
+        })
+    };
+    let owner = &fixture.owner;
+    fixture
+        .cp
+        .remote_report_commit_outcome(RemoteCommitOutcomeInput {
+            intent_id,
+            node_id: owner.node_id,
+            token: owner.token.clone(),
+            incarnation_id: owner.incarnation_id,
+            idempotency_key: format!("outcome-{intent_id}"),
+            request_hash: format!("outcome-hash-{intent_id}"),
+            evidence,
+        })
+        .await
+        .unwrap();
+    if applies {
+        fixture
+            .cp
+            .remote_complete_commit_intent(RemoteCommitCompleteInput {
+                intent_id,
+                node_id: owner.node_id,
+                token: owner.token.clone(),
+                incarnation_id: owner.incarnation_id,
+                idempotency_key: format!("complete-{intent_id}"),
+                request_hash: format!("complete-hash-{intent_id}"),
+                fence_hex: outcome.fence_hex,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// The step was abandoned after its file was written. The next generation encodes other bytes,
+/// so it must not meet that file, which VOOM no longer records and must not replace.
+#[tokio::test]
+async fn synthesis_rerun_publishes_beside_the_file_of_an_abandoned_generation() {
+    let fixture = owner_remux().await;
+    let (pool, cp) = (&fixture.publisher, &fixture.cp);
+    let library = tempfile::tempdir().unwrap();
+    let root = library.path().canonicalize().unwrap();
+    sqlx::query("UPDATE library_roots SET provider_locator = ? WHERE id = 9000001")
+        .bind(root.to_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    synthesis_ticket(&fixture).await;
+    admit_synthesis(cp, LeaseId(1)).await.unwrap();
+    let (pending, handle) = complete_synthesis(&fixture, LeaseId(1), b"first encode").await;
+    let stored: String = sqlx::query_scalar("SELECT target_path FROM audio_synthesis_operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let leftover = commit_target(&fixture, &pending).await;
+    assert_eq!(
+        leftover,
+        std::path::Path::new(&stored),
+        "a first generation publishes where the operation always did"
+    );
+
+    // The owner wrote the file, and the job lost its lease before it could report it.
+    let intent: i64 = sqlx::query_scalar("SELECT id FROM artifact_commit_intents")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let intent = voom_core::ids::ArtifactCommitIntentId(u64::try_from(intent).unwrap());
+    start_commit(&fixture, intent).await;
+    tokio::fs::create_dir_all(leftover.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&leftover, b"first encode").await.unwrap();
+    fixture.sql_release_lease_and_hold(2).await;
+    cp.abort_commit(handle, intent).await.unwrap();
+    sqlx::query(
+        "INSERT INTO artifact_access_plans (lease_id, ticket_id, worker_id, node_id, \
+         owner_node_id, access_evidence, status, created_at, updated_at) \
+         SELECT 2, ticket_id, worker_id, node_id, owner_node_id, access_evidence, status, \
+         created_at, updated_at FROM artifact_access_plans WHERE lease_id = 1",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    admit_synthesis(cp, LeaseId(2)).await.unwrap();
+    let (pending, handle) = complete_synthesis(&fixture, LeaseId(2), b"second encode").await;
+    let target = commit_target(&fixture, &pending).await;
+    // A completion sent again after a restart finds the same commit and target.
+    let (replayed, _) = complete_synthesis(&fixture, LeaseId(2), b"second encode").await;
+    assert_eq!(replayed.commits, pending.commits);
+    drive_commit(&fixture, handle).await;
+
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM artifact_commit_records WHERE id = ?")
+            .bind(i64::try_from(pending.commits[0].0).unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        state, "committed",
+        "leftover {leftover:?}, target {target:?}"
+    );
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), b"second encode");
+    assert_eq!(tokio::fs::read(&leftover).await.unwrap(), b"first encode");
+    let operation: String = sqlx::query_scalar("SELECT state FROM audio_synthesis_operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(operation, "committed");
 }
 
 impl WaitFixture {
@@ -1313,7 +1628,7 @@ async fn an_extraction_starts_over_once_the_lease_of_its_attempt_has_ended() {
 async fn a_synthesis_starts_over_once_the_lease_of_its_attempt_has_ended() {
     for rescanned in [false, true] {
         let owned = owner_commit().await;
-        synthesis_ticket(&owned).await;
+        synthesis_ticket(&owned.fixture).await;
         let cp = &owned.fixture.cp;
         admit_synthesis(cp, LeaseId(1)).await.unwrap();
         admit_synthesis(cp, LeaseId(1)).await.unwrap_err();
@@ -1375,7 +1690,7 @@ async fn an_added_track_with_changed_settings_is_new_work() {
             for earlier_version in [false, true] {
                 let case = format!("{state}, {after}, earlier version: {earlier_version}");
                 let owned = owner_commit().await;
-                synthesis_ticket(&owned).await;
+                synthesis_ticket(&owned.fixture).await;
                 let cp = &owned.fixture.cp;
                 admit_synthesis(cp, LeaseId(1)).await.unwrap();
                 if earlier_version {
@@ -1413,7 +1728,7 @@ async fn a_track_for_compatibility_is_other_work_than_the_same_added_track() {
         {"id": "a-1", "index": 1, "kind": "audio", "codec_name": "flac", "channels": 8,
             "channel_layout": "7.1", "language": "eng", "disposition": disposition}
     ]});
-    insert_synthesis_snapshot(&owned, &snapshot).await;
+    insert_synthesis_snapshot(&owned.fixture, &snapshot).await;
     let companion = voom_plan::planner::audio::synthesis_companion_id("node-synthesis", "a-1");
     let added = json!({"type": "synthesize_audio", "target_codec": "eac3", "container": "mkv",
         "source_media_snapshot_id": 9_100_001, "target_channels": 6,
@@ -1431,12 +1746,12 @@ async fn a_track_for_compatibility_is_other_work_than_the_same_added_track() {
         "retained_streams": [{"snapshot_stream_id": "v-1", "provider_stream_index": 0},
             {"snapshot_stream_id": "a-1", "provider_stream_index": 1}]});
 
-    set_synthesis_payload(&owned, added).await;
+    set_synthesis_payload(&owned.fixture, added).await;
     admit_synthesis(&owned.fixture.cp, LeaseId(1))
         .await
         .unwrap();
     owned.fixture.sql_release_lease_and_hold(2).await;
-    set_synthesis_payload(&owned, compatible).await;
+    set_synthesis_payload(&owned.fixture, compatible).await;
     admit_synthesis(&owned.fixture.cp, LeaseId(2))
         .await
         .unwrap();
@@ -1470,7 +1785,7 @@ async fn use_key_of_earlier_version(owned: &OwnerCommit) {
 #[tokio::test]
 async fn an_added_track_finds_its_operation_under_the_key_of_an_earlier_version() {
     let owned = owner_commit().await;
-    synthesis_ticket(&owned).await;
+    synthesis_ticket(&owned.fixture).await;
     let cp = &owned.fixture.cp;
     admit_synthesis(cp, LeaseId(1)).await.unwrap();
     use_key_of_earlier_version(&owned).await;
@@ -1564,7 +1879,7 @@ async fn an_audio_step_in_publication_is_refused_after_its_lease_has_ended() {
     }
 
     let owned = owner_commit().await;
-    synthesis_ticket(&owned).await;
+    synthesis_ticket(&owned.fixture).await;
     admit_synthesis(&owned.fixture.cp, LeaseId(1))
         .await
         .unwrap();
@@ -2005,7 +2320,7 @@ async fn a_crash_is_final_once_the_step_cannot_start_again() {
 
         for (state, expected) in [("planned", Ready), ("staged", Failed)] {
             let synthesis = owner_commit().await;
-            synthesis_ticket(&synthesis).await;
+            synthesis_ticket(&synthesis.fixture).await;
             synthesis
                 .sql("UPDATE artifact_verifications SET workflow_ticket_id = NULL, workflow_lease_id = NULL")
                 .await;
