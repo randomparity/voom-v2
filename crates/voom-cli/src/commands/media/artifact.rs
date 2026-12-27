@@ -376,17 +376,30 @@ async fn recover_commit(
         }
     };
     match result {
-        Ok(report) => emit_ok(
-            COMMAND_RECOVER_COMMIT,
-            ArtifactEnvelopeData {
-                artifact: CommitArtifactData::from(report),
-            },
-            Some(local),
-            Vec::new(),
-        )
-        .map(|()| 0),
+        Ok(report) => {
+            let warnings = abort_warning(&report).into_iter().collect();
+            emit_ok(
+                COMMAND_RECOVER_COMMIT,
+                ArtifactEnvelopeData {
+                    artifact: CommitArtifactData::from(report),
+                },
+                Some(local),
+                warnings,
+            )
+            .map(|()| 0)
+        }
         Err(err) => emit_voom_error(COMMAND_RECOVER_COMMIT, &err, local),
     }
+}
+
+fn abort_warning(report: &CommitArtifactReport) -> Option<String> {
+    report.target_may_exist.then(|| {
+        format!(
+            "a new file can be at `{}`; VOOM left it there and does not record it. If VOOM made \
+             it, delete it or move it away before you run the policy again",
+            report.target_path.display()
+        )
+    })
 }
 
 async fn abandon_extraction_group(

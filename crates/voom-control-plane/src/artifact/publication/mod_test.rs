@@ -837,6 +837,70 @@ async fn owner_backed_lost_lease_settles_through_prepared_association() {
     );
 }
 
+/// #1370: nothing can finish a started commit after the lease of its job has ended, and its staged
+/// copy kept every later run from using the source.
+#[tokio::test]
+async fn a_started_commit_can_be_given_up_only_after_the_lease_of_its_job_has_ended() {
+    let applying = r#"{"kind":"applying","reported_at":"1970-01-01T00:00:00Z"}"#;
+    let applied = r#"{"kind":"applied","observed":{"size_bytes":2048,"content_hash":"blake3:owner-output"},"reported_at":"1970-01-01T00:00:00Z"}"#;
+    let expire = "UPDATE leases SET expires_at = '1970-01-01T00:00:00Z' WHERE id = 1";
+    for (state, epoch, receipt, end_lease) in [
+        ("authorized", 2, applying, RELEASE_LEASE),
+        ("authorized", 3, applied, RELEASE_LEASE),
+        ("recovery_required", 3, applying, RELEASE_LEASE),
+        ("recovery_required", 4, applied, expire),
+    ] {
+        let owned = owner_commit().await;
+        owned
+            .sql(&format!(
+                "UPDATE artifact_commit_intents SET state = '{state}', intent_epoch = {epoch}, \
+                 receipt = '{receipt}', authorized_at = '1970-01-01T00:00:00Z', \
+                 commit_fence = randomblob(32), \
+                 terminal_at = iif('{state}' = 'recovery_required', '1970-01-01T00:00:00Z', NULL), \
+                 owner_incarnation_id = (SELECT incarnation_id FROM node_incarnations \
+                     WHERE node_id = owner_node_id)"
+            ))
+            .await;
+        let cp = &owned.fixture.cp;
+        let handle: i64 =
+            sqlx::query_scalar("SELECT artifact_handle_id FROM artifact_commit_intents")
+                .fetch_one(&owned.fixture.publisher)
+                .await
+                .unwrap();
+        let handle = voom_core::ArtifactHandleId(u64::try_from(handle).unwrap());
+
+        let error = cp.abort_commit(handle, owned.intent).await.unwrap_err();
+        assert!(
+            matches!(&error, VoomError::Conflict(message) if message.contains("can still be finished")),
+            "{error}"
+        );
+        assert_eq!(
+            owned.states().await,
+            (state.to_owned(), "pending".to_owned(), false)
+        );
+
+        owned.sql(end_lease).await;
+        let report = cp.abort_commit(handle, owned.intent).await.unwrap();
+
+        assert!(report.target_may_exist);
+        assert_eq!(
+            owned.states().await,
+            ("aborted".to_owned(), "failed".to_owned(), true),
+            "{state} {receipt}"
+        );
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM file_locations WHERE retired_at IS NULL \
+             AND file_version_id = (SELECT source_file_version_id FROM artifact_commit_intents)",
+        )
+        .fetch_one(&owned.fixture.publisher)
+        .await
+        .unwrap();
+        assert_eq!(live, 1, "only the source itself is left");
+        let again = cp.abort_commit(handle, owned.intent).await.unwrap_err();
+        assert!(matches!(&again, VoomError::Conflict(_)), "{again}");
+    }
+}
+
 #[tokio::test]
 async fn owner_backed_missing_source_precedes_scope_refusals() {
     for corruption in [
