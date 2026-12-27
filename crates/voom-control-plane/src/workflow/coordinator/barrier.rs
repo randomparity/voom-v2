@@ -246,11 +246,25 @@ impl ControlPlane {
         left_out: Option<VoomError>,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         let mut replacements = Vec::new();
-        for (asset, made) in finished {
-            let moved = self.replace_original_in_run(inputs.job_id, asset, &made);
-            replacements.extend(moved.await?);
+        let replaced = async {
+            for (asset, made) in finished {
+                let moved = self.replace_original_in_run(inputs.job_id, asset, &made);
+                replacements.extend(moved.await?);
+                if let Some(ended) = self.file_window_job_error(inputs.job_id).await? {
+                    return Err(ended);
+                }
+            }
+            Ok(())
         }
-        let mut result = self.drive_phase_loop(inputs, left_out).await;
+        .await;
+        let mut result = match replaced {
+            Ok(()) => self.drive_phase_loop(inputs, left_out).await,
+            Err(source) => {
+                let seeds = inputs.seed_file_phases;
+                self.finish_sliding_failure(inputs.job_id, None, vec![], seeds, vec![], source)
+                    .await
+            }
+        };
         let outcome = match &mut result {
             Ok(outcome) => Some(outcome),
             Err(error) => error.partial.as_mut(),
