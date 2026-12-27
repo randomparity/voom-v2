@@ -375,3 +375,46 @@ async fn a_file_goes_back_to_the_version_that_still_has_a_place() {
         assert_eq!(retired, expected, "{sql}");
     }
 }
+
+/// Issue #1372: with the files of the job first, one check took seconds in a large job.
+#[tokio::test]
+async fn the_check_of_a_result_begins_with_the_rows_that_made_it() {
+    let tmp = voom_test_support::TempDatabase::new().unwrap();
+    let pool = crate::test_support::fresh_initialized_pool_at(tmp.path())
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    // A database with few or with many files must not change the order.
+    let statistics = |phases: &str, progress: &str| {
+        format!(
+            "ANALYZE; DELETE FROM sqlite_stat1; \
+             INSERT INTO sqlite_stat1 VALUES \
+             ('workflow_file_phase_summaries', 'workflow_file_phase_summaries_key', '{phases}'), \
+             ('workflow_file_progress', 'sqlite_autoindex_workflow_file_progress_1', '{progress}'); \
+             ANALYZE sqlite_schema"
+        )
+    };
+    for prepare in [
+        "SELECT 1".to_owned(),
+        "ANALYZE".to_owned(),
+        statistics("1000000 1000000 100000 1", "48000 8000 1"),
+        statistics("1000000 2 2 1", "5 5 1"),
+        statistics("10 10 10 1", "1000000 1000000 1"),
+    ] {
+        sqlx::raw_sql(&prepare).execute(&mut *conn).await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {IS_RESULT_OF_JOB_SQL}"))
+                .bind(1_i64)
+                .persistent(false)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        let steps: Vec<_> = plan.into_iter().map(|(_, _, _, step)| step).collect();
+        let place = |start: &str| steps.iter().position(|step| step.starts_with(start));
+        let (made, progress) = (place("SCAN made"), place("SEARCH progress"));
+        assert!(
+            made.is_some() && made < progress && place("SCAN progress").is_none(),
+            "{prepare}: {steps:#?}"
+        );
+    }
+}
