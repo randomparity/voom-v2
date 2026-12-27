@@ -6,6 +6,7 @@
 //! Filesystem walking lives in [`crate::walk`]; everything here is pure so
 //! tests exercise classification without touching the filesystem.
 
+use std::cmp::Reverse;
 use std::path::Path;
 
 /// Media extensions scanned by default. An empty request allowlist means
@@ -109,10 +110,11 @@ fn has_trailer_suffix(path: &Path) -> bool {
         })
 }
 
-/// Index of the primary candidate whose stem best matches `sidecar`, using
-/// the control plane's longest-stem rule: an exact stem match wins over a
-/// prefix match; among matches of equal stem length the lexicographically
-/// smallest candidate locator wins, keeping grouping deterministic.
+/// Index of the primary candidate whose stem best matches `sidecar`. A match in
+/// the folder of the sidecar wins over one in another folder. Then the longest
+/// stem wins, so an exact match wins over a prefix match; among matches of equal
+/// stem length the lexicographically smallest candidate locator wins, keeping
+/// grouping deterministic.
 ///
 /// `candidates` are primary locators in discovery order; returned indexes
 /// align with the caller's candidate list.
@@ -122,15 +124,18 @@ fn has_trailer_suffix(path: &Path) -> bool {
 /// counted skip upstream.
 #[must_use]
 pub fn best_sidecar_candidate(candidates: &[String], sidecar: &str) -> Option<usize> {
+    let sidecar = Path::new(sidecar);
     candidates
         .iter()
         .enumerate()
         .filter_map(|(index, candidate)| {
-            sidecar_matches_media(Path::new(candidate), Path::new(sidecar))
-                .map(|stem_len| (index, stem_len, candidate))
+            let media = Path::new(candidate);
+            let stem_len = sidecar_matches_media(media, sidecar)?;
+            let same_folder = media.parent() == sidecar.parent();
+            Some((index, (same_folder, stem_len, Reverse(candidate))))
         })
-        .max_by(|left, right| left.1.cmp(&right.1).then_with(|| right.2.cmp(left.2)))
-        .map(|(index, _, _)| index)
+        .max_by_key(|&(_, rank)| rank)
+        .map(|(index, _)| index)
 }
 
 fn sidecar_matches_media(media: &Path, sidecar: &Path) -> Option<usize> {

@@ -63,6 +63,18 @@ stem-prefix matching model.
 - The classifier is a single choke point, so adding a subtitle extension or a
   distinct fanart role later is a localized change.
 
+## Later decision: a match in the own folder wins (2026-12-27, #1373)
+
+Matching compared the names of all main files of a library root and ignored their folders. Episodes of
+several seasons often have the same names, and then all their files went to one of them.
+
+- A main file in the folder of the sidecar wins over one in another folder, also if the name of the
+  other one is longer.
+- Without a match in the own folder the rule above stays, so files in a folder such as `subs` are still
+  found. If several main files match equally well, the first one in the order of their paths wins, which
+  can be the wrong one.
+
+
 ## Considered & rejected
 
 - **Directory-scoped folder artwork** (`poster.jpg`/`fanart.jpg` attached to the
