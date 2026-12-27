@@ -89,6 +89,7 @@ fn session(status: ScanSessionStatus) -> ScanSession {
     };
     let running = status != ScanSessionStatus::Requested;
     ScanSession {
+        scope: voom_core::ScanScope::Full,
         id: ScanSessionId(9),
         storage_root_id: StorageRootId(7),
         root_epoch: 3,

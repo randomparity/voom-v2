@@ -87,6 +87,22 @@ pub fn scan_root(
     extension_allowlist: &[String],
     progress: &AtomicU64,
 ) -> Result<WalkOutcome, RootUnavailable> {
+    walk_root(
+        root,
+        extension_allowlist,
+        progress,
+        &voom_core::ScanScope::Full,
+        None,
+    )
+}
+
+pub(crate) fn walk_root(
+    root: &Path,
+    extension_allowlist: &[String],
+    progress: &AtomicU64,
+    scope: &voom_core::ScanScope,
+    inventory: Option<tokio::sync::mpsc::Sender<WalkFile>>,
+) -> Result<WalkOutcome, RootUnavailable> {
     // Reject a symlinked root before canonicalization: canonicalize would
     // silently resolve the link and re-point the entire scan.
     let root_metadata = fs::symlink_metadata(root).map_err(|err| {
@@ -111,6 +127,8 @@ pub fn scan_root(
         ))
     })?;
     let mut walker = Walker {
+        inventory,
+        coverage_errors: 0,
         canonical_root,
         extension_allowlist,
         progress,
@@ -137,6 +155,23 @@ pub fn scan_root(
             root.display()
         )));
     }
+    if walker.coverage_errors != 0 && *scope != voom_core::ScanScope::Full {
+        return Err(root_unavailable(format!(
+            "incomplete traversal ({} coverage errors)",
+            walker.coverage_errors
+        )));
+    }
+    if let voom_core::ScanScope::Verify(locator) = scope {
+        walker
+            .outcome
+            .candidates
+            .retain(|c| c.primary.locator == *locator);
+        if walker.outcome.candidates.is_empty() {
+            return Err(root_unavailable(
+                "verification target is no longer present".to_owned(),
+            ));
+        }
+    }
     Ok(walker.outcome)
 }
 
@@ -145,6 +180,8 @@ fn root_unavailable(message: String) -> RootUnavailable {
 }
 
 struct Walker<'a> {
+    inventory: Option<tokio::sync::mpsc::Sender<WalkFile>>,
+    coverage_errors: u64,
     canonical_root: PathBuf,
     extension_allowlist: &'a [String],
     progress: &'a AtomicU64,
@@ -163,9 +200,14 @@ impl Walker<'_> {
         self.outcome.skipped_count += 1;
     }
 
+    fn incomplete(&mut self) {
+        self.coverage_errors += 1;
+        self.skip();
+    }
+
     /// Counts a path as skipped, and remembers it unless it does not exist any more.
     fn skip_unread(&mut self, relative: &Path, error: &io::Error) {
-        self.skip();
+        self.incomplete();
         if error.kind() != io::ErrorKind::NotFound
             && let Some(Ok(locator)) = relative.to_str().map(build_relative_locator)
         {
@@ -176,7 +218,7 @@ impl Walker<'_> {
     /// Walks what can be read. The error says that `dir` was not read, or not to its end.
     fn walk_directory(&mut self, dir: &Path, relative_dir: &Path, depth: usize) -> io::Result<()> {
         if depth >= MAX_WALK_DEPTH {
-            self.skip();
+            self.incomplete();
             return Ok(());
         }
         self.walk_entries(fs::read_dir(dir)?, relative_dir, depth)
@@ -201,6 +243,13 @@ impl Walker<'_> {
         let named_before = self.outcome.unread.len();
         let mut unread_here = 0;
         for entry in &entries {
+            if self
+                .inventory
+                .as_ref()
+                .is_some_and(tokio::sync::mpsc::Sender::is_closed)
+            {
+                return Err(io::Error::other("inventory receiver closed"));
+            }
             if let Err(error) = self.walk_entry(entry, relative_dir, depth) {
                 self.skip_unread(&relative_dir.join(entry.file_name()), &error);
                 unread_here += usize::from(error.kind() != io::ErrorKind::NotFound);
@@ -224,7 +273,7 @@ impl Walker<'_> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             // Locators are Strings: a non-UTF-8 filename cannot be named.
-            self.skip();
+            self.incomplete();
             return Ok(());
         };
         let child_relative = relative_dir.join(name);
@@ -251,16 +300,16 @@ impl Walker<'_> {
         // cannot redirect the scan outside the tree being scanned.
         let canonical_child = fs::canonicalize(entry.path())?;
         if joined_escapes_root(&self.canonical_root, &canonical_child) {
-            self.skip();
+            self.incomplete();
             return Ok(());
         }
         let metadata = entry.metadata()?;
         let Some(relative) = child_relative.to_str() else {
-            self.skip();
+            self.incomplete();
             return Ok(());
         };
         let Ok(locator) = build_relative_locator(relative) else {
-            self.skip();
+            self.incomplete();
             return Ok(());
         };
         let modified_at = modified_at(&metadata)
@@ -269,6 +318,10 @@ impl Walker<'_> {
             .ok_or_else(|| io::Error::other("the file has no inode number"))?;
         let size_bytes = metadata.len();
         if let Some(kind) = classify_sidecar(Path::new(relative)) {
+            // Associations need the complete primary set. Resolve them during verification.
+            if self.inventory.is_some() {
+                return Ok(());
+            }
             self.pending_sidecars.push((
                 relative.to_owned(),
                 WalkFile {
@@ -280,15 +333,21 @@ impl Walker<'_> {
                 },
             ));
         } else if matches_media_extension(Path::new(relative), self.extension_allowlist) {
+            let primary = WalkFile {
+                locator,
+                provider_object_identity,
+                size_bytes,
+                modified_at,
+                kind: None,
+            };
+            if let Some(sender) = &self.inventory {
+                return sender
+                    .blocking_send(primary)
+                    .map_err(|_| io::Error::other("inventory receiver closed"));
+            }
             self.primary_locators.push(relative.to_owned());
             self.outcome.candidates.push(WalkCandidate {
-                primary: WalkFile {
-                    locator,
-                    provider_object_identity,
-                    size_bytes,
-                    modified_at,
-                    kind: None,
-                },
+                primary,
                 sidecars: Vec::new(),
             });
         } else {

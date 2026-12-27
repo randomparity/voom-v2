@@ -97,3 +97,11 @@ the previous native executable paths and rejects PCM without its capability.
   fork/pipe experiment with a live subreaper delayed launcher initialization until
   after worker exit; getppid/pidfd bound the live adopter. Pass expected caller
   identity from the spawner and reject mismatches before creating a container.
+
+## Later decision: the last copied packet (2026-12-27, #1333)
+
+Stock FFmpeg 9 gives the last packet of a copied E-AC-3 track the length of a whole frame, also when
+the source states a shorter one. The packet data and all start times stay the same. Refusing such a
+file threw away its finished video encode. The operator decided that the length of the last packet of
+a copied track may differ. It must still be stated when the source states it. The data, the order and
+the start times of all packets, and the length of every other packet, must match as before.

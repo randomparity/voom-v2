@@ -84,13 +84,14 @@ are distinguished from user metadata.
 The current project muxer advertises optional `preserve_audio_duration` separately
 from the PCM layout capability. The worker enables it for audio transforms and
 verifies copied audio packet payloads and rational PTS/DTS/duration before
-publication. Source representation and installed muxer/probe behavior therefore
+publication. The duration of the last packet of a track may differ, but not disappear
+([#1333](https://github.com/randomparity/voom-v2/issues/1333)). Source representation and installed muxer/probe behavior therefore
 constrain successful conversion as well as encoder availability. A preservation
 mismatch rejects the result before publication; existing owned staging data may
 remain. Native startup is supported, but success on arbitrary copied audio is
 not promised: stock FFmpeg 9 can omit WavPack packet durations or round AAC timing.
-It also drops the short BlockDuration of a final partial E-AC-3 frame, which the
-FFmpeg 9.1 encoder flushes with discard padding; native fixtures use whole frames.
+It also drops the short BlockDuration of a final partial E-AC-3 frame and states the
+length of a whole frame. The copied data is the same, and the result is accepted.
 
 The acceptance fixture pins FLAC block size and asserts that the installed
 project probe observes one short copied packet with duration 15 in time base

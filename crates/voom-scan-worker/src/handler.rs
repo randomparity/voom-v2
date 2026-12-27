@@ -22,7 +22,9 @@ use voom_worker_protocol::{
     encode_candidate_progress,
 };
 
-use crate::walk::{RootUnavailable, WalkOutcome, scan_root};
+#[cfg(test)]
+use crate::walk::scan_root;
+use crate::walk::{RootUnavailable, WalkFile, WalkOutcome, walk_root};
 
 /// Terminal failure of one `scan_library` dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -99,12 +101,15 @@ fn handle_operation(req: OperationRequest) -> OperationFuture {
         };
 
         let progress = Arc::new(AtomicU64::new(0));
+        let (sender, receiver) = tokio::sync::mpsc::channel(MAX_PROGRESS_CANDIDATES);
+        let inventory = (payload.scope == voom_core::ScanScope::Inventory).then_some(sender);
         Ok(stream_operation(
             lease_id,
             accepted_at,
             req.progress_idle_deadline_ms,
             Arc::clone(&progress),
-            async move { run_scan(&payload, progress).await },
+            receiver,
+            async move { run_scan(&payload, progress, inventory).await },
         ))
     })
 }
@@ -116,6 +121,7 @@ fn stream_operation<F>(
     accepted_at: OffsetDateTime,
     progress_idle_deadline_ms: u32,
     progress: Arc<AtomicU64>,
+    mut receiver: tokio::sync::mpsc::Receiver<WalkFile>,
     walk: F,
 ) -> OperationDispatch
 where
@@ -132,10 +138,30 @@ where
         let mut walk = Box::pin(walk);
         let mut seq = 0;
         let mut reported = 0;
+        let mut streamed = 0_u64;
+        let mut result = None;
         let walked = loop {
+            if receiver.is_empty()
+                && let Some(done) = result.take()
+            {
+                break done;
+            }
             tokio::select! {
                 biased;
-                walked = &mut walk => break walked,
+                Some(file) = receiver.recv() => {
+                    let candidate = ScanCandidate { primary: wire_file(&file), sidecars: Vec::new() };
+                    let payload = match encoded_batch(&[candidate]) {
+                        Ok(payload) => payload,
+                        Err(error) => break Err(error),
+                    };
+                    if writer.write_frame(&progress_frame(lease_id,seq,payload)).is_err() {
+                        return;
+                    }
+                    seq += 1;
+                    streamed += 1;
+                }
+                // The final recv can race completion. Drain all queued primaries first.
+                walked = &mut walk, if result.is_none() => result = Some(walked),
                 _ = ticker.tick() => {
                     let reached = progress.load(Ordering::Relaxed);
                     if reached == reported {
@@ -151,7 +177,11 @@ where
             }
         };
         let frames = walked
-            .and_then(|outcome| build_frames(lease_id, seq, &outcome))
+            .and_then(|outcome| {
+                if streamed == 0 { return build_frames(lease_id, seq, &outcome); }
+                Ok(vec![ProgressFrame::Result {lease_id,seq,emitted_at:OffsetDateTime::now_utc(),
+                  payload:serde_json::json!({"discovered_count": streamed,"skipped_count": outcome.skipped_count})}])
+            })
             .unwrap_or_else(|error| vec![error_frame(lease_id, seq, &error)]);
         for frame in &frames {
             if writer.write_frame(frame).is_err() {
@@ -166,15 +196,18 @@ where
 async fn run_scan(
     request: &ScanLibraryRequest,
     progress: Arc<AtomicU64>,
+    inventory: Option<tokio::sync::mpsc::Sender<WalkFile>>,
 ) -> Result<WalkOutcome, ScanWorkerError> {
     let root = PathBuf::from(&request.provider_locator);
     let extension_allowlist = request.extension_allowlist.clone();
-    let walked =
-        tokio::task::spawn_blocking(move || scan_root(&root, &extension_allowlist, &progress))
-            .await
-            .map_err(|err| ScanWorkerError::RootUnavailable {
-                message: format!("scan worker task failed: {err}"),
-            })?;
+    let scope = request.scope.clone();
+    let walked = tokio::task::spawn_blocking(move || {
+        walk_root(&root, &extension_allowlist, &progress, &scope, inventory)
+    })
+    .await
+    .map_err(|err| ScanWorkerError::RootUnavailable {
+        message: format!("scan worker task failed: {err}"),
+    })?;
     walked.map_err(
         |failure: RootUnavailable| ScanWorkerError::RootUnavailable {
             message: failure.to_string(),

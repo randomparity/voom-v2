@@ -225,6 +225,10 @@ async fn seeded_pump_root(
 }
 
 async fn pump_fixture() -> PumpFixture {
+    scoped_pump_fixture(false).await
+}
+
+async fn scoped_pump_fixture(inventory: bool) -> PumpFixture {
     let database = TempDatabase::new().unwrap();
     let url = sqlite_url_for(database.path());
     voom_store::init(&url).await.unwrap();
@@ -234,7 +238,11 @@ async fn pump_fixture() -> PumpFixture {
     let root_directory = tempfile::tempdir().unwrap();
     let root = seeded_pump_root(&cp, node_id, root_directory.path()).await;
 
-    let outcome = cp.request_scan_run(root, 600).await.unwrap();
+    let outcome = if inventory {
+        cp.request_inventory(root, 600).await.unwrap()
+    } else {
+        cp.request_scan_run(root, 600).await.unwrap()
+    };
     let voom_control_plane::scan::ScanRunOutcome::Requested(requested) = outcome else {
         unreachable!("an available fixture root requests cleanly");
     };
@@ -1178,6 +1186,35 @@ async fn candidate_dispatch_keys_encode_unicode_and_separate_locator_components(
 }
 
 #[tokio::test]
+async fn inventory_runs_without_hash_or_probe_endpoints() {
+    let fixture = scoped_pump_fixture(true).await;
+    let context = fixture.context();
+    let scan = ScriptedScanWorker::new(vec![
+        ScanFrame::Candidates(vec![candidate("a.mkv"), candidate("b.mkv")]),
+        ScanFrame::Result(2, 0),
+    ]);
+    let outcome = pump_scan_session(
+        &fixture.dispatch,
+        scan,
+        &credentials(),
+        &ChildEndpointRegistry::default(),
+        &fixture.client,
+        &context,
+    )
+    .await;
+    let LeaseOutcome::Complete(summary) = outcome else {
+        unreachable!("inventory must not require content workers")
+    };
+    assert_eq!(summary["observed_count"], 2);
+    assert_eq!(
+        session_counters(&fixture).await,
+        (2, 2),
+        "first sighting must flush immediately"
+    );
+    assert!(only_evidence(&fixture).await.is_none());
+}
+
+#[tokio::test]
 async fn ordered_batches_reach_the_control_plane_and_complete() {
     let fixture = pump_fixture().await;
     let context = fixture.context();
@@ -1226,6 +1263,21 @@ async fn empty_enumeration_completes_with_null_last_sequence() {
     assert_eq!(summary["observed_count"], 0);
     assert_eq!(session_counters(&fixture).await, (0, 0));
     assert_eq!(session_status(&fixture).await, "succeeded");
+}
+
+#[tokio::test]
+async fn partial_worker_results_cannot_complete_an_inventory() {
+    let fixture = scoped_pump_fixture(true).await;
+    let context = fixture.context();
+    let outcome = fixture
+        .scan(&context, vec![ScanFrame::Unread("locked")])
+        .await
+        .0;
+    let LeaseOutcome::Failure(class, reason, _) = outcome else {
+        unreachable!("partial coverage must not authorize inventory reconciliation")
+    };
+    assert_eq!(class, FailureClass::MalformedWorkerResult);
+    assert!(reason.contains("unread paths"), "{reason}");
 }
 
 #[tokio::test]
