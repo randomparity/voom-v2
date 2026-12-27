@@ -161,6 +161,7 @@ No node-agent production or dependency-manifest change is needed.
 
 The native FLAC/ALAC preservation helper retains its preexisting packet-payload
 assertions. Exact copied packet timestamps/durations are required for PCM operations.
+Only the duration of the last packet of a track may differ (ADR 0119, #1333).
 Stock native FFmpeg9.0.2 short-packet duration loss remains an adjacent investigation,
 not a generated-DURATION-tag exception or work absorbed by this change.
 

@@ -324,7 +324,8 @@ audio transforms, retaining incoming positive packet durations without changing
 copied PCM header selection. PCM retains its existing layout capability requirement.
 
 Native startup and encoder availability remain supported. Audio operations compare
-copied packet payloads and observed timing before returning a publishable result;
+copied packet payloads and observed timing before returning a publishable result.
+Only the duration of the last packet of a track may differ;
 a native build that changes those observations fails with an actionable preservation
 error. Such failure can leave existing owned staging data, but cannot publish it.
 Operations with copied audio perform additional streaming packet reads; operations
@@ -350,7 +351,7 @@ synthesis timing regression alongside strict PCM checks.
 `just copied-audio-check ENGINE IMAGE [DESKTOP]` exercises the authenticated CLI,
 inspects twelve committed outputs,
 and proves rejection before publication using a native encoder with the installed
-project probe, including an explicit observed 15-to-14 ms control. It also requires the
+project probe, including an explicit observed 21-to-20 ms control in the middle of a track. It also requires the
 native FFmpeg and MKVToolNix fixture tools already used by media CI.
 On macOS, pass the existing Docker context or Podman machine as `DESKTOP`, for
 example `just copied-audio-check docker IMAGE desktop-linux`. The proof passes

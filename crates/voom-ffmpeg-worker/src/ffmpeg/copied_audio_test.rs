@@ -53,12 +53,13 @@ async fn packet_digest_proves_order_count_timing_and_missing_duration() {
     let original = packets(input.as_bytes(), vec![stream(2)], BTreeSet::from([2]))
         .await
         .unwrap();
-    assert_eq!(original[0].0, 2);
+    assert_eq!(original[0].packets, 2);
     for changed in [
         record(2, Some(14)) + &record(2, Some(20)),
         record(2, Some(20)) + &record(2, Some(15)),
         record(2, Some(15)),
         record(2, None) + &record(2, Some(20)),
+        record(2, Some(15)) + &record(2, None),
         input.replace("SHA256:00", "SHA256:01"),
     ] {
         let actual = packets(changed.as_bytes(), vec![stream(2)], BTreeSet::from([2]))
@@ -69,6 +70,14 @@ async fn packet_digest_proves_order_count_timing_and_missing_duration() {
             "changed packet observation must not prove preservation"
         );
     }
+    let longer_end = record(2, Some(15)) + &record(2, Some(32));
+    assert_eq!(
+        original,
+        packets(longer_end.as_bytes(), vec![stream(2)], BTreeSet::from([2]))
+            .await
+            .unwrap(),
+        "only the length of the last packet differs"
+    );
     let absent = record(2, None);
     assert_eq!(
         packets(absent.as_bytes(), vec![stream(2)], BTreeSet::from([2]))
@@ -194,7 +203,7 @@ async fn packet_probe_streams_more_than_pipe_capacity_without_retaining_packets(
     );
     let mut config = probe_config(directory.path(), &body);
     config.process_timeout = Duration::from_secs(10);
-    assert_eq!(observe(&config).await.unwrap()[0].0, 4000);
+    assert_eq!(observe(&config).await.unwrap()[0].packets, 4000);
 }
 
 #[cfg(unix)]
