@@ -43,7 +43,7 @@ def tuples(value, index):
             for packet in value["packets"] if packet["stream_index"] == index]
 
 
-def generate(root, codec, synthesis, video, short):
+def generate(root, codec, synthesis, video, copied):
     name = f"{codec}-{int(synthesis)}"
     scratch = root / "scratch" / name
     scratch.mkdir()
@@ -59,7 +59,7 @@ def generate(root, codec, synthesis, video, short):
          "--language", "0:eng", "--track-name", "0:Main", "--default-track-flag", "0:yes",
          "--forced-display-flag", "0:yes", "--commentary-flag", "0:yes", selected,
          "--language", "0:jpn", "--track-name", "0:Untouched short FLAC",
-         "--default-track-flag", "0:no", short])
+         "--default-track-flag", "0:no", copied])
     return media
 
 
@@ -136,9 +136,10 @@ def negative(stack, source, stage, output, root, ffmpeg, ffprobe):
     run([ffmpeg, "-v", "error", "-copyts", "-i", source, "-map", "0", "-c", "copy",
          "-c:a:0", "alac", "-avoid_negative_ts", "disabled", control], stage)
     after = probe(ffprobe, control, stage)
-    source_packet, copied_packet = tuples(before, 2)[0], tuples(after, 2)[0]
-    assert source_packet[:-1] == copied_packet[:-1]
-    assert source_packet[-1] == 15 and copied_packet[-1] == 14, (source_packet, copied_packet)
+    source_packets, copied_packets = tuples(before, 2), tuples(after, 2)
+    assert [packet[:-1] for packet in source_packets] == [packet[:-1] for packet in copied_packets]
+    # The length of the last packet may differ, so the second one has to.
+    assert source_packets[1][-1] == 21 and copied_packets[1][-1] == 20, (source_packets, copied_packets)
     select = selection(stack, source, "alac", False, root)
     try:
         stack.voom("compliance", "execute", *select, "--output-dir", output)
@@ -162,7 +163,7 @@ def negative(stack, source, stage, output, root, ffmpeg, ffprobe):
     assert not list(output.rglob("*.mkv")), "unsafe copied packet was published"
     assert original == hashlib.sha256(source.read_bytes()).hexdigest(), "native source changed"
     print(json.dumps({"native_encoder_project_probe": "rejected-before-publication",
-                      "observed_duration": [15, 14]}), flush=True)
+                      "observed_duration": [21, 20]}), flush=True)
 
 
 def regression(args, root):
@@ -179,12 +180,15 @@ def regression(args, root):
     video, short = scratch / "video.mkv", scratch / "short.flac"
     run([native["ffmpeg"], "-v", "error", "-f", "lavfi", "-i", "color=size=16x16:rate=10",
          "-frames:v", "1", "-c:v", "ffv1", video])
-    run([native["ffmpeg"], "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
-         "-af", "atrim=end_sample=700", "-c:a", "flac", "-frame_size", "4608", short])
+    uneven = scratch / "uneven.flac"
+    for copied, samples, frame in ((short, 700, 4608), (uneven, 2300, 1000)):
+        run([native["ffmpeg"], "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+             "-af", f"atrim=end_sample={samples}", "-c:a", "flac", "-frame_size", frame, copied])
     sources = {(codec, synthesis): generate(root, codec, synthesis, video, short)
                for codec in CODECS for synthesis in (False, True)}
     source = rejected / "input/source.mkv"
-    shutil.copyfile(sources[("alac", False)], source)
+    (rejected / "scratch").mkdir()
+    shutil.move(generate(rejected, "alac", False, video, uneven), source)
     config = root / "container.json"
     configuration = {"engine": args.engine, "image": args.image,
                      "read_only_roots": [str(root / "input"), str(rejected / "input")],
