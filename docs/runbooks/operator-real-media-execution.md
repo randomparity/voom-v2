@@ -1328,6 +1328,9 @@ or produce library-wide before/after reports.
 - Video and audio conversions to MKV keep JPEG, PNG, GIF and TIFF covers as attachments, after the
   other attachments. An MP4 file with a cover in another format, such as BMP, is refused. In MKV,
   images of other formats are ordinary attachments and are kept.
+- Matroska cannot hold the text subtitles of an MP4 file (`mov_text`). A video or audio conversion
+  to MKV turns them into SRT. Text, timing, language, title, flags, italic, bold, underline,
+  colour and size are kept. Positions are lost.
 - Extracted audio of same-stem, different-extension siblings in one directory can
   still collide at output promotion. Scope the run to one sibling or choose an
   output directory that does not already contain the rendered artifact name.

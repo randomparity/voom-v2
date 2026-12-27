@@ -17,6 +17,7 @@ pub struct CoverArt {
     pub filename: Option<String>,
     pub mime_type: Option<String>,
     pub title: Option<String>,
+    pub language: Option<String>,
 }
 
 fn invalid(message: impl std::fmt::Display) -> FfmpegError {
@@ -53,6 +54,7 @@ pub(super) fn from_probe(probe: &Value) -> Result<Vec<CoverArt>, FfmpegError> {
             filename: stream_tag(stream, "filename"),
             mime_type: stream_tag(stream, "mimetype"),
             title: stream_tag(stream, "title"),
+            language: stream_tag(stream, "language"),
         });
     }
     Ok(covers)
@@ -235,10 +237,12 @@ impl PreparedCovers {
                     .arg(format!("filename={filename}"))
                     .arg(format!("-metadata:s:t:{attachment}"))
                     .arg(format!("mimetype={mime}"));
-                if let Some(title) = &cover.title {
-                    command
-                        .arg(format!("-metadata:s:t:{attachment}"))
-                        .arg(format!("title={title}"));
+                for (tag, value) in [("title", &cover.title), ("language", &cover.language)] {
+                    if let Some(value) = value {
+                        command
+                            .arg(format!("-metadata:s:t:{attachment}"))
+                            .arg(format!("{tag}={value}"));
+                    }
                 }
             }
         }

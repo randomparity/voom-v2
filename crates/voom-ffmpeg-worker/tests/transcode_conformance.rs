@@ -2998,7 +2998,9 @@ async fn cover_art_fixture_from(
             .arg(format!("-metadata:s:t:{attachment}"))
             .arg(format!("mimetype={mime}"))
             .arg(format!("-metadata:s:t:{attachment}"))
-            .arg(format!("title=Cover {ordinal}"));
+            .arg(format!("title=Cover {ordinal}"))
+            .arg(format!("-metadata:s:t:{attachment}"))
+            .arg("language=ger");
     }
     flac_command(command.arg(&source)).await;
     if container == "mkv" {
@@ -3109,7 +3111,6 @@ async fn cover_art_transcode_preserves_generated_images() {
     .await;
 }
 
-/// Issue #1335: an audio step wrote covers as ordinary video tracks, or failed beside a font.
 async fn cover_audio_request(
     case: &str,
     input: &Path,
@@ -3139,6 +3140,7 @@ async fn cover_audio_request(
     request
 }
 
+/// Issue #1335: an audio step wrote covers as ordinary video tracks, or failed beside a font.
 #[tokio::test]
 async fn audio_steps_keep_covers_and_fonts() {
     let preflight = preflight_from_process_env().unwrap();
@@ -3165,12 +3167,14 @@ async fn audio_steps_keep_covers_and_fonts() {
                     .iter()
                     .filter(|stream| !stream["tags"]["filename"].is_null())
                     .map(|stream| {
-                        ["filename", "mimetype", "title"].map(|tag| stream["tags"][tag].clone())
+                        ["filename", "mimetype", "title", "LANGUAGE"]
+                            .map(|tag| stream["tags"][tag].clone())
                     })
                     .collect()
             };
             assert_eq!(attached(streams), attached(source), "{case}");
             assert_eq!(attached(source).len(), codecs.len() + usize::from(generic));
+            assert_eq!(attached(source)[usize::from(generic)][3], "ger");
         }
         assert!(
             !std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
@@ -3562,6 +3566,133 @@ async fn webvtt_subtitles_become_srt_with_their_cues_and_flags() {
             .starts_with("voom-")),
         "temporary subtitle files must be removed"
     );
+}
+
+/// An MP4 file with a video, an audio track and two text subtitle tracks.
+async fn mp4_text_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: &Path) -> PathBuf {
+    let cues = dir.join("cues.srt");
+    std::fs::write(
+        &cues,
+        "1\n00:00:00,200 --> 00:00:00,700\nCaf\u{e9} & <i>tea</i>\n",
+    )
+    .unwrap();
+    let input = dir.join("source.mp4");
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=10:duration=1",
+            ])
+            // Whole 32 ms frames that start at zero: stock FFmpeg copies them exactly.
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=cl=stereo:r=48000,atrim=end_sample=48896",
+            ])
+            .arg("-i")
+            .arg(&cues)
+            .args(["-map", "0", "-map", "1", "-map", "2", "-map", "2"])
+            .args(["-c:v", "libx264", "-bf", "0"])
+            .args(["-c:a", "eac3", "-c:s", "mov_text"])
+            .args(["-use_editlist", "0"])
+            .args(["-metadata:s:s:0", "language=ger"])
+            .args(["-metadata:s:s:1", "language=eng"])
+            .args(["-metadata:s:s:1", "title=Signs & songs"])
+            .args(["-disposition:s:0", "0"])
+            .args(["-disposition:s:1", "default+forced"])
+            .arg(&input),
+    )
+    .await;
+    input
+}
+
+/// Checks both subtitle tracks and returns their text with its times.
+async fn text_subtitles(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    path: &Path,
+    codec: &str,
+) -> Vec<String> {
+    let probe = flac_physical_probe(&preflight.ffprobe_path, path).await;
+    let subtitles: Vec<_> = probe["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stream| stream["codec_type"] == "subtitle")
+        .collect();
+    assert_eq!(subtitles.len(), 2);
+    let mut texts = Vec::new();
+    for (ordinal, (language, marked)) in [("ger", 0), ("eng", 1)].into_iter().enumerate() {
+        assert_eq!(subtitles[ordinal]["codec_name"], codec);
+        assert_eq!(subtitles[ordinal]["tags"]["language"], language);
+        let title = if codec == "mov_text" { "name" } else { "title" };
+        let expected = (marked == 1).then_some("Signs & songs");
+        assert_eq!(subtitles[ordinal]["tags"][title].as_str(), expected);
+        assert_eq!(subtitles[ordinal]["disposition"]["forced"], marked);
+        assert_eq!(subtitles[ordinal]["disposition"]["default"], marked);
+        let text = flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-copyts", "-i"])
+                .arg(path)
+                .args(["-map", &format!("0:s:{ordinal}"), "-f", "srt", "-"]),
+        )
+        .await
+        .stdout;
+        texts.push(String::from_utf8(text).unwrap().replace('\r', ""));
+    }
+    texts
+}
+
+/// Issue #1334: Matroska cannot hold `mov_text`.
+#[tokio::test]
+async fn mp4_text_subtitles_become_srt_in_matroska() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let input = mp4_text_fixture(&preflight, dir.path()).await;
+    let texts = text_subtitles(&preflight, &input, "mov_text").await;
+    assert!(
+        texts[0].contains("\nCaf\u{e9} & <i>tea</i>\n"),
+        "{}",
+        texts[0]
+    );
+    for (container, codec) in [("mkv", "subrip"), ("mp4", "mov_text")] {
+        let output = dir.path().join(format!("video.{container}"));
+        let profile = TranscodeVideoProfile::default_hevc();
+        let request = with_real_expected(
+            basic_request(&input, &output, dir.path(), container, "hevc", profile),
+            &input,
+        )
+        .await;
+        handle_transcode_video(&request, &config).await.unwrap();
+        assert_eq!(text_subtitles(&preflight, &output, codec).await, texts);
+    }
+    let compatibility = AudioCompatibilitySettings {
+        retained_streams: (0..4)
+            .map(|index| CompatibilityStreamIdentity {
+                snapshot_stream_id: format!("stream-{index}"),
+                provider_stream_index: index,
+            })
+            .collect(),
+        source_snapshot_stream_id: "stream-1".to_owned(),
+        source_channels: 2,
+        source_channel_layout: "stereo".to_owned(),
+        target_channel_layout: "stereo".to_owned(),
+    };
+    for (codec, synthesis, compatibility) in [
+        ("opus", None, None),
+        ("opus", Some(1), None),
+        ("aac", Some(2), Some(compatibility)),
+    ] {
+        let output = dir.path().join(format!("audio-{codec}-{synthesis:?}.mkv"));
+        let mut request = lossless_request(codec, &input, &output, synthesis).await;
+        request.audio.compatibility = compatibility;
+        handle_transcode_audio(&request, &config).await.unwrap();
+        assert_eq!(text_subtitles(&preflight, &output, "subrip").await, texts);
+    }
 }
 
 /// Frames of `path` whose picture looks interlaced, and all frames, whatever the file's mark says.
