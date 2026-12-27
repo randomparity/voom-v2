@@ -205,8 +205,13 @@ fn validate_prior_batch(
             "prior inventory batch does not match its accepted positions",
         ));
     }
+    // An orphan outside the declared batch can leave every counter intact.
     if matches!(session.scope, ScanScope::Verify(_))
-        && (total != 1 || count != 1 || sequence != 0 || ordinal != 0)
+        && (total != 1
+            || count != 1
+            || sequence != 0
+            || ordinal != 0
+            || checked_u64(row, "extra_selected_observation")? != 0)
     {
         return Err(VoomError::database(
             "selected inventory source must contain one observation",
@@ -313,6 +318,10 @@ async fn unchanged_inventory_paths(
          )
          SELECT p.*, s.*, pos.actual_count, pos.first_ordinal, pos.last_ordinal,
                 incarnation.node_id=s.owner_node_id AS owner_incarnation_valid,
+                CASE WHEN s.scope='verify' THEN EXISTS (
+                    SELECT 1 FROM scan_observations extra
+                    WHERE extra.scan_session_id=s.id LIMIT 1 OFFSET 1
+                ) ELSE 0 END AS extra_selected_observation,
                 b.request_hash, b.observation_count AS batch_observation_count,
                 b.cumulative_observation_count, b.previous_sequence, b.published_at_acceptance,
                 b.accepted_at, prev.sequence AS predecessor_sequence,

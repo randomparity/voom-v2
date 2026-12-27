@@ -3412,6 +3412,53 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn an_orphan_outside_the_accepted_batch_invalidates_selected_proof() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.selected().await;
+        w.tx.commit().await.unwrap();
+
+        // Simulate existing corruption without weakening the reader's connection.
+        let mut writer = pool.acquire().await.unwrap();
+        writer.close_on_drop();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let inserted = sqlx::query(
+            "INSERT INTO scan_observations (
+                scan_session_id, batch_sequence, ordinal, provider_relative_locator,
+                provider_object_identity, size_bytes, modified_at, stability_started_at,
+                stability_confirmed_at)
+             SELECT scan_session_id, 1, 0, 'orphan.mkv', 'orphan', size_bytes, modified_at,
+                    stability_started_at, stability_confirmed_at
+             FROM scan_observations WHERE provider_relative_locator='film.mkv'",
+        )
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+        writer.close().await.unwrap();
+
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let current = "SELECT last_session_id FROM inventory_entries WHERE provider_relative_locator='film.mkv'";
+        let prior: i64 = sqlx::query_scalar(current)
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let next = w.start(ScanScope::Inventory).await;
+        let err = w.record(next, vec![film(1)], false).await.unwrap_err();
+        assert!(matches!(err, VoomError::Database { .. }), "{err}");
+        let after: i64 = sqlx::query_scalar(current)
+            .fetch_one(w.tx.raw_conn())
+            .await
+            .unwrap();
+        assert_eq!(after, prior);
+    }
+
+    #[tokio::test]
     async fn the_selected_target_must_be_the_only_observation_in_its_session() {
         for multi_batch in [false, true] {
             let mut w = Walks::new().await;
