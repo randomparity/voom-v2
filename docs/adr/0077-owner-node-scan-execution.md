@@ -179,12 +179,15 @@ files.
 `extract audio` delivers `.ogg` files, which scans did not know. So a scan with evidence for the film
 retired the audio file beside it.
 
-- A scan lists an `.ogg` file as a sidecar of the main file whose name it extends, with the role
-  `external_audio`. This also holds for `.ogg` files that VOOM did not make, and for a library root that
-  allows `ogg` as an extension of main files.
-- A known file with the role `commentary_audio` keeps this role.
-- Extracted audio without such a main file in the library root is still retired by a full scan. This
-  happens in a root for output that has only the extracted audio.
+- A scan lists an `.ogg` file whose name extends the name of a main file, with the role
+  `external_audio`. In a library root that allows `ogg` for main files it stays a main file.
+- The extraction has recorded the file, its role and its film. A scan keeps this record as it is, even
+  if another film is beside the file now, and retires it only if the file is gone or has other content.
+- A scan does not record `.ogg` files that VOOM did not make.
+- Extracted audio without a main file of that name in the library root is still retired by a full scan.
+  This happens in a root for output that has only the extracted audio.
+- When films in several folders have the same name, the audio can be listed with one that has no
+  evidence. Then a full scan still retires it.
 - An older node agent or control plane refuses the new role, so the scan fails and retires nothing.
 
 ## Considered & rejected

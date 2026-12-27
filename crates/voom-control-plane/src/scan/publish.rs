@@ -238,6 +238,16 @@ async fn persist_bundle_sidecars(
     sidecars: Vec<PublishedSidecar>,
     now: OffsetDateTime,
 ) -> Result<(), VoomError> {
+    let (audio, sidecars): (Vec<_>, Vec<_>) = sidecars
+        .into_iter()
+        .partition(|sidecar| sidecar.role == BundleMemberRole::ExternalAudio);
+    for file in audio {
+        // The extraction recorded this file, its role and the film it belongs to (#1359). A scan
+        // only retires the record when the content is another one.
+        let content = (file.content_hash.as_str(), file.size_bytes);
+        let address = (storage_root_id, &file.provider_relative_locator);
+        record_at_address_in_tx(control_plane, tx, address, content, now).await?;
+    }
     if sidecars.is_empty() {
         return Ok(());
     }
@@ -477,18 +487,12 @@ async fn require_sidecar_membership(
     file_asset_id: FileAssetId,
     observed_at: OffsetDateTime,
 ) -> Result<(), VoomError> {
-    let mut role = sidecar.role;
+    let role = sidecar.role;
     if let Some(member) = control_plane
         .bundles()
         .get_member_by_file_asset_in_tx(tx, file_asset_id)
         .await?
     {
-        // Only the extraction knows that the audio is a commentary.
-        if member.role == BundleMemberRole::CommentaryAudio
-            && role == BundleMemberRole::ExternalAudio
-        {
-            role = member.role;
-        }
         if member.bundle_id == bundle_id && member.role == role {
             return Ok(());
         }
