@@ -479,7 +479,7 @@ Every refusal changes nothing:
 |---|---|---|
 | `NOT_FOUND` naming the operation | no such operation id | re-run the lookup |
 | `CONFLICT` "… is not a prepared or recovery_required group at generation N" | the generation is not current, or the group is not `prepared`/`recovery_required` | re-run the lookup: `abandoned` means it is already done, `committed` means it finished; otherwise retry with the current generation |
-| `CONFLICT` "extraction member intent N is not abandonable … (state T, receipt R, supplemental S)" | a member is already completed, or carries a node receipt and its owner's latest re-observation did not find its target absent with no temp sibling | by supplemental `S`: `None` — restart the owning agent, wait one poll interval and retry; `applied` or `mismatched` — the target holds bytes, see the manual procedure below; `outcome_unknown` — a `.voom-tmp.` sibling sits beside the target, so a copy may still be in flight; `recover-commit` cannot resolve any of these |
+| `CONFLICT` "extraction member intent N is not abandonable … (state T, receipt R, supplemental S)" | a member is already completed, or carries a node receipt and its owner's latest re-observation did not find its target absent with no temp sibling | only while the lease of the job is held (see the limit above this procedure); by supplemental `S`: `None` — restart the owning agent, wait one poll interval and retry; `applied` or `mismatched` — the target holds bytes, see the manual procedure below; `outcome_unknown` — a `.voom-tmp.` sibling sits beside the target, so a copy may still be in flight; `recover-commit` cannot resolve any of these |
 | `CONFLICT` "… staging location epoch changed" | a member's staging file changed since prepare | investigate the staging file; not abandonable as is |
 | `DB_UNREACHABLE` | the catalog contradicts itself (for example an output with no commit) | stop and investigate the named rows; do not edit them to force abandonment |
 
@@ -490,7 +490,8 @@ re-observed the target as absent with no temp sibling, the same evidence on whic
 refused before it started is `aborted` already and does not keep the rest of the group from being abandoned.
 
 No command abandons a group while a member's target holds bytes. Two shapes need a manual step
-first, and both end in the procedure above:
+first, and both end in the procedure above. Both need a new report of the agent, so they work only while
+the lease of the job is held:
 
 - **A member's target holds different bytes (`mismatched`).** Those bytes did not come from this
   extraction. Inspect the file at the member's target path. If it must be kept, the group cannot

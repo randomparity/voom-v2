@@ -74,12 +74,16 @@ pub(super) async fn abort_commit(
         .await?;
         let reason = match lease_ended {
             Some(true) => None,
-            Some(false) => Some("it can be aborted only after the lease of its job has ended"),
-            None => Some("it belongs to no job of a node, so recover it without aborting it"),
+            Some(false) => Some(
+                "can still be finished; it can be aborted only after the lease of its job has ended",
+            ),
+            None => {
+                Some("belongs to no job of a node; only a commit of such a job can be aborted then")
+            }
         };
         if let Some(reason) = reason {
             return Err(VoomError::Conflict(format!(
-                "commit intent {intent_id} has started and can still be finished; {reason}"
+                "commit intent {intent_id} has started and {reason}"
             )));
         }
     }
