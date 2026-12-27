@@ -3508,6 +3508,63 @@ mod batch_publication {
         );
     }
 
+    /// Records version 900 as the conversion of `s2/a.mkv`, located at `s2/a.2.mkv`. `replaced`
+    /// means that the result took the place of the original, which is held elsewhere.
+    async fn converted(fixture: &Fixture, replaced: bool) {
+        let newer = "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, \
+               produced_by, produced_from_version_id, created_at) \
+               SELECT 900, 1, 'blake3:' || replace(hex(zeroblob(32)), '0', 'c'), 1, 'transcode', \
+               1, '1970-01-01T00:00:00Z'; \
+             INSERT INTO file_locations (id, file_version_id, observed_at, address_state, \
+               storage_root_id, provider_relative_locator) \
+               SELECT 900, 900, observed_at, address_state, storage_root_id, 's2/a.2.mkv' \
+               FROM file_locations WHERE id = 1";
+        let in_place = "UPDATE file_locations SET retired_at = '1970-01-01T00:00:00Z' WHERE id = 1; \
+             UPDATE file_locations SET provider_relative_locator = 's2/a.mkv' WHERE id = 900";
+        for sql in [newer].into_iter().chain(replaced.then_some(in_place)) {
+            sqlx::raw_sql(sql)
+                .execute(fixture.cp.pool_for_test())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A subtitle beside a converted film, found before or after the conversion, or changed since.
+    #[tokio::test]
+    async fn a_subtitle_beside_a_converted_film_is_recorded() {
+        const SRT: &str = "s2/a.srt";
+        for replaced in [false, true] {
+            for (before, after) in [(Some('5'), '5'), (None, '5'), (Some('5'), '7')] {
+                let case = format!("replaced {replaced}, before {before:?}, after {after}");
+                let fixture = fixture().await;
+                let original = || seen("s2/a.mkv", 'a', Some("a"));
+                let first = before.map_or_else(original, |srt| with_sidecar(original(), SRT, srt));
+                whole_scan(&fixture, vec![first]).await;
+                converted(&fixture, replaced).await;
+                let film = || {
+                    let content = if replaced { 'c' } else { 'a' };
+                    with_sidecar(seen("s2/a.mkv", content, Some("a")), SRT, after)
+                };
+
+                for _ in 0..2 {
+                    whole_scan(&fixture, vec![film()]).await;
+                }
+
+                let live: Vec<_> = files(&fixture.cp)
+                    .await
+                    .into_iter()
+                    .filter(|file| file.starts_with(SRT))
+                    .collect();
+                let asset = if before == Some('5') && after == '7' {
+                    3
+                } else {
+                    2
+                };
+                assert_eq!(live, [format!("{SRT} {after} {asset} of 1")], "{case}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_sidecar_stays_when_its_file_is_replaced_under_another_name() {
         let fixture = fixture().await;
