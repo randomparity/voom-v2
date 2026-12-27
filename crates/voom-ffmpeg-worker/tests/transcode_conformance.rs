@@ -3454,12 +3454,12 @@ async fn mp4_text_fixture(preflight: &voom_ffmpeg_worker::FfmpegPreflight, dir: 
     input
 }
 
-/// Checks both subtitle tracks and returns their text with its times.
+/// Checks both subtitle tracks and returns their text with its times, and their name.
 async fn text_subtitles(
     preflight: &voom_ffmpeg_worker::FfmpegPreflight,
     path: &Path,
     codec: &str,
-) -> Vec<String> {
+) -> Vec<(String, Option<String>)> {
     let probe = flac_physical_probe(&preflight.ffprobe_path, path).await;
     let subtitles: Vec<_> = probe["streams"]
         .as_array()
@@ -3473,8 +3473,7 @@ async fn text_subtitles(
         assert_eq!(subtitles[ordinal]["codec_name"], codec);
         assert_eq!(subtitles[ordinal]["tags"]["language"], language);
         let title = if codec == "mov_text" { "name" } else { "title" };
-        let expected = (marked == 1).then_some("Signs & songs");
-        assert_eq!(subtitles[ordinal]["tags"][title].as_str(), expected);
+        let name = subtitles[ordinal]["tags"][title].as_str();
         assert_eq!(subtitles[ordinal]["disposition"]["forced"], marked);
         assert_eq!(subtitles[ordinal]["disposition"]["default"], marked);
         let text = flac_command(
@@ -3485,7 +3484,8 @@ async fn text_subtitles(
         )
         .await
         .stdout;
-        texts.push(String::from_utf8(text).unwrap().replace('\r', ""));
+        let text = String::from_utf8(text).unwrap().replace('\r', "");
+        texts.push((text, name.map(str::to_owned)));
     }
     texts
 }
@@ -3499,10 +3499,14 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
     let input = mp4_text_fixture(&preflight, dir.path()).await;
     let texts = text_subtitles(&preflight, &input, "mov_text").await;
     assert!(
-        texts[0].contains("\nCaf\u{e9} & <i>tea</i>\n"),
-        "{}",
-        texts[0]
+        texts[0].0.contains("\nCaf\u{e9} & <i>tea</i>\n"),
+        "{texts:?}"
     );
+    assert_eq!(texts[0].1, None);
+    // FFmpeg 8.0 and older write the name of an MP4 track, but do not read it.
+    if let Some(name) = &texts[1].1 {
+        assert_eq!(name, "Signs & songs");
+    }
     for (container, codec) in [("mkv", "subrip"), ("mp4", "mov_text")] {
         let output = dir.path().join(format!("video.{container}"));
         let profile = TranscodeVideoProfile::default_hevc();
