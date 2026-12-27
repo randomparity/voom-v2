@@ -281,12 +281,13 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
 
     // The prior job ends only together with the start of the new one.
     let jobs = jobs_ever(cp).await;
-    for table in [
-        "workflow_file_run_starts",
-        "events WHEN NEW.kind = 'job.cancelled'",
+    // A connection that still has the old schema refuses a second trigger with the same name.
+    for (name, table) in [
+        ("fail_start", "workflow_file_run_starts"),
+        ("fail_cancel", "events WHEN NEW.kind = 'job.cancelled'"),
     ] {
         let fail = format!(
-            "CREATE TRIGGER fail BEFORE INSERT ON {table} \
+            "CREATE TRIGGER {name} BEFORE INSERT ON {table} \
              BEGIN SELECT RAISE(ABORT, 'no space'); END"
         );
         sqlx::raw_sql(&fail)
@@ -294,7 +295,10 @@ async fn a_resume_ends_the_interrupted_job_and_replaces_the_originals_of_its_fin
             .await
             .unwrap();
         run_.execute(interrupted.clone()).await.unwrap_err();
-        run(cp, "DROP TRIGGER fail").await;
+        sqlx::raw_sql(&format!("DROP TRIGGER {name}"))
+            .execute(cp.pool_for_test())
+            .await
+            .unwrap();
         assert_eq!(job_state(cp, prior).await, "open");
         assert_eq!(jobs_ever(cp).await, jobs);
     }
