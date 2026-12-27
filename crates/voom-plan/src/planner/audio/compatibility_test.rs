@@ -220,3 +220,17 @@ fn a_titled_commentary_track_is_not_a_compatibility_source() {
         "main"
     );
 }
+
+/// Matroska cannot hold the data stream in which MP4 has its chapters (#1356).
+#[test]
+fn data_streams_are_not_retained() {
+    let data = json!({"id": "chapters", "index": 2, "kind": "data"});
+    let resolution =
+        resolve_audio_compatibility(&snapshot(vec![audio("source", 1, None), data])).unwrap();
+    let retained = resolution
+        .retained_streams
+        .iter()
+        .map(|stream| stream.snapshot_stream_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(retained, ["video", "source"]);
+}
