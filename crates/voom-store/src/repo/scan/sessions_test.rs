@@ -5383,4 +5383,23 @@ mod inventory {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn inventory_hold_retiring_omission_cannot_pick_up_a_replacement() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.selected().await;
+        w.omit(ScanScope::Full).await;
+        let later = w.alias("film.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // Retirement and missing reconciliation held one writer lock.
+        // No other delivery could slip between them.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={later}"),
+        )
+        .await;
+    }
 }

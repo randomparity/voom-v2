@@ -932,6 +932,20 @@ impl Hold {
         {
             return Ok(false);
         }
+        // Retirement and reconciliation share the writer lock. The
+        // retiring omission could only have acquired an empty address.
+        // A nonempty hold would need an earlier possible full omission.
+        let last = if history.retirements.contains_key(&(self.entry, last)) {
+            if self.held.is_none() {
+                return Ok(true);
+            }
+            let Some(&earlier) = history.full.range(first..last).next_back() else {
+                return Ok(false);
+            };
+            earlier
+        } else {
+            last
+        };
         if let Some(live) = &self.unmoved
             && self.held == Some(live.id)
         {
