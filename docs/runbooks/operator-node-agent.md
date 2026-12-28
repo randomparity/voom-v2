@@ -428,12 +428,12 @@ source locations". The source file itself is unchanged. Give the commit up:
    commit, marks the artifact `failed` and touches no file. It is refused while the lease of the job is
    still held, because the commit can then still be finished.
 3. The command warns that a new file can be at the target path and prints that path, normally below
-   `.committed/` in the staging root. VOOM does not record that file and does not delete it. Check it, and
-   delete it or move it away before the next run: a rerun of an added audio track uses the same path again
-   and gets stuck if other bytes are there. If the agent was still copying, the file can appear a little
-   later. The staged copy it was made from also stays in the staging root.
+   `.committed/` in the staging root. VOOM does not record that file and does not delete it. Check it and
+   delete it yourself if you do not need it. It does not block the next run, which writes to another
+   path. If the agent was still copying, the file can appear a little later. The staged copy it was made
+   from also stays in the staging root.
 
-A later run then converts the source file again
+A later run then converts the source file again and uses new names
 ([ADR 0139](../adr/0139-operator-abort-receiptless-commit.md)).
 
 For an output of an audio extraction, use the group procedure below instead. It releases a group whose

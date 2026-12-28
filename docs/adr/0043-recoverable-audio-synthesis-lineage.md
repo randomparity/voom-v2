@@ -222,3 +222,12 @@ recorded in its place. That is the case after a crash. Otherwise the step runs a
 with `#again-1`, `#again-2` and so on at the end of its key, and its own folder and target. The
 finished one is not changed. Before, a file whose first step adds a track could not be converted
 again after a new scan, or after its result had replaced the original and that was undone (#1305).
+
+## Later decision (2026-12-27)
+
+The staging path was new for each generation, but the target path was the same for all of them. When a step
+was abandoned after its file was written, the next generation met that file with other bytes, refused it, and
+the film stayed stuck. A generation after the first now publishes to `operation-<token>-g<generation>/`
+beside the operation's folder. The first generation publishes to the path stored on the operation, and the
+stored path is not changed. The commit record holds the path of its generation, so a restart during
+publication uses it again. The file of an earlier generation is not overwritten or deleted.

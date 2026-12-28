@@ -95,3 +95,9 @@ Rejected:
   publish a result for a job that has already failed and that another run can have replaced.
 - **Delete the new file.** judgment: the receipt does not prove what is at the path now, and VOOM does not
   delete files that it does not record.
+
+## Later decision (2026-12-27)
+
+A rerun of an added audio track no longer reuses the target path, so the operator does not have to delete or
+move the file that was left before the policy runs again. Each dispatch generation after the first publishes
+to a folder of its own (ADR 0043).
