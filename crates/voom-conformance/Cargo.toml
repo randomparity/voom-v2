@@ -12,6 +12,7 @@ voom-core.workspace = true
 voom-worker-protocol.workspace = true
 
 bytes.workspace = true
+clap.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,9 +21,16 @@ time.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "process", "sync", "time"] }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [[bin]]
 name = "echo-worker"
 path = "src/bin/echo_worker.rs"
+
+[[bin]]
+name = "check-scorer"
+path = "src/bin/check_scorer.rs"
 
 [lints]
 workspace = true

@@ -1265,6 +1265,8 @@ The FFmpeg worker has these scorers:
 | `banding` | `new`, `original`, `added` | visible steps in smooth areas such as skies, 0 to 24. About 5 is slightly annoying |
 | `xpsnr` | `average`, `worst_scenes` | likeness in dB, measured another way |
 
+You can [add your own](../quality-scorers.md).
+
 VMAF does not see banding, so look at both. Without `--scorer <NAME>` all scorers of the node's workers
 are used.
 

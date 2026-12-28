@@ -62,11 +62,32 @@ fn operation_case_checks(entry: &ActiveBinary) -> Vec<OperationCaseCheckNames> {
         .collect()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "suite assembly stays explicit so each conformance check has a stable name"
-)]
 pub async fn run(launch: &mut crate::WorkerLaunch, entry: &ActiveBinary) -> crate::SuiteResult {
+    let mut result = run_protocol(launch, entry).await;
+    let client = HttpClient::new(launch.bound);
+    let check_names = operation_case_check_names(entry);
+    for (case, names) in entry.operations.iter().zip(check_names.chunks_exact(2)) {
+        record(
+            &mut result,
+            names[0].clone(),
+            accepts_valid_payload(&client, launch, case),
+        )
+        .await;
+        record(
+            &mut result,
+            names[1].clone(),
+            rejects_invalid_payload(&client, launch, case),
+        )
+        .await;
+    }
+    result
+}
+
+/// All checks except those of the single operations.
+pub async fn run_protocol(
+    launch: &crate::WorkerLaunch,
+    entry: &ActiveBinary,
+) -> crate::SuiteResult {
     let client = HttpClient::new(launch.bound);
     let mut result = crate::SuiteResult::default();
     let Some(primary_case) = entry.operations.first() else {
@@ -165,23 +186,6 @@ pub async fn run(launch: &mut crate::WorkerLaunch, entry: &ActiveBinary) -> crat
         idempotency_same_key_different_body_rejected(&client, launch, primary_case),
     )
     .await;
-
-    let check_names = operation_case_check_names(entry);
-    for (case, names) in entry.operations.iter().zip(check_names.chunks_exact(2)) {
-        record(
-            &mut result,
-            names[0].clone(),
-            accepts_valid_payload(&client, launch, case),
-        )
-        .await;
-        record(
-            &mut result,
-            names[1].clone(),
-            rejects_invalid_payload(&client, launch, case),
-        )
-        .await;
-    }
-
     result
 }
 
@@ -304,7 +308,8 @@ async fn progress_seq_is_monotonic(
         .await?;
     let first = require_frame(&mut stream.frames).await?;
     let terminal = require_terminal(&mut stream.frames).await?;
-    if terminal.seq() == first.seq() + 1 {
+    // The reader refuses a gap.
+    if terminal.seq() > first.seq() {
         Ok(())
     } else {
         Err(ProtocolError::OutOfOrderFrame {
@@ -399,11 +404,11 @@ async fn idempotency_same_logical_request_replay_returns_cached_response(
     let mut first = client
         .dispatch(&launch.credentials, "typed-replay", req.clone())
         .await?;
-    drain_stream(&mut first.frames).await?;
+    require_terminal(&mut first.frames).await?;
     let mut second = client
         .dispatch(&launch.credentials, "typed-replay", req)
         .await?;
-    drain_stream(&mut second.frames).await?;
+    require_terminal(&mut second.frames).await?;
     if first.response.lease_id == second.response.lease_id {
         Ok(())
     } else {
@@ -425,7 +430,7 @@ async fn idempotency_same_key_different_body_rejected(
     let mut first = client
         .dispatch(&launch.credentials, "typed-replay-conflict", first_req)
         .await?;
-    drain_stream(&mut first.frames).await?;
+    require_terminal(&mut first.frames).await?;
     expect_protocol_err(
         client
             .dispatch(&launch.credentials, "typed-replay-conflict", second_req)
@@ -486,21 +491,10 @@ async fn require_frame(
 async fn require_terminal(
     frames: &mut voom_worker_protocol::NdjsonStream,
 ) -> Result<voom_worker_protocol::ProgressFrame, ProtocolError> {
-    match frames.next_frame().await? {
-        NdjsonOutcome::Terminated(frame) => Ok(frame),
-        got => Err(ProtocolError::InvalidPayload {
-            detail: format!("expected terminal frame, got {got:?}"),
-        }),
-    }
-}
-
-async fn drain_stream(
-    frames: &mut voom_worker_protocol::NdjsonStream,
-) -> Result<(), ProtocolError> {
     loop {
         match frames.next_frame().await? {
+            NdjsonOutcome::Terminated(frame) => return Ok(frame),
             NdjsonOutcome::Frame(_) => {}
-            NdjsonOutcome::Terminated(_) => return Ok(()),
             NdjsonOutcome::StreamEnd => {
                 return Err(ProtocolError::MalformedFrame {
                     detail: "stream ended before terminal".to_owned(),

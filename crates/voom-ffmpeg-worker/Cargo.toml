@@ -21,6 +21,7 @@ time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt-multi-thread", "macros", "net", "sync"] }
 
 [dev-dependencies]
+voom-conformance.workspace = true
 blake3.workspace = true
 voom-test-support.workspace = true
 insta = { workspace = true }

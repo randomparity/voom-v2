@@ -3201,9 +3201,11 @@ name = "voom-conformance"
 version = "0.1.0-dev"
 dependencies = [
  "bytes",
+ "clap",
  "secrecy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
@@ -3322,6 +3324,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "voom-conformance",
  "voom-core",
  "voom-test-support",
  "voom-worker-protocol",
