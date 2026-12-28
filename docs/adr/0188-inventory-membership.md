@@ -37,7 +37,16 @@ that requires a first listing. Even a locally optional indexed source
 must pass the same checks if another hold requires it to be indexed.
 A location cannot be acquired twice in one batch. Reuse after a move
 or by inheritance remains possible. Keep #1402’s boundary fixed.
-#1407 owns inherited holds, omissions, moves and retirement ordering.
+
+#1407 checks movement across all holds on this root. Count the distinct
+addresses a held location had to visit and reserve an epoch increment
+for retirement. Interrupted starts constrain delivery. Only successful
+walks can establish absence. Order acquisition against a retiring scan
+only on the same root. Another root can start first and retire the
+location after a move. Check each retiring walk against its own root,
+owner, incarnation and start watermark, including the retirement of
+that mark. Compute retirement totals once per referenced walk.
+#1409 checks omission choices and conditional indexing across entries.
 
 #1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
