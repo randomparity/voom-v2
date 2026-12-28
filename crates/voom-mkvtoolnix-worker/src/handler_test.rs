@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::Value;
 use time::OffsetDateTime;
 use voom_core::{ErrorCode, FailureClass, LeaseId, WorkerId};
 use voom_worker_protocol::http::{HttpClient, HttpServer};
@@ -611,7 +612,7 @@ async fn handler_rejects_changed_single_audio_commentary_disposition() {
 }
 
 #[tokio::test]
-async fn handler_rejects_ambiguous_same_kind_selected_track_identity() {
+async fn handler_accepts_one_of_several_tracks_with_equal_labels() {
     let fixture = remux_fixture_with_input_specs_and_output_specs(
         vec![
             input_track("video"),
@@ -622,15 +623,56 @@ async fn handler_rejects_ambiguous_same_kind_selected_track_identity() {
     )
     .await;
 
-    let err = handle_remux(&fixture.request, &fixture.config)
+    let result = handle_remux(&fixture.request, &fixture.config)
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert_eq!(err.error_code(), ErrorCode::MalformedWorkerResult);
-    assert!(
-        err.to_string()
-            .contains("selected stream identity is ambiguous")
-    );
+    assert_eq!(result.kept_snapshot_stream_ids, ["stream-0", "stream-1"]);
+}
+
+/// Audio tracks at provider indexes 0 and 1 of the source; the first one is kept.
+fn check_kept_audio(input: [Value; 2], output: Value) -> Result<(), MkvtoolnixWorkerError> {
+    let mapping = |tracks: Vec<Value>| {
+        let tracks = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(id, properties)| {
+                serde_json::json!({"id": id, "type": "audio", "properties": properties})
+            })
+            .collect::<Vec<_>>();
+        crate::mkvmerge::track_mapping_from_identify(&serde_json::json!({"tracks": tracks}))
+            .unwrap()
+    };
+    let kept = audio_ref("stream-0", 0);
+    validate_output_track_identity(
+        &mapping(input.into()),
+        &mapping(vec![output]),
+        &[&kept],
+        &kept,
+        0,
+    )
+}
+
+#[test]
+fn track_uids_tell_tracks_with_equal_labels_apart() {
+    let und = |uid: u64| serde_json::json!({"language": "und", "uid": uid});
+
+    check_kept_audio([und(11), und(u64::MAX)], und(11)).unwrap();
+    let wrong = check_kept_audio([und(11), und(u64::MAX)], und(u64::MAX)).unwrap_err();
+    assert!(wrong.to_string().contains("track UID"), "{wrong}");
+    // `mkvmerge` gives one of two tracks with the same UID a new one.
+    check_kept_audio([und(11), und(11)], und(12)).unwrap();
+}
+
+#[test]
+fn a_source_without_stated_languages_matches_a_new_file_with_und() {
+    let unstated = serde_json::json!({});
+    let und = serde_json::json!({"language": "und", "uid": 5});
+    let eng = serde_json::json!({"language": "eng", "uid": 5});
+
+    check_kept_audio([unstated.clone(), eng.clone()], und).unwrap();
+    let wrong = check_kept_audio([unstated, eng.clone()], eng).unwrap_err();
+    assert!(wrong.to_string().contains("identity mismatch"), "{wrong}");
 }
 
 #[tokio::test]

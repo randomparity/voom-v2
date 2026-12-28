@@ -16,8 +16,8 @@ use voom_worker_protocol::{
 };
 
 use crate::mkvmerge::{
-    identify_output, identify_tracks, ordered_keep_streams, reject_option_like_path,
-    run_mkvmerge_remux,
+    MkvmergeTrack, MkvmergeTrackKind, identify_output, identify_tracks, ordered_keep_streams,
+    reject_option_like_path, run_mkvmerge_remux,
 };
 use crate::observe::{ObserveError, observe_error, observe_file_facts};
 use crate::preflight::{MkvmergeConfig, MkvtoolnixError};
@@ -398,9 +398,10 @@ fn validate_source_streams(
 ) -> Result<(), MkvtoolnixWorkerError> {
     let listed = input_mapping.kinds_without_attachments();
     let same = expected.len() >= listed.len()
-        && listed.iter().zip(expected).all(|(kind, group)| {
-            *kind == crate::mkvmerge::MkvmergeTrackKind::Other || kind.matches_group(*group)
-        })
+        && listed
+            .iter()
+            .zip(expected)
+            .all(|(kind, group)| *kind == MkvmergeTrackKind::Other || kind.matches_group(*group))
         && expected
             .iter()
             .skip(listed.len())
@@ -724,21 +725,13 @@ fn validate_output_track_identity(
             ),
         ));
     }
-    let matching_input_indexes = input_mapping
-        .provider_indexes_matching_identity(expected_track.kind, &expected_track.fingerprint);
-    let selected_match_count = selected_streams
-        .iter()
-        .filter(|stream| matching_input_indexes.contains(&stream.provider_stream_index))
-        .count();
-    if matching_input_indexes.len() > 1 && selected_match_count != matching_input_indexes.len() {
-        return Err(malformed_worker_result(
-            "output_probe",
-            format!(
-                "selected stream identity is ambiguous for {}: same-kind input provider indexes {matching_input_indexes:?} share the same observable fingerprint",
-                kept_stream.snapshot_stream_id
-            ),
-        ));
-    }
+    validate_ambiguous_track(
+        input_mapping,
+        selected_streams,
+        kept_stream,
+        expected_track,
+        output_track,
+    )?;
     if output_track.commentary != expected_track.commentary {
         return Err(malformed_worker_result(
             "output_probe",
@@ -748,7 +741,7 @@ fn validate_output_track_identity(
             ),
         ));
     }
-    let identity_must_match = expected_track.kind == crate::mkvmerge::MkvmergeTrackKind::Attachment
+    let identity_must_match = expected_track.kind == MkvmergeTrackKind::Attachment
         || input_mapping
             .provider_indexes_for_kind(expected_track.kind)
             .len()
@@ -761,6 +754,52 @@ fn validate_output_track_identity(
                 kept_stream.snapshot_stream_id,
                 expected_track.fingerprint,
                 output_track.fingerprint
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Tracks can have the same kind, language and name. Each is selected by its `mkvmerge` ID, so such a
+/// track is accepted, unless the track UIDs of a Matroska source show that it is another one.
+fn validate_ambiguous_track(
+    input_mapping: &crate::mkvmerge::MkvmergeTrackMapping,
+    selected_streams: &[&RemuxStreamRef],
+    kept_stream: &RemuxStreamRef,
+    expected_track: &MkvmergeTrack,
+    output_track: &MkvmergeTrack,
+) -> Result<(), MkvtoolnixWorkerError> {
+    let same_identity = input_mapping
+        .provider_indexes_matching_identity(expected_track.kind, &expected_track.fingerprint);
+    let selected = selected_streams
+        .iter()
+        .filter(|stream| same_identity.contains(&stream.provider_stream_index))
+        .count();
+    if expected_track.kind == MkvmergeTrackKind::Attachment {
+        if same_identity.len() > 1 && selected != same_identity.len() {
+            return Err(malformed_worker_result(
+                "output_probe",
+                format!(
+                    "selected stream identity is ambiguous for {}: same-kind input provider indexes {same_identity:?} share the same observable fingerprint",
+                    kept_stream.snapshot_stream_id
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let uids = same_identity
+        .iter()
+        .filter_map(|index| input_mapping.track_for_provider_index(*index)?.uid)
+        .collect::<BTreeSet<_>>();
+    if same_identity.len() > 1
+        && uids.len() == same_identity.len()
+        && output_track.uid != expected_track.uid
+    {
+        return Err(malformed_worker_result(
+            "output_probe",
+            format!(
+                "selected stream identity mismatch: expected {} with track UID {:?}, got {:?}",
+                kept_stream.snapshot_stream_id, expected_track.uid, output_track.uid
             ),
         ));
     }
