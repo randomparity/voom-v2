@@ -21,6 +21,9 @@ IDs, caller transaction ownership, schema, protocol and byte ownership.
   unheld and holds a conflicting live version. Reject an invented hold
   even on a moved alias when an unmoved equal-size version was there.
   A full batch before proven indexing leaves first sighting uncertain.
+  Require a result possible under at least one history. For example,
+  full size 1 followed by inventory size 2 must hold an unmoved size 1
+  location present at inventory start under either history.
 - A change or reappearance acquires the live ID. A matching indexed
   inventory inherits. Compare identity, epoch, size and modification time
   and use the writer’s requirement for prior direct verification.
@@ -33,7 +36,8 @@ IDs, caller transaction ownership, schema, protocol and byte ownership.
 - Use session order. An unmoved live delivery at or below the acquiring
   start watermark was present. A higher ID can arrive during that scan.
   A later start below an unmoved live ID disproves earlier acquisition,
-  including an interrupted start. Use the omission’s own boundary when
+  including an interrupted start. Exclude cancellations before start.
+  Use the omission’s own boundary when
   the next full sighting sees a replacement.
 - Reject proven contradictions as database errors before count conflicts
   or writes. Even a caller commit leaves the running session and prior
