@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use serde_json::Value;
 use voom_core::quality_score::QualityVerdict;
 use voom_core::{
     FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION, TicketId, VoomError,
@@ -128,42 +127,67 @@ impl ControlPlane {
         Ok(Some((id, file)))
     }
 
-    /// One answer for each scene.
+    /// One answer for each scene. Pictures that were taken before are used again, also when the files or
+    /// the node are gone.
     async fn request_pictures(
         &self,
         version: FileVersionId,
         scenes: &[ReportedScene],
     ) -> Result<Vec<Requested>, VoomError> {
-        if scenes.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut tx = begin_read_then_write(&self.pool, "request pictures").await?;
-        match self.request_pictures_in_tx(&mut tx, version, scenes).await {
-            Ok(tickets) => {
-                commit_tx(tx).await?;
-                Ok(tickets.into_iter().map(Ok).collect())
+        let kind = ticket_kind(OPERATION)?;
+        let mut earlier = Vec::with_capacity(scenes.len());
+        let mut missing = Vec::new();
+        for ReportedScene { scene, .. } in scenes {
+            let at_ms = scene.middle_ms();
+            let tickets = self.tickets();
+            let found = tickets.at_moment_in_tx(&mut tx, &kind, version, at_ms);
+            let found = found.await?;
+            if found.is_none() {
+                missing.push(at_ms);
             }
-            Err(
-                error @ (VoomError::Config(_) | VoomError::Conflict(_) | VoomError::NotFound(_)),
-            ) => Ok(vec![Err(error.to_string()); scenes.len()]),
-            Err(error) => Err(error),
+            earlier.push(found);
         }
+        let requested: Vec<Requested> = if missing.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .request_pictures_in_tx(&mut tx, version, &missing)
+                .await
+            {
+                Ok(tickets) => {
+                    commit_tx(tx).await?;
+                    tickets.into_iter().map(Ok).collect()
+                }
+                Err(
+                    error
+                    @ (VoomError::Config(_) | VoomError::Conflict(_) | VoomError::NotFound(_)),
+                ) => vec![Err(error.to_string()); missing.len()],
+                Err(error) => return Err(error),
+            }
+        };
+        let mut requested = requested.into_iter();
+        let answers = earlier.into_iter();
+        Ok(answers
+            .filter_map(|ticket| ticket.map(Ok).or_else(|| requested.next()))
+            .collect())
     }
 
     async fn request_pictures_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
-        scenes: &[ReportedScene],
+        moments: &[u64],
     ) -> Result<Vec<TicketId>, VoomError> {
         let files = self.with_original_in_tx(tx, version).await?;
         let (original, finished) = files
             .ok_or_else(|| VoomError::NotFound("the original is no longer there".to_owned()))?;
         self.require_no_move_in_tx(tx, &finished).await?;
         let owner = self.owner_of_both_in_tx(tx, &original, &finished).await?;
+        self.require_worker_in_tx(tx, owner, OPERATION).await?;
         let changes = self.picture_changes_in_tx(tx, &original, &finished).await?;
-        let mut tickets = Vec::with_capacity(scenes.len());
-        for ReportedScene { scene, .. } in scenes {
+        let mut tickets = Vec::with_capacity(moments.len());
+        for at_ms in moments {
             let dispatch = MediaDispatch::TakePictures(MediaTakePicturesDispatch {
                 schema: PROTOCOL_VERSION,
                 source: finished.source(),
@@ -171,20 +195,8 @@ impl ControlPlane {
                 original: original.source(),
                 original_bytes: original.version.size_bytes,
                 changes,
-                at_ms: scene.start_ms.saturating_add(scene.length_ms / 2),
+                at_ms: *at_ms,
             });
-            let encoded: Value = serde_json::to_value(&dispatch)
-                .map_err(|error| VoomError::Internal(format!("encode pictures: {error}")))?;
-            let kind = ticket_kind(OPERATION)?;
-            let tickets_repo = self.tickets();
-            let earlier = tickets_repo
-                .with_dispatch_in_tx(tx, &kind, &encoded)
-                .await?;
-            if let Some(ticket) = earlier {
-                tickets.push(ticket);
-                continue;
-            }
-            self.require_worker_in_tx(tx, owner, OPERATION).await?;
             let work = Comparison {
                 operation: OPERATION,
                 name: "quality-pictures",

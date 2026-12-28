@@ -275,10 +275,9 @@ fn section(number: usize, status: Status, file: &ReportedFile) -> String {
 /// Both pictures lie at the same place, so that a difference is seen when one replaces the other.
 fn scene_html(id: &str, scene: &ReportedScene) -> String {
     let found = &scene.scene;
-    let at = found.start_ms.saturating_add(found.length_ms / 2);
     let title = format!(
         "At {}: {} {} is {:.2}",
-        clock(at),
+        clock(found.middle_ms()),
         escaped(&scene.scorer),
         escaped(&found.measure),
         found.value

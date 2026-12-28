@@ -1361,7 +1361,7 @@ entries; the page is written all the same. An existing file is never replaced.
 
 The FFmpeg worker of the node that owns the files needs `take_pictures` in its `operations`. Add it and
 start the agent again. The pictures of a scene are taken once and kept in the database, up to 60 kB for
-each scene.
+each scene, so later reports have them also after the original was deleted.
 
 ### Decide about a file with low quality
 

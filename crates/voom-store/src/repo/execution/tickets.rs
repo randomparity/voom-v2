@@ -858,26 +858,32 @@ impl SqliteTicketRepo {
         })
     }
 
-    /// The newest ticket of `kind` for exactly this `media_dispatch` that did not fail.
+    /// The newest ticket of `kind` about this moment of a file version that did not fail. Where the
+    /// file was at that time does not matter.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] if the query fails.
-    pub async fn with_dispatch_in_tx(
+    pub async fn at_moment_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         kind: &TicketOperation,
-        dispatch: &serde_json::Value,
+        version: FileVersionId,
+        at_ms: u64,
     ) -> Result<Option<TicketId>, VoomError> {
+        let version = i64_from_u64(version.0, concat!(module_path!(), ": version"))?;
+        let at_ms = i64_from_u64(at_ms, concat!(module_path!(), ": at_ms"))?;
         sqlx::query_scalar::<_, i64>(
             "SELECT id FROM tickets WHERE kind = ? AND state <> 'failed' \
-                 AND json_extract(payload, '$.rendered_payload.media_dispatch') = json(?) \
+                 AND json_extract(payload, '$.rendered_payload.source_file_version_id') = ? \
+                 AND json_extract(payload, '$.rendered_payload.media_dispatch.at_ms') = ? \
              ORDER BY id DESC LIMIT 1",
         )
         .bind(kind.as_str())
-        .bind(dispatch.to_string())
+        .bind(version)
+        .bind(at_ms)
         .fetch_optional(tx.raw_conn())
         .await
-        .map_err(|error| VoomError::database_context("ticket with a dispatch", error))?
+        .map_err(|error| VoomError::database_context("ticket about a moment", error))?
         .map(|id| u64_from_i64(id, concat!(module_path!(), ": ticket")).map(TicketId))
         .transpose()
     }

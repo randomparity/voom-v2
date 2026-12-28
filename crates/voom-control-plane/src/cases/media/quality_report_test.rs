@@ -111,6 +111,23 @@ async fn a_report_has_the_scores_and_pictures_of_the_converted_files() {
     assert_eq!(file.scenes[0].scene.start_ms, 4000);
     let found = file.scenes[0].pictures.as_ref().unwrap();
     assert_eq!(serde_json::to_value(found).unwrap(), pictures);
+    // They are still there when the original and the worker are gone, and only they.
+    for sql in [
+        "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 1",
+        "UPDATE workers SET status = 'stale'",
+    ] {
+        run(&cp, sql).await;
+    }
+    assert_eq!(cp.quality_report(JOB).await.unwrap(), report);
+    let mut scenes = wanted(8000);
+    scenes.extend(wanted(4000));
+    let answers = cp.request_pictures(CONVERTED, &scenes).await.unwrap();
+    assert_eq!(answers[1], Ok(ticket));
+    let reason = answers[0].as_ref().unwrap_err();
+    assert!(reason.contains("no longer there"), "{reason}");
+    // Those of another file are not taken for them.
+    let other = cp.request_pictures(FileVersionId(3), &wanted(4000)).await;
+    assert!(other.unwrap()[0].is_err());
     assert_eq!(tickets(&cp).await.len(), before, "they are taken once");
 }
 

@@ -120,6 +120,13 @@ pub struct ScoredScene {
     pub value: f64,
 }
 
+impl ScoredScene {
+    #[must_use]
+    pub fn middle_ms(&self) -> u64 {
+        self.start_ms.saturating_add(self.length_ms / 2)
+    }
+}
+
 /// A file of a job that could not be scored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileNotScored {
