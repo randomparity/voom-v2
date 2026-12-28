@@ -12,7 +12,9 @@ completion may run later and also changes omitted entries.
 
 The highest live location ID at scan start is a watermark. An earlier
 scan’s attributed retirement rules that location out. Retirement by
-the same or a later scan can be valid.
+the same or a later scan can be valid. Compare the latest sources
+and active inventory in session order. A location proven live through
+a later start sets a lower bound on that start’s watermark.
 
 #1402 traces inherited verification through prior listings and omissions.
 #1395 checks location holds. #1391 publishes groups, checks overlap and

@@ -20,13 +20,19 @@ IDs, the caller’s transaction, schema, protocol 19 and byte ownership.
   direct batch metadata and accepted positions. A positive sighting
   survives interruption. Group positions by batch within each page.
 - Validate start watermarks for active inventory, even with no entries,
-  and for distinct referenced sessions per page. A watermark must name
+  and for each distinct latest source. A watermark must name
   a rooted location. A retirement attributed to an earlier scan proves
   it could not have been live. Preserve same-walk and later retirements
   consistent with the source. Use session order even when clocks tie.
   Check the source's attributed retirement count and upper bound, including
   the case of a missing watermark. A walk cannot both observe the watermark
-  locator and retire it as absent.
+  locator as a primary and retire it as absent.
+- Compare these starts in session order across pages of 256. Root epochs
+  cannot decrease. A mark still live today constrains every later start.
+  A scan retirement ends this constraint after the retiring scan starts.
+  Without attribution, apply the bound through its last recorded start.
+  Reject a missing or smaller maximum while any earlier bound applies.
+  Retiring a larger maximum can expose an older, smaller bound again.
 - Corruption returns a database error before a request count conflict
   or any completion mutation. After a caller commits a rejection, entry
   references, flags, holds and running status remain as before the call.
@@ -39,7 +45,11 @@ IDs, the caller’s transaction, schema, protocol 19 and byte ownership.
   completes in one transaction. Acceptance can precede it by many commits.
 - A coherent rewrite without independent contradiction is undetectable.
   Without scan attribution a retired location does not prove which scan
-  preceded it. The reader cannot reconstruct every live set at scan start.
+  preceded it. Repeated direct starts with that same location still
+  establish its presence at intervening starts. After the last such
+  start, the reader cannot reconstruct the retirement order.
+- Older full scans could retire a locator listed only as a sidecar.
+  Only a primary observation disproves retirement across writer versions.
 - This validates the latest indexed sources. It cannot establish whether
   an inherited timestamp survived a change or omission. #1402 owns that
   history, direct publication and intermediate retirement epochs. #1395
@@ -49,6 +59,9 @@ IDs, the caller’s transaction, schema, protocol 19 and byte ownership.
 
 Stored SQLite rows are untrusted. Decode values before classification.
 Use fixed SQL and bound values. Read all root entries once, with indexed
-lookups and grouped batch checks. Time under the write lock grows with
-the number of entries and their referenced batches. No media reads,
+lookups and grouped batch checks. Seek forward from the earliest latest
+source to the active session, probing the observation index for this
+root’s sessions. The write lock covers this session range. Keep the last
+referencing session ID for each distinct mark. The comparison retains
+overlapping bounds with distinct expiry scans and one live maximum. No media reads,
 permissions or public entry points change.
