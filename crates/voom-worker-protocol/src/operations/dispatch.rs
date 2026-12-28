@@ -24,6 +24,7 @@ use crate::operations::audio::{
 };
 use crate::operations::probe_file::ExpectedFileFacts;
 use crate::operations::remux::{RemuxExpectedFacts, RemuxSelection};
+use crate::operations::score_quality::PictureChanges;
 use crate::operations::transcode_video::{TranscodeVideoExpectedFacts, TranscodeVideoProfile};
 use crate::operations::verify_artifact::VerifyArtifactExpectedFacts;
 
@@ -145,6 +146,20 @@ pub struct MediaCheckFinishedFileDispatch {
     pub original_expected: VerifyArtifactExpectedFacts,
 }
 
+/// `source` is the converted file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaScoreQualityDispatch {
+    pub schema: u32,
+    pub source: MediaSourceRef,
+    pub expected: VerifyArtifactExpectedFacts,
+    pub original: MediaSourceRef,
+    pub original_expected: VerifyArtifactExpectedFacts,
+    /// Names of scorers that one worker has.
+    pub scorers: Vec<String>,
+    pub changes: PictureChanges,
+}
+
 /// Handle-shaped dispatch envelope for one byte-touching media operation.
 ///
 /// Tagged enum over annotated content structs per the durable-payload rule:
@@ -161,6 +176,7 @@ pub enum MediaDispatch {
     BackUpFile(MediaBackUpFileDispatch),
     VerifyArtifact(MediaVerifyArtifactDispatch),
     CheckFinishedFile(MediaCheckFinishedFileDispatch),
+    ScoreQuality(MediaScoreQualityDispatch),
 }
 
 impl MediaDispatch {
@@ -176,6 +192,7 @@ impl MediaDispatch {
             Self::BackUpFile(dispatch) => dispatch.schema,
             Self::VerifyArtifact(dispatch) => dispatch.schema,
             Self::CheckFinishedFile(dispatch) => dispatch.schema,
+            Self::ScoreQuality(dispatch) => dispatch.schema,
         }
     }
 }

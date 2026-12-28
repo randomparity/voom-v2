@@ -49,17 +49,20 @@ fn log(new: usize, old: usize) -> Output {
 
 #[test]
 fn both_videos_must_have_the_same_number_of_frames() {
-    assert!(check_frames(&log(96, 96), 96).is_ok());
+    assert!(check_frames(&log(96, 96), 96, 1, false).is_ok());
     // A sample starts between two key frames, so more frames of the source are decoded.
-    assert!(check_frames(&log(96, 130), 96).is_ok());
+    assert!(check_frames(&log(96, 130), 96, 1, false).is_ok());
     for (new, old, scored) in [(194, 336, 336), (100, 50, 100), (0, 0, 0), (96, 96, 95)] {
-        assert!(check_frames(&log(new, old), scored).is_err(), "{new} {old}");
+        assert!(
+            check_frames(&log(new, old), scored, 1, false).is_err(),
+            "{new} {old}"
+        );
     }
     let silent = Output {
         stderr: Vec::new(),
         ..log(1, 1)
     };
-    assert!(check_frames(&silent, 1).is_err());
+    assert!(check_frames(&silent, 1, 1, false).is_err());
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Remote node and lease heartbeat refresh.
 
 use time::Duration;
-use voom_core::{VoomError, WorkerReadiness};
+use voom_core::{OperationKind, VoomError, WorkerReadiness};
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{IdempotencyOutcome, RemoteIdempotencyInput};
 
@@ -12,6 +12,7 @@ use crate::cases::execution::remote_execution::{
     RemoteNodeHeartbeatOutcome, RemoteWorkerReadinessInput, RemoteWorkerReadinessOutcome,
     ReplayRoute, decode_replay, is_remote_replayable_error,
 };
+use crate::cases::media::score_quality::SCORERS;
 
 impl ControlPlane {
     /// Record a remote node heartbeat.
@@ -150,8 +151,25 @@ impl ControlPlane {
             )
             .await?;
         if input.readiness == WorkerReadiness::Ready {
-            self.workers()
-                .set_quality_metrics_in_tx(&mut tx, worker.id, &input.quality_metrics)
+            let workers = self.workers();
+            let metrics = &input.quality_metrics;
+            workers
+                .set_reported_in_tx(
+                    &mut tx,
+                    worker.id,
+                    OperationKind::TranscodeVideo,
+                    "quality_metrics",
+                    metrics,
+                )
+                .await?;
+            workers
+                .set_reported_in_tx(
+                    &mut tx,
+                    worker.id,
+                    OperationKind::ScoreQuality,
+                    SCORERS,
+                    &input.scorers,
+                )
                 .await?;
         }
         let outcome = RemoteWorkerReadinessOutcome {

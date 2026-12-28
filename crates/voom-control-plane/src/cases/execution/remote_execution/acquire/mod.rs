@@ -9,6 +9,7 @@ use crate::cases::execution::remote_execution::{
     ROUTE_ACQUIRE, RemoteAcquireInput, RemoteAcquireOutcome, RemoteArtifactAccessPlan,
     RemoteLeaseDispatch, is_remote_replayable_error,
 };
+use crate::cases::media::score_quality::{has_scorers, is_score};
 use crate::scheduler::{SchedulerCandidate, SchedulerScorer, ScoreDecision, ScoreOutcome};
 use crate::video_hardware::{
     CandidateCompatibility, MetricProof, assign_owner_node_hardware,
@@ -392,6 +393,7 @@ impl ControlPlane {
         let mut candidates = Vec::with_capacity(tickets.len());
         let mut assignment_by_ticket = HashMap::new();
         let device = self.transcode_device_in_tx(tx, input.worker_id).await?;
+        let scorers = self.scorers_of_worker_in_tx(tx, input.worker_id).await?;
         for ticket in &tickets {
             let mut eligibility =
                 if let Some(eligibility) = eligibility_by_operation.get(&ticket.kind).cloned() {
@@ -435,6 +437,9 @@ impl ControlPlane {
                     }
                     CandidateCompatibility::Compatible(None) => {}
                 }
+            }
+            if is_score(&ticket.kind) && !has_scorers(&scorers, ticket) {
+                eligibility.has_capability = false;
             }
             candidates.push(candidate_from_ticket(
                 input,

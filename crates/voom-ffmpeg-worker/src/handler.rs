@@ -3,6 +3,7 @@ mod binding;
 mod check;
 mod contract;
 mod copy_checks;
+mod score;
 mod stream;
 mod verify;
 mod video;
@@ -24,6 +25,7 @@ use voom_worker_protocol::{
 
 pub use audio::{handle_extract_audio, handle_transcode_audio};
 pub use check::handle_check_finished_file;
+pub use score::handle_score_quality;
 use stream::{decode_payload, error_dispatch, stream_operation};
 pub use video::handle_transcode_video;
 
@@ -144,6 +146,17 @@ pub fn operation_handler(config: FfmpegConfig) -> OperationHandler {
     Arc::new(move |req| handle_operation_with_config(req, Some(config.clone())))
 }
 
+const fn is_supported(operation: OperationKind) -> bool {
+    matches!(
+        operation,
+        OperationKind::TranscodeVideo
+            | OperationKind::TranscodeAudio
+            | OperationKind::ExtractAudio
+            | OperationKind::CheckFinishedFile
+            | OperationKind::ScoreQuality
+    )
+}
+
 fn handle_operation_with_config(
     req: OperationRequest,
     config: Option<FfmpegConfig>,
@@ -152,13 +165,7 @@ fn handle_operation_with_config(
         let lease_id = req.lease_id;
         let accepted_at = OffsetDateTime::now_utc();
         let operation = req.operation;
-        if !matches!(
-            operation,
-            OperationKind::TranscodeVideo
-                | OperationKind::TranscodeAudio
-                | OperationKind::ExtractAudio
-                | OperationKind::CheckFinishedFile
-        ) {
+        if !is_supported(operation) {
             return Err(ProtocolError::UnknownOperation {
                 name: format!("{operation:?}"),
             });
@@ -246,6 +253,7 @@ fn handle_operation_with_config(
                 )
             }
             OperationKind::CheckFinishedFile => check::run(req, accepted_at, config, tool_runs),
+            OperationKind::ScoreQuality => score::run(req, accepted_at, config, tool_runs),
             _ => unreachable!("unsupported operation returned before config validation"),
         }
     })

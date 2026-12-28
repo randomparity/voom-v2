@@ -21,7 +21,7 @@ use rand::rngs::StdRng;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use voom_core::{NodeIncarnationId, VoomError, WorkerId, WorkerReadiness};
+use voom_core::{NodeIncarnationId, VoomError, WorkerId};
 
 pub(super) const RESTART_DELAY: Duration = Duration::from_millis(250);
 
@@ -164,6 +164,9 @@ pub(super) async fn run_coordinator(
                 .await
                 {
                     Ok(restarted) => child = restarted,
+                    Err(CoordinatorExit::RestartExhausted) if context.worker.only_scores() => {
+                        return without_scorer(&context, &mut shutdown).await;
+                    }
                     Err(exit) => return exit,
                 }
             }
@@ -173,6 +176,25 @@ pub(super) async fn run_coordinator(
             CoordinatorEvent::PollElapsed => {}
         }
     }
+}
+
+/// Waits for the end of the agent, whose other workers go on. The control plane already has this
+/// worker as not ready.
+async fn without_scorer(
+    context: &CoordinatorContext,
+    shutdown: &mut watch::Receiver<ShutdownKind>,
+) -> CoordinatorExit {
+    tracing::error!(
+        event = "scorer_worker_given_up",
+        worker = context.worker.name,
+        "a worker that only scores quality ended too often; the node agent goes on without it \
+         until it is started again"
+    );
+    // An error means that the agent has ended.
+    let _ = shutdown
+        .wait_for(|kind| *kind != ShutdownKind::Running)
+        .await;
+    CoordinatorExit::Shutdown(LeaseSettlement::Completed)
 }
 
 /// Await `work`, abandoning it once a shutdown is in flight.
@@ -231,8 +253,7 @@ pub(super) async fn restart_after_child_exit(
             context.node_id,
             context.incarnation_id,
             context.worker_id,
-            WorkerReadiness::NotReady,
-            &[],
+            None,
         ),
     )
     .await;
@@ -267,8 +288,7 @@ pub(super) async fn restart_after_child_exit(
             context.node_id,
             context.incarnation_id,
             context.worker_id,
-            WorkerReadiness::Ready,
-            restarted.quality_metrics(),
+            Some(restarted.bound()),
         ),
     )
     .await;

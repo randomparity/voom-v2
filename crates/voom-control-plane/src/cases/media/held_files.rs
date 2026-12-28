@@ -113,6 +113,13 @@ impl ControlPlane {
                 newest.id
             )));
         }
+        let checks = self.quality_checks();
+        let original = swap.original_version_id;
+        if let Some(check) = checks.waiting_for_original_in_tx(tx, original, now).await? {
+            return Ok(Some(format!(
+                "the held file was not deleted: quality check {check} still needs it"
+            )));
+        }
         for version in [swap.original_version_id, swap.converted_version_id] {
             match evaluate_commit_safety_gate(self, tx, asset, version, now).await {
                 Ok(_) => {}

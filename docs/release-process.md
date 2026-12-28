@@ -169,6 +169,14 @@ the empty table `storage_space`. An older binary refuses the migrated database w
 put every held original back with `voom original undo`: an older binary does not know where it is. A
 deleted original cannot be put back.
 
+**Quality scorers / protocol 19 (ADR 0189).** Persisted `media_dispatch.schema` advances to 19 with
+the worker protocol, so let running jobs finish, then drain or operator-disposition unfinished media
+work of older schemas exactly as for protocol 5 above. Upgrade the control plane, every node agent and
+every bundled worker together. Migration 0061 adds the empty tables `quality_checks` and
+`quality_check_scorers`. An older binary refuses the migrated database with `DB_SCHEMA_TOO_NEW`, so
+rolling back needs the pre-upgrade database snapshot. Scoring needs `score_quality` in the operations
+of a worker; an older agent refuses that configuration.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the
@@ -202,6 +210,7 @@ WHERE state NOT IN ('succeeded', 'failed', 'cancelled')
     'synthetic.workflow.operation.extract_audio',
     'synthetic.workflow.operation.verify_artifact',
     'synthetic.workflow.operation.check_finished_file',
+    'synthetic.workflow.operation.score_quality',
     'synthetic.workflow.operation.commit_artifact',
     'synthetic.workflow.operation.delete_artifact'
   )

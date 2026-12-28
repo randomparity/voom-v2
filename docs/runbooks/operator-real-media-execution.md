@@ -1211,6 +1211,8 @@ command names them and asks for `--root <ROOT_ID>`. The output has:
 - `runs`, newest first. Each phase lists its `decisions`, with the facts, conditions and values that
   were seen, and its `work`, with every attempt, failure and command.
 - `checks`, newest first: each `voom original check` of the file, with its result and commands.
+- `scoring`, newest first: each `voom quality score` of the file, with its commands. `voom quality show`
+  has the scores.
 - `replacements`, oldest first: each `voom original replace` of the file, and what became of it.
 - `scan_commands`: the FFprobe commands of the scans that found the file.
 
@@ -1247,6 +1249,42 @@ The FFmpeg worker of the node that owns the files needs `check_finished_file` in
 Add it, start the agent again and repeat the command if it says that no worker can compare files.
 The check does not judge picture quality and cannot find all damage. For example, a cut `.ts`,
 `.mpg`, `.vob` or `.ogv` file looks complete ([ADR 0183](../adr/0183-check-a-finished-file-against-its-original.md)).
+
+### Score the picture of a converted file
+
+`voom quality score "<path>"` compares the picture of a converted file with its original and stores
+the scores ([ADR 0189](../adr/0189-scorers-are-workers.md)). It changes no file. The path can be either
+file, and the original can be a held one. `--job <JOB_ID>` scores every converted file of a job. An
+episode takes a few minutes. With `--no-wait` the command ends at once.
+
+The FFmpeg worker has these scorers:
+
+| Scorer | Measures | Meaning |
+|---|---|---|
+| `vmaf` | `average`, `worst_scenes` | likeness to the original, up to 100. `worst_scenes`: one scene of twenty is worse |
+| `banding` | `new`, `original`, `added` | visible steps in smooth areas such as skies, 0 to 24. About 5 is slightly annoying |
+| `xpsnr` | `average`, `worst_scenes` | likeness in dB, measured another way |
+
+VMAF does not see banding, so look at both. Without `--scorer <NAME>` all scorers of the node's workers
+are used.
+
+`voom quality show "<path>"` shows the newest scores with the times of the weakest scenes.
+`voom quality list` shows the newest scores of every file, and `--require` keeps only the files that
+miss a limit, the worst first. This uses the stored scores and is fast:
+
+```bash
+voom quality list --require "vmaf.worst_scenes >= 88" --require "banding.added <= 2"
+```
+
+The exit code of `score` is 2 if a scorer failed; the reason is in the output, together with the scores
+of the others. HDR video is not scored. If the original is replaced while its check waits, the check
+fails; request it again.
+
+A held original is not deleted while a check of it waits or runs, for seven days at most.
+
+A worker of the node that owns the files needs `score_quality` in its `operations`. Add it to the
+FFmpeg worker and start the agent again. When it starts, the worker tests what its FFmpeg can do and
+leaves out scorers that do not work. `banding` needs a libvmaf with CAMBI.
 
 ### Replace an original with its converted file
 

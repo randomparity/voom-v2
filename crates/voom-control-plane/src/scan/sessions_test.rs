@@ -2212,6 +2212,7 @@ async fn leased_scan(
             worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap();

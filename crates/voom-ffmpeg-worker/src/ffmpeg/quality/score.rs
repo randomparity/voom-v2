@@ -16,7 +16,7 @@ use super::super::{FfmpegConfig, FfmpegError};
 
 /// XPSNR has no value for a frame without any difference, and grows without limit near it.
 const HIGHEST_XPSNR: f64 = 60.0;
-const SCENE_MS: u64 = 4000;
+pub(super) const SCENE_MS: u64 = 4000;
 
 /// How the frames of one job are compared.
 #[derive(Debug, Clone)]
@@ -53,29 +53,8 @@ impl Scoring {
         let stem = encoded.file_stem().ok_or_else(unusable)?;
         let log_name = format!("{}.scores", stem.to_string_lossy());
         let log = folder.join(&log_name);
-        let measure = || {
-            let mut command = Command::new(&config.ffmpeg_path);
-            // The number of decoded frames is written only at this log level.
-            command
-                .current_dir(folder)
-                .args(["-hide_banner", "-nostdin", "-nostats", "-v", "verbose"])
-                .arg("-i")
-                .arg(encoded)
-                .args(KEEP_FILTERS)
-                .args(sample)
-                .arg("-i")
-                .arg(source)
-                .arg("-filter_complex")
-                .arg(self.graph(&log_name))
-                .args(["-fps_mode", "passthrough", "-f", "null", "-"])
-                .kill_on_drop(true);
-            run_ffmpeg_command(config, command, ToolRunPurpose::Score)
-        };
-        let output = match measure().await {
-            // libvmaf before 3.1.0 has a race that rarely crashes FFmpeg (Netflix/vmaf#1298).
-            Err(FfmpegError::Crashed(_)) => measure().await?,
-            other => other?,
-        };
+        let graph = self.graph(&log_name);
+        let output = compare(config, folder, (encoded, source), sample, &graph, &[]).await?;
         let metric = self.metric;
         let scores = tokio::task::spawn_blocking(move || {
             let scores = read_scores(metric, &log);
@@ -86,7 +65,7 @@ impl Scoring {
         .map_err(|err| failed(&err))?
         .map_err(|err| failed(&err))?;
         check_picture(&output)?;
-        check_frames(&output, scores.len())?;
+        check_frames(&output, scores.len(), 1, false)?;
         Ok(scores)
     }
 
@@ -116,7 +95,41 @@ impl Scoring {
     }
 }
 
-fn failed(error: &impl ToString) -> FfmpegError {
+/// Reads a new video and its source, or a sample of the source, through one filter graph.
+pub(super) async fn compare(
+    config: &FfmpegConfig,
+    folder: &Path,
+    (new, source): (&Path, &Path),
+    sample: &[OsString],
+    graph: &str,
+    maps: &[&str],
+) -> Result<Output, FfmpegError> {
+    let measure = || {
+        let mut command = Command::new(&config.ffmpeg_path);
+        // The number of decoded frames is written only at this log level.
+        command
+            .current_dir(folder)
+            .args(["-hide_banner", "-nostdin", "-nostats", "-v", "verbose"])
+            .arg("-i")
+            .arg(new)
+            .args(KEEP_FILTERS)
+            .args(sample)
+            .arg("-i")
+            .arg(source)
+            .args(["-filter_complex", graph])
+            .args(maps)
+            .args(["-fps_mode", "passthrough", "-f", "null", "-"])
+            .kill_on_drop(true);
+        run_ffmpeg_command(config, command, ToolRunPurpose::Score)
+    };
+    match measure().await {
+        // libvmaf before 3.1.0 has a race that rarely crashes FFmpeg (Netflix/vmaf#1298).
+        Err(FfmpegError::Crashed(_)) => measure().await,
+        other => other,
+    }
+}
+
+pub(super) fn failed(error: &impl ToString) -> FfmpegError {
     FfmpegError::FfmpegFailed(format!(
         "the quality could not be measured: {}",
         error.to_string()
@@ -124,37 +137,55 @@ fn failed(error: &impl ToString) -> FfmpegError {
 }
 
 fn read_scores(metric: QualityMetric, log: &Path) -> Result<Vec<f64>, String> {
-    let file = std::fs::File::open(log).map_err(|err| err.to_string())?;
-    let lines = BufReader::new(file)
-        .lines()
-        .map(|line| line.map_err(|err| err.to_string()));
+    let lines = read_log(log)?;
     match metric {
         QualityMetric::Vmaf => vmaf_scores(lines),
         QualityMetric::Xpsnr => xpsnr_scores(lines),
     }
 }
 
-fn vmaf_scores(
+pub(super) fn read_log(
+    log: &Path,
+) -> Result<impl Iterator<Item = Result<String, String>> + use<>, String> {
+    let file = std::fs::File::open(log).map_err(|err| err.to_string())?;
+    Ok(BufReader::new(file)
+        .lines()
+        .map(|line| line.map_err(|err| err.to_string())))
+}
+
+fn vmaf_scores(lines: impl Iterator<Item = Result<String, String>>) -> Result<Vec<f64>, String> {
+    let mut scores = Vec::new();
+    libvmaf_columns(lines, &mut [("vmaf", &mut scores)])?;
+    Ok(scores)
+}
+
+/// Adds the values of each named column to its list.
+pub(super) fn libvmaf_columns(
     mut lines: impl Iterator<Item = Result<String, String>>,
-) -> Result<Vec<f64>, String> {
+    wanted: &mut [(&str, &mut Vec<f64>)],
+) -> Result<(), String> {
     let header = lines.next().ok_or("the score file is empty")??;
-    let column = header
-        .split(',')
-        .position(|name| name == "vmaf")
-        .ok_or("the score file has no column `vmaf`")?;
-    lines
-        .map(|line| {
-            let line = line?;
-            line.split(',')
-                .nth(column)
-                .and_then(score)
-                .ok_or_else(|| format!("no score in the line `{line}`"))
-        })
-        .collect()
+    let position = |(wanted, _): &(&str, _)| {
+        let mut names = header.split(',');
+        names
+            .position(|name| name == *wanted)
+            .ok_or_else(|| format!("the score file has no column `{wanted}`"))
+    };
+    let columns = wanted.iter().map(position).collect::<Result<Vec<_>, _>>()?;
+    for line in lines {
+        let line = line?;
+        for (column, (_, scores)) in columns.iter().zip(&mut *wanted) {
+            let value = line.split(',').nth(*column).and_then(score);
+            scores.push(value.ok_or_else(|| format!("no score in the line `{line}`"))?);
+        }
+    }
+    Ok(())
 }
 
 /// Takes the score of the brightness. The file ends with a summary.
-fn xpsnr_scores(lines: impl Iterator<Item = Result<String, String>>) -> Result<Vec<f64>, String> {
+pub(super) fn xpsnr_scores(
+    lines: impl Iterator<Item = Result<String, String>>,
+) -> Result<Vec<f64>, String> {
     lines
         .filter(|line| line.as_ref().map_or(true, |line| line.starts_with("n:")))
         .map(|line| {
@@ -180,7 +211,7 @@ fn score(text: &str) -> Option<f64> {
 /// the size, format and colours of the first one, and what a part loses by that shows in no score,
 /// because the source goes through the same filters. Only colours that are unstated at the start may
 /// be stated later: they are not converted.
-fn check_picture(output: &Output) -> Result<(), FfmpegError> {
+pub(super) fn check_picture(output: &Output) -> Result<(), FfmpegError> {
     let log = String::from_utf8_lossy(&output.stderr);
     let changes = log
         .lines()
@@ -222,7 +253,7 @@ fn check_picture(output: &Output) -> Result<(), FfmpegError> {
 
 fn changing(change: &str) -> FfmpegError {
     FfmpegError::UnsupportedInput(format!(
-        "a video with a quality target needs the same kind of picture from start to end, but \
+        "to measure its quality, a video needs the same kind of picture from start to end, but \
          {change}"
     ))
 }
@@ -281,8 +312,17 @@ fn rotation_changes(frames: &[u8]) -> Result<bool, FfmpegError> {
     Ok(matrices.any(|matrix| matrix != first))
 }
 
-/// The filters repeat the last frame of the shorter video without a word.
-fn check_frames(output: &Output, scored: usize) -> Result<(), FfmpegError> {
+/// The filters repeat the last frame of the shorter video without a word. `scored` frames were
+/// compared, each `every` frames apart. Returns the number of frames of the new video.
+///
+/// With `same_length`, both videos must have the same number: when a conversion left out or doubled
+/// frames, those after them have other positions.
+pub(super) fn check_frames(
+    output: &Output,
+    scored: usize,
+    every: usize,
+    same_length: bool,
+) -> Result<usize, FfmpegError> {
     let log = String::from_utf8_lossy(&output.stderr);
     let decoded = |input: &str| {
         log.lines()
@@ -297,12 +337,18 @@ fn check_frames(output: &Output, scored: usize) -> Result<(), FfmpegError> {
         return Err(failed(&"FFmpeg did not report how many frames it decoded"));
     };
     // `old` also counts frames ahead of the start of a sample.
-    if scored == 0 || scored != new || old < new {
+    if same_length && new != old {
+        return Err(FfmpegError::UnsupportedInput(format!(
+            "frames are compared by their position, but the converted video has {new} and the \
+             original {old}"
+        )));
+    }
+    if scored == 0 || scored != new.div_ceil(every) || old < new {
         return Err(FfmpegError::OutputFactsMismatch(format!(
             "the new video has {new} frames, but {scored} were compared and its source has {old}"
         )));
     }
-    Ok(())
+    Ok(new)
 }
 
 /// Average and worst scenes of a whole video that lasts `duration_ms`.

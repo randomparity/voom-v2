@@ -114,6 +114,7 @@ pub async fn seed_scanned_files(
         worker_id: activation.workers[0].worker_id,
         readiness: WorkerReadiness::Ready,
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     })
     .await?;
 

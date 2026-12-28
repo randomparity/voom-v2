@@ -25,7 +25,8 @@ pub(crate) use audio_args::{audio_encoder, pcm_precision};
 pub use cover_art::CoverArt;
 pub use mp4_text::Mp4Track;
 pub use probe::probe_input;
-pub(crate) use quality::{convert_to_target, quality_test_graphs};
+pub use quality::BuiltInScorer;
+pub(crate) use quality::{BANDING_TEST_GRAPH, convert_to_target, quality_test_graphs, score_files};
 pub use tag::SourceTags;
 pub use video::run_ffmpeg_transcode;
 
@@ -138,6 +139,7 @@ pub struct FfmpegConfig {
     /// Processor threads that one job uses to calculate scores.
     scoring_threads: usize,
     quality_metrics: BTreeSet<QualityMetric>,
+    scorers: Vec<BuiltInScorer>,
     checked_options: options::CheckedOptions,
 }
 
@@ -170,6 +172,7 @@ impl FfmpegConfig {
             progress: Progress::default(),
             scoring_threads: 1,
             quality_metrics: QualityMetric::ALL.into(),
+            scorers: Vec::new(),
             checked_options: options::CheckedOptions::default(),
             available_audio_encoders: ALL_AUDIO_ENCODERS
                 .iter()
@@ -283,6 +286,13 @@ impl FfmpegConfig {
         metrics: impl IntoIterator<Item = QualityMetric>,
     ) -> Self {
         self.quality_metrics = metrics.into_iter().collect();
+        self
+    }
+
+    /// Sets the scorers for finished files that this build proved.
+    #[must_use]
+    pub fn with_scorers(mut self, scorers: Vec<BuiltInScorer>) -> Self {
+        self.scorers = scorers;
         self
     }
 
@@ -418,6 +428,7 @@ pub struct InputProbe {
     pub encoder_frame_rate: Option<(u64, u64)>,
     /// Unit of the video's frame times in seconds, as a fraction.
     pub time_base: Option<(u64, u64)>,
+    pub is_hdr: bool,
     pub duration_ms: Option<u64>,
     pub tags: SourceTags,
 }

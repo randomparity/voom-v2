@@ -479,7 +479,7 @@ const DEINTERLACE_FILTER: &str = "bwdif=mode=send_frame:parity=auto:deint=interl
 /// `FFmpeg` would take BT.601 for unstated colours, and convert a later part that states BT.709. The
 /// new video states no colours either, so its pictures must stay as they are. The pixel format is
 /// that of the source, so that it changes only after the other filters.
-fn same_as_first(source: VideoTranscodeInput<'_>) -> String {
+pub(super) fn same_as_first(source: VideoTranscodeInput<'_>) -> String {
     let unstated = if source.unstated_colour.contains(&"colorspace") {
         "setparams=colorspace=unknown,"
     } else {
@@ -500,20 +500,21 @@ pub(super) fn keeps_filters(profile: &TranscodeVideoProfile) -> bool {
     profile.quality_target.is_some() && !on_gpu
 }
 
-/// Deinterlacing comes before the size limit: scaling down would mix the two fields of a frame.
-///
 /// The deinterlacer would skip every frame of an interlaced source whose codec does not mark them,
 /// so they get their field order here.
+pub(super) fn deinterlace_filter(source: VideoTranscodeInput<'_>) -> String {
+    source.unmarked_field_order.map_or_else(
+        || DEINTERLACE_FILTER.to_owned(),
+        |order| format!("setfield={order},{DEINTERLACE_FILTER}"),
+    )
+}
+
+/// Deinterlacing comes before the size limit: scaling down would mix the two fields of a frame.
 pub(super) fn cpu_filters(
     profile: &TranscodeVideoProfile,
     source: VideoTranscodeInput<'_>,
 ) -> Option<String> {
-    let deinterlace = (!profile.deinterlace.is_off()).then(|| {
-        source.unmarked_field_order.map_or_else(
-            || DEINTERLACE_FILTER.to_owned(),
-            |order| format!("setfield={order},{DEINTERLACE_FILTER}"),
-        )
-    });
+    let deinterlace = (!profile.deinterlace.is_off()).then(|| deinterlace_filter(source));
     let filters: Vec<String> = profile
         .quality_target
         .map(|_| same_as_first(source))

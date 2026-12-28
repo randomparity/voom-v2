@@ -71,8 +71,11 @@ fn mapping() -> Vec<(OperationKind, ExpectedCell)> {
                 vec![root_entry(&[Read, Delete])],
             )),
         ),
+        (
+            OperationKind::ScoreQuality,
+            Some((vec![location_entry(&[Read])], vec![root_entry(&[Read])])),
+        ),
         (OperationKind::IdentifyMedia, None),
-        (OperationKind::ScoreQuality, None),
         (OperationKind::SyncExternalSystem, None),
     ]
 }
@@ -316,23 +319,33 @@ fn declare_stamps_the_destination_it_declares() {
 }
 
 #[test]
-fn the_check_of_a_finished_file_reads_two_locations() {
+fn a_comparison_with_the_original_reads_two_locations() {
     let other = (StorageRootId(3), FileLocationId(9));
     let pair = TicketStorageSource::Pair {
         finished: (ROOT, LOCATION),
-        original: other,
+        original: (other.0, Some(other.1)),
     };
 
-    let declared = declaration_for(OperationKind::CheckFinishedFile, Some(&pair), None)
-        .unwrap()
-        .unwrap();
-
     let original = entry(location_target(other.0, other.1), &[Read]);
-    assert_eq!(
-        declared.entries(),
-        [original, location_entry(&[Read])].as_slice()
-    );
+    let expected = [original, location_entry(&[Read])];
+    for operation in [
+        OperationKind::CheckFinishedFile,
+        OperationKind::ScoreQuality,
+    ] {
+        let declared = declaration_for(operation, Some(&pair), None);
+        let declared = declared.unwrap().unwrap();
+        assert_eq!(declared.entries(), expected.as_slice(), "{operation:?}");
+    }
     assert!(declaration_for(OperationKind::ProbeFile, Some(&pair), None).is_err());
+    let held = TicketStorageSource::Pair {
+        finished: (ROOT, LOCATION),
+        original: (ROOT, None),
+    };
+    let declared = declaration_for(OperationKind::ScoreQuality, Some(&held), None);
+    let declared = declared.unwrap().unwrap();
+    let whole_root = entry(root_target(ROOT), &[Read]);
+    assert_eq!(declared.entries(), [whole_root, location_entry(&[Read])]);
+    assert!(declaration_for(OperationKind::CheckFinishedFile, Some(&held), None).is_err());
     for source in [location_source(), root_source()] {
         assert!(declaration_for(OperationKind::CheckFinishedFile, Some(&source), None).is_err());
     }

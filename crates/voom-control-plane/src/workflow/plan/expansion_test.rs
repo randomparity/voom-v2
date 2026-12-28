@@ -139,7 +139,7 @@ async fn quality_completion_creates_exactly_selected_transform_based_on_needs_tr
                 .seed_succeeded_ticket_in_branch(
                     "quality",
                     rooted_branch_context(branch_id, location_id, Some("h264")),
-                    OperationKind::ScoreQuality,
+                    OperationKind::IdentifyMedia,
                     serde_json::json!({}),
                     serde_json::json!({ "needs_transcode": needs_transcode }),
                 )
@@ -457,7 +457,7 @@ async fn expansion_promotes_existing_pending_ticket_after_restart() {
         )
         .await;
     let quality = fixture
-        .seed_pending_ticket("quality", "file-001", OperationKind::ScoreQuality)
+        .seed_pending_ticket("quality", "file-001", OperationKind::IdentifyMedia)
         .await;
     fixture.add_dependency(quality.id, probe.id).await;
 
@@ -498,7 +498,7 @@ async fn quality_completion_remux_child_renders_dispatch_envelope() {
         .seed_succeeded_ticket_in_branch(
             "quality",
             branch,
-            OperationKind::ScoreQuality,
+            OperationKind::IdentifyMedia,
             serde_json::json!({}),
             serde_json::json!({"needs_transcode": false}),
         )
@@ -564,7 +564,7 @@ async fn remux_child_declares_write_on_the_staging_root_its_envelope_writes() {
         .seed_succeeded_ticket_in_branch(
             "quality",
             branch,
-            OperationKind::ScoreQuality,
+            OperationKind::IdentifyMedia,
             serde_json::json!({}),
             serde_json::json!({"needs_transcode": false}),
         )
@@ -772,10 +772,10 @@ async fn expansion_rejects_pre_existing_duplicate_workflow_tickets() {
         )
         .await;
     fixture
-        .seed_pending_ticket("quality", "file-001", OperationKind::ScoreQuality)
+        .seed_pending_ticket("quality", "file-001", OperationKind::IdentifyMedia)
         .await;
     fixture
-        .seed_pending_ticket("quality", "file-001", OperationKind::ScoreQuality)
+        .seed_pending_ticket("quality", "file-001", OperationKind::IdentifyMedia)
         .await;
 
     let err = expand_probe_completion(&fixture.ctx(), "file-001", &probe)
@@ -1286,7 +1286,7 @@ fn node_ids(tickets: &[Ticket]) -> Vec<String> {
 }
 
 fn branch_for_seed(branch_id: &str, operation: OperationKind) -> BranchContext {
-    if operation == OperationKind::ScoreQuality {
+    if operation == OperationKind::IdentifyMedia {
         branch_context_with_probe_codec(branch_id, "h264")
     } else {
         BranchContext {
@@ -1437,7 +1437,7 @@ fn format_time(t: OffsetDateTime) -> String {
 // declaration would then agree.
 
 fn payload(rendered: Value) -> WorkflowTicketPayload {
-    // score_quality is the hop that matters: it is not byte-touching, so the
+    // This step is the hop that matters: it is not byte-touching, so the
     // payload gate never inspects its rendered_payload, yet its two source fields
     // decide what its byte-touching children may declare.
     WorkflowTicketPayload::new_for_test(
@@ -1445,7 +1445,7 @@ fn payload(rendered: Value) -> WorkflowTicketPayload {
         "plan",
         "quality",
         "file-000",
-        OperationKind::ScoreQuality,
+        OperationKind::IdentifyMedia,
         rendered,
     )
 }

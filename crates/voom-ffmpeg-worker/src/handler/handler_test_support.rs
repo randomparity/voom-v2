@@ -153,6 +153,7 @@ pub(super) fn input_probe_with_codec(codec: &str) -> InputProbe {
         frame_rate: None,
         encoder_frame_rate: None,
         time_base: None,
+        is_hdr: false,
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,

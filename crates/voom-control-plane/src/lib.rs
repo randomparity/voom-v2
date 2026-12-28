@@ -46,7 +46,8 @@ use voom_store::repo::{
         artifact_access_plans::SqliteArtifactAccessPlanRepo,
         artifact_commit_intents::SqliteArtifactCommitIntentRepo, artifacts::SqliteArtifactRepo,
         backups::SqliteBackupRepo, bundles::SqliteBundleRepo, identity::SqliteIdentityRepo,
-        original_swaps::SqliteOriginalSwapRepo, use_leases::SqliteUseLeaseRepo,
+        original_swaps::SqliteOriginalSwapRepo, quality_checks::SqliteQualityCheckRepo,
+        use_leases::SqliteUseLeaseRepo,
     },
     policy::{
         policies::SqlitePolicyRepo, policy_inputs::SqlitePolicyInputRepo,
@@ -154,8 +155,11 @@ pub mod file {
     pub use crate::cases::media::original_swaps::{
         OriginalSwapInfo, ReplacementRequested, RootedPath,
     };
+    pub use crate::cases::media::score_quality::{
+        FileNotScored, QualityCheck, QualityLimit, ScorerOutcome, ScorerState,
+    };
     pub use voom_worker_protocol::{
-        CheckFinishedFileResult, OriginalSwapReport, OriginalSwapsOpenRequest,
+        CheckFinishedFileResult, OriginalSwapReport, OriginalSwapsOpenRequest, ScorerDescription,
     };
 }
 
@@ -386,6 +390,7 @@ repo_views! {
         policy_decisions: SqlitePolicyDecisionRepo,
         file_history: SqliteFileHistoryRepo,
         original_swaps: SqliteOriginalSwapRepo,
+        quality_checks: SqliteQualityCheckRepo,
     }
 }
 

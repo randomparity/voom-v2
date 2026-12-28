@@ -43,6 +43,7 @@ fn readiness_parser_accepts_strict_structured_accelerator_metadata() {
         addr: SocketAddr::V4("127.0.0.1:4321".parse().unwrap()),
         accelerator: Some(vaapi_descriptor()),
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     };
     let line = format!("BOUND {}", serde_json::to_string(&bound).unwrap());
     assert_eq!(parse_bound_line(&line).unwrap(), bound);
@@ -215,6 +216,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
         addr: SocketAddr::V4(server.bound()),
         accelerator: Some(descriptor.clone()),
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     };
     fixture.write(
         &format!("BOUND {}", serde_json::to_string(&bound).unwrap()),
@@ -281,6 +283,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
         addr: SocketAddr::V4(server.bound()),
         accelerator: Some(VideoAcceleratorDescriptor::Nvidia(mismatched)),
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     };
     fixture.write(
         &format!("BOUND {}", serde_json::to_string(&bound).unwrap()),
@@ -408,6 +411,34 @@ async fn partial_startup_failure_reaps_every_started_sibling() {
     assert!(result.is_err());
     assert_reaped(valid.record().pid);
     assert_reaped(invalid.record().pid);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_only_scores_and_does_not_start_is_left_out() {
+    let valid_credentials = credentials(4, 1, "valid-secret");
+    let server = identity_server(valid_credentials.clone()).await;
+    let valid = ChildFixture::new();
+    valid.write(&format!("BOUND addr={}", server.bound()), 0, true, false);
+    let broken = ChildFixture::new();
+    broken.write("not readiness", 0, true, false);
+    let supervisor = ChildSupervisor::with_timeouts(
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    );
+    let mut scorer = broken.spec("scorer", credentials(5, 0, "scorer-secret"), &[]);
+    scorer.only_scores = true;
+
+    let children = supervisor
+        .start_all(vec![scorer, valid.spec("valid", valid_credentials, &[])])
+        .await
+        .unwrap();
+
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].spec().credentials().worker_id, WorkerId(4));
+    assert_reaped(broken.record().pid);
+    supervisor.shutdown_all(children).await.unwrap();
     server.stop().await;
 }
 

@@ -1,11 +1,12 @@
 //! Remote lease completion: success path and complete-evidence validation.
 
 use serde_json::Value as JsonValue;
-use voom_core::{FailureClass, NodeId, TicketId, VoomError, WorkerId};
+use voom_core::{FailureClass, NodeId, VoomError, WorkerId};
 use voom_store::StoreTx;
 use voom_store::repo::execution::remote_idempotency::{
     IdempotencyOutcome, RemoteIdempotencyInput, RemoteMutationReplay,
 };
+use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::media::artifact_access_plans::{
     ArtifactAccessPlan, ArtifactAccessPlanStatus,
 };
@@ -16,6 +17,7 @@ use crate::cases::execution::remote_execution::{
     RemoteCompleteInput, RemoteCompleteOutcome, ReplayRoute, ValidatedArtifactAccess,
     decode_replay, is_remote_replayable_error, remote_error_message, route_lease_complete,
 };
+use crate::cases::media::score_quality::{ReceivedScores, is_score};
 
 impl ControlPlane {
     /// Complete a held remote lease successfully.
@@ -178,11 +180,23 @@ impl ControlPlane {
                 ))
             })?;
         let evidence = validated_artifact_complete_evidence(&input.result, &plan)?;
-        self.require_dispatched_assignment_in_tx(tx, input, lease.ticket_id)
+        let ticket = self
+            .tickets()
+            .get_in_tx(tx, lease.ticket_id)
+            .await?
+            .ok_or_else(|| VoomError::database("held completion ticket disappeared".to_owned()))?;
+        self.require_dispatched_assignment_in_tx(tx, input, &ticket)
             .await?;
+        let scores = if is_score(&ticket.kind) {
+            let offered = self.scorers_of_worker_in_tx(tx, input.worker_id).await?;
+            Some(ReceivedScores::new(&ticket, &offered, &input.result)?)
+        } else {
+            None
+        };
         Ok(RemoteCompletePrepared {
             plan_id: plan.id,
             evidence,
+            scores,
         })
     }
 
@@ -192,13 +206,8 @@ impl ControlPlane {
         &self,
         tx: &mut StoreTx<'_>,
         input: &RemoteCompleteInput,
-        ticket_id: TicketId,
+        ticket: &Ticket,
     ) -> Result<(), VoomError> {
-        let ticket = self
-            .tickets()
-            .get_in_tx(tx, ticket_id)
-            .await?
-            .ok_or_else(|| VoomError::database("held completion ticket disappeared".to_owned()))?;
         let sent = self
             .dispatched_assignment_in_tx(tx, input.worker_id, &ticket.kind, &ticket.payload)
             .await?;
@@ -237,6 +246,9 @@ impl ControlPlane {
         let released = self
             .release_lease_in_tx(tx, input.lease_id, input.result.clone(), now)
             .await?;
+        if let Some(scores) = prepared.scores {
+            scores.store_in_tx(self, tx, released.ticket_id).await?;
+        }
         let outcome = RemoteCompleteOutcome {
             lease_id: released.id,
             ticket_id: released.ticket_id,
@@ -311,6 +323,8 @@ impl ControlPlane {
 pub(super) struct RemoteCompletePrepared {
     plan_id: u64,
     evidence: JsonValue,
+    /// Only a `score_quality` ticket has them.
+    scores: Option<ReceivedScores>,
 }
 
 pub(super) fn artifact_failure_status(

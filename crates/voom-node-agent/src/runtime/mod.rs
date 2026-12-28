@@ -30,9 +30,7 @@ use secrecy::SecretString;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use voom_core::{
-    NodeIncarnationEndReason, NodeIncarnationId, OperationKind, VoomError, WorkerReadiness,
-};
+use voom_core::{NodeIncarnationEndReason, NodeIncarnationId, OperationKind, VoomError};
 use voom_worker_protocol::{ClientHandle, WorkerCredentials};
 
 mod control_plane;
@@ -318,7 +316,9 @@ impl AgentRuntime {
                 }
             },
             Some(fatal) = fatal_rx.recv() => RuntimeExit::Fatal(fatal),
-            joined = coordinators.join_next() => coordinator_exit(joined),
+            joined = coordinators.join_next(), if !coordinators.is_empty() => {
+                coordinator_exit(joined)
+            }
         };
 
         let shutdown_kind = shutdown_kind_for_exit(&exit);
@@ -475,8 +475,7 @@ impl AgentRuntime {
                 self.config.config.node_id,
                 incarnation_id,
                 child.spec().credentials().worker_id,
-                WorkerReadiness::Ready,
-                child.quality_metrics(),
+                Some(child.bound()),
             )
             .await?;
         }

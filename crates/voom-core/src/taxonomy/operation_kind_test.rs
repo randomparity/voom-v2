@@ -95,7 +95,6 @@ fn from_wire_round_trips_every_variant_and_rejects_unknown() {
 fn byte_touching_classification_is_the_documented_split() {
     let not_byte_touching: &[OperationKind] = &[
         OperationKind::IdentifyMedia,
-        OperationKind::ScoreQuality,
         OperationKind::SyncExternalSystem,
     ];
     for operation in OperationKind::ALL {
@@ -111,7 +110,7 @@ fn byte_touching_classification_is_the_documented_split() {
             .iter()
             .filter(|operation| operation.is_byte_touching())
             .count(),
-        13
+        14
     );
 }
 
@@ -125,7 +124,7 @@ fn scan_library_is_byte_touching_and_identify_media_is_not() {
 
 #[test]
 fn node_local_media_dispatch_classification_is_the_envelope_family() {
-    // ADR 0075: exactly the eight byte-touching operations whose payloads
+    // ADR 0075: exactly the nine byte-touching operations whose payloads
     // carry a `media_dispatch` envelope and whose leases a node agent
     // executes. ScanLibrary keeps its scan-session pump; hash/edit/commit/
     // delete stay control-plane or non-media operations.
@@ -138,6 +137,7 @@ fn node_local_media_dispatch_classification_is_the_envelope_family() {
         OperationKind::BackUpFile,
         OperationKind::VerifyArtifact,
         OperationKind::CheckFinishedFile,
+        OperationKind::ScoreQuality,
     ];
     for operation in OperationKind::ALL {
         let expected = envelope_operations.contains(operation);
@@ -155,7 +155,7 @@ fn node_local_media_dispatch_classification_is_the_envelope_family() {
             );
         }
     }
-    assert_eq!(envelope_operations.len(), 8);
+    assert_eq!(envelope_operations.len(), 9);
 }
 
 #[test]

@@ -356,6 +356,28 @@ fn config_requires_ffmpeg_and_ffprobe_paths_for_every_ffmpeg_operation() {
     }
 }
 
+/// Only the program of a scorer knows whether it uses `FFmpeg`.
+#[test]
+fn a_worker_that_scores_can_name_its_ffmpeg_and_does_not_have_to() {
+    let fixture = ConfigFixture::new("token");
+    let ffmpeg = fixture.write_dependency("ffmpeg", true);
+    let ffprobe = fixture.write_dependency("ffprobe", true);
+    let document = fixture.document.replace(
+        "operations = [\"hash_file\"]",
+        "operations = [\"score_quality\"]",
+    );
+    let named = with_dependencies(
+        &document,
+        Some(ffmpeg.as_path()),
+        Some(ffprobe.as_path()),
+        None,
+    );
+    for document in [document, named] {
+        fixture.rewrite(&document);
+        AgentConfig::load(&fixture.config_path).unwrap();
+    }
+}
+
 #[test]
 fn config_rejects_unknown_fields_and_invalid_numeric_bounds() {
     let fixture = ConfigFixture::new("token");

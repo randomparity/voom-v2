@@ -62,6 +62,7 @@ async fn one_shot_nvenc_request_requires_configured_run_local_worker() {
         frame_rate: None,
         encoder_frame_rate: None,
         time_base: None,
+        is_hdr: false,
         tags: crate::ffmpeg::SourceTags::NONE,
         forced_subtitle_ordinals: Vec::new(),
         has_unnamed_subtitles: false,

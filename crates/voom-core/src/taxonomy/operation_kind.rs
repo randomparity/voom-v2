@@ -77,7 +77,7 @@ impl OperationKind {
     /// Whether this operation opens an artifact's bytes.
     ///
     /// A byte-touching operation must declare the storage it intends to access
-    /// (ADR 0069). The three excluded operations derive from facts an earlier
+    /// (ADR 0069). The two excluded operations derive from facts an earlier
     /// operation already recorded, or talk to an external system; none opens an
     /// artifact. `ScanLibrary` is included because it enumerates a root's
     /// contents.
@@ -98,16 +98,17 @@ impl OperationKind {
             | Self::ExtractAudio
             | Self::VerifyArtifact
             | Self::CheckFinishedFile
+            | Self::ScoreQuality
             | Self::CommitArtifact
             | Self::DeleteArtifact => true,
-            Self::IdentifyMedia | Self::ScoreQuality | Self::SyncExternalSystem => false,
+            Self::IdentifyMedia | Self::SyncExternalSystem => false,
         }
     }
 
     /// Whether this operation dispatches through the owner node's agent as a
     /// handle-shaped `MediaDispatch` envelope (ADR 0075) rather than a
     /// control-plane-side worker session.
-    /// Exactly the eight byte-touching operations whose payloads carry the
+    /// Exactly the byte-touching operations whose payloads carry the
     /// nested `media_dispatch` envelope and whose leases the node agent
     /// executes; `ScanLibrary` keeps its dedicated scan-session pump and the
     /// remaining byte-touching operations never touch media bytes.
@@ -125,14 +126,14 @@ impl OperationKind {
             | Self::TranscodeAudio
             | Self::ExtractAudio
             | Self::VerifyArtifact
-            | Self::CheckFinishedFile => true,
+            | Self::CheckFinishedFile
+            | Self::ScoreQuality => true,
             Self::ScanLibrary
             | Self::HashFile
             | Self::EditTracks
             | Self::CommitArtifact
             | Self::DeleteArtifact
             | Self::IdentifyMedia
-            | Self::ScoreQuality
             | Self::SyncExternalSystem => false,
         }
     }

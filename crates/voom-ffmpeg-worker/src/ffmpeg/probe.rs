@@ -246,6 +246,10 @@ pub async fn probe_input(config: &FfmpegConfig, path: &Path) -> Result<InputProb
         frame_rate: fraction(video_stream, "avg_frame_rate"),
         encoder_frame_rate: encoder_frame_rate(video_stream),
         time_base: fraction(video_stream, "time_base"),
+        is_hdr: matches!(
+            video_stream.get("color_transfer").and_then(Value::as_str),
+            Some("smpte2084" | "arib-std-b67")
+        ),
         duration_ms: video_duration_ms(&json, video_stream),
         tags: SourceTags::from_probe(&json),
         attachment_count: cover_art::attachment_count(&json),

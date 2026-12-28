@@ -27,7 +27,7 @@ use voom_worker_protocol::startup::{FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, Med
 use nvidia::validate_nvidia_uuid;
 use vaapi::{VAAPI_HEVC_ENCODER, vaapi_config_from_env_values};
 
-use crate::ffmpeg::quality_test_graphs;
+use crate::ffmpeg::{BANDING_TEST_GRAPH, BuiltInScorer, quality_test_graphs};
 
 use process::{
     PROBE_TIMEOUT, command_text, first_output_line, note_ffmpeg_version, parse_token,
@@ -64,6 +64,8 @@ pub struct FfmpegPreflight {
     pub deinterlace_filter: bool,
     /// The metrics with which this build scored a test picture.
     pub quality_metrics: Vec<QualityMetric>,
+    /// The scorers for finished files with which this build scored a test picture.
+    pub scorers: Vec<BuiltInScorer>,
     pub matroska_muxer: String,
     pub mp4_muxer: String,
     pub ogg_muxer: String,
@@ -360,7 +362,7 @@ fn preflight_with_timeouts(
         ffmpeg_profile,
     )?;
     let deinterlace_filter = has_deinterlace_filter(filters.as_deref());
-    let quality_metrics = proven_quality_metrics(filters.as_deref(), &ffmpeg);
+    let (quality_metrics, scorers) = proven_quality(filters.as_deref(), &ffmpeg);
     let muxers = command_text("ffmpeg -hide_banner -muxers", ffmpeg(&["-muxers"]))?;
     let matroska_muxer = parse_token(&muxers, "matroska").ok_or_else(|| {
         FfmpegPreflightError::Failed("ffmpeg does not advertise required matroska muxer".to_owned())
@@ -392,6 +394,7 @@ fn preflight_with_timeouts(
         audio_duration,
         deinterlace_filter,
         quality_metrics,
+        scorers,
         matroska_muxer,
         mp4_muxer,
         ogg_muxer,
@@ -438,17 +441,18 @@ fn has_deinterlace_filter(filters: Option<&str>) -> bool {
     found
 }
 
-/// Scores a short test picture with each metric, at the same time, because the worker must become
-/// ready within a fixed time.
+/// Scores a short test picture with each metric and scorer, at the same time, because the worker
+/// must become ready within a fixed time.
 #[expect(
     clippy::print_stderr,
     reason = "a worker reports at startup what its FFmpeg cannot do"
 )]
-fn proven_quality_metrics(
+fn proven_quality(
     filters: Option<&str>,
     ffmpeg: &(impl Fn(&[&str]) -> io::Result<Output> + Sync),
-) -> Vec<QualityMetric> {
-    const PICTURE: &str = "testsrc2=size=192x108:rate=25";
+) -> (Vec<QualityMetric>, Vec<BuiltInScorer>) {
+    // The banding filter refuses smaller pictures.
+    const PICTURE: &str = "testsrc2=size=320x180:rate=25";
     let test = |graph: &str| {
         let output = ffmpeg(&[
             "-nostdin",
@@ -470,12 +474,14 @@ fn proven_quality_metrics(
         ]);
         command_text("the test of a quality metric", output)
     };
+    let is_listed = |filter| filters.is_some_and(|text| parse_token(text, filter).is_some());
     std::thread::scope(|scope| {
+        let banding = is_listed("libvmaf").then(|| scope.spawn(|| test(BANDING_TEST_GRAPH)));
         let tests: Vec<_> = QualityMetric::ALL
             .into_iter()
             .map(|metric| {
                 let (filter, graphs) = quality_test_graphs(metric);
-                let listed = filters.is_some_and(|text| parse_token(text, filter).is_some());
+                let listed = is_listed(filter);
                 let runs = graphs.iter().filter(|_| listed);
                 let runs: Vec<_> = runs.map(|graph| scope.spawn(|| test(graph))).collect();
                 (metric, filter, runs)
@@ -499,7 +505,16 @@ fn proven_quality_metrics(
                 ),
             }
         }
-        proven
+        let banding = banding.is_some_and(|run| match run.join() {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) => {
+                eprintln!("this worker does not score banding: {error}");
+                false
+            }
+            Err(_) => false,
+        });
+        let scorers = BuiltInScorer::available(&proven, banding);
+        (proven, scorers)
     })
 }
 

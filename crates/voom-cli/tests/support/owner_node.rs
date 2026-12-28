@@ -308,6 +308,7 @@ async fn activate_owner_media_workers(
             worker_id: worker.worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await?;
     }
@@ -445,6 +446,7 @@ async fn settle_ticket(
         MediaDispatch::CheckFinishedFile(_) => {
             return Err(unsupported_envelope("check_finished_file"));
         }
+        MediaDispatch::ScoreQuality(_) => return Err(unsupported_envelope("score_quality")),
     };
 
     release_succeeded(pool, ticket_id, &result).await

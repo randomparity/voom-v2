@@ -4,10 +4,10 @@ use crate::StorePool;
 use crate::StoreTx;
 use std::collections::BTreeSet;
 
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use sqlx::{QueryBuilder, Row, SqlitePool, error::ErrorKind};
 use time::OffsetDateTime;
-use voom_core::quality_target::QualityMetric;
 use voom_core::{
     NodeId, NodeIncarnationId, NodeIncarnationStatus, NormalizedTicketOperation, OperationKind,
     TicketOperation, VoomError, WORKFLOW_OPERATION_NAMESPACE, WorkerId, WorkerReadiness,
@@ -531,30 +531,32 @@ impl SqliteWorkerRepo {
         })
     }
 
-    /// Record which quality metrics a worker has proven for its transcodes, replacing what an
-    /// earlier start of it proved.
+    /// Record what a worker reported about one of its operations when it started, replacing what an
+    /// earlier start of it reported.
     ///
     /// # Errors
     ///
     /// Returns [`VoomError::Database`] if the update fails, and [`VoomError::Internal`] if the
-    /// metrics cannot be serialized.
-    pub async fn set_quality_metrics_in_tx(
+    /// value cannot be serialized.
+    pub async fn set_reported_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         worker_id: WorkerId,
-        metrics: &[QualityMetric],
+        operation: OperationKind,
+        field: &str,
+        value: &(impl Serialize + Sync),
     ) -> Result<(), VoomError> {
         sqlx::query(
-            "UPDATE worker_capabilities \
-             SET extra = json_set(extra, '$.quality_metrics', json(?)) \
+            "UPDATE worker_capabilities SET extra = json_set(extra, '$.' || ?, json(?)) \
              WHERE worker_id = ? AND operation = ?",
         )
-        .bind(serialize_json(&metrics, "quality_metrics")?)
+        .bind(field)
+        .bind(serialize_json(value, field)?)
         .bind(i64_from_u64(worker_id.0, "worker_capabilities.worker_id")?)
-        .bind(OperationKind::TranscodeVideo.as_str())
+        .bind(operation.as_str())
         .execute(tx.raw_conn())
         .await
-        .map_err(|error| VoomError::database_context("worker quality metrics", error))?;
+        .map_err(|error| VoomError::database_context(format!("worker {field}"), error))?;
         Ok(())
     }
 

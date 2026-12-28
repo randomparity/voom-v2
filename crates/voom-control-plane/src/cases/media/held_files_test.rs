@@ -411,3 +411,34 @@ async fn an_original_is_known_by_its_replacement_until_it_is_back() {
     library.undone().await;
     assert_eq!(found(original).await, None);
 }
+
+#[tokio::test]
+async fn a_held_original_stays_while_a_quality_check_needs_it() {
+    let library = Library::new().await;
+    let cp = &library.cp;
+    let id = OriginalSwapId(library.replaced().await.replacement);
+    for sql in [
+        "INSERT INTO tickets (id, kind, state, priority, payload, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         VALUES (95, 'k', 'leased', 0, '{}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_checks VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id) VALUES (3, 'vmaf', 95)",
+    ] {
+        run(cp, sql).await;
+    }
+
+    cp.request_due_deletions(DAY).await.unwrap();
+    assert_eq!(library.deletion().await, None);
+
+    let kept = cp.original_swap(id).await.unwrap();
+    assert_eq!((kept.state, kept.deletion_requested), ("held", false));
+    let reason = kept.reason.unwrap();
+    assert!(
+        reason.contains("quality check 3 still needs it"),
+        "{reason}"
+    );
+    run(cp, "UPDATE tickets SET state = 'succeeded' WHERE id = 95").await;
+    cp.request_due_deletions(Duration::ZERO).await.unwrap();
+    assert!(library.deletion().await.is_some());
+}

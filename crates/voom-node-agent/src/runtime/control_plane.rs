@@ -16,27 +16,31 @@ use crate::config::AgentConfig;
 use crate::tool_runs::ToolRunReceiver;
 use async_trait::async_trait;
 use voom_core::ids::{ArtifactCommitIntentId, OriginalSwapId};
-use voom_core::quality_target::QualityMetric;
 use voom_core::{LeaseId, NodeIncarnationId, VoomError, WorkerId, WorkerReadiness};
 use voom_worker_protocol::{
-    OriginalSwapReport, OriginalSwapReportOutcome, OriginalSwapsOpenOutcome,
+    LocalWorkerBound, OriginalSwapReport, OriginalSwapReportOutcome, OriginalSwapsOpenOutcome,
     OriginalSwapsOpenRequest,
 };
 
+/// Reports a worker as ready with what it stated at its start, or as not ready without it.
 pub(super) async fn set_worker_readiness(
     client: &dyn ControlPlaneApi,
     node_id: voom_core::NodeId,
     incarnation_id: NodeIncarnationId,
     worker_id: WorkerId,
-    readiness: WorkerReadiness,
-    quality_metrics: &[QualityMetric],
+    started: Option<&LocalWorkerBound>,
 ) -> Result<(), VoomError> {
+    let readiness = match started {
+        Some(_) => WorkerReadiness::Ready,
+        None => WorkerReadiness::NotReady,
+    };
     let request = RetryRequest::new(
         new_key("worker-readiness"),
         &WorkerReadinessRequest {
             incarnation_id,
             readiness,
-            quality_metrics: quality_metrics.to_vec(),
+            quality_metrics: started.map_or_else(Vec::new, |bound| bound.quality_metrics.clone()),
+            scorers: started.map_or_else(Vec::new, |bound| bound.scorers.clone()),
         },
     )?;
     let outcome = client

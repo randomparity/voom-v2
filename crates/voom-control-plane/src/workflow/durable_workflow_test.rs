@@ -1351,10 +1351,6 @@ fn provider_specs() -> Vec<ProviderSpec> {
             operations: &[OperationKind::SyncExternalSystem],
         },
         ProviderSpec {
-            name: "fake-quality-scorer",
-            operations: &[OperationKind::ScoreQuality],
-        },
-        ProviderSpec {
             name: "fake-issue-provider",
             operations: &[OperationKind::CommitArtifact],
         },

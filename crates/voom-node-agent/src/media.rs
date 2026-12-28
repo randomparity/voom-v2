@@ -34,10 +34,11 @@ use voom_worker_protocol::{
     ExtractAudioOutputDescriptor, ExtractAudioRequest, ExtractAudioResult, MediaDispatch,
     MediaExtractAudioDispatch, MediaPlannedOutput, MediaSourceRef, MediaTranscodeAudioDispatch,
     MediaTranscodeVideoDispatch, ObservedFileFacts, OperationRequest, ProbeFileRequest,
-    ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult, TranscodeAudioInput,
-    TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult, TranscodeVideoInput,
-    TranscodeVideoOutput, TranscodeVideoRequest, TranscodeVideoResult, VerifyArtifactRequest,
-    VerifyArtifactResult, WorkerCredentials, decode_media_dispatch,
+    ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult, ScoreQualityRequest,
+    ScoreQualityResult, TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest,
+    TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoRequest,
+    TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult, WorkerCredentials,
+    decode_media_dispatch,
 };
 use voom_worker_protocol::{
     OwnerObservedEvidence as AgentObservedEvidence, OwnerObservedOutput as AgentObservedOutput,
@@ -65,6 +66,7 @@ pub(crate) fn is_media_dispatch_operation(operation: &str) -> bool {
                 | OperationKind::TranscodeVideo
                 | OperationKind::VerifyArtifact
                 | OperationKind::CheckFinishedFile
+                | OperationKind::ScoreQuality
         )
     )
 }
@@ -89,7 +91,7 @@ struct ResolvedPlan {
     /// Canonical containment root for `verify_artifact` requests; the worker
     /// rejects any path whose parent escapes it.
     verify_staging_root: Option<String>,
-    /// What `check_finished_file` compares the source with.
+    /// What `check_finished_file` and `score_quality` compare the source with.
     original: Option<PathBuf>,
 }
 
@@ -165,22 +167,13 @@ pub(crate) async fn media_outcome(
         Ok(facts) => facts,
         Err(outcome) => return outcome,
     };
-    if let Some((size_bytes, content_hash)) = expected_source_facts(&envelope)
-        && (input_pre.size_bytes != size_bytes || input_pre.content_hash != content_hash)
+    if let Some(expected) = expected_source_facts(&envelope)
+        && let Err(outcome) = require_facts("source", expected, &input_pre)
     {
-        let evidence = AgentObservedEvidence {
-            input_pre: wire_facts(input_pre.clone()),
-            input_post: wire_facts(input_pre),
-            outputs: Vec::new(),
-        };
-        return mismatch_failure(
-            "source",
-            &format!(
-                "expected {size_bytes} bytes hashed {content_hash}, observed {} bytes hashed {}",
-                evidence.input_pre.size_bytes, evidence.input_pre.content_hash
-            ),
-            &evidence,
-        );
+        return outcome;
+    }
+    if let Err(outcome) = require_scored_original(&envelope, &plan).await {
+        return outcome;
     }
 
     // Step 5: dispatch the path-based child request over the lease's stream.
@@ -230,6 +223,58 @@ pub(crate) async fn media_outcome(
     .await
 }
 
+/// Refuses a file that is not the one the control plane knows.
+fn require_facts(
+    file: &str,
+    (size_bytes, content_hash): (u64, &str),
+    observed: &CommitObservedFacts,
+) -> Result<(), LeaseOutcome> {
+    if observed.size_bytes == size_bytes && observed.content_hash == content_hash {
+        return Ok(());
+    }
+    let evidence = AgentObservedEvidence {
+        input_pre: wire_facts(observed.clone()),
+        input_post: wire_facts(observed.clone()),
+        outputs: Vec::new(),
+    };
+    Err(mismatch_failure(
+        file,
+        &format!(
+            "expected {size_bytes} bytes hashed {content_hash}, observed {} bytes hashed {}",
+            observed.size_bytes, observed.content_hash
+        ),
+        &evidence,
+    ))
+}
+
+/// Compares the original of a `score_quality` with its record. The worker of `check_finished_file`
+/// does that itself.
+async fn require_scored_original(
+    envelope: &MediaDispatch,
+    plan: &ResolvedPlan,
+) -> Result<(), LeaseOutcome> {
+    let (MediaDispatch::ScoreQuality(dispatch), Some(path)) = (envelope, &plan.original) else {
+        return Ok(());
+    };
+    let expected = &dispatch.original_expected;
+    let expected = (expected.size_bytes, expected.content_hash.as_str());
+    require_facts("original", expected, &observe(path).await?)
+}
+
+/// Scores are only valid when neither file changed while the scorer read it.
+async fn require_scored_files(
+    envelope: &MediaDispatch,
+    plan: &ResolvedPlan,
+    converted: &CommitObservedFacts,
+) -> Result<(), LeaseOutcome> {
+    if let MediaDispatch::ScoreQuality(dispatch) = envelope {
+        let expected = &dispatch.expected;
+        let expected = (expected.size_bytes, expected.content_hash.as_str());
+        require_facts("source", expected, converted)?;
+    }
+    require_scored_original(envelope, plan).await
+}
+
 /// Remove what a worker wrote to staging for one media mutation (ADR 0163).
 ///
 /// The caller must know that no unfinished commit names these files. Only
@@ -260,6 +305,7 @@ pub(crate) async fn remove_worker_outputs(
         MediaDispatch::Probe(_)
         | MediaDispatch::VerifyArtifact(_)
         | MediaDispatch::CheckFinishedFile(_)
+        | MediaDispatch::ScoreQuality(_)
         | MediaDispatch::BackUpFile(_) => return,
     };
     for output in outputs {
@@ -313,6 +359,12 @@ async fn resolve_plan(
             original: None,
         },
         MediaDispatch::CheckFinishedFile(dispatch) => ResolvedPlan {
+            source: resolve_source(storage_roots, &dispatch.source).await?,
+            outputs: Vec::new(),
+            verify_staging_root: None,
+            original: Some(resolve_source(storage_roots, &dispatch.original).await?),
+        },
+        MediaDispatch::ScoreQuality(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: Vec::new(),
             verify_staging_root: None,
@@ -452,6 +504,10 @@ fn expected_source_facts(envelope: &MediaDispatch) -> Option<(u64, &str)> {
             dispatch.expected.size_bytes,
             dispatch.expected.content_hash.as_str(),
         )),
+        MediaDispatch::ScoreQuality(dispatch) => Some((
+            dispatch.expected.size_bytes,
+            dispatch.expected.content_hash.as_str(),
+        )),
         MediaDispatch::BackUpFile(_) => None,
     }
 }
@@ -543,15 +599,29 @@ fn child_request(
             OperationKind::CheckFinishedFile,
             json!(CheckFinishedFileRequest {
                 finished_path: source,
-                original_path: plan.original.as_deref().map(text).ok_or_else(|| {
-                    VoomError::Internal(
-                        "check_finished_file plan resolved without an original".to_owned(),
-                    )
-                })?,
+                original_path: original_text(plan)?,
                 original_expected: dispatch.original_expected.clone(),
             }),
         ),
+        MediaDispatch::ScoreQuality(dispatch) => (
+            OperationKind::ScoreQuality,
+            json!(ScoreQualityRequest {
+                converted_path: source,
+                converted_expected: dispatch.expected.clone(),
+                original_path: original_text(plan)?,
+                original_expected: dispatch.original_expected.clone(),
+                scorers: dispatch.scorers.clone(),
+                changes: dispatch.changes,
+            }),
+        ),
     })
+}
+
+fn original_text(plan: &ResolvedPlan) -> Result<String, VoomError> {
+    plan.original
+        .as_deref()
+        .map(text)
+        .ok_or_else(|| VoomError::Internal("the plan resolved without an original".to_owned()))
 }
 
 fn transcode_audio_payload(
@@ -684,6 +754,9 @@ async fn settle_media_result(
         Ok(facts) => facts,
         Err(outcome) => return outcome,
     };
+    if let Err(outcome) = require_scored_files(envelope, plan, &input_post).await {
+        return outcome;
+    }
     let mut evidence = AgentObservedEvidence {
         input_pre: wire_facts(input_pre),
         input_post: wire_facts(input_post),
@@ -787,6 +860,7 @@ fn envelope_operation(envelope: &MediaDispatch) -> OperationKind {
         MediaDispatch::BackUpFile(_) => OperationKind::BackUpFile,
         MediaDispatch::VerifyArtifact(_) => OperationKind::VerifyArtifact,
         MediaDispatch::CheckFinishedFile(_) => OperationKind::CheckFinishedFile,
+        MediaDispatch::ScoreQuality(_) => OperationKind::ScoreQuality,
     }
 }
 
@@ -919,6 +993,12 @@ fn parse_worker_result(
         MediaDispatch::CheckFinishedFile(_) => {
             serde_json::from_value::<CheckFinishedFileResult>(payload.clone())
                 .map_err(|error| format!("decode check_finished_file result: {error}"))?;
+            Ok(ParsedResult::Outputs(Vec::new()))
+        }
+        MediaDispatch::ScoreQuality(_) => {
+            // The control plane compares it with what the worker listed.
+            serde_json::from_value::<ScoreQualityResult>(payload.clone())
+                .map_err(|error| format!("decode score_quality result: {error}"))?;
             Ok(ParsedResult::Outputs(Vec::new()))
         }
         MediaDispatch::Probe(_) => {

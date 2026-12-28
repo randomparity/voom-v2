@@ -2809,6 +2809,7 @@ async fn fixture_with_options(
             worker_id: worker.id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap();
@@ -3922,6 +3923,7 @@ async fn multi_node_remote_fixture(node_count: usize, operation: &str) -> MultiN
             worker_id: worker.id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap();
@@ -4429,6 +4431,7 @@ async fn add_transcode_worker(
             worker_id: worker.id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap();
@@ -4936,4 +4939,105 @@ async fn owner_node_vaapi_transcode_is_not_leased_to_a_worker_that_cannot_run_it
         ready_transcode_ticket(&fixture, root, location, 0, profile).await;
         assert_missing_capability(&fixture, name).await;
     }
+}
+
+const SCORERS: &str = "scorers";
+
+fn listed_scorer(name: &str) -> serde_json::Value {
+    json!({"name": name, "version": "1", "measures": [
+        {"name": "average", "better": "higher", "min": 0, "max": 100, "meaning": "m"}
+    ]})
+}
+
+async fn list_scorers(fixture: &RemoteFixture, names: &[&str]) {
+    let listed: Vec<_> = names.iter().map(|name| listed_scorer(name)).collect();
+    sqlx::query("UPDATE worker_capabilities SET extra = ? WHERE operation = 'score_quality'")
+        .bind(json!({SCORERS: listed}).to_string())
+        .execute(fixture.cp.pool_for_test())
+        .await
+        .unwrap();
+}
+
+/// A check with two scorers of a converted file. The only worker has both of them.
+async fn scoring_fixture() -> (RemoteFixture, u64) {
+    let fixture = remote_fixture(
+        &[("score_quality", vec!["shared_mount"])],
+        &["score_quality"],
+        &[],
+    )
+    .await;
+    let cp = &fixture.cp;
+    let root = create_remote_scan_root(&fixture, "score").await;
+    for locator in ["film.avi", "film.mkv"] {
+        seed_scan_location(cp, root, locator).await;
+    }
+    for sql in [
+        "UPDATE file_versions SET produced_by = 'transcode', \
+             produced_from_version_id = (SELECT MIN(id) FROM file_versions), \
+             file_asset_id = (SELECT MIN(file_asset_id) FROM file_versions) \
+         WHERE id = (SELECT MAX(id) FROM file_versions)",
+        "INSERT INTO media_snapshots (file_version_id, probed_at, payload) \
+         SELECT id, '1970-01-01T00:00:00Z', \
+             '{\"streams\": [{\"kind\": \"video\", \"width\": 64, \"height\": 64}]}' \
+         FROM file_versions",
+    ] {
+        sqlx::query(sql).execute(cp.pool_for_test()).await.unwrap();
+    }
+    list_scorers(&fixture, &["vmaf", "acme.faces"]).await;
+    let path = "/remote-recover/score/film.mkv";
+    let check = cp.request_quality_check(path, None, &[]).await.unwrap();
+    (fixture, check)
+}
+
+#[tokio::test]
+async fn a_worker_without_one_of_the_scorers_does_not_get_the_check() {
+    let (fixture, _) = scoring_fixture().await;
+    list_scorers(&fixture, &["vmaf"]).await;
+    assert_missing_capability(&fixture, "one-scorer").await;
+    list_scorers(&fixture, &["acme.faces", "banding", "vmaf"]).await;
+    let outcome = fixture
+        .cp
+        .remote_acquire(fixture.acquire_input("all-scorers", "all-scorers"))
+        .await
+        .unwrap();
+    leased_dispatch(&outcome);
+}
+
+#[tokio::test]
+async fn only_scores_that_fit_the_listed_scorers_are_stored() {
+    let (fixture, check) = scoring_fixture().await;
+    let cp = &fixture.cp;
+    let outcome = cp
+        .remote_acquire(fixture.acquire_input("score", "score"))
+        .await
+        .unwrap();
+    let dispatch = leased_dispatch(&outcome);
+    let plan = &dispatch.artifact_access_plan;
+    let access = json!({"validated": true, "owner_node_id": fixture.node_id.0,
+        "access_evidence": plan.access_evidence});
+    let result = |value: i64| {
+        let scores = |name| json!({"scorer": name, "version": "1", "values": {"average": value}});
+        json!({"scores": [scores("vmaf"), scores("acme.faces")], "artifact_access": access})
+    };
+    let complete = async |key: &str, result| {
+        let input = fixture.complete_input(dispatch.lease_id, key, key);
+        cp.remote_complete(RemoteCompleteInput { result, ..input })
+            .await
+    };
+    let values = async || {
+        let shown = serde_json::to_value(cp.quality_check(check).await.unwrap()).unwrap();
+        let scorers = shown["scorers"].as_array().unwrap().iter();
+        scorers
+            .map(|scorer| scorer["measures"][0]["value"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    let error = complete("impossible", result(10_001)).await.unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::Conflict);
+    let reason = "the scores were refused: `vmaf.average` is 100.01";
+    assert!(error.to_string().contains(reason), "{error}");
+    assert_eq!(values().await, [json!(null), json!(null)]);
+    complete("possible", result(9_412)).await.unwrap();
+    assert_eq!(values().await, [json!(94.12), json!(94.12)]);
 }

@@ -113,3 +113,41 @@ async fn versions_lead_back_to_the_original_and_forward_on_request() {
     assert_eq!(ids_of(&back), [2, 1]);
     assert_eq!(back[0].paths[0].path, "/synthetic-2.mkv");
 }
+
+#[tokio::test]
+async fn the_newest_encode_that_led_to_a_file_gives_its_profile() {
+    let (pool, _tmp) = pool().await;
+    let mut tx = chain(&pool).await;
+    // Version 2 was encoded in the second try, and version 3 only got another container.
+    for sql in [
+        "PRAGMA defer_foreign_keys = ON",
+        "INSERT INTO tickets (id, kind, state, priority, payload, result, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         SELECT value ->> 0, 'synthetic.workflow.operation.' || (value ->> 1), 'succeeded', 0, \
+             json_object('rendered_payload', json_object('resolved_profile', \
+                 json_object('name', value ->> 2))), \
+             json_object('status', value ->> 3), 1, '1970-01-01T00:00:00Z', \
+             '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z' \
+         FROM json_each('[[1, \"transcode_video\", \"refused\", \"kept_original\"], \
+             [2, \"transcode_video\", \"used\", \"transcoded\"], \
+             [3, \"remux\", \"other\", \"remuxed\"], \
+             [4, \"transcode_video\", \"not committed\", \"transcoded\"]]')",
+        "INSERT INTO workflow_file_phase_summaries (job_id, phase_ordinal, branch_id, \
+             ticket_ids, produced_file_version_id, produced_file_location_id, \
+             reprobe_snapshot_id, outcome, created_at) \
+         VALUES (1, 0, 'a', '[1, 2]', 2, 2, 1, 'committed', '1970-01-01T00:00:00Z'), \
+             (1, 1, 'a', '[3]', 3, 3, 1, 'committed', '1970-01-01T00:00:00Z')",
+    ] {
+        run(&mut tx, sql).await;
+    }
+    let repo = SqliteFileHistoryRepo::new(pool.clone());
+
+    for (version, profile) in [(1, None), (2, Some("used")), (3, Some("used"))] {
+        let found = repo
+            .encode_profile_in_tx(&mut tx, FileVersionId(version))
+            .await
+            .unwrap();
+        let expected = profile.map(|name| serde_json::json!({"name": name}));
+        assert_eq!(found, expected, "version {version}");
+    }
+}

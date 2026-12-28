@@ -104,7 +104,7 @@ async fn purge(cp: &ControlPlane, local: Local) -> io::Result<i32> {
     emit_ok(COMMAND, data, Some(local), Vec::new()).map(|()| code)
 }
 
-fn absolute(path: String) -> io::Result<String> {
+pub(super) fn absolute(path: String) -> io::Result<String> {
     Ok(std::path::absolute(path)?.to_string_lossy().into_owned())
 }
 

@@ -116,16 +116,16 @@ pub(crate) fn result_payload(
                 "canonical_media_id".to_owned(),
                 serde_json::json!("media:fake:movie"),
             );
+            object.insert(
+                "needs_transcode".to_owned(),
+                serde_json::json!(needs_transcode(payload)),
+            );
         }
         "fake-external-system" => {
             object.insert("refresh_status".to_owned(), serde_json::json!("queued"));
         }
         "fake-quality-scorer" => {
             object.insert("score".to_owned(), serde_json::json!(93));
-            object.insert(
-                "needs_transcode".to_owned(),
-                serde_json::json!(needs_transcode(payload)),
-            );
         }
         "fake-issue-provider" => {
             object.insert("issue_key".to_owned(), serde_json::json!("VOOM-FAKE-1"));
