@@ -4055,6 +4055,17 @@ mod inventory {
             w.tx = crate::test_support::begin_test_immediate_tx(pool)
                 .await
                 .unwrap();
+            w.assert_rejection(pool, id, damage, before).await;
+        }
+
+        async fn assert_rejection(
+            self,
+            pool: &sqlx::SqlitePool,
+            id: ScanSessionId,
+            damage: &str,
+            before: Vec<String>,
+        ) {
+            let mut w = self;
             for wrong_count in [true, false] {
                 let mut input = w.completion_input(id).await;
                 input.observation_count += u64::from(wrong_count);
@@ -5082,6 +5093,75 @@ mod inventory {
                 &format!("UPDATE inventory_entries SET withheld_location_id={target}"),
             )
             .await;
+        }
+    }
+
+    async fn moved_hold(
+        pool: &sqlx::SqlitePool,
+        db: voom_test_support::TempDatabase,
+    ) -> (Walks, ScanSessionId) {
+        seed_test_storage_root(pool).await.unwrap();
+        let other = seed_second_root(pool).await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        // A higher watermark leaves the original free to move across roots.
+        assert!(w.alias("watermark.mkv").await > w.location);
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        sqlx::query(
+            "UPDATE file_locations SET storage_root_id=?, provider_relative_locator='away.mkv',
+             epoch=1 WHERE id=?",
+        )
+        .bind(i64::try_from(other.0).unwrap())
+        .bind(w.location)
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.prepare(id).await;
+        (w, id)
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_move_requires_an_existing_destination_root() {
+        let (pool, db) = fresh_pool().await;
+        let (w, id) = moved_hold(&pool, db).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE file_locations SET storage_root_id=999999
+             WHERE provider_relative_locator='away.mkv'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_move_requires_a_complete_rooted_address() {
+        for change in [
+            "UPDATE file_locations SET storage_root_id=NULL WHERE id=?",
+            "UPDATE file_locations SET legacy_kind='historical' WHERE id=?",
+            "UPDATE file_locations SET legacy_locator='legacy' WHERE id=?",
+            "UPDATE file_locations SET provider_relative_locator=NULL WHERE id=?",
+            "UPDATE file_locations SET address_state='unassigned_legacy' WHERE id=?",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let (mut w, id) = moved_hold(&pool, db).await;
+            w.tx.commit().await.unwrap();
+            let affected = with_check_constraints_disabled(&pool, move |connection| {
+                Box::pin(async move {
+                    sqlx::query(change)
+                        .bind(w.location)
+                        .execute(connection)
+                        .await
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(affected.rows_affected(), 1);
+            let before = references(&pool).await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.assert_rejection(&pool, id, change, before).await;
         }
     }
 

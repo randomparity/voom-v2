@@ -417,7 +417,7 @@ const COMPLETION_SOURCES: &str = "
     )
     SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
-           h.address_state AS held_state, h.storage_root_id AS held_root,
+           hr.id AS held_root,
            h.provider_relative_locator AS held_locator, h.epoch AS held_epoch,
            h.retired_at AS held_retired, hv.size_bytes AS held_size,
            live.id AS live_id, live.epoch AS live_epoch,
@@ -439,6 +439,9 @@ const COMPLETION_SOURCES: &str = "
     LEFT JOIN scan_observations a ON a.scan_session_id=x.source_id
         AND a.provider_relative_locator=i.provider_relative_locator
     LEFT JOIN file_locations h ON h.id=i.withheld_location_id
+        AND h.address_state='rooted' AND h.provider_relative_locator IS NOT NULL
+        AND h.legacy_kind IS NULL AND h.legacy_locator IS NULL
+    LEFT JOIN library_roots hr ON hr.id=h.storage_root_id
     LEFT JOIN file_versions hv ON hv.id=h.file_version_id
     LEFT JOIN file_locations live ON live.storage_root_id=i.storage_root_id
         AND live.provider_relative_locator=i.provider_relative_locator
@@ -837,16 +840,20 @@ impl Acquisition {
         size: u64,
     ) -> Result<Self, VoomError> {
         let held_size = if let Some(id) = held {
+            // The root join requires a complete rooted address, including
+            // when the held ID has moved away from the inventory root.
+            let root = super::optional_u64_column(row, "held_root")?
+                .map(StorageRootId)
+                .ok_or_else(|| {
+                    VoomError::database(format!("invalid inventory hold address {id}"))
+                })?;
             let address = ProviderRelativeLocator::parse_database(
                 "held location",
                 &string_column(row, "held_locator")?,
             )?;
-            let root = StorageRootId(checked_u64(row, "held_root")?);
             let moved = root != source.storage_root_id || &address != path;
             let retired = optional_timestamp_column(row, "held_retired")?.is_some();
-            if string_column(row, "held_state")? != "rooted"
-                || checked_u64(row, "held_epoch")? < u64::from(moved) + u64::from(retired)
-            {
+            if checked_u64(row, "held_epoch")? < u64::from(moved) + u64::from(retired) {
                 return Err(VoomError::database(format!(
                     "invalid inventory hold address {id}"
                 )));
