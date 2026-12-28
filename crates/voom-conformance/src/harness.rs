@@ -107,6 +107,8 @@ impl Harness {
         let mut cmd = tokio::process::Command::new(&self.worker_binary);
         if self.clean_env {
             cmd.env_clear();
+            // Set only in coverage runs, where the child must know where to write its profile.
+            cmd.envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)));
         }
         cmd.args(&self.args)
             .env("VOOM_WORKER_SECRET", &bootstrap_bearer)
