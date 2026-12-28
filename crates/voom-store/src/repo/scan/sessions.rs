@@ -580,6 +580,9 @@ impl SqliteScanSessionRepo {
         validate_completion_high_watermark_in_tx(tx, &session).await?;
         validate_completion_authority_binding(&session, &input)?;
         let unpublished = validate_completion_ledger_in_tx(tx, &session).await?;
+        if session.scope == ScanScope::Inventory {
+            inventory::validate_completion(tx, &session).await?;
+        }
         validate_completion_request_watermark(&session, &input)?;
         Ok(PreparedScanCompletion {
             session,

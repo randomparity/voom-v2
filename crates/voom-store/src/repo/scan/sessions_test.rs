@@ -3159,31 +3159,33 @@ mod inventory {
             .await
         }
 
-        async fn prepare(
-            &mut self,
-            id: ScanSessionId,
-        ) -> crate::repo::scan::sessions::PreparedScanCompletion {
+        async fn completion_input(&mut self, id: ScanSessionId) -> CompleteScanSessionInput {
             let session = self
                 .repo
                 .get_in_tx(&mut self.tx, id)
                 .await
                 .unwrap()
                 .unwrap();
+            CompleteScanSessionInput {
+                scan_session_id: id,
+                expected_storage_root_id: self.root,
+                expected_root_epoch: 1,
+                expected_owner_node_id: NodeId(9_000_001),
+                expected_owner_incarnation_id: INC.parse().unwrap(),
+                last_sequence: session.next_sequence.checked_sub(1),
+                observation_count: session.observation_count,
+                unread: vec![],
+                completed_at: T0 + time::Duration::minutes(1),
+            }
+        }
+
+        async fn prepare(
+            &mut self,
+            id: ScanSessionId,
+        ) -> crate::repo::scan::sessions::PreparedScanCompletion {
+            let input = self.completion_input(id).await;
             self.repo
-                .prepare_completion_in_tx(
-                    &mut self.tx,
-                    CompleteScanSessionInput {
-                        scan_session_id: id,
-                        expected_storage_root_id: self.root,
-                        expected_root_epoch: 1,
-                        expected_owner_node_id: NodeId(9_000_001),
-                        expected_owner_incarnation_id: INC.parse().unwrap(),
-                        last_sequence: session.next_sequence.checked_sub(1),
-                        observation_count: session.observation_count,
-                        unread: vec![],
-                        completed_at: T0 + time::Duration::minutes(1),
-                    },
-                )
+                .prepare_completion_in_tx(&mut self.tx, input)
                 .await
                 .unwrap()
         }
@@ -4008,5 +4010,311 @@ mod inventory {
                 .unwrap(),
             0
         );
+    }
+
+    impl Walks {
+        async fn rejects_completion(
+            self,
+            pool: &sqlx::SqlitePool,
+            id: ScanSessionId,
+            damage: &str,
+        ) {
+            let mut w = self;
+            w.tx.commit().await.unwrap();
+            if damage.starts_with("UPDATE scan_observation_batches") {
+                remove_batch_update_guard(pool).await;
+            }
+            // Simulate a damaged link without weakening the reader's connection.
+            let mut writer = pool.acquire().await.unwrap();
+            writer.close_on_drop();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            assert!(
+                sqlx::query(damage)
+                    .execute(&mut *writer)
+                    .await
+                    .unwrap()
+                    .rows_affected()
+                    > 0
+            );
+            writer.close().await.unwrap();
+
+            let before = references(pool).await;
+            w.tx = crate::test_support::begin_test_immediate_tx(pool)
+                .await
+                .unwrap();
+            for wrong_count in [true, false] {
+                let mut input = w.completion_input(id).await;
+                input.observation_count += u64::from(wrong_count);
+                let result = match w.repo.prepare_completion_in_tx(&mut w.tx, input).await {
+                    Ok(prepared) => w.repo.complete_in_tx(&mut w.tx, prepared).await,
+                    Err(error) => Err(error),
+                };
+                assert!(
+                    matches!(result, Err(VoomError::Database { .. })),
+                    "{damage}: {result:?}"
+                );
+            }
+            // The replay owner can commit a rejection. No missing marker or
+            // new hold may escape, even for another entry on an earlier page.
+            w.tx.commit().await.unwrap();
+            assert_eq!(references(pool).await, before);
+            assert_eq!(
+                w.repo.get(id).await.unwrap().unwrap().status,
+                ScanSessionStatus::Running
+            );
+        }
+    }
+
+    async fn references(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_array(id,provider_relative_locator,last_session_id,verified_at,
+                 missing,withheld_location_id,membership_session_id)
+             FROM inventory_entries ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn completion_validates_even_the_empty_omitted_locator() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        let id = w.start(ScanScope::Inventory).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE inventory_entries SET provider_relative_locator=''",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn completion_rejects_lost_or_malformed_entries() {
+        for damage in [
+            "DELETE FROM inventory_entries",
+            "UPDATE inventory_entries SET missing=1",
+            "UPDATE inventory_entries SET verified_at='malformed'",
+            "UPDATE inventory_entries SET last_session_id=101",
+            "UPDATE inventory_entries SET id=-1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_rechecks_omitted_interrupted_observations() {
+        for damage in [
+            "UPDATE scan_observations SET stability_confirmed_at='bad' WHERE scan_session_id=2",
+            "UPDATE inventory_entries SET last_session_id=1",
+            "UPDATE scan_observation_batches SET accepted_at='bad' WHERE scan_session_id=2",
+            "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE scan_session_id=2",
+            "UPDATE scan_sessions SET root_epoch=2 WHERE id=2",
+            "UPDATE scan_sessions SET location_high_watermark_id=101 WHERE id=2",
+            "UPDATE inventory_entries SET verified_at='bad'",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.selected().await;
+            let partial = w.start(ScanScope::Inventory).await;
+            w.record(partial, vec![film(1)], false).await.unwrap();
+            w.repo
+                .terminalize_in_tx(
+                    &mut w.tx,
+                    partial,
+                    ScanSessionStatus::Failed,
+                    ScanTerminalReason::new("interrupted").unwrap(),
+                    T0,
+                )
+                .await
+                .unwrap();
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_checks_the_last_entry_before_reconciling_an_earlier_page() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.start(ScanScope::Inventory).await;
+        let files = (0..257)
+            .map(|index| observation(&format!("{index:03}.mkv")))
+            .collect();
+        w.record(first, files, false).await.unwrap();
+        w.finish(first).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE inventory_entries SET verified_at='bad'
+             WHERE id=(SELECT max(id) FROM inventory_entries)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_incorrect_count_alone_stays_a_conflict() {
+        let mut w = Walks::new().await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(1)], false).await.unwrap();
+        let mut input = w.completion_input(id).await;
+        input.observation_count += 1;
+        let error = w
+            .repo
+            .prepare_completion_in_tx(&mut w.tx, input)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, VoomError::Conflict(_)));
+        w.finish(id).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_watermark_cannot_already_have_been_retired() {
+        for damage in [
+            "UPDATE scan_sessions SET location_high_watermark_id=1 WHERE id=2",
+            "UPDATE scan_sessions SET location_high_watermark_id=1 WHERE status='running'",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            assert_eq!(w.location, 1);
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "remaining.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let mut protected = full(2);
+            protected.provider_relative_locator =
+                observation("remaining.mkv").provider_relative_locator;
+            // The first full walk retires film. The second can only start
+            // with the surviving location, even if the clocks are tied.
+            w.legacy(protected.clone(), false).await;
+            w.legacy(protected, false).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn even_an_empty_inventory_requires_a_possible_start_watermark() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let full = w.start(ScanScope::Full).await;
+        w.finish(full).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_sessions SET location_high_watermark_id=1 WHERE scope='inventory'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_source_cannot_retire_locations_above_its_start_watermark() {
+        for damage in [
+            "UPDATE scan_sessions SET location_high_watermark_id=1 WHERE scope='full'",
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE scope='full'",
+            "UPDATE scan_sessions SET retired_location_count=2 WHERE scope='full'",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "omitted.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(full(1), true).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_observed_locator_cannot_be_the_same_walks_retired_watermark() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let mut other = full(2);
+        other.provider_relative_locator = observation("other.mkv").provider_relative_locator;
+        w.legacy(other, false).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE file_locations SET provider_relative_locator='other.mkv'
+             WHERE retired_by_scan_session_id IS NOT NULL",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_later_retirement_must_account_for_the_referenced_watermark() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(observation("other.mkv"), false).await;
+        let empty = w.start(ScanScope::Full).await;
+        w.finish(empty).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_sessions SET retired_location_count=2 WHERE scope='full'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_watermark_can_retire_during_its_walk_or_later() {
+        for later in [false, true] {
+            let mut w = Walks::new().await;
+            let mut other = full(2);
+            other.provider_relative_locator = observation("other.mkv").provider_relative_locator;
+            if later {
+                other.evidence = None;
+            }
+            w.legacy(other, false).await;
+            if later {
+                let empty = w.start(ScanScope::Full).await;
+                w.finish(empty).await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.finish(id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_checks_prior_batch_positions_and_direct_metadata() {
+        for damage in [
+            "UPDATE scan_observations SET ordinal=3 WHERE batch_sequence=0",
+            "UPDATE scan_observation_batches SET cumulative_observation_count=3 WHERE sequence=1",
+            "UPDATE inventory_entries SET verified_at='1970-01-01T00:00:01Z' WHERE id=1",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let source = w.start(ScanScope::Full).await;
+            w.record(source, vec![full(1)], true).await.unwrap();
+            w.record(source, vec![observation("other.mkv")], false)
+                .await
+                .unwrap();
+            w.finish(source).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
     }
 }
