@@ -5459,4 +5459,27 @@ mod inventory {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn inventory_hold_retired_redirect_must_fit_starts_through_its_last_witness() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        w.retire(w.location).await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.interrupt(empty).await;
+        let later = w.alias("film.mkv").await;
+        let witness = w.start(ScanScope::Inventory).await;
+        w.interrupt(witness).await;
+        w.retire(later).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // The last witness dates this retirement after the empty start.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={later}"),
+        )
+        .await;
+    }
 }

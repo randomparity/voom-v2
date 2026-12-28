@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use time::OffsetDateTime;
 use voom_core::{
     FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope, ScanSessionId,
@@ -582,6 +582,7 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
+    history.check_holds()?;
     if seen != session.observation_count {
         return Err(VoomError::database("incomplete inventory index"));
     }
@@ -623,11 +624,27 @@ struct History {
 
 struct Start {
     mark: Option<FileLocationId>,
-    // Lowest mark from this start through the active inventory, inclusive.
-    minimum: Option<FileLocationId>,
+    // Each held ID was live through this start, from just after acquisition.
+    holds: Vec<(FileLocationId, ScanSessionId)>,
 }
 
 impl History {
+    // Sweep once, even when many holds span the same starts. The largest
+    // required ID constrains each watermark until its acquisition scan.
+    fn check_holds(&mut self) -> Result<(), VoomError> {
+        let mut live = BinaryHeap::new();
+        for (&scan, start) in self.starts.iter_mut().rev() {
+            live.extend(start.holds.drain(..));
+            while live.peek().is_some_and(|&(_, acquired)| acquired >= scan) {
+                live.pop();
+            }
+            if live.peek().is_some_and(|&(id, _)| Some(id) > start.mark) {
+                return Err(VoomError::database("inventory hold predates delivery"));
+            }
+        }
+        Ok(())
+    }
+
     // Fetch once for the root, not once per locator. Include every walk
     // between sightings: even the second unread walk constrains epochs.
     async fn include_walks(
@@ -685,7 +702,6 @@ impl History {
                 if let Some(entry) = super::optional_u64_column(row, "witnessed_entry")?
                     && let Some(id) = mark
                 {
-                    self.chronology.record(&walk);
                     self.witnesses.insert(
                         (InventoryEntryId(entry), walk.id),
                         Delivery {
@@ -694,17 +710,19 @@ impl History {
                         },
                     );
                 }
-                let minimum = self
-                    .starts
-                    .first_key_value()
-                    .map_or(mark, |(_, later)| mark.min(later.minimum));
-                self.starts.insert(walk.id, Start { mark, minimum });
+                self.starts.insert(
+                    walk.id,
+                    Start {
+                        mark,
+                        holds: Vec::new(),
+                    },
+                );
+                self.chronology.record(&walk);
                 if walk.status != super::ScanSessionStatus::Succeeded
                     || matches!(walk.scope, ScanScope::Verify(_))
                 {
                     continue;
                 }
-                self.chronology.record(&walk);
                 if walk.scope == ScanScope::Inventory {
                     self.inventories.insert(walk.id);
                 } else {
@@ -830,7 +848,7 @@ struct Hold {
     entry: InventoryEntryId,
     held: Option<FileLocationId>,
     held_size: Option<u64>,
-    stayed_live_on_root: bool,
+    live_through: Option<ScanSessionId>,
     retirement: Option<ScanSessionId>,
     unmoved: Option<Delivery>,
 }
@@ -847,7 +865,7 @@ impl Hold {
     // Return true only when we still need the preceding observation.
     fn inherited(
         &self,
-        history: &History,
+        history: &mut History,
         next: Option<&Comparison>,
         gap: &Gap,
         matches: bool,
@@ -892,6 +910,7 @@ impl Hold {
         root: StorageRootId,
         entry: InventoryEntryId,
         path: &ProviderRelativeLocator,
+        history: &History,
     ) -> Result<Self, VoomError> {
         let live = super::optional_file_location_id(row, "live_id")?;
         let unmoved = if let Some(id) = live
@@ -906,7 +925,7 @@ impl Hold {
         };
         let held = super::optional_file_location_id(row, "withheld_location_id")?;
         let retirement = super::optional_scan_session_id(row, "held_retirement")?;
-        let (held_size, stayed_live_on_root) = if held.is_some() {
+        let (held_size, live_through) = if let Some(id) = held {
             let address = ProviderRelativeLocator::parse_database(
                 "held location",
                 &string_column(row, "held_locator")?,
@@ -922,18 +941,22 @@ impl Hold {
                 return Err(VoomError::database("invalid inventory hold address"));
             }
             // Leaving the root and returning would require two moves.
-            (
-                Some(checked_u64(row, "held_size")?),
-                same_root && !retired && epoch < 2,
-            )
+            let through = if !same_root || epoch - u64::from(retired) >= 2 {
+                None
+            } else if retired {
+                retirement.or_else(|| history.chronology.last_start.get(&id).copied())
+            } else {
+                history.starts.last_key_value().map(|(&scan, _)| scan)
+            };
+            (Some(checked_u64(row, "held_size")?), through)
         } else {
-            (None, false)
+            (None, None)
         };
         Ok(Self {
             entry,
             held,
             held_size,
-            stayed_live_on_root,
+            live_through,
             retirement,
             unmoved,
         })
@@ -943,7 +966,7 @@ impl Hold {
     // Matching size is an exception only when no index entry existed.
     fn possible(
         &self,
-        history: &History,
+        history: &mut History,
         (first, last): (ScanSessionId, ScanSessionId),
         first_size: Option<u64>,
     ) -> Result<bool, VoomError> {
@@ -967,16 +990,17 @@ impl Hold {
         } else {
             last
         };
-        // A delivery can arrive during acquisition. If it stayed
-        // on this root, every subsequent start must include its ID.
-        if self.stayed_live_on_root
-            && history
-                .starts
-                .range((Excluded(last), Unbounded))
-                .next()
-                .is_some_and(|(_, start)| self.held > start.minimum)
+        // If an earlier origin also remains possible it must satisfy
+        // this same bound. Do not extend it beyond the last witness.
+        if let (Some(id), Some(end)) = (self.held, self.live_through)
+            && end > last
         {
-            return Ok(false);
+            history
+                .starts
+                .get_mut(&end)
+                .ok_or_else(|| VoomError::database("missing held location witness"))?
+                .holds
+                .push((id, last));
         }
         let start = history
             .starts
@@ -1000,7 +1024,7 @@ impl Hold {
 
     fn initial(
         &self,
-        history: &History,
+        history: &mut History,
         id: ScanSessionId,
         listing: Option<&super::ScanObservation>,
     ) -> Result<bool, VoomError> {
@@ -1051,7 +1075,7 @@ fn validate_source(
         &string_column(row, "entry_locator")?,
     )?;
     let (missing, verified_at) = entry_state(row)?;
-    let hold = Hold::read(row, session.storage_root_id, entry, &path)?;
+    let hold = Hold::read(row, session.storage_root_id, entry, &path, history)?;
     if hold.held.is_some() && verified_at.is_some() {
         return Err(VoomError::database(
             "verified inventory location is withheld",
