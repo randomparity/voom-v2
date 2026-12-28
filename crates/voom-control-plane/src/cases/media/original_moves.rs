@@ -217,26 +217,23 @@ impl ControlPlane {
         let action = OriginalMove::Replace;
         let moved = tokio::select! {
             moved = self.move_original(&path, Some(root), action) => moved,
-            stopped = self.job_stopped(job) => Err(stopped),
+            stopped = self.job_ended(job) => stopped.and_then(|()| {
+                Err(VoomError::UserCancellation(format!(
+                    "job {job} ended before the original was replaced; `voom original replace \
+                     --job {job}` goes on with it"
+                )))
+            }),
         };
         Ok(Some(MovedOriginal::new(path, moved, action)))
     }
 
-    /// Returns when the job is not open any more, or cannot be read.
-    async fn job_stopped(&self, job: JobId) -> VoomError {
-        loop {
-            match self.jobs().get(job).await {
-                Ok(Some(found)) if found.state == JobState::Open => {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-                Ok(_) => {
-                    return VoomError::UserCancellation(format!(
-                        "job {job} ended before the original was replaced; `voom original replace \
-                         --job {job}` goes on with it"
-                    ));
-                }
-                Err(error) => return error,
-            }
+    /// Returns when the job is not open any more.
+    pub(super) async fn job_ended(&self, job: JobId) -> Result<(), VoomError> {
+        while let Some(found) = self.jobs().get(job).await?
+            && found.state == JobState::Open
+        {
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
+        Ok(())
     }
 }

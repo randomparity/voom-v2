@@ -40,7 +40,7 @@ fn file_progress(branch_id: &str, state: FileProgressState) -> FileProgress {
 
 #[test]
 fn progress_counts_of_a_finished_run_use_the_latest_outcome_per_file() {
-    let mut files = ["a.mkv", "b.mkv", "c.mkv", "lost.mkv"]
+    let mut files = ["a.mkv", "b.mkv", "c.mkv", "lost.mkv", "scored.mkv"]
         .map(|branch| file_progress(branch, FileProgressState::Terminal));
     files[3].next_phase_ordinal = 0;
     let counts = super::progress_counts(
@@ -51,13 +51,16 @@ fn progress_counts_of_a_finished_run_use_the_latest_outcome_per_file() {
             ("b.mkv", 0, FilePhaseOutcome::Blocked),
             ("c.mkv", 0, FilePhaseOutcome::Skipped),
             ("lost.mkv", 0, FilePhaseOutcome::Committed),
+            // Its last phase only scored it.
+            ("scored.mkv", 0, FilePhaseOutcome::Committed),
+            ("scored.mkv", 1, FilePhaseOutcome::Skipped),
         ],
     );
     assert_eq!(
         counts,
         super::ProgressCountsView {
-            total: 4,
-            completed: 1,
+            total: 5,
+            completed: 2,
             failed: 2,
             skipped: 1,
             remaining: 0,

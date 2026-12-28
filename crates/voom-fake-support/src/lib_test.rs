@@ -244,6 +244,7 @@ fn fake_transcoder_returns_typed_video_result_for_protocol_payload() {
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     })
     .unwrap();
     let payload_object = request_payload.as_object_mut().unwrap();

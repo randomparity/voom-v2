@@ -248,6 +248,8 @@ impl ControlPlane {
             .await?;
         if let Some(scores) = prepared.scores {
             scores.store_in_tx(self, tx, released.ticket_id).await?;
+            self.settle_quality_check_in_tx(tx, released.ticket_id)
+                .await?;
         }
         let outcome = RemoteCompleteOutcome {
             lease_id: released.id,

@@ -147,7 +147,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     .unwrap();
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 19);
+    assert_eq!(report.migrations_applied, 20);
 
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -157,7 +157,7 @@ async fn migration_0042_applies_once_every_media_ticket_is_drainable() {
     assert_eq!(
         applied,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
         ]
     );
 }
@@ -284,7 +284,7 @@ async fn migration_0044_backfills_placement_for_populated_commit_records() {
     seed_commit_record(&pool, 5, "failed", "/root/.committed/audio/e.mka", None).await;
 
     let report = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(report.migrations_applied, 17);
+    assert_eq!(report.migrations_applied, 18);
 
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, placement_intent, placement_state FROM artifact_commit_records ORDER BY id",
@@ -351,7 +351,7 @@ async fn migration_0045_preserves_legacy_batches_and_checks_insert_time_publicat
     .unwrap();
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 16);
+    assert_eq!(upgrade.migrations_applied, 17);
     let repeat = crate::init::init_on(&pool).await.unwrap();
     assert_eq!(repeat.migrations_applied, 0);
     // Upgrading a running session must preserve its original reconciliation authority.
@@ -663,7 +663,7 @@ async fn migration_0047_releases_abandoned_targets_and_preserves_ledger() {
     }
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 14);
+    assert_eq!(upgrade.migrations_applied, 15);
 
     // Every pre-existing column of every row survives with its ID.
     for (table, before_sql) in EXTRACTION_FAMILY.iter().zip(&table_ddl) {
@@ -759,7 +759,7 @@ async fn migration_0048_drops_empty_destructive_commit_tables() {
     apply_through_version(&pool, 10).await;
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 13);
+    assert_eq!(upgrade.migrations_applied, 14);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_schema WHERE name IN \
          ('commit_intents', 'commit_intent_scope_members')",
@@ -877,7 +877,7 @@ async fn migration_0050_indexes_every_workers_and_incarnation_foreign_key() {
     );
 
     let upgrade = crate::init::init_on(&pool).await.unwrap();
-    assert_eq!(upgrade.migrations_applied, 12);
+    assert_eq!(upgrade.migrations_applied, 13);
     let after = unindexed(probe_plans(url.clone()).await);
     assert!(after.is_empty(), "FK probes still scan: {after:?}");
 
@@ -972,7 +972,7 @@ async fn migration_0060_leaves_prior_inventory_ungrouped() {
             .await
             .unwrap()
             .migrations_applied,
-        2
+        3
     );
     let state: (String, String, Option<i64>, Option<i64>, i64) = sqlx::query_as(
         "SELECT i.provider_relative_locator,o.provider_object_identity,
@@ -985,4 +985,100 @@ async fn migration_0060_leaves_prior_inventory_ungrouped() {
     .await
     .unwrap();
     assert_eq!(state, ("one.mkv".into(), "one".into(), None, None, 0));
+}
+
+#[tokio::test]
+async fn migration_0062_keeps_issues_with_their_links_and_admits_low_quality() {
+    let tmp = TempDatabase::new().unwrap();
+    let url = crate::test_support::sqlite_url_for(tmp.path());
+    let pool = crate::test_support::create_uninitialized_pool(&url)
+        .await
+        .unwrap();
+    apply_through_version(&pool, 23).await;
+    let issue = "INSERT INTO issues (id, kind, severity, priority, priority_source, status, \
+                 suppressed_until, title, body, created_at, updated_at, resolved_at, epoch, dedupe_key)";
+    sqlx::raw_sql(&format!(
+        "{issue} VALUES \
+            (3, 'terminal_failure', 'high', 'normal', 'system', 'open', NULL, 'a', 'b', '{T0}', \
+             '{T0}', NULL, 0, 'one'), \
+            (7, 'policy_noncompliant', 'low', 'someday', 'policy', 'resolved', NULL, 'c', 'd', \
+             '{T0}', '{T0}', '{T0}', 4, NULL); \
+         INSERT INTO issue_links (id, issue_id, link_type, target_type, target_id, created_at) \
+             VALUES (5, 3, 'ticket', 'ticket', 11, '{T0}'), (9, 7, 'lease', 'lease', 12, '{T0}'); \
+         INSERT INTO media_works (id, kind, display_title, created_at) \
+             VALUES (1, 'movie', 'm', '{T0}'); \
+         INSERT INTO policy_input_sets (id, slug, display_name, source_kind, schema_version, \
+             created_at) VALUES (1, 's', 's', 'test', 1, '{T0}'); \
+         INSERT INTO policy_issue_inputs (id, policy_input_set_id, ordinal, media_work_id, kind, \
+             severity, priority, state, reason, provenance, existing_issue_id) \
+             VALUES (2, 1, 0, 1, 'k', 'low', 'low', 'open', 'r', '{{}}', 7), \
+                    (4, 1, 1, 1, 'k', 'low', 'low', 'open', 'r', '{{}}', NULL); \
+         INSERT INTO quality_checks (id, file_version_id, original_version_id, requested_at) \
+             VALUES (6, 2, 1, '{T0}');"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let kept = ["issues", "issue_links", "policy_issue_inputs"];
+    for table in kept {
+        sqlx::raw_sql(&format!(
+            "CREATE TABLE before_{table} AS SELECT * FROM {table}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let links = table_sql(&pool, "issue_links").await;
+    let refused = format!(
+        "{issue} VALUES (20, 'low_quality', 'low', 'low', 'system', 'open', NULL, 'a', 'b', \
+         '{T0}', '{T0}', NULL, 0, 'one')"
+    );
+    sqlx::raw_sql(&refused).execute(&pool).await.unwrap_err();
+
+    apply_through_version(&pool, 24).await;
+
+    for table in kept {
+        let differing: i64 = sqlx::query_scalar(&format!(
+            "SELECT (SELECT COUNT(*) FROM (SELECT * FROM {table} EXCEPT SELECT * FROM before_{table})) \
+                  + (SELECT COUNT(*) FROM (SELECT * FROM before_{table} EXCEPT SELECT * FROM {table}))"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(differing, 0, "{table}");
+    }
+    assert_eq!(table_sql(&pool, "issue_links").await, links);
+    let violations: Vec<(String,)> =
+        sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'issues' \
+         AND sql IS NOT NULL ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "issues_by_kind",
+            "issues_by_status_priority",
+            "issues_dedupe_key_unique"
+        ]
+    );
+    let same_key = sqlx::raw_sql(&refused).execute(&pool).await.unwrap_err();
+    assert!(same_key.to_string().contains("UNIQUE"), "{same_key}");
+    sqlx::raw_sql(&refused.replace("'one'", "'two'"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let old: (Option<String>, i64, Option<String>) =
+        sqlx::query_as("SELECT limits, needs_review, verdict FROM quality_checks WHERE id = 6")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(old, (None, 0, None));
 }

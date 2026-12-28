@@ -5,6 +5,8 @@ use voom_worker_protocol::{OriginalSwapResult, StorageSpaceReport};
 use crate::cases::cp;
 use crate::cases::media::check_original::tests::run;
 use crate::cases::media::original_swaps::tests::{CONVERTED, Library, ORIGINAL};
+use crate::cases::media::quality_in_run::tests::scoring;
+use crate::cases::media::score_quality::tests::{scoring_worker, store};
 use crate::cases::policy::compliance::{
     ComplianceExecuteData, ComplianceExecuteError, ComplianceExecutionOptions,
 };
@@ -807,4 +809,44 @@ async fn a_run_deletes_due_files_and_waits_for_the_space() {
     };
     let swaps = library.cp.list_original_swaps().await.unwrap();
     assert_eq!(swaps[0].state, "deleted");
+}
+
+#[tokio::test]
+async fn a_run_scores_its_converted_files_and_names_the_bad_ones() {
+    let library = Library::new().await;
+    scoring_worker(&library.cp, 5, &["vmaf"]).await;
+    let policy = scoring("require vmaf.average >= 93");
+    let run_ = Run::with(library, ("p", &policy), &reprobe_payload("h264")).await;
+    let cp = &run_.library.cp;
+    let agent = async {
+        let ticket = loop {
+            let waiting = "SELECT MAX(ticket_id) FROM quality_check_scorers";
+            let waiting: Option<i64> = sqlx::query_scalar(waiting)
+                .fetch_one(cp.pool_for_test())
+                .await
+                .unwrap();
+            if let Some(ticket) = waiting {
+                break ticket.unsigned_abs();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        store(cp, ticket, "vmaf", 9000).await;
+        cp.settle_quality_check(ticket).await;
+    };
+
+    let (first, ()) = tokio::join!(run_.execute(ComplianceExecutionOptions::default()), agent);
+
+    let first = first.unwrap();
+    assert_eq!(first.low_quality.len(), 1);
+    let low = &first.low_quality[0];
+    assert_eq!(low.missed, ["vmaf.average is 90, wanted at least 93"]);
+    assert_eq!(low.job, Some(first.summary.job_id));
+    assert_eq!(first.file_phases[0].outcome, "skipped");
+    // The next run does not score it again, but still names it until somebody has decided.
+    let second = run_.execute(ComplianceExecutionOptions::default()).await;
+    assert_eq!(second.unwrap().low_quality, first.low_quality);
+    let path = low.path.clone().unwrap();
+    cp.accept_quality(&path, None).await.unwrap();
+    let third = run_.execute(ComplianceExecutionOptions::default()).await;
+    assert_eq!(third.unwrap().low_quality, []);
 }

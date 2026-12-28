@@ -19,7 +19,7 @@ pub mod preflight;
 
 pub use ffmpeg::{
     ALL_VIDEO_ENCODERS, AcceleratorBinding, BuiltInScorer, DEFAULT_PROCESS_TIMEOUT, FfmpegConfig,
-    FfmpegError, VaapiDeviceBinding, run_ffmpeg_transcode,
+    FfmpegError, VaapiDeviceBinding, available_scorers, run_ffmpeg_transcode,
 };
 pub use handler::{
     TranscodeVideoError, handle_operation, handle_transcode_video, operation_handler,

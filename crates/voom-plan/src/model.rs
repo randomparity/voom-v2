@@ -26,6 +26,22 @@ pub struct PlanningContext {
     /// Looked up only for a policy that leaves the encoder open (ADR 0177).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nvenc: Vec<ProvenNvenc>,
+    /// Looked up only for a policy with `score video`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoring: Vec<VideoScoring>,
+}
+
+/// What `score video` has to know about a file. A file without an entry is not scored, and nothing
+/// is missing for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoScoring {
+    pub file_version_id: voom_core::FileVersionId,
+    /// The file was made from an original that is there, and has no result yet.
+    pub due: bool,
+    /// Why the node of the file can never score it as the policy wants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
 }
 
 /// A GPU of the node that owns this file can encode with `hevc_nvenc` and score with `metric`.
@@ -59,6 +75,7 @@ impl Default for PlanningContext {
             generated_at: None,
             kept_originals: Vec::new(),
             nvenc: Vec::new(),
+            scoring: Vec::new(),
         }
     }
 }
@@ -147,6 +164,7 @@ pub enum PlanOperationKind {
     TranscodeAudio,
     ExtractAudio,
     VerifyArtifact,
+    ScoreVideo,
     Conditional,
     Rules,
 }
@@ -169,6 +187,7 @@ impl PlanOperationKind {
             Self::TranscodeAudio => "transcode_audio",
             Self::ExtractAudio => "extract_audio",
             Self::VerifyArtifact => "verify_artifact",
+            Self::ScoreVideo => "score_video",
             Self::Conditional => "conditional",
             Self::Rules => "rules",
         }

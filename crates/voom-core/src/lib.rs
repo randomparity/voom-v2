@@ -46,6 +46,13 @@ pub mod encoder_options {
     pub use crate::media::encoder_options::{EncoderOptionContext, EncoderOptions};
 }
 
+pub mod quality_score {
+    pub use crate::media::quality_score::{
+        Better, BuiltInScorer, Hundredths, MeasureDescription, QualityLimit, QualityVerdict,
+        ScorerDescription, check_scorer_name,
+    };
+}
+
 pub mod quality_target {
     pub use crate::media::quality_target::{
         DEFAULT_TARGET_MAX_SIZE_PERCENT, OnConflict, QualityGoal, QualityMetric, QualityTarget,
@@ -220,4 +227,4 @@ pub use version::VersionInfo;
 /// `x-voom-protocol-version` header on node-agent requests, and node agents
 /// check the header on successful control-plane responses. See ADR-0123
 /// (`docs/adr/0123-control-plane-node-agent-protocol-match.md`).
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;

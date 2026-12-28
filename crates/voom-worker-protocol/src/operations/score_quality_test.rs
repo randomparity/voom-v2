@@ -1,5 +1,3 @@
-use serde_json::json;
-
 use super::*;
 
 fn measure(name: &str, min: i32, max: i32) -> MeasureDescription {
@@ -42,65 +40,6 @@ fn scene(measure: &str, value: i64) -> WeakScene {
         start_ms: 0,
         length_ms: 4000,
         value: Hundredths(value),
-    }
-}
-
-#[test]
-fn reads_the_list_of_the_design() {
-    let list: Vec<ScorerDescription> = serde_json::from_value(json!([
-        {"name": "banding", "version": "1", "measures": [
-            {"name": "added", "better": "lower", "min": -24, "max": 24,
-             "meaning": "banding in the new file less banding in the original"}]},
-        {"name": "acme.faces", "version": "2.1 beta", "measures": [
-            {"name": "similar", "better": "higher", "min": 0, "max": 1, "meaning": "faces"}]}
-    ]))
-    .unwrap();
-    assert_eq!(ScorerDescription::check_list(&list), Ok(()));
-}
-
-#[test]
-fn refuses_a_damaged_list() {
-    type Damage = fn(&mut Vec<ScorerDescription>);
-    let cases: [(Damage, &str); 12] = [
-        (|l| l[0].name = "faces".to_owned(), "needs a prefix"),
-        (
-            |l| l[0].name = "acme.".to_owned(),
-            "is not a name for a scorer",
-        ),
-        (
-            |l| l[0].name = "Acme.x".to_owned(),
-            "is not a name for a scorer",
-        ),
-        (
-            |l| l[0].name = format!("a.{}", "x".repeat(63)),
-            "is not a name",
-        ),
-        (|l| l.push(l[0].clone()), "`banding` is listed twice"),
-        (|l| l[0].version = " ".to_owned(), "no usable version"),
-        (|l| l[0].measures.clear(), "has no measures"),
-        (
-            |l| l[0].measures[0].name = "a.b".to_owned(),
-            "not a name for a measure",
-        ),
-        (
-            |l| l[0].measures[1].name = "new".to_owned(),
-            "`banding.new` is listed twice",
-        ),
-        (|l| l[0].measures[0].max = 0, "has no range"),
-        (
-            |l| l[0].measures[0].meaning = "a\nb".to_owned(),
-            "does not say what it means",
-        ),
-        (
-            |l| l[0].measures[0].meaning = "x".repeat(9000),
-            "but 8192 are allowed",
-        ),
-    ];
-    for (damage, expected) in cases {
-        let mut list = vec![banding()];
-        damage(&mut list);
-        let error = ScorerDescription::check_list(&list).unwrap_err();
-        assert!(error.contains(expected), "{expected}: {error}");
     }
 }
 

@@ -71,6 +71,9 @@ fn lower_text_operation(
         "transcode" | "extract" | "verify" => {
             lower_media_operation(source, statement, text, tokens)
         }
+        "score" => crate::compile::score::score_video(statement)
+            .map(CompiledOperation::ScoreVideo)
+            .map_err(|_| vec![unknown_operation(source, statement.span())]),
         "ensure" if tokens == ["ensure", "audio", "compatibility"] => {
             Ok(CompiledOperation::EnsureAudioCompatibility(
                 crate::compiled::CompiledEnsureAudioCompatibilityOperation {},

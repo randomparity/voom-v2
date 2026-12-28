@@ -1,0 +1,89 @@
+{
+  "policy_name": "score video",
+  "slug": "score-video",
+  "source_hash": "2c86a0205eac46f0d95810af6b885e327914fddf83efe5a01590384f581e7171",
+  "schema_version": 2,
+  "metadata": {},
+  "config": {},
+  "phases": [
+    {
+      "name": "video",
+      "depends_on": [],
+      "run_if": null,
+      "skip_if": null,
+      "on_error": null,
+      "operations": [
+        {
+          "type": "transcode_video",
+          "target_codec": "hevc",
+          "container": "mkv",
+          "profile": {
+            "inline": {
+              "encoder": "libx265",
+              "preset": "medium",
+              "pixel_format": "yuv420p10le",
+              "deinterlace": "auto",
+              "max_size_percent": 80,
+              "quality_target": {
+                "metric": "vmaf",
+                "average": 94,
+                "worst_scenes": 88,
+                "on_conflict": "keep_original"
+              },
+              "gpu_first": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "verify",
+      "depends_on": [
+        "video"
+      ],
+      "run_if": null,
+      "skip_if": null,
+      "on_error": null,
+      "operations": [
+        {
+          "type": "verify_artifact"
+        }
+      ]
+    },
+    {
+      "name": "quality",
+      "depends_on": [
+        "verify"
+      ],
+      "run_if": null,
+      "skip_if": null,
+      "on_error": null,
+      "operations": [
+        {
+          "type": "score_video",
+          "require": [
+            "vmaf.average >= 93",
+            "vmaf.worst_scenes >= 88.5",
+            "banding.added <= 2"
+          ],
+          "record": [
+            "xpsnr",
+            "acme.faces"
+          ],
+          "on_low": "review"
+        }
+      ]
+    }
+  ],
+  "phase_order": [
+    "video",
+    "verify",
+    "quality"
+  ],
+  "warnings": [],
+  "provenance": {
+    "compiler": "voom-policy",
+    "format": "sprint4-v2",
+    "flags": {}
+  }
+}

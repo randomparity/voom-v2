@@ -4,11 +4,11 @@
 //! the worker reads the files once.
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use voom_core::quality_score::{QualityLimit, QualityVerdict};
 use voom_core::{
     FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION, StorageRootId,
     TicketId, TicketOperation, VoomError, WorkerId, format_iso8601,
@@ -16,7 +16,7 @@ use voom_core::{
 use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::repo::media::quality_checks::{
-    CheckScorerRecord, QualityCheckRecord, ScoresRecord,
+    CheckLimits, CheckScorerRecord, NewQualityCheck, QualityCheckRecord, ScoresRecord,
 };
 use voom_store::tx::{begin_read_only, begin_read_then_write};
 use voom_worker_protocol::{
@@ -31,7 +31,7 @@ use crate::ControlPlane;
 use crate::cases::commit_tx;
 
 const OPERATION: OperationKind = OperationKind::ScoreQuality;
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// An agent that starts again tests its tools first.
 const WAIT_FOR_WORKER: Duration = Duration::from_mins(2);
 /// Where a worker's capability has the scorers it listed.
@@ -46,10 +46,36 @@ pub struct QualityCheck {
     /// Where the converted file is. Absent when it is no longer there.
     pub path: Option<String>,
     pub requested_at: String,
-    /// The limits that these scores do not keep. Only filled when limits were given.
+    /// The job whose policy asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// The limits of the policy that made the file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<QualityLimit>,
+    /// Whether the file can replace its original only when it passed or was accepted.
+    pub needs_review: bool,
+    /// What the limits say. Absent without limits, and while a scorer is not done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<QualityVerdict>,
+    /// What the user decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    /// Why no scorer could be asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+    /// What can be done about a file that did not pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advice: Option<String>,
+    /// The limits that these scores do not keep: those of the policy, or those that were asked for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missed: Vec<String>,
     pub scorers: Vec<ScorerOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    pub accepted: bool,
+    pub decided_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -101,57 +127,6 @@ pub struct FileNotScored {
     pub reason: String,
 }
 
-/// A limit such as `banding.added <= 2`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QualityLimit {
-    scorer: String,
-    measure: String,
-    /// Whether the value must be at least `value`, or at most.
-    at_least: bool,
-    value: Hundredths,
-}
-
-impl FromStr for QualityLimit {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let wrong = || {
-            format!("`{text}` is not a limit such as `vmaf.average >= 93` or `banding.added <= 2`")
-        };
-        let (measure, at_least, value) = match (text.split_once(">="), text.split_once("<=")) {
-            (Some((measure, value)), None) => (measure, true, value),
-            (None, Some((measure, value))) => (measure, false, value),
-            _ => return Err(wrong()),
-        };
-        // The name of a scorer can have dots.
-        let (scorer, measure) = measure.trim().rsplit_once('.').ok_or_else(wrong)?;
-        if scorer.is_empty() || measure.is_empty() || measure.contains(char::is_whitespace) {
-            return Err(wrong());
-        }
-        Ok(Self {
-            scorer: scorer.to_owned(),
-            measure: measure.to_owned(),
-            at_least,
-            value: hundredths(value.trim()).ok_or_else(wrong)?,
-        })
-    }
-}
-
-/// A decimal number with two places at most.
-fn hundredths(text: &str) -> Option<Hundredths> {
-    let (sign, digits) = text.strip_prefix('-').map_or((1, text), |rest| (-1, rest));
-    let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
-    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    if !is_number(whole) || !is_number(part) || part.len() > 2 {
-        return None;
-    }
-    let part: i64 = format!("{part:0<2}").parse().ok()?;
-    let whole: i64 = whole.parse().ok()?;
-    Some(Hundredths(
-        sign * whole.checked_mul(100)?.checked_add(part)?,
-    ))
-}
-
 /// How a measure is stored: it can be read when no worker has the scorer any more.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredMeasure {
@@ -184,9 +159,21 @@ fn decimal(value: Hundredths) -> f64 {
     value.0 as f64 / 100.0
 }
 
+/// A converted file to score, and what for.
+pub(super) struct CheckRequest {
+    pub(super) original: Located,
+    pub(super) finished: Located,
+    /// Empty for all that the node offers.
+    pub(super) wanted: Vec<String>,
+    /// The job whose policy asks.
+    pub(super) job: Option<JobId>,
+    pub(super) limits: Option<CheckLimits>,
+}
+
 impl ControlPlane {
     /// Ask the owner node to score a converted file against its original. `path` names either.
-    /// Without `wanted` it uses all scorers that the running workers of the node offer.
+    /// Without `named` it uses all scorers that the running workers of the node offer. The limits of
+    /// the policy that made the file apply, so their scorers are always used.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] when no such pair of files is there, [`VoomError::Config`]
@@ -196,35 +183,63 @@ impl ControlPlane {
         &self,
         path: &str,
         root: Option<StorageRootId>,
-        wanted: &[String],
+        named: &[String],
     ) -> Result<u64, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "request quality check").await?;
         let (original, finished) = self
             .original_and_finished_in_tx(&mut tx, path, root, true)
             .await?;
-        let swaps = self.original_swaps();
-        let swap = swaps
-            .latest_in_tx(&mut tx, finished.version.file_asset_id)
-            .await?;
+        let limits = self.limits_of_in_tx(&mut tx, finished.version.id).await?;
+        let mut wanted = named.to_vec();
+        if let Some(limits) = &limits {
+            // The verdict needs them.
+            wanted.extend(limits.require.iter().map(|limit| limit.scorer.clone()));
+            if named.is_empty() {
+                let owner = self
+                    .owner_of_both_in_tx(&mut tx, &original, &finished)
+                    .await?;
+                let offers = self.scorers_of_node_in_tx(&mut tx, owner).await?;
+                wanted.extend(offers.into_iter().flatten().map(|scorer| scorer.name));
+            }
+        }
+        let request = CheckRequest {
+            original,
+            finished,
+            wanted,
+            job: None,
+            limits,
+        };
+        let check = self.request_check_in_tx(&mut tx, &request).await??;
+        commit_tx(tx).await?;
+        Ok(check)
+    }
+
+    /// Asks for the scores of one converted file. The inner error says that no running worker of the
+    /// node has a scorer now; another one can still start.
+    pub(super) async fn request_check_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        request: &CheckRequest,
+    ) -> Result<Result<u64, VoomError>, VoomError> {
+        let CheckRequest {
+            original, finished, ..
+        } = request;
+        let asset = finished.version.file_asset_id;
+        let swap = self.original_swaps().latest_in_tx(tx, asset).await?;
         if let Some(swap) = swap.filter(|swap| swap.state.is_moving()) {
             return Err(VoomError::Conflict(format!(
-                "replacement {} is moving the files of {path}",
-                swap.id
+                "replacement {} is moving the files of {}",
+                swap.id, finished.path
             )));
         }
-        let owner = self
-            .owner_of_both_in_tx(&mut tx, &original, &finished)
-            .await?;
-        let offers = self.scorers_of_node_in_tx(&mut tx, owner).await?;
-        let groups = groups(owner, wanted, &offers)?;
-        let changes = self
-            .picture_changes_in_tx(&mut tx, &original, &finished)
-            .await?;
-        let checks = self.quality_checks();
-        let (file, source) = (finished.version.id, original.version.id);
-        let check = checks
-            .create_in_tx(&mut tx, file, source, self.clock().now())
-            .await?;
+        let owner = self.owner_of_both_in_tx(tx, original, finished).await?;
+        let offers = self.scorers_of_node_in_tx(tx, owner).await?;
+        let groups = match groups(owner, &request.wanted, &offers) {
+            Ok(groups) => groups,
+            Err(no_worker) => return Ok(Err(no_worker)),
+        };
+        let changes = self.picture_changes_in_tx(tx, original, finished).await?;
+        let check = self.create_check_in_tx(tx, request, None).await?;
         for scorers in groups {
             let dispatch = MediaDispatch::ScoreQuality(MediaScoreQualityDispatch {
                 schema: PROTOCOL_VERSION,
@@ -239,20 +254,36 @@ impl ControlPlane {
                 operation: OPERATION,
                 name: "quality-check",
                 owner,
-                original: &original,
-                finished: &finished,
+                original,
+                finished,
             };
-            let ticket = self
-                .ticket_to_compare_in_tx(&mut tx, work, dispatch)
-                .await?;
+            let ticket = self.ticket_to_compare_in_tx(tx, work, dispatch).await?;
             for scorer in &scorers {
-                checks
-                    .add_scorer_in_tx(&mut tx, check, scorer, ticket)
+                self.quality_checks()
+                    .add_scorer_in_tx(tx, check, scorer, ticket)
                     .await?;
             }
         }
-        commit_tx(tx).await?;
-        Ok(check)
+        Ok(Ok(check))
+    }
+
+    /// With `failed`, no scorer can be asked, and this is why.
+    pub(super) async fn create_check_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        request: &CheckRequest,
+        failed: Option<String>,
+    ) -> Result<u64, VoomError> {
+        let check = NewQualityCheck {
+            file_version: request.finished.version.id,
+            original_version: request.original.version.id,
+            job: request.job,
+            limits: request.limits.clone(),
+            failed,
+        };
+        self.quality_checks()
+            .create_in_tx(tx, &check, self.clock().now())
+            .await
     }
 
     /// The converted files of a job that are still there, by path.
@@ -291,7 +322,7 @@ impl ControlPlane {
         Ok(None)
     }
 
-    async fn live_path_in_tx(
+    pub(super) async fn live_path_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
@@ -380,7 +411,8 @@ impl ControlPlane {
     }
 
     /// The newest check of each file that has one, by path. With `limits`, only those that miss one
-    /// of them or have no value for it, the worst first.
+    /// of them or have no value for it, and with `verdict` only those that have it; both the worst
+    /// first.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] for an unknown job, and database errors.
@@ -388,6 +420,7 @@ impl ControlPlane {
         &self,
         job: Option<JobId>,
         limits: &[QualityLimit],
+        verdict: Option<QualityVerdict>,
     ) -> Result<Vec<QualityCheck>, VoomError> {
         let mut tx = begin_read_only(&self.pool, "quality checks").await?;
         let of_job: Option<BTreeSet<_>> = match job {
@@ -401,6 +434,9 @@ impl ControlPlane {
         };
         let mut found = Vec::new();
         for record in self.quality_checks().newest_in_tx(&mut tx, None).await? {
+            if verdict.is_some() && record.verdict != verdict {
+                continue;
+            }
             if let Some(assets) = &of_job {
                 let version = record.file_version_id;
                 let version = self.file_version_in_tx(&mut tx, version).await?;
@@ -411,23 +447,19 @@ impl ControlPlane {
             found.push(self.explained_check_in_tx(&mut tx, record).await?);
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));
-        if limits.is_empty() {
-            return Ok(found);
+        if !limits.is_empty() {
+            for check in &mut found {
+                check.missed = misses(limits, check).text;
+            }
+            found.retain(|check| !check.missed.is_empty());
         }
-        let mut missed: Vec<(f64, QualityCheck)> = found
-            .into_iter()
-            .filter_map(|mut check| {
-                let misses: Vec<_> = limits.iter().filter_map(|l| l.missed_by(&check)).collect();
-                let worst = misses.iter().map(|(by, _)| *by).reduce(f64::max)?;
-                check.missed = misses.into_iter().map(|(_, text)| text).collect();
-                Some((worst, check))
-            })
-            .collect();
-        missed.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Ok(missed.into_iter().map(|(_, check)| check).collect())
+        if verdict.is_some() || !limits.is_empty() {
+            sort_worst_first(&mut found, limits);
+        }
+        Ok(found)
     }
 
-    async fn finished_version_in_tx(
+    pub(super) async fn finished_version_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         path: &str,
@@ -458,7 +490,7 @@ impl ControlPlane {
             .ok_or_else(|| VoomError::NotFound(format!("no file made from {path} is there")))
     }
 
-    async fn explained_check_in_tx(
+    pub(super) async fn explained_check_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         record: QualityCheckRecord,
@@ -471,15 +503,30 @@ impl ControlPlane {
                 scorer: scorer.scorer,
             });
         }
-        Ok(QualityCheck {
+        let (limits, needs_review) = record.limits.map_or_else(Default::default, |limits| {
+            (limits.require, limits.needs_review)
+        });
+        let mut check = QualityCheck {
             check: record.id,
             file_version_id: record.file_version_id.0,
             original_version_id: record.original_version_id.0,
             path: path.map(|(path, _)| path),
             requested_at: format_iso8601(record.requested_at),
+            job: record.job_id.map(|job| job.0),
+            limits,
+            needs_review,
+            verdict: record.verdict,
+            decision: record.decision.map(Into::into),
+            failed: record.failed,
+            advice: None,
             missed: Vec::new(),
             scorers,
-        })
+        };
+        if check.verdict.is_some() {
+            check.missed = misses(&check.limits, &check).text;
+        }
+        check.advice = self.advice_in_tx(tx, &check).await?;
+        Ok(check)
     }
 
     async fn scorer_state_in_tx(
@@ -603,7 +650,7 @@ fn unknown_size() -> VoomError {
     VoomError::Config("the size of the video is not known; scan the file again".to_owned())
 }
 
-fn listed_scorers(extra: &[Value]) -> Result<Vec<ScorerDescription>, VoomError> {
+pub(super) fn listed_scorers(extra: &[Value]) -> Result<Vec<ScorerDescription>, VoomError> {
     let mut listed = Vec::new();
     for scorers in extra.iter().filter_map(|extra| extra.get(SCORERS)) {
         let scorers: Vec<ScorerDescription> = serde_json::from_value(scorers.clone())
@@ -705,35 +752,92 @@ fn scored(scores: &ScoresRecord) -> Result<ScorerState, VoomError> {
     })
 }
 
-impl QualityLimit {
-    /// By which part of its range the measure misses this limit, and how to say so. A file without
-    /// a value misses it by more than any other.
-    fn missed_by(&self, check: &QualityCheck) -> Option<(f64, String)> {
-        let name = format!("{}.{}", self.scorer, self.measure);
-        let scorer = check.scorers.iter().find(|s| s.scorer == self.scorer);
-        let measure = scorer.and_then(|scorer| match &scorer.state {
-            ScorerState::Scored { measures, .. } => {
-                measures.iter().find(|m| m.name == self.measure)
+/// The limits that a check misses.
+pub(super) struct Misses {
+    /// By which part of its range the worst measure misses its limit. A scorer without a value is
+    /// worse than any other.
+    worst: f64,
+    pub(super) text: Vec<String>,
+    /// The verdict of each scorer that has a limit.
+    pub(super) scorers: Vec<(String, QualityVerdict)>,
+}
+
+pub(super) fn misses(limits: &[QualityLimit], check: &QualityCheck) -> Misses {
+    let mut found = Misses {
+        worst: 0.0,
+        text: Vec::new(),
+        scorers: Vec::new(),
+    };
+    for limit in limits {
+        let verdict = match missed_by(limit, check) {
+            None => QualityVerdict::Passed,
+            Some((by, text)) => {
+                found.worst = found.worst.max(by);
+                found.text.push(text);
+                if by.is_finite() {
+                    QualityVerdict::Low
+                } else {
+                    QualityVerdict::NotScored
+                }
             }
-            ScorerState::Waiting | ScorerState::Failed { .. } => None,
-        });
-        let Some(measure) = measure else {
-            return Some((f64::INFINITY, format!("{name} has no value")));
         };
-        let limit = decimal(self.value);
-        let (missing, word) = if self.at_least {
-            (limit - measure.value, "least")
-        } else {
-            (measure.value - limit, "most")
-        };
-        let range = f64::from(measure.max) - f64::from(measure.min);
-        (missing > 0.0).then(|| {
-            (
-                missing / range,
-                format!("{name} is {}, wanted at {word} {limit}", measure.value),
-            )
-        })
+        let known = found.scorers.iter_mut().find(|(s, _)| *s == limit.scorer);
+        match known {
+            Some((_, so_far)) => *so_far = together([*so_far, verdict]),
+            None => found.scorers.push((limit.scorer.clone(), verdict)),
+        }
     }
+    found
+}
+
+/// A limit that is known to be missed tells more than one that nobody could check.
+pub(super) fn together(verdicts: impl IntoIterator<Item = QualityVerdict>) -> QualityVerdict {
+    let verdicts: Vec<_> = verdicts.into_iter().collect();
+    [QualityVerdict::Low, QualityVerdict::NotScored]
+        .into_iter()
+        .find(|bad| verdicts.contains(bad))
+        .unwrap_or(QualityVerdict::Passed)
+}
+
+/// By the given limits, or by those of the policy when none are given.
+pub(super) fn sort_worst_first(checks: &mut [QualityCheck], limits: &[QualityLimit]) {
+    let worst = |check: &QualityCheck| {
+        let own = &check.limits;
+        misses(if limits.is_empty() { own } else { limits }, check).worst
+    };
+    checks.sort_by(|a, b| worst(b).total_cmp(&worst(a)));
+}
+
+/// By which part of its range the measure misses this limit, and how to say so.
+fn missed_by(limit: &QualityLimit, check: &QualityCheck) -> Option<(f64, String)> {
+    let name = format!("{}.{}", limit.scorer, limit.measure);
+    let scorer = check.scorers.iter().find(|s| s.scorer == limit.scorer);
+    let mut why = check.failed.as_ref();
+    let measure = scorer.and_then(|scorer| match &scorer.state {
+        ScorerState::Scored { measures, .. } => measures.iter().find(|m| m.name == limit.measure),
+        ScorerState::Waiting => None,
+        ScorerState::Failed { reason } => {
+            why = Some(reason);
+            None
+        }
+    });
+    let Some(measure) = measure else {
+        let why = why.map_or_else(String::new, |why| format!(": {why}"));
+        return Some((f64::INFINITY, format!("{name} has no value{why}")));
+    };
+    let wanted = decimal(limit.value);
+    let (missing, word) = if limit.at_least {
+        (wanted - measure.value, "least")
+    } else {
+        (measure.value - wanted, "most")
+    };
+    let range = f64::from(measure.max) - f64::from(measure.min);
+    (missing > 0.0).then(|| {
+        (
+            missing / range,
+            format!("{name} is {}, wanted at {word} {wanted}", measure.value),
+        )
+    })
 }
 
 /// A result that a worker sent, compared with what its ticket wanted and what the worker listed.
@@ -816,4 +920,4 @@ impl ReceivedScores {
 
 #[cfg(test)]
 #[path = "score_quality_test.rs"]
-mod tests;
+pub(crate) mod tests;

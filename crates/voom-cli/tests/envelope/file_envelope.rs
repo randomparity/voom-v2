@@ -146,6 +146,8 @@ async fn files_without_scores_or_an_original_are_named() {
         &["score", "--job", "7"],
         &["list", "--job", "7"],
         &["show", "/synthetic-1.mkv"],
+        &["accept", "/synthetic-1.mkv"],
+        &["reject", "/synthetic-1.mkv"],
     ] {
         let (exit, json) = command(&url, &["quality"], args);
         assert_eq!(exit, Some(2), "{args:?}: {json}");
@@ -164,6 +166,8 @@ fn a_score_needs_one_selection_and_a_limit_a_measure() {
         ["score"].as_slice(),
         &["score", "/a.mkv", "--job", "7"],
         &["list", "--require", "vmaf >= 93"],
+        &["list", "--verdict", "bad"],
+        &["accept"],
     ] {
         let (exit, json) = command("sqlite:///unused", &["quality"], args);
         assert_eq!(exit, Some(1), "{json}");
@@ -186,8 +190,9 @@ async fn a_failed_scorer_is_shown_with_the_scores_of_the_others() {
              next_eligible_at, created_at, state_changed_at) \
          VALUES (5, 'k', 'failed', 0, '{}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
              '2026-01-01T00:00:00Z')",
-        "INSERT INTO quality_checks VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
-        "INSERT INTO quality_check_scorers VALUES (3, 'vmaf', 5, NULL, '1', \
+        "INSERT INTO quality_checks (id, file_version_id, original_version_id, requested_at) VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id, failed, \
+             scorer_version, measures, scenes, scored_at) VALUES (3, 'vmaf', 5, NULL, '1', \
              '[{\"name\": \"average\", \"better\": \"higher\", \"min\": 0, \"max\": 100, \
                 \"meaning\": \"m\", \"value\": 9457}]', '[]', '2026-01-01T00:00:00Z')",
         "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id) VALUES (3, 'banding', 5)",
@@ -206,4 +211,26 @@ async fn a_failed_scorer_is_shown_with_the_scores_of_the_others() {
     let (_, json) = command(&url, &["quality"], &args);
     let missed = &json["data"]["files"][0]["missed"][0];
     assert_eq!(missed, "vmaf.average is 94.57, wanted at least 95");
+
+    let pool = voom_store::connect(&url).await.unwrap();
+    for sql in [
+        "UPDATE quality_checks SET limits = '[\"banding.added <= 2\"]', needs_review = 1, \
+             verdict = 'not_scored'",
+        "UPDATE quality_check_scorers SET verdict = 'not_scored' WHERE scorer = 'banding'",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    for (verdict, files) in [("not_scored", 1), ("low", 0), ("passed", 0)] {
+        let (_, json) = command(&url, &["quality"], &["list", "--verdict", verdict]);
+        let listed = json["data"]["files"].as_array().unwrap();
+        assert_eq!(listed.len(), files, "{json}");
+    }
+    for (action, accepted) in [("accept", true), ("reject", false)] {
+        let (exit, json) = command(&url, &["quality"], &[action, "/synthetic-1.mkv"]);
+        assert_eq!(exit, Some(0), "{json}");
+        assert_eq!(json["data"]["verdict"], "not_scored");
+        assert_eq!(json["data"]["limits"][0], "banding.added <= 2");
+        assert_eq!(json["data"]["decision"]["accepted"], accepted);
+    }
 }

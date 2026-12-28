@@ -710,6 +710,7 @@ fn transcode_video_payload(
         profile: dispatch.profile.clone(),
         hardware_assignment: dispatch.hardware_assignment.clone(),
         copy_video: dispatch.copy_video,
+        keep_every_frame: dispatch.keep_every_frame,
     }))
 }
 

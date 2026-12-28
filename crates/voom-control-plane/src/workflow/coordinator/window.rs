@@ -346,6 +346,9 @@ impl ControlPlane {
             context.nvenc = self
                 .proven_nvenc_for_planning(&inputs.policy, &versions)
                 .await?;
+            context.scoring = self
+                .video_scoring_for_planning(&inputs.policy, &versions)
+                .await?;
             let report = regenerate_phase_report(
                 &inputs.policy,
                 &context,

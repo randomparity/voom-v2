@@ -23,6 +23,7 @@ pub enum PlanningDiagnosticCode {
     AudioCompatibilitySourceMissing,
     UnsupportedAudioCompatibilityLayout,
     InvalidAudioCompatibilityAssociation,
+    QualityScorerMissing,
 }
 
 impl PlanningDiagnosticCode {
@@ -44,6 +45,7 @@ impl PlanningDiagnosticCode {
             Self::AudioCompatibilitySourceMissing => "audio_compatibility_source_missing",
             Self::UnsupportedAudioCompatibilityLayout => "unsupported_audio_compatibility_layout",
             Self::InvalidAudioCompatibilityAssociation => "invalid_audio_compatibility_association",
+            Self::QualityScorerMissing => "quality_scorer_missing",
         }
     }
 }

@@ -204,6 +204,7 @@ fn sample_request() -> TranscodeVideoRequest {
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     }
 }
 

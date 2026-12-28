@@ -31,6 +31,9 @@ pub enum DiagnosticCode {
     UnsupportedTranscodeShape,
     InvalidVideoProfileSetting,
     VerificationNeedsOwnPhase,
+    InvalidScoreVideo,
+    ScoreVideoNeedsOwnPhase,
+    ScoreVideoNotLast,
 }
 
 impl DiagnosticCode {
@@ -66,6 +69,9 @@ impl DiagnosticCode {
             Self::UnsupportedTranscodeShape => "unsupported_transcode_shape",
             Self::InvalidVideoProfileSetting => "invalid_video_profile_setting",
             Self::VerificationNeedsOwnPhase => "verification_needs_own_phase",
+            Self::InvalidScoreVideo => "invalid_score_video",
+            Self::ScoreVideoNeedsOwnPhase => "score_video_needs_own_phase",
+            Self::ScoreVideoNotLast => "score_video_not_last",
         }
     }
 }

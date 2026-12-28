@@ -20,7 +20,8 @@ impl ControlPlane {
     /// on the `TicketFailedTerminal` payload. Severity and priority derive
     /// from the failure taxonomy (`FailureClass::issue_severity` /
     /// `issue_priority`); `reason` becomes the issue body. `lease_id` is
-    /// `None` on the pre-lease selection-failure path.
+    /// `None` on the pre-lease selection-failure path. A quality check that
+    /// waited for the ticket gets its verdict.
     ///
     /// # Errors
     /// Propagates `SqliteIssueRepo::open_terminal_failure_in_tx` errors.
@@ -33,6 +34,7 @@ impl ControlPlane {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<IssueId, VoomError> {
+        self.settle_quality_check_in_tx(tx, ticket_id).await?;
         self.issues()
             .open_terminal_failure_in_tx(
                 tx,

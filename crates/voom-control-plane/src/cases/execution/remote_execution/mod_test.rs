@@ -6,6 +6,7 @@ use crate::scheduler::{
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
+use voom_core::quality_score::QualityVerdict;
 use voom_core::{
     ArtifactAccessMode, ErrorCode, FailureClass, LeaseId, LibraryId, NodeId, OperationKind,
     ProviderLocator, ProviderRelativeLocator, ScanSessionStatus, StorageProviderKind,
@@ -5007,6 +5008,7 @@ async fn a_worker_without_one_of_the_scorers_does_not_get_the_check() {
 async fn only_scores_that_fit_the_listed_scorers_are_stored() {
     let (fixture, check) = scoring_fixture().await;
     let cp = &fixture.cp;
+    require_vmaf(cp).await;
     let outcome = cp
         .remote_acquire(fixture.acquire_input("score", "score"))
         .await
@@ -5040,4 +5042,35 @@ async fn only_scores_that_fit_the_listed_scorers_are_stored() {
     assert_eq!(values().await, [json!(null), json!(null)]);
     complete("possible", result(9_412)).await.unwrap();
     assert_eq!(values().await, [json!(94.12), json!(94.12)]);
+    let verdict = cp.quality_check(check).await.unwrap().verdict;
+    assert_eq!(verdict, Some(QualityVerdict::Passed));
+}
+
+async fn require_vmaf(cp: &ControlPlane) {
+    sqlx::query("UPDATE quality_checks SET limits = '[\"vmaf.average >= 93\"]'")
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_check_whose_worker_gives_up_gets_its_verdict() {
+    let (fixture, check) = scoring_fixture().await;
+    let cp = &fixture.cp;
+    require_vmaf(cp).await;
+    let outcome = cp
+        .remote_acquire(fixture.acquire_input("score", "score"))
+        .await
+        .unwrap();
+    let lease = leased_dispatch(&outcome).lease_id;
+
+    cp.remote_fail(RemoteFailInput {
+        class: FailureClass::MalformedMedia,
+        ..fixture.fail_input(lease, "fail", "fail")
+    })
+    .await
+    .unwrap();
+
+    let verdict = cp.quality_check(check).await.unwrap().verdict;
+    assert_eq!(verdict, Some(QualityVerdict::NotScored));
 }

@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use voom_core::quality_score::QualityLimit;
 
 use crate::PolicyDiagnostic;
 
@@ -247,6 +249,12 @@ impl CompiledPolicy {
         Ok(tools)
     }
 
+    /// The `score video` of this policy. Validation allows one, directly in a phase.
+    #[must_use]
+    pub fn score_video(&self) -> Option<&CompiledScoreVideoOperation> {
+        self.phases.iter().find_map(CompiledPhase::score_video)
+    }
+
     /// Materialize configured policy defaults into phases that omit overrides.
     ///
     /// Calling this method more than once is safe. Explicit phase strategies
@@ -317,6 +325,16 @@ impl CompiledPhase {
         let (verifies, changes_media) = verification_and_change(&self.operations);
         verifies && changes_media
     }
+
+    #[must_use]
+    pub fn score_video(&self) -> Option<&CompiledScoreVideoOperation> {
+        self.operations
+            .iter()
+            .find_map(|operation| match operation {
+                CompiledOperation::ScoreVideo(score) => Some(score),
+                _ => None,
+            })
+    }
 }
 
 fn verification_and_change(operations: &[CompiledOperation]) -> (bool, bool) {
@@ -327,7 +345,8 @@ fn verification_and_change(operations: &[CompiledOperation]) -> (bool, bool) {
                 CompiledOperation::VerifyArtifact(_) => (true, false),
                 CompiledOperation::SetTag(_)
                 | CompiledOperation::DeleteTag(_)
-                | CompiledOperation::ClearTags(_) => (false, false),
+                | CompiledOperation::ClearTags(_)
+                | CompiledOperation::ScoreVideo(_) => (false, false),
                 CompiledOperation::Conditional(nested) => {
                     verification_and_change(&nested.operations)
                 }
@@ -460,6 +479,7 @@ pub enum CompiledOperation {
     EnsureAudioCompatibility(CompiledEnsureAudioCompatibilityOperation),
     PlaceAudioCompatibility(CompiledPlaceAudioCompatibilityOperation),
     VerifyArtifact(CompiledVerifyArtifactOperation),
+    ScoreVideo(CompiledScoreVideoOperation),
     Conditional(CompiledConditionalOperation),
     Rules(CompiledRulesOperation),
 }
@@ -550,6 +570,42 @@ impl CompiledTranscodeVideoOperation {
     pub fn is_gpu_first(&self) -> bool {
         matches!(&self.profile, crate::VideoProfileRef::Inline(settings) if settings.gpu_first)
     }
+}
+
+/// Scores a converted file against its original (ADR 0189).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledScoreVideoOperation {
+    pub require: Vec<QualityLimit>,
+    /// Scorers without a limit.
+    pub record: Vec<String>,
+    pub on_low: OnLow,
+}
+
+impl CompiledScoreVideoOperation {
+    /// All scorers that this statement needs, by name.
+    #[must_use]
+    pub fn scorers(&self) -> Vec<String> {
+        let with_limit = self.require.iter().map(|limit| limit.scorer.clone());
+        let all: BTreeSet<String> = with_limit.chain(self.record.iter().cloned()).collect();
+        all.into_iter().collect()
+    }
+
+    /// Whether the original of a file stays until the file passed or was accepted.
+    #[must_use]
+    pub fn needs_review(&self) -> bool {
+        !self.require.is_empty() && self.on_low == OnLow::Review
+    }
+}
+
+/// What a file that misses a limit leads to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnLow {
+    /// The user decides whether the file can replace its original.
+    #[default]
+    Review,
+    Report,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

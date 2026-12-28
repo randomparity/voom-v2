@@ -29,6 +29,7 @@ use crate::{
 pub mod audio;
 mod decisions;
 pub mod remux;
+mod score;
 pub mod transcode_video;
 mod video_facts;
 
@@ -516,6 +517,11 @@ impl<'a> PlanBuilder<'a> {
             CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {}) => {
                 self.push_operation_plan(phase_name, snapshot, plan_verify_artifact(snapshot));
             }
+            CompiledOperation::ScoreVideo(_) => {
+                let payload = operation_payload(operation);
+                let plan = score::plan(phase_name, snapshot, payload, &self.context.scoring);
+                self.push_operation_plan(phase_name, snapshot, plan);
+            }
             unsupported => {
                 let operation_kind = operation_kind(unsupported);
                 self.expand_blocked_unsupported_for_snapshot(
@@ -559,7 +565,14 @@ impl<'a> PlanBuilder<'a> {
             return;
         };
         match transcode_video::plan(phase_name, snapshot, operation, resolved, self.context) {
-            Ok(plan) => self.push_operation_plan(phase_name, snapshot, plan),
+            Ok(plan) => {
+                let plan = if self.policy.score_video().is_some() {
+                    score::prepare_encode(plan, phase_name, snapshot, &self.context.scoring)
+                } else {
+                    plan
+                };
+                self.push_operation_plan(phase_name, snapshot, plan);
+            }
             Err(error) => self.record_fatal(error),
         }
     }
@@ -1361,6 +1374,7 @@ fn operation_kind(operation: &CompiledOperation) -> PlanOperationKind {
         CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {}) => {
             PlanOperationKind::VerifyArtifact
         }
+        CompiledOperation::ScoreVideo(_) => PlanOperationKind::ScoreVideo,
         CompiledOperation::Conditional(_) => PlanOperationKind::Conditional,
         CompiledOperation::Rules(_) => PlanOperationKind::Rules,
     }

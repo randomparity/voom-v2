@@ -27,7 +27,7 @@ use voom_worker_protocol::startup::{FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, Med
 use nvidia::validate_nvidia_uuid;
 use vaapi::{VAAPI_HEVC_ENCODER, vaapi_config_from_env_values};
 
-use crate::ffmpeg::{BANDING_TEST_GRAPH, BuiltInScorer, quality_test_graphs};
+use crate::ffmpeg::{BANDING_TEST_GRAPH, BuiltInScorer, available_scorers, quality_test_graphs};
 
 use process::{
     PROBE_TIMEOUT, command_text, first_output_line, note_ffmpeg_version, parse_token,
@@ -513,7 +513,7 @@ fn proven_quality(
             }
             Err(_) => false,
         });
-        let scorers = BuiltInScorer::available(&proven, banding);
+        let scorers = available_scorers(&proven, banding);
         (proven, scorers)
     })
 }

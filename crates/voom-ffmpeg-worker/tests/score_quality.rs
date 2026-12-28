@@ -12,8 +12,8 @@ use std::process::Command;
 
 use voom_ffmpeg_worker::handler::{TranscodeVideoError, handle_score_quality};
 use voom_ffmpeg_worker::{
-    BuiltInScorer, DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, preflight_from_process_env,
-    preflight_with_paths,
+    BuiltInScorer, DEFAULT_PROCESS_TIMEOUT, FfmpegConfig, available_scorers,
+    preflight_from_process_env, preflight_with_paths,
 };
 use voom_worker_protocol::{
     Hundredths, PictureChanges, PictureSize, ScoreQualityRequest, ScoreQualityResult,
@@ -289,7 +289,7 @@ async fn refuses_files_that_cannot_be_compared_picture_by_picture() {
 
 #[test]
 fn the_list_of_built_in_scorers_is_valid() {
-    let all = BuiltInScorer::available(&voom_core::QualityMetric::ALL, true);
+    let all = available_scorers(&voom_core::QualityMetric::ALL, true);
     let all: Vec<_> = all.into_iter().map(BuiltInScorer::description).collect();
     assert_eq!(all.len(), 3);
     assert_eq!(ScorerDescription::check_list(&all), Ok(()));

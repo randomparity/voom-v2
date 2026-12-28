@@ -113,6 +113,12 @@ impl Validator<'_> {
             "verify" => self.validate_verify_statement(statement),
             "synthesize" => self.validate_synthesize_statement(statement),
             "ensure" | "place" => self.validate_audio_compatibility_statement(statement),
+            "score" => self.error(
+                DiagnosticCode::ScoreVideoNeedsOwnPhase,
+                statement.span(),
+                "`score video` cannot be inside another statement; put it in a phase of its own, \
+                 which can have `skip when`",
+            ),
             _ => self.error(
                 DiagnosticCode::UnknownPhaseStatementOrOperation,
                 statement.span(),

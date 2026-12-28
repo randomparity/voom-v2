@@ -1,6 +1,6 @@
 mod conditions;
 mod operations;
-mod phases;
+pub(super) mod phases;
 
 use crate::{PolicyAst, PolicyDiagnostic};
 

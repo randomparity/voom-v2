@@ -263,7 +263,7 @@ fn append_video_options(
     append_primary_options(command, codec_args.to_vec(), scoped);
     if !request.copy_video {
         command.args(frame_time_args(source.time_base));
-        command.args(frame_pass_args(&request.profile));
+        command.args(frame_pass_args(request));
     }
     let filters = video_filter_args(&request.profile, source, request.copy_video)?;
     append_primary_options(command, filters, scoped);
@@ -287,10 +287,11 @@ fn frame_time_args(time_base: Option<(u64, u64)>) -> Vec<String> {
 }
 
 /// A score pairs the frames of both videos by their position, so none may be dropped or repeated.
-fn frame_pass_args(profile: &TranscodeVideoProfile) -> &'static [&'static str] {
-    match profile.quality_target {
-        Some(_) => &["-fps_mode:v:0", "passthrough"],
-        None => &[],
+fn frame_pass_args(request: &TranscodeVideoRequest) -> &'static [&'static str] {
+    if request.keep_every_frame || request.profile.quality_target.is_some() {
+        &["-fps_mode:v:0", "passthrough"]
+    } else {
+        &[]
     }
 }
 

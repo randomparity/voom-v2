@@ -119,6 +119,7 @@ fn mutating_operation_kind(kind: PlanOperationKind) -> Option<OperationKind> {
         | PlanOperationKind::SetTag
         | PlanOperationKind::DeleteTag => Some(OperationKind::EditTracks),
         PlanOperationKind::VerifyArtifact
+        | PlanOperationKind::ScoreVideo
         | PlanOperationKind::Conditional
         | PlanOperationKind::Rules => None,
     }

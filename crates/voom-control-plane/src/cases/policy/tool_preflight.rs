@@ -27,7 +27,7 @@ pub(crate) struct PolicyToolTarget {
     pub(crate) file_version_id: FileVersionId,
 }
 
-pub(super) struct UnavailableTool {
+pub(crate) struct UnavailableTool {
     subject: String,
     reason: String,
     guidance: &'static str,
@@ -42,7 +42,7 @@ enum EligibilityFinding {
 }
 
 /// Where one stored target's storage lives, or why it cannot dispatch.
-pub(super) enum TargetOwner {
+pub(crate) enum TargetOwner {
     Owned(NodeId),
     Unavailable(UnavailableTool),
 }
@@ -149,7 +149,7 @@ impl ControlPlane {
     /// A target that can never dispatch — no live rooted location, or a root
     /// nobody owns — is an unavailable observation rather than a host guess
     /// (ADR 0076 §1). Database failures propagate and abort observation.
-    pub(super) async fn resolve_target_owners(
+    pub(crate) async fn resolve_target_owners(
         &self,
         targets: &[PolicyToolTarget],
     ) -> Result<Vec<TargetOwner>, VoomError> {

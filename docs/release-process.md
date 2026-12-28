@@ -177,6 +177,15 @@ every bundled worker together. Migration 0061 adds the empty tables `quality_che
 rolling back needs the pre-upgrade database snapshot. Scoring needs `score_quality` in the operations
 of a worker; an older agent refuses that configuration.
 
+**Minimum quality / protocol 20 (ADR 0189).** Persisted `media_dispatch.schema` advances from 19 to 20
+with the worker protocol, so let running jobs finish, then drain or operator-disposition unfinished
+media work of older schemas exactly as for protocol 5 above. Upgrade the control plane, every node
+agent and every bundled worker together. Quality scorers that you added must use protocol 20 as well;
+until then the agent goes on without them. Migration 0062 adds columns to `quality_checks` and
+`quality_check_scorers` and the empty table `quality_decisions`, and rebuilds `issues` with its rows.
+Existing checks have no verdict. An older binary refuses the migrated database with
+`DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the

@@ -263,6 +263,9 @@ impl ControlPlane {
         let nvenc = self
             .proven_nvenc_for_planning(&policy, &input.active_versions())
             .await?;
+        let scoring = self
+            .video_scoring_for_planning(&policy, &input.active_versions())
+            .await?;
         plan_compiled_policy_with_input(
             policy,
             input.draft,
@@ -272,6 +275,7 @@ impl ControlPlane {
                 policy_input_set_id: Some(input_set_id),
                 kept_originals,
                 nvenc,
+                scoring,
                 ..voom_plan::PlanningContext::default()
             },
         )
