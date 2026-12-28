@@ -419,15 +419,15 @@ const COMPLETION_SOURCES: &str = "
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
            h.address_state AS held_state, h.storage_root_id AS held_root,
            h.provider_relative_locator AS held_locator, h.epoch AS held_epoch,
-           h.retired_at AS held_retired, h.retired_by_scan_session_id AS held_retirement,
-           hv.size_bytes AS held_size, live.id AS live_id, live.epoch AS live_epoch,
+           h.retired_at AS held_retired, hv.size_bytes AS held_size,
+           live.id AS live_id, live.epoch AS live_epoch,
            v.size_bytes AS live_size, v.content_hash AS live_hash,
            EXISTS (SELECT 1 FROM scan_observations later
                CROSS JOIN scan_sessions root ON root.id=later.scan_session_id
                WHERE later.provider_relative_locator=i.provider_relative_locator
                  AND later.scan_session_id>i.last_session_id
                  AND later.scan_session_id<=?2 AND root.storage_root_id=?1) AS superseded,
-           CASE WHEN s.scope IN ('inventory','full') THEN (
+           CASE WHEN s.scope='inventory' THEN (
                SELECT o.scan_session_id FROM scan_observations o
                CROSS JOIN scan_sessions old ON old.id=o.scan_session_id
                WHERE o.provider_relative_locator=i.provider_relative_locator
@@ -454,13 +454,39 @@ struct Comparison {
     #[serde(skip)]
     epoch: u64,
     #[serde(skip)]
-    // A full sighting can carry a hold without retaining verification.
-    listing: Option<super::ScanObservation>,
+    listing: super::ScanObservation,
     #[serde(skip)]
-    cleared: bool,
+    acquisition: Option<Acquisition>,
 }
 
 impl Comparison {
+    fn previous(
+        row: &sqlx::sqlite::SqliteRow,
+        source: &ScanSession,
+        entry: InventoryEntryId,
+        listing: super::ScanObservation,
+        acquisition: Option<Acquisition>,
+        verified: bool,
+    ) -> Result<Option<Self>, VoomError> {
+        let Some(previous) = super::optional_scan_session_id(row, "previous_id")? else {
+            if acquisition.is_some_and(|a| !a.first) {
+                return Err(VoomError::database("invalid first inventory hold"));
+            }
+            if verified {
+                return Err(VoomError::database("unsupported initial verification"));
+            }
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            entry,
+            source: previous,
+            newer: source.id,
+            epoch: source.root_epoch,
+            listing,
+            acquisition,
+        }))
+    }
+
     fn matches(
         &self,
         entry: InventoryEntryId,
@@ -474,12 +500,10 @@ impl Comparison {
         {
             return Err(VoomError::database("invalid inventory comparison"));
         }
-        Ok(self.listing.as_ref().is_some_and(|listing| {
-            self.epoch == source.root_epoch
-                && listing.size_bytes == observed.size_bytes
-                && listing.modified_at == observed.modified_at
-                && listing.provider_object_identity == observed.provider_object_identity
-        }))
+        Ok(self.epoch == source.root_epoch
+            && self.listing.size_bytes == observed.size_bytes
+            && self.listing.modified_at == observed.modified_at
+            && self.listing.provider_object_identity == observed.provider_object_identity)
     }
 }
 
@@ -530,8 +554,6 @@ pub(super) async fn validate_completion(
     let boundary = indexed_from(tx, session.storage_root_id).await?;
     let mut history = History {
         boundary,
-        starts: BTreeMap::new(),
-        witnesses: BTreeMap::new(),
         oldest: session.id,
         batches: BTreeMap::new(),
         full: BTreeSet::new(),
@@ -582,7 +604,6 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
-    history.check_holds()?;
     if seen != session.observation_count {
         return Err(VoomError::database("incomplete inventory index"));
     }
@@ -613,74 +634,14 @@ pub(super) async fn validate_completion(
 struct History {
     boundary: (ScanSessionId, u64),
     oldest: ScanSessionId,
-    starts: BTreeMap<ScanSessionId, Start>,
     batches: BTreeMap<(ScanSessionId, u64), super::ScanBatchOutcome>,
     full: BTreeSet<ScanSessionId>,
     inventories: BTreeSet<ScanSessionId>,
     retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
-    witnesses: BTreeMap<(InventoryEntryId, ScanSessionId), Delivery>,
     chronology: Watermarks,
 }
 
-struct Start {
-    mark: Option<FileLocationId>,
-    holds: Vec<Acquisition>,
-}
-
-// Check at the last start through which this ID is known to stay on the root.
-struct Acquisition {
-    id: FileLocationId,
-    first: ScanSessionId,
-    last: ScanSessionId,
-    conflicting: Option<FileLocationId>,
-}
-
 impl History {
-    fn check_holds(&self) -> Result<(), VoomError> {
-        // Keep the last start excluding each ID. A lower mark supersedes
-        // every higher one, so the remaining starts are in time order too.
-        let mut exclusions = BTreeMap::new();
-        for (&scan, start) in &self.starts {
-            while exclusions
-                .last_key_value()
-                .is_some_and(|(&mark, _)| mark >= start.mark)
-            {
-                exclusions.pop_last();
-            }
-            exclusions.insert(start.mark, scan);
-            for hold in &start.holds {
-                let Some((_, &excluded)) = exclusions.range(..Some(hold.id)).next_back() else {
-                    continue;
-                };
-                if excluded <= hold.first {
-                    continue;
-                }
-                if excluded > hold.last {
-                    return Err(VoomError::database("inventory hold predates delivery"));
-                }
-                // Delivery can occur during the excluding scan. Only a
-                // successful full walk can precede the final candidate.
-                let first = self
-                    .full
-                    .range(excluded..hold.last)
-                    .next()
-                    .unwrap_or(&hold.last);
-                let candidate = self
-                    .starts
-                    .get(first)
-                    .ok_or_else(|| VoomError::database("missing inventory omission start"))?;
-                if let Some(other) = hold.conflicting
-                    && Some(other) <= candidate.mark
-                {
-                    return Err(VoomError::database(
-                        "inventory hold conflicts at first possible omission",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     // Fetch once for the root, not once per locator. Include every walk
     // between sightings: even the second unread walk constrains epochs.
     async fn include_walks(
@@ -694,30 +655,20 @@ impl History {
         let mut oldest = self.oldest;
         for row in rows {
             let source = ScanSessionId(checked_u64(row, "scan_session_id")?);
-            oldest = oldest.min(source);
+            oldest = oldest.min(source.max(self.boundary.0));
         }
-        // Extend backwards. Include interrupted starts as delivery bounds,
-        // but only a successful walk can have committed an omission.
-        let from = i64_from_u64(oldest.0, "oldest inventory sighting")?;
-        let mut through = i64_from_u64(self.oldest.0, "inventory walk cursor")?
-            - i64::from(!self.starts.is_empty());
-        while from <= through {
+        let mut after = oldest;
+        while after < self.oldest {
             let rows = sqlx::query(
-                "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid,
-                        i.id AS witnessed_entry, v.size_bytes AS witnessed_size
+                "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid
                  FROM scan_sessions s NOT INDEXED
                  LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
-                 LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
-                   AND w.retired_at IS NOT NULL AND w.epoch=1
-                 LEFT JOIN inventory_entries i ON i.storage_root_id=s.storage_root_id
-                   AND i.provider_relative_locator=w.provider_relative_locator
-                 LEFT JOIN file_versions v ON v.id=w.file_version_id
-                 WHERE s.id>=? AND s.id<=? AND s.storage_root_id=?
-                   AND s.started_at IS NOT NULL
-                 ORDER BY s.id DESC LIMIT ?",
+                 WHERE s.id>? AND s.id<=? AND s.storage_root_id=?
+                   AND s.scope IN ('inventory','full') AND s.status='succeeded'
+                 ORDER BY s.id LIMIT ?",
             )
-            .bind(from)
-            .bind(through)
+            .bind(i64_from_u64(after.0, "inventory walk cursor")?)
+            .bind(i64_from_u64(self.oldest.0, "oldest inventory sighting")?)
             .bind(i64_from_u64(current.storage_root_id.0, "inventory root")?)
             .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
             .fetch_all(tx.raw_conn())
@@ -731,34 +682,8 @@ impl History {
                 if walk.owner_node_id != current.owner_node_id {
                     return Err(VoomError::database("invalid inventory walk owner"));
                 }
-                through = i64_from_u64(walk.id.0, "inventory walk cursor")? - 1;
-                let mark = walk.location_high_watermark_id;
-                // The start proves this unmoved ID was still live even
-                // when its later retirement names no scan.
-                if let Some(entry) = super::optional_u64_column(row, "witnessed_entry")?
-                    && let Some(id) = mark
-                {
-                    self.witnesses.insert(
-                        (InventoryEntryId(entry), walk.id),
-                        Delivery {
-                            id,
-                            size: checked_u64(row, "witnessed_size")?,
-                        },
-                    );
-                }
-                self.starts.insert(
-                    walk.id,
-                    Start {
-                        mark,
-                        holds: Vec::new(),
-                    },
-                );
+                after = walk.id;
                 self.chronology.record(&walk);
-                if walk.status != super::ScanSessionStatus::Succeeded
-                    || matches!(walk.scope, ScanScope::Verify(_))
-                {
-                    continue;
-                }
                 if walk.scope == ScanScope::Inventory {
                     self.inventories.insert(walk.id);
                 } else {
@@ -787,7 +712,7 @@ impl History {
         loop {
             let rows = sqlx::query(
                 "SELECT l.id, l.retired_by_scan_session_id AS retirement, l.retired_at, l.epoch,
-                        l.address_state, i.id AS entry_id, s.terminal_at, v.size_bytes,
+                        l.address_state, i.id AS entry_id, s.terminal_at,
                         EXISTS (SELECT 1 FROM scan_observations o
                                 WHERE o.scan_session_id=s.id
                                   AND o.provider_relative_locator=l.provider_relative_locator)
@@ -805,7 +730,6 @@ impl History {
                  CROSS JOIN inventory_entries i ON i.storage_root_id=l.storage_root_id
                     AND i.provider_relative_locator=l.provider_relative_locator
                  LEFT JOIN scan_sessions s ON s.id=l.retired_by_scan_session_id
-                 LEFT JOIN file_versions v ON v.id=l.file_version_id
                  ORDER BY l.retired_by_scan_session_id,l.id LIMIT ?5",
             )
             .bind(i64_from_u64(scan.0, "retirement session")?)
@@ -832,17 +756,8 @@ impl History {
                 {
                     return Err(VoomError::database("invalid inventory retirement"));
                 }
-                let key = (InventoryEntryId(checked_u64(row, "entry_id")?), scan);
-                self.retirements.insert(key);
-                if checked_u64(row, "epoch")? == 1 {
-                    self.witnesses.insert(
-                        key,
-                        Delivery {
-                            id: FileLocationId(checked_u64(row, "id")?),
-                            size: checked_u64(row, "size_bytes")?,
-                        },
-                    );
-                }
+                self.retirements
+                    .insert((InventoryEntryId(checked_u64(row, "entry_id")?), scan));
             }
         }
     }
@@ -850,269 +765,110 @@ impl History {
     fn gap(&self, entry: InventoryEntryId, source: ScanSessionId, newer: ScanSessionId) -> Gap {
         use std::ops::Bound::Excluded;
         if source == newer {
-            return Gap::default();
+            return Gap::None;
         }
         let gap = (Excluded(source), Excluded(newer));
         let at_address = (Excluded((entry, source)), Excluded((entry, newer)));
-        let inventory = self.inventories.range(gap).next().copied();
-        let retirement = self.retirements.range(at_address).next().map(|&(_, id)| id);
-        let definite = inventory.into_iter().chain(retirement).min();
-        let mut full = self.full.range(gap);
-        let last = definite.or_else(|| full.clone().next_back().copied());
-        let first = full.next().copied().into_iter().chain(inventory).min();
-        Gap {
-            omissions: first.zip(last),
-            definite: definite.is_some(),
+        if self.inventories.range(gap).next().is_some()
+            || self.retirements.range(at_address).next().is_some()
+        {
+            Gap::Definite
+        } else if self.full.range(gap).next().is_some() {
+            Gap::Possible
+        } else {
+            Gap::None
         }
     }
 }
 
-#[derive(Default)]
-struct Gap {
-    // Unread full walks can delay the first omission, but a completed
-    // inventory or attributed retirement ends that uncertainty.
-    omissions: Option<(ScanSessionId, ScanSessionId)>,
-    definite: bool,
+#[derive(PartialEq, Eq)]
+enum Gap {
+    None,
+    Possible,
+    Definite,
 }
 
-struct Delivery {
-    id: FileLocationId,
-    size: u64,
-}
-
-struct Hold {
-    entry: InventoryEntryId,
-    held: Option<FileLocationId>,
-    held_size: Option<u64>,
-    live_through: Option<ScanSessionId>,
-    retirement: Option<ScanSessionId>,
-    unmoved: Option<Delivery>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Publication {
-    Listing,
-    Published,
-    Protected,
-    Unknown,
-}
-
-impl Hold {
-    // Return true only when we still need the preceding observation.
-    fn inherited(
-        &self,
-        history: &mut History,
-        next: Option<&Comparison>,
-        gap: &Gap,
-        matches: bool,
-        publication: Publication,
-    ) -> Result<bool, VoomError> {
-        let Some(newer) = next else {
-            return Ok(true);
-        };
-        let can_clear = newer.cleared
-            && self.held.is_none()
-            && matches!(publication, Publication::Published | Publication::Unknown);
-        if newer.listing.is_some() {
-            let acquire = self.possible(history, (newer.newer, newer.newer), None)?;
-            // Reappearance, changed facts and an unpublished direct
-            // predecessor all require a fresh address lookup.
-            if !matches || gap.definite || (gap.omissions.is_some() && acquire) {
-                require_hold(acquire)?;
-                return Ok(false);
-            }
-            if publication != Publication::Listing {
-                require_hold(can_clear || (publication != Publication::Published && acquire))?;
-                return Ok(false);
-            }
-        } else if let Some(window) = gap.omissions {
-            // An unpublished full sighting can carry a first omission's
-            // hold even after retirement and replacement.
-            let possible = self.possible(history, window, None)?;
-            if possible || gap.definite {
-                require_hold(possible)?;
-                return Ok(false);
-            }
-        }
-        if can_clear {
-            return Ok(false);
-        }
-        require_hold(publication != Publication::Published)?;
-        Ok(true)
+// Publishing other bytes would have retired a conflicting version.
+// Only an unmoved location present by that scan's start can disprove
+// publication. A later delivery alone tells us nothing about it.
+fn established_publication(
+    row: &sqlx::sqlite::SqliteRow,
+    source: &ScanSession,
+    observed: &super::ScanObservation,
+) -> Result<Option<bool>, VoomError> {
+    let Some(evidence) = &observed.evidence else {
+        return Ok(None);
+    };
+    let Some(live) = super::optional_file_location_id(row, "live_id")? else {
+        return Ok(None);
+    };
+    if checked_u64(row, "live_epoch")? != 0 || Some(live) > source.location_high_watermark_id {
+        return Ok(None);
     }
+    let size = checked_u64(row, "live_size")?;
+    let hash = string_column(row, "live_hash")?;
+    Ok(Some(
+        evidence.size_bytes == size && evidence.content_hash == hash,
+    ))
+}
 
+// Which writer branches could have produced the latest hold? A prior
+// observation may be older than the first proven index entry.
+struct Acquisition {
+    first: bool,
+    changed: bool,
+}
+
+impl Acquisition {
     fn read(
         row: &sqlx::sqlite::SqliteRow,
-        root: StorageRootId,
-        entry: InventoryEntryId,
+        source: &ScanSession,
         path: &ProviderRelativeLocator,
-        history: &History,
+        held: Option<FileLocationId>,
+        size: u64,
     ) -> Result<Self, VoomError> {
-        let live = super::optional_file_location_id(row, "live_id")?;
-        let unmoved = if let Some(id) = live
-            && checked_u64(row, "live_epoch")? == 0
-        {
-            Some(Delivery {
-                id,
-                size: checked_u64(row, "live_size")?,
-            })
-        } else {
-            None
-        };
-        let held = super::optional_file_location_id(row, "withheld_location_id")?;
-        let retirement = super::optional_scan_session_id(row, "held_retirement")?;
-        let (held_size, live_through) = if let Some(id) = held {
+        let held_size = if let Some(id) = held {
             let address = ProviderRelativeLocator::parse_database(
                 "held location",
                 &string_column(row, "held_locator")?,
             )?;
-            let same_root = StorageRootId(checked_u64(row, "held_root")?) == root;
-            let moved = !same_root || &address != path;
-            let epoch = checked_u64(row, "held_epoch")?;
+            let root = StorageRootId(checked_u64(row, "held_root")?);
+            let moved = root != source.storage_root_id || &address != path;
             let retired = optional_timestamp_column(row, "held_retired")?.is_some();
             if string_column(row, "held_state")? != "rooted"
-                || epoch < u64::from(moved) + u64::from(retired)
-                || (retirement.is_some() && !retired)
+                || checked_u64(row, "held_epoch")? < u64::from(moved) + u64::from(retired)
             {
-                return Err(VoomError::database("invalid inventory hold address"));
+                return Err(VoomError::database(format!(
+                    "invalid inventory hold address {id}"
+                )));
             }
-            // Leaving the root and returning would require two moves.
-            let through = if !same_root || epoch - u64::from(retired) >= 2 {
-                None
-            } else if retired {
-                retirement.or_else(|| history.chronology.last_start.get(&id).copied())
-            } else {
-                history.starts.last_key_value().map(|(&scan, _)| scan)
-            };
-            (Some(checked_u64(row, "held_size")?), through)
+            Some(checked_u64(row, "held_size")?)
         } else {
-            (None, None)
+            None
         };
-        Ok(Self {
-            entry,
-            held,
-            held_size,
-            live_through,
-            retirement,
-            unmoved,
-        })
-    }
-
-    // The writer reads the live address at acceptance or first omission.
-    // Matching size is an exception only when no index entry existed.
-    fn possible(
-        &self,
-        history: &mut History,
-        (first, last): (ScanSessionId, ScanSessionId),
-        first_size: Option<u64>,
-    ) -> Result<bool, VoomError> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        if first_size.is_some() && first_size == self.held_size {
-            return Ok(false);
-        }
-        // Retirement and reconciliation share the writer lock. The
-        // retiring omission could only have acquired an empty address.
-        // A nonempty hold would need an earlier possible full omission.
-        let retiring = history.retirements.contains(&(self.entry, last));
-        if retiring && self.held.is_none() {
-            return Ok(true);
-        }
-        // A moved alias can itself retire before the final candidate.
-        let last = if let Some(end) = self
-            .retirement
-            .filter(|&end| end <= last)
-            .or(retiring.then_some(last))
+        // Matching size is an exception only on the first listing. In
+        // the absence of a witness, delivery after acceptance is possible.
+        let mut possible = Self {
+            first: held_size != Some(size),
+            changed: true,
+        };
+        if let Some(live) = super::optional_file_location_id(row, "live_id")?
+            && checked_u64(row, "live_epoch")? == 0
         {
-            if end <= first {
-                return Ok(false);
+            let live_size = checked_u64(row, "live_size")?;
+            // An unmoved occupant was already at this unique address
+            // when a higher ID was allocated, even within the same scan.
+            if held > Some(live) {
+                return Err(VoomError::database(
+                    "inventory hold postdates unmoved occupant",
+                ));
             }
-            let Some(&earlier) = history.full.range(first..end).next_back() else {
-                return Ok(false);
-            };
-            earlier
-        } else {
-            last
-        };
-        let start = history
-            .starts
-            .get(&first)
-            .ok_or_else(|| VoomError::database("missing inventory acquisition start"))?;
-        // A later direct start or attributed retirement can witness
-        // the previous delivery. Only look beyond the acquisition.
-        let retired = history
-            .witnesses
-            .range((Excluded((self.entry, last)), Unbounded))
-            .next()
-            .and_then(|(&(entry, _), delivery)| (entry == self.entry).then_some(delivery));
-        // If an intervening start rules out this first walk, the same
-        // address evidence constrains every later possible omission.
-        let mut conflicting: Option<FileLocationId> = None;
-        for delivery in self.unmoved.iter().chain(retired) {
-            if Some(delivery.id) <= start.mark {
-                let expected = (first_size != Some(delivery.size)).then_some(delivery.id);
-                if self.held != expected {
-                    return Ok(false);
-                }
-            } else if self.held != Some(delivery.id) {
-                conflicting = Some(conflicting.map_or(delivery.id, |id| id.min(delivery.id)));
+            if Some(live) <= source.location_high_watermark_id {
+                possible.first = held == (live_size != size).then_some(live);
+                possible.changed = held == Some(live);
             }
         }
-        if let (Some(id), Some(end)) = (self.held, self.live_through)
-            && end > first
-        {
-            history
-                .starts
-                .get_mut(&end)
-                .ok_or_else(|| VoomError::database("missing held location witness"))?
-                .holds
-                .push(Acquisition {
-                    id,
-                    first,
-                    last,
-                    conflicting,
-                });
-        }
-        Ok(true)
-    }
-
-    fn initial(
-        &self,
-        history: &mut History,
-        id: ScanSessionId,
-        listing: Option<&super::ScanObservation>,
-    ) -> Result<bool, VoomError> {
-        match listing {
-            Some(file) => self.possible(history, (id, id), Some(file.size_bytes)),
-            None => Ok(self.held.is_none()),
-        }
-    }
-
-    // A later delivery alone tells us nothing about earlier publication.
-    fn publication(
-        &self,
-        row: &sqlx::sqlite::SqliteRow,
-        source: &ScanSession,
-        observed: &super::ScanObservation,
-    ) -> Result<Publication, VoomError> {
-        if source.scope == ScanScope::Inventory {
-            return Ok(Publication::Listing);
-        }
-        let Some(evidence) = &observed.evidence else {
-            return Ok(Publication::Protected);
-        };
-        if let Some(live) = &self.unmoved
-            && Some(live.id) <= source.location_high_watermark_id
-        {
-            let hash = string_column(row, "live_hash")?;
-            if evidence.size_bytes != live.size || evidence.content_hash != hash {
-                return Ok(Publication::Protected);
-            }
-            return Ok(Publication::Published);
-        }
-        if matches!(source.scope, ScanScope::Verify(_)) {
-            return Ok(Publication::Published);
-        }
-        Ok(Publication::Unknown)
+        Ok(possible)
     }
 }
 
@@ -1128,8 +884,8 @@ fn validate_source(
         &string_column(row, "entry_locator")?,
     )?;
     let (missing, verified_at) = entry_state(row)?;
-    let hold = Hold::read(row, session.storage_root_id, entry, &path, history)?;
-    if hold.held.is_some() && verified_at.is_some() {
+    let held = super::optional_file_location_id(row, "withheld_location_id")?;
+    if held.is_some() && verified_at.is_some() {
         return Err(VoomError::database(
             "verified inventory location is withheld",
         ));
@@ -1150,24 +906,16 @@ fn validate_source(
         &earlier
     };
     let observed = super::decode_observation_row(row)?;
-    let verified = verified_at.is_some();
-    let unchanged = next
-        .map(|n| n.matches(entry, source, &observed))
-        .transpose()?
-        .unwrap_or(false);
-    let gap = history.gap(entry, id, next.map_or(session.id, |n| n.newer));
-    if gap.definite && (verified || (next.is_none() && !missing)) {
-        return Err(VoomError::database("lost inventory absence"));
-    }
-    if let Some(newer) = next
-        && !verified
+    let acquisition = next.and_then(|n| n.acquisition.as_ref());
+    // An earlier full batch might predate indexing. If the first-size
+    // rule fails, the indexed explanation still needs a processed batch
+    // and a viable fresh lookup, checked below.
+    if next.is_some()
+        && verified_at.is_none()
         && (id, checked_u64(row, "batch_sequence")?) < history.boundary
+        && acquisition.is_none_or(|a| a.first)
     {
-        // A full observation before the proven boundary might predate
-        // indexing. Try the first-listing rule as well as the indexed one.
-        if hold.initial(history, newer.newer, newer.listing.as_ref())? {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     history.chronology.record(source);
     let supported = supports_discovery(
@@ -1177,60 +925,60 @@ fn validate_source(
         next.is_none() && !missing,
         verified_at,
     )?;
-    let publication = hold.publication(row, source, &observed)?;
+    let verified = verified_at.is_some();
+    // Validate the ordered pair before using it as an open interval.
+    let unchanged = next
+        .map(|n| n.matches(entry, source, &observed))
+        .transpose()?;
+    let gap = history.gap(entry, id, next.map_or(session.id, |n| n.newer));
+    if gap == Gap::Definite && (verified || (next.is_none() && !missing)) {
+        return Err(VoomError::database("lost inventory absence"));
+    }
+    if missing && gap == Gap::None {
+        return Err(VoomError::database("inventory absence has no source"));
+    }
+    let publication = established_publication(row, source, &observed)?;
     let selected = matches!(source.scope, ScanScope::Verify(_));
-    if (verified || selected) && publication == Publication::Protected {
+    if (verified || selected) && publication == Some(false) {
         return Err(VoomError::database(
             "verification conflicts with established live version",
         ));
     }
-    if next.is_none() && !missing && !verified && publication == Publication::Published {
+    if next.is_none() && !missing && !verified && publication == Some(true) {
         return Err(VoomError::database("missing full verification"));
     }
-    if missing {
-        let Some(window) = gap.omissions else {
-            return Err(VoomError::database("inventory absence has no source"));
-        };
-        require_hold(hold.possible(history, window, None)?)?;
-        return Ok(None);
-    }
-    let matches = supported && unchanged;
-    if verified {
-        if next.is_some() && !matches {
+    if let Some(unchanged) = unchanged {
+        let matches = supported && unchanged;
+        // An unverified listing after a direct observation cannot have
+        // retained verification, even if the observed facts still match.
+        if (!matches || source.scope != ScanScope::Inventory)
+            && acquisition.is_some_and(|a| !a.changed)
+        {
+            return Err(VoomError::database("invalid changed inventory hold"));
+        }
+        if !matches && verified {
             return Err(VoomError::database(
                 "inventory verification contradicts its source",
             ));
         }
-        if source.scope != ScanScope::Inventory {
+        if !matches || (gap != Gap::None && !verified) {
             return Ok(None);
         }
-    } else if !hold.inherited(history, next, &gap, matches, publication)? {
-        return Ok(None);
-    }
-    let listing = (source.scope == ScanScope::Inventory).then_some(observed);
-    let Some(previous) = super::optional_scan_session_id(row, "previous_id")? else {
-        if verified {
-            return Err(VoomError::database("unsupported initial verification"));
+        // Selected verification must publish. A full observation may
+        // have protected a replacement and cleared the earlier proof.
+        if !verified && (selected || publication == Some(true)) {
+            return Err(VoomError::database("lost direct verification"));
         }
-        require_hold(hold.initial(history, id, listing.as_ref())?)?;
-        return Ok(None);
-    };
-    Ok(Some(Comparison {
-        entry,
-        source: previous,
-        newer: id,
-        epoch: source.root_epoch,
-        listing,
-        cleared: next.is_some_and(|n| n.cleared) || source.scope == ScanScope::Full,
-    }))
-}
-
-fn require_hold(possible: bool) -> Result<(), VoomError> {
-    if possible {
-        Ok(())
-    } else {
-        Err(VoomError::database("impossible inventory location hold"))
     }
+    if source.scope != ScanScope::Inventory || missing {
+        return Ok(None);
+    }
+    // Older comparisons belong to the verification chain. Check a
+    // new acquisition only against the latest listing's own start.
+    let acquisition = (next.is_none() && !verified)
+        .then(|| Acquisition::read(row, source, &path, held, observed.size_bytes))
+        .transpose()?;
+    Comparison::previous(row, source, entry, observed, acquisition, verified)
 }
 
 // Check the distinct sightings and omission walks together in start order.
@@ -1246,18 +994,21 @@ const WATERMARK_PAGE: &str = "
              FROM json_each(?) ids CROSS JOIN scan_sessions s ON s.id=ids.value
              LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
          ), totals AS MATERIALIZED (
-             SELECT m.source_id AS id, count(l.id) AS actual, max(l.id) AS highest
-             FROM marks m
-             LEFT JOIN file_locations l ON l.retired_by_scan_session_id=m.source_id
-             GROUP BY m.source_id
+             SELECT k.id, count(l.id) AS actual, max(l.id) AS highest
+             FROM (SELECT source_id AS id FROM marks
+                   UNION SELECT retirement FROM marks WHERE retirement IS NOT NULL) k
+             LEFT JOIN file_locations l ON l.retired_by_scan_session_id=k.id
+             GROUP BY k.id
          )
          SELECT m.*, t.actual AS attributed_count, t.highest AS highest_retired,
+                u.actual AS retiring_count, u.highest AS retiring_highest,
                 EXISTS (SELECT 1 FROM scan_observations o
                         WHERE o.scan_session_id=m.retirement
                           AND o.provider_relative_locator=m.mark_locator) AS seen,
                 r.*, c.node_id=r.owner_node_id AS owner_incarnation_valid
          FROM marks m JOIN totals t ON t.id=m.source_id
          LEFT JOIN scan_sessions r ON r.id=m.retirement
+         LEFT JOIN totals u ON u.id=r.id
          LEFT JOIN node_incarnations c ON c.incarnation_id=r.owner_incarnation_id
          ORDER BY m.source_id";
 
@@ -1343,9 +1094,7 @@ impl Watermarks {
         }
         let end = if let Some(id) = super::optional_scan_session_id(row, "retirement")? {
             let walk = super::row_to_mutation_session(row)?;
-            // Every valid retirement is a started scan in this same
-            // interval. Its own source row checks count and maximum once,
-            // even when many pages of starts reference the same retirement.
+            super::validate_scan_session_integrity(&walk, checked_u64(row, "retiring_count")?)?;
             if checked_u64(row, "seen")? != 0
                 || id < source
                 || id >= current.id
@@ -1356,6 +1105,8 @@ impl Watermarks {
                 || walk.scope != ScanScope::Full
                 || walk.status != super::ScanSessionStatus::Succeeded
                 || walk.terminal_at != retired
+                || super::optional_file_location_id(row, "retiring_highest")?
+                    > walk.location_high_watermark_id
             {
                 return Err(VoomError::database(
                     "invalid inventory watermark retirement",
