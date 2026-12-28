@@ -180,11 +180,11 @@ fn prior_session(
 }
 
 /// Check the referenced batch against both its actual positions and the
-/// session's last accepted batch. Completion audits the entire ledger.
+/// session's last accepted batch. Only the active ledger is audited in full.
 fn validate_prior_batch(
     row: &sqlx::sqlite::SqliteRow,
     session: &ScanSession,
-) -> Result<(), VoomError> {
+) -> Result<super::ScanBatchOutcome, VoomError> {
     let sequence = checked_u64(row, "batch_sequence")?;
     let batch = super::validate_batch_link(row, session.id, sequence)?;
     let count = batch.accepted_observation_count;
@@ -229,18 +229,24 @@ fn validate_prior_batch(
         let previous = checked_u64(row, "frontier_previous")?;
         let before = checked_u64(row, "before_frontier")?;
         let last_count = checked_u64(row, "frontier_count")?;
-        let between = frontier - sequence - 1;
         if previous != frontier - 1
             || !(1..=1_000).contains(&last_count)
             || before.checked_add(last_count) != Some(total)
-            || !before
-                .checked_sub(batch.cumulative_observation_count)
-                .is_some_and(|n| (between..=between * 1_000).contains(&n))
+            || !valid_batch_gap(&batch, frontier, before)
         {
             return Err(super::invalid_batch_link(session.id, frontier));
         }
     }
-    Ok(())
+    Ok(batch)
+}
+
+// Both sequences have been checked against their session's batch count.
+// Each intervening batch must account for one to a thousand observations.
+fn valid_batch_gap(earlier: &super::ScanBatchOutcome, sequence: u64, prefix: u64) -> bool {
+    let between = sequence - earlier.sequence - 1;
+    prefix
+        .checked_sub(earlier.cumulative_observation_count)
+        .is_some_and(|n| (between..=between * 1_000).contains(&n))
 }
 
 /// Only indexed sightings are considered. Historical full batches processed
@@ -417,6 +423,7 @@ pub(super) async fn validate_completion(
     let sql = proof_sql(COMPLETION_SOURCES);
     let mut first = Some(i64::MIN);
     let mut seen = 0;
+    let mut batches = BTreeMap::new();
     // An empty walk still has a start watermark.
     let mut earliest = session.id;
     let mut chronology = Watermarks::default();
@@ -457,7 +464,8 @@ pub(super) async fn validate_completion(
                 session
             } else {
                 earlier = prior_session(row, session)?;
-                validate_prior_batch(row, &earlier)?;
+                let batch = validate_prior_batch(row, &earlier)?;
+                batches.insert((id, batch.sequence), batch);
                 earliest = earliest.min(id);
                 chronology.record(&earlier);
                 &earlier
@@ -471,6 +479,25 @@ pub(super) async fn validate_completion(
     }
     if seen != session.observation_count {
         return Err(VoomError::database("incomplete inventory index"));
+    }
+    // Entry order can reverse batch order across pages. Compare each
+    // distinct pair of consecutive references within the same session.
+    let mut previous: Option<super::ScanBatchOutcome> = None;
+    for batch in batches.into_values() {
+        if let Some(prior) = &previous
+            && prior.scan_session_id == batch.scan_session_id
+            && !valid_batch_gap(
+                prior,
+                batch.sequence,
+                batch.cumulative_observation_count - batch.accepted_observation_count,
+            )
+        {
+            return Err(super::invalid_batch_link(
+                batch.scan_session_id,
+                batch.sequence,
+            ));
+        }
+        previous = Some(batch);
     }
     validate_watermarks(tx, session, earliest, chronology).await
 }

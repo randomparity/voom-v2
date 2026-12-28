@@ -4447,6 +4447,91 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn referenced_batches_cannot_overlap_across_an_omitted_sequence() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let source = w.start(ScanScope::Inventory).await;
+        w.record(
+            source,
+            vec![observation("a"), observation("b"), observation("c")],
+            false,
+        )
+        .await
+        .unwrap();
+        for path in ["d", "e", "f", "g"] {
+            w.record(source, vec![observation(path)], false)
+                .await
+                .unwrap();
+        }
+        w.finish(source).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(
+            id,
+            vec![observation("d"), observation("f"), observation("g")],
+            false,
+        )
+        .await
+        .unwrap();
+        // The omitted paths reference sequences 0 and 2. A one-file gap
+        // fits. Changing the totals to 3,2,3,6,7 overlaps those batches.
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_observation_batches
+             SET cumulative_observation_count=cumulative_observation_count-2
+             WHERE scan_session_id=1 AND sequence IN (1,2)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn referenced_batches_bound_a_gap_across_reversed_entry_pages() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        // Give sequence 2 an entry on the first page and sequence 0 a
+        // later entry ID, with a full batch of relisted paths between.
+        let gap: Vec<_> = (0..1_000)
+            .map(|i| observation(&format!("gap-{i:04}.mkv")))
+            .collect();
+        let seed = w.start(ScanScope::Inventory).await;
+        let mut page = vec![observation("c")];
+        page.extend_from_slice(&gap[..255]);
+        w.record(seed, page, false).await.unwrap();
+        w.finish(seed).await;
+        let source = w.start(ScanScope::Inventory).await;
+        for batch in [
+            vec![observation("a")],
+            gap.clone(),
+            vec![observation("c")],
+            vec![observation("d"), observation("e")],
+            vec![observation("f")],
+        ] {
+            w.record(source, batch, false).await.unwrap();
+        }
+        w.finish(source).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, gap, false).await.unwrap();
+        w.record(
+            id,
+            vec![observation("d"), observation("e"), observation("f")],
+            false,
+        )
+        .await
+        .unwrap();
+        // One intervening sequence can hold 1,000 observations, never 1,001.
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_observation_batches
+             SET cumulative_observation_count=cumulative_observation_count+1
+             WHERE scan_session_id=2 AND sequence IN (1,2)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn completion_checks_prior_batch_positions_and_direct_metadata() {
         for damage in [
             "UPDATE scan_observations SET ordinal=3 WHERE batch_sequence=0",
