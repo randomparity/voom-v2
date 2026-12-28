@@ -17,6 +17,13 @@ and active inventory in session order. A location proven live through
 a later start sets a lower bound on that start’s watermark.
 
 #1402 traces inherited verification through prior listings and omissions.
+Date the index per root by the earliest scoped session, surviving
+reference or retained direct proof, including batch order. Trace
+unchanged listings to the original publication. A full walk may skip
+unread paths. An attributed retirement proves absence and its epoch
+must fit between surrounding starts. A later delivery alone cannot
+disprove earlier publication. Check before request counts or writes.
+
 #1395 checks location holds. #1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
 producer for these pages. #1354 owns authenticated delivery.
