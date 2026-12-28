@@ -5425,7 +5425,9 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_batch_accepts_two_equal_first_sizes_before_indexing() {
-        let mut w = Walks::new().await;
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
         w.alias("z.mkv").await;
         let full = w.start(ScanScope::Full).await;
         w.repo
@@ -5435,6 +5437,15 @@ mod inventory {
         w.finish(full).await;
         let id = w.start(ScanScope::Inventory).await;
         w.record(id, separated_listings(1), false).await.unwrap();
+        w.prepare(id).await;
+        // A legacy batch need never have supplied an indexed timestamp.
+        sqlx::query(
+            "UPDATE scan_observation_batches SET accepted_at='bad' WHERE scan_session_id=?",
+        )
+        .bind(i64::try_from(full.0).unwrap())
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
         w.finish(id).await;
     }
 
@@ -5533,27 +5544,68 @@ mod inventory {
         }
     }
 
-    #[tokio::test]
-    async fn inventory_hold_batch_unmarked_predecessor_excludes_an_earlier_index() {
+    async fn forced_second_source(damage: &str, reverse: bool, separate: bool) {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
         w.alias("z.mkv").await;
-        let full = w.start(ScanScope::Full).await;
-        w.record(full, vec![film(2)], false).await.unwrap();
         let mut z = observation("z.mkv");
         z.size_bytes = 2;
+        if reverse {
+            // Create z's entry first, so its predecessor is read before film's.
+            let seed = w.start(ScanScope::Full).await;
+            w.record(seed, vec![z.clone()], false).await.unwrap();
+            w.interrupt(seed).await;
+        }
+        let mut full = w.start(ScanScope::Full).await;
+        w.record(full, vec![film(2)], false).await.unwrap();
+        if separate {
+            w.interrupt(full).await;
+            full = w.start(ScanScope::Full).await;
+        }
         w.record(full, vec![z.clone()], false).await.unwrap();
-        w.finish(full).await;
+        if separate {
+            w.interrupt(full).await;
+        } else {
+            w.finish(full).await;
+        }
         let id = w.start(ScanScope::Inventory).await;
         z.size_bytes = 3;
         w.record(id, vec![film(1), z], false).await.unwrap();
         // Either rule can explain z's hold. Film requires indexing at
-        // sequence zero, which rules out an unprocessed second batch.
+        // sequence zero, so the later source must pass every indexed check.
         w.prepare(id).await;
-        w.rejects_completion(
-            &pool,
-            id,
+        w.rejects_completion(&pool, id, damage).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_unmarked_predecessor_excludes_an_earlier_index() {
+        forced_second_source(
             "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE sequence=1",
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_forced_predecessor_needs_a_valid_acceptance_time() {
+        for reverse in [false, true] {
+            forced_second_source(
+                "UPDATE scan_observation_batches SET accepted_at='bad' WHERE sequence=1",
+                reverse,
+                false,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_forced_start_cannot_lose_an_earlier_live_watermark() {
+        forced_second_source(
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL
+             WHERE id=(SELECT max(id) FROM scan_sessions WHERE scope='full')",
+            false,
+            true,
         )
         .await;
     }

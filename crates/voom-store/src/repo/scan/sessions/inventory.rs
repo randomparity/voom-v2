@@ -612,7 +612,7 @@ pub(super) async fn validate_completion(
         }
         comparisons = next;
     }
-    history.acquisitions.validate()?;
+    history.acquisitions.validate(&mut history.chronology)?;
     if seen != session.observation_count {
         return Err(VoomError::database("incomplete inventory index"));
     }
@@ -847,6 +847,7 @@ struct Acceptance {
 #[derive(Default)]
 struct Acquisitions {
     acceptances: BTreeMap<BatchPosition, Acceptance>,
+    starts: BTreeMap<BatchPosition, Option<FileLocationId>>,
     indexed_by: Option<BatchPosition>,
     unindexed_through: Option<BatchPosition>,
 }
@@ -952,32 +953,30 @@ impl Acquisitions {
         Ok(())
     }
 
-    // Only an immediate predecessor can constrain an acquisition.
-    // Requiring an earlier start to indexing does not move the
-    // independently proven boundary used by verification history.
-    fn allow_unindexed(
+    // Before the independent boundary only a full walk could have
+    // supplied a predecessor. Either history needs a fresh lookup.
+    fn prior(
         &mut self,
-        row: &sqlx::sqlite::SqliteRow,
-        prior: BatchPosition,
-        acquisition: Option<&Acquisition>,
-    ) -> Result<bool, VoomError> {
-        let Some(a) = acquisition else {
-            return Ok(true);
-        };
-        if !a.first {
-            self.indexed_by = Some(self.indexed_by.map_or(prior, |p| p.min(prior)));
-            return Ok(false);
-        }
-        if super::published_at_acceptance(row)? {
-            self.require(a, Lookup::Either(prior))?;
+        position: BatchPosition,
+        mark: Option<FileLocationId>,
+        acquisition: &Acquisition,
+        indexed: Result<bool, VoomError>,
+    ) -> Result<(), VoomError> {
+        let lookup = if !acquisition.first {
+            indexed?;
+            self.indexed_by = Some(self.indexed_by.map_or(position, |p| p.min(position)));
+            Lookup::Changed
+        } else if indexed.is_ok() {
+            Lookup::Either(position)
         } else {
-            self.unindexed_through = self.unindexed_through.max(Some(prior));
-            self.require(a, Lookup::First)?;
-        }
-        Ok(true)
+            self.unindexed_through = self.unindexed_through.max(Some(position));
+            Lookup::First
+        };
+        self.starts.insert(position, mark);
+        self.require(acquisition, lookup)
     }
 
-    fn validate(mut self) -> Result<(), VoomError> {
+    fn validate(mut self, chronology: &mut Watermarks) -> Result<(), VoomError> {
         // A hold proves that every lower, unmoved live ID already
         // existed by this batch, but says nothing about earlier ones.
         let mut known = None;
@@ -992,10 +991,17 @@ impl Acquisitions {
                 }
             }
         }
-        if self.indexed_by.is_some() && self.unindexed_through >= self.indexed_by {
-            return Err(VoomError::database(
-                "inconsistent inventory indexing history",
-            ));
+        if let Some(first) = self.indexed_by {
+            if self.unindexed_through >= Some(first) {
+                return Err(VoomError::database(
+                    "inconsistent inventory indexing history",
+                ));
+            }
+            // The latest possible transition requires all these starts,
+            // even when their entries alone could be first listings.
+            for (&(id, _), &mark) in self.starts.range(first..) {
+                chronology.record_start(id, mark);
+            }
         }
         Ok(())
     }
@@ -1036,70 +1042,68 @@ fn validate_source(
     };
     let observed = super::decode_observation_row(row)?;
     let acquisition = next.and_then(|n| n.acquisition.as_ref());
-    // An earlier full batch might predate indexing. If the first-size
-    // rule fails, the indexed explanation still needs a processed batch
-    // and a viable fresh lookup, checked below.
     let position = (id, checked_u64(row, "batch_sequence")?);
-    if next.is_some()
-        && verified_at.is_none()
-        && position < history.boundary
-        && history
-            .acquisitions
-            .allow_unindexed(row, position, acquisition)?
-    {
+    let optional = next.is_some() && verified_at.is_none() && position < history.boundary;
+    if optional && acquisition.is_none() {
         return Ok(None);
     }
-    history.chronology.record(source);
-    let supported = supports_discovery(
-        row,
-        &observed,
-        &source.scope,
-        next.is_none() && !missing,
-        verified_at,
-    )?;
-    let verified = verified_at.is_some();
     // Validate the ordered pair before using it as an open interval.
     let unchanged = next
         .map(|n| n.matches(entry, source, &observed))
         .transpose()?;
     let gap = history.gap(entry, id, next.map_or(session.id, |n| n.newer));
-    if gap == Gap::Definite && (verified || (next.is_none() && !missing)) {
-        return Err(VoomError::database("lost inventory absence"));
+    let verified = verified_at.is_some();
+    // An indexed source may be valid but supply no matching verification.
+    // Only failures specific to the indexed explanation allow a fallback.
+    let indexed = || -> Result<bool, VoomError> {
+        let active = unchanged.is_none() && !missing;
+        let supported = supports_discovery(row, &observed, &source.scope, active, verified_at)?;
+        if gap == Gap::Definite && (verified || active) {
+            return Err(VoomError::database("lost inventory absence"));
+        }
+        if missing && gap == Gap::None {
+            return Err(VoomError::database("inventory absence has no source"));
+        }
+        let publication = established_publication(row, source, &observed)?;
+        let selected = matches!(source.scope, ScanScope::Verify(_));
+        if (verified || selected) && publication == Some(false) {
+            return Err(VoomError::database(
+                "verification conflicts with established live version",
+            ));
+        }
+        if active && !verified && publication == Some(true) {
+            return Err(VoomError::database("missing full verification"));
+        }
+        let matches = supported && unchanged == Some(true);
+        if unchanged.is_some() && !matches && verified {
+            return Err(VoomError::database(
+                "inventory verification contradicts its source",
+            ));
+        }
+        // Selected verification must publish. A full observation may
+        // have protected a replacement and cleared the earlier proof.
+        if matches && gap == Gap::None && !verified && (selected || publication == Some(true)) {
+            return Err(VoomError::database("lost direct verification"));
+        }
+        Ok(matches)
+    };
+    if optional && let Some(a) = acquisition {
+        history
+            .acquisitions
+            .prior(position, source.location_high_watermark_id, a, indexed())?;
+        return Ok(None);
     }
-    if missing && gap == Gap::None {
-        return Err(VoomError::database("inventory absence has no source"));
-    }
-    let publication = established_publication(row, source, &observed)?;
-    let selected = matches!(source.scope, ScanScope::Verify(_));
-    if (verified || selected) && publication == Some(false) {
-        return Err(VoomError::database(
-            "verification conflicts with established live version",
-        ));
-    }
-    if next.is_none() && !missing && !verified && publication == Some(true) {
-        return Err(VoomError::database("missing full verification"));
-    }
-    if let Some(unchanged) = unchanged {
-        let matches = supported && unchanged;
-        // An unverified listing after a direct observation cannot have
-        // retained verification, even if the observed facts still match.
+    let matches = indexed()?;
+    history.chronology.record(source);
+    if next.is_some() {
+        // A direct observation cannot pass on absent verification.
         if (!matches || source.scope != ScanScope::Inventory)
             && let Some(a) = acquisition
         {
             history.acquisitions.require(a, Lookup::Changed)?;
         }
-        if !matches && verified {
-            return Err(VoomError::database(
-                "inventory verification contradicts its source",
-            ));
-        }
         if !matches || (gap != Gap::None && !verified) {
             return Ok(None);
-        }
-        // Selected verification must publish. A full observation may
-        // have protected a replacement and cleared the earlier proof.
-        if !verified && (selected || publication == Some(true)) {
-            return Err(VoomError::database("lost direct verification"));
         }
     }
     if source.scope != ScanScope::Inventory || missing {
@@ -1180,10 +1184,14 @@ struct Watermarks {
 
 impl Watermarks {
     fn record(&mut self, source: &ScanSession) {
-        self.starts.insert(source.id);
-        if let Some(mark) = source.location_high_watermark_id {
-            let last = self.last_start.entry(mark).or_insert(source.id);
-            *last = (*last).max(source.id);
+        self.record_start(source.id, source.location_high_watermark_id);
+    }
+
+    fn record_start(&mut self, id: ScanSessionId, mark: Option<FileLocationId>) {
+        self.starts.insert(id);
+        if let Some(mark) = mark {
+            let last = self.last_start.entry(mark).or_insert(id);
+            *last = (*last).max(id);
         }
     }
 
