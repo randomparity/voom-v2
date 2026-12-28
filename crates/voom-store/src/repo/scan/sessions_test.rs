@@ -5557,4 +5557,74 @@ mod inventory {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_cannot_acquire_one_moved_location_at_two_paths() {
+        // First, changed, or either explanation after a pre-index full
+        // batch: the same fresh lookup cannot supply both paths.
+        for prior in [None, Some(ScanScope::Inventory), Some(ScanScope::Full)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.alias("z.mkv").await;
+            if let Some(scope) = prior {
+                let id = w.start(scope).await;
+                w.record(id, separated_listings(3), false).await.unwrap();
+                w.finish(id).await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, separated_listings(2), false).await.unwrap();
+            // Both original addresses are now empty. Each hold on its
+            // own could point at either ID, even on separate pages.
+            sqlx::query(
+                "UPDATE file_locations SET epoch=epoch+1,
+                 provider_relative_locator='away-' || provider_relative_locator",
+            )
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                "UPDATE inventory_entries SET withheld_location_id=(
+                     SELECT withheld_location_id FROM inventory_entries
+                     WHERE provider_relative_locator='film.mkv'
+                 ) WHERE provider_relative_locator='z.mkv'",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_allows_reuse_after_move_and_inheritance() {
+        for inherited in [false, true] {
+            let mut w = Walks::new().await;
+            let mut id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(2)], false).await.unwrap();
+            if inherited {
+                w.finish(id).await;
+                id = w.start(ScanScope::Inventory).await;
+            }
+            sqlx::query(
+                "UPDATE file_locations SET epoch=epoch+1, provider_relative_locator='z.mkv'",
+            )
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let mut z = observation("z.mkv");
+            z.size_bytes = 2;
+            // Either a different batch acquired the film hold, or this
+            // batch only inherited it. The z lookup is always fresh.
+            let listings = if inherited { vec![film(2), z] } else { vec![z] };
+            w.record(id, listings, false).await.unwrap();
+            let holds: Vec<i64> = sqlx::query_scalar(
+                "SELECT withheld_location_id FROM inventory_entries ORDER BY id",
+            )
+            .fetch_all(w.tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(holds, [w.location, w.location]);
+            w.finish(id).await;
+        }
+    }
 }

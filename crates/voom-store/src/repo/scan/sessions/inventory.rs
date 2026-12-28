@@ -477,7 +477,7 @@ impl Comparison {
                 if !a.first {
                     return Err(VoomError::database("invalid first inventory hold"));
                 }
-                acquisitions.require(&a, Lookup::First);
+                acquisitions.require(&a, Lookup::First)?;
             }
             if verified {
                 return Err(VoomError::database("unsupported initial verification"));
@@ -837,6 +837,7 @@ type BatchPosition = (ScanSessionId, u64);
 // another entry's delivery, even if we read its page last.
 #[derive(Default)]
 struct Acceptance {
+    acquired: BTreeSet<FileLocationId>,
     known: Option<FileLocationId>,
     // A conflicting delivery must postdate acceptance unless the given
     // predecessor was unindexed and the first-size exception applies.
@@ -851,6 +852,7 @@ struct Acquisitions {
 }
 
 struct Acquisition {
+    held: Option<FileLocationId>,
     at: BatchPosition,
     first: bool,
     conflict: Option<FileLocationId>,
@@ -902,6 +904,7 @@ impl Acquisitions {
         let batch = self.acceptances.entry(at).or_default();
         batch.known = batch.known.max(source.location_high_watermark_id).max(held);
         let mut possible = Acquisition {
+            held,
             at,
             first: held_size != Some(size),
             conflict: None,
@@ -926,20 +929,27 @@ impl Acquisitions {
         Ok(possible)
     }
 
-    fn require(&mut self, a: &Acquisition, lookup: Lookup) {
+    fn require(&mut self, a: &Acquisition, lookup: Lookup) -> Result<(), VoomError> {
+        let batch = self.acceptances.entry(a.at).or_default();
+        // One statement cannot find the same location at two addresses.
+        // An inherited hold can refer to a location that has since moved.
+        if let Some(id) = a.held
+            && !batch.acquired.insert(id)
+        {
+            return Err(VoomError::database(
+                "duplicate inventory hold at acceptance",
+            ));
+        }
         let Some(live) = a.conflict else {
-            return;
+            return Ok(());
         };
         let exception = match lookup {
-            Lookup::First if a.equal_unheld => return,
+            Lookup::First if a.equal_unheld => return Ok(()),
             Lookup::Either(prior) if a.equal_unheld => Some(prior),
             _ => None,
         };
-        self.acceptances
-            .entry(a.at)
-            .or_default()
-            .conflicts
-            .push((live, exception));
+        batch.conflicts.push((live, exception));
+        Ok(())
     }
 
     // Only an immediate predecessor can constrain an acquisition.
@@ -959,10 +969,10 @@ impl Acquisitions {
             return Ok(false);
         }
         if super::published_at_acceptance(row)? {
-            self.require(a, Lookup::Either(prior));
+            self.require(a, Lookup::Either(prior))?;
         } else {
             self.unindexed_through = self.unindexed_through.max(Some(prior));
-            self.require(a, Lookup::First);
+            self.require(a, Lookup::First)?;
         }
         Ok(true)
     }
@@ -1076,7 +1086,7 @@ fn validate_source(
         if (!matches || source.scope != ScanScope::Inventory)
             && let Some(a) = acquisition
         {
-            history.acquisitions.require(a, Lookup::Changed);
+            history.acquisitions.require(a, Lookup::Changed)?;
         }
         if !matches && verified {
             return Err(VoomError::database(
