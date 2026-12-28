@@ -133,6 +133,7 @@ impl<'a> Job<'a> {
             metric: target.metric,
             source_filters: cpu_filters(profile, input.into()),
             pixel_format,
+            width,
             threads: config.scoring_threads,
             model: score::vmaf_model(width, height),
         };

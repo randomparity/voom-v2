@@ -184,6 +184,29 @@ async fn a_destroyed_picture_gives_low_scores_and_no_error() {
     assert!(value(&scores, "vmaf", "worst_scenes") < 9900, "{scores:?}");
 }
 
+/// The filter reads wrong pixels when the rows have unused bytes at their end.
+#[tokio::test]
+async fn xpsnr_is_right_for_every_width() {
+    let Some(bench) = bench(&["xpsnr"]) else {
+        return;
+    };
+    let mut found = Vec::new();
+    for width in [720, 704, 426] {
+        let source = format!(
+            "testsrc2=size=720x240:rate=25:duration=1,format=yuv420p10le,crop={width}:240:0:0"
+        );
+        bench.ffmpeg(&["-f", "lavfi", "-i", &source], "old.mkv");
+        let noise = "geq=lum='lum(X,Y)+8*mod(X+Y,2)':cb='cb(X,Y)':cr='cr(X,Y)'";
+        bench.ffmpeg(&["-i", "old.mkv", "-vf", noise], "new.mkv");
+        let scores = bench.score(&["xpsnr"], PLAIN).await.unwrap();
+        found.push((width, value(&scores, "xpsnr", "average")));
+    }
+    let values = found.iter().map(|(_, value)| *value);
+    let (least, most) = (values.clone().min().unwrap(), values.max().unwrap());
+    // Every pixel has the same error, so the width changes little.
+    assert!(least > 3000 && most - least < 200, "{found:?}");
+}
+
 /// CAMBI refuses pictures as small as this.
 #[tokio::test]
 async fn a_scorer_that_fails_does_not_take_the_others_with_it() {

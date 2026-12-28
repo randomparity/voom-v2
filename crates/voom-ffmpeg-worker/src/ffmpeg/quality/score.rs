@@ -16,6 +16,11 @@ use super::super::{FfmpegConfig, FfmpegError};
 
 /// XPSNR has no value for a frame without any difference, and grows without limit near it.
 const HIGHEST_XPSNR: f64 = 60.0;
+/// With more than 8 bits, the `xpsnr` filter reads wrong pixels when the rows of a picture have
+/// unused bytes at their end, and good videos get about 0. After this they have none: the new
+/// memory of `copy` is needed because `pad` can work in the old one, whose rows a decoder laid out.
+const WHOLE_ROWS: &str = "pad=ceil(iw/64)*64:ih,copy";
+const ROW_PIXELS: u32 = 64;
 pub(super) const SCENE_MS: u64 = 4000;
 
 /// How the frames of one job are compared.
@@ -25,6 +30,7 @@ pub(super) struct Scoring {
     /// What the job does to the picture before it encodes it.
     pub(super) source_filters: Option<String>,
     pub(super) pixel_format: String,
+    pub(super) width: u32,
     pub(super) threads: usize,
     pub(super) model: &'static str,
 }
@@ -36,6 +42,32 @@ pub(super) const fn vmaf_model(width: u32, height: u32) -> &'static str {
     } else {
         "vmaf_v0.6.1"
     }
+}
+
+fn has_more_than_8_bits(pixel_format: &str) -> bool {
+    pixel_format.ends_with("le") || pixel_format.starts_with("p010")
+}
+
+/// It weighs the errors by its first video, which must be the source.
+pub(super) fn xpsnr_filter(old: &str, new: &str, pixel_format: &str, log_name: &str) -> String {
+    if !has_more_than_8_bits(pixel_format) {
+        return format!("{old}{new}xpsnr=stats_file={log_name}");
+    }
+    format!(
+        "{old}{WHOLE_ROWS}[whole_old];{new}{WHOLE_ROWS}[whole_new];\
+         [whole_old][whole_new]xpsnr=stats_file={log_name}"
+    )
+}
+
+/// How much the pixels that [`xpsnr_filter`] adds raise a score. They have no errors, and in a
+/// larger picture the filter gives errors less weight. Within 0.05 of what was measured from 350
+/// pixels on.
+pub(super) fn xpsnr_gain(width: u32, pixel_format: &str) -> f64 {
+    if !has_more_than_8_bits(pixel_format) || width == 0 {
+        return 0.0;
+    }
+    let whole = f64::from(width.div_ceil(ROW_PIXELS)) * f64::from(ROW_PIXELS);
+    12.5 * (whole / f64::from(width)).log10()
 }
 
 impl Scoring {
@@ -56,8 +88,9 @@ impl Scoring {
         let graph = self.graph(&log_name);
         let output = compare(config, folder, (encoded, source), sample, &graph, &[]).await?;
         let metric = self.metric;
+        let gain = xpsnr_gain(self.width, &self.pixel_format);
         let scores = tokio::task::spawn_blocking(move || {
-            let scores = read_scores(metric, &log);
+            let scores = read_scores(metric, &log, gain);
             let removed = std::fs::remove_file(&log);
             scores.and_then(|scores| removed.map(|()| scores).map_err(|err| err.to_string()))
         })
@@ -83,8 +116,7 @@ impl Scoring {
                 "[new][old]libvmaf=log_fmt=csv:log_path={log_name}:model=version={}:n_threads={}",
                 self.model, self.threads
             ),
-            // This filter weighs the errors by its first video, which must be the source.
-            QualityMetric::Xpsnr => format!("[old][new]xpsnr=stats_file={log_name}"),
+            QualityMetric::Xpsnr => xpsnr_filter("[old]", "[new]", &self.pixel_format, log_name),
         };
         format!("[0:v:0]{same}[new];[1:V:0]{filters}{same}[old];{compare}")
     }
@@ -136,11 +168,11 @@ pub(super) fn failed(error: &impl ToString) -> FfmpegError {
     ))
 }
 
-fn read_scores(metric: QualityMetric, log: &Path) -> Result<Vec<f64>, String> {
+fn read_scores(metric: QualityMetric, log: &Path, gain: f64) -> Result<Vec<f64>, String> {
     let lines = read_log(log)?;
     match metric {
         QualityMetric::Vmaf => vmaf_scores(lines),
-        QualityMetric::Xpsnr => xpsnr_scores(lines),
+        QualityMetric::Xpsnr => xpsnr_scores(lines, gain),
     }
 }
 
@@ -182,9 +214,10 @@ pub(super) fn libvmaf_columns(
     Ok(())
 }
 
-/// Takes the score of the brightness. The file ends with a summary.
+/// Takes the score of the brightness, less `gain`. The file ends with a summary.
 pub(super) fn xpsnr_scores(
     lines: impl Iterator<Item = Result<String, String>>,
+    gain: f64,
 ) -> Result<Vec<f64>, String> {
     lines
         .filter(|line| line.as_ref().map_or(true, |line| line.starts_with("n:")))
@@ -195,7 +228,7 @@ pub(super) fn xpsnr_scores(
                 .and_then(|text| match text {
                     "inf" => Some(HIGHEST_XPSNR),
                     // It is negative when a picture has nothing in common with its original.
-                    _ => finite(text).map(|score| score.clamp(0.0, HIGHEST_XPSNR)),
+                    _ => finite(text).map(|score| (score - gain).clamp(0.0, HIGHEST_XPSNR)),
                 })
                 .ok_or_else(|| format!("no score in the line `{line}`"))
         })
@@ -395,7 +428,10 @@ pub(crate) const fn quality_test_graphs(
                 "[0:v][1:v]libvmaf=model=version=vmaf_4k_v0.6.1",
             ],
         ),
-        QualityMetric::Xpsnr => ("xpsnr", &["[0:v][1:v]xpsnr"]),
+        QualityMetric::Xpsnr => (
+            "xpsnr",
+            &["[0:v]pad=ceil(iw/64)*64:ih,copy[whole];[whole][1:v]xpsnr"],
+        ),
     }
 }
 

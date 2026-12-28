@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 
 use serde::Serialize;
@@ -106,7 +107,7 @@ async fn score_job(
             .request_quality_check(&path, Some(root), &args.scorer)
             .await
         {
-            Ok(check) => requested.push((path, check)),
+            Ok(check) => requested.push((path, root, check)),
             Err(err) => not_scored.push(FileNotScored {
                 path,
                 reason: err.to_string(),
@@ -114,12 +115,13 @@ async fn score_job(
         }
     }
     let mut files = Vec::with_capacity(requested.len());
-    let mut worker_gone_since = None;
-    for (path, check) in requested {
+    // A root is on one node, and another node can still have its worker.
+    let mut worker_gone_since: BTreeMap<StorageRootId, _> = BTreeMap::new();
+    for (path, root, check) in requested {
         let found = if args.no_wait {
             cp.quality_check(check).await
         } else {
-            cp.finished_quality_check(check, &mut worker_gone_since)
+            cp.finished_quality_check(check, worker_gone_since.entry(root).or_default())
                 .await
         };
         match found {

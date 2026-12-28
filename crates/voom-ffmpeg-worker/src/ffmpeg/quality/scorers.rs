@@ -15,7 +15,7 @@ use super::super::{FfmpegConfig, FfmpegError, InputProbe};
 use super::file_error;
 use super::score::{
     SCENE_MS, check_frames, check_picture, check_rotation, compare, failed, libvmaf_columns,
-    read_log, vmaf_model, xpsnr_scores,
+    read_log, vmaf_model, xpsnr_filter, xpsnr_gain, xpsnr_scores,
 };
 
 /// libvmaf compares every third frame. Over 43 episodes that changed an average by 0.19 at most, and
@@ -28,6 +28,8 @@ const MOST_BANDING: f64 = 24.0;
 
 const LIBVMAF_LOG: &str = "libvmaf.csv";
 const XPSNR_LOG: &str = "xpsnr.log";
+/// With 8 bits, CAMBI finds more banding in a 10-bit file than it has.
+const COMPARED_AS: &str = "yuv420p10le";
 
 /// A graph that compares a test picture of at least 320x180 with itself.
 pub(crate) const BANDING_TEST_GRAPH: &str =
@@ -238,7 +240,7 @@ async fn score_together(
         ),
         check_rotation(config, &pair.old_path),
     )?;
-    let frames = read_frames(folder, wanted).await?;
+    let frames = read_frames(folder, wanted, pair.size.0).await?;
     check_picture(&output)?;
     let mut total = 0;
     for (scores, every) in frames.lists() {
@@ -305,15 +307,13 @@ fn original_filters(
 }
 
 /// The filters, and the names of their outputs.
-///
-/// The comparison has 10 bits: with 8 bits, CAMBI finds more banding in a 10-bit file than it has.
 fn graph(
     wanted: &BTreeSet<BuiltInScorer>,
     original_filters: &str,
     (width, height): (u32, u32),
     threads: usize,
 ) -> (String, Vec<&'static str>) {
-    let same = "settb=1/25,setpts=N,format=yuv420p10le";
+    let same = format!("settb=1/25,setpts=N,format={COMPARED_AS}");
     let mut features = Vec::new();
     if wanted.contains(&BuiltInScorer::Vmaf) {
         let model = vmaf_model(width, height);
@@ -336,14 +336,9 @@ fn graph(
         ));
     }
     if wanted.contains(&BuiltInScorer::Xpsnr) {
-        // This filter weighs the errors by its first video, which must be the original. It also
-        // looks at the change from the frame before, so it needs every frame.
-        compared.push((
-            "[new2]",
-            "[old2]",
-            format!("[old2][new2]xpsnr=stats_file={XPSNR_LOG}[out2]"),
-            "[out2]",
-        ));
+        // This filter also looks at the change from the frame before, so it needs every frame.
+        let filter = xpsnr_filter("[old2]", "[new2]", COMPARED_AS, XPSNR_LOG);
+        compared.push(("[new2]", "[old2]", format!("{filter}[out2]"), "[out2]"));
     }
     let count = compared.len();
     let new_pads: String = compared.iter().map(|(new, ..)| *new).collect();
@@ -369,16 +364,21 @@ struct Frames {
 async fn read_frames(
     folder: tempfile::TempDir,
     wanted: &BTreeSet<BuiltInScorer>,
+    width: u32,
 ) -> Result<Frames, FfmpegError> {
     let wanted = wanted.clone();
-    let read = move || read_logs(folder.path(), &wanted);
+    let read = move || read_logs(folder.path(), &wanted, width);
     tokio::task::spawn_blocking(read)
         .await
         .map_err(|error| failed(&error))?
         .map_err(|error| failed(&error))
 }
 
-fn read_logs(folder: &Path, wanted: &BTreeSet<BuiltInScorer>) -> Result<Frames, String> {
+fn read_logs(
+    folder: &Path,
+    wanted: &BTreeSet<BuiltInScorer>,
+    width: u32,
+) -> Result<Frames, String> {
     let mut frames = Frames::default();
     let mut columns: Vec<(&str, &mut Vec<f64>)> = Vec::new();
     if wanted.contains(&BuiltInScorer::Vmaf) {
@@ -392,7 +392,8 @@ fn read_logs(folder: &Path, wanted: &BTreeSet<BuiltInScorer>) -> Result<Frames, 
         libvmaf_columns(read_log(&folder.join(LIBVMAF_LOG))?, &mut columns)?;
     }
     if wanted.contains(&BuiltInScorer::Xpsnr) {
-        frames.xpsnr = xpsnr_scores(read_log(&folder.join(XPSNR_LOG))?)?;
+        let gain = xpsnr_gain(width, COMPARED_AS);
+        frames.xpsnr = xpsnr_scores(read_log(&folder.join(XPSNR_LOG))?, gain)?;
     }
     for score in frames.new_banding.iter_mut().chain(&mut frames.old_banding) {
         *score = score.min(MOST_BANDING);

@@ -29,9 +29,12 @@ fn xpsnr_scores_are_those_of_the_brightness_from_zero_to_sixty() {
                n:    4  XPSNR y: -6.1854  XPSNR u: 1.0  XPSNR v: 1.0\n\
                \n\
                XPSNR average, 3 frames  y: 39.9860  u: 41.8310  v: 42.7738\n";
-    assert_eq!(xpsnr_scores(lines(log)).unwrap(), [41.5, 60.0, 60.0, 0.0]);
-    assert!(xpsnr_scores(lines("n: 1 XPSNR y: nan\n")).is_err());
-    assert!(xpsnr_scores(lines("n: 1 XPSNR u: 3\n")).is_err());
+    assert_eq!(
+        xpsnr_scores(lines(log), 0.0).unwrap(),
+        [41.5, 60.0, 60.0, 0.0]
+    );
+    assert!(xpsnr_scores(lines("n: 1 XPSNR y: nan\n"), 0.0).is_err());
+    assert!(xpsnr_scores(lines("n: 1 XPSNR u: 3\n"), 0.0).is_err());
 }
 
 fn log(new: usize, old: usize) -> Output {
@@ -164,6 +167,7 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
         metric: QualityMetric::Vmaf,
         source_filters: Some("bwdif=mode=send_frame".to_owned()),
         pixel_format: "yuv420p10le".to_owned(),
+        width: 3840,
         threads: 6,
         model: vmaf_model(3840, 1600),
     };
@@ -183,8 +187,11 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
         scoring.graph("x.scores"),
         "[0:v:0]settb=1/25,setpts=N,format=yuv420p10le[new];\
          [1:V:0]settb=1/25,setpts=N,format=yuv420p10le[old];\
-         [old][new]xpsnr=stats_file=x.scores"
+         [old]pad=ceil(iw/64)*64:ih,copy[whole_old];[new]pad=ceil(iw/64)*64:ih,copy[whole_new];\
+         [whole_old][whole_new]xpsnr=stats_file=x.scores"
     );
+    let filter = xpsnr_filter("[a]", "[b]", "yuv420p", "x");
+    assert_eq!(filter, "[a][b]xpsnr=stats_file=x");
     for (width, height, model) in [
         (1920, 1080, "vmaf_v0.6.1"),
         (1922, 800, "vmaf_4k_v0.6.1"),
@@ -225,6 +232,7 @@ async fn scores_with_stub(
         metric: QualityMetric::Vmaf,
         source_filters: None,
         pixel_format: "yuv420p".to_owned(),
+        width: 640,
         threads: 4,
         model: vmaf_model(640, 480),
     };
@@ -261,4 +269,24 @@ async fn a_score_that_fails_in_another_way_is_not_repeated() {
         "{scores:?}"
     );
     assert_eq!(ends, [(Some(1), None)]);
+}
+
+#[test]
+fn the_pixels_added_for_xpsnr_do_not_raise_its_scores() {
+    let gain = |width, format| (xpsnr_gain(width, format) * 100.0).round();
+    for (width, format, expected) in [
+        (720, "yuv420p10le", 35.0),
+        (720, "p010", 35.0),
+        (1916, "yuv420p10le", 1.0),
+        (1920, "yuv420p10le", 0.0),
+        (720, "yuv420p", 0.0),
+        (720, "nv12", 0.0),
+    ] {
+        assert!(
+            (gain(width, format) - expected).abs() < 0.5,
+            "{width} {format}"
+        );
+    }
+    let log = "n: 1 XPSNR y: 42.5 \nn: 2 XPSNR y: inf \n";
+    assert_eq!(xpsnr_scores(lines(log), 0.5).unwrap(), [42.0, 60.0]);
 }

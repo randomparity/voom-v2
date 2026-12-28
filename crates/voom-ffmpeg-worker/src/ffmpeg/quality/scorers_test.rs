@@ -89,15 +89,15 @@ fn only_the_wanted_scores_are_read_and_banding_has_a_highest_value() {
     std::fs::write(folder.path().join(LIBVMAF_LOG), log).unwrap();
 
     let both = [BuiltInScorer::Banding, BuiltInScorer::Vmaf].into();
-    let frames = read_logs(folder.path(), &both).unwrap();
+    let frames = read_logs(folder.path(), &both, 1920).unwrap();
     assert_eq!(frames.new_banding, [24.0, 1.5]);
     assert_eq!(frames.old_banding, [2.5, 0.5]);
     assert_eq!(frames.vmaf, [91.0, 92.0]);
     assert_eq!(frames.lists().count(), 3);
 
-    let one = read_logs(folder.path(), &[BuiltInScorer::Vmaf].into()).unwrap();
+    let one = read_logs(folder.path(), &[BuiltInScorer::Vmaf].into(), 1920).unwrap();
     assert_eq!(one.lists().count(), 1);
-    assert!(read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into()).is_err());
+    assert!(read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into(), 1920).is_err());
 }
 
 /// Each filter weighs its two videos differently, and swapped videos still give plausible values.
@@ -112,7 +112,8 @@ fn each_filter_gets_the_videos_in_its_own_order() {
         "[1:V:0]bwdif,",
         "split=2[old1][old2];",
         "[new1][old1]libvmaf=",
-        "[old2][new2]xpsnr=",
+        "[old2]pad=",
+        "[whole_old][whole_new]xpsnr=",
     ] {
         assert!(graph.contains(part), "{part}: {graph}");
     }

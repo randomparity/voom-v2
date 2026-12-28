@@ -330,7 +330,7 @@ impl ControlPlane {
 
     /// Waits until each scorer of the check has scored or failed. There is no limit: other work of
     /// the node can be first. A worker that starts again is missing for a while; `gone_since` says
-    /// since when, so that a caller with many checks waits for it only once.
+    /// since when, so that a caller with many checks on a node waits for it only once.
     ///
     /// # Errors
     /// Returns the errors of [`Self::quality_check`].
