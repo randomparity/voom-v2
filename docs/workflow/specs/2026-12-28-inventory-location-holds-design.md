@@ -1,11 +1,11 @@
-# Validate inventory location holds (#1395)
+# Validate acquisition of inventory location holds (#1395)
 
-Policy excludes a location by ID. An entry can keep that ID after
-the address changes hands. During inventory preparation, check whether
-the writer could have installed the hold. Extend the paged history in
-[ADR 0188](../../adr/0188-inventory-membership.md). Checking only the
-latest delivery loses the order of acquisitions. Replaying the entire
-root per entry would repeat work under the write lock.
+Policy excludes a location by ID. During inventory completion check
+whether the latest inventory listing could have acquired that ID.
+An address can change hands after acquisition. Comparing with today’s
+occupant alone would reject genuine moves. Extend the paged completion
+reader with held address and version data and use the immediate predecessor
+already read for verification. This avoids replaying history per path.
 
 ## Global Constraints
 
@@ -14,51 +14,37 @@ IDs, caller transaction ownership, schema, protocol and byte ownership.
 
 ## Success
 
-- Decode the held address by ID. A different address requires a move.
-  Retirement needs its own epoch increment. A later delivery or move
-  alone cannot invalidate the link.
-- A first inventory sighting with no predecessor leaves a matching size
-  unheld and holds a conflicting live version. Reject an invented hold
-  even on a moved alias when an unmoved equal-size version was there.
-  A full batch before proven indexing leaves first sighting uncertain.
-  Require a result possible under at least one history. For example,
-  full size 1 followed by inventory size 2 must hold an unmoved size 1
-  location present at inventory start under either history.
-- A change or reappearance acquires the live ID. A matching indexed
-  inventory inherits. Compare identity, epoch, size and modification time
-  and use the writer’s requirement for prior direct verification.
-- Publication clears holds. An unpublished full sighting clears the
-  timestamp but carries the hold. Trace carried holds to their origin.
-  A first omission can also acquire a hold. Subsequent omissions retain
-  it. A successful full walk may skip unread paths. Consider possible
-  first omissions through the first definite one, including retirement
-  before reconciliation of the missing entry.
-- Use session order. An unmoved live delivery at or below the acquiring
-  start watermark was present. A higher ID can arrive during that scan.
-  A later start below an unmoved live ID disproves earlier acquisition,
-  including an interrupted start. Exclude cancellations before start.
-  Use the omission’s own boundary when
-  the next full sighting sees a replacement.
+- For an active entry whose latest source is an inventory, decode the held
+  location by ID. A different address requires a move. Retirement needs
+  its own epoch increment. An unmoved live occupant cannot have been
+  displaced by a higher ID. A lower held ID could have moved away before
+  the occupant arrived. These address checks hold even after an empty start.
+- With no prior listing, an equal-size version cannot be held. A conflicting
+  size at the address by scan start must be held. A higher ID than the
+  watermark could have arrived during or after acceptance.
+- Changed size, timestamp, identity or root epoch requires a fresh lookup
+  even when the live version has the listed size. An unpublished full
+  predecessor cannot pass on verification to a matching inventory.
+  When the latest inventory has no verification after a direct predecessor,
+  check a fresh lookup and retain existing lost-verification checks.
+- For a full batch before proven indexing allow either a first listing
+  or a feasible acquisition after indexing. Only a batch marked processed
+  at acceptance could have populated the index. For example, full size 1
+  followed by inventory size 2 requires holding an unmoved size 1 occupant
+  present at inventory start in both histories.
 - Reject proven contradictions as database errors before count conflicts
-  or writes. Even a caller commit leaves the running session and prior
-  inventory references intact. Preserve full and selected completion.
+  or mutations. A caller commit leaves prior references and session state
+  unchanged. Preserve #1402’s verification checks and existing history bounds.
 
 ## Failure model
 
-- Actors and deployments include the control plane preparing inventory
-  in SQLite, with serialized sessions per root and concurrent deliveries.
-- Assets include policy eligibility, prior references and writer latency.
-- Accepted uncertainty includes unrecorded former addresses, unattributed
-  retirement times, deliveries within a walk, unread paths and pre-index
-  observations. Accept if an explanation survives the retained evidence.
-  A coherent rewrite without independent evidence is undetectable.
-- #1376 and #1402 cover sources, chronology and verification. #1391 owns
-  grouped publication. #1327 preserves byte and full-scan semantics.
-
-## Threat model
-
-No new entry points. Widen the existing SQLite read only. Treat stored
-location and worker evidence as untrusted. Bind inputs to fixed queries,
-decode typed values and return contextual database errors. Page history
-and share walk and retirement ranges across entries. No media access or
-changes to caller authorization.
+- The control plane prepares inventory in SQLite under the existing
+  transaction. Policy eligibility depends on stored location IDs.
+- Treat SQLite rows as untrusted. Check numeric ranges and structure,
+  use bound values and page evidence. No new input or media access.
+- Delivery within a walk, unrecorded former addresses and pre-index
+  observations may leave several plausible histories. Preserve any viable
+  outcome. A coherent rewrite without independent evidence is undetectable.
+- #1407 owns inherited holds, omissions, movement and retirement ordering.
+  This check never orders sessions on different roots. #1391 owns grouped
+  publication. No policy reader or writer changes.

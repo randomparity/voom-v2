@@ -25,12 +25,12 @@ unread paths. An attributed retirement proves absence and its epoch
 must fit between surrounding starts. A later delivery alone cannot
 disprove earlier publication. Check before request counts or writes.
 
-#1395 checks a hold at the scan that could have acquired it. A first
-listing holds a conflicting live size and leaves a matching size alone.
-A changed listing, reappearance or first omission can acquire a new ID.
-An unchanged listing or unpublished full sighting can carry an old one
-through a move, retirement or later delivery. Reject contradictions
-before counts and writes. Keep ambiguous pre-index history compatible.
+#1395 checks the latest inventory acquisition before counts and writes.
+A first listing holds a conflicting live size and leaves a matching
+size alone. A changed listing acquires the live address regardless of
+size. An unmoved occupant rules out a higher ID even when both arrived
+during the scan. Preserve ambiguous history before proven indexing.
+#1407 owns inherited holds, omissions, moves and retirement ordering.
 
 #1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
