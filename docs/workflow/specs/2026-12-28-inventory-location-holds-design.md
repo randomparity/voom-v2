@@ -41,6 +41,19 @@ IDs, caller transaction ownership, schema, protocol and byte ownership.
   not produce the hold or the predecessor lacks the acceptance marker.
   A hold impossible on first listing requires the indexed alternative,
   which must still pass the existing source and publication checks.
+- Evaluate those indexed checks once per immediate predecessor, even
+  when a first listing could explain the hold. Do not confuse missing
+  support for verification with failure to decode a source. Run the
+  same acceptance, comparison and direct publication checks as for a
+  required indexed predecessor. If only the indexed alternative fails,
+  require the predecessor to be unindexed. If neither survives, reject.
+  Keep shared row, batch, acquisition and delivery errors unconditional.
+- A batch forced into the index by another hold must pass the same
+  checks regardless of page order. Include forced starts in the existing
+  watermark validation. Discard optional starts strictly before the
+  latest feasible transition. Preserve genuine pre-index sightings.
+- Fresh holds are unique within an accepting inventory batch across
+  pages. An inherited hold or a separate acceptance can reuse an ID.
 - Order predecessors by (session ID, batch sequence). Keep the latest
   position required to be unindexed and the earliest position required
   to be indexed across every page. Reject if the former reaches or

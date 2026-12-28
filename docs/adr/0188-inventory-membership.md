@@ -33,7 +33,10 @@ during the scan. A hold also proves lower unmoved IDs were present by
 that batch’s acceptance. Before proven indexing, immediate acquisitions must
 fit one indexing history per root. The writer projects a whole batch.
 A batch that requires an index cannot precede or coincide with one
-that requires a first listing. Keep #1402’s independent boundary fixed.
+that requires a first listing. Even a locally optional indexed source
+must pass the same checks if another hold requires it to be indexed.
+A location cannot be acquired twice in one batch. Reuse after a move
+or by inheritance remains possible. Keep #1402’s boundary fixed.
 #1407 owns inherited holds, omissions, moves and retirement ordering.
 
 #1391 publishes groups, checks overlap and
