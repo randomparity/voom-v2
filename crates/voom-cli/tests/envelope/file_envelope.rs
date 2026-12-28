@@ -187,7 +187,7 @@ async fn a_failed_scorer_is_shown_with_the_scores_of_the_others() {
          VALUES (5, 'k', 'failed', 0, '{}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
              '2026-01-01T00:00:00Z')",
         "INSERT INTO quality_checks VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
-        "INSERT INTO quality_check_scorers VALUES (3, 'vmaf', 5, '1', \
+        "INSERT INTO quality_check_scorers VALUES (3, 'vmaf', 5, NULL, '1', \
              '[{\"name\": \"average\", \"better\": \"higher\", \"min\": 0, \"max\": 100, \
                 \"meaning\": \"m\", \"value\": 9457}]', '[]', '2026-01-01T00:00:00Z')",
         "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id) VALUES (3, 'banding', 5)",

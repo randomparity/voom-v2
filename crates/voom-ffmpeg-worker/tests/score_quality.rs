@@ -16,8 +16,8 @@ use voom_ffmpeg_worker::{
     preflight_with_paths,
 };
 use voom_worker_protocol::{
-    Hundredths, PictureChanges, PictureSize, ScoreQualityRequest, ScorerDescription, ScorerResult,
-    VerifyArtifactExpectedFacts, WeakScene, check_scores,
+    Hundredths, PictureChanges, PictureSize, ScoreQualityRequest, ScoreQualityResult,
+    ScorerDescription, ScorerResult, VerifyArtifactExpectedFacts, WeakScene, check_scores,
 };
 
 /// Two smooth skies of 4 seconds. The second one has the steps of a video with 8 bits, or a little
@@ -93,6 +93,16 @@ impl Bench {
         scorers: &[&str],
         changes: PictureChanges,
     ) -> Result<Vec<ScorerResult>, TranscodeVideoError> {
+        let result = self.answer(scorers, changes).await?;
+        assert_eq!(result.not_scored, []);
+        Ok(result.scores)
+    }
+
+    async fn answer(
+        &self,
+        scorers: &[&str],
+        changes: PictureChanges,
+    ) -> Result<ScoreQualityResult, TranscodeVideoError> {
         let text = |name| self.path(name).to_string_lossy().into_owned();
         let facts = || VerifyArtifactExpectedFacts {
             size_bytes: 1,
@@ -111,7 +121,7 @@ impl Bench {
         };
         let result = handle_score_quality(&request, &self.config).await?;
         assert_eq!(check_scores(&result, &wanted, &self.offered), Ok(()));
-        Ok(result.scores)
+        Ok(result)
     }
 }
 
@@ -156,6 +166,43 @@ async fn all_scorers_in_one_pass_find_the_scene_that_got_worse() {
         assert_eq!(alone.len(), 1);
         assert!(scores.contains(&alone[0]), "{alone:?}");
     }
+}
+
+#[tokio::test]
+async fn a_destroyed_picture_gives_low_scores_and_no_error() {
+    let names = ["vmaf", "banding", "xpsnr"];
+    let Some(bench) = bench(&names) else { return };
+    let source = "testsrc2=size=640x360:rate=25:duration=8,format=yuv420p10le";
+    bench.ffmpeg(&["-f", "lavfi", "-i", source], "old.mkv");
+    let white = "drawbox=color=white:t=fill:enable='between(n,99,101)'";
+    bench.ffmpeg(&["-i", "old.mkv", "-vf", white], "new.mkv");
+
+    let scores = bench.score(&names, PLAIN).await.unwrap();
+
+    let lossless = 6000;
+    assert!(value(&scores, "xpsnr", "average") < lossless, "{scores:?}");
+    assert!(value(&scores, "vmaf", "worst_scenes") < 9900, "{scores:?}");
+}
+
+/// CAMBI refuses pictures as small as this.
+#[tokio::test]
+async fn a_scorer_that_fails_does_not_take_the_others_with_it() {
+    let names = ["vmaf", "banding"];
+    let Some(bench) = bench(&names) else { return };
+    let source = "testsrc2=size=176x144:rate=25:duration=2,format=yuv420p10le";
+    bench.ffmpeg(&["-f", "lavfi", "-i", source], "old.mkv");
+    bench.ffmpeg(&["-i", "old.mkv"], "new.mkv");
+
+    let result = bench.answer(&names, PLAIN).await.unwrap();
+
+    assert_eq!(result.not_scored.len(), 1, "{result:?}");
+    assert_eq!(result.not_scored[0].scorer, "banding");
+    assert!(
+        value(&result.scores, "vmaf", "average") > 9000,
+        "{result:?}"
+    );
+    // Nothing is left to report when none of them works.
+    assert!(bench.answer(&["banding"], PLAIN).await.is_err());
 }
 
 #[tokio::test]

@@ -5,12 +5,13 @@
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use voom_core::{
-    FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION, StorageRootId, TicketId,
-    TicketOperation, VoomError, WorkerId, format_iso8601,
+    FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION, StorageRootId,
+    TicketId, TicketOperation, VoomError, WorkerId, format_iso8601,
 };
 use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::{Ticket, TicketState};
@@ -20,7 +21,8 @@ use voom_store::repo::media::quality_checks::{
 use voom_store::tx::{begin_read_only, begin_read_then_write};
 use voom_worker_protocol::{
     Better, Hundredths, MeasureDescription, MediaDispatch, MediaScoreQualityDispatch,
-    PictureChanges, PictureSize, ScoreQualityResult, ScorerDescription, WeakScene, check_scores,
+    PictureChanges, PictureSize, ScoreQualityResult, ScorerDescription, ScorerFailure, WeakScene,
+    check_scores,
 };
 
 use super::check_original::{Comparison, Located, checking_node, ticket_kind, worker_result};
@@ -29,6 +31,9 @@ use crate::ControlPlane;
 use crate::cases::commit_tx;
 
 const OPERATION: OperationKind = OperationKind::ScoreQuality;
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// An agent that starts again tests its tools first.
+const WAIT_FOR_WORKER: Duration = Duration::from_mins(2);
 /// Where a worker's capability has the scorers it listed.
 pub(crate) const SCORERS: &str = "scorers";
 
@@ -258,23 +263,32 @@ impl ControlPlane {
         let mut tx = begin_read_only(&self.pool, "files to score").await?;
         let mut files = Vec::new();
         for asset in self.files_of_job_in_tx(&mut tx, job).await? {
-            let versions = self
-                .identity()
-                .list_file_versions_by_asset_in_tx(&mut tx, asset)
-                .await?;
-            let converted = versions.iter().rev().filter(|version| {
-                version.retired_at.is_none() && version.produced_from_version_id.is_some()
-            });
-            let converted: Vec<_> = converted.map(|version| version.id).collect();
-            for version in converted {
-                if let Some(path) = self.live_path_in_tx(&mut tx, version).await? {
-                    files.push(path);
-                    break;
-                }
-            }
+            let converted = self.converted_in_tx(&mut tx, asset).await?;
+            files.extend(converted.map(|(_, path)| path));
         }
         files.sort();
         Ok(files)
+    }
+
+    /// The newest converted file of an asset that is still there.
+    async fn converted_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+    ) -> Result<Option<(FileVersionId, RootedPath)>, VoomError> {
+        let versions = self
+            .identity()
+            .list_file_versions_by_asset_in_tx(tx, asset)
+            .await?;
+        for version in versions.iter().rev() {
+            if version.retired_at.is_some() || version.produced_from_version_id.is_none() {
+                continue;
+            }
+            if let Some(path) = self.live_path_in_tx(tx, version.id).await? {
+                return Ok(Some((version.id, path)));
+            }
+        }
+        Ok(None)
     }
 
     async fn live_path_in_tx(
@@ -315,18 +329,31 @@ impl ControlPlane {
     }
 
     /// Waits until each scorer of the check has scored or failed. There is no limit: other work of
-    /// the node can be first.
+    /// the node can be first. A worker that starts again is missing for a while; `gone_since` says
+    /// since when, so that a caller with many checks waits for it only once.
     ///
     /// # Errors
     /// Returns the errors of [`Self::quality_check`].
-    pub async fn finished_quality_check(&self, check: u64) -> Result<QualityCheck, VoomError> {
-        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+    pub async fn finished_quality_check(
+        &self,
+        check: u64,
+        gone_since: &mut Option<Instant>,
+    ) -> Result<QualityCheck, VoomError> {
         loop {
-            let found = self.quality_check(check).await?;
+            let found = match self.quality_check(check).await {
+                Err(VoomError::Config(_))
+                    if gone_since.get_or_insert_with(Instant::now).elapsed() < WAIT_FOR_WORKER =>
+                {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    continue;
+                }
+                found => found?,
+            };
             let mut states = found.scorers.iter().map(|scorer| &scorer.state);
             if !states.any(|state| *state == ScorerState::Waiting) {
                 return Ok(found);
             }
+            *gone_since = None;
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
@@ -425,17 +452,9 @@ impl ControlPlane {
             return Ok(named.id);
         }
         let asset = self.file_version_in_tx(tx, named.id).await?.file_asset_id;
-        let family = self
-            .identity()
-            .list_file_versions_by_asset_in_tx(tx, asset)
-            .await?;
-        family
-            .iter()
-            .rev()
-            .find(|version| {
-                version.retired_at.is_none() && version.produced_from_version_id.is_some()
-            })
-            .map(|version| version.id)
+        self.converted_in_tx(tx, asset)
+            .await?
+            .map(|(version, _)| version)
             .ok_or_else(|| VoomError::NotFound(format!("no file made from {path} is there")))
     }
 
@@ -470,6 +489,9 @@ impl ControlPlane {
     ) -> Result<ScorerState, VoomError> {
         if let Some(scores) = &scorer.scores {
             return scored(scores);
+        }
+        if let Some(reason) = scorer.failed.clone() {
+            return Ok(ScorerState::Failed { reason });
         }
         let ticket = self.tickets().get_in_tx(tx, scorer.ticket_id).await?;
         Ok(match ticket.map(|ticket| ticket.state) {
@@ -540,12 +562,12 @@ impl ControlPlane {
             })
         };
         let new_size = size(&after)?;
-        let profile = self
+        let encodes = self
             .file_history()
-            .encode_profile_in_tx(tx, finished.version.id)
+            .encode_profiles_in_tx(tx, finished.version.id)
             .await?;
-        // `auto` leaves a progressive video alone.
-        let wanted = profile.is_some_and(|profile| profile["deinterlace"] == "auto");
+        // An earlier encode can have done it. `auto` leaves a progressive video alone.
+        let wanted = encodes.iter().any(|encode| encode["deinterlace"] == "auto");
         Ok(PictureChanges {
             deinterlaced: wanted && before["interlaced"] != false,
             new_size: (new_size != size(&before)?).then_some(new_size),
@@ -715,7 +737,10 @@ impl QualityLimit {
 }
 
 /// A result that a worker sent, compared with what its ticket wanted and what the worker listed.
-pub(crate) struct ReceivedScores(Vec<(String, ScoresToStore)>);
+pub(crate) struct ReceivedScores {
+    scores: Vec<(String, ScoresToStore)>,
+    not_scored: Vec<ScorerFailure>,
+}
 
 struct ScoresToStore {
     version: String,
@@ -757,7 +782,10 @@ impl ReceivedScores {
             };
             stored.push((scores.scorer, to_store));
         }
-        Ok(Self(stored))
+        Ok(Self {
+            scores: stored,
+            not_scored: result.not_scored,
+        })
     }
 
     pub(crate) async fn store_in_tx(
@@ -766,7 +794,7 @@ impl ReceivedScores {
         tx: &mut StoreTx<'_>,
         ticket: TicketId,
     ) -> Result<(), VoomError> {
-        for (scorer, scores) in self.0 {
+        for (scorer, scores) in self.scores {
             let scores = ScoresRecord {
                 version: scores.version,
                 measures: scores.measures,
@@ -775,6 +803,11 @@ impl ReceivedScores {
             };
             cp.quality_checks()
                 .record_scores_in_tx(tx, ticket, &scorer, &scores)
+                .await?;
+        }
+        for failure in self.not_scored {
+            cp.quality_checks()
+                .record_failure_in_tx(tx, ticket, &failure.scorer, &failure.reason)
                 .await?;
         }
         Ok(())

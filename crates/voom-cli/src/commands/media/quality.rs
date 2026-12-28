@@ -68,7 +68,7 @@ async fn score_file(cp: &ControlPlane, local: Local, args: QualityScoreArgs) -> 
     let found = if args.no_wait {
         cp.quality_check(check).await
     } else {
-        cp.finished_quality_check(check).await
+        cp.finished_quality_check(check, &mut None).await
     };
     match found {
         Ok(found) => {
@@ -114,11 +114,13 @@ async fn score_job(
         }
     }
     let mut files = Vec::with_capacity(requested.len());
+    let mut worker_gone_since = None;
     for (path, check) in requested {
         let found = if args.no_wait {
             cp.quality_check(check).await
         } else {
-            cp.finished_quality_check(check).await
+            cp.finished_quality_check(check, &mut worker_gone_since)
+                .await
         };
         match found {
             Ok(found) => files.push(found),

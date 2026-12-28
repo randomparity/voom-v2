@@ -435,7 +435,7 @@ pub(super) async fn settle_lease(
                         context,
                         dispatch,
                         FailureClass::MalformedWorkerResult,
-                        "control plane rejected the worker completion".to_owned(),
+                        format!("control plane rejected the worker completion: {message}"),
                         json!({"complete_rejection": message}),
                     )
                     .await

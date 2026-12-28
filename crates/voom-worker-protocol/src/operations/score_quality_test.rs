@@ -32,6 +32,7 @@ fn result() -> ScoreQualityResult {
             .into(),
             weakest_scenes: vec![scene("new", 500)],
         }],
+        not_scored: Vec::new(),
     }
 }
 
@@ -167,8 +168,42 @@ fn refuses_missing_repeated_and_unlisted_scorers() {
     let mut twice = result();
     twice.scores.push(twice.scores[0].clone());
     assert!(check_scores(&twice, &wanted, &[banding()]).is_err());
-    let none = ScoreQualityResult { scores: Vec::new() };
+    let none = ScoreQualityResult {
+        scores: Vec::new(),
+        not_scored: Vec::new(),
+    };
     assert!(check_scores(&none, &wanted, &[banding()]).is_err());
+    let mut both = result();
+    both.not_scored.push(failure("banding", "why"));
+    assert!(check_scores(&both, &wanted, &[banding()]).is_err());
     let error = check_scores(&result(), &wanted, &[]).unwrap_err();
     assert!(error.contains("did not list scorer `banding`"), "{error}");
+}
+
+fn failure(scorer: &str, reason: &str) -> ScorerFailure {
+    ScorerFailure {
+        scorer: scorer.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+#[test]
+fn a_scorer_can_fail_with_a_reason_while_another_scores() {
+    let wanted = ["banding".to_owned(), "vmaf".to_owned()];
+    let mut mixed = result();
+    let mut check = |failed| {
+        mixed.not_scored = vec![failed];
+        check_scores(&mixed, &wanted, &[banding()])
+    };
+    assert_eq!(check(failure("vmaf", &"x".repeat(4096))), Ok(()));
+    for (scorer, reason) in [
+        ("vmaf", " ".to_owned()),
+        ("vmaf", "x".repeat(4097)),
+        ("xpsnr", "why".to_owned()),
+    ] {
+        assert!(
+            check(failure(scorer, &reason)).is_err(),
+            "{scorer} {reason}"
+        );
+    }
 }

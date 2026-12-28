@@ -1,12 +1,12 @@
 //! The built-in scorers for finished files (ADR 0189).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use voom_core::QualityMetric;
 use voom_worker_protocol::{
     Better, Hundredths, MeasureDescription, PictureChanges, ScoreQualityRequest,
-    ScoreQualityResult, ScorerDescription, ScorerResult, WeakScene,
+    ScoreQualityResult, ScorerDescription, ScorerFailure, ScorerResult, WeakScene,
 };
 
 use super::super::args::{deinterlace_filter, same_as_first};
@@ -22,6 +22,7 @@ use super::score::{
 /// it takes half the time.
 const EVERY: usize = 3;
 const LISTED_SCENES: usize = 10;
+const LONGEST_REASON: usize = 1000;
 /// CAMBI has no higher values.
 const MOST_BANDING: f64 = 24.0;
 
@@ -145,8 +146,19 @@ impl BuiltInScorer {
     }
 }
 
+/// Two videos that can be compared picture by picture.
+struct Pair {
+    new_path: PathBuf,
+    old_path: PathBuf,
+    /// Does to the original what the conversion did on purpose.
+    original_filters: String,
+    size: (u32, u32),
+    duration_ms: Option<u64>,
+}
+
 /// # Errors
-/// Returns an error when the files cannot be compared picture by picture, and when `FFmpeg` fails.
+/// Returns an error when the files cannot be compared picture by picture, and when no scorer could
+/// score them.
 pub(crate) async fn score_files(
     config: &FfmpegConfig,
     request: &ScoreQualityRequest,
@@ -159,13 +171,59 @@ pub(crate) async fn score_files(
         probe_input(config, &new_path),
         probe_input(config, &old_path)
     )?;
-    let filters = original_filters(config, &old, &new, &request.changes)?;
-    let config = &config.for_length(new.duration_ms.or(old.duration_ms));
+    let pair = Pair {
+        original_filters: original_filters(config, &old, &new, &request.changes)?,
+        new_path,
+        old_path,
+        size: (new.width, new.height),
+        duration_ms: new.duration_ms.or(old.duration_ms),
+    };
+    let config = &config.for_length(pair.duration_ms);
+    let error = match score_together(config, &pair, &wanted).await {
+        Ok(scores) => {
+            return Ok(ScoreQualityResult {
+                scores,
+                not_scored: Vec::new(),
+            });
+        }
+        Err(error) => error,
+    };
+    // The files are not the reason, so it can be one scorer. The others are not lost with it.
+    let one_can_be_the_reason = matches!(
+        error,
+        FfmpegError::FfmpegFailed(_) | FfmpegError::Crashed(_)
+    );
+    if wanted.len() < 2 || !one_can_be_the_reason {
+        return Err(error);
+    }
+    let mut scores = Vec::new();
+    let mut not_scored = Vec::new();
+    for scorer in wanted {
+        match score_together(config, &pair, &[scorer].into()).await {
+            Ok(score) => scores.extend(score),
+            Err(error) => not_scored.push(ScorerFailure {
+                scorer: scorer.name().to_owned(),
+                reason: error.to_string().chars().take(LONGEST_REASON).collect(),
+            }),
+        }
+    }
+    if scores.is_empty() {
+        return Err(error);
+    }
+    Ok(ScoreQualityResult { scores, not_scored })
+}
+
+/// All scorers share one pass over the files.
+async fn score_together(
+    config: &FfmpegConfig,
+    pair: &Pair,
+    wanted: &BTreeSet<BuiltInScorer>,
+) -> Result<Vec<ScorerResult>, FfmpegError> {
     let folder = tempfile::tempdir().map_err(file_error)?;
     let (graph, outputs) = graph(
-        &wanted,
-        &filters,
-        (new.width, new.height),
+        wanted,
+        &pair.original_filters,
+        pair.size,
         config.scoring_threads,
     );
     let maps: Vec<_> = outputs.iter().flat_map(|name| ["-map", name]).collect();
@@ -173,14 +231,14 @@ pub(crate) async fn score_files(
         compare(
             config,
             folder.path(),
-            (&new_path, &old_path),
+            (&pair.new_path, &pair.old_path),
             &[],
             &graph,
             &maps
         ),
-        check_rotation(config, &old_path),
+        check_rotation(config, &pair.old_path),
     )?;
-    let frames = read_frames(folder, &wanted).await?;
+    let frames = read_frames(folder, wanted).await?;
     check_picture(&output)?;
     let mut total = 0;
     for (scores, every) in frames.lists() {
@@ -188,12 +246,10 @@ pub(crate) async fn score_files(
     }
     let video = Video {
         frames: total,
-        duration_ms: new.duration_ms.or(old.duration_ms).unwrap_or(0),
+        duration_ms: pair.duration_ms.unwrap_or(0),
     };
     let scores = wanted.iter().map(|scorer| frames.result(*scorer, video));
-    Ok(ScoreQualityResult {
-        scores: scores.collect(),
-    })
+    Ok(scores.collect())
 }
 
 fn wanted(config: &FfmpegConfig, names: &[String]) -> Result<BTreeSet<BuiltInScorer>, FfmpegError> {
@@ -248,7 +304,7 @@ fn original_filters(
     Ok(filters.join(","))
 }
 
-/// The filters, and the names of their outputs. All scorers share one pass over the files.
+/// The filters, and the names of their outputs.
 ///
 /// The comparison has 10 bits: with 8 bits, CAMBI finds more banding in a 10-bit file than it has.
 fn graph(

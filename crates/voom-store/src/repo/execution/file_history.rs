@@ -293,16 +293,16 @@ impl SqliteFileHistoryRepo {
         .collect()
     }
 
-    /// The video settings of the newest encode that `version` comes from, itself or through the
-    /// versions between it and its original.
+    /// The video settings of every encode that `version` comes from, itself or through the versions
+    /// between it and its original, the newest first.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
-    pub async fn encode_profile_in_tx(
+    pub async fn encode_profiles_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
-    ) -> Result<Option<Value>, VoomError> {
+    ) -> Result<Vec<Value>, VoomError> {
         sqlx::query_scalar::<_, String>(
             "WITH RECURSIVE steps(id, parent) AS ( \
                  SELECT id, produced_from_version_id FROM file_versions WHERE id = ? \
@@ -317,14 +317,15 @@ impl SqliteFileHistoryRepo {
              WHERE tickets.kind = 'synthetic.workflow.operation.transcode_video' \
                  AND json_extract(tickets.result, '$.status') = 'transcoded' \
                  AND profile IS NOT NULL \
-             ORDER BY tickets.id DESC LIMIT 1",
+             ORDER BY tickets.id DESC",
         )
         .bind(id(version.0)?)
-        .fetch_optional(tx.raw_conn())
+        .fetch_all(tx.raw_conn())
         .await
-        .map_err(|error| VoomError::database_context("file history: encode", error))?
-        .map(|profile| json(&profile))
-        .transpose()
+        .map_err(|error| VoomError::database_context("file history: encodes", error))?
+        .iter()
+        .map(|profile| json(profile))
+        .collect()
     }
 
     /// The job and file version a ticket worked on, and its stored result.

@@ -21,6 +21,9 @@ CREATE TABLE quality_check_scorers (
     check_id        INTEGER NOT NULL REFERENCES quality_checks(id) ON DELETE CASCADE,
     scorer          TEXT NOT NULL,
     ticket_id       INTEGER NOT NULL,
+    -- Why this scorer could not score the files, while others of the same
+    -- ticket could.
+    failed          TEXT,
     -- The rest is set together, once the scorer has a result.
     scorer_version  TEXT,
     -- Each measure with its value, range and meaning, so that it can be read
@@ -30,6 +33,7 @@ CREATE TABLE quality_check_scorers (
     scenes          TEXT CHECK (json_valid(scenes)),
     scored_at       TEXT,
     PRIMARY KEY (check_id, scorer),
+    CHECK (failed IS NULL OR scored_at IS NULL),
     CHECK ((scored_at IS NULL) = (scorer_version IS NULL)),
     CHECK ((scored_at IS NULL) = (measures IS NULL)),
     CHECK ((scored_at IS NULL) = (scenes IS NULL))

@@ -15,6 +15,7 @@ const BUILT_IN: [&str; 3] = ["vmaf", "banding", "xpsnr"];
 const MOST_LISTED_BYTES: usize = 8 * 1024;
 const LONGEST_NAME: usize = 64;
 const MOST_SCENES: usize = 20;
+const LONGEST_REASON: usize = 4 * 1024;
 
 /// A scorer of a worker, as the worker describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,11 +146,22 @@ pub struct ScoreQualityRequest {
     pub changes: PictureChanges,
 }
 
-/// Has one entry for each scorer of the request.
+/// Each scorer of the request has one entry, in one of the two lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoreQualityResult {
     pub scores: Vec<ScorerResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_scored: Vec<ScorerFailure>,
+}
+
+/// A scorer that could not score the files, while others of the same worker perhaps could.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScorerFailure {
+    pub scorer: String,
+    /// At most 4 KiB.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,14 +207,16 @@ pub fn check_scores(
     wanted: &[String],
     offered: &[ScorerDescription],
 ) -> Result<(), String> {
-    let found: BTreeSet<&str> = result.scores.iter().map(|s| s.scorer.as_str()).collect();
+    let scored = result.scores.iter().map(|s| s.scorer.as_str());
+    let not_scored = result.not_scored.iter().map(|s| s.scorer.as_str());
+    let named: Vec<&str> = scored.chain(not_scored).collect();
+    let found: BTreeSet<&str> = named.iter().copied().collect();
     let expected: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
-    if found != expected || result.scores.len() != expected.len() {
-        let found: Vec<_> = result.scores.iter().map(|s| s.scorer.as_str()).collect();
+    if found != expected || named.len() != expected.len() {
         return Err(format!(
             "scores of `{}` were wanted, but the worker returned `{}`",
             wanted.join("`, `"),
-            found.join("`, `")
+            named.join("`, `")
         ));
     }
     for scores in &result.scores {
@@ -211,6 +225,14 @@ pub fn check_scores(
             .find(|scorer| scorer.name == scores.scorer)
             .ok_or_else(|| format!("the worker did not list scorer `{}`", scores.scorer))?;
         scorer.check_result(scores)?;
+    }
+    for failure in &result.not_scored {
+        if failure.reason.trim().is_empty() || failure.reason.len() > LONGEST_REASON {
+            return Err(format!(
+                "scorer `{}` failed without a reason of at most {LONGEST_REASON} bytes",
+                failure.scorer
+            ));
+        }
     }
     Ok(())
 }

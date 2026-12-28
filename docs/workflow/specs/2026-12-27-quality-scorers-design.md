@@ -57,7 +57,8 @@ scorer can do the same to the original before it compares. One request can name 
 one worker, so that the worker reads the files once. A result has, for each scorer, its version, one
 value for each measure, and optionally the weakest scenes with their start and length, 20 at most for
 each measure. Values are whole hundredths, as today. The whole result must fit in one message of the
-worker protocol, which is 64 KiB.
+worker protocol, which is 64 KiB. A scorer that cannot score the files is named with a reason instead, so
+that the others of the same worker are not lost with it.
 
 The control plane refuses a result with an unknown or missing measure, or a value outside the stated
 range. A scorer only reads the files. The agent, not the scorer, checks the size and hash of both
@@ -65,8 +66,9 @@ files before and after.
 
 ### Names
 
-Built-in scorers have short names. Others need a prefix, such as `acme.faces`, so they cannot take the
-name of a built-in one.
+Built-in scorers have short names. Every other name needs a prefix, such as `acme.faces`, so a new
+scorer does not collide with a later built-in one by accident. A worker that lists `vmaf` itself is
+accepted: the operator put it there.
 
 | Built-in | Measures | Needs |
 |---|---|---|

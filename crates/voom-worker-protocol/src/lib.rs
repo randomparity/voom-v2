@@ -91,7 +91,7 @@ pub use operations::scan_library::{
 };
 pub use operations::score_quality::{
     Better, Hundredths, MeasureDescription, PictureChanges, PictureSize, ScoreQualityRequest,
-    ScoreQualityResult, ScorerDescription, ScorerResult, WeakScene, check_scores,
+    ScoreQualityResult, ScorerDescription, ScorerFailure, ScorerResult, WeakScene, check_scores,
 };
 pub use operations::transcode_video::{
     EstimateOverSizeLimit, KeptOriginal, MissedTarget, OriginalKeptReason, OverSizeLimit,

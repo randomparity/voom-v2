@@ -1277,7 +1277,7 @@ voom quality list --require "vmaf.worst_scenes >= 88" --require "banding.added <
 ```
 
 The exit code of `score` is 2 if a scorer failed; the reason is in the output, together with the scores
-of the others. HDR video is not scored. If the original is replaced while its check waits, the check
+of the others. `banding` cannot judge very small pictures, such as 176x144. HDR video is not scored. If the original is replaced while its check waits, the check
 fails; request it again.
 
 A held original is not deleted while a check of it waits or runs, for seven days at most.

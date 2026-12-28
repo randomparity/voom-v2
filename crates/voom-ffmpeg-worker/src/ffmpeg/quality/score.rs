@@ -194,7 +194,8 @@ pub(super) fn xpsnr_scores(
                 .and_then(|(_, rest)| rest.split_whitespace().next())
                 .and_then(|text| match text {
                     "inf" => Some(HIGHEST_XPSNR),
-                    _ => score(text).map(|score| score.min(HIGHEST_XPSNR)),
+                    // It is negative when a picture has nothing in common with its original.
+                    _ => finite(text).map(|score| score.clamp(0.0, HIGHEST_XPSNR)),
                 })
                 .ok_or_else(|| format!("no score in the line `{line}`"))
         })
@@ -202,9 +203,11 @@ pub(super) fn xpsnr_scores(
 }
 
 fn score(text: &str) -> Option<f64> {
-    text.parse::<f64>()
-        .ok()
-        .filter(|score| score.is_finite() && *score >= 0.0)
+    finite(text).filter(|score| *score >= 0.0)
+}
+
+fn finite(text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|score| score.is_finite())
 }
 
 /// Refuses a video whose pictures change partway, which `FFmpeg` reports. All pictures are encoded in

@@ -22,13 +22,15 @@ fn vmaf_scores_come_from_their_own_column() {
 }
 
 #[test]
-fn xpsnr_scores_are_those_of_the_brightness_up_to_sixty() {
+fn xpsnr_scores_are_those_of_the_brightness_from_zero_to_sixty() {
     let log = "n:    1  XPSNR y: 41.5000  XPSNR u: 50.0  XPSNR v: inf\n\
                n:    2  XPSNR y: inf  XPSNR u: 1.0  XPSNR v: 1.0\n\
                n:    3  XPSNR y: 96.2466  XPSNR u: 1.0  XPSNR v: 1.0\n\
+               n:    4  XPSNR y: -6.1854  XPSNR u: 1.0  XPSNR v: 1.0\n\
                \n\
                XPSNR average, 3 frames  y: 39.9860  u: 41.8310  v: 42.7738\n";
-    assert_eq!(xpsnr_scores(lines(log)).unwrap(), [41.5, 60.0, 60.0]);
+    assert_eq!(xpsnr_scores(lines(log)).unwrap(), [41.5, 60.0, 60.0, 0.0]);
+    assert!(xpsnr_scores(lines("n: 1 XPSNR y: nan\n")).is_err());
     assert!(xpsnr_scores(lines("n: 1 XPSNR u: 3\n")).is_err());
 }
 

@@ -21,7 +21,8 @@ they must be able to choose how a file is judged and to add a method of their ow
    meaning, and whether higher or lower is better. Scorers that are not part of VOOM need a prefix in
    their name, such as `acme.faces`. A check goes only to a worker that has its scorers.
 3. A request names both files, the wanted scorers, and what the conversion changed in the picture on
-   purpose. The result has the values in hundredths and optionally the weakest scenes. The control
+   purpose. The result has the values in hundredths and optionally the weakest scenes, or the reason
+   why a scorer could not score. The control
    plane refuses a result that does not fit what the worker listed. The node agent checks the size and
    hash of both files before and after.
 4. A scorer does not know limits and decides nothing. It judges finished files only; the search for a

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use sqlx::Row;
-use sqlx::sqlite::SqliteRow;
+use sqlx::sqlite::{SqliteQueryResult, SqliteRow};
 use time::{Duration, OffsetDateTime};
 use voom_core::{FileVersionId, TicketId, VoomError};
 
@@ -28,6 +28,8 @@ pub struct CheckScorerRecord {
     pub ticket_id: TicketId,
     /// Absent while the scorer has no result.
     pub scores: Option<ScoresRecord>,
+    /// Why this scorer has none, when the worker said so.
+    pub failed: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,7 +110,7 @@ impl SqliteQualityCheckRepo {
         let result = sqlx::query(
             "UPDATE quality_check_scorers \
              SET scorer_version = ?, measures = ?, scenes = ?, scored_at = ? \
-             WHERE ticket_id = ? AND scorer = ? AND scored_at IS NULL",
+             WHERE ticket_id = ? AND scorer = ? AND scored_at IS NULL AND failed IS NULL",
         )
         .bind(&scores.version)
         .bind(scores.measures.to_string())
@@ -119,12 +121,32 @@ impl SqliteQualityCheckRepo {
         .execute(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("quality_check_scorers update", error))?;
-        if result.rows_affected() == 1 {
-            return Ok(());
-        }
-        Err(VoomError::Conflict(format!(
-            "no quality check waits for scores of `{scorer}` from ticket {ticket}"
-        )))
+        was_waiting(&result, ticket, scorer)
+    }
+
+    /// Records why a scorer has no scores.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Conflict`] when no check waits for these scores, and
+    /// [`VoomError::Database`] when the row cannot be written.
+    pub async fn record_failure_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: TicketId,
+        scorer: &str,
+        reason: &str,
+    ) -> Result<(), VoomError> {
+        let result = sqlx::query(
+            "UPDATE quality_check_scorers SET failed = ? \
+             WHERE ticket_id = ? AND scorer = ? AND scored_at IS NULL AND failed IS NULL",
+        )
+        .bind(reason)
+        .bind(i64_from_u64(ticket.0, module_path!())?)
+        .bind(scorer)
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("quality_check_scorers failure", error))?;
+        was_waiting(&result, ticket, scorer)
     }
 
     /// # Errors
@@ -203,6 +225,19 @@ impl SqliteQualityCheckRepo {
     }
 }
 
+fn was_waiting(
+    result: &SqliteQueryResult,
+    ticket: TicketId,
+    scorer: &str,
+) -> Result<(), VoomError> {
+    if result.rows_affected() == 1 {
+        return Ok(());
+    }
+    Err(VoomError::Conflict(format!(
+        "no quality check waits for scores of `{scorer}` from ticket {ticket}"
+    )))
+}
+
 async fn with_scorers(
     tx: &mut StoreTx<'_>,
     row: &SqliteRow,
@@ -247,6 +282,7 @@ fn scorer(row: &SqliteRow) -> Result<CheckScorerRecord, VoomError> {
         scorer: text("scorer")?,
         ticket_id: TicketId(number(row, "ticket_id")?),
         scores,
+        failed: row.try_get("failed").map_err(row_err)?,
     })
 }
 

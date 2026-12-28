@@ -90,6 +90,7 @@ async fn scores_are_stored_once_for_the_scorer_that_waits_for_them() {
         scorer: name.to_owned(),
         ticket_id: TicketId(1),
         scores,
+        failed: None,
     };
     let expected = QualityCheckRecord {
         id,
@@ -111,6 +112,30 @@ async fn scores_are_stored_once_for_the_scorer_that_waits_for_them() {
     }
     let unchanged = checks.repo.get_in_tx(&mut tx, id).await.unwrap().unwrap();
     assert_eq!(unchanged, expected);
+}
+
+#[tokio::test]
+async fn a_scorer_that_failed_keeps_its_reason() {
+    let checks = Checks::new().await;
+    let mut tx = checks.tx().await;
+    let id = checks.check(&mut tx, 2, &[("vmaf", 1)]).await;
+    let ticket = TicketId(1);
+    let repo = &checks.repo;
+    repo.record_failure_in_tx(&mut tx, ticket, "vmaf", "too small")
+        .await
+        .unwrap();
+
+    let again = repo
+        .record_failure_in_tx(&mut tx, ticket, "vmaf", "x")
+        .await;
+    assert!(matches!(again, Err(VoomError::Conflict(_))), "{again:?}");
+    let scores = scores("v1");
+    let late = repo.record_scores_in_tx(&mut tx, ticket, "vmaf", &scores);
+    let late = late.await;
+    assert!(matches!(late, Err(VoomError::Conflict(_))), "{late:?}");
+    let found = repo.get_in_tx(&mut tx, id).await.unwrap().unwrap();
+    assert_eq!(found.scorers[0].failed.as_deref(), Some("too small"));
+    assert_eq!(found.scorers[0].scores, None);
 }
 
 #[tokio::test]

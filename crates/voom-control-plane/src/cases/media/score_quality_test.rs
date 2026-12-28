@@ -225,6 +225,23 @@ async fn a_waiting_check_says_when_its_worker_is_gone() {
         ErrorCode::ConfigInvalid,
         "no running worker",
     );
+    // A worker that starts again is waited for, but only once for many checks.
+    let mut gone_since = None;
+    let come_back = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        run(&cp, "UPDATE workers SET status = 'active'").await;
+        run(&cp, "UPDATE tickets SET state = 'failed'").await;
+    };
+    let (found, ()) = tokio::join!(cp.finished_quality_check(check, &mut gone_since), come_back);
+    assert_ne!(found.unwrap().scorers[0].state, ScorerState::Waiting);
+    run(&cp, "UPDATE workers SET status = 'stale'").await;
+    run(&cp, "UPDATE tickets SET state = 'ready'").await;
+    gone_since = Instant::now().checked_sub(WAIT_FOR_WORKER);
+    refused(
+        cp.finished_quality_check(check, &mut gone_since).await,
+        ErrorCode::ConfigInvalid,
+        "no running worker",
+    );
     // A worker that has started it finishes it.
     run(&cp, "UPDATE tickets SET state = 'leased'").await;
     let found = cp.quality_check(check).await.unwrap();
@@ -255,6 +272,21 @@ async fn the_worker_is_told_what_the_conversion_changed_on_purpose() {
     video(&cp, 2, 480, json!(false)).await;
     run(&cp, encode).await;
     assert_eq!(sent().await["deinterlaced"], true);
+    // A second encode has nothing left to do, but the original is still interlaced.
+    run(
+        &cp,
+        "INSERT INTO tickets (id, kind, state, priority, payload, result, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         SELECT 80, kind, state, priority, replace(payload, 'auto', 'off'), result, max_attempts, \
+             next_eligible_at, created_at, state_changed_at FROM tickets WHERE id = 90",
+    )
+    .await;
+    run(
+        &cp,
+        "UPDATE workflow_file_phase_summaries SET ticket_ids = '[80, 90]'",
+    )
+    .await;
+    assert_eq!(sent().await["deinterlaced"], true);
     video(&cp, 1, 480, json!(false)).await;
     assert_eq!(sent().await, unchanged);
     // Older scans did not say it, and `auto` treats such a video.
@@ -272,7 +304,7 @@ async fn scores_and_failures_are_shown_for_both_files() {
     store(&cp, tickets[0].0, "vmaf", 9457).await;
     finish(&cp, tickets[1].0, "failed", None).await;
 
-    let found = cp.finished_quality_check(check).await.unwrap();
+    let found = cp.finished_quality_check(check, &mut None).await.unwrap();
 
     assert_eq!(found.path.as_deref(), Some(FILM));
     let shown = serde_json::to_value(&found.scorers).unwrap();
@@ -306,6 +338,50 @@ async fn scores_and_failures_are_shown_for_both_files() {
     .await;
     assert_eq!(cp.newest_quality_check(FILM, None).await.unwrap(), found);
     assert_eq!(cp.list_quality_checks(None, &[]).await.unwrap(), [found]);
+}
+
+#[tokio::test]
+async fn one_result_can_have_scores_and_a_failure() {
+    let (cp, _tmp) = film(&["banding", "vmaf"]).await;
+    let check = request(&cp, &[]).await.unwrap();
+    let mut tx = begin_read_then_write(&cp.pool, "test").await.unwrap();
+    let ticket = cp.tickets().get_in_tx(&mut tx, TicketId(1)).await.unwrap();
+    let ticket = ticket.unwrap();
+    let offered = cp.scorers_of_worker_in_tx(&mut tx, WorkerId(4)).await;
+    let result = json!({
+        "scores": [{"scorer": "vmaf", "version": "1", "values": {"average": 9000}}],
+        "not_scored": [{"scorer": "banding", "reason": "the picture is too small"}],
+    });
+    ReceivedScores::new(&ticket, &offered.unwrap(), &result)
+        .unwrap()
+        .store_in_tx(&cp, &mut tx, ticket.id)
+        .await
+        .unwrap();
+    commit_tx(tx).await.unwrap();
+
+    let found = cp.quality_check(check).await.unwrap();
+    let failed = ScorerState::Failed {
+        reason: "the picture is too small".to_owned(),
+    };
+    assert_eq!(found.scorers[0].state, failed);
+    assert!(matches!(found.scorers[1].state, ScorerState::Scored { .. }));
+}
+
+/// Version 8 was made from version 2, and its file is gone.
+#[tokio::test]
+async fn an_original_leads_to_the_converted_file_that_is_there() {
+    let (cp, _tmp) = film(&["vmaf"]).await;
+    run(
+        &cp,
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at) \
+         SELECT 8, file_asset_id, 'c', 1, 'transcode', 2, created_at \
+         FROM file_versions WHERE id = 2",
+    )
+    .await;
+    let check = request(&cp, &[]).await.unwrap();
+    let shown = cp.newest_quality_check("/synthetic-1.mkv", None).await;
+    assert_eq!(shown.unwrap().check, check);
 }
 
 #[tokio::test]
