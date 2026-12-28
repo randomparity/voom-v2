@@ -32,6 +32,27 @@ IDs, caller transaction ownership, schema, protocol and byte ownership.
   at acceptance could have populated the index. For example, full size 1
   followed by inventory size 2 requires holding an unmoved size 1 occupant
   present at inventory start in both histories.
+- A held address needs a real destination root and a rooted locator
+  without legacy fields. Missing joined versions cannot supply zero sizes.
+- Before #1402’s independently proven index boundary, require a single
+  transition to indexing for immediate acquisitions on this root.
+  Each full batch was projected as a whole or left unindexed. A first
+  listing rules out indexing its predecessor if a fresh lookup could
+  not produce the hold or the predecessor lacks the acceptance marker.
+  A hold impossible on first listing requires the indexed alternative,
+  which must still pass the existing source and publication checks.
+- Order predecessors by (session ID, batch sequence). Keep the latest
+  position required to be unindexed and the earliest position required
+  to be indexed across every page. Reject if the former reaches or
+  passes the latter. When both explanations work neither bound moves.
+  These constraints never replace the independently proven boundary.
+- Resolve delivery evidence in inventory batch order before settling
+  the bounds. A held ID proves all lower unmoved live IDs on the same
+  root were present by that acceptance, even after an empty start.
+  Include earlier holds and starts, never borrow a later hold for a
+  prior acceptance. Preserve a genuine later higher delivery.
+  Group the existing evidence by acceptance, keeping typed IDs and
+  batch positions for pending comparisons. No extra database reads.
 - Reject proven contradictions as database errors before count conflicts
   or mutations. A caller commit leaves prior references and session state
   unchanged. Preserve #1402’s verification checks and existing history bounds.

@@ -29,7 +29,11 @@ disprove earlier publication. Check before request counts or writes.
 A first listing holds a conflicting live size and leaves a matching
 size alone. A changed listing acquires the live address regardless of
 size. An unmoved occupant rules out a higher ID even when both arrived
-during the scan. Preserve ambiguous history before proven indexing.
+during the scan. A hold also proves lower unmoved IDs were present by
+that batch’s acceptance. Before proven indexing, immediate acquisitions must
+fit one indexing history per root. The writer projects a whole batch.
+A batch that requires an index cannot precede or coincide with one
+that requires a first listing. Keep #1402’s independent boundary fixed.
 #1407 owns inherited holds, omissions, moves and retirement ordering.
 
 #1391 publishes groups, checks overlap and
