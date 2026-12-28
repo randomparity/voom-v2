@@ -4996,7 +4996,7 @@ mod inventory {
             atomic::{AtomicUsize, Ordering},
         };
 
-        async fn work(count: usize) -> usize {
+        async fn work(count: usize, interruptions: usize) -> usize {
             let mut w = Walks::new().await;
             let paths: Vec<_> = (0..count).map(|i| format!("{i}.mkv")).collect();
             sqlx::query(
@@ -5011,12 +5011,19 @@ mod inventory {
             .await
             .unwrap();
             let first = w.start(ScanScope::Inventory).await;
-            for page in paths.chunks(512) {
+            // Isolate the cost of sharing a retired mark across starts
+            // from the cost of reading a growing index.
+            let indexed = if interruptions == 0 { count } else { 1 };
+            for page in paths[..indexed].chunks(512) {
                 w.record(first, page.iter().map(|p| observation(p)).collect(), false)
                     .await
                     .unwrap();
             }
             w.finish(first).await;
+            for _ in 0..interruptions {
+                let interrupted = w.start(ScanScope::Inventory).await;
+                w.interrupt(interrupted).await;
+            }
             let full = w.start(ScanScope::Full).await;
             w.finish(full).await;
             let id = w.start(ScanScope::Inventory).await;
@@ -5036,10 +5043,20 @@ mod inventory {
 
         // Count SQLite VM steps, independent of host speed and writer contention.
         // Four times the entries must not cause sixteen times the work.
-        let small = work(512).await;
-        let large = work(2048).await;
+        let small = work(512, 0).await;
+        let large = work(2048, 0).await;
         assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+
+        // The extra work for a larger retirement should be independent
+        // of how many 256-start pages share its highest location.
+        let one_page = work(4096, 1).await - work(512, 1).await;
+        let four_pages = work(4096, 768).await - work(512, 768).await;
+        assert!(
+            four_pages < 2 * one_page,
+            "thousands of steps: {one_page} -> {four_pages}"
+        );
     }
+
     impl Walks {
         async fn alias(&mut self, name: &str) -> i64 {
             sqlx::query(
@@ -5649,12 +5666,15 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_batch_allows_reuse_after_move_and_inheritance() {
-        for inherited in [false, true] {
+        for (inherited, unread) in [(false, false), (true, false), (true, true)] {
             let mut w = Walks::new().await;
             let mut id = w.start(ScanScope::Inventory).await;
             w.record(id, vec![film(2)], false).await.unwrap();
             if inherited {
                 w.finish(id).await;
+                if unread {
+                    w.skip_film().await;
+                }
                 id = w.start(ScanScope::Inventory).await;
             }
             sqlx::query(
@@ -5678,5 +5698,450 @@ mod inventory {
             assert_eq!(holds, [w.location, w.location]);
             w.finish(id).await;
         }
+    }
+
+    impl Walks {
+        async fn skip_film(&mut self) {
+            let full = self.start(ScanScope::Full).await;
+            let mut input = self.completion_input(full).await;
+            input.unread.push(film(1).provider_relative_locator);
+            let prepared = self
+                .repo
+                .prepare_completion_in_tx(&mut self.tx, input)
+                .await
+                .unwrap();
+            self.repo
+                .complete_in_tx(&mut self.tx, prepared)
+                .await
+                .unwrap();
+        }
+    }
+
+    impl Walks {
+        async fn move_film(&mut self, path: &str) {
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator=?, epoch=epoch+1 WHERE id=?",
+            )
+            .bind(path)
+            .bind(self.location)
+            .execute(self.tx.raw_conn())
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_one_move_cannot_pay_for_two_departures_across_pages() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        w.move_film("away.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, separated_listings(2), false).await.unwrap();
+        w.prepare(id).await;
+        // Film inherited the first lookup. A fresh z lookup is a different
+        // batch, but then X would have needed to visit film, z AND away.
+        let location = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!(
+                "UPDATE inventory_entries SET withheld_location_id={location}
+                      WHERE provider_relative_locator='z.mkv'"
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_moves_reserve_a_separate_increment_for_retirement() {
+        for retired in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(2), false).await;
+            w.move_film("z.mkv").await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, separated_listings(2), false).await.unwrap();
+            w.move_film("away.mkv").await;
+            if retired {
+                w.retire(w.location).await;
+            }
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, "UPDATE file_locations SET epoch=epoch-1")
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_unchanged_listing_cannot_hide_the_return_trip() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.alias("high.mkv").await;
+        w.legacy(film(2), false).await;
+        w.move_film("z.mkv").await;
+        let partial = w.start(ScanScope::Inventory).await;
+        let mut z = observation("z.mkv");
+        z.size_bytes = 2;
+        w.record(partial, vec![z], false).await.unwrap();
+        w.interrupt(partial).await;
+        w.move_film("film.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        w.prepare(id).await;
+        // An interruption cannot omit film. The first lookup there must
+        // predate z, even though the latest film sighting came after z.
+        w.rejects_completion(&pool, id, "UPDATE file_locations SET epoch=1 WHERE epoch=2")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_same_root_retirement_rules_out_a_later_fresh_lookup() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.alias("high.mkv").await;
+        let full = w.start(ScanScope::Full).await;
+        w.finish(full).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, None));
+        w.prepare(id).await;
+        let location = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={location}"),
+        )
+        .await;
+    }
+
+    impl Walks {
+        async fn omit(&mut self, scope: ScanScope) {
+            let id = self.start(scope).await;
+            self.finish(id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_omission_rejects_its_own_retirement() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.selected().await;
+        w.omit(ScanScope::Full).await;
+        assert_eq!(w.proof().await, (None, None));
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        let location = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={location}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_omission_distinguishes_a_null_start_from_cancellation() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        w.omit(ScanScope::Inventory).await;
+        let cancelled = w
+            .repo
+            .insert_requested_in_tx(&mut w.tx, new_session(w.root))
+            .await
+            .unwrap();
+        w.repo
+            .terminalize_in_tx(
+                &mut w.tx,
+                cancelled.id,
+                ScanSessionStatus::Cancelled,
+                ScanTerminalReason::new("cancelled").unwrap(),
+                T0,
+            )
+            .await
+            .unwrap();
+        w.omit(ScanScope::Inventory).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.retire(w.location).await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.interrupt(empty).await;
+        let delivery = w.alias("film.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={delivery}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_one_move_cannot_hide_an_intervening_empty_root() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='away.mkv', epoch=1")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let valid = w.start(ScanScope::Inventory).await;
+        w.prepare(valid).await;
+        w.interrupt(valid).await;
+        w.retire(w.location).await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.interrupt(empty).await;
+        let alias = w.alias("alias.mkv").await;
+        sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // A single move from film.mkv to alias.mkv cannot have taken
+        // this ID off the root at the intervening empty start.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={alias}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_retired_redirect_must_fit_starts_through_its_last_witness() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        w.retire(w.location).await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.interrupt(empty).await;
+        let later = w.alias("film.mkv").await;
+        let witness = w.start(ScanScope::Inventory).await;
+        w.interrupt(witness).await;
+        w.retire(later).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // The last witness dates this retirement after the empty start.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={later}"),
+        )
+        .await;
+    }
+
+    const OTHER_INC: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const OTHER_OWNER: NodeId = NodeId(9_000_002);
+
+    impl Walks {
+        async fn start_other_full(&mut self) -> ScanSessionId {
+            let mut request = new_session(self.root);
+            request.owner_node_id = OTHER_OWNER;
+            let id = self
+                .repo
+                .insert_scoped_in_tx(&mut self.tx, request, &ScanScope::Full)
+                .await
+                .unwrap()
+                .id;
+            self.repo
+                .start_in_tx(
+                    &mut self.tx,
+                    id,
+                    OTHER_INC.parse().unwrap(),
+                    T0 + time::Duration::minutes(5),
+                    T0,
+                )
+                .await
+                .unwrap();
+            id
+        }
+
+        async fn finish_other_full(&mut self, id: ScanSessionId, keep_high: bool, retired: i64) {
+            let mut input = self.completion_input(id).await;
+            input.expected_owner_node_id = OTHER_OWNER;
+            input.expected_owner_incarnation_id = OTHER_INC.parse().unwrap();
+            if keep_high {
+                input
+                    .unread
+                    .push(observation("high-b.mkv").provider_relative_locator);
+            }
+            let prepared = self
+                .repo
+                .prepare_completion_in_tx(&mut self.tx, input)
+                .await
+                .unwrap();
+            let result = self
+                .repo
+                .complete_in_tx(&mut self.tx, prepared)
+                .await
+                .unwrap();
+            assert_eq!(
+                result.retired_location_ids,
+                [voom_core::FileLocationId(retired.try_into().unwrap())]
+            );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ForeignDamage {
+        Observed,
+        RetiredMark,
+        Owner,
+        LaterOwner,
+        LaterCount,
+    }
+
+    async fn overlapping_roots(damage: ForeignDamage) {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.tx.commit().await.unwrap();
+        let other = seed_second_root(&pool).await;
+        seed_other_node_incarnation(&pool, OTHER_INC).await;
+        sqlx::query("UPDATE library_roots SET owner_node_id=? WHERE id=?")
+            .bind(i64::try_from(OTHER_OWNER.0).unwrap())
+            .bind(i64::try_from(other.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old = seed_rooted_location(&pool, other, "old-b.mkv").await;
+        let high = seed_rooted_location(&pool, other, "high-b.mkv").await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let original = w.root;
+        assert!(w.alias("high-a.mkv").await > w.location);
+        assert!(high > old && old > w.location);
+        w.root = other;
+        let prior = w.start_other_full().await;
+        w.finish_other_full(prior, true, old).await;
+        let foreign = w.start_other_full().await;
+        w.root = original;
+        w.legacy(film(2), false).await;
+        sqlx::query("UPDATE file_locations SET storage_root_id=?, epoch=epoch+1 WHERE id=?")
+            .bind(i64::try_from(other.0).unwrap())
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.root = other;
+        w.record(foreign, vec![observation("seen.mkv")], false)
+            .await
+            .unwrap();
+        w.finish_other_full(foreign, true, w.location).await;
+        w.root = original;
+        let id = w.start(ScanScope::Inventory).await;
+        // B's first retirement predates A's acquisition. B's last one
+        // follows the currently running A start. Both orders are valid.
+        w.prepare(id).await;
+        w.root = other;
+        let later = w.start_other_full().await;
+        w.finish_other_full(later, false, high).await;
+        w.root = original;
+        w.prepare(id).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        let damage = match damage {
+            ForeignDamage::Observed => format!(
+                "UPDATE file_locations SET provider_relative_locator='seen.mkv' WHERE id={}",
+                w.location
+            ),
+            ForeignDamage::RetiredMark => format!(
+                "UPDATE scan_sessions SET location_high_watermark_id={old} WHERE id={foreign}"
+            ),
+            ForeignDamage::Owner | ForeignDamage::LaterOwner => {
+                let scan = if matches!(damage, ForeignDamage::Owner) {
+                    foreign
+                } else {
+                    later
+                };
+                // A valid pair for A cannot authorize a retirement on B.
+                format!(
+                    "UPDATE scan_sessions SET owner_node_id=9000001, owner_incarnation_id='{INC}' WHERE id={scan}"
+                )
+            }
+            ForeignDamage::LaterCount => {
+                format!("UPDATE scan_sessions SET retired_location_count=0 WHERE id={later}")
+            }
+        };
+        w.rejects_completion(&pool, id, &damage).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_earlier_foreign_scan_can_retire_after_a_move() {
+        overlapping_roots(ForeignDamage::Observed).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_foreign_start_cannot_name_an_already_retired_mark() {
+        overlapping_roots(ForeignDamage::RetiredMark).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_foreign_retirement_requires_the_destination_owner() {
+        overlapping_roots(ForeignDamage::Owner).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_foreign_mark_retirement_requires_the_destination_owner() {
+        overlapping_roots(ForeignDamage::LaterOwner).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_foreign_mark_retirement_requires_the_actual_count() {
+        overlapping_roots(ForeignDamage::LaterCount).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_one_round_trip_can_span_several_interrupted_starts() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.tx.commit().await.unwrap();
+        let other = seed_second_root(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        let high = w.alias("high.mkv").await;
+        w.legacy(film(2), false).await;
+        w.retire(high).await;
+        for root in [other, w.root] {
+            sqlx::query("UPDATE file_locations SET storage_root_id=?, epoch=epoch+1 WHERE id=?")
+                .bind(i64::try_from(root.0).unwrap())
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            if root == other {
+                for _ in 0..2 {
+                    let empty = w.start(ScanScope::Inventory).await;
+                    w.interrupt(empty).await;
+                }
+            }
+        }
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(&pool, id, "UPDATE file_locations SET epoch=1 WHERE epoch=2")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_on_a_missing_path_can_require_a_return_to_the_destination() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        let both = w.start(ScanScope::Inventory).await;
+        w.record(both, vec![film(2), observation("z.mkv")], false)
+            .await
+            .unwrap();
+        w.finish(both).await;
+        // A later inventory omits z and sees X there. Film is still
+        // unchanged. X must have left film before it could return.
+        w.move_film("z.mkv").await;
+        w.legacy(film(2), false).await;
+        w.move_film("film.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(&pool, id, "UPDATE file_locations SET epoch=1")
+            .await;
     }
 }
