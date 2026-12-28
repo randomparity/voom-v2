@@ -27,7 +27,7 @@ use voom_worker_protocol::startup::{
 };
 
 /// Holds an accelerator and a full list of scorers.
-const READINESS_LIMIT_BYTES: usize = 16 * 1024;
+const READINESS_LIMIT_BYTES: usize = LocalWorkerBound::LONGEST_AGENT_LINE;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const NVIDIA_STARTUP_TIMEOUT: Duration = Duration::from_mins(5);
 const RESTART_LIMIT: u8 = 3;
@@ -766,18 +766,9 @@ fn pass_on_startup_report(line: &[u8], tool_runs: Option<&ToolRunScope>) -> bool
 pub fn parse_bound_line(line: &str) -> Result<LocalWorkerBound, ChildError> {
     let bound =
         LocalWorkerBound::parse(line).map_err(|message| ChildError::startup("unknown", message))?;
-    let SocketAddr::V4(address) = bound.addr else {
-        return Err(ChildError::startup(
-            "unknown",
-            "readiness address must be IPv4 loopback",
-        ));
-    };
-    if !address.ip().is_loopback() || address.port() == 0 {
-        return Err(ChildError::startup(
-            "unknown",
-            "readiness address must be IPv4 loopback with a nonzero port",
-        ));
-    }
+    bound
+        .check_agent_address()
+        .map_err(|message| ChildError::startup("unknown", message))?;
     Ok(bound)
 }
 

@@ -7,9 +7,9 @@ use std::time::Duration;
 use serde_json::json;
 use voom_core::LeaseId;
 use voom_worker_protocol::{
-    ClientHandle, HttpClient, NdjsonOutcome, OperationKind, OperationRequest, PictureChanges,
-    ProgressFrame, ProtocolError, ScoreQualityRequest, ScoreQualityResult, ScorerResult,
-    VerifyArtifactExpectedFacts, check_scores, file_observation::observe_file_facts,
+    ClientHandle, HttpClient, NdjsonOutcome, NdjsonStream, OperationKind, OperationRequest,
+    PictureChanges, ProgressFrame, ProtocolError, ScoreQualityRequest, ScoreQualityResult,
+    ScorerResult, VerifyArtifactExpectedFacts, check_scores, file_observation::observe_file_facts,
 };
 
 use crate::manifest::{ActiveBinary, OperationCase};
@@ -18,6 +18,8 @@ use crate::{Harness, SuiteResult, WorkerLaunch};
 const NAME: &str = "scorer";
 /// For one check, which can score the files several times.
 const CHECK_TIMEOUT: Duration = Duration::from_mins(10);
+/// How long a program can send nothing while it works, unless the caller wants another limit.
+pub const LONGEST_SILENCE: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// A converted file and its original, which the program must be able to score.
@@ -35,11 +37,15 @@ pub struct ScorerReport {
     pub scores: Vec<ScorerResult>,
 }
 
-/// Starts the program and runs every check.
+/// Starts the program and runs every check. It fails if it sends nothing for `longest_silence`.
 ///
 /// # Errors
 /// Returns why a file cannot be read or why the program did not start.
-pub async fn run(harness: &Harness, files: &ScoredFiles) -> Result<ScorerReport, String> {
+pub async fn run(
+    harness: &Harness,
+    files: &ScoredFiles,
+    longest_silence: Duration,
+) -> Result<ScorerReport, String> {
     let before = observe(files).await?;
     let launch = harness.launch().await.map_err(|error| error.to_string())?;
     let mut result = SuiteResult::default();
@@ -68,7 +74,7 @@ pub async fn run(harness: &Harness, files: &ScoredFiles) -> Result<ScorerReport,
     let refusals = crate::raw_wire_suite::run_refusals(&launch, NAME, &entry.operations[0]);
     result.extend(refusals.await);
 
-    let asker = Asker::new(&launch);
+    let asker = Asker::new(&launch, longest_silence);
     asker
         .record(&mut result, "proves_its_identity", asker.proves_identity())
         .await;
@@ -85,6 +91,13 @@ pub async fn run(harness: &Harness, files: &ScoredFiles) -> Result<ScorerReport,
             Vec::new()
         }
     };
+    asker
+        .record(
+            &mut result,
+            "works_once_for_one_key",
+            asker.works_once(&request),
+        )
+        .await;
     if request.scorers.len() > 1 {
         asker
             .record(
@@ -201,14 +214,16 @@ struct Asker<'a> {
     client: HttpClient,
     launch: &'a WorkerLaunch,
     sent: std::cell::Cell<u64>,
+    longest_silence: Duration,
 }
 
 impl<'a> Asker<'a> {
-    fn new(launch: &'a WorkerLaunch) -> Self {
+    fn new(launch: &'a WorkerLaunch, longest_silence: Duration) -> Self {
         Self {
             client: HttpClient::new(launch.bound),
             launch,
             sent: std::cell::Cell::new(100),
+            longest_silence,
         }
     }
 
@@ -233,7 +248,7 @@ impl<'a> Asker<'a> {
             .map_err(|error| error.to_string())
     }
 
-    async fn ask(&self, payload: serde_json::Value) -> Result<ProgressFrame, ProtocolError> {
+    fn operation(&self, payload: serde_json::Value) -> (String, OperationRequest) {
         let lease = self.sent.get();
         self.sent.set(lease + 1);
         let operation = OperationRequest {
@@ -241,13 +256,26 @@ impl<'a> Asker<'a> {
             lease_id: LeaseId(lease),
             payload,
             heartbeat_deadline_ms: 60_000,
-            progress_idle_deadline_ms: 120_000,
+            progress_idle_deadline_ms: u32::try_from(self.longest_silence.as_millis())
+                .unwrap_or(u32::MAX),
         };
-        let key = format!("scorer-{lease}");
+        (format!("scorer-{lease}"), operation)
+    }
+
+    async fn ask(&self, payload: serde_json::Value) -> Result<ProgressFrame, ProtocolError> {
+        let (key, operation) = self.operation(payload);
         let credentials = &self.launch.credentials;
         let mut stream = self.client.dispatch(credentials, &key, operation).await?;
+        self.last_frame(&mut stream.frames).await
+    }
+
+    async fn last_frame(&self, frames: &mut NdjsonStream) -> Result<ProgressFrame, ProtocolError> {
         loop {
-            match stream.frames.next_frame().await? {
+            let next = tokio::time::timeout(self.longest_silence, frames.next_frame());
+            let next = next.await.map_err(|_| ProtocolError::MalformedFrame {
+                detail: format!("nothing was sent for {:?}", self.longest_silence),
+            })?;
+            match next? {
                 NdjsonOutcome::Frame(_) => {}
                 NdjsonOutcome::Terminated(frame) => return Ok(frame),
                 NdjsonOutcome::StreamEnd => {
@@ -281,6 +309,26 @@ impl<'a> Asker<'a> {
         match result.not_scored.first() {
             None => Ok(result.scores),
             Some(failure) => Err(format!("{}: {}", failure.scorer, failure.reason)),
+        }
+    }
+
+    /// The same request again, while the first one runs, must not start the work a second time.
+    async fn works_once(&self, request: &ScoreQualityRequest) -> Result<(), String> {
+        let (key, operation) = self.operation(json!(request));
+        let credentials = &self.launch.credentials;
+        let first = self.client.dispatch(credentials, &key, operation.clone());
+        let mut first = first.await.map_err(|error| error.to_string())?;
+        let second = self.client.dispatch(credentials, &key, operation).await;
+        let answer = self.last_frame(&mut first.frames).await;
+        let answer = answer.map_err(|error| error.to_string())?;
+        match second {
+            Err(ProtocolError::DuplicateIdempotencyKey { .. }) => Ok(()),
+            Err(error) => Err(format!("the second request got: {error}")),
+            // The first one was finished already, so its answer comes again.
+            Ok(mut second) => match self.last_frame(&mut second.frames).await {
+                Ok(again) if again == answer => Ok(()),
+                _ => Err("the same request started the work twice".to_owned()),
+            },
         }
     }
 

@@ -5,15 +5,14 @@ It needs only Python 3.9 or later and FFmpeg. docs/quality-scorers.md shows how 
 
 import os
 import re
-import subprocess
 import sys
-import threading
-import time
 
 import voom_worker
 
 FFMPEG = os.environ.get("VOOM_FFMPEG_BIN")
 SCENE_SECONDS = 4
+# From the start of the line, because a title of the video could have the same text.
+DECODED = rb"(?:\[in#[^]]*\])?\s*Input stream #([01]):\d+ \(video\):.* (\d+) frames decoded"
 LISTED_SCENES = 5
 SCORER = {
     "name": "example.ssim",
@@ -38,49 +37,55 @@ SCORER = {
 
 
 def score(request, progress):
-    scores, log = compare(request, progress)
-    new, old = frames_decoded(log, 0), frames_decoded(log, 1)
+    scores, times, frames = compare(request, progress)
+    new, old = frames["0"], frames["1"]
     if new != old or new != len(scores):
         # Another scorer of this worker could still have scores, so this is not an error of the job.
-        reason = f"pictures are compared one by one, but the files have {new} and {old}"
-        return {"scores": [], "not_scored": [{"scorer": SCORER["name"], "reason": reason}]}
-    scenes = split(scores, seconds(log))
+        return not_scored(f"pictures are compared one by one, but the files have {new} and {old}")
+    if len(times) != new or None in times or times != sorted(times):
+        return not_scored("the times of the pictures are not known, so there are no scenes")
+    scenes = split(scores, times)
     weakest = sorted(scenes, key=lambda scene: scene["value"])[:LISTED_SCENES]
     values = {"average": average(scores), "worst_scene": weakest[0]["value"]}
     result = {"scorer": SCORER["name"], "version": SCORER["version"], "values": values}
     return {"scores": [{**result, "weakest_scenes": weakest}]}
 
 
+def not_scored(reason):
+    return {"scores": [], "not_scored": [{"scorer": SCORER["name"], "reason": reason}]}
+
+
 def compare(request, progress):
-    """Returns the score of each picture, and what FFmpeg wrote about the files."""
+    """Returns the score and the time of each picture, and how many pictures each file has."""
     command = [FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-v", "verbose"]
     command += ["-i", "file:" + request["converted_path"], "-i", "file:" + request["original_path"]]
     command += ["-filter_complex", graph(request["changes"])]
     command += ["-fps_mode", "passthrough", "-f", "null", "-"]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    log = []
-    reader = threading.Thread(target=lambda: log.extend(process.stderr))
-    reader.start()
-    scores = []
-    told = time.monotonic()
-    try:
-        for line in process.stdout:
-            name, _, value = line.partition(b"=")
-            if name == b"lavfi.ssim.All":
-                scores.append(float(value))
-            if time.monotonic() - told > 5:
-                progress(f"{len(scores)} pictures compared")
-                told = time.monotonic()
-    finally:
-        # After an exception the agent no longer waits, so FFmpeg must not go on.
-        if sys.exc_info()[0]:
-            process.kill()
-        process.wait()
-        reader.join()
-    text = b"".join(log).decode(errors="replace")
-    if process.returncode != 0:
-        raise voom_worker.Failed(f"FFmpeg ended with {process.returncode}: {text[-2000:]}")
-    return scores, text
+    scores, times, frames = [], [], {"0": 0, "1": 0}
+    time = None
+
+    def on_output(line):
+        nonlocal time
+        name, _, value = line.decode().partition("=")
+        if name.startswith("frame:"):
+            found = re.search(r" pts:(-?\d+) ", line.decode())
+            time = int(found[1]) if found else None
+        elif name == "voom.time":
+            times.append(time)
+        elif name == "lavfi.ssim.All":
+            scores.append(float(value))
+
+    def on_log(line):
+        found = re.match(DECODED, line)
+        if found:
+            file = found[1].decode()
+            frames[file] = max(frames[file], int(found[2]))
+
+    def tell():
+        progress(f"{len(scores)} pictures compared")
+
+    voom_worker.run_tool(command, tell, on_output, on_log)
+    return scores, times, frames
 
 
 def graph(changes):
@@ -91,49 +96,47 @@ def graph(changes):
     if changes["new_size"]:
         filters.append("scale={width}:{height}".format(**changes["new_size"]))
     same = "settb=1/25,setpts=N,format=yuv420p10le"
+    # Prints the time of each picture in milliseconds, before all get the same distance.
+    times = "settb=1/1000,metadata=add:key=voom.time:value=1,"
+    times += "metadata=print:key=voom.time:file=-:direct=1"
     original = ",".join([*filters, same])
     return (
-        f"[0:V:0]{same}[new];[1:V:0]{original}[old];"
-        "[new][old]ssim,metadata=print:key=lavfi.ssim.All:file=-"
+        f"[0:V:0]{times},{same}[new];[1:V:0]{original}[old];"
+        "[new][old]ssim,metadata=print:key=lavfi.ssim.All:file=-:direct=1"
     )
 
 
-def frames_decoded(log, file):
-    found = re.findall(rf"Input stream #{file}:\d+ \(video\):.*?(\d+) frames decoded", log)
-    return max(map(int, found), default=0)
-
-
-def seconds(log):
-    """The length of the converted file, or None if FFmpeg does not know it."""
-    found = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", log)
-    if not found:
-        return None
-    hours, minutes, rest = found.groups()
-    return int(hours) * 3600 + int(minutes) * 60 + float(rest)
-
-
-def split(scores, length):
-    length = length or SCENE_SECONDS
-    size = max(1, round(len(scores) * SCENE_SECONDS / length))
+def split(scores, times):
+    """Cuts the video into scenes. `times` has the start of each picture in milliseconds."""
+    starts = [0]
+    for index, time in enumerate(times):
+        if time - times[starts[-1]] >= 1000 * SCENE_SECONDS:
+            starts.append(index)
+    # The last picture has no next one that tells its length.
+    usual = (times[-1] - times[0]) / (len(times) - 1) if len(times) > 1 else 40
+    ends = [*times, round(times[-1] + usual)]
     scenes = []
-    for start in range(0, len(scores), size):
-        part = scores[start : start + size]
+    for start, end in zip(starts, [*starts[1:], len(times)]):
+        length = ends[end] - times[start]
         # The last scene can be short, and then one picture would count too much.
-        if len(part) == size or not scenes:
+        if length >= 1000 * SCENE_SECONDS or not scenes:
             scenes.append(
                 {
                     "measure": "worst_scene",
-                    "start_ms": round(1000 * length * start / len(scores)),
-                    "length_ms": max(1, round(1000 * length * len(part) / len(scores))),
-                    "value": average(part),
+                    "start_ms": max(0, times[start]),
+                    "length_ms": max(1, length),
+                    "value": average(scores[start:end]),
                 }
             )
     return scenes
 
 
 def average(scores):
-    """In hundredths of a point, as VOOM wants it. FFmpeg gives 1 for the same picture."""
-    return round(100 * 100 * sum(scores) / len(scores))
+    """In hundredths of a point, as VOOM wants it. FFmpeg gives 1 for the same picture.
+
+    SSIM is below 0 for a picture and its negative, which is as bad as 0 here.
+    """
+    return max(0, round(100 * 100 * sum(scores) / len(scores)))
 
 
 if __name__ == "__main__":

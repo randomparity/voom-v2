@@ -17,8 +17,9 @@ describes **worker protocol 19**.
 3.9 or later and FFmpeg, and no packages:
 
 - `ssim_scorer.py` describes the scorer and compares the videos. Replace this part.
-- `voom_worker.py` talks to the node agent. Copy it next to your program. If you write in Python, you
-  need the sections *Describe the scorer*, *Request*, *Result* and *Errors* only.
+- `voom_worker.py` talks to the node agent and runs tools such as FFmpeg. Copy it next to your program.
+  If you write in Python, you need the sections *Describe the scorer*, *Request*, *Result* and *Errors*
+  only.
 
 ### Check your program
 
@@ -33,7 +34,8 @@ cargo run -p voom-conformance --bin check-scorer -- \
 This starts the program as the agent does, sends good and bad requests, and prints the scores and the
 result of each check. The exit code is 0 if all checks passed, 2 if one failed, and 1 if the checks
 could not run. Use `--deinterlaced` and `--new-size 1280x720` for a video that was converted that way.
-The checks cannot tell whether a score is right.
+The checks cannot tell whether a score is right. They fail a program that sends nothing for 30 seconds
+while it works. `--longest-silence` changes this limit.
 
 ### Add it to a node agent
 
@@ -79,8 +81,9 @@ The worker lists its scorers when it starts:
 - `name` is made of words with dots between them, at most 64 bytes. It needs a prefix, such as your own
   name. Only VOOM's scorers have none.
 - `version` is one line of text. Change it when the same files can get other values.
-- Each measure has a name of one word, at most 64 bytes. `better` is `higher` or `lower`. `min` and `max`
-  are the lowest and highest possible value, in whole units. `meaning` is one line for the user.
+- A scorer has at least one measure. Each has its own name of one word, at most 64 bytes. `better` is
+  `higher` or `lower`. `min` and `max` are the lowest and highest possible value, in whole units, and `min`
+  is below `max`. `meaning` is one line for the user.
 - A word has lowercase letters, digits and `_`, and starts with a letter.
 - All scorers of a worker together have at most 8 KiB, and no other fields.
 
@@ -89,33 +92,36 @@ the scorer does not exist, and not that every video fails.
 
 ## Start and end
 
-The agent starts the program with these variables only. There is no `PATH` and no `HOME`:
+The agent sets these variables. There is no `PATH` and no `HOME`:
 
 | Variable | Meaning |
 |---|---|
 | `VOOM_WORKER_BIND` | the address to listen on, `127.0.0.1:0`. Port 0 means any free port |
 | `VOOM_WORKER_ID`, `VOOM_WORKER_EPOCH` | numbers that identify this start of the program |
 | `VOOM_WORKER_SECRET` | a secret that only the agent and this program know. Do not log it |
-| `VOOM_PARALLEL_JOBS` | how many jobs can run at the same time on this worker |
+| `VOOM_PARALLEL_JOBS` | how many jobs the whole node can run at the same time |
 | `VOOM_FFMPEG_BIN`, `VOOM_FFPROBE_BIN` | `ffmpeg_bin` and `ffprobe_bin` of the configuration, if they are there |
 | `VOOM_FFMPEG_PROFILE`, `VOOM_FFPROBE_PROFILE` | `native` or `container`, beside the above |
+| `VOOM_STARTUP_TOOL_RUNS` | only for VOOM's own workers. Ignore it |
 
-Within 10 seconds the program listens and prints one line of at most 16 KiB to stdout. The address is
-an IPv4 one of this computer:
+Within 10 seconds the program listens and prints one line of at most 16 KiB to stdout. The address
+is `127.0.0.1` with the real port. The agent refuses others, such as `0.0.0.0` or an IPv6 address:
 
 ```text
 BOUND {"addr":"127.0.0.1:40123","scorers":[…]}
 ```
 
-What the program writes to stderr goes to the log of the agent.
+The line is all that the agent reads from stdout. It then closes its end, so a program that writes more to
+stdout can fail. What the program writes to stderr goes to the log of the agent.
 
-The agent closes stdin when the program has to end. End within a few seconds. The agent then stops the
-program and all tools that it started, if they still run.
+The agent closes stdin when the program has to end. Stop your tools and end within a few seconds. The
+agent then stops the program and its tools if they still run, but it cannot do that if it was killed itself.
 
 ## Messages
 
 All requests are HTTP `POST` with a JSON object of at most 1 MiB. A refusal has the status 400, or 401 if
-the sender is wrong, and a JSON object with a `code`.
+the sender is wrong, or 404 if there is no such address, and a JSON object with a `code`. The first two
+requests below must be answered within 10 seconds.
 
 ### `/v1/handshake`
 
@@ -155,12 +161,16 @@ This is the request for work. Check these headers first:
 answer again and do not repeat the work. If the body is another one, or the work still runs, refuse with
 `DUPLICATE_IDEMPOTENCY_KEY`, the `key`, and the `original_status` `completed` or `active`.
 
-The body has the `operation`, a `lease_id` and the `payload`, which is described below. Refuse any
-operation but `score_quality` with `UNKNOWN_OPERATION` and its `name`, and a payload that you cannot use with
-`INVALID_PAYLOAD` and a `detail`.
+The body has the `operation`, a `lease_id` and the `payload`, which is described below. It also has
+`progress_idle_deadline_ms`, the longest time without a `progress` line, and `heartbeat_deadline_ms`, which you
+can ignore.
+
+Refuse any operation but `score_quality` with `UNKNOWN_OPERATION` and its `name`, and a payload that you
+cannot use with `INVALID_PAYLOAD` and a `detail`.
 
 The answer has the status 200 and is a stream of lines. Each line is a JSON object of at most 64 KiB.
-The first comes within 30 seconds:
+The first comes within 30 seconds, or within `progress_idle_deadline_ms` if that is shorter. The second is a
+`progress` line, also if the work takes no time:
 
 ```text
 {"lease_id":12,"accepted_at":"2026-12-27T10:00:00Z"}
@@ -215,7 +225,7 @@ work.
 - `values` has every measure of the scorer. `version` is the one from the start.
 - `weakest_scenes` helps the user to find bad places. It can be left out, and has at most 20 scenes for
   each measure. A scene has a length above 0.
-- `reason` is for the user and has at most 4 KiB.
+- `reason` is for the user. It is not empty and has at most 4 KiB.
 
 VOOM refuses the whole result if one of these rules is broken, or if there are other fields.
 
@@ -230,15 +240,16 @@ Use `not_scored` when one scorer cannot score the files. Use an `error` line whe
 {"kind":"error","lease_id":12,"seq":4,"emitted_at":"…","class":"external_system_unavailable","code":"EXTERNAL_SYSTEM_UNAVAILABLE","message":"FFmpeg ended with 1: …","payload":null}
 ```
 
-`class` says whether VOOM can try again, and `code` is the same in capitals:
+`class` says what failed, and `code` is the same in capitals. VOOM does not repeat a failed check by itself.
+The user can ask for it again.
 
-| `class` | Use it when | Tried again |
-|---|---|---|
-| `artifact_unavailable` | a file cannot be opened | yes |
-| `external_system_unavailable` | a tool failed, perhaps only this time | yes |
-| `worker_crash` | a signal ended a tool | yes |
-| `malformed_media` | a file is damaged | no |
-| `malformed_worker_result` | your program has a bug | no |
+| `class` | Use it when |
+|---|---|
+| `artifact_unavailable` | a file cannot be opened |
+| `external_system_unavailable` | a tool failed, perhaps only this time |
+| `worker_crash` | a signal ended a tool |
+| `malformed_media` | a file is damaged |
+| `malformed_worker_result` | your program has a bug |
 
 ## New versions of the protocol
 

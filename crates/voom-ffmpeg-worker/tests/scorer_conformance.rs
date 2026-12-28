@@ -8,7 +8,7 @@
 use std::process::Command;
 
 use voom_conformance::Harness;
-use voom_conformance::scorer_suite::{ScoredFiles, run};
+use voom_conformance::scorer_suite::{LONGEST_SILENCE, ScoredFiles, run};
 use voom_ffmpeg_worker::preflight_from_process_env;
 use voom_worker_protocol::PictureChanges;
 
@@ -34,7 +34,7 @@ async fn built_in_scorers_pass_the_checks() {
         changes: PictureChanges::default(),
     };
 
-    let report = run(&harness, &files).await.unwrap();
+    let report = run(&harness, &files, LONGEST_SILENCE).await.unwrap();
 
     assert!(report.checks.all_passed(), "{:#?}", report.checks.failed);
     assert_eq!(report.scores.len(), preflight.scorers.len());

@@ -9,11 +9,16 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use voom_conformance::Harness;
-use voom_conformance::scorer_suite::{ScoredFiles, ScorerReport, run};
-use voom_worker_protocol::{Hundredths, PictureChanges, PictureSize};
+use voom_conformance::scorer_suite::{LONGEST_SILENCE, ScoredFiles, ScorerReport, run};
+use voom_core::LeaseId;
+use voom_worker_protocol::{
+    ClientHandle, HttpClient, Hundredths, OperationKind, OperationRequest, PictureChanges,
+    PictureSize,
+};
 
 const PLAIN: PictureChanges = PictureChanges {
     deinterlaced: false,
@@ -32,12 +37,13 @@ fn example_folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/quality-scorer")
 }
 
-struct Bench(tempfile::TempDir);
+/// The folder of the videos, and how long a scorer can be silent.
+struct Bench(tempfile::TempDir, Duration);
 
 impl Bench {
     /// With the original `old.mkv`: 9 seconds, the last 4 of them darker.
     fn new() -> Self {
-        let bench = Self(tempfile::tempdir().unwrap());
+        let bench = Self(tempfile::tempdir().unwrap(), LONGEST_SILENCE);
         let source =
             "testsrc2=size=320x180:rate=25:duration=9,eq=brightness='-0.2*gte(t,5)':eval=frame";
         bench.ffmpeg(&["-f", "lavfi", "-i", source], "old.mkv");
@@ -51,7 +57,7 @@ impl Bench {
     fn ffmpeg(&self, args: &[&str], output: &str) {
         let status = Command::new(tool("ffmpeg"))
             .current_dir(self.0.path())
-            .args(["-nostdin", "-v", "error"])
+            .args(["-nostdin", "-y", "-v", "error"])
             .args(args)
             .args(["-c:v", "ffv1", output])
             .status()
@@ -69,7 +75,7 @@ impl Bench {
             .args([OsString::from("-B"), script.into()])
             .clean_env()
             .env("VOOM_FFMPEG_BIN", tool("ffmpeg").to_str().unwrap());
-        run(&harness, &files).await.unwrap()
+        run(&harness, &files, self.1).await.unwrap()
     }
 
     async fn example(&self, new: &str, changes: PictureChanges) -> ScorerReport {
@@ -81,10 +87,15 @@ impl Bench {
 
     /// Checks a scorer whose function `score` is `body`.
     async fn broken(&self, body: &str) -> Vec<String> {
+        self.broken_with(&example_folder(), body).await
+    }
+
+    /// Checks a scorer that uses the `voom_worker.py` of `folder`.
+    async fn broken_with(&self, folder: &Path, body: &str) -> Vec<String> {
         let script = self.path("broken.py");
-        let example = json!(example_folder());
+        let example = json!(folder);
         let text = format!(
-            "import sys\nsys.path.insert(0, {example})\nimport voom_worker\n\
+            "import sys, time\nsys.path.insert(0, {example})\nimport voom_worker\n\
              measure = {{'name': 'size', 'better': 'higher', 'min': 0, 'max': 1, 'meaning': 'test'}}\n\
              scorer = {{'name': 'test.broken', 'version': '1', 'measures': [measure]}}\n\
              def result(value):\n    \
@@ -117,7 +128,17 @@ fn values(report: &ScorerReport) -> [Hundredths; 2] {
 async fn example_finds_the_scene_that_got_worse() {
     let bench = Bench::new();
     bench.ffmpeg(
-        &["-i", "old.mkv", "-vf", "boxblur=8:enable='lt(t,4)'"],
+        &[
+            "-i",
+            "old.mkv",
+            "-vf",
+            "boxblur=8:enable='lt(t,4)'",
+            "-metadata",
+            "title=Duration: 99:00:00.00",
+            // A file without a length.
+            "-live",
+            "1",
+        ],
         "new.mkv",
     );
 
@@ -187,6 +208,11 @@ async fn checks_find_what_is_wrong_with_a_scorer() {
     assert_eq!(bench.broken("return result(50)").await, [""; 0]);
     assert_eq!(bench.broken("return result(101)").await, scored);
     assert_eq!(bench.broken("raise ValueError('no')").await, scored);
+    let tool = "voom_worker.run_tool(['/bin/sh', '-c', 'exit 3'], print, print, print)";
+    assert_eq!(
+        bench.broken(&format!("{tool}; return result(50)")).await,
+        scored
+    );
     let silent = [
         "scorer::scores_every_listed_scorer",
         "scorer::reports_a_missing_file",
@@ -206,6 +232,184 @@ async fn checks_find_what_is_wrong_with_a_scorer() {
 }
 
 #[tokio::test]
+async fn example_uses_the_real_times_of_the_pictures() {
+    let bench = Bench::new();
+    // Each picture of the last 4 seconds is shown for two seconds.
+    let slow = "setpts='if(lt(N,125),N,125+50*(N-125))/25/TB'";
+    bench.ffmpeg(
+        &["-i", "old.mkv", "-vf", slow, "-fps_mode", "vfr"],
+        "new.mkv",
+    );
+
+    let report = bench.example("new.mkv", PLAIN).await;
+
+    let last = report.scores[0].weakest_scenes.iter();
+    let last = last.map(|scene| scene.start_ms + scene.length_ms).max();
+    let first = report.scores[0].weakest_scenes[0].length_ms;
+    assert!(first >= 4000 && last > Some(10_000), "{first} {last:?}");
+}
+
+#[tokio::test]
+async fn example_gives_the_negative_of_a_picture_no_points() {
+    let bench = Bench::new();
+    let board = "nullsrc=s=320x180:d=1,geq=lum='255*mod(X+Y,2)':cb=128:cr=128";
+    bench.ffmpeg(&["-f", "lavfi", "-i", board], "old.mkv");
+    bench.ffmpeg(&["-i", "old.mkv", "-vf", "negate"], "new.mkv");
+
+    let report = bench.example("new.mkv", PLAIN).await;
+
+    assert_eq!(values(&report), [Hundredths(0); 2]);
+}
+
+#[tokio::test]
+async fn checks_find_long_silence() {
+    let mut bench = Bench::new();
+    bench.1 = Duration::from_millis(500);
+
+    let failed = bench.broken("time.sleep(1); return result(1)").await;
+
+    let expected = "scorer::scores_every_listed_scorer".to_owned();
+    assert!(failed.contains(&expected), "{failed:?}");
+}
+
+#[tokio::test]
+async fn checks_find_work_that_is_done_twice() {
+    let bench = Bench::new();
+    let part = std::fs::read_to_string(example_folder().join("voom_worker.py")).unwrap();
+    let line = "known = worker.answers.get(key)";
+    assert!(part.contains(line));
+    let part = part.replace(
+        line,
+        &format!("{line}\n            known = known and known[1] and known"),
+    );
+    std::fs::write(bench.path("voom_worker.py"), part).unwrap();
+
+    let body = "time.sleep(0.5); return result(50)";
+
+    assert_eq!(
+        bench.broken_with(bench.0.path(), body).await,
+        ["scorer::works_once_for_one_key"]
+    );
+}
+
+/// Writes its process number and its variables to files, and then does not end.
+#[cfg(unix)]
+struct EndlessTool {
+    bench: Bench,
+    harness: Harness,
+}
+
+#[cfg(unix)]
+impl EndlessTool {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bench = Bench::new();
+        let tool_path = bench.path("ffmpeg");
+        let text = format!(
+            "#!/bin/sh\ncd '{}'\n{} > variables\necho $$ > part\n{} part number\nexec {} 300\n",
+            bench.0.path().display(),
+            tool("env").display(),
+            tool("mv").display(),
+            tool("sleep").display()
+        );
+        std::fs::write(&tool_path, text).unwrap();
+        std::fs::set_permissions(&tool_path, PermissionsExt::from_mode(0o755)).unwrap();
+        let script = example_folder().join("ssim_scorer.py");
+        let harness = Harness::new(tool("python3"))
+            .args([OsString::from("-B"), script.into()])
+            .clean_env()
+            .env("VOOM_FFMPEG_BIN", tool_path.to_str().unwrap());
+        Self { bench, harness }
+    }
+
+    fn request(&self) -> OperationRequest {
+        let video = self.bench.path("old.mkv");
+        let expected = json!({"size_bytes": 1, "content_hash": "blake3:0"});
+        OperationRequest {
+            operation: OperationKind::ScoreQuality,
+            lease_id: LeaseId(1),
+            payload: json!({
+                "converted_path": video,
+                "converted_expected": expected,
+                "original_path": video,
+                "original_expected": expected,
+                "scorers": ["example.ssim"],
+                "changes": PLAIN,
+            }),
+            heartbeat_deadline_ms: 60_000,
+            progress_idle_deadline_ms: 60_000,
+        }
+    }
+
+    async fn started(&self) -> String {
+        let begin = Instant::now();
+        loop {
+            if let Ok(number) = std::fs::read_to_string(self.bench.path("number")) {
+                return number.trim().to_owned();
+            }
+            assert!(begin.elapsed() < Duration::from_mins(1), "it did not start");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn assert_ends(number: &str) {
+    let begin = Instant::now();
+    loop {
+        let state = Command::new(tool("ps"))
+            .args(["-o", "stat=", "-p", number])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+        if state.is_empty() || state.starts_with('Z') {
+            return;
+        }
+        assert!(begin.elapsed() < Duration::from_mins(1), "it still runs");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn example_ends_its_tool_when_nobody_waits_for_the_answer() {
+    let endless = EndlessTool::new();
+    let launch = endless.harness.launch().await.unwrap();
+    let client = HttpClient::new(launch.bound);
+    let answer = client
+        .dispatch(&launch.credentials, "endless", endless.request())
+        .await
+        .unwrap();
+    let number = endless.started().await;
+
+    drop(answer);
+
+    assert_ends(&number).await;
+    let variables = std::fs::read_to_string(endless.bench.path("variables")).unwrap();
+    assert!(variables.contains("VOOM_WORKER_ID="), "{variables}");
+    assert!(!variables.contains("VOOM_WORKER_SECRET"), "{variables}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn example_ends_its_tool_when_stdin_closes() {
+    let endless = EndlessTool::new();
+    let launch = endless.harness.launch().await.unwrap();
+    let client = HttpClient::new(launch.bound);
+    let _answer = client
+        .dispatch(&launch.credentials, "endless", endless.request())
+        .await
+        .unwrap();
+    let number = endless.started().await;
+
+    let status = launch.shutdown(Duration::from_secs(30)).await.unwrap();
+
+    assert!(status.success());
+    assert_ends(&number).await;
+}
+
+#[tokio::test]
 async fn a_worker_without_scorers_fails() {
     let bench = Bench::new();
     let files = ScoredFiles {
@@ -214,7 +418,8 @@ async fn a_worker_without_scorers_fails() {
         changes: PLAIN,
     };
 
-    let report = run(&Harness::new(env!("CARGO_BIN_EXE_echo-worker")), &files)
+    let harness = Harness::new(env!("CARGO_BIN_EXE_echo-worker"));
+    let report = run(&harness, &files, LONGEST_SILENCE)
         .await
         .expect("the worker starts");
 

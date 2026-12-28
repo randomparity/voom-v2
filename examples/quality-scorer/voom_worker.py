@@ -8,9 +8,11 @@ import json
 import os
 import socketserver
 import struct
+import subprocess
 import sys
 import threading
-from collections import OrderedDict
+import time
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -18,6 +20,8 @@ PROTOCOL_VERSION = 19
 MOST_REQUEST_BYTES = 1024 * 1024
 MOST_MESSAGE_BYTES = 64 * 1024
 KEPT_ANSWERS = 100
+PROGRESS_SECONDS = 5
+LONGEST_SILENCE_SECONDS = 600
 
 
 class Refused(Exception):
@@ -25,7 +29,7 @@ class Refused(Exception):
 
 
 class Failed(Exception):
-    """The files could not be scored at all. VOOM tries some classes again, see the guide."""
+    """The files could not be scored at all. The guide lists the classes."""
 
     def __init__(self, message, failure_class="external_system_unavailable"):
         super().__init__(message)
@@ -51,8 +55,80 @@ def run(scorers, score):
     print("BOUND " + json.dumps({"addr": address, "scorers": scorers}), flush=True)
     while sys.stdin.buffer.read(1024):
         pass
-    # The agent then stops the tools that this program started.
+    # The agent stops the tools too, but not if it was killed itself. The lock stays closed, so that
+    # no new tool starts.
+    _tools_lock.acquire()
+    for tool in _tools:
+        tool.kill()
     os._exit(0)
+
+
+_tools = set()
+_tools_lock = threading.Lock()
+
+
+def run_tool(command, progress, on_output, on_log):
+    """Runs a tool, and gives each line of its stdout and stderr to a function, as bytes.
+
+    It calls `progress()` every few seconds, also while the tool writes nothing, and ends the tool
+    if the agent no longer waits. A tool that writes nothing for a long time hangs and is ended too.
+    """
+    # The tool does not need to know the secret.
+    env = {name: value for name, value in os.environ.items() if name != "VOOM_WORKER_SECRET"}
+    pipe = subprocess.PIPE
+    with _tools_lock:
+        tool = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=pipe, stderr=pipe, env=env
+        )
+        _tools.add(tool)
+    heard = time.monotonic()
+    problems = []
+    tail = deque(maxlen=20)
+
+    def read(stream, use):
+        nonlocal heard
+        try:
+            # A longer line comes in parts, so that it does not fill the memory.
+            for line in iter(lambda: stream.readline(4096), b""):
+                heard = time.monotonic()
+                use(line)
+        except Exception as error:
+            problems.append(error)
+            tool.kill()
+
+    def log(line):
+        tail.append(line)
+        on_log(line)
+
+    readers = [
+        threading.Thread(target=read, args=(tool.stdout, on_output)),
+        threading.Thread(target=read, args=(tool.stderr, log)),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        while True:
+            try:
+                tool.wait(PROGRESS_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                progress()
+            if time.monotonic() - heard > LONGEST_SILENCE_SECONDS:
+                raise Failed(f"the tool wrote nothing for {LONGEST_SILENCE_SECONDS} seconds")
+    finally:
+        tool.kill()
+        tool.wait()
+        for reader in readers:
+            reader.join()
+        tool.stdout.close()
+        tool.stderr.close()
+        with _tools_lock:
+            _tools.discard(tool)
+    if problems:
+        raise problems[0]
+    if tool.returncode != 0:
+        text = b"".join(tail).decode(errors="replace")[-2000:]
+        raise Failed(f"the tool ended with {tool.returncode}: {text}")
 
 
 class _Worker:
@@ -99,7 +175,7 @@ class _Handler(BaseHTTPRequestHandler):
                 request = json.loads(body)
                 if not isinstance(request, dict):
                     raise ValueError("the body is not an object")
-            except ValueError as error:
+            except (ValueError, RecursionError) as error:
                 self.refuse("INVALID_PAYLOAD", detail=str(error))
             else:
                 route(request, body)
@@ -124,7 +200,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def number(self, header):
         text = self.headers.get(header, "")
-        return int(text) if text.isascii() and text.isdigit() else -1
+        return int(text) if text.isascii() and text.isdigit() and len(text) <= 20 else -1
 
     def is_allowed(self):
         """Checks the headers of a request for work, and refuses it if they are wrong."""
@@ -286,7 +362,7 @@ def check_request(request, names):
     if not isinstance(wanted, list) or not wanted:
         raise Refused("no scorer is wanted")
     for name in wanted:
-        if name not in names:
+        if not isinstance(name, str) or name not in names:
             raise Refused(f"there is no scorer {name}")
 
 

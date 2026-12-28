@@ -9,10 +9,11 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use voom_conformance::Harness;
-use voom_conformance::scorer_suite::{ScoredFiles, run};
+use voom_conformance::scorer_suite::{LONGEST_SILENCE, ScoredFiles, run};
 use voom_worker_protocol::{PARALLEL_JOBS_ENV, PictureChanges, PictureSize};
 
 /// Checks a program that scores quality for VOOM. Exits with 0 if it passed all checks, 2 if it
@@ -37,6 +38,9 @@ struct Args {
     /// Same as `ffprobe_bin` in the configuration of the node agent.
     #[arg(long, value_name = "PATH")]
     ffprobe_bin: Option<PathBuf>,
+    /// Same as `progress_idle_timeout_seconds` in the configuration of the node agent.
+    #[arg(long, value_name = "SECONDS", default_value_t = LONGEST_SILENCE.as_secs())]
+    longest_silence: u64,
     /// The program, as an absolute path, and its arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<OsString>,
@@ -82,7 +86,7 @@ async fn main() -> ExitCode {
             new_size: args.new_size,
         },
     };
-    let report = match run(&harness, &files).await {
+    let report = match run(&harness, &files, Duration::from_secs(args.longest_silence)).await {
         Ok(report) => report,
         Err(problem) => {
             eprintln!("the checks could not run: {problem}");

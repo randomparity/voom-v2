@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use secrecy::SecretString;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::time::timeout;
 use voom_worker_protocol::{LocalWorkerBound, ScorerDescription, WorkerCredentials};
@@ -130,15 +130,16 @@ impl Harness {
             .stdout
             .take()
             .ok_or_else(|| std::io::Error::other("missing stdout handle"))?;
-        let mut reader = BufReader::new(stdout).lines();
-        let line = match timeout(STARTUP_TIMEOUT, reader.next_line()).await {
-            Ok(Ok(Some(s))) => s,
-            Ok(Ok(None)) => return Err(std::io::Error::other("worker exited before BOUND line")),
-            Ok(Err(e)) => return Err(e),
+        let limit = LocalWorkerBound::LONGEST_AGENT_LINE + 1;
+        let mut reader = BufReader::new(stdout).take(limit as u64);
+        let mut line = Vec::new();
+        match timeout(STARTUP_TIMEOUT, reader.read_until(b'\n', &mut line)).await {
+            Ok(Ok(0)) => return Err(std::io::Error::other("worker exited before BOUND line")),
+            Ok(read) => read?,
             Err(_) => return Err(std::io::Error::other("timed out waiting for BOUND line")),
         };
-        let started = LocalWorkerBound::parse(&line)
-            .map_err(|e| std::io::Error::other(format!("unusable start line `{line}`: {e}")))?;
+        let started = start_line(&line)
+            .map_err(|problem| std::io::Error::other(format!("unusable start line: {problem}")))?;
 
         let credentials = WorkerCredentials {
             worker_id: voom_core::WorkerId(worker_id),
@@ -180,6 +181,24 @@ impl Harness {
         combined.fail_if_empty_for(&entry.name);
         combined
     }
+}
+
+/// Reads the start line by the rules of the node agent.
+fn start_line(line: &[u8]) -> Result<LocalWorkerBound, String> {
+    if line.len() > LocalWorkerBound::LONGEST_AGENT_LINE {
+        return Err(format!(
+            "it has more than {} bytes",
+            LocalWorkerBound::LONGEST_AGENT_LINE
+        ));
+    }
+    let line = line.strip_suffix(b"\n").ok_or("it has no line end")?;
+    let line = std::str::from_utf8(line).map_err(|error| error.to_string())?;
+    let started = LocalWorkerBound::parse(line)?;
+    started.check_agent_address()?;
+    if started.accelerator.is_some() {
+        return Err("it names an accelerator that no configuration declares".to_owned());
+    }
+    Ok(started)
 }
 
 pub struct WorkerLaunch {
