@@ -1,0 +1,25 @@
+policy "score video" {
+  phase video {
+    transcode video to hevc {
+      goal: balanced
+      pixel_format: yuv420p10le
+    }
+  }
+
+  phase verify {
+    depends_on: [video]
+    verify artifact
+  }
+
+  phase quality {
+    depends_on: [verify]
+    score video {
+      require vmaf.average >= 93
+      require vmaf.worst_scenes >= 88.5 // the weakest moments
+      require banding.added <= 2
+      record xpsnr
+      record acme.faces
+      on_low: review
+    }
+  }
+}

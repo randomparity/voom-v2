@@ -133,7 +133,8 @@ fn operations_use_stream_facts(operations: &[CompiledOperation]) -> bool {
             })
             | CompiledOperation::EnsureAudioCompatibility(_)
             | CompiledOperation::PlaceAudioCompatibility(_)
-            | CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {}) => {}
+            | CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {})
+            | CompiledOperation::ScoreVideo(_) => {}
         }
     }
     false
@@ -260,7 +261,8 @@ fn visit_operations(
             })
             | CompiledOperation::EnsureAudioCompatibility(_)
             | CompiledOperation::PlaceAudioCompatibility(_)
-            | CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {}) => {}
+            | CompiledOperation::VerifyArtifact(CompiledVerifyArtifactOperation {})
+            | CompiledOperation::ScoreVideo(_) => {}
         }
     }
 }

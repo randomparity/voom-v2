@@ -378,8 +378,7 @@ pub(crate) async fn policy_envelope(
                 facts.video(),
                 required_destination(operation, destination)?,
                 profile,
-                None,
-                false,
+                operation_payload["keep_every_frame"] == true,
             ))
         }
         OperationKind::Remux => {
@@ -710,7 +709,6 @@ pub(crate) async fn expansion_envelope(
                 facts.video(),
                 required_destination(operation, destination)?,
                 profile,
-                None,
                 false,
             ))
         }

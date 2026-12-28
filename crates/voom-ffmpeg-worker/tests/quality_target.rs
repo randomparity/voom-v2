@@ -203,6 +203,7 @@ impl Bench {
             },
             hardware_assignment: None,
             copy_video: false,
+            keep_every_frame: false,
             tag: None,
         };
         let result = handle_transcode_video(&request, &self.config).await?;

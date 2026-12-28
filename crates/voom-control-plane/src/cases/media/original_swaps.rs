@@ -253,6 +253,9 @@ impl ControlPlane {
                 )));
             }
         }
+        let reason = "the original was put back before the file was scored";
+        self.end_waiting_checks_in_tx(&mut tx, swap.file_asset_id, reason)
+            .await?;
         self.require_swap_unused_in_tx(&mut tx, &swap).await?;
         let id = swap.id;
         self.start_moving_in_tx(&mut tx, swap, OriginalSwapState::Undoing)
@@ -590,7 +593,8 @@ impl ControlPlane {
         if let Some(reason) = taken_by_other_in_tx(tx, original, &versions).await? {
             return Ok(Some(reason));
         }
-        self.retire_conversions_in_tx(tx, swap, now).await?;
+        self.retire_conversions_in_tx(tx, swap.original_version_id, swap.file_asset_id, now)
+            .await?;
         let known = self.live_in_tx(tx, swap.original_version_id).await?;
         if known.is_empty() {
             self.add_location_in_tx(tx, swap.original_version_id, original, now)
@@ -602,23 +606,24 @@ impl ControlPlane {
     /// The newest version that is not retired is the one that later runs work on. Every step of the
     /// conversion made one, and a later run may have converted the converted file again. A file that
     /// stays in the output folder is no longer known, so the next scan can take it in as a new one.
-    async fn retire_conversions_in_tx(
+    pub(super) async fn retire_conversions_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
-        swap: &OriginalSwap,
+        original: FileVersionId,
+        asset: FileAssetId,
         now: OffsetDateTime,
     ) -> Result<(), VoomError> {
         let history = self.file_history();
-        let made = history
-            .versions_in_tx(tx, &[swap.original_version_id], true)
-            .await?;
+        let made = history.versions_in_tx(tx, &[original], true).await?;
         for record in made {
             let version = self.file_version_in_tx(tx, record.id).await?;
             // Extracted audio is made from the file too, but is a file of its own.
-            if version.file_asset_id != swap.file_asset_id || version.id == swap.original_version_id
-            {
+            if version.file_asset_id != asset || version.id == original {
                 continue;
             }
+            self.issues()
+                .resolve_low_quality_in_tx(tx, version.id, now)
+                .await?;
             for location in self.live_in_tx(tx, version.id).await? {
                 self.identity()
                     .retire_file_location_in_tx(tx, location.id, now, location.epoch)
@@ -691,8 +696,11 @@ impl ControlPlane {
                 converted.path
             )));
         }
+        self.require_good_quality_in_tx(tx, converted).await?;
         let asset = original.version.file_asset_id;
         let versions = [original.version.id, converted.version.id];
+        let reason = "the original was replaced before the file was scored; score it again";
+        Box::pin(self.end_waiting_checks_in_tx(tx, asset, reason)).await?;
         self.require_unused_in_tx(tx, asset, &versions, [root_id, converted_root])
             .await?;
         let title = title_for(original_locator, converted_locator)?;
@@ -804,7 +812,7 @@ impl ControlPlane {
         Ok(latest)
     }
 
-    async fn current_file_in_tx(
+    pub(super) async fn current_file_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         id: FileVersionId,

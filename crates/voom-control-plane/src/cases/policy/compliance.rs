@@ -25,6 +25,7 @@ use voom_worker_protocol::{HttpClient, WorkerCredentials};
 use crate::ControlPlane;
 use crate::cases::media::original_moves::MovedOriginal;
 use crate::cases::media::original_swaps::originals_are_not_replaced;
+use crate::cases::media::score_quality::QualityCheck;
 use crate::cases::{append_event, commit_tx};
 use crate::local_worker::NVIDIA_STARTUP_TIMEOUT;
 use crate::workflow::WorkerRuntimeRegistry;
@@ -357,6 +358,10 @@ pub struct ComplianceExecuteData {
     /// What became of the originals with `--replace-originals`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replacements: Vec<MovedOriginal>,
+    /// The files that miss a limit of `score video`, or that a scorer with a limit could not
+    /// score. The worst first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub low_quality: Vec<QualityCheck>,
     /// Files that this run did nothing for, but that an earlier job left half finished.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unfinished: Vec<UnfinishedFile>,
@@ -390,6 +395,7 @@ impl ComplianceExecuteData {
             audio_synthesis_companions,
             latest_phase_index,
             replacements: outcome.replacements.clone(),
+            low_quality: Vec::new(),
             unfinished,
         }
     }
@@ -441,8 +447,8 @@ impl WorkflowSummaryView {
 }
 
 /// Per-file progress counts for a run. `total` is every input file. A file that has
-/// finished the policy is `completed` or `skipped` by its latest phase outcome;
-/// `skipped` is its own bucket because a compliant file is finished, not outstanding.
+/// finished the policy is `completed` when a phase did something for it, otherwise `skipped`, which
+/// is its own bucket because a compliant file is finished, not outstanding.
 /// A file whose latest phase was blocked, or whose result is lost, is `failed`. Every other file is
 /// `remaining`, which is `0` for a successful run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -459,8 +465,18 @@ fn progress_counts<'a>(
     files: &'a [FileProgress],
     outcomes: impl IntoIterator<Item = (&'a str, u32, FilePhaseOutcome)>,
 ) -> ProgressCountsView {
+    let is_done = |outcome| {
+        matches!(
+            outcome,
+            FilePhaseOutcome::Committed | FilePhaseOutcome::Verified
+        )
+    };
     let mut latest: BTreeMap<&str, (u32, FilePhaseOutcome)> = BTreeMap::new();
+    let mut done = BTreeSet::new();
     for (branch_id, phase_ordinal, outcome) in outcomes {
+        if is_done(outcome) {
+            done.insert(branch_id);
+        }
         let entry = latest.entry(branch_id).or_insert((phase_ordinal, outcome));
         if phase_ordinal >= entry.0 {
             *entry = (phase_ordinal, outcome);
@@ -480,10 +496,8 @@ fn progress_counts<'a>(
             Some(FilePhaseOutcome::Blocked) => counts.failed += 1,
             // A resume put it back to the first phase, because its result is lost (ADR 0009).
             Some(_) if finished && file.next_phase_ordinal == 0 => counts.failed += 1,
-            Some(FilePhaseOutcome::Committed | FilePhaseOutcome::Verified) if finished => {
-                counts.completed += 1;
-            }
-            Some(FilePhaseOutcome::Skipped) if finished => counts.skipped += 1,
+            Some(_) if finished && done.contains(file.branch_id.as_str()) => counts.completed += 1,
+            Some(_) if finished => counts.skipped += 1,
             _ => counts.remaining += 1,
         }
     }
@@ -745,6 +759,9 @@ impl ControlPlane {
         let nvenc = self
             .proven_nvenc_for_planning(&policy, &input.active_versions())
             .await?;
+        let scoring = self
+            .video_scoring_for_planning(&policy, &input.active_versions())
+            .await?;
         let plan = super::plans::plan_compiled_policy_with_input(
             policy,
             input.draft,
@@ -754,6 +771,7 @@ impl ControlPlane {
                 policy_input_set_id: Some(input_set_id),
                 kept_originals,
                 nvenc,
+                scoring,
                 ..voom_plan::PlanningContext::default()
             },
         )?;
@@ -1139,7 +1157,7 @@ impl ControlPlane {
         outcome: &CoordinatorOutcome,
     ) -> Result<ComplianceExecuteData, VoomError> {
         let job = outcome.job_id;
-        Ok(ComplianceExecuteData::from_outcome(
+        let data = ComplianceExecuteData::from_outcome(
             issues,
             outcome,
             self.run_progress(job, &outcome.file_phases).await?,
@@ -1149,7 +1167,11 @@ impl ControlPlane {
             self.workflow_summaries()
                 .unfinished_files_for_job(job)
                 .await?,
-        ))
+        );
+        Ok(ComplianceExecuteData {
+            low_quality: self.low_quality_of_job(job).await?,
+            ..data
+        })
     }
 
     #[cfg(test)]
@@ -1512,6 +1534,8 @@ fn policy_worker_requirement(kind: PlanOperationKind) -> Option<(&'static str, &
         | PlanOperationKind::SetTag
         | PlanOperationKind::DeleteTag
         | PlanOperationKind::VerifyArtifact
+        // The run asks the agent for the scores without a runtime of its own.
+        | PlanOperationKind::ScoreVideo
         | PlanOperationKind::Conditional
         | PlanOperationKind::Rules => None,
     }

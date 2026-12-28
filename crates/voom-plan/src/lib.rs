@@ -40,7 +40,7 @@ pub use model::{
     ArtifactExpectations, CapabilityHints, DependencyKind, Edge, Estimate, ExecutionPlan,
     InputIdentity, KeptOriginalVideo, NodeStatus, PlanNode, PlanOperationKind, PlanProvenance,
     PlanSummary, PlanningContext, PlanningRequest, PolicyIdentity, ProvenNvenc, ResourceEstimates,
-    SafetyHints, SchedulingHints, TargetRef,
+    SafetyHints, SchedulingHints, TargetRef, VideoScoring,
 };
 pub use planner::transcode_video::kept_video_settings;
 pub use planner::{

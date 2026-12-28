@@ -4,116 +4,14 @@
 //! know what they measure.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
+pub use voom_core::quality_score::{Better, Hundredths, MeasureDescription, ScorerDescription};
 
 use crate::operations::verify_artifact::VerifyArtifactExpectedFacts;
 
-/// The names without a prefix. All other scorers need one, such as `acme.faces`.
-const BUILT_IN: [&str; 3] = ["vmaf", "banding", "xpsnr"];
-const MOST_LISTED_BYTES: usize = 8 * 1024;
-const LONGEST_NAME: usize = 64;
 const MOST_SCENES: usize = 20;
 const LONGEST_REASON: usize = 4 * 1024;
-
-/// A scorer of a worker, as the worker describes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScorerDescription {
-    pub name: String,
-    /// Changes when the same files can get other values.
-    pub version: String,
-    pub measures: Vec<MeasureDescription>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeasureDescription {
-    pub name: String,
-    pub better: Better,
-    /// The lowest and highest possible value, in whole units.
-    pub min: i32,
-    pub max: i32,
-    pub meaning: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Better {
-    Lower,
-    Higher,
-}
-
-impl ScorerDescription {
-    /// Checks what a worker lists when it starts.
-    ///
-    /// # Errors
-    /// Returns a description of the first problem.
-    pub fn check_list(scorers: &[Self]) -> Result<(), String> {
-        let bytes = serde_json::to_vec(scorers).map_err(|error| error.to_string())?;
-        if bytes.len() > MOST_LISTED_BYTES {
-            return Err(format!(
-                "it has {} bytes, but {MOST_LISTED_BYTES} are allowed",
-                bytes.len()
-            ));
-        }
-        let mut names = BTreeSet::new();
-        for scorer in scorers {
-            scorer.check()?;
-            if !names.insert(&scorer.name) {
-                return Err(format!("scorer `{}` is listed twice", scorer.name));
-            }
-        }
-        Ok(())
-    }
-
-    fn check(&self) -> Result<(), String> {
-        let name = &self.name;
-        if name.len() > LONGEST_NAME || !name.split('.').all(is_word) {
-            return Err(format!("`{name}` is not a name for a scorer"));
-        }
-        if !name.contains('.') && !BUILT_IN.contains(&name.as_str()) {
-            return Err(format!(
-                "scorer `{name}` needs a prefix, such as `acme.{name}`"
-            ));
-        }
-        if !is_line(&self.version) {
-            return Err(format!("scorer `{name}` has no usable version"));
-        }
-        if self.measures.is_empty() {
-            return Err(format!("scorer `{name}` has no measures"));
-        }
-        let mut measures = BTreeSet::new();
-        for measure in &self.measures {
-            let measured = format!("{name}.{}", measure.name);
-            if measure.name.len() > LONGEST_NAME || !is_word(&measure.name) {
-                return Err(format!("`{measured}` is not a name for a measure"));
-            }
-            if !measures.insert(&measure.name) {
-                return Err(format!("measure `{measured}` is listed twice"));
-            }
-            if measure.min >= measure.max {
-                return Err(format!("measure `{measured}` has no range"));
-            }
-            if !is_line(&measure.meaning) {
-                return Err(format!("measure `{measured}` does not say what it means"));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn is_word(text: &str) -> bool {
-    text.starts_with(|first: char| first.is_ascii_lowercase())
-        && text
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-fn is_line(text: &str) -> bool {
-    !text.trim().is_empty() && !text.contains(char::is_control)
-}
 
 /// What the conversion did to the picture on purpose. A scorer does the same to the original before
 /// it compares.
@@ -185,19 +83,6 @@ pub struct WeakScene {
     pub value: Hundredths,
 }
 
-/// A value in hundredths, so that what is recorded is what was compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Hundredths(pub i64);
-
-impl fmt::Display for Hundredths {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sign = if self.0 < 0 { "-" } else { "" };
-        let value = self.0.unsigned_abs();
-        write!(f, "{sign}{}.{:02}", value / 100, value % 100)
-    }
-}
-
 /// Compares a result with what was wanted and with what the worker listed when it started.
 ///
 /// # Errors
@@ -224,7 +109,7 @@ pub fn check_scores(
             .iter()
             .find(|scorer| scorer.name == scores.scorer)
             .ok_or_else(|| format!("the worker did not list scorer `{}`", scores.scorer))?;
-        scorer.check_result(scores)?;
+        check_result(scorer, scores)?;
     }
     for failure in &result.not_scored {
         if failure.reason.trim().is_empty() || failure.reason.len() > LONGEST_REASON {
@@ -237,65 +122,49 @@ pub fn check_scores(
     Ok(())
 }
 
-impl ScorerDescription {
-    fn check_result(&self, scores: &ScorerResult) -> Result<(), String> {
-        let name = &self.name;
-        if scores.version != self.version {
+fn check_result(listed: &ScorerDescription, scores: &ScorerResult) -> Result<(), String> {
+    let name = &listed.name;
+    if scores.version != listed.version {
+        return Err(format!(
+            "scorer `{name}` started with version `{}`, but its result has version `{}`",
+            listed.version, scores.version
+        ));
+    }
+    for measure in &listed.measures {
+        let value = scores
+            .values
+            .get(&measure.name)
+            .ok_or_else(|| format!("`{name}.{}` is missing", measure.name))?;
+        measure.check_value(name, *value)?;
+        let scenes = scores
+            .weakest_scenes
+            .iter()
+            .filter(|scene| scene.measure == measure.name);
+        if scenes.count() > MOST_SCENES {
             return Err(format!(
-                "scorer `{name}` started with version `{}`, but its result has version `{}`",
-                self.version, scores.version
+                "`{name}.{}` has more than {MOST_SCENES} scenes",
+                measure.name
             ));
         }
-        for measure in &self.measures {
-            let value = scores
-                .values
-                .get(&measure.name)
-                .ok_or_else(|| format!("`{name}.{}` is missing", measure.name))?;
-            measure.check_value(name, *value)?;
-            let scenes = scores
-                .weakest_scenes
-                .iter()
-                .filter(|scene| scene.measure == measure.name);
-            if scenes.count() > MOST_SCENES {
-                return Err(format!(
-                    "`{name}.{}` has more than {MOST_SCENES} scenes",
-                    measure.name
-                ));
-            }
-        }
-        let listed = |wanted: &str| self.measures.iter().find(|m| m.name == wanted);
-        if let Some(unknown) = scores.values.keys().find(|key| listed(key).is_none()) {
+    }
+    let measure = |wanted: &str| listed.measures.iter().find(|m| m.name == wanted);
+    if let Some(unknown) = scores.values.keys().find(|key| measure(key).is_none()) {
+        return Err(format!(
+            "`{name}.{unknown}` is not a measure of this scorer"
+        ));
+    }
+    for scene in &scores.weakest_scenes {
+        let measure = measure(&scene.measure)
+            .ok_or_else(|| format!("a scene has the unknown measure `{name}.{}`", scene.measure))?;
+        measure.check_value(name, scene.value)?;
+        if scene.length_ms == 0 || scene.start_ms.checked_add(scene.length_ms).is_none() {
             return Err(format!(
-                "`{name}.{unknown}` is not a measure of this scorer"
+                "`{name}.{}` has a scene without length",
+                measure.name
             ));
         }
-        for scene in &scores.weakest_scenes {
-            let measure = listed(&scene.measure).ok_or_else(|| {
-                format!("a scene has the unknown measure `{name}.{}`", scene.measure)
-            })?;
-            measure.check_value(name, scene.value)?;
-            if scene.length_ms == 0 || scene.start_ms.checked_add(scene.length_ms).is_none() {
-                return Err(format!(
-                    "`{name}.{}` has a scene without length",
-                    measure.name
-                ));
-            }
-        }
-        Ok(())
     }
-}
-
-impl MeasureDescription {
-    fn check_value(&self, scorer: &str, value: Hundredths) -> Result<(), String> {
-        let range = i64::from(self.min) * 100..=i64::from(self.max) * 100;
-        if range.contains(&value.0) {
-            return Ok(());
-        }
-        Err(format!(
-            "`{scorer}.{}` is {value}, which is not between {} and {}",
-            self.name, self.min, self.max
-        ))
-    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -479,3 +479,50 @@ async fn terminal_failure_provenance_rejects_contradictory_links() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_low_quality_issue_is_opened_once_for_a_file_and_can_open_again() {
+    let (pool, _tmp) = pool().await;
+    let repo = SqliteIssueRepo::new(pool.clone().into());
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let mut draft = LowQualityIssueDraft {
+        file_version_id: FileVersionId(4),
+        file_asset_id: FileAssetId(2),
+        priority_reason: "a limit is missed".to_owned(),
+        title: "first".to_owned(),
+        body: "b".to_owned(),
+    };
+    let mut tx = crate::tx::begin_read_then_write(&pool.clone().into(), "test")
+        .await
+        .unwrap();
+    let id = repo
+        .open_low_quality_in_tx(&mut tx, &draft, now)
+        .await
+        .unwrap();
+    for version in [3, 4] {
+        repo.resolve_low_quality_in_tx(&mut tx, FileVersionId(version), now)
+            .await
+            .unwrap();
+    }
+    let status = "SELECT status || ' ' || title || ' ' || epoch FROM issues";
+    let found: Vec<String> = sqlx::query_scalar(status)
+        .fetch_all(tx.raw_conn())
+        .await
+        .unwrap();
+    assert_eq!(found, ["resolved first 1"]);
+
+    draft.title = "second".to_owned();
+    let again = repo.open_low_quality_in_tx(&mut tx, &draft, now).await;
+
+    assert_eq!(again.unwrap(), id);
+    let found: Vec<String> = sqlx::query_scalar(status)
+        .fetch_all(tx.raw_conn())
+        .await
+        .unwrap();
+    assert_eq!(found, ["open second 2"]);
+    let links: Vec<(String, i64)> = sqlx::query_as("SELECT link_type, target_id FROM issue_links")
+        .fetch_all(tx.raw_conn())
+        .await
+        .unwrap();
+    assert_eq!(links, [("file_asset".to_owned(), 2)]);
+}

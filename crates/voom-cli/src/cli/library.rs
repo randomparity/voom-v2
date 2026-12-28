@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use voom_control_plane::file::QualityLimit;
+use voom_core::quality_score::{QualityLimit, QualityVerdict};
 
 use super::vocab::{
     BackupStatusArg, HiddenFilePolicyArg, LibraryMediaKindArg, LibraryScanModeArg,
@@ -285,15 +285,28 @@ pub enum QualityCommand {
         /// "banding.added <= 2". Can be given more than once.
         #[arg(long, value_name = "LIMIT")]
         require: Vec<QualityLimit>,
+        /// Only files with this result of the limits of their policy, the worst first: `low`,
+        /// `not_scored` or `passed`.
+        #[arg(long)]
+        verdict: Option<QualityVerdict>,
     },
     /// Show the newest scores of one file and its weakest scenes.
-    Show {
-        /// The original or the converted file, by the path its owner node uses.
-        path: String,
-        /// The storage root to look in, when several nodes have a file at the path.
-        #[arg(long)]
-        root: Option<u64>,
-    },
+    Show(QualityFileArgs),
+    /// Keep a converted file that missed a limit: it can replace its original now. Counts until the
+    /// file is scored again.
+    Accept(QualityFileArgs),
+    /// Keep the original of a converted file instead. Later runs leave the original alone, unless
+    /// they get `--retest`. The converted file is no longer known, and stays where it is.
+    Reject(QualityFileArgs),
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct QualityFileArgs {
+    /// The original or the converted file, by the path its owner node uses.
+    pub path: String,
+    /// The storage root to look in, when several nodes have a file at the path.
+    #[arg(long)]
+    pub root: Option<u64>,
 }
 
 #[derive(clap::Args, Debug, Clone)]

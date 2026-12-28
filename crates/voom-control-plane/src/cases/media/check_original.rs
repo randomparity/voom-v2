@@ -269,7 +269,7 @@ impl ControlPlane {
         Ok((original, self.located_in_tx(tx, finished).await?))
     }
 
-    async fn held_original_in_tx(
+    pub(super) async fn held_original_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         asset: FileAssetId,

@@ -71,6 +71,9 @@ pub struct TranscodeVideoRequest {
     pub hardware_assignment: Option<VideoHardwareAssignment>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_video: bool,
+    /// Keeps each frame of a video with a changing frame rate, so that it can be scored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_every_frame: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<ConversionTag>,
 }

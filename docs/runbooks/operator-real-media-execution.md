@@ -769,6 +769,48 @@ transcode video to hevc {
 
 See [ADR 0176](../adr/0176-find-the-setting-for-a-wanted-quality.md).
 
+#### Minimum quality
+
+A goal is what the encoder aims for, measured on short samples. `score video` compares the whole
+finished file with its original and says when it is worse than you accept:
+
+```text
+phase quality {
+  depends_on: [verify]
+  score video {
+    require vmaf.average >= 93
+    require vmaf.worst_scenes >= 88
+    require banding.added <= 2
+    record xpsnr
+    on_low: review
+  }
+}
+```
+
+- `require` sets a limit for a measure. `record` stores the scores of a scorer without a limit. Each
+  stands on a line of its own. The scorers and their measures are described in
+  [Score the picture of a converted file](#score-the-picture-of-a-converted-file).
+- `on_low: review` is the default: a file that did not pass does not replace its original until you
+  [accept it](#decide-about-a-file-with-low-quality). `on_low: report` only names the file.
+- The step needs a phase of its own, and no later phase can change the file.
+- It scores files that were converted from an original which is still there, also by an earlier run.
+  A file that has a result is not scored again. If a scorer failed, repeat it with
+  `voom quality score`. If you change a limit, scored files keep the old one; use
+  `voom quality list --require` to see what the new one means for them.
+- Bad scores never make a run fail.
+- If no worker of the node has a scorer of the policy, the file is blocked before its first change. If
+  the worker is only offline, the run waits for it. `voom job cancel` ends the wait.
+- If a scorer is removed during a run, no further file is encoded. A file that the run has encoded
+  already is finished and counts as `not_scored`. A file from an earlier run is blocked until the
+  scorer is there.
+- A later policy without limits does not end a review. The limits, scores and decision of a converted
+  file also count for a file that is made from it, until that one is scored.
+  The run also scores for the earlier limits, unless a scorer for them is not there: then it does not
+  wait for that one, and the earlier result stays.
+- Video with a changing frame rate keeps every frame, because frames are compared by position.
+
+Scoring reads the whole film once more. An episode takes about five minutes with all three scorers.
+
 #### Encoder options
 
 These are options of one encoder, under the encoder's own names. Both names and values are quoted:
@@ -1107,7 +1149,7 @@ read-only while the run is in flight — reads never block the running writer.
   ```
 
   `total` is every input file. A file that finished the whole policy counts as
-  `completed` or, when its last phase had nothing to do, `skipped`. A file whose
+  `completed` or, when no phase had anything to do, `skipped`. A file whose
   latest phase was blocked, or that a resume left out as described above, counts as
   `failed`. `remaining` is every other file: not started, stopped partway, or not yet delivered. It is
   `0` for a successful run.
@@ -1252,6 +1294,9 @@ The check does not judge picture quality and cannot find all damage. For example
 
 ### Score the picture of a converted file
 
+A policy can have every converted file scored, see [Minimum quality](#minimum-quality). To score a
+file at any time:
+
 `voom quality score "<path>"` compares the picture of a converted file with its original and stores
 the scores ([ADR 0189](../adr/0189-scorers-are-workers.md)). It changes no file. The path can be either
 file, and the original can be a held one. `--job <JOB_ID>` scores every converted file of a job. An
@@ -1279,14 +1324,52 @@ voom quality list --require "vmaf.worst_scenes >= 88" --require "banding.added <
 ```
 
 The exit code of `score` is 2 if a scorer failed; the reason is in the output, together with the scores
-of the others. `banding` cannot judge very small pictures, such as 176x144. HDR video is not scored. If the original is replaced while its check waits, the check
-fails; request it again.
+of the others. `banding` cannot judge very small pictures, such as 176x144. HDR video is not scored. A check that no worker has
+started ends when the original is replaced or put back, or when the file is accepted or rejected.
+Request it again if you still want it.
+
+If the policy that made the file has limits, they apply here too. The result then has a `verdict`, and
+`missed` names the limits that were not met. Other files get numbers only.
 
 A held original is not deleted while a check of it waits or runs, for seven days at most.
 
 A worker of the node that owns the files needs `score_quality` in its `operations`. Add it to the
 FFmpeg worker and start the agent again. When it starts, the worker tests what its FFmpeg can do and
 leaves out scorers that do not work. `banding` needs a libvmaf with CAMBI.
+
+### Decide about a file with low quality
+
+`voom compliance execute` lists the converted files that did not pass under `low_quality`, the worst
+first. These commands show them later, also while a run goes on:
+
+```bash
+voom quality list --verdict low
+voom quality list --verdict not_scored
+```
+
+Each file has a `verdict`:
+
+| Verdict | Meaning |
+|---|---|
+| `passed` | all limits were met |
+| `low` | a limit was missed |
+| `not_scored` | a scorer with a limit gave no result. `missed` has the reason |
+
+There is also an open issue of the kind `low_quality` for each file that did not pass. Look at the
+weakest scenes with `voom quality show "<path>"`, compare them in a player, then decide:
+
+- `voom quality accept "<path>"` keeps the converted file. It can replace its original now.
+- `voom quality reject "<path>"` keeps the original. Later runs leave it alone unless they get
+  `--retest`. The converted file stays on the disk, and the answer has its `path`: delete it if you
+  do not want it, since a scan that covers its folder takes it in as a new file.
+
+Both close the issue. They also work while a check waits for a worker, but not while one runs. A
+decision counts until the file is scored again. `voom quality score` scores a
+file again, for example after a scorer failed.
+
+If the converted file has replaced its original already, `reject` is refused; `voom original undo` puts
+the original back. With `on_low: review`, a held original is not deleted until you have decided,
+also while a new check waits.
 
 ### Replace an original with its converted file
 
@@ -1311,8 +1394,9 @@ library root, and gives the converted file the original's name, date and permiss
 converted file in the output folder is removed. No step overwrites a file.
 
 A file stays as it is, with a reason, when the check finds a problem, the converted file has fewer
-audio or subtitle tracks and no remux step chose them, a later phase of its job failed, the new name
-is taken, the original was changed or has several hard links, or the file is locked, scanned or
+audio or subtitle tracks and no remux step chose them, a later phase of its job failed, its policy has
+a [minimum quality](#minimum-quality) that it missed or that was not checked, the new name is taken,
+the original was changed or has several hard links, or the file is locked, scanned or
 still worked on. The exit code is 2 when a file was not replaced; the other files of the job are.
 
 `voom original undo "<path>"` or `voom original undo --job <job_id>` puts the original back and moves the

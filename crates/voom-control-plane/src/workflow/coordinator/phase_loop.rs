@@ -181,6 +181,11 @@ impl<'a> PhaseLoop<'a> {
             after_phase_plan(phase_ordinal)
                 .await
                 .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
+            if self.is_scoring(phase_name) {
+                self.score_file(&entry.entering, &mut planned.dispositions)
+                    .await
+                    .map_err(|source| file_pipeline_failure(source, self.last_run.as_ref()))?;
+            }
             self.resolve_file_dispatch(phase_ordinal, &entry.entering, &mut planned)
                 .await?;
             if matches!(planned.dispositions.as_slice(), [Disposition::Blocked]) {
@@ -211,6 +216,42 @@ impl<'a> PhaseLoop<'a> {
         }
 
         self.finish_file_pipeline().await
+    }
+
+    fn is_scoring(&self, phase_name: &str) -> bool {
+        let mut phases = self.policy.phases.iter();
+        phases.any(|phase| phase.name == phase_name && phase.score_video().is_some())
+    }
+
+    /// Waits for the scores of the file. The phase changes no file, whatever they are. A file that this
+    /// run has converted is finished, so a scorer that is missing now does not block it: its check says
+    /// that it was not scored.
+    async fn score_file(
+        &self,
+        entering: &[PhaseFile],
+        dispositions: &mut [Disposition],
+    ) -> Result<(), VoomError> {
+        let Some(score) = self.policy.score_video() else {
+            return Ok(());
+        };
+        for (file, disposition) in entering.iter().zip(dispositions) {
+            let is_new = self
+                .file_phases
+                .iter()
+                .any(|phase| phase.produced_file_version_id == Some(file.version_id));
+            let to_score = match disposition {
+                Disposition::Planned { .. } => true,
+                Disposition::Blocked => is_new,
+                Disposition::Skipped => false,
+            };
+            if to_score {
+                let run = self.control_plane;
+                run.score_in_run(self.job_id, file.version_id, score)
+                    .await?;
+                *disposition = Disposition::Skipped;
+            }
+        }
+        Ok(())
     }
 
     async fn resolve_file_dispatch(
@@ -439,6 +480,10 @@ impl<'a> PhaseLoop<'a> {
         context.nvenc = self
             .control_plane
             .proven_nvenc_for_planning(&self.policy, &versions)
+            .await?;
+        context.scoring = self
+            .control_plane
+            .video_scoring_for_planning(&self.policy, &versions)
             .await?;
         context.kept_originals = if self.retest {
             Vec::new()

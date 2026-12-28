@@ -126,6 +126,46 @@ impl<'a> Validator<'a> {
         for phase in &self.ast.phases {
             self.validate_phase(phase);
         }
+        if self.diagnostics.is_empty() {
+            self.validate_score_video_is_last();
+        }
+    }
+
+    /// A later change of the file would leave the scores with a file that is gone.
+    fn validate_score_video_is_last(&mut self) {
+        let order = super::lower::phases::phase_order(self.ast);
+        let phases = order
+            .iter()
+            .filter_map(|name| self.ast.phases.iter().find(|p| p.name.value == *name));
+        let mut scored: Option<&PhaseAst> = None;
+        let mut found = Vec::new();
+        for phase in phases {
+            let mut steps = Vec::new();
+            collect_steps(&phase.operations, &mut steps);
+            for step in steps {
+                match (step.keyword().value.as_str(), scored) {
+                    ("score", None) => scored = Some(phase),
+                    ("score", Some(_)) => {
+                        found.push((
+                            step.span(),
+                            "a policy can have one `score video`".to_owned(),
+                        ));
+                    }
+                    ("verify" | "extract", _) | (_, None) => {}
+                    (_, Some(scored)) => found.push((
+                        step.span(),
+                        format!(
+                            "phase `{0}` can change the file after `score video` of phase `{1}`; \
+                             let phase `{1}` depend on `{0}`",
+                            phase.name.value, scored.name.value
+                        ),
+                    )),
+                }
+            }
+        }
+        for (span, message) in found {
+            self.error(DiagnosticCode::ScoreVideoNotLast, span, message);
+        }
     }
 
     fn validate_config(&mut self) {
@@ -465,6 +505,7 @@ impl<'a> Validator<'a> {
                 "verify" => self.validate_verify_statement(operation),
                 "synthesize" => self.validate_synthesize_statement(operation),
                 "ensure" | "place" => self.validate_audio_compatibility_statement(operation),
+                "score" => self.validate_score_video(phase, operation),
                 _ => self.error(
                     DiagnosticCode::UnknownPhaseStatementOrOperation,
                     operation.span(),
@@ -488,6 +529,25 @@ impl<'a> Validator<'a> {
         self.validate_own_phase_of_verification(phase);
     }
 
+    fn validate_score_video(&mut self, phase: &PhaseAst, statement: &StatementAst) {
+        if let Err(problems) = super::score::score_video(statement) {
+            for (span, message) in problems {
+                self.error(DiagnosticCode::InvalidScoreVideo, span, message);
+            }
+        }
+        if phase.operations.len() > 1 {
+            self.error(
+                DiagnosticCode::ScoreVideoNeedsOwnPhase,
+                statement.span(),
+                format!(
+                    "phase `{0}` has `score video` beside another step; put `score video` in a \
+                     later phase of its own, with `depends_on: [{0}]`",
+                    phase.name.value
+                ),
+            );
+        }
+    }
+
     /// The steps of one phase run side by side, so a verification could miss the version that
     /// another step makes, and the phase would then lose it (#1374).
     fn validate_own_phase_of_verification(&mut self, phase: &PhaseAst) {
@@ -497,7 +557,7 @@ impl<'a> Validator<'a> {
         let changes_media = steps.iter().any(|step| {
             !matches!(
                 step.keyword().value.as_str(),
-                "verify" | "set_tag" | "delete_tag" | "clear_tags"
+                "verify" | "set_tag" | "delete_tag" | "clear_tags" | "score"
             )
         });
         if let Some(verification) = verification

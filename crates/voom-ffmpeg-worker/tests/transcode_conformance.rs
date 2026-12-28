@@ -200,6 +200,7 @@ fn basic_request(
         profile,
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     }
 }
 
@@ -711,6 +712,7 @@ async fn missing_input_fails_with_artifact_unavailable() {
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     };
 
     let err = handle_transcode_video(&request, &config)
@@ -761,6 +763,7 @@ async fn wrong_expected_input_facts_is_checksum_mismatch() {
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     };
 
     let err = handle_transcode_video(&request, &config)

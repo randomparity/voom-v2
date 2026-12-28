@@ -156,7 +156,7 @@ pub mod file {
         OriginalSwapInfo, ReplacementRequested, RootedPath,
     };
     pub use crate::cases::media::score_quality::{
-        FileNotScored, QualityCheck, QualityLimit, ScorerOutcome, ScorerState,
+        Decision, FileNotScored, QualityCheck, ScorerOutcome, ScorerState,
     };
     pub use voom_worker_protocol::{
         CheckFinishedFileResult, OriginalSwapReport, OriginalSwapsOpenRequest, ScorerDescription,

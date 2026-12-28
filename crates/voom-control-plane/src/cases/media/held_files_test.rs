@@ -422,7 +422,7 @@ async fn a_held_original_stays_while_a_quality_check_needs_it() {
              next_eligible_at, created_at, state_changed_at) \
          VALUES (95, 'k', 'leased', 0, '{}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
              '2026-01-01T00:00:00Z')",
-        "INSERT INTO quality_checks VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_checks (id, file_version_id, original_version_id, requested_at) VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
         "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id) VALUES (3, 'vmaf', 95)",
     ] {
         run(cp, sql).await;

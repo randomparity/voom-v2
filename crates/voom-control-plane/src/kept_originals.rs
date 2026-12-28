@@ -45,6 +45,18 @@ impl ControlPlane {
                 });
             }
         }
+        if job.is_none() {
+            for rejected in self.quality_checks().list_rejected(versions).await? {
+                kept.push(KeptOriginalVideo {
+                    file_version_id: rejected.original_version_id,
+                    settings: None,
+                    reason: format!(
+                        "the converted file was rejected on {}",
+                        rejected.decided_at.date()
+                    ),
+                });
+            }
+        }
         let steps = self
             .kept_originals()
             .list_for_file_versions(versions, job)

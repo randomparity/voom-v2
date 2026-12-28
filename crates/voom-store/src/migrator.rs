@@ -121,6 +121,10 @@ const MIGRATION_0060_SQL: &str = include_str!("../../../migrations/0060_inventor
 /// (issue #1397, ADR 0189). Additive; see the file header.
 const MIGRATION_0061_SQL: &str = include_str!("../../../migrations/0061_quality_checks.sql");
 
+/// Migration 0062 (physical version 24): limits, verdicts and decisions for these scores
+/// (issue #1399, ADR 0189). Rebuilds `issues`; see the file header.
+const MIGRATION_0062_SQL: &str = include_str!("../../../migrations/0062_quality_verdicts.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -295,6 +299,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("quality_checks"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0061_SQL),
+            false,
+        ),
+        Migration::new(
+            24,
+            Cow::Borrowed("quality_verdicts"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0062_SQL),
             false,
         ),
     ]),

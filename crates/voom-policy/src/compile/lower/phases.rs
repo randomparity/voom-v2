@@ -60,7 +60,7 @@ pub(super) fn compiled_config(settings: &[crate::SettingAst]) -> CompiledConfig 
     config
 }
 
-pub(super) fn phase_order(ast: &PolicyAst) -> Vec<String> {
+pub(in crate::compile) fn phase_order(ast: &PolicyAst) -> Vec<String> {
     let dependencies_by_phase = ast
         .phases
         .iter()

@@ -3,7 +3,7 @@ use crate::StoreTx;
 use serde_json::Value as JsonValue;
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
-use voom_core::{PolicyDocumentId, PolicyVersionId, VoomError};
+use voom_core::{FileVersionId, PolicyDocumentId, PolicyVersionId, VoomError};
 
 use super::Repository;
 use super::common::{
@@ -275,6 +275,31 @@ impl SqlitePolicyRepo {
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| VoomError::database_context("policy_versions get", e))?;
+        row.as_ref().map(row_to_version).transpose()
+    }
+
+    /// The policy of the newest job that made a file version.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn version_that_made_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        made: FileVersionId,
+    ) -> Result<Option<PolicyVersion>, VoomError> {
+        let row = sqlx::query(
+            "SELECT id, policy_document_id, version_number, source_text, source_hash, \
+                    schema_version, compiled_json, created_at \
+             FROM policy_versions WHERE id = ( \
+                 SELECT jobs.policy_version_id FROM workflow_file_phase_summaries AS phases \
+                 JOIN jobs ON jobs.id = phases.job_id \
+                 WHERE phases.produced_file_version_id = ? AND phases.outcome = 'committed' \
+                 ORDER BY phases.job_id DESC LIMIT 1)",
+        )
+        .bind(i64_from_u64(made.0, module_path!())?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("policy_versions of a file", e))?;
         row.as_ref().map(row_to_version).transpose()
     }
 

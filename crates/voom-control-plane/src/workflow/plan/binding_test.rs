@@ -153,7 +153,8 @@ fn policy_transcode_video_payload_preserves_expected_source_video_facts() {
         "profile": "default-hevc",
         "resolved_profile": voom_core::TranscodeVideoProfile::default_hevc(),
         "source_video_codec": "h264",
-        "source_video_pixel_format": "yuv420p"
+        "source_video_pixel_format": "yuv420p",
+        "keep_every_frame": true
     });
 
     let rendered = render_policy_transcode_payload(
@@ -169,6 +170,7 @@ fn policy_transcode_video_payload_preserves_expected_source_video_facts() {
 
     assert_eq!(rendered["source_video_codec"], "h264");
     assert_eq!(rendered["source_video_pixel_format"], "yuv420p");
+    assert_eq!(rendered["keep_every_frame"], true);
 }
 
 #[test]
@@ -836,8 +838,7 @@ fn staging_envelopes_round_trip_with_overwrite_false_outputs() {
         transcode_video_facts(),
         destination_root,
         profile.clone(),
-        None,
-        false,
+        true,
     )
     .unwrap();
     let MediaDispatch::TranscodeVideo(decoded) = decode_media_dispatch(&video).unwrap() else {
@@ -855,6 +856,7 @@ fn staging_envelopes_round_trip_with_overwrite_false_outputs() {
             profile,
             hardware_assignment: None,
             copy_video: false,
+            keep_every_frame: true,
         }
     );
     assert!(!decoded.output.overwrite);
@@ -963,7 +965,6 @@ fn transcode_video_output_name_keeps_the_whole_source_title() {
             transcode_video_facts(),
             StorageRootId(5),
             TranscodeVideoProfile::default_hevc(),
-            None,
             false,
         )
         .unwrap();

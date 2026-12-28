@@ -156,6 +156,7 @@ fn render_default_transcode_video_payload(branch: &BranchContext) -> Result<Valu
         profile,
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     };
     serde_json::to_value(request)
         .map_err(|err| BindingError::new(format!("transcode_video payload encode: {err}")))
@@ -227,6 +228,9 @@ pub fn render_policy_transcode_payload(
             "source_video_pixel_format".to_owned(),
             Value::String(source_video_pixel_format.to_owned()),
         );
+    }
+    if operation_payload["keep_every_frame"] == true {
+        object.insert("keep_every_frame".to_owned(), Value::Bool(true));
     }
     insert_policy_file_source(object, source);
     Ok(payload)
@@ -395,7 +399,6 @@ pub(crate) mod media_dispatch {
         REMUX_CONTAINER_MKV, RemuxExpectedFacts, RemuxSelection, TRANSCODE_AUDIO_CONTAINER,
         TRANSCODE_VIDEO_CONTAINER, TranscodeAudioSelection, TranscodeAudioSettings,
         TranscodeVideoExpectedFacts, TranscodeVideoProfile, VerifyArtifactExpectedFacts,
-        VideoHardwareAssignment,
     };
 
     use super::{BindingError, file_stem_or_default};
@@ -839,8 +842,8 @@ pub(crate) mod media_dispatch {
     /// Render the nested `media_dispatch` object for a transcode-video ticket.
     ///
     /// Mirrors `render_default_transcode_video_payload`: Matroska staging output
-    /// named after the profile, target codec taken from the profile, no hardware
-    /// assignment unless supplied.
+    /// named after the profile, target codec taken from the profile. The hardware
+    /// assignment is added when a worker takes the ticket.
     ///
     /// # Errors
     ///
@@ -851,8 +854,7 @@ pub(crate) mod media_dispatch {
         expected: TranscodeVideoExpectedFacts,
         destination_root_id: StorageRootId,
         profile: TranscodeVideoProfile,
-        hardware_assignment: Option<VideoHardwareAssignment>,
-        copy_video: bool,
+        keep_every_frame: bool,
     ) -> Result<Value, BindingError> {
         let stem = media_source_stem(source)?;
         let file_name = transcode_video_output_file_name(
@@ -872,8 +874,9 @@ pub(crate) mod media_dispatch {
                 planned_output_locator(output_dir, &file_name)?,
             ),
             profile,
-            hardware_assignment,
-            copy_video,
+            hardware_assignment: None,
+            copy_video: false,
+            keep_every_frame,
         }))
     }
 

@@ -67,6 +67,7 @@ pub(super) async fn request(root: &Path, input: &Path) -> TranscodeVideoRequest 
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     }
 }
 

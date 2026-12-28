@@ -40,14 +40,27 @@ pub async fn run(database_url: &str, local: Local, command: QualityCommand) -> i
             Some(job) => score_job(&cp, local, job, &args).await,
             None => score_file(&cp, local, args).await,
         },
-        QualityCommand::List { job, require } => {
-            let files = cp.list_quality_checks(job.map(JobId), &require).await;
+        QualityCommand::List {
+            job,
+            require,
+            verdict,
+        } => {
+            let files = cp
+                .list_quality_checks(job.map(JobId), &require, verdict)
+                .await;
             emit(local, files.map(|files| ListData { files }))
         }
-        QualityCommand::Show { path, root } => {
-            let path = absolute(path)?;
-            let root = root.map(StorageRootId);
+        QualityCommand::Show(file) => {
+            let (path, root) = (absolute(file.path)?, file.root.map(StorageRootId));
             emit(local, cp.newest_quality_check(&path, root).await)
+        }
+        QualityCommand::Accept(file) => {
+            let (path, root) = (absolute(file.path)?, file.root.map(StorageRootId));
+            emit(local, cp.accept_quality(&path, root).await)
+        }
+        QualityCommand::Reject(file) => {
+            let (path, root) = (absolute(file.path)?, file.root.map(StorageRootId));
+            emit(local, cp.reject_quality(&path, root).await)
         }
     }
 }

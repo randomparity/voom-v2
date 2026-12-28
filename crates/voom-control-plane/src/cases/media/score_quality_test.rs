@@ -6,7 +6,7 @@ use crate::cases::cp;
 use crate::cases::media::check_original::tests::{converted_file, finish, run};
 use crate::cases::media::explain::ExplainSubject;
 
-const FILM: &str = "/synthetic-2.mkv";
+pub(crate) const FILM: &str = "/synthetic-2.mkv";
 
 fn description(name: &str) -> Value {
     let measure = |name: &str, better: &str, max: i32| json!({"name": name, "better": better, "min": 0, "max": max, "meaning": "m"});
@@ -18,7 +18,7 @@ fn description(name: &str) -> Value {
 }
 
 /// Worker `id` runs on the node of the files, and has these scorers.
-async fn scoring_worker(cp: &ControlPlane, id: i64, scorers: &[&str]) {
+pub(crate) async fn scoring_worker(cp: &ControlPlane, id: i64, scorers: &[&str]) {
     let listed: Vec<_> = scorers.iter().map(|name| description(name)).collect();
     for sql in [
         "INSERT INTO workers (id, name, kind, status, registered_at, last_seen_at, node_id) \
@@ -39,7 +39,7 @@ async fn scoring_worker(cp: &ControlPlane, id: i64, scorers: &[&str]) {
 }
 
 /// The newest facts of a file version.
-async fn video(cp: &ControlPlane, version: i64, height: u32, interlaced: Value) {
+pub(crate) async fn video(cp: &ControlPlane, version: i64, height: u32, interlaced: Value) {
     let facts = json!({"streams": [
         {"kind": "video", "width": 9, "height": 9, "disposition": {"attached_pic": true}},
         {"kind": "video", "width": 720, "height": height, "interlaced": interlaced},
@@ -56,7 +56,7 @@ async fn video(cp: &ControlPlane, version: i64, height: u32, interlaced: Value) 
 }
 
 /// A converted file, and a worker with these scorers.
-async fn film(scorers: &[&str]) -> (ControlPlane, voom_test_support::TempDatabase) {
+pub(crate) async fn film(scorers: &[&str]) -> (ControlPlane, voom_test_support::TempDatabase) {
     let (cp, tmp) = cp().await;
     converted_file(&cp).await;
     video(&cp, 1, 480, json!(false)).await;
@@ -65,7 +65,7 @@ async fn film(scorers: &[&str]) -> (ControlPlane, voom_test_support::TempDatabas
     (cp, tmp)
 }
 
-async fn tickets(cp: &ControlPlane) -> Vec<(u64, Value)> {
+pub(crate) async fn tickets(cp: &ControlPlane) -> Vec<(u64, Value)> {
     let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, payload FROM tickets ORDER BY id")
         .fetch_all(cp.pool_for_test())
         .await
@@ -85,7 +85,7 @@ async fn request(cp: &ControlPlane, scorers: &[&str]) -> Result<u64, VoomError> 
 }
 
 /// Stores the value of the only measure of a scorer.
-async fn store(cp: &ControlPlane, ticket: u64, scorer: &str, value: i64) {
+pub(crate) async fn store(cp: &ControlPlane, ticket: u64, scorer: &str, value: i64) {
     let description: ScorerDescription = serde_json::from_value(description(scorer)).unwrap();
     let measure = StoredMeasure::new(&description.measures[0], Hundredths(value));
     let scenes =
@@ -105,7 +105,11 @@ async fn store(cp: &ControlPlane, ticket: u64, scorer: &str, value: i64) {
     finish(cp, ticket, "succeeded", None).await;
 }
 
-fn refused(result: Result<impl std::fmt::Debug, VoomError>, code: ErrorCode, reason: &str) {
+pub(crate) fn refused(
+    result: Result<impl std::fmt::Debug, VoomError>,
+    code: ErrorCode,
+    reason: &str,
+) {
     let error = result.unwrap_err();
     assert_eq!(error.error_code(), code, "{error}");
     assert!(error.to_string().contains(reason), "{error}");
@@ -206,7 +210,7 @@ async fn a_check_that_nothing_can_do_is_not_stored() {
         "add score_quality to the operations",
     );
     assert_eq!(tickets(&cp).await, []);
-    assert_eq!(cp.list_quality_checks(None, &[]).await.unwrap(), []);
+    assert_eq!(cp.list_quality_checks(None, &[], None).await.unwrap(), []);
     refused(
         cp.newest_quality_check(FILM, None).await,
         ErrorCode::NotFound,
@@ -337,7 +341,10 @@ async fn scores_and_failures_are_shown_for_both_files() {
     )
     .await;
     assert_eq!(cp.newest_quality_check(FILM, None).await.unwrap(), found);
-    assert_eq!(cp.list_quality_checks(None, &[]).await.unwrap(), [found]);
+    assert_eq!(
+        cp.list_quality_checks(None, &[], None).await.unwrap(),
+        [found]
+    );
 }
 
 #[tokio::test]
@@ -414,7 +421,7 @@ async fn files_that_miss_a_limit_are_listed_with_the_worst_first() {
     }
     let missed = async |limits: &[&str]| {
         let limits: Vec<QualityLimit> = limits.iter().map(|l| l.parse().unwrap()).collect();
-        let found = cp.list_quality_checks(None, &limits).await.unwrap();
+        let found = cp.list_quality_checks(None, &limits, None).await.unwrap();
         let found = found.into_iter().map(|c| (c.file_version_id, c.missed));
         found.collect::<Vec<_>>()
     };
@@ -458,7 +465,9 @@ async fn a_job_leads_to_the_newest_converted_file_of_each_film() {
     assert_eq!(paths, ["/out/Film-1.mkv"]);
 
     assert_eq!(
-        cp.list_quality_checks(Some(JobId(90)), &[]).await.unwrap(),
+        cp.list_quality_checks(Some(JobId(90)), &[], None)
+            .await
+            .unwrap(),
         []
     );
     refused(
@@ -504,42 +513,4 @@ async fn a_held_original_can_still_be_compared() {
         ErrorCode::NotFound,
         "the original of /Film.mkv is not known or not there",
     );
-}
-
-#[test]
-fn a_limit_is_a_measure_and_a_number() {
-    let limit = |scorer: &str, measure: &str, at_least, value| {
-        Ok(QualityLimit {
-            scorer: scorer.to_owned(),
-            measure: measure.to_owned(),
-            at_least,
-            value: Hundredths(value),
-        })
-    };
-    for (text, expected) in [
-        ("vmaf.average >= 93", limit("vmaf", "average", true, 9300)),
-        ("banding.added<=2.5", limit("banding", "added", false, 250)),
-        (
-            "acme.faces.found >= -0.05",
-            limit("acme.faces", "found", true, -5),
-        ),
-    ] {
-        assert_eq!(text.parse(), expected, "{text}");
-    }
-    for text in [
-        "vmaf.average",
-        "vmaf >= 93",
-        ".average >= 93",
-        "vmaf. >= 93",
-        "vmaf.average = 93",
-        "vmaf.average >= 93 <= 95",
-        "vmaf.average >= ",
-        "vmaf.average >= 9.123",
-        "vmaf.average >= +9",
-        "vmaf.average >= 99999999999999999999",
-        "vmaf.average low >= 93",
-    ] {
-        let error = text.parse::<QualityLimit>().unwrap_err();
-        assert!(error.contains("is not a limit such as"), "{text}: {error}");
-    }
 }

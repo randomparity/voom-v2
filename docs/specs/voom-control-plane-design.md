@@ -697,11 +697,25 @@ order tracks [<track-target>, ...]
 defaults audio|subtitle first|best|none|preserve
 extract audio [where <track-filter>]
 verify artifact
+score video { <lines> }
 ```
 
 `verify artifact` needs a phase of its own. A policy that has it in one phase with
 another media step is refused
 ([ADR 0047](../adr/0047-policy-verification-is-a-durable-read-only-phase.md)).
+
+`score video` compares a converted file with its original. Its block has one of these on each line:
+
+```text
+require <scorer>.<measure> >= <number>
+require <scorer>.<measure> <= <number>
+record <scorer>
+on_low: review|report
+```
+
+At least one `require` or `record` is needed. The step needs a phase of its own, and no later phase can
+change the file. A missed limit does not fail the run; with `on_low: review`, the default, the file does
+not replace its original until the user accepts it ([ADR 0189](../adr/0189-scorers-are-workers.md)).
 
 AC-3 (`ac3`) accepts known mono, stereo and 5.1 source layouts for ordinary
 transcodes, at 96/192/576 kbps respectively; unsupported or unknown layouts

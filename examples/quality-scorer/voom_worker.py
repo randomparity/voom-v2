@@ -16,7 +16,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PROTOCOL_VERSION = 19
+PROTOCOL_VERSION = 20
 MOST_REQUEST_BYTES = 1024 * 1024
 MOST_MESSAGE_BYTES = 64 * 1024
 KEPT_ANSWERS = 100
@@ -281,23 +281,31 @@ class _Handler(BaseHTTPRequestHandler):
 
     def work(self, key, body, lease, payload):
         worker = self.server.worker
-        answer = None
+
+        def remember(answer):
+            with worker.lock:
+                worker.answers[key] = (body, answer)
+                finished = [old for old, (_, sent) in worker.answers.items() if sent]
+                for old in finished[:-KEPT_ANSWERS]:
+                    del worker.answers[old]
+
+        def forget():
+            with worker.lock:
+                if key in worker.answers and worker.answers[key][1] is None:
+                    del worker.answers[key]
+
         try:
             check_request(payload, worker.names)
-            answer = self.stream(lease, payload)
         except Refused as error:
+            forget()
             self.refuse("INVALID_PAYLOAD", detail=str(error))
+            return
+        try:
+            self.stream(lease, payload, remember)
         except Stopped:
             pass
         finally:
-            with worker.lock:
-                if answer is None:
-                    del worker.answers[key]
-                else:
-                    worker.answers[key] = (body, answer)
-                    finished = [old for old, (_, sent) in worker.answers.items() if sent]
-                    for old in finished[:-KEPT_ANSWERS]:
-                        del worker.answers[old]
+            forget()
 
     def start_stream(self):
         self.send_response(200)
@@ -305,24 +313,28 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-    def stream(self, lease, payload):
-        """Sends one JSON object in each line and returns all that was sent."""
+    def stream(self, lease, payload, remember):
+        """Sends one JSON object in each line, and gives `remember` all of them."""
         sent = bytearray()
         count = 0
 
-        def send(message):
+        def send(message, is_last=False):
             line = json.dumps(message).encode() + b"\n"
             if len(line) > MOST_MESSAGE_BYTES:
                 raise Failed("the result is too large", "malformed_worker_result")
+            sent.extend(line)
+            if is_last:
+                # The same request can come again as soon as the agent has the last line.
+                remember(bytes(sent))
             try:
                 self.wfile.write(line)
             except OSError as error:
                 raise Stopped from error
-            sent.extend(line)
 
         def frame(kind, **fields):
             nonlocal count
-            send({"kind": kind, "lease_id": lease, "seq": count, "emitted_at": _now(), **fields})
+            message = {"kind": kind, "lease_id": lease, "seq": count, "emitted_at": _now()}
+            send({**message, **fields}, is_last=kind != "progress")
             count += 1
 
         def progress(text):
@@ -347,7 +359,6 @@ class _Handler(BaseHTTPRequestHandler):
                 message=str(error)[:4000] or repr(error),
                 payload=None,
             )
-        return bytes(sent)
 
 
 def check_request(request, names):

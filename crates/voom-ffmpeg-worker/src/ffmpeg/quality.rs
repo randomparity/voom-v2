@@ -21,9 +21,10 @@ use super::video::{check_options, codec_args, run_ffmpeg_transcode, sample_comma
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, VideoTranscodeInput};
 use score::Scoring;
 pub(crate) use score::quality_test_graphs;
-pub use scorers::BuiltInScorer;
+pub use scorers::available_scorers;
 pub(crate) use scorers::{BANDING_TEST_GRAPH, score_files};
 use search::{Encoded, Plan, Step, Verdict};
+pub use voom_core::quality_score::BuiltInScorer;
 
 const SAMPLES: u64 = 20;
 const SAMPLE_MS: u64 = 4000;

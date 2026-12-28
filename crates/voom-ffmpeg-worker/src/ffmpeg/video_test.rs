@@ -76,6 +76,7 @@ fn basic_request(
         profile,
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     }
 }
 
@@ -730,6 +731,7 @@ async fn ffmpeg_non_zero_exit_is_error() {
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     };
 
     let err = run_ffmpeg_transcode(
@@ -783,6 +785,7 @@ async fn ffmpeg_success_requires_hevc_matroska_probe() {
         profile: TranscodeVideoProfile::default_hevc(),
         hardware_assignment: None,
         copy_video: false,
+        keep_every_frame: false,
     };
 
     let probe = run_ffmpeg_transcode(
@@ -1789,4 +1792,12 @@ fn the_nvenc_test_encode_reads_a_generated_picture_on_the_assigned_gpu() {
             .get_envs()
             .any(|(name, _)| name == "CUDA_VISIBLE_DEVICES")
     );
+}
+
+#[test]
+fn no_frame_is_dropped_or_repeated_before_a_score() {
+    let mut request = basic_request(Path::new("/"), "mkv", "hevc", profile_x265());
+    assert_eq!(frame_pass_args(&request), [""; 0]);
+    request.keep_every_frame = true;
+    assert_eq!(frame_pass_args(&request), ["-fps_mode:v:0", "passthrough"]);
 }

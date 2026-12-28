@@ -5328,3 +5328,109 @@ fn an_original_kept_for_a_goal_stays_kept_with_and_without_a_gpu() {
         }
     }
 }
+
+/// A conversion that is scored afterwards, over file version 7.
+fn request_to_score(scoring: &[(bool, Option<&str>)]) -> PlanningRequest {
+    let id = voom_core::FileVersionId(7);
+    let mut source = h264_source("yuv420p", Some("none"));
+    source.target = TargetRef::FileVersion { id };
+    let mut request = request_with_goal(source, "");
+    let quality = voom_policy::compile_policy(
+        "policy \"q\" { phase quality { score video { require vmaf.average >= 93 } } }",
+    );
+    request.policy.phases.extend(quality.unwrap().policy.phases);
+    request.policy.phase_order.push("quality".to_owned());
+    request.context.scoring = scoring
+        .iter()
+        .map(|(due, missing)| crate::VideoScoring {
+            file_version_id: id,
+            due: *due,
+            missing: missing.map(str::to_owned),
+        })
+        .collect();
+    request
+}
+
+#[test]
+fn a_video_is_scored_when_it_needs_it() {
+    let score = |scoring| {
+        let plan = generate_plan(request_to_score(scoring)).unwrap();
+        let is_score =
+            |node: &crate::PlanNode| node.operation_kind == PlanOperationKind::ScoreVideo;
+        plan.nodes.into_iter().find(is_score).unwrap()
+    };
+    let nothing = score(&[]);
+    assert_eq!(nothing.status, NodeStatus::NoOp);
+    assert!(nothing.status_reason.contains("was not converted"));
+    assert_eq!(
+        score(&[(false, Some("no scorer"))]).status,
+        NodeStatus::NoOp
+    );
+    assert_eq!(score(&[(true, None)]).status, NodeStatus::Planned);
+    let missing = score(&[(true, Some("no scorer"))]);
+    assert_eq!(missing.status, NodeStatus::Blocked);
+    assert_eq!(missing.status_reason, "no scorer");
+}
+
+#[test]
+fn a_video_that_nobody_could_score_is_not_encoded() {
+    let plan = generate_plan(request_to_score(&[(false, Some("no scorer"))])).unwrap();
+
+    assert_eq!(node_status(&plan), NodeStatus::Blocked);
+    assert_eq!(blocked_reason(&plan), "no scorer");
+    let diagnostic = &plan.diagnostics[0];
+    assert_eq!(
+        diagnostic.code,
+        PlanningDiagnosticCode::QualityScorerMissing
+    );
+    assert_eq!(diagnostic.message, "no scorer");
+}
+
+#[test]
+fn no_step_begins_to_convert_a_file_that_nobody_could_score() {
+    let first = |due, statement: &str| {
+        let mut request = request_to_score(&[(due, Some("no scorer"))]);
+        let other = format!("policy \"q\" {{ phase tidy {{ {statement} }} }}");
+        let other = voom_policy::compile_policy(&other).unwrap().policy;
+        let source = &mut request.input.media_snapshots[0];
+        source.container = Some("mp4".to_owned());
+        source.stream_summary["streams"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "stream-1", "index": 1, "kind": "audio", "codec_name": "ac3",
+                "language": "eng", "channels": 2, "channel_layout": "stereo",
+                "disposition": {"commentary": false, "default": true, "forced": false}
+            }));
+        request.policy.phases[0] = other.phases.into_iter().next().unwrap();
+        "tidy".clone_into(&mut request.policy.phase_order[0]);
+        let plan = generate_plan(request).unwrap();
+        (plan.nodes[0].status, plan.nodes[0].status_reason.clone())
+    };
+    for step in ["container mkv", "transcode audio to aac"] {
+        let (status, reason) = first(false, step);
+        assert_eq!(
+            (status, reason.as_str()),
+            (NodeStatus::Blocked, "no scorer"),
+            "{step}"
+        );
+        // It was converted already, so a missing scorer does not undo that.
+        assert_eq!(first(true, step).0, NodeStatus::Planned, "{step}");
+    }
+}
+
+#[test]
+fn an_encode_keeps_every_frame_when_it_is_scored_afterwards() {
+    let scored = generate_plan(request_to_score(&[])).unwrap();
+    assert_eq!(node_status(&scored), NodeStatus::Planned);
+    assert_eq!(scored.nodes[0].operation_payload["keep_every_frame"], true);
+
+    let mut request = request_to_score(&[]);
+    request.policy.phases.pop();
+    request.policy.phase_order.pop();
+    let alone = generate_plan(request).unwrap();
+    assert_eq!(
+        alone.nodes[0].operation_payload.get("keep_every_frame"),
+        None
+    );
+}

@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 
 use sqlx::{Row, SqlitePool};
 use time::OffsetDateTime;
-use voom_core::{IssueId, IssuePriority, IssueSeverity, LeaseId, TicketId, VoomError};
+use voom_core::{
+    FileAssetId, FileVersionId, IssueId, IssuePriority, IssueSeverity, LeaseId, TicketId, VoomError,
+};
 
 use super::Repository;
 use super::common::{i64_from_u64, iso8601, parse_iso8601, u64_from_i64};
@@ -312,6 +314,81 @@ impl SqliteIssueRepo {
         }
         Ok(issue_id)
     }
+}
+
+/// Everything needed to open the issue of a converted file that looks bad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowQualityIssueDraft {
+    pub file_version_id: FileVersionId,
+    pub file_asset_id: FileAssetId,
+    pub priority_reason: String,
+    pub title: String,
+    pub body: String,
+}
+
+impl SqliteIssueRepo {
+    /// Opens the `low_quality` issue of a file version, or opens it again with what is known now.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be written.
+    pub async fn open_low_quality_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        draft: &LowQualityIssueDraft,
+        now: OffsetDateTime,
+    ) -> Result<IssueId, VoomError> {
+        let timestamp = iso8601(now)?;
+        let (id, epoch): (i64, i64) = sqlx::query_as(
+            "INSERT INTO issues \
+             (kind, severity, priority, priority_source, priority_reason, status, \
+              title, body, created_at, updated_at, dedupe_key) \
+             VALUES ('low_quality', 'medium', 'normal', 'system', ?1, 'open', ?2, ?3, ?4, ?4, ?5) \
+             ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO UPDATE \
+             SET status = 'open', priority_reason = ?1, title = ?2, body = ?3, updated_at = ?4, \
+                 resolved_at = NULL, suppressed_until = NULL, epoch = epoch + 1 \
+             RETURNING id, epoch",
+        )
+        .bind(&draft.priority_reason)
+        .bind(&draft.title)
+        .bind(&draft.body)
+        .bind(&timestamp)
+        .bind(low_quality_dedupe_key(draft.file_version_id))
+        .fetch_one(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("low_quality issue open", error))?;
+        let id = IssueId(u64_from_i64(id, module_path!())?);
+        if epoch == 0 {
+            insert_issue_link(tx, id, "file_asset", draft.file_asset_id.0, &timestamp).await?;
+        }
+        Ok(id)
+    }
+
+    /// Closes the `low_quality` issue of a file version if there is one.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be written.
+    pub async fn resolve_low_quality_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+        now: OffsetDateTime,
+    ) -> Result<(), VoomError> {
+        sqlx::query(
+            "UPDATE issues SET status = 'resolved', suppressed_until = NULL, updated_at = ?1, \
+                 resolved_at = ?1, epoch = epoch + 1 \
+             WHERE kind = 'low_quality' AND dedupe_key = ?2 AND status <> 'resolved'",
+        )
+        .bind(iso8601(now)?)
+        .bind(low_quality_dedupe_key(version))
+        .execute(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("low_quality issue resolve", error))?;
+        Ok(())
+    }
+}
+
+fn low_quality_dedupe_key(version: FileVersionId) -> String {
+    format!("low_quality:file_version:{}", version.0)
 }
 
 /// Typed provenance of a ticket's `terminal_failure` issue: the issue and the

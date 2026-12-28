@@ -9,5 +9,7 @@ pub mod held_files;
 pub mod identity;
 pub mod original_moves;
 pub mod original_swaps;
+pub mod quality_in_run;
+pub mod quality_verdicts;
 pub mod score_quality;
 pub mod use_leases;

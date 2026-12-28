@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use voom_core::QualityMetric;
+use voom_core::quality_score::BuiltInScorer;
 use voom_worker_protocol::{
-    Better, Hundredths, MeasureDescription, PictureChanges, ScoreQualityRequest,
-    ScoreQualityResult, ScorerDescription, ScorerFailure, ScorerResult, WeakScene,
+    Hundredths, PictureChanges, ScoreQualityRequest, ScoreQualityResult, ScorerFailure,
+    ScorerResult, WeakScene,
 };
 
 use super::super::args::{deinterlace_filter, same_as_first};
@@ -35,117 +36,20 @@ const COMPARED_AS: &str = "yuv420p10le";
 pub(crate) const BANDING_TEST_GRAPH: &str =
     r"[0:v][1:v]libvmaf=feature='name=cambi\:full_ref=true'";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BuiltInScorer {
-    Vmaf,
-    Banding,
-    Xpsnr,
-}
-
-impl BuiltInScorer {
-    /// The scorers that an `FFmpeg` with these proven abilities has.
-    #[must_use]
-    pub fn available(metrics: &[QualityMetric], banding: bool) -> Vec<Self> {
-        [
-            (Self::Vmaf, metrics.contains(&QualityMetric::Vmaf)),
-            (Self::Banding, banding),
-            (Self::Xpsnr, metrics.contains(&QualityMetric::Xpsnr)),
-        ]
-        .into_iter()
-        .filter_map(|(scorer, is_there)| is_there.then_some(scorer))
-        .collect()
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Vmaf => "vmaf",
-            Self::Banding => "banding",
-            Self::Xpsnr => "xpsnr",
-        }
-    }
-
-    /// Changes when the same files can get other values.
-    const fn version(self) -> &'static str {
-        match self {
-            Self::Vmaf => "0.6.1",
-            Self::Banding | Self::Xpsnr => "1",
-        }
-    }
-
-    #[must_use]
-    pub fn description(self) -> ScorerDescription {
-        let measure = |name: &str, better, min, max, meaning: &str| MeasureDescription {
-            name: name.to_owned(),
-            better,
-            min,
-            max,
-            meaning: meaning.to_owned(),
-        };
-        let measures = match self {
-            Self::Vmaf => vec![
-                measure(
-                    "average",
-                    Better::Higher,
-                    0,
-                    100,
-                    "how alike both videos look, over the whole video; 100 is no visible difference",
-                ),
-                measure(
-                    "worst_scenes",
-                    Better::Higher,
-                    0,
-                    100,
-                    "95 of 100 scenes of 4 seconds score at least this much",
-                ),
-            ],
-            Self::Banding => vec![
-                measure(
-                    "new",
-                    Better::Lower,
-                    0,
-                    24,
-                    "visible steps in smooth areas of the converted file; about 5 is slightly \
-                     annoying",
-                ),
-                measure(
-                    "original",
-                    Better::Lower,
-                    0,
-                    24,
-                    "visible steps in smooth areas of the original",
-                ),
-                measure(
-                    "added",
-                    Better::Lower,
-                    -24,
-                    24,
-                    "banding of the converted file less that of the original",
-                ),
-            ],
-            Self::Xpsnr => vec![
-                measure(
-                    "average",
-                    Better::Higher,
-                    0,
-                    60,
-                    "how small the differences between the pixels are, in decibels, over the whole \
-                     video",
-                ),
-                measure(
-                    "worst_scenes",
-                    Better::Higher,
-                    0,
-                    60,
-                    "95 of 100 scenes of 4 seconds have at least this many decibels",
-                ),
-            ],
-        };
-        ScorerDescription {
-            name: self.name().to_owned(),
-            version: self.version().to_owned(),
-            measures,
-        }
-    }
+/// The scorers that an `FFmpeg` with these proven abilities has.
+#[must_use]
+pub fn available_scorers(metrics: &[QualityMetric], banding: bool) -> Vec<BuiltInScorer> {
+    [
+        (BuiltInScorer::Vmaf, metrics.contains(&QualityMetric::Vmaf)),
+        (BuiltInScorer::Banding, banding),
+        (
+            BuiltInScorer::Xpsnr,
+            metrics.contains(&QualityMetric::Xpsnr),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(scorer, is_there)| is_there.then_some(scorer))
+    .collect()
 }
 
 /// Two videos that can be compared picture by picture.

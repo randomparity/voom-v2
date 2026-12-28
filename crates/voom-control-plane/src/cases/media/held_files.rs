@@ -120,6 +120,16 @@ impl ControlPlane {
                 "the held file was not deleted: quality check {check} still needs it"
             )));
         }
+        let converted = swap.converted_version_id;
+        if swap.undone_at.is_none()
+            && let Some(check) = self.undecided_check_in_tx(tx, converted).await?
+        {
+            return Ok(Some(format!(
+                "the held file was not deleted: the converted file did not pass quality check \
+                 {check}; accept it with `voom quality accept`, or put the original back with \
+                 `voom original undo`"
+            )));
+        }
         for version in [swap.original_version_id, swap.converted_version_id] {
             match evaluate_commit_safety_gate(self, tx, asset, version, now).await {
                 Ok(_) => {}
