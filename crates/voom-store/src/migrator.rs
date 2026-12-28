@@ -117,6 +117,10 @@ const MIGRATION_0058_SQL: &str = include_str!("../../../migrations/0058_purge_he
 const MIGRATION_0059_SQL: &str = include_str!("../../../migrations/0059_inventory.sql");
 const MIGRATION_0060_SQL: &str = include_str!("../../../migrations/0060_inventory_membership.sql");
 
+/// Migration 0061 (physical version 23): the scores of converted files
+/// (issue #1397, ADR 0189). Additive; see the file header.
+const MIGRATION_0061_SQL: &str = include_str!("../../../migrations/0061_quality_checks.sql");
+
 /// Embedded migration set, constructed without the `sqlx::migrate!` macro.
 ///
 /// We don't use sqlx's `macros` feature: it pulls `sqlx-macros-core`, which
@@ -284,6 +288,13 @@ pub(crate) static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| Migrator {
             Cow::Borrowed("inventory_membership"),
             MigrationType::Simple,
             Cow::Borrowed(MIGRATION_0060_SQL),
+            false,
+        ),
+        Migration::new(
+            23,
+            Cow::Borrowed("quality_checks"),
+            MigrationType::Simple,
+            Cow::Borrowed(MIGRATION_0061_SQL),
             false,
         ),
     ]),

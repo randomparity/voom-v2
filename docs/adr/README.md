@@ -169,3 +169,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0186](0186-discard-stale-disk-connections.md) | Discard stale disk connections after rollback | Accepted |
 | [0187](0187-inventory-first-scans.md) | Inventory before media verification | Proposed |
 | [0188](0188-inventory-membership.md) | Save membership after a complete inventory | Proposed |
+| [0189](0189-scorers-are-workers.md) | Scorers of picture quality are workers | Accepted |

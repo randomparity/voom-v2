@@ -1,6 +1,7 @@
 //! Finds the encoder setting for a quality target, encodes with it and checks the result (ADR 0176).
 
 mod score;
+mod scorers;
 mod search;
 
 use std::ffi::OsString;
@@ -20,6 +21,8 @@ use super::video::{check_options, codec_args, run_ffmpeg_transcode, sample_comma
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, VideoTranscodeInput};
 use score::Scoring;
 pub(crate) use score::quality_test_graphs;
+pub use scorers::BuiltInScorer;
+pub(crate) use scorers::{BANDING_TEST_GRAPH, score_files};
 use search::{Encoded, Plan, Step, Verdict};
 
 const SAMPLES: u64 = 20;
@@ -130,6 +133,7 @@ impl<'a> Job<'a> {
             metric: target.metric,
             source_filters: cpu_filters(profile, input.into()),
             pixel_format,
+            width,
             threads: config.scoring_threads,
             model: score::vmaf_model(width, height),
         };

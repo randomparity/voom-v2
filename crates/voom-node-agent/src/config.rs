@@ -303,6 +303,11 @@ impl WorkerConfig {
         Ok(())
     }
 
+    /// Whether the node can do all its other work without this worker.
+    pub(crate) fn only_scores(&self) -> bool {
+        self.operations == [OperationKind::ScoreQuality]
+    }
+
     fn validate_dependencies(&self) -> Result<(), VoomError> {
         for (field, profile, path) in [
             (
@@ -334,7 +339,7 @@ impl WorkerConfig {
             &self.name,
             "mkvmerge_bin",
             self.dependencies.mkvmerge_bin.as_deref(),
-            self.operations.contains(&OperationKind::Remux),
+            Need::required_if(self.operations.contains(&OperationKind::Remux)),
             "remux",
         )?;
         let uses_ffmpeg = self.operations.contains(&OperationKind::TranscodeVideo)
@@ -342,6 +347,14 @@ impl WorkerConfig {
             || self.operations.contains(&OperationKind::ExtractAudio)
             || self.operations.contains(&OperationKind::CheckFinishedFile);
         let uses_ffprobe = uses_ffmpeg || self.operations.contains(&OperationKind::ProbeFile);
+        // A scorer can come from any program, so only the worker knows whether it needs them.
+        let may_use = |required: bool| {
+            if !required && self.operations.contains(&OperationKind::ScoreQuality) {
+                Need::Allowed
+            } else {
+                Need::required_if(required)
+            }
+        };
         let uses_nvidia = match self.accelerator.as_ref() {
             Some(VideoAcceleratorDescriptor::Nvidia(_)) => true,
             Some(
@@ -353,23 +366,37 @@ impl WorkerConfig {
             &self.name,
             "ffmpeg_bin",
             self.dependencies.ffmpeg_bin.as_deref(),
-            uses_ffmpeg,
-            "transcode_video, transcode_audio, extract_audio, or check_finished_file",
+            may_use(uses_ffmpeg),
+            "transcode_video, transcode_audio, extract_audio, check_finished_file, or \
+             score_quality",
         )?;
         validate_dependency_path(
             &self.name,
             "ffprobe_bin",
             self.dependencies.ffprobe_bin.as_deref(),
-            uses_ffprobe,
+            may_use(uses_ffprobe),
             "probe_file or an FFmpeg operation",
         )?;
         validate_dependency_path(
             &self.name,
             "nvidia_smi_bin",
             self.dependencies.nvidia_smi_bin.as_deref(),
-            uses_nvidia,
+            Need::required_if(uses_nvidia),
             "an NVIDIA accelerator",
         )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    None,
+    Allowed,
+    Required,
+}
+
+impl Need {
+    const fn required_if(required: bool) -> Self {
+        if required { Self::Required } else { Self::None }
     }
 }
 
@@ -377,11 +404,11 @@ fn validate_dependency_path(
     worker_name: &str,
     field: &str,
     path: Option<&Path>,
-    required: bool,
+    need: Need,
     purpose: &str,
 ) -> Result<(), VoomError> {
     let Some(path) = path else {
-        if required {
+        if need == Need::Required {
             return Err(config_error(format!(
                 "worker {worker_name:?} dependencies.{field} is required for {purpose} and must \
                  name an absolute executable file"
@@ -389,7 +416,7 @@ fn validate_dependency_path(
         }
         return Ok(());
     };
-    if !required {
+    if need == Need::None {
         return Err(config_error(format!(
             "worker {worker_name:?} dependencies.{field} is only valid for {purpose}"
         )));

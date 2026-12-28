@@ -169,7 +169,7 @@ fn a_non_byte_touching_payload_must_not_declare_artifact_access() {
         "plan",
         "quality",
         "file-000",
-        OperationKind::ScoreQuality,
+        OperationKind::IdentifyMedia,
         serde_json::json!({"path": "/library/file-000.mkv", "profile": "default", "codec": "h264"}),
     );
     assert!(payload.declared_artifact_access.is_none());
@@ -373,8 +373,8 @@ fn decode_rejects_a_destination_on_an_operation_that_writes_nothing() {
             serde_json::json!({"path": "/library/file-000.mkv"}),
         ),
         (
-            "synthetic.workflow.operation.score_quality",
-            OperationKind::ScoreQuality,
+            "synthetic.workflow.operation.identify_media",
+            OperationKind::IdentifyMedia,
             serde_json::json!({"path": "/library/file-000.mkv", "profile": "default", "codec": "h264"}),
         ),
     ] {
@@ -443,4 +443,34 @@ fn a_check_of_a_finished_file_must_name_both_files() {
     let mut other = payload;
     other.rendered_payload["original_location_id"] = serde_json::json!(77);
     assert!(other.to_ticket_payload().is_err());
+}
+
+/// A held original has no location.
+#[test]
+fn a_score_can_leave_out_only_the_location_of_the_original() {
+    let payload = WorkflowTicketPayload::new_for_test(
+        "wf",
+        "plan",
+        "score",
+        "vmaf",
+        OperationKind::ScoreQuality,
+        serde_json::json!({
+            "source_storage_root_id": 7,
+            "source_location_id": 8,
+            "original_storage_root_id": 7,
+        }),
+    );
+    payload.to_ticket_payload().unwrap();
+
+    for (field, value) in [
+        ("source_storage_root_id", serde_json::Value::Null),
+        ("source_location_id", serde_json::Value::Null),
+        ("original_storage_root_id", serde_json::json!("7")),
+        ("original_location_id", serde_json::json!("9")),
+    ] {
+        let mut payload = payload.clone();
+        payload.rendered_payload[field] = value;
+        let error = payload.to_ticket_payload().unwrap_err().to_string();
+        assert!(error.contains(field), "{field}: {error}");
+    }
 }

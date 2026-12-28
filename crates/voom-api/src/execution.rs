@@ -16,6 +16,7 @@ use voom_control_plane::execution::{
     RemoteFailInput, RemoteLeaseHeartbeatInput, RemoteNodeHeartbeatInput, RemoteStorageRootProof,
     RemoteWorkerDeclaration, RemoteWorkerReadinessInput,
 };
+use voom_control_plane::file::ScorerDescription;
 use voom_core::quality_target::QualityMetric;
 use voom_core::{
     ErrorCode, FailureClass, LeaseId, NodeId, NodeIncarnationEndReason, NodeIncarnationId,
@@ -76,6 +77,9 @@ struct WorkerReadinessRequest {
     /// The quality metrics a ready worker has proven (ADR 0176).
     #[serde(default)]
     quality_metrics: Vec<QualityMetric>,
+    /// The scorers a ready worker has (ADR 0189).
+    #[serde(default)]
+    scorers: Vec<ScorerDescription>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -226,6 +230,7 @@ async fn worker_readiness(
             worker_id: WorkerId(worker_id),
             readiness: request.readiness,
             quality_metrics: request.quality_metrics,
+            scorers: request.scorers,
         })
         .await
     {

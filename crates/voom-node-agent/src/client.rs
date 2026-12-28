@@ -18,7 +18,8 @@ use voom_core::{
 };
 use voom_worker_protocol::{
     OriginalSwapReport, OriginalSwapReportOutcome, OriginalSwapsOpenOutcome,
-    OriginalSwapsOpenRequest, ToolRunBatch, ToolRunBatchOutcome, VideoAcceleratorDescriptor,
+    OriginalSwapsOpenRequest, ScorerDescription, ToolRunBatch, ToolRunBatchOutcome,
+    VideoAcceleratorDescriptor,
 };
 
 use crate::config::LoadedAgentConfig;
@@ -815,6 +816,8 @@ pub struct WorkerReadinessRequest {
     /// What a ready worker has proven; nothing for one that is not ready.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quality_metrics: Vec<QualityMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scorers: Vec<ScorerDescription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

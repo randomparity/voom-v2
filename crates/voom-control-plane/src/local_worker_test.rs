@@ -292,6 +292,7 @@ fn local_readiness_rejects_oversized_lines_and_invalid_descriptors() {
         addr: "127.0.0.1:9000".parse().unwrap(),
         accelerator: Some(VideoAcceleratorDescriptor::Nvidia(descriptor)),
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     };
     let line = format!("BOUND {}", serde_json::to_string(&bound).unwrap());
     let error = parse_bound_line(line.as_bytes()).unwrap_err();

@@ -135,3 +135,75 @@ async fn a_library_root_allows_to_replace_originals_for_a_number_of_days() {
     let (exit, json) = command(&url, &update, &["--hold-originals-days", "0"]);
     assert_eq!(exit, Some(1), "{json}");
 }
+
+#[tokio::test]
+async fn files_without_scores_or_an_original_are_named() {
+    let (_tmp, url) = database().await;
+
+    for args in [
+        ["score", "/synthetic-1.mkv"].as_slice(),
+        &["score", "/absent.mkv", "--scorer", "vmaf", "--no-wait"],
+        &["score", "--job", "7"],
+        &["list", "--job", "7"],
+        &["show", "/synthetic-1.mkv"],
+    ] {
+        let (exit, json) = command(&url, &["quality"], args);
+        assert_eq!(exit, Some(2), "{args:?}: {json}");
+        assert_eq!(json["command"], "quality");
+        assert_eq!(json["error"]["code"], "NOT_FOUND", "{json}");
+    }
+    let args = ["list", "--require", "banding.added <= 2"];
+    let (exit, json) = command(&url, &["quality"], &args);
+    assert_eq!(exit, Some(0), "{json}");
+    assert_eq!(json["data"], serde_json::json!({"files": []}));
+}
+
+#[test]
+fn a_score_needs_one_selection_and_a_limit_a_measure() {
+    for args in [
+        ["score"].as_slice(),
+        &["score", "/a.mkv", "--job", "7"],
+        &["list", "--require", "vmaf >= 93"],
+    ] {
+        let (exit, json) = command("sqlite:///unused", &["quality"], args);
+        assert_eq!(exit, Some(1), "{json}");
+        assert_eq!(json["error"]["code"], "BAD_ARGS", "{json}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_scorer_is_shown_with_the_scores_of_the_others() {
+    let (_tmp, url) = database().await;
+    let pool = voom_store::connect(&url).await.unwrap();
+    for sql in [
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at, epoch) \
+         VALUES (2, 1, 'b', 1, 'transcode', 1, '2026-01-01T00:00:00Z', 0)",
+        "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+             provider_relative_locator, observed_at, epoch) \
+         VALUES (2, 'rooted', 9000001, 'new.mkv', '2026-01-01T00:00:00Z', 0)",
+        "INSERT INTO tickets (id, kind, state, priority, payload, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         VALUES (5, 'k', 'failed', 0, '{}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_checks VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_check_scorers VALUES (3, 'vmaf', 5, NULL, '1', \
+             '[{\"name\": \"average\", \"better\": \"higher\", \"min\": 0, \"max\": 100, \
+                \"meaning\": \"m\", \"value\": 9457}]', '[]', '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id) VALUES (3, 'banding', 5)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let (exit, json) = command(&url, &["quality"], &["show", "/synthetic-1.mkv"]);
+
+    assert_eq!(exit, Some(0), "{json}");
+    let scorers = &json["data"]["scorers"];
+    assert_eq!(scorers[0]["state"], "failed");
+    assert_eq!(scorers[1]["measures"][0]["value"], 94.57);
+    let args = ["list", "--require", "vmaf.average >= 95"];
+    let (_, json) = command(&url, &["quality"], &args);
+    let missed = &json["data"]["files"][0]["missed"][0];
+    assert_eq!(missed, "vmaf.average is 94.57, wanted at least 95");
+}

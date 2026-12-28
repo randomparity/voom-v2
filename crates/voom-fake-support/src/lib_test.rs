@@ -98,17 +98,19 @@ fn timed_request_rejects_excessive_progress_frame_count() {
 }
 
 #[test]
-fn quality_needs_transcode_from_bound_codec() {
+fn identity_needs_transcode_from_bound_codec() {
     let req = request(
-        OperationKind::ScoreQuality,
+        OperationKind::IdentifyMedia,
         serde_json::json!({
             "path": "/library/file-001.mkv",
-            "profile": "default",
             "codec": "h264"
         }),
     );
-    let result =
-        dispatch_provider(&provider_definition("fake-quality-scorer").unwrap(), &req).unwrap();
+    let result = dispatch_provider(
+        &provider_definition("fake-identity-provider").unwrap(),
+        &req,
+    )
+    .unwrap();
     let body = body_bytes_for_test(result);
     let frames = decode_frames(&body);
     let payload = terminal_payload(&frames);

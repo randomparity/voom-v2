@@ -10,8 +10,8 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use voom_core::ids::OriginalSwapId;
 use voom_core::{
-    FileAssetId, FileVersionId, JobId, NodeId, NodeIncarnationId, ProviderRelativeLocator,
-    StorageRootId, TicketId, VoomError, format_iso8601,
+    FileAssetId, FileVersionId, JobId, NodeId, NodeIncarnationId, OperationKind,
+    ProviderRelativeLocator, StorageRootId, TicketId, VoomError, format_iso8601,
 };
 use voom_store::StoreTx;
 use voom_store::repo::execution::tickets::TicketState;
@@ -115,7 +115,7 @@ impl ControlPlane {
         }
         // A check takes long, so what would refuse the replacement anyway is found first.
         let (original, converted) = self
-            .original_and_finished_in_tx(&mut tx, path, root)
+            .original_and_finished_in_tx(&mut tx, path, root, false)
             .await?;
         self.require_replaceable_in_tx(&mut tx, &original, &converted)
             .await?;
@@ -135,7 +135,9 @@ impl ControlPlane {
             .tickets()
             .get(TicketId(record))
             .await?
-            .filter(|ticket| ticket_kind().is_ok_and(|kind| ticket.kind == kind))
+            .filter(|ticket| {
+                ticket_kind(OperationKind::CheckFinishedFile).is_ok_and(|kind| ticket.kind == kind)
+            })
             .ok_or_else(|| VoomError::NotFound(format!("record {record} is not a check")))?;
         let result = match (ticket.state, &ticket.result) {
             (TicketState::Succeeded, Some(result)) => stored_check(result)?,
@@ -195,8 +197,8 @@ impl ControlPlane {
                 "{lost}, and no step chose which tracks to keep"
             )));
         }
-        let (storage_root_id, original_locator) = original.location.rooted_address()?;
-        let (converted_root_id, converted_locator) = converted.location.rooted_address()?;
+        let (storage_root_id, original_locator) = (original.root, &original.locator);
+        let (converted_root_id, converted_locator) = (converted.root, &converted.locator);
         let new = NewOriginalSwap {
             file_asset_id: asset,
             original_version_id: original.version.id,
@@ -675,8 +677,8 @@ impl ControlPlane {
         original: &Located,
         converted: &Located,
     ) -> Result<ProviderRelativeLocator, VoomError> {
-        let (root_id, original_locator) = original.location.rooted_address()?;
-        let (converted_root, converted_locator) = converted.location.rooted_address()?;
+        let (root_id, original_locator) = (original.root, &original.locator);
+        let (converted_root, converted_locator) = (converted.root, &converted.locator);
         self.require_replacing_allowed_in_tx(tx, root_id).await?;
         let swaps = self.original_swaps();
         if !swaps
@@ -811,14 +813,10 @@ impl ControlPlane {
         let location = select_location_in_tx(self, tx, id).await?;
         let (root, locator) = location.rooted_address()?;
         let (path, _) = self.path_in_tx(tx, root, locator).await?;
-        Ok(Located {
-            version,
-            location,
-            path,
-        })
+        Located::new(version, &location, path)
     }
 
-    async fn files_of_job_in_tx(
+    pub(super) async fn files_of_job_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         job: JobId,
@@ -841,7 +839,7 @@ impl ControlPlane {
             .ok_or_else(|| VoomError::NotFound(format!("library root {id}")))
     }
 
-    async fn path_in_tx(
+    pub(super) async fn path_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         root: StorageRootId,

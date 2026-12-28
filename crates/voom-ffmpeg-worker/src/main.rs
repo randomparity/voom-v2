@@ -33,6 +33,8 @@ async fn main() -> Result<(), WorkerStartupError> {
     let binding = bound_accelerator(&preflight)?;
     let accelerator = binding.as_ref().map(advertised_accelerator);
     let quality_metrics = preflight.quality_metrics.clone();
+    let scorers = preflight.scorers.iter().map(|scorer| scorer.description());
+    let scorers = scorers.collect();
     let config = ffmpeg_config_from_preflight(preflight, binding, parallel_jobs()?);
     let bind = load_worker_bind_addr_from_env()?;
 
@@ -43,6 +45,7 @@ async fn main() -> Result<(), WorkerStartupError> {
         addr: running.bound,
         accelerator,
         quality_metrics,
+        scorers,
     };
     let bound = serde_json::to_string(&bound).map_err(WorkerStartupError::dependency)?;
     println!("BOUND {bound}");
@@ -300,6 +303,7 @@ fn ffmpeg_config_from_preflight(
     .with_audio_duration(preflight.audio_duration)
     .with_deinterlace_filter(preflight.deinterlace_filter)
     .with_quality_metrics(preflight.quality_metrics)
+    .with_scorers(preflight.scorers)
     .with_scoring_threads(scoring_threads(
         std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         parallel_jobs,

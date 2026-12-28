@@ -16,7 +16,7 @@ use voom_store::repo::execution::remote_idempotency::RemoteMutationReplay;
 use voom_store::repo::scan::sessions::ScanSession;
 
 use crate::ControlPlane;
-use voom_worker_protocol::VideoAcceleratorDescriptor;
+use voom_worker_protocol::{ScorerDescription, VideoAcceleratorDescriptor};
 
 use super::{append_event, commit_tx};
 
@@ -97,6 +97,7 @@ pub struct RemoteWorkerReadinessInput {
     pub readiness: WorkerReadiness,
     /// The quality metrics a ready worker has proven (ADR 0176).
     pub quality_metrics: Vec<QualityMetric>,
+    pub scorers: Vec<ScorerDescription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

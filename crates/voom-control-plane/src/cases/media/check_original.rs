@@ -4,15 +4,18 @@
 //! and reads its result.
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use voom_core::{
-    FileVersionId, NodeId, OperationKind, PROTOCOL_VERSION, StorageRootId, TicketId,
-    TicketOperation, VoomError, WORKFLOW_OPERATION_NAMESPACE,
+    FileAssetId, FileLocationId, FileVersionId, NodeId, OperationKind, PROTOCOL_VERSION,
+    ProviderRelativeLocator, StorageRootId, TicketId, TicketOperation, VoomError,
+    WORKFLOW_OPERATION_NAMESPACE,
 };
 use voom_store::StoreTx;
 use voom_store::repo::execution::file_history::VersionRecord;
 use voom_store::repo::execution::tickets::{NewTicket, Ticket, TicketState};
 use voom_store::repo::media::identity::{FileLocation, FileVersion};
+use voom_store::repo::media::original_swaps::OriginalSwapState;
 use voom_store::tx::{begin_read_only, begin_read_then_write};
 use voom_worker_protocol::{
     CheckFinishedFileResult, MediaCheckFinishedFileDispatch, MediaDispatch, MediaSourceRef,
@@ -56,8 +59,21 @@ pub enum OriginalCheckState {
 /// A file version and where it is now.
 pub(super) struct Located {
     pub(super) version: FileVersion,
-    pub(super) location: FileLocation,
+    pub(super) root: StorageRootId,
+    pub(super) locator: ProviderRelativeLocator,
+    /// Absent for a held original.
+    location: Option<FileLocationId>,
     pub(super) path: String,
+}
+
+/// Work that compares a finished file with its original.
+pub(super) struct Comparison<'a> {
+    pub(super) operation: OperationKind,
+    /// The name of its workflow, for records.
+    pub(super) name: &'a str,
+    pub(super) owner: NodeId,
+    pub(super) original: &'a Located,
+    pub(super) finished: &'a Located,
 }
 
 impl ControlPlane {
@@ -73,31 +89,32 @@ impl ControlPlane {
     ) -> Result<OriginalCheckRequested, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "request original check").await?;
         let (original, finished) = self
-            .original_and_finished_in_tx(&mut tx, path, root)
+            .original_and_finished_in_tx(&mut tx, path, root, false)
             .await?;
-        let owner = self.owner_in_tx(&mut tx, finished.root()?).await?;
-        if self.owner_in_tx(&mut tx, original.root()?).await? != owner {
-            return Err(VoomError::Config(format!(
-                "{} and {} belong to different nodes, so no node can compare them",
-                original.path, finished.path
-            )));
-        }
+        let owner = self
+            .owner_of_both_in_tx(&mut tx, &original, &finished)
+            .await?;
         self.require_checker_in_tx(&mut tx, owner).await?;
-        let now = self.clock().now();
-        let ticket = NewTicket {
-            job_id: None,
-            kind: ticket_kind()?,
-            priority: 0,
-            payload: ticket_payload(owner, &original, &finished)?,
-            max_attempts: 1,
-            created_at: now,
+        let dispatch = MediaDispatch::CheckFinishedFile(MediaCheckFinishedFileDispatch {
+            schema: PROTOCOL_VERSION,
+            source: finished.source(),
+            expected: finished.facts(),
+            original: original.source(),
+            original_expected: original.facts(),
+        });
+        let work = Comparison {
+            operation: OPERATION,
+            name: "original-check",
+            owner,
+            original: &original,
+            finished: &finished,
         };
-        let ticket = self.create_ticket_in_tx(&mut tx, ticket).await?;
-        self.mark_ready_if_unblocked_in_tx(&mut tx, ticket.id, now)
+        let ticket = self
+            .ticket_to_compare_in_tx(&mut tx, work, dispatch)
             .await?;
         commit_tx(tx).await?;
         Ok(OriginalCheckRequested {
-            record: ticket.id.0,
+            record: ticket.0,
             original: original.into(),
             finished: finished.into(),
         })
@@ -114,7 +131,7 @@ impl ControlPlane {
             .tickets()
             .get(id)
             .await?
-            .filter(|ticket| ticket_kind().is_ok_and(|kind| ticket.kind == kind))
+            .filter(|ticket| ticket_kind(OPERATION).is_ok_and(|kind| ticket.kind == kind))
             .ok_or_else(|| VoomError::NotFound(format!("record {record} is not a check")))?;
         match ticket.state {
             TicketState::Pending | TicketState::Leased => Ok(OriginalCheckState::Unfinished),
@@ -131,25 +148,71 @@ impl ControlPlane {
                 stored_check(result).map(OriginalCheckState::Finished)
             }
             TicketState::Failed => {
-                let mut tx = begin_read_then_write(&self.pool, "original check failure").await?;
-                let failures = self.file_history().failures_in_tx(&mut tx, id).await?;
-                commit_tx(tx).await?;
-                let reason = failures
-                    .into_iter()
-                    .rev()
-                    .find_map(|failure| failure.reason);
-                Ok(OriginalCheckState::Failed(
-                    reason.unwrap_or_else(|| "no reason was recorded".to_owned()),
-                ))
+                let mut tx = begin_read_only(&self.pool, "original check failure").await?;
+                let reason = self.why_failed_in_tx(&mut tx, id).await?;
+                Ok(OriginalCheckState::Failed(reason))
             }
         }
     }
 
+    pub(super) async fn why_failed_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: TicketId,
+    ) -> Result<String, VoomError> {
+        let failures = self.file_history().failures_in_tx(tx, ticket).await?;
+        let mut reasons = failures.into_iter().rev();
+        Ok(reasons
+            .find_map(|failure| failure.reason)
+            .unwrap_or_else(|| "no reason was recorded".to_owned()))
+    }
+
+    /// The node that has both files.
+    pub(super) async fn owner_of_both_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        original: &Located,
+        finished: &Located,
+    ) -> Result<NodeId, VoomError> {
+        let owner = self.owner_in_tx(tx, finished.root).await?;
+        if self.owner_in_tx(tx, original.root).await? != owner {
+            return Err(VoomError::Config(format!(
+                "{} and {} belong to different nodes, so no node can compare them",
+                original.path, finished.path
+            )));
+        }
+        Ok(owner)
+    }
+
+    /// A ticket without a job, which the owner of both files can start at once.
+    pub(super) async fn ticket_to_compare_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        work: Comparison<'_>,
+        dispatch: MediaDispatch,
+    ) -> Result<TicketId, VoomError> {
+        let now = self.clock().now();
+        let ticket = NewTicket {
+            job_id: None,
+            kind: ticket_kind(work.operation)?,
+            priority: 0,
+            payload: work.payload(dispatch)?,
+            max_attempts: 1,
+            created_at: now,
+        };
+        let ticket = self.create_ticket_in_tx(tx, ticket).await?;
+        self.mark_ready_if_unblocked_in_tx(tx, ticket.id, now)
+            .await?;
+        Ok(ticket.id)
+    }
+
+    /// With `or_held`, the original can be one that the finished file replaced.
     pub(super) async fn original_and_finished_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         path: &str,
         root: Option<StorageRootId>,
+        or_held: bool,
     ) -> Result<(Located, Located), VoomError> {
         let history = self.file_history();
         let found = history.files_at_path_in_tx(tx, path, root).await?;
@@ -176,7 +239,11 @@ impl ControlPlane {
         }
         let is_original = |version: &FileVersion| version.produced_from_version_id.is_none();
         let original = family.iter().position(|(version, _)| is_original(version));
-        let original = original.map(|position| family.remove(position));
+        let original = match original.map(|position| family.remove(position)) {
+            Some(original) => Some(self.located_in_tx(tx, original).await?),
+            None if or_held => self.held_original_in_tx(tx, named.file_asset_id).await?,
+            None => None,
+        };
         let original = original.ok_or_else(|| {
             VoomError::NotFound(format!("the original of {path} is not known or not there"))
         })?;
@@ -199,10 +266,29 @@ impl ControlPlane {
                 "no file made from {path} is there{undone}"
             )));
         };
-        Ok((
-            self.located_in_tx(tx, original).await?,
-            self.located_in_tx(tx, finished).await?,
-        ))
+        Ok((original, self.located_in_tx(tx, finished).await?))
+    }
+
+    async fn held_original_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+    ) -> Result<Option<Located>, VoomError> {
+        let swap = self.original_swaps().latest_in_tx(tx, asset).await?;
+        let Some(swap) = swap.filter(|swap| swap.state == OriginalSwapState::Held) else {
+            return Ok(None);
+        };
+        let (root, locator) = (swap.storage_root_id, swap.held_locator);
+        let (path, _) = self.path_in_tx(tx, root, &locator).await?;
+        Ok(Some(Located {
+            version: self
+                .file_version_in_tx(tx, swap.original_version_id)
+                .await?,
+            root,
+            locator,
+            location: None,
+            path,
+        }))
     }
 
     pub(super) async fn file_version_in_tx(
@@ -222,11 +308,7 @@ impl ControlPlane {
         (version, path): (FileVersion, String),
     ) -> Result<Located, VoomError> {
         let location = select_location_in_tx(self, tx, version.id).await?;
-        Ok(Located {
-            version,
-            location,
-            path,
-        })
+        Located::new(version, &location, path)
     }
 
     /// The owner of a storage root that can be used now.
@@ -274,16 +356,19 @@ impl ControlPlane {
     }
 }
 
-/// The result of a check as the worker sent it, without the evidence that the node agent and the
-/// control plane add to every result.
 pub(super) fn stored_check(result: &Value) -> Result<CheckFinishedFileResult, VoomError> {
+    worker_result(result).map_err(|error| VoomError::database_context("result of a check", error))
+}
+
+/// A result as the worker sent it, without the evidence that the node agent and the control plane add
+/// to every result.
+pub(crate) fn worker_result<T: DeserializeOwned>(result: &Value) -> Result<T, serde_json::Error> {
     let mut result = result.clone();
     if let Some(fields) = result.as_object_mut() {
         fields.remove("agent_observed");
         fields.remove("artifact_access");
     }
     serde_json::from_value(result)
-        .map_err(|error| VoomError::database_context("result of a check", error))
 }
 
 fn live_paths(version: &VersionRecord) -> impl Iterator<Item = &str> {
@@ -294,14 +379,14 @@ fn live_paths(version: &VersionRecord) -> impl Iterator<Item = &str> {
     live.map(|path| path.path.as_str())
 }
 
-pub(super) fn ticket_kind() -> Result<TicketOperation, VoomError> {
+pub(super) fn ticket_kind(operation: OperationKind) -> Result<TicketOperation, VoomError> {
     TicketOperation::new(format!(
         "{WORKFLOW_OPERATION_NAMESPACE}{}",
-        OPERATION.as_str()
+        operation.as_str()
     ))
 }
 
-fn checking_node(ticket: &Ticket) -> Result<NodeId, VoomError> {
+pub(super) fn checking_node(ticket: &Ticket) -> Result<NodeId, VoomError> {
     ticket.payload["node_id"]
         .as_str()
         .and_then(|node| node.parse().ok())
@@ -309,72 +394,80 @@ fn checking_node(ticket: &Ticket) -> Result<NodeId, VoomError> {
         .ok_or_else(|| VoomError::database(format!("check {} names no node", ticket.id)))
 }
 
-fn ticket_payload(
-    owner: NodeId,
-    original: &Located,
-    finished: &Located,
-) -> Result<Value, VoomError> {
-    let source = TicketStorageSource::Pair {
-        finished: (finished.location.rooted_address()?.0, finished.location.id),
-        original: (original.location.rooted_address()?.0, original.location.id),
-    };
-    let dispatch = MediaDispatch::CheckFinishedFile(MediaCheckFinishedFileDispatch {
-        schema: PROTOCOL_VERSION,
-        source: finished.source()?,
-        expected: finished.facts(),
-        original: original.source()?,
-        original_expected: original.facts(),
-    });
-    let mut rendered = Map::from_iter([
-        ("operation".to_owned(), json!(OPERATION.as_str())),
-        (
-            "source_file_version_id".to_owned(),
-            json!(finished.version.id),
-        ),
-        (
-            "original_file_version_id".to_owned(),
-            json!(original.version.id),
-        ),
-        (
-            "media_dispatch".to_owned(),
-            serde_json::to_value(dispatch).map_err(|error| {
-                VoomError::Internal(format!("encode the check of a file: {error}"))
-            })?,
-        ),
-    ]);
-    insert_storage_source(&mut rendered, &source);
-    WorkflowTicketPayload {
-        workflow_id: "original-check".to_owned(),
-        plan_id: format!("original-check-{}", finished.version.id),
-        node_id: owner.0.to_string(),
-        branch_id: format!("original-check-{}", finished.version.id),
-        operation: OPERATION,
-        rendered_payload: Value::Object(rendered),
-        timing: EffectiveTiming {
-            duration_ms: 1_000,
-            progress_interval_ms: 1_000,
-        },
-        source_file: None,
-        declared_artifact_access: declaration_for(OPERATION, Some(&source), None)?,
+impl Comparison<'_> {
+    fn payload(&self, dispatch: MediaDispatch) -> Result<Value, VoomError> {
+        let Self {
+            operation,
+            name,
+            original,
+            finished,
+            ..
+        } = *self;
+        let finished_location = finished
+            .location
+            .ok_or_else(|| VoomError::Internal("a finished file has no location".to_owned()))?;
+        let source = TicketStorageSource::Pair {
+            finished: (finished.root, finished_location),
+            original: (original.root, original.location),
+        };
+        let dispatch = serde_json::to_value(dispatch)
+            .map_err(|error| VoomError::Internal(format!("encode a comparison: {error}")))?;
+        let mut rendered = Map::from_iter([
+            ("operation".to_owned(), json!(operation.as_str())),
+            (
+                "source_file_version_id".to_owned(),
+                json!(finished.version.id),
+            ),
+            (
+                "original_file_version_id".to_owned(),
+                json!(original.version.id),
+            ),
+            ("media_dispatch".to_owned(), dispatch),
+        ]);
+        insert_storage_source(&mut rendered, &source);
+        WorkflowTicketPayload {
+            workflow_id: name.to_owned(),
+            plan_id: format!("{name}-{}", finished.version.id),
+            node_id: self.owner.0.to_string(),
+            branch_id: format!("{name}-{}", finished.version.id),
+            operation,
+            rendered_payload: Value::Object(rendered),
+            timing: EffectiveTiming {
+                duration_ms: 1_000,
+                progress_interval_ms: 1_000,
+            },
+            source_file: None,
+            declared_artifact_access: declaration_for(operation, Some(&source), None)?,
+        }
+        .to_ticket_payload()
+        .map_err(|error| VoomError::Config(error.to_string()))
     }
-    .to_ticket_payload()
-    .map_err(|error| VoomError::Config(error.to_string()))
 }
 
 impl Located {
-    fn root(&self) -> Result<StorageRootId, VoomError> {
-        Ok(self.location.rooted_address()?.0)
-    }
-
-    fn source(&self) -> Result<MediaSourceRef, VoomError> {
-        let (storage_root_id, locator) = self.location.rooted_address()?;
-        Ok(MediaSourceRef {
-            storage_root_id,
-            provider_relative_locator: locator.clone(),
+    pub(super) fn new(
+        version: FileVersion,
+        location: &FileLocation,
+        path: String,
+    ) -> Result<Self, VoomError> {
+        let (root, locator) = location.rooted_address()?;
+        Ok(Self {
+            version,
+            root,
+            locator: locator.clone(),
+            location: Some(location.id),
+            path,
         })
     }
 
-    fn facts(&self) -> VerifyArtifactExpectedFacts {
+    pub(super) fn source(&self) -> MediaSourceRef {
+        MediaSourceRef {
+            storage_root_id: self.root,
+            provider_relative_locator: self.locator.clone(),
+        }
+    }
+
+    pub(super) fn facts(&self) -> VerifyArtifactExpectedFacts {
         VerifyArtifactExpectedFacts {
             size_bytes: self.version.size_bytes,
             content_hash: self.version.content_hash.clone(),

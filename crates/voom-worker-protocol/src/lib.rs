@@ -58,8 +58,8 @@ pub use operations::check_finished_file::{
 pub use operations::dispatch::{
     MediaBackUpFileDispatch, MediaCheckFinishedFileDispatch, MediaDispatch,
     MediaExtractAudioDispatch, MediaExtractOutput, MediaPlannedOutput, MediaProbeDispatch,
-    MediaRemuxDispatch, MediaSourceRef, MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch,
-    MediaVerifyArtifactDispatch, decode_media_dispatch,
+    MediaRemuxDispatch, MediaScoreQualityDispatch, MediaSourceRef, MediaTranscodeAudioDispatch,
+    MediaTranscodeVideoDispatch, MediaVerifyArtifactDispatch, decode_media_dispatch,
 };
 pub use operations::hash_file::{HashFileRequest, HashFileResult, HashedSidecar};
 pub use operations::original_swap::{
@@ -88,6 +88,10 @@ pub use operations::scan_library::{
     MAX_PROGRESS_CANDIDATES, MAX_PROGRESS_PAYLOAD_BYTES, ScanCandidate, ScanCandidateFile,
     ScanLibraryRequest, ScanLibraryResult, ScanProgressDecodeError, decode_candidate_progress,
     encode_candidate_progress,
+};
+pub use operations::score_quality::{
+    Better, Hundredths, MeasureDescription, PictureChanges, PictureSize, ScoreQualityRequest,
+    ScoreQualityResult, ScorerDescription, ScorerFailure, ScorerResult, WeakScene, check_scores,
 };
 pub use operations::transcode_video::{
     EstimateOverSizeLimit, KeptOriginal, MissedTarget, OriginalKeptReason, OverSizeLimit,

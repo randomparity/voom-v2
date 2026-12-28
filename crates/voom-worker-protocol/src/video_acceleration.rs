@@ -7,6 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use voom_core::quality_target::QualityMetric;
 
+use crate::operations::score_quality::ScorerDescription;
+
 /// Per-process deadline for one `VideoToolbox` preflight stage.
 pub const VIDEOTOOLBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum sequential process stages in the `VideoToolbox` preflight graph. The tests of the quality
@@ -418,6 +420,9 @@ pub struct LocalWorkerBound {
     /// The quality metrics a startup check has proven (ADR 0176).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quality_metrics: Vec<QualityMetric>,
+    /// What the worker can score with `score_quality` (ADR 0189).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scorers: Vec<ScorerDescription>,
 }
 
 impl LocalWorkerBound {
@@ -438,6 +443,7 @@ impl LocalWorkerBound {
                     .map_err(|error| format!("invalid readiness address: {error}"))?,
                 accelerator: None,
                 quality_metrics: Vec::new(),
+                scorers: Vec::new(),
             },
             None => serde_json::from_str::<Self>(payload)
                 .map_err(|error| format!("invalid structured readiness metadata: {error}"))?,
@@ -447,6 +453,8 @@ impl LocalWorkerBound {
                 .validate_declaration()
                 .map_err(|message| format!("invalid accelerator readiness metadata: {message}"))?;
         }
+        ScorerDescription::check_list(&bound.scorers)
+            .map_err(|message| format!("invalid list of scorers: {message}"))?;
         Ok(bound)
     }
 }

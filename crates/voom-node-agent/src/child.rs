@@ -22,12 +22,12 @@ use voom_worker_protocol::{
 
 use crate::config::{WorkerConfig, WorkerDependencyPaths};
 use crate::tool_runs::{ToolRunQueue, ToolRunScope};
-use voom_core::quality_target::QualityMetric;
 use voom_worker_protocol::startup::{
     FFMPEG_PROFILE_ENV, FFPROBE_PROFILE_ENV, ffmpeg_startup_timeout, ffprobe_startup_timeout,
 };
 
-const READINESS_LIMIT_BYTES: usize = 4 * 1024;
+/// Holds an accelerator and a full list of scorers.
+const READINESS_LIMIT_BYTES: usize = 16 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const NVIDIA_STARTUP_TIMEOUT: Duration = Duration::from_mins(5);
 const RESTART_LIMIT: u8 = 3;
@@ -99,6 +99,8 @@ pub struct ChildSpec {
     dependencies: WorkerDependencyPaths,
     accelerator: Option<VideoAcceleratorDescriptor>,
     parallel_jobs: u32,
+    /// The agent goes on without this worker when it does not start.
+    only_scores: bool,
 }
 
 impl std::fmt::Debug for ChildSpec {
@@ -131,6 +133,7 @@ impl ChildSpec {
             accelerator: config.accelerator.clone(),
             credentials,
             parallel_jobs,
+            only_scores: config.only_scores(),
         }
     }
 
@@ -178,7 +181,7 @@ impl Drop for ToolGroup {
 pub struct RunningChild {
     spec: ChildSpec,
     endpoint: SocketAddrV4,
-    quality_metrics: Vec<QualityMetric>,
+    bound: LocalWorkerBound,
     client: Arc<HttpClient>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -208,10 +211,10 @@ impl RunningChild {
         self.endpoint
     }
 
-    /// The quality metrics this worker has proven at its start.
+    /// What this worker stated at its start.
     #[must_use]
-    pub fn quality_metrics(&self) -> &[QualityMetric] {
-        &self.quality_metrics
+    pub const fn bound(&self) -> &LocalWorkerBound {
+        &self.bound
     }
 
     #[must_use]
@@ -399,7 +402,8 @@ impl ChildSupervisor {
         }
     }
 
-    /// Start and authenticate every configured child concurrently.
+    /// Start and authenticate every configured child concurrently. A worker that only scores
+    /// quality and does not start is left out.
     ///
     /// # Errors
     ///
@@ -410,15 +414,24 @@ impl ChildSupervisor {
         for (index, spec) in specs.into_iter().enumerate() {
             let timeout = self.startup_deadline.timeout_for(&spec);
             let tool_runs = self.tool_runs.clone();
-            launches.spawn(async move { (index, launch(spec, timeout, tool_runs).await) });
+            launches.spawn(async move {
+                let only_scores = spec.only_scores;
+                (index, only_scores, launch(spec, timeout, tool_runs).await)
+            });
         }
 
         let mut children = (0..child_count).map(|_| None).collect::<Vec<_>>();
         let mut first_error = None;
         while let Some(joined) = launches.join_next().await {
             match joined {
-                Ok((index, Ok(child))) => children[index] = Some(child),
-                Ok((_, Err(error))) => {
+                Ok((index, _, Ok(child))) => children[index] = Some(child),
+                Ok((_, true, Err(error))) => tracing::error!(
+                    event = "scorer_worker_not_started",
+                    %error,
+                    "a worker that only scores quality did not start; the node agent goes on \
+                     without it until it is started again"
+                ),
+                Ok((_, false, Err(error))) => {
                     first_error.get_or_insert(error);
                 }
                 Err(error) => {
@@ -562,7 +575,7 @@ async fn launch(
             "spawned child has no stdout readiness pipe",
         ));
     };
-    let (endpoint, quality_metrics) = read_verified_endpoint(
+    let (endpoint, bound) = read_verified_endpoint(
         &mut child,
         stdout,
         startup_timeout,
@@ -604,7 +617,7 @@ async fn launch(
     Ok(RunningChild {
         spec,
         endpoint,
-        quality_metrics,
+        bound,
         client,
         child: Some(child),
         stdin: Some(stdin),
@@ -619,7 +632,7 @@ async fn read_verified_endpoint(
     startup_timeout: Duration,
     spec: &ChildSpec,
     tool_runs: Option<&ToolRunScope>,
-) -> Result<(SocketAddrV4, Vec<QualityMetric>), ChildError> {
+) -> Result<(SocketAddrV4, LocalWorkerBound), ChildError> {
     let readiness = match read_bound(stdout, startup_timeout, tool_runs).await {
         Ok(readiness) => readiness,
         Err(message) => {
@@ -640,7 +653,7 @@ async fn read_verified_endpoint(
             "readiness address must be IPv4 loopback",
         ));
     };
-    Ok((endpoint, readiness.quality_metrics))
+    Ok((endpoint, readiness))
 }
 
 fn apply_dependency_environment(command: &mut Command, dependencies: &WorkerDependencyPaths) {

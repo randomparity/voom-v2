@@ -113,3 +113,43 @@ async fn versions_lead_back_to_the_original_and_forward_on_request() {
     assert_eq!(ids_of(&back), [2, 1]);
     assert_eq!(back[0].paths[0].path, "/synthetic-2.mkv");
 }
+
+#[tokio::test]
+async fn all_encodes_that_led_to_a_file_give_their_profiles() {
+    let (pool, _tmp) = pool().await;
+    let mut tx = chain(&pool).await;
+    // Version 2 was encoded in the second try. Version 3 got another container and another encode.
+    for sql in [
+        "PRAGMA defer_foreign_keys = ON",
+        "INSERT INTO tickets (id, kind, state, priority, payload, result, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         SELECT value ->> 0, 'synthetic.workflow.operation.' || (value ->> 1), 'succeeded', 0, \
+             json_object('rendered_payload', json_object('resolved_profile', \
+                 json_object('name', value ->> 2))), \
+             json_object('status', value ->> 3), 1, '1970-01-01T00:00:00Z', \
+             '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z' \
+         FROM json_each('[[1, \"transcode_video\", \"refused\", \"kept_original\"], \
+             [2, \"transcode_video\", \"used\", \"transcoded\"], \
+             [3, \"remux\", \"other\", \"remuxed\"], \
+             [4, \"transcode_video\", \"not committed\", \"transcoded\"], \
+             [5, \"transcode_video\", \"again\", \"transcoded\"]]')",
+        "INSERT INTO workflow_file_phase_summaries (job_id, phase_ordinal, branch_id, \
+             ticket_ids, produced_file_version_id, produced_file_location_id, \
+             reprobe_snapshot_id, outcome, created_at) \
+         VALUES (1, 0, 'a', '[1, 2]', 2, 2, 1, 'committed', '1970-01-01T00:00:00Z'), \
+             (1, 1, 'a', '[3, 5]', 3, 3, 1, 'committed', '1970-01-01T00:00:00Z')",
+    ] {
+        run(&mut tx, sql).await;
+    }
+    let repo = SqliteFileHistoryRepo::new(pool.clone());
+
+    for (version, names) in [(1, &[][..]), (2, &["used"]), (3, &["again", "used"])] {
+        let found = repo
+            .encode_profiles_in_tx(&mut tx, FileVersionId(version))
+            .await
+            .unwrap();
+        let expected = names.iter().map(|name| serde_json::json!({"name": name}));
+        let expected: Vec<_> = expected.collect();
+        assert_eq!(found, expected, "version {version}");
+    }
+}

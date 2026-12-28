@@ -105,8 +105,11 @@ max_sessions = 2
 
 The same tagged contract accepts `nvidia` and `video_toolbox` descriptors with
 their backend-specific identity and probe results. Workers declaring any FFmpeg operation
-(`transcode_video`, `transcode_audio`, `extract_audio`, or `check_finished_file`) require both `ffmpeg_bin` and
-`ffprobe_bin`; a standalone `probe_file` worker requires only `ffprobe_bin`. An NVIDIA
+(`transcode_video`, `transcode_audio`, `extract_audio`, or `check_finished_file`) require both
+`ffmpeg_bin` and `ffprobe_bin`. A worker with `score_quality` may name them, and the bundled FFmpeg
+worker needs them; another scorer may not use FFmpeg at all. A worker whose only operation is
+`score_quality` does not stop the agent when it fails to start or ends too often: the agent goes on
+without it until its next start, and logs the reason. A standalone `probe_file` worker requires only `ffprobe_bin`. An NVIDIA
 worker also requires `nvidia_smi_bin = "/usr/bin/nvidia-smi"`. The agent clears the child
 environment, does not supply `PATH`, and injects only the absolute dependency paths needed
 by that worker as `VOOM_FFMPEG_BIN`, `VOOM_FFPROBE_BIN`, and `VOOM_NVIDIA_SMI_BIN`.

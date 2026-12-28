@@ -134,6 +134,9 @@ pub enum Command {
     /// Work with the originals of converted files.
     #[command(subcommand)]
     Original(OriginalCommand),
+    /// Score converted files against their originals.
+    #[command(subcommand)]
+    Quality(QualityCommand),
     /// List and inspect asset bundles and their members.
     #[command(subcommand)]
     Bundle(BundleCommand),

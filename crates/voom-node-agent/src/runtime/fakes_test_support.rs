@@ -65,6 +65,7 @@ pub(super) struct FakeControlPlane {
     pub(super) max_active_acquires: AtomicUsize,
     pub(super) acquire_notify: Notify,
     pub(super) failures: Mutex<Vec<FailureClass>>,
+    pub(super) failure_reasons: Mutex<Vec<String>>,
     pub(super) fail_gate: Mutex<Option<Arc<Notify>>>,
     pub(super) fail_started: Notify,
     pub(super) fail_started_count: AtomicUsize,
@@ -104,6 +105,7 @@ impl Default for FakeControlPlane {
             max_active_acquires: AtomicUsize::new(0),
             acquire_notify: Notify::new(),
             failures: Mutex::new(Vec::new()),
+            failure_reasons: Mutex::new(Vec::new()),
             fail_gate: Mutex::new(None),
             fail_started: Notify::new(),
             fail_started_count: AtomicUsize::new(0),
@@ -339,6 +341,9 @@ impl ControlPlaneApi for FakeControlPlane {
         let class = body["class"].as_str().and_then(FailureClass::from_wire_str);
         if let Some(class) = class {
             self.failures.lock().await.push(class);
+        }
+        if let Some(reason) = body["reason"].as_str() {
+            self.failure_reasons.lock().await.push(reason.to_owned());
         }
         self.fail_started_count.fetch_add(1, Ordering::SeqCst);
         self.fail_started.notify_waiters();

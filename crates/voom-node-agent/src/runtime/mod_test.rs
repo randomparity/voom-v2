@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use super::{AgentRuntime, TOOL_RUN_EXIT_LIMIT};
+#[cfg(unix)]
+use crate::runtime::coordinator::CRASH_LIMIT;
 use crate::runtime::coordinator::RESTART_DELAY;
 use crate::runtime::fakes_test_support::{AcquireMode, FakeControlPlane};
 use crate::runtime::fixtures_test_support::{
@@ -24,6 +26,8 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
+#[cfg(unix)]
+use voom_core::OperationKind;
 use voom_core::{FailureClass, NodeId, NodeIncarnationEndReason, WorkerId};
 use voom_worker_protocol::{
     ToolRunEnd, ToolRunReport, VaapiVideoAcceleratorDescriptor, VideoAcceleratorDescriptor,
@@ -245,6 +249,37 @@ async fn child_crash_restarts_only_after_every_held_lease_settles() {
         &[FailureClass::WorkerCrash, FailureClass::WorkerCrash]
     );
 
+    signal_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_goes_on_without_a_scoring_worker_that_ends_too_often() {
+    let fixture = ProcessWorkerFixture::new();
+    let control = Arc::new(FakeControlPlane::default());
+    let mut worker = fixture.worker(1);
+    worker.operations = vec![OperationKind::ScoreQuality];
+    let runtime = AgentRuntime::with_client(loaded_config_with_worker(worker), control.clone());
+    let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+    let running = tokio::spawn(async move { runtime.run_with_shutdowns(signal_rx).await });
+    let server = fixture.start_pending_server().await;
+
+    let starts = usize::try_from(CRASH_LIMIT).unwrap() + 1;
+    for ended in 1..=starts {
+        wait_for_event_count(control.as_ref(), "readiness:ready", ended).await;
+        fixture.crash();
+        wait_for_event_count(control.as_ref(), "readiness:not_ready", ended).await;
+    }
+    tokio::time::sleep(RESTART_DELAY * 2).await;
+
+    assert!(!running.is_finished(), "the agent has ended");
+    assert_eq!(fixture.start_count(), starts);
     signal_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), running)
         .await

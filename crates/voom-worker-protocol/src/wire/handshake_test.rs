@@ -2,17 +2,17 @@ use super::*;
 use crate::ProtocolError;
 
 #[test]
-fn protocol_version_is_eighteen_for_inventory_scans() {
-    assert_eq!(voom_core::PROTOCOL_VERSION, 18);
+fn protocol_version_is_nineteen_for_scorers() {
+    assert_eq!(voom_core::PROTOCOL_VERSION, 19);
 }
 
 #[test]
-fn previous_worker_cannot_negotiate_without_inventory_scans() {
+fn previous_worker_cannot_negotiate_without_scorers() {
     assert!(matches!(
-        negotiate(17),
+        negotiate(18),
         Err(ProtocolError::UnsupportedProtocolVersion {
-            offered: 17,
-            expected: 18
+            offered: 18,
+            expected: 19
         })
     ));
 }

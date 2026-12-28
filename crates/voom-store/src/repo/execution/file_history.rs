@@ -4,7 +4,9 @@ use serde_json::Value;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 use time::OffsetDateTime;
-use voom_core::{FileVersionId, JobId, LeaseId, StorageRootId, TicketId, VoomError, WorkerId};
+use voom_core::{
+    FileVersionId, JobId, LeaseId, StorageRootId, TicketId, TicketOperation, VoomError, WorkerId,
+};
 
 use super::Repository;
 use super::common::{i64_from_u64, map_row_err, parse_iso8601, u64_from_i64};
@@ -260,13 +262,14 @@ impl SqliteFileHistoryRepo {
         .collect()
     }
 
-    /// The checks of one of the versions as a finished file (ADR 0183), newest first.
+    /// The work of `kind` that compared one of the versions with its original, newest first.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
     pub async fn checks_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
+        kind: &TicketOperation,
         versions: &[FileVersionId],
     ) -> Result<Vec<WorkRecord>, VoomError> {
         sqlx::query(
@@ -277,15 +280,51 @@ impl SqliteFileHistoryRepo {
                      json_extract(payload, '$.rendered_payload.source_file_version_id') \
                          AS source_id \
                  FROM tickets \
-                 WHERE kind = 'synthetic.workflow.operation.check_finished_file') \
+                 WHERE kind = ?) \
              WHERE source_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
         )
+        .bind(kind.as_str())
         .bind(ids(versions)?)
         .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("file history: checks", error))?
         .iter()
         .map(work)
+        .collect()
+    }
+
+    /// The video settings of every encode that `version` comes from, itself or through the versions
+    /// between it and its original, the newest first.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn encode_profiles_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+    ) -> Result<Vec<Value>, VoomError> {
+        sqlx::query_scalar::<_, String>(
+            "WITH RECURSIVE steps(id, parent) AS ( \
+                 SELECT id, produced_from_version_id FROM file_versions WHERE id = ? \
+                 UNION ALL \
+                 SELECT made.id, made.produced_from_version_id \
+                 FROM steps JOIN file_versions made ON made.id = steps.parent) \
+             SELECT json_extract(tickets.payload, '$.rendered_payload.resolved_profile') AS profile \
+             FROM steps CROSS JOIN workflow_file_phase_summaries AS phases \
+                 ON phases.produced_file_version_id = steps.id AND phases.outcome = 'committed' \
+             CROSS JOIN json_each(phases.ticket_ids) AS worked \
+             CROSS JOIN tickets ON tickets.id = worked.value \
+             WHERE tickets.kind = 'synthetic.workflow.operation.transcode_video' \
+                 AND json_extract(tickets.result, '$.status') = 'transcoded' \
+                 AND profile IS NOT NULL \
+             ORDER BY tickets.id DESC",
+        )
+        .bind(id(version.0)?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("file history: encodes", error))?
+        .iter()
+        .map(|profile| json(profile))
         .collect()
     }
 
@@ -380,6 +419,27 @@ impl SqliteFileHistoryRepo {
             })
         })
         .collect()
+    }
+
+    /// The newest probed facts of a file version, without the raw `ffprobe` output.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the row cannot be read.
+    pub async fn newest_facts_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+    ) -> Result<Option<Value>, VoomError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT json_remove(payload, '$.raw') FROM media_snapshots \
+             WHERE file_version_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(id(version.0)?)
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("file history: newest facts", error))?
+        .map(|facts| json(&facts))
+        .transpose()
     }
 
     /// The probed facts of a media snapshot, without the raw `ffprobe` output.

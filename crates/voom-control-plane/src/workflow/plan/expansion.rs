@@ -149,7 +149,7 @@ pub(crate) async fn expand_quality_completion(
             branch_id: branch_id.to_owned(),
             path: rendered_path(&quality_payload)?,
             probe_codec: None,
-            // score_quality is not byte-touching and declares nothing, but it
+            // This step is not byte-touching and declares nothing, but it
             // carries the source — which is what makes these children renderable.
             storage_source: Some(parent_storage_source(&quality_payload)?),
             source_file: quality_payload.source_file,

@@ -652,6 +652,7 @@ fn media_operations_are_exactly_the_byte_touching_set() {
         "back_up_file",
         "verify_artifact",
         "check_finished_file",
+        "score_quality",
     ] {
         assert!(is_media_dispatch_operation(operation));
     }
@@ -736,7 +737,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 18")
+            if reason.contains("media dispatch schema 3 does not match protocol version 19")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }
@@ -1427,6 +1428,18 @@ async fn a_kept_original_completes_without_an_output() {
 }
 
 fn check_payload(original: &str) -> JsonValue {
+    comparison_payload(OperationKind::CheckFinishedFile, original, json!({}))
+}
+
+fn score_payload(original: &str) -> JsonValue {
+    let scoring = json!({
+        "scorers": ["acme.faces"],
+        "changes": {"deinterlaced": true, "new_size": null},
+    });
+    comparison_payload(OperationKind::ScoreQuality, original, scoring)
+}
+
+fn comparison_payload(operation: OperationKind, original: &str, more: JsonValue) -> JsonValue {
     let facts = |bytes: &[u8]| {
         json!({
             "size_bytes": bytes.len(), "content_hash": hash_of(bytes),
@@ -1435,21 +1448,29 @@ fn check_payload(original: &str) -> JsonValue {
     };
     let source =
         |locator: &str| json!({"storage_root_id": 1, "provider_relative_locator": locator});
-    let envelope = json!({
-        "operation": "check_finished_file",
+    let mut envelope = json!({
+        "operation": operation.as_str(),
         "schema": voom_core::PROTOCOL_VERSION,
         "source": source("media/source.mkv"),
         "expected": facts(SOURCE_BYTES),
         "original": source(original),
         "original_expected": facts(b"original"),
     });
+    let JsonValue::Object(more) = more else {
+        unreachable!("{more}");
+    };
+    envelope.as_object_mut().unwrap().extend(more);
+    let mut rendered = json!({"media_dispatch": envelope});
+    if operation == OperationKind::ScoreQuality {
+        rendered["original_storage_root_id"] = json!(1);
+    }
     voom_control_plane::workflow::WorkflowTicketPayload::new_for_test(
         "media-workflow",
         "media-plan",
         "media-node",
         "media-branch",
-        OperationKind::CheckFinishedFile,
-        json!({"media_dispatch": envelope}),
+        operation,
+        rendered,
     )
     .to_ticket_payload()
     .unwrap()
@@ -1513,4 +1534,78 @@ async fn a_check_whose_original_is_outside_the_root_reaches_no_worker() {
 
     assert!(matches!(outcome, super::LeaseOutcome::Failure(_, _, _)));
     assert!(recorded_requests(&worker).await.is_empty());
+}
+
+fn scores() -> JsonValue {
+    json!({"scores": [{"scorer": "acme.faces", "version": "1", "values": {"found": 700}}]})
+}
+
+#[tokio::test]
+async fn a_scorer_gets_both_files_and_what_was_changed_on_purpose() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    std::fs::create_dir(root.path().join(".voom-held")).unwrap();
+    std::fs::write(root.path().join(".voom-held/original.mkv"), b"original").unwrap();
+    let worker =
+        ScriptedMediaWorker::new(Box::new(|request| result_frame(request.lease_id, scores())));
+
+    let outcome = run_operation(
+        &root,
+        worker.clone(),
+        registry_with(None),
+        "score_quality",
+        score_payload(".voom-held/original.mkv"),
+    )
+    .await;
+
+    let super::LeaseOutcome::Complete(result) = outcome else {
+        unreachable!("{outcome:?}");
+    };
+    assert_eq!(result["scores"], scores()["scores"]);
+    let requests = recorded_requests(&worker).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, OperationKind::ScoreQuality);
+    let sent = &requests[0].1;
+    assert_eq!(sent["scorers"], json!(["acme.faces"]));
+    assert_eq!(sent["changes"]["deinterlaced"], true);
+    let original = sent["original_path"].as_str().unwrap();
+    assert!(original.ends_with(".voom-held/original.mkv"), "{original}");
+}
+
+#[tokio::test]
+async fn scores_of_a_file_that_is_not_the_recorded_one_are_refused() {
+    for (changed, during) in [
+        ("original.mkv", false),
+        ("original.mkv", true),
+        ("media/source.mkv", true),
+    ] {
+        let root = TempDir::new().unwrap();
+        write_source(&root);
+        std::fs::write(root.path().join("original.mkv"), b"original").unwrap();
+        let path = root.path().join(changed);
+        if !during {
+            std::fs::write(&path, b"0riginal").unwrap();
+        }
+        let worker = ScriptedMediaWorker::new(Box::new(move |request| {
+            assert!(during, "the worker must not start");
+            std::fs::write(&path, b"changed").unwrap();
+            result_frame(request.lease_id, scores())
+        }));
+
+        let outcome = run_operation(
+            &root,
+            worker.clone(),
+            registry_with(None),
+            "score_quality",
+            score_payload("original.mkv"),
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, super::LeaseOutcome::Failure(_, _, _)),
+            "{changed} {during}: {outcome:?}"
+        );
+        let started = recorded_requests(&worker).await.len();
+        assert_eq!(started, usize::from(during));
+    }
 }

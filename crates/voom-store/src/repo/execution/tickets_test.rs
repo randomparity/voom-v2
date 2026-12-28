@@ -1019,7 +1019,7 @@ async fn workflow_ticket_facts_count_ready_node_local_media_operations() {
         .unwrap();
     // Two ready tickets: one envelope-gated media operation, one ordinary
     // synthetic operation. Only the media operation counts as node-local.
-    for (node_id, operation) in [("media", "transcode_video"), ("plain", "score_quality")] {
+    for (node_id, operation) in [("media", "transcode_video"), ("plain", "identify_media")] {
         let ticket = repo
             .create(NewTicket {
                 job_id: Some(job.id),

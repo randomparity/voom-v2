@@ -89,9 +89,20 @@ impl WorkflowTicketPayload {
             if operation == OperationKind::CheckFinishedFile {
                 source = TicketStorageSource::Pair {
                     finished: (StorageRootId(root), FileLocationId(location)),
-                    original: (StorageRootId(root), FileLocationId(location + 1)),
+                    original: (StorageRootId(root), Some(FileLocationId(location + 1))),
                 };
                 insert_storage_source(object, &source);
+            }
+            let original_root = object
+                .get("original_storage_root_id")
+                .and_then(Value::as_u64);
+            if operation == OperationKind::ScoreQuality
+                && let Some(original_root) = original_root
+            {
+                source = TicketStorageSource::Pair {
+                    finished: (StorageRootId(root), FileLocationId(location)),
+                    original: (StorageRootId(original_root), None),
+                };
             }
             declared_artifact_access =
                 declare(operation, Some(&source), destination, &mut rendered_payload)
@@ -264,15 +275,28 @@ impl WorkflowTicketPayload {
     fn rendered_source(&self) -> Result<TicketStorageSource, WorkflowTicketPayloadError> {
         let storage_root_id = self.rendered_root("source_storage_root_id")?;
         let location = self.rendered_location("source_location_id")?;
-        if self.operation == OperationKind::CheckFinishedFile {
+        // A score without a dispatch is from the default plan, which names one file.
+        let is_pair = self.operation == OperationKind::CheckFinishedFile
+            || self.operation == OperationKind::ScoreQuality
+                && (self
+                    .rendered_payload
+                    .get("original_storage_root_id")
+                    .is_some()
+                    || self.rendered_payload.get("media_dispatch").is_some());
+        if is_pair {
             let original_root = self.rendered_root("original_storage_root_id")?;
             let original = self.rendered_location("original_location_id")?;
-            let (Some(location), Some(original)) = (location, original) else {
-                return Err(WorkflowTicketPayloadError::new(
-                    "check_finished_file requires rendered_payload.source_location_id and \
-                     original_location_id",
-                ));
+            let missing = |field: &str| {
+                WorkflowTicketPayloadError::new(format!(
+                    "{} requires rendered_payload.{field}",
+                    self.operation.as_str()
+                ))
             };
+            let location = location.ok_or_else(|| missing("source_location_id"))?;
+            // Only a score can read a held original, which has no location.
+            if original.is_none() && self.operation != OperationKind::ScoreQuality {
+                return Err(missing("original_location_id"));
+            }
             return Ok(TicketStorageSource::Pair {
                 finished: (storage_root_id, location),
                 original: (original_root, original),

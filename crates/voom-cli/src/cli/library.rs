@@ -1,4 +1,5 @@
 use clap::{Args, Subcommand};
+use voom_control_plane::file::QualityLimit;
 
 use super::vocab::{
     BackupStatusArg, HiddenFilePolicyArg, LibraryMediaKindArg, LibraryScanModeArg,
@@ -268,6 +269,51 @@ pub struct OriginalSelection {
     /// Every file this job worked on, one after the other.
     #[arg(long)]
     pub job: Option<u64>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum QualityCommand {
+    /// Compare converted files with their originals picture by picture and store the scores.
+    /// Changes no file.
+    Score(QualityScoreArgs),
+    /// List the newest scores of each file.
+    List {
+        /// Only the files this job worked on.
+        #[arg(long)]
+        job: Option<u64>,
+        /// Only files that miss this limit or have no value for it, the worst first, such as
+        /// "banding.added <= 2". Can be given more than once.
+        #[arg(long, value_name = "LIMIT")]
+        require: Vec<QualityLimit>,
+    },
+    /// Show the newest scores of one file and its weakest scenes.
+    Show {
+        /// The original or the converted file, by the path its owner node uses.
+        path: String,
+        /// The storage root to look in, when several nodes have a file at the path.
+        #[arg(long)]
+        root: Option<u64>,
+    },
+}
+
+#[derive(clap::Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("selection").required(true).args(["path", "job"])))]
+pub struct QualityScoreArgs {
+    /// The original or the converted file, by the path its owner node uses.
+    pub path: Option<String>,
+    /// The storage root to look in, when several nodes have a file at the path.
+    #[arg(long, conflicts_with = "job")]
+    pub root: Option<u64>,
+    /// Every converted file this job worked on.
+    #[arg(long)]
+    pub job: Option<u64>,
+    /// Use this scorer, such as `vmaf`. Can be given more than once. Without it, all scorers of the
+    /// node's running workers are used.
+    #[arg(long, value_name = "NAME")]
+    pub scorer: Vec<String>,
+    /// Exit after requesting; `voom quality show` has the scores later.
+    #[arg(long)]
+    pub no_wait: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]

@@ -73,7 +73,7 @@ impl WorkflowPlan {
                 operation("probe", OperationKind::ProbeFile, &["scan"], source),
                 operation("hash", OperationKind::HashFile, &["scan"], source),
                 operation("identity", OperationKind::IdentifyMedia, &["scan"], source),
-                operation("quality", OperationKind::ScoreQuality, &["probe"], source),
+                operation("quality", OperationKind::IdentifyMedia, &["probe"], source),
                 selected_operation(
                     "remux",
                     OperationKind::Remux,

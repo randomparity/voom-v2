@@ -167,6 +167,7 @@ async fn a_declared_remote_worker_is_not_ready_until_child_startup_is_persisted(
         worker_id: activation.workers[0].worker_id,
         readiness: WorkerReadiness::Ready,
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     })
     .await
     .unwrap();
@@ -1850,6 +1851,7 @@ async fn activate_owner_node(
             worker_id: worker.worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap();
@@ -1904,6 +1906,7 @@ async fn activate_accelerated_owner_with_file(
         worker_id: activation.workers[0].worker_id,
         readiness: WorkerReadiness::Ready,
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     })
     .await
     .unwrap();

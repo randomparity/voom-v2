@@ -46,7 +46,7 @@ pub fn render_default_payload_with_fan_out(
             "path": "/library",
             "fan_out_count": fan_out_count,
         }),
-        OperationKind::ProbeFile => {
+        OperationKind::ProbeFile | OperationKind::IdentifyMedia => {
             let mut payload = json!({ "path": branch.path });
             if let Some(codec) = &branch.probe_codec {
                 payload["codec"] = json!(codec);
@@ -54,26 +54,13 @@ pub fn render_default_payload_with_fan_out(
             payload
         }
         OperationKind::HashFile
-        | OperationKind::IdentifyMedia
         | OperationKind::BackUpFile
         | OperationKind::VerifyArtifact
         | OperationKind::CheckFinishedFile
+        | OperationKind::ScoreQuality
         | OperationKind::ExtractAudio
         | OperationKind::TranscodeAudio
         | OperationKind::DeleteArtifact => json!({ "path": branch.path }),
-        OperationKind::ScoreQuality => {
-            let codec = branch.probe_codec.as_ref().ok_or_else(|| {
-                BindingError::new(format!(
-                    "probe codec missing for branch `{}`",
-                    branch.branch_id
-                ))
-            })?;
-            json!({
-                "path": branch.path,
-                "profile": "default",
-                "codec": codec,
-            })
-        }
         OperationKind::Remux => json!({
             "path": branch.path,
             "container": "mkv",
@@ -379,9 +366,11 @@ pub(crate) fn insert_storage_source(object: &mut Map<String, Value>, source: &Ti
             object.insert("source_location_id".to_owned(), json!(file_location_id));
         }
         TicketStorageSource::Pair { finished, original } => {
-            for (name, (root, location)) in [("source", finished), ("original", original)] {
-                object.insert(format!("{name}_storage_root_id"), json!(root));
-                object.insert(format!("{name}_location_id"), json!(location));
+            object.insert("source_storage_root_id".to_owned(), json!(finished.0));
+            object.insert("source_location_id".to_owned(), json!(finished.1));
+            object.insert("original_storage_root_id".to_owned(), json!(original.0));
+            if let Some(location) = original.1 {
+                object.insert("original_location_id".to_owned(), json!(location));
             }
         }
     }

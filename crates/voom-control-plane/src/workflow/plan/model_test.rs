@@ -63,7 +63,7 @@ fn validation_rejects_cycles() {
     let plan = plan_with_nodes([
         node("scan", OperationKind::ScanLibrary, ["quality"]),
         node("probe", OperationKind::ProbeFile, ["scan"]),
-        node("quality", OperationKind::ScoreQuality, ["probe"]),
+        node("quality", OperationKind::IdentifyMedia, ["probe"]),
     ]);
 
     let err = plan.validate().unwrap_err();

@@ -19,7 +19,10 @@ use voom_store::repo::library::libraries::{LibraryMediaKind, NewLibrary};
 use voom_store::repo::library::library_roots::{
     HiddenFilePolicy, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
 };
-use voom_worker_protocol::{VaapiVideoAcceleratorDescriptor, VideoAcceleratorDescriptor};
+use voom_worker_protocol::{
+    Better, MeasureDescription, ScorerDescription, VaapiVideoAcceleratorDescriptor,
+    VideoAcceleratorDescriptor,
+};
 
 use crate::cases::workers::nodes::RegisterNodeInput;
 use crate::log_capture::LogBuffer;
@@ -66,6 +69,7 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
             worker_id: WorkerId(u64::MAX),
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -83,6 +87,7 @@ async fn worker_readiness_is_fenced_authenticated_and_reversible() {
             worker_id,
             readiness,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap();
@@ -156,6 +161,7 @@ async fn a_ready_worker_replaces_the_quality_metrics_of_its_earlier_start() {
             worker_id,
             readiness,
             quality_metrics: reported,
+            scorers: Vec::new(),
         })
         .await
         .unwrap();
@@ -170,6 +176,92 @@ async fn a_ready_worker_replaces_the_quality_metrics_of_its_earlier_start() {
             .map(|capability| &capability.extra)
             .collect();
         assert_eq!(own, [&json!({"kept": 1, "quality_metrics": stored})]);
+    }
+}
+
+#[tokio::test]
+async fn a_ready_worker_replaces_the_scorers_of_its_earlier_start() {
+    let scorer = |name: &str| ScorerDescription {
+        name: name.to_owned(),
+        version: "1".to_owned(),
+        measures: vec![MeasureDescription {
+            name: "average".to_owned(),
+            better: Better::Higher,
+            min: 0,
+            max: 100,
+            meaning: "likeness".to_owned(),
+        }],
+    };
+    let (faces, grain) = (scorer("acme.faces"), scorer("acme.grain"));
+    let (cp, _clock, _tmp) = cp_with_manual_clock(T0).await;
+    let registered = cp
+        .register_node(RegisterNodeInput {
+            name: "scorers".to_owned(),
+            kind: NodeKind::Remote,
+            heartbeat_ttl_seconds: 60,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    let activation = cp
+        .remote_activate(activation_input(
+            registered.node.id,
+            registered.token.clone(),
+        ))
+        .await
+        .unwrap();
+    let worker_id = activation.workers[0].worker_id;
+    let score = TicketOperation::from(OperationKind::ScoreQuality);
+    let mut tx = voom_store::test_support::begin_test_tx(cp.pool_for_test())
+        .await
+        .unwrap();
+    cp.workers()
+        .record_capability_in_tx(
+            &mut tx,
+            NewCapability {
+                worker_id,
+                operation: score.clone(),
+                codecs: Vec::new(),
+                hardware: Vec::new(),
+                artifact_access: Vec::new(),
+                extra: json!({"kept": 1}),
+            },
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    for (readiness, reported, stored) in [
+        (
+            WorkerReadiness::Ready,
+            vec![faces.clone(), grain.clone()],
+            json!([faces, grain]),
+        ),
+        (WorkerReadiness::NotReady, vec![], json!([faces, grain])),
+        (WorkerReadiness::Ready, vec![], json!([])),
+    ] {
+        cp.remote_worker_readiness(RemoteWorkerReadinessInput {
+            node_id: registered.node.id,
+            token: registered.token.clone(),
+            incarnation_id: activation.incarnation_id,
+            worker_id,
+            readiness,
+            quality_metrics: Vec::new(),
+            scorers: reported,
+        })
+        .await
+        .unwrap();
+        let history = cp
+            .workers()
+            .operation_capability_history(&score)
+            .await
+            .unwrap();
+        let own: Vec<_> = history
+            .iter()
+            .filter(|capability| capability.worker_id == worker_id)
+            .map(|capability| &capability.extra)
+            .collect();
+        assert_eq!(own, [&json!({"kept": 1, "scorers": stored})]);
     }
 }
 
@@ -208,6 +300,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -221,6 +314,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -239,6 +333,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -258,6 +353,7 @@ async fn worker_readiness_rejects_wrong_incarnation_node_and_expired_heartbeat()
             worker_id,
             readiness: WorkerReadiness::Ready,
             quality_metrics: Vec::new(),
+            scorers: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -1735,6 +1831,7 @@ async fn acquire_hash_work(
         worker_id: activated.workers[1].worker_id,
         readiness: WorkerReadiness::Ready,
         quality_metrics: Vec::new(),
+        scorers: Vec::new(),
     })
     .await
     .unwrap();

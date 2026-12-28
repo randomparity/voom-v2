@@ -22,7 +22,7 @@ pub(crate) const CONVERTED: FileVersionId = FileVersionId(2);
 pub(crate) const ASSET: FileAssetId = FileAssetId(1);
 
 /// Job 90 made version 2 from version 1 in the only phase of its policy, with ticket 90.
-const CONVERSION: [&str; 5] = [
+pub(crate) const CONVERSION: [&str; 5] = [
     "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
      VALUES (90, 'k', 'succeeded', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     "INSERT INTO workflow_file_run_starts VALUES (90, 'film', 1, 0)",

@@ -90,6 +90,11 @@ async fn rejected_completion_fails_the_held_lease_as_a_malformed_result() {
         control.failures.lock().await.as_slice(),
         &[FailureClass::MalformedWorkerResult]
     );
+    let reasons = control.failure_reasons.lock().await;
+    assert!(
+        reasons[0].contains("artifact access validation missing"),
+        "{reasons:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
