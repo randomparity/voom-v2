@@ -5387,4 +5387,174 @@ mod inventory {
         w.legacy(film(1), false).await;
         assert_eq!(w.proof().await, (None, None));
     }
+
+    // Put the two constrained entries on opposite sides of the page
+    // boundary. The padding has no live delivery to constrain indexing.
+    fn separated_listings(size: u64) -> Vec<ScanObservation> {
+        let mut files = vec![film(size)];
+        for n in 0..255 {
+            files.push(observation(&format!("pad-{n}.mkv")));
+        }
+        let mut last = observation("z.mkv");
+        last.size_bytes = size;
+        files.push(last);
+        files
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_cannot_mix_indexed_and_first_listings_across_pages() {
+        for lost in ["film.mkv", "z.mkv"] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.alias("z.mkv").await;
+            let full = w.start(ScanScope::Full).await;
+            w.record(full, separated_listings(2), false).await.unwrap();
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, separated_listings(1), false).await.unwrap();
+            // Both changed sizes require a hold if this batch was indexed.
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("{LOST_HOLD} WHERE provider_relative_locator='{lost}'"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_accepts_two_equal_first_sizes_before_indexing() {
+        let mut w = Walks::new().await;
+        w.alias("z.mkv").await;
+        let full = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(full, 0, 'a', separated_listings(2)))
+            .await
+            .unwrap();
+        w.finish(full).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, separated_listings(1), false).await.unwrap();
+        w.finish(id).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_cannot_stop_indexing_after_a_required_change() {
+        for separate_sessions in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.alias("z.mkv").await;
+            let first = w.start(ScanScope::Full).await;
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![film(2)]))
+                .await
+                .unwrap();
+            let second = if separate_sessions {
+                w.interrupt(first).await;
+                w.start(ScanScope::Full).await
+            } else {
+                first
+            };
+            let mut z = observation("z.mkv");
+            z.size_bytes = 2;
+            w.record(second, vec![z], false).await.unwrap();
+            w.interrupt(second).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1), observation("z.mkv")], false)
+                .await
+                .unwrap();
+            // The newer batch created z first. A legacy film followed by
+            // an indexed z is valid even in this reverse entry order.
+            w.prepare(id).await;
+            let location = w.location;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!(
+                    "UPDATE inventory_entries SET withheld_location_id=
+                 CASE WHEN provider_relative_locator='film.mkv' THEN {location} END"
+                ),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_lower_delivery_is_proven_by_a_higher_hold() {
+        for earlier_batch in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let full = w.start(ScanScope::Full).await;
+            w.record(full, separated_listings(2), false).await.unwrap();
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.alias("film.mkv").await;
+            w.alias("z.mkv").await;
+            let mut listings = separated_listings(1);
+            if earlier_batch {
+                w.record(id, vec![listings.pop().unwrap()], false)
+                    .await
+                    .unwrap();
+            }
+            w.record(id, listings, false).await.unwrap();
+            w.prepare(id).await;
+            // z's higher ID proves film existed by this lookup despite
+            // the empty start. Its hold also requires indexing the full batch.
+            w.rejects_completion(&pool, id,
+                "UPDATE inventory_entries SET withheld_location_id=NULL WHERE provider_relative_locator='film.mkv'"
+            ).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_does_not_borrow_delivery_from_later_acceptance() {
+        for separate_acceptances in [false, true] {
+            let mut w = Walks::new().await;
+            w.retire(w.location).await;
+            let full = w.start(ScanScope::Full).await;
+            w.record(full, separated_listings(2), false).await.unwrap();
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            let mut listings = separated_listings(1);
+            if separate_acceptances {
+                let z = listings.pop().unwrap();
+                w.record(id, listings, false).await.unwrap();
+                w.alias("film.mkv").await;
+                w.alias("z.mkv").await;
+                w.record(id, vec![z], false).await.unwrap();
+            } else {
+                w.alias("z.mkv").await;
+                w.record(id, listings, false).await.unwrap();
+                w.alias("film.mkv").await;
+            }
+            assert_eq!(w.proof().await, (None, None));
+            w.finish(id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_unmarked_predecessor_excludes_an_earlier_index() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.alias("z.mkv").await;
+        let full = w.start(ScanScope::Full).await;
+        w.record(full, vec![film(2)], false).await.unwrap();
+        let mut z = observation("z.mkv");
+        z.size_bytes = 2;
+        w.record(full, vec![z.clone()], false).await.unwrap();
+        w.finish(full).await;
+        let id = w.start(ScanScope::Inventory).await;
+        z.size_bytes = 3;
+        w.record(id, vec![film(1), z], false).await.unwrap();
+        // Either rule can explain z's hold. Film requires indexing at
+        // sequence zero, which rules out an unprocessed second batch.
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE sequence=1",
+        )
+        .await;
+    }
 }
