@@ -797,9 +797,13 @@ phase quality {
   A file that has a result is not scored again. If a scorer failed, repeat it with
   `voom quality score`. If you change a limit, scored files keep the old one; use
   `voom quality list --require` to see what the new one means for them.
-- Bad or missing scores never make a run fail.
-- If no worker of the node has a scorer of the policy, the file is blocked before its conversion. If
+- Bad scores never make a run fail.
+- If no worker of the node has a scorer of the policy, the file is blocked before its first change. If
   the worker is only offline, the run waits for it. `voom job cancel` ends the wait.
+- If a scorer is removed after the run has changed the file, the run finishes the file, which then
+  counts as `not_scored`. A file from an earlier run is blocked until the scorer is there.
+- A later policy without limits does not end a review. The limits, scores and decision of a converted
+  file also count for a file that is made from it, until that one is scored.
 - Video with a changing frame rate keeps every frame, because frames are compared by position.
 
 Scoring reads the whole film once more. An episode takes about five minutes with all three scorers.
@@ -1317,8 +1321,9 @@ voom quality list --require "vmaf.worst_scenes >= 88" --require "banding.added <
 ```
 
 The exit code of `score` is 2 if a scorer failed; the reason is in the output, together with the scores
-of the others. `banding` cannot judge very small pictures, such as 176x144. HDR video is not scored. If the original is replaced while its check waits, the check
-fails; request it again.
+of the others. `banding` cannot judge very small pictures, such as 176x144. HDR video is not scored. A check that no worker has
+started ends when the original is replaced or put back, or when the file is accepted or rejected.
+Request it again if you still want it.
 
 If the policy that made the file has limits, they apply here too. The result then has a `verdict`, and
 `missed` names the limits that were not met. Other files get numbers only.
@@ -1355,11 +1360,13 @@ weakest scenes with `voom quality show "<path>"`, compare them in a player, then
   `--retest`. The converted file stays on the disk, and the answer has its `path`: delete it if you
   do not want it, since a scan that covers its folder takes it in as a new file.
 
-Both close the issue. A decision counts until the file is scored again. `voom quality score` scores a
+Both close the issue. They also work while a check waits for a worker, but not while one runs. A
+decision counts until the file is scored again. `voom quality score` scores a
 file again, for example after a scorer failed.
 
 If the converted file has replaced its original already, `reject` is refused; `voom original undo` puts
-the original back. With `on_low: review`, a held original is not deleted until you have decided.
+the original back. With `on_low: review`, a held original is not deleted until you have decided,
+also while a new check waits.
 
 ### Replace an original with its converted file
 

@@ -34,26 +34,44 @@ pub(super) fn plan(
     }
 }
 
-/// An encode that nobody could score afterwards is not started. A score compares frames by their
-/// position, so the encoder must keep each one.
-pub(super) fn prepare_encode(
+/// A score compares frames by their position, so the encoder must keep each one.
+pub(super) fn keep_every_frame(mut plan: OperationPlan) -> OperationPlan {
+    if plan.status == NodeStatus::Planned {
+        plan.operation_payload["keep_every_frame"] = json!(true);
+    }
+    plan
+}
+
+/// Does not start to convert a file that nobody could score afterwards. A file that was converted
+/// already gets its other steps, but no further encode.
+pub(super) fn require_scorers(
     mut plan: OperationPlan,
     phase_name: &str,
     snapshot: &MediaSnapshotInput,
     scoring: &[VideoScoring],
 ) -> OperationPlan {
-    if plan.status != NodeStatus::Planned {
+    let is_encode = plan.operation_kind == PlanOperationKind::TranscodeVideo;
+    if plan.status != NodeStatus::Planned || !changes_file(plan.operation_kind) {
         return plan;
     }
-    if let Some(missing) = of(snapshot, scoring).and_then(|scoring| scoring.missing.as_ref()) {
+    let scoring = of(snapshot, scoring).filter(|scoring| is_encode || !scoring.due);
+    if let Some(missing) = scoring.and_then(|scoring| scoring.missing.as_ref()) {
         let diagnostic = diagnostic(phase_name, snapshot, plan.operation_kind, missing);
         plan.status = NodeStatus::Blocked;
         plan.status_reason.clone_from(missing);
         plan.capability = None;
         return plan.with_diagnostic(diagnostic);
     }
-    plan.operation_payload["keep_every_frame"] = json!(true);
     plan
+}
+
+fn changes_file(kind: PlanOperationKind) -> bool {
+    !matches!(
+        kind,
+        PlanOperationKind::ExtractAudio
+            | PlanOperationKind::VerifyArtifact
+            | PlanOperationKind::ScoreVideo
+    )
 }
 
 fn of<'a>(snapshot: &MediaSnapshotInput, scoring: &'a [VideoScoring]) -> Option<&'a VideoScoring> {

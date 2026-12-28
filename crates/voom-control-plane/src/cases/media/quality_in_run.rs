@@ -2,8 +2,9 @@
 //! (ADR 0189).
 
 use std::collections::btree_map::{BTreeMap, Entry};
+use std::time::Instant;
 
-use voom_core::quality_score::ScorerDescription;
+use voom_core::quality_score::{QualityLimit, ScorerDescription};
 use voom_core::{FileVersionId, JobId, NodeId, OperationKind, TicketOperation, VoomError};
 use voom_plan::VideoScoring;
 use voom_policy::{CompiledPolicy, CompiledScoreVideoOperation};
@@ -68,7 +69,10 @@ impl ControlPlane {
             let missing = match owner {
                 TargetOwner::Owned(node) => match missing_on.entry(node) {
                     Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => new.insert(self.scorers_of(node).await?.missing(score)),
+                    Entry::Vacant(new) => {
+                        let scorers = self.scorers_of(node).await?;
+                        new.insert(scorers.missing(&score.scorers(), &score.require))
+                    }
                 }
                 .clone(),
                 // Planning already says that such a file cannot run.
@@ -226,13 +230,46 @@ impl ControlPlane {
                 }
             }
         };
+        self.wait_for_check(check, None).await
+    }
+
+    /// Waits until a check has ended. Its worker is missing since `gone_since`.
+    async fn wait_for_check(
+        &self,
+        check: u64,
+        mut gone_since: Option<Instant>,
+    ) -> Result<(), VoomError> {
         loop {
-            match self.finished_quality_check(check, &mut None).await {
+            match self.finished_quality_check(check, &mut gone_since).await {
                 // Its worker is still missing.
-                Err(VoomError::Config(_)) => {}
+                Err(VoomError::Config(_)) => self.end_check_without_scorer(check).await?,
                 finished => return finished.map(|_| ()),
             }
+            gone_since = None;
         }
+    }
+
+    /// Ends a check whose scorer was removed since it was asked. A worker that is only away can come
+    /// back, so it is waited for.
+    async fn end_check_without_scorer(&self, check: u64) -> Result<(), VoomError> {
+        let mut tx = begin_read_then_write(&self.pool, "check without a scorer").await?;
+        let Some(record) = self.quality_checks().get_in_tx(&mut tx, check).await? else {
+            return Ok(());
+        };
+        let version = record.file_version_id;
+        let finished = self.current_file_in_tx(&mut tx, version).await?;
+        let node = self.owner_in_tx(&mut tx, finished.root).await?;
+        let scorers: Vec<_> = record.scorers.into_iter().map(|s| s.scorer).collect();
+        let require = record.limits.map(|limits| limits.require);
+        // It reads with a connection of its own.
+        let missing = self.scorers_of(node).await?;
+        if let Some(reason) = missing.missing(&scorers, &require.unwrap_or_default()) {
+            let asset = finished.version.file_asset_id;
+            self.end_waiting_checks_in_tx(&mut tx, asset, &reason)
+                .await?;
+            commit_tx(tx).await?;
+        }
+        Ok(())
     }
 
     /// The check that has or gets the scores, or `None` when the file needs none. The inner error says
@@ -249,19 +286,36 @@ impl ControlPlane {
             Scoring::Wait(check) => return Ok(Ok(Some(check))),
             Scoring::Request(files) => *files,
         };
+        let mut wanted = score.scorers();
+        let mut limits = limits(score);
+        if limits.is_none() {
+            // The newest check counts, so it must not lose what an earlier policy wants.
+            let earlier = self.limits_of_in_tx(&mut tx, version).await?;
+            limits = earlier.map(|(_, limits)| limits);
+            let required = limits.iter().flat_map(|limits| &limits.require);
+            wanted.extend(required.map(|limit| limit.scorer.clone()));
+        }
+        let node = self.owner_in_tx(&mut tx, finished.root).await?;
         let request = CheckRequest {
             original,
             finished,
-            wanted: score.scorers(),
+            wanted,
             job: Some(job),
-            limits: limits(score),
+            limits,
         };
         let reason = match self.request_check_in_tx(&mut tx, &request).await {
             Ok(Ok(check)) => {
                 commit_tx(tx).await?;
                 return Ok(Ok(Some(check)));
             }
-            Ok(Err(no_worker)) => return Ok(Err(no_worker)),
+            Ok(Err(no_worker)) => {
+                let require = request.limits.as_ref().map(|limits| &limits.require[..]);
+                let scorers = self.scorers_of(node).await?;
+                match scorers.missing(&request.wanted, require.unwrap_or_default()) {
+                    Some(missing) => missing,
+                    None => return Ok(Err(no_worker)),
+                }
+            }
             Err(
                 error @ (VoomError::Config(_) | VoomError::Conflict(_) | VoomError::NotFound(_)),
             ) => error.to_string(),
@@ -289,8 +343,8 @@ fn answers(check: &QualityCheckRecord, score: &CompiledScoreVideoOperation) -> b
 }
 
 impl NodeScorers {
-    /// Why no worker of the node can score a file as the statement wants.
-    fn missing(&self, score: &CompiledScoreVideoOperation) -> Option<String> {
+    /// Why no worker of the node can score a file with all these scorers and limits.
+    fn missing(&self, wanted: &[String], require: &[QualityLimit]) -> Option<String> {
         let node = self.node;
         if !self.has_workers {
             return Some(format!(
@@ -298,9 +352,9 @@ impl NodeScorers {
                  its conversion; add score_quality to the operations of its FFmpeg worker"
             ));
         }
-        for name in score.scorers() {
-            let limits = || score.require.iter().filter(|limit| limit.scorer == name);
-            let offered = self.listed.iter().filter(|scorer| scorer.name == name);
+        for name in wanted {
+            let limits = || require.iter().filter(|limit| limit.scorer == *name);
+            let offered = self.listed.iter().filter(|scorer| scorer.name == *name);
             let checked: Vec<_> = offered
                 .map(|scorer| limits().try_for_each(|limit| limit.check(scorer)))
                 .collect();

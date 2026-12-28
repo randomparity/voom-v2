@@ -253,6 +253,9 @@ impl ControlPlane {
                 )));
             }
         }
+        let reason = "the original was put back before the file was scored";
+        self.end_waiting_checks_in_tx(&mut tx, swap.file_asset_id, reason)
+            .await?;
         self.require_swap_unused_in_tx(&mut tx, &swap).await?;
         let id = swap.id;
         self.start_moving_in_tx(&mut tx, swap, OriginalSwapState::Undoing)
@@ -696,6 +699,8 @@ impl ControlPlane {
         self.require_good_quality_in_tx(tx, converted).await?;
         let asset = original.version.file_asset_id;
         let versions = [original.version.id, converted.version.id];
+        let reason = "the original was replaced before the file was scored; score it again";
+        Box::pin(self.end_waiting_checks_in_tx(tx, asset, reason)).await?;
         self.require_unused_in_tx(tx, asset, &versions, [root_id, converted_root])
             .await?;
         let title = title_for(original_locator, converted_locator)?;

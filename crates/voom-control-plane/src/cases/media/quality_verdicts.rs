@@ -3,7 +3,12 @@
 
 use time::OffsetDateTime;
 use voom_core::quality_score::QualityVerdict;
-use voom_core::{FileVersionId, JobId, StorageRootId, TicketId, VoomError, format_iso8601};
+use voom_core::{
+    FailureClass, FileAssetId, FileVersionId, JobId, StorageRootId, TicketId, VoomError,
+    format_iso8601,
+};
+use voom_events::payload::TicketFailedTerminalPayload;
+use voom_events::{Event, SubjectType};
 use voom_store::StoreTx;
 use voom_store::repo::issues::LowQualityIssueDraft;
 use voom_store::repo::media::identity::FileVersion;
@@ -12,11 +17,11 @@ use voom_store::tx::begin_read_then_write;
 
 use super::check_original::Located;
 use super::score_quality::{
-    Decision, QualityCheck, ScorerState, misses, sort_worst_first, together,
+    Decision, QualityCheck, ScorerState, misses, sort_worst_first, together, was_not_scored,
 };
 use crate::ControlPlane;
-use crate::cases::commit_tx;
 use crate::cases::policy::plans::deserialize_stored_compiled_policy;
+use crate::cases::{append_event, commit_tx};
 
 impl From<QualityDecision> for Decision {
     fn from(decision: QualityDecision) -> Self {
@@ -39,23 +44,114 @@ fn needs_review(check: &QualityCheckRecord) -> bool {
 }
 
 impl ControlPlane {
-    /// The limits that apply to a file: those of its newest check that had some, or those of the
-    /// policy that made it.
+    /// The limits that apply to a file, and the version that they were set for. They are those of its
+    /// newest check that had some, or those of the policy that made it. A file made from a converted
+    /// one without limits of its own keeps the limits of that one, and what was found and decided:
+    /// another step does not make its picture better.
     pub(super) async fn limits_of_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
-    ) -> Result<Option<CheckLimits>, VoomError> {
+    ) -> Result<Option<(FileVersionId, CheckLimits)>, VoomError> {
         let checks = self.quality_checks();
-        if let Some(check) = checks.newest_with_limits_in_tx(tx, version).await? {
-            return Ok(check.limits);
+        let mut version = self.file_version_in_tx(tx, version).await?;
+        loop {
+            let id = version.id;
+            let check = checks.newest_with_limits_in_tx(tx, id, false).await?;
+            if let Some(limits) = check.and_then(|check| check.limits) {
+                return Ok(Some((id, limits)));
+            }
+            if let Some(policy) = self.policies().version_that_made_in_tx(tx, id).await? {
+                let policy = deserialize_stored_compiled_policy(&policy)?;
+                if let Some(limits) = policy.score_video().and_then(super::quality_in_run::limits) {
+                    return Ok(Some((id, limits)));
+                }
+            }
+            let Some(from) = version.produced_from_version_id else {
+                return Ok(None);
+            };
+            let from = self.file_version_in_tx(tx, from).await?;
+            if from.file_asset_id != version.file_asset_id {
+                return Ok(None);
+            }
+            version = from;
         }
-        let policy = self.policies().version_that_made_in_tx(tx, version).await?;
-        let Some(policy) = policy else {
+    }
+
+    /// The newest check with limits that counts for a file; with `decided`, the newest with a verdict.
+    pub(super) async fn check_that_counts_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+        decided: bool,
+    ) -> Result<Option<QualityCheckRecord>, VoomError> {
+        let Some((version, _)) = self.limits_of_in_tx(tx, version).await? else {
             return Ok(None);
         };
-        let policy = deserialize_stored_compiled_policy(&policy)?;
-        Ok(policy.score_video().and_then(super::quality_in_run::limits))
+        let checks = self.quality_checks();
+        checks.newest_with_limits_in_tx(tx, version, decided).await
+    }
+
+    /// Ends the checks of a file that no worker has started, because `reason`. Otherwise a check whose
+    /// scorer is gone would keep the file in use for ever.
+    pub(super) async fn end_waiting_checks_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+        reason: &str,
+    ) -> Result<(), VoomError> {
+        let now = self.clock().now();
+        let checks = self.quality_checks();
+        for id in checks.waiting_tickets_in_tx(tx, asset, now).await? {
+            let tickets = self.tickets();
+            let ticket = tickets.get_in_tx(tx, id).await?;
+            let ticket =
+                ticket.ok_or_else(|| VoomError::database(format!("ticket {id} vanished")))?;
+            let attempt = ticket.attempt;
+            let failed = tickets
+                .fail_ready_before_lease_in_tx(tx, id, attempt, attempt + 1, now)
+                .await?;
+            append_event(
+                &self.events(),
+                tx,
+                SubjectType::Ticket,
+                Some(id.0),
+                now,
+                Event::TicketFailedTerminal(TicketFailedTerminalPayload {
+                    ticket_id: id,
+                    attempt: failed.attempt,
+                    max_attempts: failed.max_attempts,
+                    reason: reason.to_owned(),
+                    class: FailureClass::UserCancellation,
+                    issue_id: None,
+                }),
+            )
+            .await?;
+            self.fail_quality_check_in_tx(tx, id, reason).await?;
+        }
+        Ok(())
+    }
+
+    /// Notes that the scorers of a failed `ticket` have no scores, and gives the check its verdict when
+    /// it waited for no other.
+    pub(crate) async fn fail_quality_check_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: TicketId,
+        reason: &str,
+    ) -> Result<(), VoomError> {
+        let checks = self.quality_checks();
+        let Some(check) = checks.of_ticket_in_tx(tx, ticket).await? else {
+            return Ok(());
+        };
+        for scorer in &check.scorers {
+            if scorer.ticket_id == ticket && scorer.scores.is_none() && scorer.failed.is_none() {
+                checks
+                    .record_failure_in_tx(tx, ticket, &scorer.scorer, reason)
+                    .await?;
+            }
+        }
+        self.settle_quality_check_in_tx(tx, ticket).await
     }
 
     /// Gives a check its verdict when `ticket` was the last that it waited for.
@@ -95,6 +191,14 @@ impl ControlPlane {
             .record_verdict_in_tx(tx, check.check, verdict, &scorers)
             .await?;
 
+        // A check can be done before an older one.
+        let newest = self
+            .quality_checks()
+            .newest_with_limits_in_tx(tx, version, true)
+            .await?;
+        if newest.is_some_and(|newest| newest.id != check.check) {
+            return Ok(());
+        }
         let now = self.clock().now();
         let version = self.file_version_in_tx(tx, version).await?;
         // The file can have been converted again after an earlier check.
@@ -150,12 +254,11 @@ impl ControlPlane {
     ) -> Result<(), VoomError> {
         let (version, path) = (converted.version.id, &converted.path);
         let limits = self.limits_of_in_tx(tx, version).await?;
-        if !limits.is_some_and(|limits| limits.needs_review) {
+        if !limits.is_some_and(|(_, limits)| limits.needs_review) {
             return Ok(());
         }
-        let checks = self.quality_checks();
         let refused = |reason: String| Err(VoomError::Conflict(reason));
-        let Some(record) = checks.newest_with_limits_in_tx(tx, version).await? else {
+        let Some(record) = self.check_that_counts_in_tx(tx, version, false).await? else {
             return refused(format!(
                 "the quality of {path} is not known, and its policy sets limits for it; `voom \
                  quality score` finds out"
@@ -167,7 +270,8 @@ impl ControlPlane {
         let check = self.explained_check_in_tx(tx, record).await?;
         if check.verdict.is_none() {
             return refused(format!(
-                "quality check {} of {path} is not finished; try again when it is",
+                "quality check {} of {path} is not finished; try again when it is, or use `voom \
+                 quality accept`",
                 check.check
             ));
         }
@@ -178,16 +282,15 @@ impl ControlPlane {
         ))
     }
 
-    /// The newest check of a converted file, when the user still has to decide about it.
+    /// The newest check of a converted file that has a verdict, when the user still has to decide
+    /// about it.
     pub(super) async fn undecided_check_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
     ) -> Result<Option<u64>, VoomError> {
-        let checks = self.quality_checks();
-        let check = checks.newest_with_limits_in_tx(tx, version).await?;
-        let check =
-            check.filter(|check| needs_review(check) && check.verdict.is_some() && !is_good(check));
+        let check = self.check_that_counts_in_tx(tx, version, true).await?;
+        let check = check.filter(|check| needs_review(check) && !is_good(check));
         Ok(check.map(|check| check.id))
     }
 
@@ -230,11 +333,12 @@ impl ControlPlane {
         Ok(low)
     }
 
-    /// Records that the user is content with the converted file at `path`, or of the original there.
+    /// Records that the user is content with the converted file at `path`, or of the original there. A
+    /// check that no worker has started ends.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] when the file has no check with limits,
-    /// [`VoomError::Conflict`] when its check is not finished, and database errors.
+    /// [`VoomError::Conflict`] when a worker is at its check, and database errors.
     pub async fn accept_quality(
         &self,
         path: &str,
@@ -242,8 +346,15 @@ impl ControlPlane {
     ) -> Result<QualityCheck, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "accept quality").await?;
         let version = self.finished_version_in_tx(&mut tx, path, root).await?;
-        let checks = self.quality_checks();
-        let record = checks.newest_with_limits_in_tx(&mut tx, version).await?;
+        let asset = self
+            .file_version_in_tx(&mut tx, version)
+            .await?
+            .file_asset_id;
+        self.end_waiting_checks_in_tx(&mut tx, asset, "the file was accepted before it was scored")
+            .await?;
+        let record = self
+            .check_that_counts_in_tx(&mut tx, version, false)
+            .await?;
         let record = record.ok_or_else(|| {
             VoomError::NotFound(format!(
                 "{path} has no quality check with limits, so there is nothing to accept"
@@ -257,7 +368,7 @@ impl ControlPlane {
         }
         let now = self.clock().now();
         self.issues()
-            .resolve_low_quality_in_tx(&mut tx, version, now)
+            .resolve_low_quality_in_tx(&mut tx, record.file_version_id, now)
             .await?;
         let check = self.decide_in_tx(&mut tx, record.id, true, now).await?;
         commit_tx(tx).await?;
@@ -266,7 +377,7 @@ impl ControlPlane {
 
     /// Records that the user does not want the converted file at `path`, or of the original there. The
     /// original stays, and later runs leave it alone. The converted file is not deleted; the result
-    /// names it.
+    /// names it. A check that no worker has started ends.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] when the file was not scored, [`VoomError::Conflict`] when the
@@ -278,13 +389,8 @@ impl ControlPlane {
     ) -> Result<QualityCheck, VoomError> {
         let mut tx = begin_read_then_write(&self.pool, "reject quality").await?;
         let version = self.finished_version_in_tx(&mut tx, path, root).await?;
-        let checks = self.quality_checks();
-        let newest = checks.newest_in_tx(&mut tx, Some(version)).await?;
-        let record = newest.into_iter().next().ok_or_else(|| {
-            VoomError::NotFound(format!(
-                "{path} was not scored; `voom quality score` does it"
-            ))
-        })?;
+        let record = self.shown_check_in_tx(&mut tx, version).await?;
+        let record = record.ok_or_else(|| was_not_scored(path))?;
         let asset = self
             .file_version_in_tx(&mut tx, version)
             .await?
@@ -304,6 +410,8 @@ impl ControlPlane {
                 "the original of {path} is not there any more, so the converted file stays"
             )));
         }
+        self.end_waiting_checks_in_tx(&mut tx, asset, "the file was rejected before it was scored")
+            .await?;
         if let Some(work) = swaps.work_on_file_in_tx(&mut tx, asset).await? {
             return Err(VoomError::Conflict(format!(
                 "{work} still works on this file; try again when that is done"

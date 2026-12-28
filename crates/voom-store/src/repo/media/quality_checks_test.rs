@@ -264,7 +264,7 @@ async fn the_newest_check_with_limits_is_found_behind_one_without() {
     for (version, expected) in [(2, Some(id)), (3, None)] {
         let found = checks
             .repo
-            .newest_with_limits_in_tx(&mut tx, FileVersionId(version))
+            .newest_with_limits_in_tx(&mut tx, FileVersionId(version), false)
             .await
             .unwrap();
         assert_eq!(found.map(|check| check.id), expected);

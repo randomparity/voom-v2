@@ -34,7 +34,7 @@ impl ControlPlane {
         reason: &str,
         now: OffsetDateTime,
     ) -> Result<IssueId, VoomError> {
-        self.settle_quality_check_in_tx(tx, ticket_id).await?;
+        self.fail_quality_check_in_tx(tx, ticket_id, reason).await?;
         self.issues()
             .open_terminal_failure_in_tx(
                 tx,

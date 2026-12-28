@@ -567,7 +567,7 @@ impl<'a> PlanBuilder<'a> {
         match transcode_video::plan(phase_name, snapshot, operation, resolved, self.context) {
             Ok(plan) => {
                 let plan = if self.policy.score_video().is_some() {
-                    score::prepare_encode(plan, phase_name, snapshot, &self.context.scoring)
+                    score::keep_every_frame(plan)
                 } else {
                     plan
                 };
@@ -609,8 +609,9 @@ impl<'a> PlanBuilder<'a> {
         &mut self,
         phase_name: &str,
         snapshot: &MediaSnapshotInput,
-        mut plan: OperationPlan,
+        plan: OperationPlan,
     ) {
+        let mut plan = score::require_scorers(plan, phase_name, snapshot, &self.context.scoring);
         let mut node = make_node(
             phase_name,
             checked_ordinal(self.nodes.len()),

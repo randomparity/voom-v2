@@ -4,7 +4,7 @@ use voom_policy::TargetRef;
 use voom_store::repo::execution::jobs::NewJob;
 use voom_store::repo::execution::tickets::{NewTicket, WorkflowPhaseScope};
 use voom_store::repo::execution::workers::{NewCapability, NewWorker};
-use voom_store::repo::execution::workflow_summaries::FilePhaseOutcome;
+use voom_store::repo::execution::workflow_summaries::{FilePhaseOutcome, FilePhaseSummary};
 
 use crate::cases::cp;
 use crate::cases::policy::compliance::ComplianceExecutionOptions;
@@ -456,5 +456,64 @@ async fn a_phase_with_a_goal_uses_the_gpu_of_the_files_node() {
         let profile = &planned.plan.nodes[0].operation_payload["resolved_profile"];
         assert_eq!(profile["encoder"], expected);
         assert_eq!(profile["quality_target"]["average"], 94);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_scorer_blocks_only_a_file_that_this_run_did_not_make() {
+    let (cp, _tmp) = cp().await;
+    let version = seed_version(
+        &cp,
+        "/lib/scoring/film.mkv",
+        "hash-scoring-film",
+        reprobe_payload("hevc"),
+    )
+    .await;
+    let job = NewJob {
+        kind: "test".to_owned(),
+        priority: 0,
+        created_at: T0,
+    };
+    let job_id = cp.open_job(job).await.unwrap().id;
+    let source = "policy \"p\" { phase quality { score video { record vmaf } } }";
+    let policy = voom_policy::compile_policy(source).unwrap().policy;
+    let files = vec![phase_file(&cp, version, "film").await];
+    let made = FilePhaseSummary {
+        id: 1,
+        job_id,
+        phase_ordinal: 0,
+        branch_id: "film".to_owned(),
+        ticket_ids: Vec::new(),
+        produced_file_version_id: Some(version),
+        produced_file_location_id: None,
+        artifact_handle_id: None,
+        artifact_verification_id: None,
+        reprobe_snapshot_id: None,
+        outcome: FilePhaseOutcome::Committed,
+        created_at: T0,
+    };
+    for (seed_file_phases, is_blocked) in [(vec![made], false), (Vec::new(), true)] {
+        let phase_loop = PhaseLoop::new(
+            &cp,
+            PhaseLoopInputs {
+                job_id,
+                policy: policy.clone(),
+                context: voom_plan::PlanningContext::default(),
+                base_draft: file_draft("scoring", &[files[0].snapshot.clone()]),
+                files: files.clone(),
+                seed_file_phases,
+                options: ComplianceExecutionOptions::default(),
+                runtimes: crate::workflow::WorkerRuntimeRegistry::new(),
+            },
+            std::path::PathBuf::new(),
+            None,
+            FileAdmissionGate::new(),
+        );
+        let mut dispositions = [Disposition::Blocked];
+        phase_loop
+            .score_file(&files, &mut dispositions)
+            .await
+            .unwrap();
+        assert_eq!(matches!(dispositions, [Disposition::Blocked]), is_blocked);
     }
 }

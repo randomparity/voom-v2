@@ -5,7 +5,7 @@ use sqlx::Row;
 use sqlx::sqlite::{SqlitePool, SqliteQueryResult, SqliteRow};
 use time::{Duration, OffsetDateTime};
 use voom_core::quality_score::{QualityLimit, QualityVerdict};
-use voom_core::{FileVersionId, JobId, TicketId, VoomError};
+use voom_core::{FileAssetId, FileVersionId, JobId, TicketId, VoomError};
 
 use super::Repository;
 use super::common::{i64_from_u64, iso8601, map_row_err, parse_iso8601, u64_from_i64};
@@ -316,7 +316,8 @@ impl SqliteQualityCheckRepo {
             .collect()
     }
 
-    /// The newest check of a file version that had limits.
+    /// The newest check of a file version that had limits; with `decided`, the newest that has a
+    /// verdict.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
@@ -324,11 +325,14 @@ impl SqliteQualityCheckRepo {
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
+        decided: bool,
     ) -> Result<Option<QualityCheckRecord>, VoomError> {
         let id: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(id) FROM quality_checks WHERE file_version_id = ? AND limits IS NOT NULL",
+            "SELECT MAX(id) FROM quality_checks \
+             WHERE file_version_id = ? AND limits IS NOT NULL AND (verdict IS NOT NULL OR NOT ?)",
         )
         .bind(i64_from_u64(version.0, module_path!())?)
+        .bind(decided)
         .fetch_one(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("quality check with limits", error))?;
@@ -354,6 +358,34 @@ impl SqliteQualityCheckRepo {
             Some(row) => with_scorers(tx, &row).await.map(Some),
             None => Ok(None),
         }
+    }
+
+    /// The tickets of checks of a file that wait for a worker, and can be leased by now.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn waiting_tickets_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        asset: FileAssetId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<TicketId>, VoomError> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT tickets.id FROM file_versions AS versions \
+             JOIN quality_checks AS checks ON checks.file_version_id = versions.id \
+             JOIN quality_check_scorers AS scorers ON scorers.check_id = checks.id \
+             JOIN tickets ON tickets.id = scorers.ticket_id \
+             WHERE versions.file_asset_id = ? AND tickets.state = 'ready' \
+               AND tickets.next_eligible_at <= ? ORDER BY tickets.id",
+        )
+        .bind(i64_from_u64(asset.0, module_path!())?)
+        .bind(iso8601(now)?)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("waiting quality checks", error))?;
+        ids.into_iter()
+            .map(|id| u64_from_i64(id, module_path!()).map(TicketId))
+            .collect()
     }
 
     /// The number of a check that still has to read this version as its original. A check that no

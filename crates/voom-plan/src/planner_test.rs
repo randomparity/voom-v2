@@ -5387,6 +5387,39 @@ fn a_video_that_nobody_could_score_is_not_encoded() {
 }
 
 #[test]
+fn no_step_begins_to_convert_a_file_that_nobody_could_score() {
+    let first = |due, statement: &str| {
+        let mut request = request_to_score(&[(due, Some("no scorer"))]);
+        let other = format!("policy \"q\" {{ phase tidy {{ {statement} }} }}");
+        let other = voom_policy::compile_policy(&other).unwrap().policy;
+        let source = &mut request.input.media_snapshots[0];
+        source.container = Some("mp4".to_owned());
+        source.stream_summary["streams"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "stream-1", "index": 1, "kind": "audio", "codec_name": "ac3",
+                "language": "eng", "channels": 2, "channel_layout": "stereo",
+                "disposition": {"commentary": false, "default": true, "forced": false}
+            }));
+        request.policy.phases[0] = other.phases.into_iter().next().unwrap();
+        "tidy".clone_into(&mut request.policy.phase_order[0]);
+        let plan = generate_plan(request).unwrap();
+        (plan.nodes[0].status, plan.nodes[0].status_reason.clone())
+    };
+    for step in ["container mkv", "transcode audio to aac"] {
+        let (status, reason) = first(false, step);
+        assert_eq!(
+            (status, reason.as_str()),
+            (NodeStatus::Blocked, "no scorer"),
+            "{step}"
+        );
+        // It was converted already, so a missing scorer does not undo that.
+        assert_eq!(first(true, step).0, NodeStatus::Planned, "{step}");
+    }
+}
+
+#[test]
 fn an_encode_keeps_every_frame_when_it_is_scored_afterwards() {
     let scored = generate_plan(request_to_score(&[])).unwrap();
     assert_eq!(node_status(&scored), NodeStatus::Planned);

@@ -33,7 +33,7 @@ use crate::cases::commit_tx;
 const OPERATION: OperationKind = OperationKind::ScoreQuality;
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// An agent that starts again tests its tools first.
-const WAIT_FOR_WORKER: Duration = Duration::from_mins(2);
+pub(super) const WAIT_FOR_WORKER: Duration = Duration::from_mins(2);
 /// Where a worker's capability has the scorers it listed.
 pub(crate) const SCORERS: &str = "scorers";
 
@@ -151,6 +151,12 @@ impl StoredMeasure {
     }
 }
 
+pub(super) fn was_not_scored(path: &str) -> VoomError {
+    VoomError::NotFound(format!(
+        "{path} was not scored; `voom quality score` does it"
+    ))
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "a value is within a range of 32-bit numbers"
@@ -190,6 +196,7 @@ impl ControlPlane {
             .original_and_finished_in_tx(&mut tx, path, root, true)
             .await?;
         let limits = self.limits_of_in_tx(&mut tx, finished.version.id).await?;
+        let limits = limits.map(|(_, limits)| limits);
         let mut wanted = named.to_vec();
         if let Some(limits) = &limits {
             // The verdict needs them.
@@ -400,14 +407,22 @@ impl ControlPlane {
     ) -> Result<QualityCheck, VoomError> {
         let mut tx = begin_read_only(&self.pool, "newest quality check").await?;
         let version = self.finished_version_in_tx(&mut tx, path, root).await?;
-        let checks = self.quality_checks();
-        let check = checks.newest_in_tx(&mut tx, Some(version)).await?.pop();
-        let check = check.ok_or_else(|| {
-            VoomError::NotFound(format!(
-                "{path} was not scored; `voom quality score` does it"
-            ))
-        })?;
+        let check = self.shown_check_in_tx(&mut tx, version).await?;
+        let check = check.ok_or_else(|| was_not_scored(path))?;
         self.explained_check_in_tx(&mut tx, check).await
+    }
+
+    /// The newest check of a file, or the one that counts for it when it was not scored itself.
+    pub(super) async fn shown_check_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+    ) -> Result<Option<QualityCheckRecord>, VoomError> {
+        let checks = self.quality_checks();
+        match checks.newest_in_tx(tx, Some(version)).await?.pop() {
+            Some(check) => Ok(Some(check)),
+            None => self.check_that_counts_in_tx(tx, version, false).await,
+        }
     }
 
     /// The newest check of each file that has one, by path. With `limits`, only those that miss one
