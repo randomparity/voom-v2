@@ -365,6 +365,92 @@ async fn a_resumed_file_is_no_longer_half_finished() {
     assert_eq!(repo.unfinished_files_for_job(job).await.unwrap(), []);
 }
 
+/// A resume that left a file out cannot go on with it, also when the lost version is there again.
+#[tokio::test]
+async fn a_resume_that_left_a_file_out_is_not_the_job_to_resume() {
+    let run_ = Run::new().await;
+    let cp = &run_.library.cp;
+    let interrupted = ComplianceExecutionOptions {
+        replace_originals: false,
+        ..run_.resuming().await
+    };
+    let earlier = interrupted.prior_job_id.unwrap();
+    let lose = "UPDATE file_versions SET retired_at = created_at WHERE id = \
+                (SELECT MAX(id) FROM file_versions)";
+    run(cp, lose).await;
+    run_.execute(interrupted.clone()).await.unwrap_err();
+    let find = "UPDATE file_versions SET retired_at = NULL";
+    run(cp, find).await;
+
+    let data = run_.execute(ComplianceExecutionOptions::default()).await;
+    let [named] = &data.unwrap().unfinished[..] else {
+        unreachable!("one file");
+    };
+    assert_eq!(named.unfinished_job_id, earlier);
+    let resumed = run_.execute(interrupted).await.unwrap();
+    assert_eq!(resumed.unfinished, []);
+}
+
+/// The list names the version that a new run works on. A resume keeps the version that it last knew.
+#[tokio::test]
+async fn a_version_that_another_job_has_replaced_is_not_named() {
+    let run_ = Run::new().await;
+    let cp = &run_.library.cp;
+    run_.resuming().await;
+    // A new run finds the half-finished version, and stops before it is done with the file.
+    let stopped = run_
+        .execute(ComplianceExecutionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stopped.unfinished.len(), 1);
+    let stopped = JobId(stopped.summary.job_id);
+    let stop = format!(
+        "UPDATE workflow_file_progress SET state = 'active', terminal_at = NULL \
+             WHERE job_id = {stopped}; \
+         UPDATE jobs SET state = 'failed' WHERE id = {stopped}"
+    );
+    sqlx::raw_sql(&stop)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    // A later run converts the file again.
+    let newer = "INSERT INTO file_versions (file_asset_id, content_hash, size_bytes, produced_by, \
+                     produced_from_version_id, created_at) \
+                 SELECT file_asset_id, 'newer', size_bytes, 'transcode', id, created_at \
+                     FROM file_versions ORDER BY id DESC LIMIT 1; \
+                 INSERT INTO media_snapshots (file_version_id, probed_at, payload) \
+                 SELECT last_insert_rowid(), probed_at, payload FROM media_snapshots LIMIT 1";
+    sqlx::raw_sql(newer)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+    let later = run_.execute(ComplianceExecutionOptions::default()).await;
+    let later = later.unwrap().summary.job_id;
+    let converted = format!(
+        "UPDATE workflow_file_phase_summaries SET outcome = 'committed', \
+             (produced_file_version_id, produced_file_location_id, artifact_handle_id, \
+              reprobe_snapshot_id) = (SELECT MAX(file_versions.id), made.produced_file_location_id, \
+                  made.artifact_handle_id, made.reprobe_snapshot_id \
+                  FROM file_versions, (SELECT * FROM workflow_file_phase_summaries \
+                      WHERE outcome = 'committed' LIMIT 1) made) \
+             WHERE job_id = {later}"
+    );
+    sqlx::raw_sql(&converted)
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+
+    let resume = ComplianceExecutionOptions {
+        prior_job_id: Some(stopped),
+        ..ComplianceExecutionOptions::default()
+    };
+    let unfinished = match run_.execute(resume).await {
+        Ok(data) => data.unfinished,
+        Err(error) => error.partial.unwrap().unfinished,
+    };
+    assert_eq!(unfinished, []);
+}
+
 /// Issue #1339: the interrupted job stayed open, and nothing replaced the originals of the files
 /// that it had finished.
 #[tokio::test]

@@ -769,7 +769,8 @@ impl SqliteWorkflowSummaryRepo {
     /// not get through all phases, nor did a resume of it. A file that the policy blocked is finished,
     /// but not one that a resume left out: its cursor is at the first phase.
     /// If that job stopped inside the phase that made the version, there is no row for the phase, and
-    /// the file is not listed.
+    /// the file is not listed. Nor is a file that has a newer version than the one this job knows, as
+    /// after a resume that left it out.
     ///
     /// # Errors
     /// Propagates repository reads and malformed persisted values.
@@ -866,7 +867,8 @@ impl SqliteWorkflowSummaryRepo {
 
 /// `made` has the last version that each job made of a file (`SQLite` takes it from the row with the
 /// highest phase). A resumed job has the rows of the job before it. The phase rows have no index for a
-/// branch of a job, so each set is read once.
+/// branch of a job, so each set is read once. A resume that leaves a file out because its result was
+/// lost or outdated puts the cursor back to 0; it cannot go on with the file, so it is not named.
 const UNFINISHED_FILES_SQL: &str = "\
     WITH acted AS MATERIALIZED ( \
         SELECT branch_id FROM workflow_file_phase_summaries \
@@ -884,7 +886,12 @@ const UNFINISHED_FILES_SQL: &str = "\
     CROSS JOIN workflow_file_progress progress \
         ON progress.job_id = made.job_id AND progress.branch_id = made.branch_id \
     LEFT JOIN failed ON failed.job_id = made.job_id AND failed.branch_id = made.branch_id \
+    CROSS JOIN file_versions known ON known.id = this.starting_file_version_id \
     WHERE this.job_id = ?1 AND this.branch_id NOT IN acted \
+        AND NOT (progress.state = 'terminal' AND progress.next_phase_ordinal = 0) \
+        AND known.id = (SELECT id FROM file_versions \
+            WHERE file_asset_id = known.file_asset_id AND retired_at IS NULL \
+            ORDER BY id DESC LIMIT 1) \
     GROUP BY this.branch_id \
     HAVING NOT MAX(progress.state = 'terminal' AND progress.next_phase_ordinal > 0 \
         AND failed.job_id IS NULL) \
