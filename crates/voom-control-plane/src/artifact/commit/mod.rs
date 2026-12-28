@@ -71,7 +71,7 @@ pub struct CommitArtifactReport {
     pub result_file_version_id: Option<FileVersionId>,
     pub result_file_location_id: Option<FileLocationId>,
     pub recovery_required: Option<CommitRecoveryReport>,
-    /// The operator aborted a commit that had started, so a file that VOOM does not record can be
+    /// The operator abandoned a commit that had started, so a file that VOOM does not record can be
     /// at `target_path`.
     pub target_may_exist: bool,
 }
@@ -235,7 +235,8 @@ impl ControlPlane {
     ///
     /// # Errors
     /// `NotFound` for an unknown operation; `Conflict` for another generation or
-    /// state, a receipt-bearing or otherwise ineligible member, or staging drift;
+    /// state, a completed or otherwise ineligible member (a started one is eligible on its latest
+    /// re-observation, or once the lease of its job has ended), or staging drift;
     /// a database error for contradictory durable state.
     pub async fn abandon_extraction_group(
         &self,

@@ -17,7 +17,7 @@ use voom_store::repo::media::artifacts::{ArtifactCommitState, ArtifactVerificati
 use super::{
     ArtifactDetailData, ArtifactEnvelopeData, ArtifactSummaryData, CommitArtifactData,
     VerifyArtifactData, abort_warning, artifact_state_to_control_plane, command_error_code,
-    path_wire,
+    group_warnings, path_wire,
 };
 use crate::cli::{ArtifactCommand, ArtifactStateArg, Cli, Command};
 use crate::envelope::{Envelope, Status};
@@ -455,6 +455,18 @@ fn an_abort_names_the_file_that_a_started_commit_may_have_left() {
         warning.contains(&format!("`{}`", report.target_path.display())),
         "{warning}"
     );
+}
+
+#[test]
+fn an_abandoned_group_names_each_file_that_a_started_member_may_have_left() {
+    let mut started = commit_report_fixture();
+    started.target_may_exist = true;
+    let group = voom_control_plane::artifact::ExtractionGroupAbandonment {
+        operation_id: voom_core::AudioExtractOperationId(1),
+        dispatch_generation: 0,
+        members: vec![started.clone(), commit_report_fixture()],
+    };
+    assert_eq!(group_warnings(&group), [abort_warning(&started).unwrap()]);
 }
 
 fn commit_report_fixture() -> CommitArtifactReport {

@@ -109,3 +109,30 @@ receipt, are still refused.
 
 Not solved: once the lease of the job has ended, the agent can no longer re-observe a target. A group with a
 started member that has no such report by then can be neither finished nor abandoned.
+
+## Later decision (2026-12-27): a started member does not keep the group once the lease has ended (#1370)
+
+The section above left one group that could be neither finished nor abandoned. Completion and every
+re-observation pass the lease and incarnation check of the job, so after the lease has ended no report can
+be filed, not by a restarted agent either.
+
+- A member that is not `completed` or `aborted` is now admitted on any receipts when its verification names
+  a remote job whose lease is not `held` or has expired. This is the condition ADR 0139 uses for a
+  standalone commit. While the lease is held the rules above stand. A group whose verification names no
+  job keeps the rules above.
+- No file is touched, and no target is declared absent. For each member that had started the command
+  warns that a file can be at its target and prints the path. This includes a member whose target was
+  reported absent, because a root that is not mounted looks the same.
+- ADR 0150's premise no longer holds for such a member: an abandoned group may have written its target.
+  Re-extraction stays safe because promotion installs without replacing: equal bytes converge as `applied`
+  and other bytes are reported `mismatched`.
+- The manual steps above that restart the owning agent do not work: the restarted agent has a new
+  incarnation, which the check refuses. The runbook replaces them.
+
+Rejected:
+
+- **Let a restarted agent re-observe after the lease has ended.** judgment: it loosens the fence on every
+  commit route and only helps while the node can be reached.
+- **Delete the target files.** judgment: a receipt does not prove what is at the path now.
+
+No schema, protocol or command change.

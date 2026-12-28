@@ -402,6 +402,10 @@ fn abort_warning(report: &CommitArtifactReport) -> Option<String> {
     })
 }
 
+fn group_warnings(group: &ExtractionGroupAbandonment) -> Vec<String> {
+    group.members.iter().filter_map(abort_warning).collect()
+}
+
 async fn abandon_extraction_group(
     database_url: &str,
     local: Local,
@@ -417,15 +421,18 @@ async fn abandon_extraction_group(
         .abandon_extraction_group(AudioExtractOperationId(operation_id), dispatch_generation)
         .await
     {
-        Ok(group) => emit_ok(
-            command,
-            ExtractionGroupEnvelopeData {
-                extraction_group: ExtractionGroupData::from(group),
-            },
-            Some(local),
-            Vec::new(),
-        )
-        .map(|()| 0),
+        Ok(group) => {
+            let warnings = group_warnings(&group);
+            emit_ok(
+                command,
+                ExtractionGroupEnvelopeData {
+                    extraction_group: ExtractionGroupData::from(group),
+                },
+                Some(local),
+                warnings,
+            )
+            .map(|()| 0)
+        }
         Err(err) => emit_voom_error(command, &err, local),
     }
 }

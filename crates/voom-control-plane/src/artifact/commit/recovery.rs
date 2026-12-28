@@ -185,10 +185,19 @@ pub(super) async fn abandon_extraction_group(
         require_pre_journal_epoch(&intent)?;
         members.push((intent, scope));
     }
-    for (intent, scope) in &members {
-        require_abandonable_member(intent, scope)?;
-    }
     let now = cp.clock().now();
+    let mut targets_may_exist = Vec::with_capacity(members.len());
+    for (intent, scope) in &members {
+        let lease_ended = crate::artifact::publication::job_lease_ended_in_tx(
+            cp,
+            &mut tx,
+            intent.verification_id,
+            now,
+        )
+        .await?
+            == Some(true);
+        targets_may_exist.push(require_abandonable_member(intent, scope, lease_ended)?);
+    }
     SqliteAudioExtractOperationRepo::abandon_operation_in_tx(
         &mut tx,
         operation_id,
@@ -197,7 +206,7 @@ pub(super) async fn abandon_extraction_group(
     )
     .await?;
     let mut reports = Vec::with_capacity(members.len());
-    for (intent, scope) in &members {
+    for ((intent, scope), target_may_exist) in members.iter().zip(targets_may_exist) {
         let failure = ArtifactCommitFailure {
             failure_class: FailureClass::CommitFailure,
             error_code: ErrorCode::CommitFailure,
@@ -209,11 +218,13 @@ pub(super) async fn abandon_extraction_group(
             finished_at: now,
         };
         let failed = settle_receiptless_in_tx(cp, &mut tx, intent, scope, failure).await?;
-        reports.push(super::finalize::report_from_record(
+        let mut report = super::finalize::report_from_record(
             &failed,
             std::path::Path::new(&failed.target_path),
             None,
-        ));
+        );
+        report.target_may_exist = target_may_exist;
+        reports.push(report);
     }
     cp.commit_and_wake(tx).await?;
     Ok(super::ExtractionGroupAbandonment {
@@ -252,31 +263,35 @@ fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomEr
 /// target absent with no temp sibling.
 /// A receiptless member can be `aborted` already, because the control plane refused its
 /// authorization (#1370).
+/// Once the lease of the job has ended nothing can finish or re-observe a started member, so it is
+/// eligible on any receipts (#1370). Returns whether a file can be at its target: true for each started
+/// member, because a target can look absent while its root is not mounted.
 fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
-) -> Result<(), VoomError> {
-    let state_and_evidence_allow = match (&intent.receipt, &intent.supplemental_receipt) {
+    lease_ended: bool,
+) -> Result<bool, VoomError> {
+    let open = !matches!(
+        intent.state,
+        ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted
+    );
+    let evidence_allows = match (&intent.receipt, &intent.supplemental_receipt) {
         (None, None) => intent.state != ArtifactCommitIntentState::Completed,
         (_, Some(CommitReceipt::OutcomeUnknown(unknown))) => {
-            unknown.reason == RESOLVED_NOT_APPLIED_REASON
-                && !matches!(
-                    intent.state,
-                    ArtifactCommitIntentState::Completed | ArtifactCommitIntentState::Aborted
-                )
+            unknown.reason == RESOLVED_NOT_APPLIED_REASON && open
         }
         _ => false,
     };
     if !matches!(
         scope.record.state,
         ArtifactCommitState::Pending | ArtifactCommitState::RecoveryRequired
-    ) || !state_and_evidence_allow
+    ) || !(evidence_allows || (lease_ended && open))
     {
         return Err(VoomError::Conflict(format!(
             "extraction member intent {} is not abandonable: it must be an open commit that is \
              receiptless, or was refused before it started, or whose latest re-observation \
-             found its target absent with no temp sibling (state {}, receipt {:?}, \
-             supplemental {:?})",
+             found its target absent with no temp sibling; a started member is also abandonable \
+             once the lease of its job has ended (state {}, receipt {:?}, supplemental {:?})",
             intent.id,
             intent.state.as_str(),
             intent.receipt.as_ref().map(CommitReceipt::kind_str),
@@ -293,7 +308,7 @@ fn require_abandonable_member(
             intent.id
         )));
     }
-    Ok(())
+    Ok(intent.receipt.is_some() || !evidence_allows)
 }
 
 /// The durable rows ADR 0139 validates for one receiptless standalone attempt.
