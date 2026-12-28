@@ -169,7 +169,8 @@ This is the request for work. Check these headers first:
 | `Authorization` | `Bearer <VOOM_WORKER_SECRET>` | 401 `UNAUTHORIZED_BEARER` |
 
 `X-Voom-Idempotency-Key` names the request. If the same key comes again with the same body, send the same
-answer again and do not repeat the work. If the body is another one, or the work still runs, refuse with
+answer again and do not repeat the work. Remember the answer before you send its last line, because the
+request can come again right after it. If the body is another one, or the work still runs, refuse with
 `DUPLICATE_IDEMPOTENCY_KEY`, the `key`, and the `original_status` `completed` or `active`.
 
 The body has the `operation`, a `lease_id` and the `payload`, which is described below. It also has
