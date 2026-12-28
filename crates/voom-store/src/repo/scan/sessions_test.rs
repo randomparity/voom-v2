@@ -5426,4 +5426,37 @@ mod inventory {
             }
         }
     }
+
+    #[tokio::test]
+    async fn inventory_hold_one_move_cannot_hide_an_intervening_empty_root() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(2), false).await;
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='away.mkv', epoch=1")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let valid = w.start(ScanScope::Inventory).await;
+        w.prepare(valid).await;
+        w.interrupt(valid).await;
+        w.retire(w.location).await;
+        let empty = w.start(ScanScope::Inventory).await;
+        w.interrupt(empty).await;
+        let alias = w.alias("alias.mkv").await;
+        sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // A single move from film.mkv to alias.mkv cannot have taken
+        // this ID off the root at the intervening empty start.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={alias}"),
+        )
+        .await;
+    }
 }

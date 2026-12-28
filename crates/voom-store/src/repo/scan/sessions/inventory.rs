@@ -830,6 +830,7 @@ struct Hold {
     entry: InventoryEntryId,
     held: Option<FileLocationId>,
     held_size: Option<u64>,
+    stayed_live_on_root: bool,
     retirement: Option<ScanSessionId>,
     unmoved: Option<Delivery>,
 }
@@ -905,27 +906,34 @@ impl Hold {
         };
         let held = super::optional_file_location_id(row, "withheld_location_id")?;
         let retirement = super::optional_scan_session_id(row, "held_retirement")?;
-        let held_size = if held.is_some() {
+        let (held_size, stayed_live_on_root) = if held.is_some() {
             let address = ProviderRelativeLocator::parse_database(
                 "held location",
                 &string_column(row, "held_locator")?,
             )?;
-            let moved = StorageRootId(checked_u64(row, "held_root")?) != root || &address != path;
+            let same_root = StorageRootId(checked_u64(row, "held_root")?) == root;
+            let moved = !same_root || &address != path;
+            let epoch = checked_u64(row, "held_epoch")?;
             let retired = optional_timestamp_column(row, "held_retired")?.is_some();
             if string_column(row, "held_state")? != "rooted"
-                || checked_u64(row, "held_epoch")? < u64::from(moved) + u64::from(retired)
+                || epoch < u64::from(moved) + u64::from(retired)
                 || (retirement.is_some() && !retired)
             {
                 return Err(VoomError::database("invalid inventory hold address"));
             }
-            Some(checked_u64(row, "held_size")?)
+            // Leaving the root and returning would require two moves.
+            (
+                Some(checked_u64(row, "held_size")?),
+                same_root && !retired && epoch < 2,
+            )
         } else {
-            None
+            (None, false)
         };
         Ok(Self {
             entry,
             held,
             held_size,
+            stayed_live_on_root,
             retirement,
             unmoved,
         })
@@ -959,16 +967,16 @@ impl Hold {
         } else {
             last
         };
-        if let Some(live) = &self.unmoved
-            && self.held == Some(live.id)
-        {
-            // The delivery can arrive during the acquiring walk. It must
-            // then appear in the bounds of every subsequent actual start.
-            return Ok(history
+        // A delivery can arrive during acquisition. If it stayed
+        // on this root, every subsequent start must include its ID.
+        if self.stayed_live_on_root
+            && history
                 .starts
                 .range((Excluded(last), Unbounded))
                 .next()
-                .is_none_or(|(_, start)| Some(live.id) <= start.minimum));
+                .is_some_and(|(_, start)| self.held > start.minimum)
+        {
+            return Ok(false);
         }
         let start = history
             .starts
