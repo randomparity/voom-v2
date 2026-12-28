@@ -683,13 +683,20 @@ impl History {
                                 WHERE o.scan_session_id=s.id
                                   AND o.provider_relative_locator=l.provider_relative_locator)
                             AS seen
-                 FROM file_locations l INDEXED BY file_locations_by_retired_scan_session
+                 FROM (
+                     -- A tuple lower bound seeks only to the start of the scan.
+                     -- Split off its tail so SQLite also seeks to the location ID.
+                     SELECT * FROM file_locations INDEXED BY file_locations_by_retired_scan_session
+                     WHERE retired_by_scan_session_id=?1 AND id>?2 AND storage_root_id=?4
+                     UNION ALL
+                     SELECT * FROM file_locations INDEXED BY file_locations_by_retired_scan_session
+                     WHERE retired_by_scan_session_id>?1 AND retired_by_scan_session_id<=?3
+                        AND storage_root_id=?4
+                 ) l
                  CROSS JOIN inventory_entries i ON i.storage_root_id=l.storage_root_id
                     AND i.provider_relative_locator=l.provider_relative_locator
                  LEFT JOIN scan_sessions s ON s.id=l.retired_by_scan_session_id
-                 WHERE (l.retired_by_scan_session_id,l.id)>(?,?)
-                    AND l.retired_by_scan_session_id<=? AND l.storage_root_id=?
-                 ORDER BY l.retired_by_scan_session_id,l.id LIMIT ?",
+                 ORDER BY l.retired_by_scan_session_id,l.id LIMIT ?5",
             )
             .bind(i64_from_u64(scan.0, "retirement session")?)
             .bind(location)
