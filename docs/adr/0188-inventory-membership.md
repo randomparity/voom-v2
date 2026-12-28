@@ -17,6 +17,7 @@ and active inventory in session order. A location proven live through
 a later start sets a lower bound on that start’s watermark.
 
 #1402 traces inherited verification through prior listings and omissions.
+The latest listing alone cannot show a change reversed before relisting.
 Date the index per root by the earliest scoped session, surviving
 reference or retained direct proof, including batch order. Trace
 unchanged listings to the original publication. A full walk may skip
