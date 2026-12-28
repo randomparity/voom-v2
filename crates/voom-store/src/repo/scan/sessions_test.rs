@@ -5063,20 +5063,18 @@ mod inventory {
         for moved in [false, true] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
-            let target = if moved {
-                let id = w.alias("alias.mkv").await;
-                sqlx::query("UPDATE file_locations SET epoch=1 WHERE id=?")
-                    .bind(id)
-                    .execute(w.tx.raw_conn())
-                    .await
-                    .unwrap();
-                id
-            } else {
-                w.location
-            };
             let id = w.start(ScanScope::Inventory).await;
             w.record(id, vec![film(1)], false).await.unwrap();
             assert_eq!(w.proof().await, (None, None));
+            let target = w.location;
+            if moved {
+                // Leave no live occupant to disprove the hold by ID order.
+                sqlx::query("UPDATE file_locations SET provider_relative_locator='alias.mkv', epoch=1 WHERE id=?")
+                    .bind(target)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
             w.prepare(id).await;
             w.rejects_completion(
                 &pool,
@@ -5085,6 +5083,40 @@ mod inventory {
             )
             .await;
         }
+    }
+
+    const MISSING_VERSION: &str = "UPDATE file_locations SET file_version_id=999999";
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_requires_the_moved_held_version() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='away.mkv', epoch=1")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.prepare(id).await;
+        // A missing held version cannot establish a conflicting size.
+        w.rejects_completion(&pool, id, MISSING_VERSION).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_distinguishes_a_zero_byte_version_from_a_missing_one() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        sqlx::query("UPDATE file_versions SET size_bytes=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(0)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, None));
+        w.prepare(id).await;
+        // A dangling reference cannot justify the same equal-size exception.
+        w.rejects_completion(&pool, id, MISSING_VERSION).await;
     }
 
     #[tokio::test]

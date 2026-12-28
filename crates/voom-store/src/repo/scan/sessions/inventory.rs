@@ -812,6 +812,15 @@ fn established_publication(
     ))
 }
 
+// A missing LEFT JOIN row must not decode as a zero-byte version.
+fn required_version_size(
+    row: &sqlx::sqlite::SqliteRow,
+    column: &'static str,
+) -> Result<u64, VoomError> {
+    super::optional_u64_column(row, column)?
+        .ok_or_else(|| VoomError::database(format!("missing inventory version size {column}")))
+}
+
 // Which writer branches could have produced the latest hold? A prior
 // observation may be older than the first proven index entry.
 struct Acquisition {
@@ -842,7 +851,7 @@ impl Acquisition {
                     "invalid inventory hold address {id}"
                 )));
             }
-            Some(checked_u64(row, "held_size")?)
+            Some(required_version_size(row, "held_size")?)
         } else {
             None
         };
@@ -855,7 +864,7 @@ impl Acquisition {
         if let Some(live) = super::optional_file_location_id(row, "live_id")?
             && checked_u64(row, "live_epoch")? == 0
         {
-            let live_size = checked_u64(row, "live_size")?;
+            let live_size = required_version_size(row, "live_size")?;
             // An unmoved occupant was already at this unique address
             // when a higher ID was allocated, even within the same scan.
             if held > Some(live) {
