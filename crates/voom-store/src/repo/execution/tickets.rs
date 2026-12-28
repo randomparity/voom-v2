@@ -836,7 +836,8 @@ impl SqliteTicketRepo {
                    COALESCE(SUM(state = 'failed'), 0), \
                    COALESCE(SUM(state = 'ready' AND json_extract(payload, '$.operation') IN (\
                      'probe_file', 'transcode_audio', 'extract_audio', 'transcode_video', \
-                     'remux', 'back_up_file', 'verify_artifact', 'check_finished_file', 'score_quality')), 0) \
+                     'remux', 'back_up_file', 'verify_artifact', 'check_finished_file', 'score_quality', \
+                     'take_pictures')), 0) \
                  FROM tickets \
                  WHERE job_id = ? AND json_extract(payload, '$.workflow_id') = ?",
             )
@@ -855,6 +856,30 @@ impl SqliteTicketRepo {
             failed: u32_from_i64(failed)?,
             ready_node_local_media: u32_from_i64(ready_node_local_media)?,
         })
+    }
+
+    /// The newest ticket of `kind` for exactly this `media_dispatch` that did not fail.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] if the query fails.
+    pub async fn with_dispatch_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        kind: &TicketOperation,
+        dispatch: &serde_json::Value,
+    ) -> Result<Option<TicketId>, VoomError> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM tickets WHERE kind = ? AND state <> 'failed' \
+                 AND json_extract(payload, '$.rendered_payload.media_dispatch') = json(?) \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(kind.as_str())
+        .bind(dispatch.to_string())
+        .fetch_optional(tx.raw_conn())
+        .await
+        .map_err(|error| VoomError::database_context("ticket with a dispatch", error))?
+        .map(|id| u64_from_i64(id, concat!(module_path!(), ": ticket")).map(TicketId))
+        .transpose()
     }
 
     /// List the node-local media tickets (ADR 0075) of one workflow that have
@@ -881,7 +906,8 @@ impl SqliteTicketRepo {
                AND state IN ('succeeded', 'failed') \
                AND json_extract(payload, '$.operation') IN (\
                  'probe_file', 'transcode_audio', 'extract_audio', 'transcode_video', \
-                 'remux', 'back_up_file', 'verify_artifact', 'check_finished_file', 'score_quality') \
+                 'remux', 'back_up_file', 'verify_artifact', 'check_finished_file', 'score_quality', \
+                 'take_pictures') \
              ORDER BY id ASC",
         )
         .bind(i64_from_u64(

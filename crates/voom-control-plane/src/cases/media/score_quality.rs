@@ -157,14 +157,6 @@ pub(super) fn was_not_scored(path: &str) -> VoomError {
     ))
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a value is within a range of 32-bit numbers"
-)]
-fn decimal(value: Hundredths) -> f64 {
-    value.0 as f64 / 100.0
-}
-
 /// A converted file to score, and what for.
 pub(super) struct CheckRequest {
     pub(super) original: Located,
@@ -231,14 +223,7 @@ impl ControlPlane {
         let CheckRequest {
             original, finished, ..
         } = request;
-        let asset = finished.version.file_asset_id;
-        let swap = self.original_swaps().latest_in_tx(tx, asset).await?;
-        if let Some(swap) = swap.filter(|swap| swap.state.is_moving()) {
-            return Err(VoomError::Conflict(format!(
-                "replacement {} is moving the files of {}",
-                swap.id, finished.path
-            )));
-        }
+        self.require_no_move_in_tx(tx, finished).await?;
         let owner = self.owner_of_both_in_tx(tx, original, finished).await?;
         let offers = self.scorers_of_node_in_tx(tx, owner).await?;
         let groups = match groups(owner, &request.wanted, &offers) {
@@ -272,6 +257,22 @@ impl ControlPlane {
             }
         }
         Ok(Ok(check))
+    }
+
+    pub(super) async fn require_no_move_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        finished: &Located,
+    ) -> Result<(), VoomError> {
+        let asset = finished.version.file_asset_id;
+        let swap = self.original_swaps().latest_in_tx(tx, asset).await?;
+        match swap.filter(|swap| swap.state.is_moving()) {
+            None => Ok(()),
+            Some(swap) => Err(VoomError::Conflict(format!(
+                "replacement {} is moving the files of {}",
+                swap.id, finished.path
+            ))),
+        }
     }
 
     /// With `failed`, no scorer can be asked, and this is why.
@@ -309,7 +310,7 @@ impl ControlPlane {
     }
 
     /// The newest converted file of an asset that is still there.
-    async fn converted_in_tx(
+    pub(super) async fn converted_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         asset: FileAssetId,
@@ -607,7 +608,7 @@ impl ControlPlane {
         listed_scorers(&extra)
     }
 
-    async fn picture_changes_in_tx(
+    pub(super) async fn picture_changes_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         original: &Located,
@@ -749,13 +750,13 @@ fn scored(scores: &ScoresRecord) -> Result<ScorerState, VoomError> {
         Deserialize::deserialize(&scores.measures).map_err(unreadable)?;
     let scenes: Vec<WeakScene> = Deserialize::deserialize(&scores.scenes).map_err(unreadable)?;
     let scenes = scenes.into_iter().map(|scene| ScoredScene {
-        value: decimal(scene.value),
+        value: scene.value.decimal(),
         measure: scene.measure,
         start_ms: scene.start_ms,
         length_ms: scene.length_ms,
     });
     let measures = measures.into_iter().map(|measure| ScoredMeasure {
-        value: decimal(measure.value),
+        value: measure.value.decimal(),
         name: measure.name,
         better: measure.better,
         min: measure.min,
@@ -843,7 +844,7 @@ fn missed_by(limit: &QualityLimit, check: &QualityCheck) -> Option<(f64, String)
         let why = why.map_or_else(String::new, |why| format!(": {why}"));
         return Some((f64::INFINITY, format!("{name} has no value{why}")));
     };
-    let wanted = decimal(limit.value);
+    let wanted = limit.value.decimal();
     let (missing, word) = if limit.at_least {
         (wanted - measure.value, "least")
     } else {

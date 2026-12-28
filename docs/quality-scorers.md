@@ -6,7 +6,7 @@ your own in any language, without a change in VOOM
 ([ADR 0189](adr/0189-scorers-are-workers.md)).
 
 A scorer is part of a worker: a program that the node agent starts and asks over HTTP. This guide
-describes **worker protocol 20**.
+describes **worker protocol 21**.
 
 > A scorer has all rights of the agent's user. VOOM does not put it in a sandbox. Only install
 > programs that you trust.

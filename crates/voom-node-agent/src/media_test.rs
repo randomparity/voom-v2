@@ -737,7 +737,7 @@ async fn schema_mismatch_fails_before_child_dispatch() {
 
     assert!(matches!(outcome,
         super::LeaseOutcome::Failure(FailureClass::MalformedWorkerResult, reason, _)
-            if reason.contains("media dispatch schema 3 does not match protocol version 20")
+            if reason.contains("media dispatch schema 3 does not match protocol version 21")
     ));
     assert!(recorded_requests(&worker).await.is_empty());
 }
@@ -1608,4 +1608,126 @@ async fn scores_of_a_file_that_is_not_the_recorded_one_are_refused() {
         let started = recorded_requests(&worker).await.len();
         assert_eq!(started, usize::from(during));
     }
+}
+
+fn pictures_payload() -> JsonValue {
+    let source =
+        |locator: &str| json!({"storage_root_id": 1, "provider_relative_locator": locator});
+    let mut payload = score_payload("original.mkv");
+    payload["operation"] = json!("take_pictures");
+    payload["rendered_payload"]["media_dispatch"] = json!({
+        "operation": "take_pictures",
+        "schema": voom_core::PROTOCOL_VERSION,
+        "source": source("media/source.mkv"),
+        "source_bytes": SOURCE_BYTES.len(),
+        "original": source("original.mkv"),
+        "original_bytes": b"original".len(),
+        "changes": {"deinterlaced": true, "new_size": null},
+        "at_ms": 6000,
+    });
+    payload
+}
+
+fn pictures() -> JsonValue {
+    json!({"original": "/9j/", "converted": "/9j/"})
+}
+
+#[tokio::test]
+async fn pictures_come_from_both_files() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    // Only the size is compared: reading a film whole takes far longer than its pictures.
+    std::fs::write(root.path().join("original.mkv"), b"0riginal").unwrap();
+    let worker = ScriptedMediaWorker::new(Box::new(|request| {
+        result_frame(request.lease_id, pictures())
+    }));
+
+    let outcome = run_operation(
+        &root,
+        worker.clone(),
+        registry_with(None),
+        "take_pictures",
+        pictures_payload(),
+    )
+    .await;
+
+    let super::LeaseOutcome::Complete(result) = outcome else {
+        unreachable!("{outcome:?}");
+    };
+    assert_eq!(result["original"], "/9j/");
+    assert_eq!(result["artifact_access"]["validated"], true);
+    let requests = recorded_requests(&worker).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, OperationKind::TakePictures);
+    let sent = &requests[0].1;
+    assert_eq!(sent["at_ms"], 6000);
+    assert_eq!(sent["changes"]["deinterlaced"], true);
+    for (field, end) in [
+        ("converted_path", "media/source.mkv"),
+        ("original_path", "original.mkv"),
+    ] {
+        assert!(sent[field].as_str().unwrap().ends_with(end), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn pictures_of_a_file_with_another_size_are_refused() {
+    for changed in ["original.mkv", "media/source.mkv"] {
+        for during in [false, true] {
+            let root = TempDir::new().unwrap();
+            write_source(&root);
+            std::fs::write(root.path().join("original.mkv"), b"original").unwrap();
+            let path = root.path().join(changed);
+            if !during {
+                std::fs::write(&path, b"longer than each of them was").unwrap();
+            }
+            let worker = ScriptedMediaWorker::new(Box::new(move |request| {
+                assert!(during, "the worker must not start");
+                std::fs::write(&path, b"longer than each of them was").unwrap();
+                result_frame(request.lease_id, pictures())
+            }));
+
+            let outcome = run_operation(
+                &root,
+                worker.clone(),
+                registry_with(None),
+                "take_pictures",
+                pictures_payload(),
+            )
+            .await;
+
+            assert!(
+                matches!(&outcome, super::LeaseOutcome::Failure(
+                    FailureClass::ArtifactUnavailable, reason, _) if reason.contains("has 28 bytes")),
+                "{changed} {during}: {outcome:?}"
+            );
+            assert_eq!(recorded_requests(&worker).await.len(), usize::from(during));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pictures_that_are_none_are_refused() {
+    let root = TempDir::new().unwrap();
+    write_source(&root);
+    std::fs::write(root.path().join("original.mkv"), b"original").unwrap();
+    let worker = ScriptedMediaWorker::new(Box::new(|request| {
+        result_frame(
+            request.lease_id,
+            json!({"original": "/9j/", "converted": "PHN2Zz4="}),
+        )
+    }));
+    let outcome = run_operation(
+        &root,
+        worker,
+        registry_with(None),
+        "take_pictures",
+        pictures_payload(),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, super::LeaseOutcome::Failure(
+            FailureClass::MalformedWorkerResult, reason, _) if reason.contains("no JPEG file")),
+        "{outcome:?}"
+    );
 }

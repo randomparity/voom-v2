@@ -35,8 +35,8 @@ pub(crate) enum TicketStorageSource {
         storage_root_id: StorageRootId,
         file_location_id: FileLocationId,
     },
-    /// The finished file and its original, which `check_finished_file` and `score_quality` compare.
-    /// Only `score_quality` reads a held original, which has no location.
+    /// The finished file and its original, which `check_finished_file`, `score_quality` and
+    /// `take_pictures` compare. The last two also read a held original, which has no location.
     Pair {
         finished: (StorageRootId, FileLocationId),
         original: (StorageRootId, Option<FileLocationId>),
@@ -78,6 +78,7 @@ pub(crate) const fn destination_role(operation: OperationKind) -> Option<Destina
         | OperationKind::DeleteArtifact
         | OperationKind::IdentifyMedia
         | OperationKind::ScoreQuality
+        | OperationKind::TakePictures
         | OperationKind::SyncExternalSystem => None,
     }
 }
@@ -111,11 +112,11 @@ pub(crate) fn declare(
 
 /// The canonical declaration for an operation rendered against a source.
 ///
-/// Total over `OperationKind` × source variant, except that only `check_finished_file` and
-/// `score_quality` take a [`TicketStorageSource::Pair`], and `check_finished_file` takes nothing
-/// else. The two non-byte-touching operations yield `Ok(None)`; a byte-touching one reached with no
-/// source at all is a configuration error, because a ticket that opens bytes without saying which is
-/// exactly what this change forbids.
+/// Total over `OperationKind` × source variant, except that only `check_finished_file`,
+/// `score_quality` and `take_pictures` take a [`TicketStorageSource::Pair`], and only `score_quality`
+/// also takes something else. The two non-byte-touching operations yield `Ok(None)`; a byte-touching
+/// one reached with no source at all is a configuration error, because a ticket that opens bytes
+/// without saying which is exactly what this change forbids.
 ///
 /// # Errors
 ///
@@ -164,7 +165,7 @@ fn entries_for(
 
     if let TicketStorageSource::Pair { finished, original } = source {
         match operation {
-            OperationKind::ScoreQuality => {}
+            OperationKind::ScoreQuality | OperationKind::TakePictures => {}
             OperationKind::CheckFinishedFile if original.1.is_some() => {}
             _ => return None,
         }
@@ -229,6 +230,7 @@ fn entries_for(
         }
         OperationKind::DeleteArtifact => Some(vec![entry(target(root, location), &[Read, Delete])]),
         OperationKind::CheckFinishedFile
+        | OperationKind::TakePictures
         | OperationKind::IdentifyMedia
         | OperationKind::SyncExternalSystem => None,
     }

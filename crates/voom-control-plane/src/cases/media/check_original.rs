@@ -94,7 +94,7 @@ impl ControlPlane {
         let owner = self
             .owner_of_both_in_tx(&mut tx, &original, &finished)
             .await?;
-        self.require_checker_in_tx(&mut tx, owner).await?;
+        self.require_worker_in_tx(&mut tx, owner, OPERATION).await?;
         let dispatch = MediaDispatch::CheckFinishedFile(MediaCheckFinishedFileDispatch {
             schema: PROTOCOL_VERSION,
             source: finished.source(),
@@ -137,7 +137,7 @@ impl ControlPlane {
             TicketState::Pending | TicketState::Leased => Ok(OriginalCheckState::Unfinished),
             TicketState::Ready => {
                 let mut tx = begin_read_only(&self.pool, "original checker").await?;
-                self.require_checker_in_tx(&mut tx, checking_node(&ticket)?)
+                self.require_worker_in_tx(&mut tx, checking_node(&ticket)?, OPERATION)
                     .await?;
                 Ok(OriginalCheckState::Unfinished)
             }
@@ -333,12 +333,14 @@ impl ControlPlane {
         })
     }
 
-    async fn require_checker_in_tx(
+    /// Refuses when no running worker of the node can do this work with its `FFmpeg`.
+    pub(super) async fn require_worker_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         node: NodeId,
+        kind: OperationKind,
     ) -> Result<(), VoomError> {
-        let operation = TicketOperation::from(OPERATION);
+        let operation = TicketOperation::from(kind);
         for candidate in self
             .workers()
             .operation_candidates_in_tx(tx, &operation)
@@ -350,8 +352,9 @@ impl ControlPlane {
             }
         }
         Err(VoomError::Config(format!(
-            "node {node} has no running worker that can compare files: start its agent, and add \
-             check_finished_file to the operations of its FFmpeg worker if it is not there"
+            "node {node} has no running worker with {0}: start its agent, and add {0} to the \
+             operations of its FFmpeg worker if it is not there",
+            kind.as_str()
         )))
     }
 }

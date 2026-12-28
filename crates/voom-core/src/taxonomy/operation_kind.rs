@@ -17,6 +17,8 @@ pub enum OperationKind {
     HashFile,
     IdentifyMedia,
     ScoreQuality,
+    /// Take pictures of a weak scene out of a converted file and its original (ADR 0189).
+    TakePictures,
     SyncExternalSystem,
     BackUpFile,
     /// Remux / containerize.
@@ -39,6 +41,7 @@ impl OperationKind {
         Self::HashFile,
         Self::IdentifyMedia,
         Self::ScoreQuality,
+        Self::TakePictures,
         Self::SyncExternalSystem,
         Self::BackUpFile,
         Self::Remux,
@@ -60,6 +63,7 @@ impl OperationKind {
             Self::HashFile => "hash_file",
             Self::IdentifyMedia => "identify_media",
             Self::ScoreQuality => "score_quality",
+            Self::TakePictures => "take_pictures",
             Self::SyncExternalSystem => "sync_external_system",
             Self::BackUpFile => "back_up_file",
             Self::Remux => "remux",
@@ -99,6 +103,7 @@ impl OperationKind {
             | Self::VerifyArtifact
             | Self::CheckFinishedFile
             | Self::ScoreQuality
+            | Self::TakePictures
             | Self::CommitArtifact
             | Self::DeleteArtifact => true,
             Self::IdentifyMedia | Self::SyncExternalSystem => false,
@@ -127,7 +132,8 @@ impl OperationKind {
             | Self::ExtractAudio
             | Self::VerifyArtifact
             | Self::CheckFinishedFile
-            | Self::ScoreQuality => true,
+            | Self::ScoreQuality
+            | Self::TakePictures => true,
             Self::ScanLibrary
             | Self::HashFile
             | Self::EditTracks

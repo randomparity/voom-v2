@@ -1,0 +1,35 @@
+:root{color-scheme:light dark;--bg:#f6f6f5;--card:#fff;--ink:#191919;--soft:#5f5f5f;--line:#e2e2e0;--link:#1a5fb4;--good:#0b7a1c;--warn:#8a5a00;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#111;--card:#191919;--ink:#efefef;--soft:#a3a3a3;--line:#333;--link:#8ab8ff;--good:#5fd073;--warn:#f0b429;--bad:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:28px 16px 60px}
+h1{font-size:26px;margin:0;line-height:1.25}
+h2{font-size:19px;margin:36px 0 8px}
+p{margin:8px 0;max-width:80ch;white-space:pre-line;overflow-wrap:anywhere}
+a{color:var(--link)}
+.sub{color:var(--soft)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;color:var(--soft);font-size:13px}
+.tile>b{display:block;color:var(--ink);font-size:24px;font-weight:600;line-height:1.3}
+.card,details{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.card{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th{color:var(--soft);font-weight:600;text-align:left;vertical-align:bottom}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line)}
+td:first-child{min-width:220px;overflow-wrap:anywhere}
+.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td small{display:block;color:var(--soft);font-size:11.5px;font-weight:400}
+.missed{color:var(--bad);font-weight:600}
+.badge{white-space:nowrap;font-weight:600;color:var(--ink)}
+.badge i{display:inline-block;width:18px;margin-right:4px;text-align:center;font-style:normal}
+.good i{color:var(--good)}.warn i{color:var(--warn)}.bad i{color:var(--bad)}
+details{margin:10px 0}
+summary{cursor:pointer;overflow-wrap:anywhere}
+summary>span:first-child{font-weight:600;margin-right:10px}
+.scenes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:16px;margin-top:12px}
+.scene{border:0;margin:0;padding:0;min-width:0}
+legend{padding:0;margin-bottom:6px}
+.scene label{margin:0 14px 0 4px}
+.frame{display:grid;margin-top:6px;background:#000;border-radius:6px;overflow:hidden}
+.frame img{grid-area:1/1;width:100%;height:auto;visibility:hidden}
+.scene input.original:checked~.frame .original,.scene input.converted:checked~.frame .converted{visibility:visible}

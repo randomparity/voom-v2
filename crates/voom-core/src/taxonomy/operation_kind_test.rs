@@ -5,7 +5,7 @@ fn all_contains_every_operation_kind_once() {
     use std::collections::HashSet;
 
     let all = OperationKind::ALL;
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 17);
     let unique = all.iter().copied().collect::<HashSet<_>>();
     assert_eq!(unique.len(), all.len());
     assert!(unique.contains(&OperationKind::ScanLibrary));
@@ -43,6 +43,7 @@ fn every_variant_round_trips_snake_case() {
         (OperationKind::HashFile, "hash_file"),
         (OperationKind::IdentifyMedia, "identify_media"),
         (OperationKind::ScoreQuality, "score_quality"),
+        (OperationKind::TakePictures, "take_pictures"),
         (OperationKind::SyncExternalSystem, "sync_external_system"),
         (OperationKind::BackUpFile, "back_up_file"),
         (OperationKind::Remux, "remux"),
@@ -110,7 +111,7 @@ fn byte_touching_classification_is_the_documented_split() {
             .iter()
             .filter(|operation| operation.is_byte_touching())
             .count(),
-        14
+        15
     );
 }
 
@@ -124,7 +125,7 @@ fn scan_library_is_byte_touching_and_identify_media_is_not() {
 
 #[test]
 fn node_local_media_dispatch_classification_is_the_envelope_family() {
-    // ADR 0075: exactly the nine byte-touching operations whose payloads
+    // ADR 0075: exactly the ten byte-touching operations whose payloads
     // carry a `media_dispatch` envelope and whose leases a node agent
     // executes. ScanLibrary keeps its scan-session pump; hash/edit/commit/
     // delete stay control-plane or non-media operations.
@@ -138,6 +139,7 @@ fn node_local_media_dispatch_classification_is_the_envelope_family() {
         OperationKind::VerifyArtifact,
         OperationKind::CheckFinishedFile,
         OperationKind::ScoreQuality,
+        OperationKind::TakePictures,
     ];
     for operation in OperationKind::ALL {
         let expected = envelope_operations.contains(operation);
@@ -155,7 +157,7 @@ fn node_local_media_dispatch_classification_is_the_envelope_family() {
             );
         }
     }
-    assert_eq!(envelope_operations.len(), 9);
+    assert_eq!(envelope_operations.len(), 10);
 }
 
 #[test]

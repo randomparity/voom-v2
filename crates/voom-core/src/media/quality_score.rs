@@ -136,6 +136,17 @@ impl MeasureDescription {
 #[serde(transparent)]
 pub struct Hundredths(pub i64);
 
+impl Hundredths {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a value is within a range of 32-bit numbers"
+    )]
+    #[must_use]
+    pub fn decimal(self) -> f64 {
+        self.0 as f64 / 100.0
+    }
+}
+
 impl fmt::Display for Hundredths {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let sign = if self.0 < 0 { "-" } else { "" };
