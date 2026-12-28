@@ -4055,6 +4055,17 @@ mod inventory {
             w.tx = crate::test_support::begin_test_immediate_tx(pool)
                 .await
                 .unwrap();
+            w.assert_rejection(pool, id, damage, before).await;
+        }
+
+        async fn assert_rejection(
+            self,
+            pool: &sqlx::SqlitePool,
+            id: ScanSessionId,
+            damage: &str,
+            before: Vec<String>,
+        ) {
+            let mut w = self;
             for wrong_count in [true, false] {
                 let mut input = w.completion_input(id).await;
                 input.observation_count += u64::from(wrong_count);
@@ -5028,5 +5039,644 @@ mod inventory {
         let small = work(512).await;
         let large = work(2048).await;
         assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+    }
+    impl Walks {
+        async fn alias(&mut self, name: &str) -> i64 {
+            sqlx::query(
+                "INSERT INTO file_locations(file_version_id, address_state, storage_root_id,
+                 provider_relative_locator, observed_at)
+                 SELECT file_version_id, address_state, storage_root_id, ?, observed_at
+                 FROM file_locations WHERE id=?",
+            )
+            .bind(name)
+            .bind(self.location)
+            .execute(self.tx.raw_conn())
+            .await
+            .unwrap()
+            .last_insert_rowid()
+        }
+
+        async fn retire(&mut self, location: i64) {
+            sqlx::query(
+                "UPDATE file_locations SET retired_at=observed_at, epoch=epoch+1 WHERE id=?",
+            )
+            .bind(location)
+            .execute(self.tx.raw_conn())
+            .await
+            .unwrap();
+        }
+    }
+
+    const LOST_HOLD: &str = "UPDATE inventory_entries SET withheld_location_id=NULL";
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_rejects_a_forged_equal_size_hold() {
+        for moved in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            assert_eq!(w.proof().await, (None, None));
+            let target = w.location;
+            if moved {
+                // Leave no live occupant to disprove the hold by ID order.
+                sqlx::query("UPDATE file_locations SET provider_relative_locator='alias.mkv', epoch=1 WHERE id=?")
+                    .bind(target)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE inventory_entries SET withheld_location_id={target}"),
+            )
+            .await;
+        }
+    }
+
+    async fn moved_hold(
+        pool: &sqlx::SqlitePool,
+        db: voom_test_support::TempDatabase,
+    ) -> (Walks, ScanSessionId) {
+        seed_test_storage_root(pool).await.unwrap();
+        let other = seed_second_root(pool).await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        // A higher watermark leaves the original free to move across roots.
+        assert!(w.alias("watermark.mkv").await > w.location);
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        sqlx::query(
+            "UPDATE file_locations SET storage_root_id=?, provider_relative_locator='away.mkv',
+             epoch=1 WHERE id=?",
+        )
+        .bind(i64::try_from(other.0).unwrap())
+        .bind(w.location)
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.prepare(id).await;
+        (w, id)
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_move_requires_an_existing_destination_root() {
+        let (pool, db) = fresh_pool().await;
+        let (w, id) = moved_hold(&pool, db).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE file_locations SET storage_root_id=999999
+             WHERE provider_relative_locator='away.mkv'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_move_requires_a_complete_rooted_address() {
+        for change in [
+            "UPDATE file_locations SET storage_root_id=NULL WHERE id=?",
+            "UPDATE file_locations SET legacy_kind='historical' WHERE id=?",
+            "UPDATE file_locations SET legacy_locator='legacy' WHERE id=?",
+            "UPDATE file_locations SET provider_relative_locator=NULL WHERE id=?",
+            "UPDATE file_locations SET address_state='unassigned_legacy' WHERE id=?",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let (mut w, id) = moved_hold(&pool, db).await;
+            w.tx.commit().await.unwrap();
+            let affected = with_check_constraints_disabled(&pool, move |connection| {
+                Box::pin(async move {
+                    sqlx::query(change)
+                        .bind(w.location)
+                        .execute(connection)
+                        .await
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(affected.rows_affected(), 1);
+            let before = references(&pool).await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.assert_rejection(&pool, id, change, before).await;
+        }
+    }
+
+    const MISSING_VERSION: &str = "UPDATE file_locations SET file_version_id=999999";
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_requires_the_moved_held_version() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        sqlx::query("UPDATE file_locations SET provider_relative_locator='away.mkv', epoch=1")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.prepare(id).await;
+        // A missing held version cannot establish a conflicting size.
+        w.rejects_completion(&pool, id, MISSING_VERSION).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_distinguishes_a_zero_byte_version_from_a_missing_one() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        sqlx::query("UPDATE file_versions SET size_bytes=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(0)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, None));
+        w.prepare(id).await;
+        // A dangling reference cannot justify the same equal-size exception.
+        w.rejects_completion(&pool, id, MISSING_VERSION).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_must_withhold_a_conflicting_delivery() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.prepare(id).await;
+        w.rejects_completion(&pool, id, LOST_HOLD).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_can_be_certain_despite_an_ambiguous_predecessor() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(1)]))
+            .await
+            .unwrap();
+        w.finish(first).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        // The full batch could predate the index. Both a first conflicting
+        // listing and a change from full(1) must hold these bytes.
+        w.prepare(id).await;
+        w.rejects_completion(&pool, id, LOST_HOLD).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_can_follow_an_earlier_unproven_index() {
+        let mut w = Walks::new().await;
+        w.legacy(full(2), false).await;
+        // This batch did populate the index, though the later reference
+        // replaces the only independent proof. First-size rules alone fail.
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_checks_moved_and_retired_aliases() {
+        for retired in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let alias = w.alias("alias.mkv").await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(2)], false).await.unwrap();
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='moved.mkv', epoch=1 WHERE id=?")
+                .bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            if retired {
+                w.retire(w.location).await;
+                w.retire(alias).await;
+            }
+            // The first location really moved. The second lacks a move
+            // even if its epoch was incremented once for retirement.
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE inventory_entries SET withheld_location_id={alias}"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_change_requires_reacquisition_after_a_protected_full() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        w.legacy(full(2), false).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        w.prepare(id).await;
+        w.rejects_completion(&pool, id, LOST_HOLD).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_delivery_order_excludes_a_higher_alias_after_an_empty_start() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.retire(w.location).await;
+        let id = w.start(ScanScope::Inventory).await;
+        let occupant = w.alias("film.mkv").await;
+        let alias = w.alias("other.mkv").await;
+        sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='alias.mkv', epoch=1 WHERE id=?",
+        )
+        .bind(alias)
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        w.record(id, vec![film(2)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, Some(occupant)));
+        w.prepare(id).await;
+        // The first delivery was already at the address when the
+        // second ID came into existence. There was no free slot.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={alias}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_delivery_order_allows_a_lower_alias_to_move_before_replacement() {
+        let mut w = Walks::new().await;
+        w.retire(w.location).await;
+        let id = w.start(ScanScope::Inventory).await;
+        let original = w.alias("film.mkv").await;
+        w.record(id, vec![film(2)], false).await.unwrap();
+        sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='alias.mkv', epoch=1 WHERE id=?",
+        )
+        .bind(original)
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        w.alias("film.mkv").await;
+        assert_eq!(w.proof().await, (None, Some(original)));
+        w.finish(id).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_first_size_requires_a_processed_predecessor_to_waive_the_exception() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![full(2)]))
+            .await
+            .unwrap();
+        w.finish(first).await;
+        sqlx::query("UPDATE scan_observation_batches SET published_at_acceptance=0")
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(1)], false).await.unwrap();
+        w.prepare(id).await;
+        // Unlike a processed batch, this full walk cannot have created
+        // an index entry to turn an equal first size into a change.
+        let location = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={location}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_change_must_acquire_even_an_equal_live_size() {
+        for field in ["size", "modified", "identity", "epoch"] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let mut prior = film(1);
+            match field {
+                "size" => prior.size_bytes = 2,
+                "modified" => prior.modified_at += time::Duration::seconds(1),
+                "identity" => prior.provider_object_identity = "prior".to_owned(),
+                _ => {}
+            }
+            w.legacy(prior, false).await;
+            if field == "epoch" {
+                sqlx::query("UPDATE scan_sessions SET root_epoch=0")
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            assert_eq!(w.proof().await, (None, Some(w.location)));
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, LOST_HOLD).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_change_leaves_an_unchanged_equal_first_listing_unheld() {
+        let mut w = Walks::new().await;
+        w.legacy(film(1), false).await;
+        w.legacy(film(1), false).await;
+        assert_eq!(w.proof().await, (None, None));
+    }
+
+    // Put the two constrained entries on opposite sides of the page
+    // boundary. The padding has no live delivery to constrain indexing.
+    fn separated_listings(size: u64) -> Vec<ScanObservation> {
+        let mut files = vec![film(size)];
+        for n in 0..255 {
+            files.push(observation(&format!("pad-{n}.mkv")));
+        }
+        let mut last = observation("z.mkv");
+        last.size_bytes = size;
+        files.push(last);
+        files
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_cannot_mix_indexed_and_first_listings_across_pages() {
+        for lost in ["film.mkv", "z.mkv"] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.alias("z.mkv").await;
+            let full = w.start(ScanScope::Full).await;
+            w.record(full, separated_listings(2), false).await.unwrap();
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, separated_listings(1), false).await.unwrap();
+            // Both changed sizes require a hold if this batch was indexed.
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("{LOST_HOLD} WHERE provider_relative_locator='{lost}'"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_accepts_two_equal_first_sizes_before_indexing() {
+        let (pool, db) = fresh_pool().await;
+        remove_batch_update_guard(&pool).await;
+        let mut w = Walks::from_database(pool, db).await;
+        w.alias("z.mkv").await;
+        let full = w.start(ScanScope::Full).await;
+        w.repo
+            .accepted_batch_in_tx(&mut w.tx, batch(full, 0, 'a', separated_listings(2)))
+            .await
+            .unwrap();
+        w.finish(full).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, separated_listings(1), false).await.unwrap();
+        w.prepare(id).await;
+        // A legacy batch need never have supplied an indexed timestamp.
+        sqlx::query(
+            "UPDATE scan_observation_batches SET accepted_at='bad' WHERE scan_session_id=?",
+        )
+        .bind(i64::try_from(full.0).unwrap())
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        w.finish(id).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_cannot_stop_indexing_after_a_required_change() {
+        for separate_sessions in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.alias("z.mkv").await;
+            let first = w.start(ScanScope::Full).await;
+            w.repo
+                .accepted_batch_in_tx(&mut w.tx, batch(first, 0, 'a', vec![film(2)]))
+                .await
+                .unwrap();
+            let second = if separate_sessions {
+                w.interrupt(first).await;
+                w.start(ScanScope::Full).await
+            } else {
+                first
+            };
+            let mut z = observation("z.mkv");
+            z.size_bytes = 2;
+            w.record(second, vec![z], false).await.unwrap();
+            w.interrupt(second).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(1), observation("z.mkv")], false)
+                .await
+                .unwrap();
+            // The newer batch created z first. A legacy film followed by
+            // an indexed z is valid even in this reverse entry order.
+            w.prepare(id).await;
+            let location = w.location;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!(
+                    "UPDATE inventory_entries SET withheld_location_id=
+                 CASE WHEN provider_relative_locator='film.mkv' THEN {location} END"
+                ),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_lower_delivery_is_proven_by_a_higher_hold() {
+        for earlier_batch in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let full = w.start(ScanScope::Full).await;
+            w.record(full, separated_listings(2), false).await.unwrap();
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.alias("film.mkv").await;
+            w.alias("z.mkv").await;
+            let mut listings = separated_listings(1);
+            if earlier_batch {
+                w.record(id, vec![listings.pop().unwrap()], false)
+                    .await
+                    .unwrap();
+            }
+            w.record(id, listings, false).await.unwrap();
+            w.prepare(id).await;
+            // z's higher ID proves film existed by this lookup despite
+            // the empty start. Its hold also requires indexing the full batch.
+            w.rejects_completion(&pool, id,
+                "UPDATE inventory_entries SET withheld_location_id=NULL WHERE provider_relative_locator='film.mkv'"
+            ).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_does_not_borrow_delivery_from_later_acceptance() {
+        for separate_acceptances in [false, true] {
+            let mut w = Walks::new().await;
+            w.retire(w.location).await;
+            let full = w.start(ScanScope::Full).await;
+            w.record(full, separated_listings(2), false).await.unwrap();
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            let mut listings = separated_listings(1);
+            if separate_acceptances {
+                let z = listings.pop().unwrap();
+                w.record(id, listings, false).await.unwrap();
+                w.alias("film.mkv").await;
+                w.alias("z.mkv").await;
+                w.record(id, vec![z], false).await.unwrap();
+            } else {
+                w.alias("z.mkv").await;
+                w.record(id, listings, false).await.unwrap();
+                w.alias("film.mkv").await;
+            }
+            assert_eq!(w.proof().await, (None, None));
+            w.finish(id).await;
+        }
+    }
+
+    async fn forced_second_source(damage: &str, reverse: bool, separate: bool) {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.alias("z.mkv").await;
+        let mut z = observation("z.mkv");
+        z.size_bytes = 2;
+        if reverse {
+            // Create z's entry first, so its predecessor is read before film's.
+            let seed = w.start(ScanScope::Full).await;
+            w.record(seed, vec![z.clone()], false).await.unwrap();
+            w.interrupt(seed).await;
+        }
+        let mut full = w.start(ScanScope::Full).await;
+        w.record(full, vec![film(2)], false).await.unwrap();
+        if separate {
+            w.interrupt(full).await;
+            full = w.start(ScanScope::Full).await;
+        }
+        w.record(full, vec![z.clone()], false).await.unwrap();
+        if separate {
+            w.interrupt(full).await;
+        } else {
+            w.finish(full).await;
+        }
+        let id = w.start(ScanScope::Inventory).await;
+        z.size_bytes = 3;
+        w.record(id, vec![film(1), z], false).await.unwrap();
+        // Either rule can explain z's hold. Film requires indexing at
+        // sequence zero, so the later source must pass every indexed check.
+        w.prepare(id).await;
+        w.rejects_completion(&pool, id, damage).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_unmarked_predecessor_excludes_an_earlier_index() {
+        forced_second_source(
+            "UPDATE scan_observation_batches SET published_at_acceptance=0 WHERE sequence=1",
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_forced_predecessor_needs_a_valid_acceptance_time() {
+        for reverse in [false, true] {
+            forced_second_source(
+                "UPDATE scan_observation_batches SET accepted_at='bad' WHERE sequence=1",
+                reverse,
+                false,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_forced_start_cannot_lose_an_earlier_live_watermark() {
+        forced_second_source(
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL
+             WHERE id=(SELECT max(id) FROM scan_sessions WHERE scope='full')",
+            false,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_cannot_acquire_one_moved_location_at_two_paths() {
+        // First, changed, or either explanation after a pre-index full
+        // batch: the same fresh lookup cannot supply both paths.
+        for prior in [None, Some(ScanScope::Inventory), Some(ScanScope::Full)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.alias("z.mkv").await;
+            if let Some(scope) = prior {
+                let id = w.start(scope).await;
+                w.record(id, separated_listings(3), false).await.unwrap();
+                w.finish(id).await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.record(id, separated_listings(2), false).await.unwrap();
+            // Both original addresses are now empty. Each hold on its
+            // own could point at either ID, even on separate pages.
+            sqlx::query(
+                "UPDATE file_locations SET epoch=epoch+1,
+                 provider_relative_locator='away-' || provider_relative_locator",
+            )
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                "UPDATE inventory_entries SET withheld_location_id=(
+                     SELECT withheld_location_id FROM inventory_entries
+                     WHERE provider_relative_locator='film.mkv'
+                 ) WHERE provider_relative_locator='z.mkv'",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_batch_allows_reuse_after_move_and_inheritance() {
+        for inherited in [false, true] {
+            let mut w = Walks::new().await;
+            let mut id = w.start(ScanScope::Inventory).await;
+            w.record(id, vec![film(2)], false).await.unwrap();
+            if inherited {
+                w.finish(id).await;
+                id = w.start(ScanScope::Inventory).await;
+            }
+            sqlx::query(
+                "UPDATE file_locations SET epoch=epoch+1, provider_relative_locator='z.mkv'",
+            )
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let mut z = observation("z.mkv");
+            z.size_bytes = 2;
+            // Either a different batch acquired the film hold, or this
+            // batch only inherited it. The z lookup is always fresh.
+            let listings = if inherited { vec![film(2), z] } else { vec![z] };
+            w.record(id, listings, false).await.unwrap();
+            let holds: Vec<i64> = sqlx::query_scalar(
+                "SELECT withheld_location_id FROM inventory_entries ORDER BY id",
+            )
+            .fetch_all(w.tx.raw_conn())
+            .await
+            .unwrap();
+            assert_eq!(holds, [w.location, w.location]);
+            w.finish(id).await;
+        }
     }
 }
