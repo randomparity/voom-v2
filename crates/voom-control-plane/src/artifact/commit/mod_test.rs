@@ -3964,6 +3964,9 @@ async fn abandon_extraction_group_admits_target_absent_member() {
             .iter()
             .all(|member| member.state == ArtifactCommitState::Failed)
     );
+    // Only the second member had started. A root that is not mounted looks like an absent target.
+    let may_exist: Vec<bool> = report.members.iter().map(|m| m.target_may_exist).collect();
+    assert_eq!(may_exist, [false, true]);
     let terminal = ("aborted".to_owned(), "failed".to_owned(), true);
     assert_eq!(
         member_states(&cp, &group).await,

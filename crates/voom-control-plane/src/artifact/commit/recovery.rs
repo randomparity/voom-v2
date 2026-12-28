@@ -264,7 +264,8 @@ fn require_pre_journal_epoch(intent: &ArtifactCommitIntent) -> Result<(), VoomEr
 /// A receiptless member can be `aborted` already, because the control plane refused its
 /// authorization (#1370).
 /// Once the lease of the job has ended nothing can finish or re-observe a started member, so it is
-/// eligible on any receipts (#1370). Returns whether a file can then be at its target.
+/// eligible on any receipts (#1370). Returns whether a file can be at its target: true for each started
+/// member, because a target can look absent while its root is not mounted.
 fn require_abandonable_member(
     intent: &ArtifactCommitIntent,
     scope: &ReceiptlessScope,
@@ -307,7 +308,7 @@ fn require_abandonable_member(
             intent.id
         )));
     }
-    Ok(!evidence_allows)
+    Ok(intent.receipt.is_some() || !evidence_allows)
 }
 
 /// The durable rows ADR 0139 validates for one receiptless standalone attempt.

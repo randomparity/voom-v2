@@ -120,8 +120,9 @@ be filed, not by a restarted agent either.
   a remote job whose lease is not `held` or has expired. This is the condition ADR 0139 uses for a
   standalone commit. While the lease is held the rules above stand. A group whose verification names no
   job keeps the rules above.
-- No file is touched, and no target is declared absent. For each member admitted only by the ended lease
-  the command warns that a file can be at its target and prints the path.
+- No file is touched, and no target is declared absent. For each member that had started the command
+  warns that a file can be at its target and prints the path. This includes a member whose target was
+  reported absent, because a root that is not mounted looks the same.
 - ADR 0150's premise no longer holds for such a member: an abandoned group may have written its target.
   Re-extraction stays safe because promotion installs without replacing: equal bytes converge as `applied`
   and other bytes are reported `mismatched`.

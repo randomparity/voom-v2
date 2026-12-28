@@ -473,11 +473,12 @@ mount point reads as an absent target), and abandon promptly:
 2. `voom artifact abandon-extraction-group --operation-id <id> --dispatch-generation <generation>`.
    On success it aborts every member intent, fails every member commit, retires live staging
    pins and marks the operation `abandoned`, in one transaction, and lists every member as
-   `failed`. For each started member without a report that its target was absent, the command warns that
-   a new file can be at the target path and prints that path. VOOM does not record that file and does
-   not delete it, and there can also be a `.voom-tmp.` sibling beside it. Check each path, and delete the
-   file or move it away before the next run: a rerun of the extraction can use the same path again and
-   gets stuck if other bytes are there. The abandoned operation releases its output target paths, so a later re-plan of
+   `failed`. For each started member the command warns that a new file can be at the target path and
+   prints that path. VOOM does not record that file and does not delete it, and there can also be a
+   `.voom-tmp.` sibling beside it. With the library root mounted, check each path, and delete the file or
+   move it away before the next run: a rerun of the extraction can use the same path again and gets stuck
+   if other bytes are there. If the agent was still copying, the file can appear a little later. The
+   staged copy it was made from also stays in the staging root. The abandoned operation releases its output target paths, so a later re-plan of
    the same extraction is admitted as a new operation under a fresh key
    ([ADR 0150](../adr/0150-reextract-after-abandoned-extraction.md)).
 
