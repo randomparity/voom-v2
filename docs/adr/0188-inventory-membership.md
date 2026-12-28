@@ -4,11 +4,20 @@
 
 Proposed. Extends [ADR 0187](0187-inventory-first-scans.md).
 
-The split of #1366 revises the rollout below. #1366 stages pages
-of nonempty groups in the caller’s transaction. A rejected page
-leaves no partial writes. #1376 owns grouped completion, including
-overlap, location holds and history. Protocol 18 has no producer
-for these pages. #1354 owns authenticated delivery.
+The following rollout supersedes the order in Consequences. #1366
+stages pages of nonempty groups in the caller’s transaction. A rejected
+page leaves no partial writes. #1376 checks latest inventory sources
+before completion. Batch acceptance checks only incoming paths, while
+completion may run later and also changes omitted entries.
+
+The highest live location ID at scan start is a watermark. An earlier
+scan’s attributed retirement rules that location out. Retirement by
+the same or a later scan can be valid.
+
+#1402 traces inherited verification through prior listings and omissions.
+#1395 checks location holds. #1391 publishes groups, checks overlap and
+preserves revision history and eligibility. The current protocol has no
+producer for these pages. #1354 owns authenticated delivery.
 
 ## Context
 
