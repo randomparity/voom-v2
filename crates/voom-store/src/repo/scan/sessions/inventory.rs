@@ -9,10 +9,11 @@ use crate::{
 };
 use serde::Serialize;
 use sqlx::Row;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use voom_core::{
-    InventoryEntryId, ProviderRelativeLocator, ScanScope, ScanSessionId, StorageRootId, VoomError,
+    FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope, ScanSessionId,
+    StorageRootId, VoomError,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -417,7 +418,9 @@ pub(super) async fn validate_completion(
     let mut first = Some(i64::MIN);
     let mut seen = 0;
     // An empty walk still has a start watermark.
-    let mut sources = BTreeSet::from([session.id]);
+    let mut earliest = session.id;
+    let mut chronology = Watermarks::default();
+    chronology.record(session);
     while let Some(cursor) = first {
         let rows = sqlx::query(&sql)
             .bind(i64_from_u64(session.storage_root_id.0, "inventory root")?)
@@ -455,37 +458,27 @@ pub(super) async fn validate_completion(
             } else {
                 earlier = prior_session(row, session)?;
                 validate_prior_batch(row, &earlier)?;
-                sources.insert(id);
+                earliest = earliest.min(id);
+                chronology.record(&earlier);
                 &earlier
             };
             let observed = super::decode_observation_row(row)?;
             supports_discovery(row, &observed, &source.scope, missing, verified_at)?;
         }
-        validate_watermarks(tx, session, &sources).await?;
         if rows.is_empty() {
             break;
         }
-        sources.clear();
     }
     if seen != session.observation_count {
         return Err(VoomError::database("incomplete inventory index"));
     }
-    Ok(())
+    validate_watermarks(tx, session, earliest, chronology).await
 }
 
-// A start watermark names a then-live rooted location. Retirement by
-// that walk or a later walk is legitimate. Use session order since
-// different scans may share the same timestamp.
-async fn validate_watermarks(
-    tx: &mut StoreTx<'_>,
-    current: &ScanSession,
-    sources: &BTreeSet<ScanSessionId>,
-) -> Result<(), VoomError> {
-    if sources.is_empty() {
-        return Ok(());
-    }
-    let rows = sqlx::query(
-        "WITH marks AS MATERIALIZED (
+// Read each directly referenced session once, independent of entry order.
+// Seek by session ID rather than sorting all earlier starts on every page.
+const WATERMARK_PAGE: &str = "
+         WITH marks AS MATERIALIZED (
              SELECT s.id AS source_id, s.root_epoch AS source_epoch,
                     s.location_high_watermark_id AS mark,
                     s.retired_location_count AS source_retired_count,
@@ -493,8 +486,13 @@ async fn validate_watermarks(
                     w.storage_root_id AS mark_root, w.address_state AS mark_state,
                     w.epoch AS mark_epoch, w.retired_at AS retired,
                     w.retired_by_scan_session_id AS retirement
-             FROM json_each(?) x CROSS JOIN scan_sessions s ON s.id=x.value
+             FROM scan_sessions s NOT INDEXED
              LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
+             WHERE s.id BETWEEN ?1 AND ?2 AND s.storage_root_id=?3
+               AND (s.id=?2 OR EXISTS (
+                   SELECT 1 FROM inventory_entries i INDEXED BY inventory_by_observation
+                   WHERE i.last_session_id=s.id AND i.storage_root_id=?3))
+             ORDER BY s.id LIMIT ?4
          ), totals AS MATERIALIZED (
              SELECT k.id, count(l.id) AS actual, max(l.id) AS highest
              FROM (SELECT source_id AS id FROM marks
@@ -512,16 +510,66 @@ async fn validate_watermarks(
          LEFT JOIN scan_sessions r ON r.id=m.retirement
          LEFT JOIN totals u ON u.id=r.id
          LEFT JOIN node_incarnations c ON c.incarnation_id=r.owner_incarnation_id
-         ORDER BY m.source_id",
-    )
-    .bind(super::serialize_json(sources, "inventory source sessions")?)
-    .fetch_all(tx.raw_conn())
-    .await
-    .map_err(|e| VoomError::database_context("read inventory watermarks", e))?;
-    if rows.len() != sources.len() {
-        return Err(VoomError::database("missing inventory source session"));
+         ORDER BY m.source_id";
+
+async fn validate_watermarks(
+    tx: &mut StoreTx<'_>,
+    current: &ScanSession,
+    earliest: ScanSessionId,
+    mut chronology: Watermarks,
+) -> Result<(), VoomError> {
+    let mut first = i64_from_u64(earliest.0, "earliest inventory source")?;
+    loop {
+        let rows = sqlx::query(WATERMARK_PAGE)
+            .bind(first)
+            .bind(i64_from_u64(current.id.0, "inventory session")?)
+            .bind(i64_from_u64(current.storage_root_id.0, "inventory root")?)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read inventory watermarks", e))?;
+        if rows.is_empty() {
+            return Err(VoomError::database("missing inventory session"));
+        }
+        for row in &rows {
+            let id = ScanSessionId(checked_u64(row, "source_id")?);
+            chronology.check(row, id, current)?;
+            if id == current.id {
+                return Ok(());
+            }
+            first = i64_from_u64(id.0, "inventory source")? + 1;
+        }
     }
-    for row in &rows {
+}
+
+#[derive(Default)]
+struct Watermarks {
+    epoch: u64,
+    last_start: BTreeMap<FileLocationId, ScanSessionId>,
+    // Increasing lower bounds with decreasing last proven live sessions.
+    live: Vec<(FileLocationId, ScanSessionId)>,
+}
+
+impl Watermarks {
+    fn record(&mut self, source: &ScanSession) {
+        if let Some(mark) = source.location_high_watermark_id {
+            let last = self.last_start.entry(mark).or_insert(source.id);
+            *last = (*last).max(source.id);
+        }
+    }
+
+    fn check(
+        &mut self,
+        row: &sqlx::sqlite::SqliteRow,
+        source: ScanSessionId,
+        current: &ScanSession,
+    ) -> Result<(), VoomError> {
+        // A scan's own retirements take effect after its start. Session IDs
+        // order starts even with tied timestamps.
+        while self.live.last().is_some_and(|&(_, end)| end < source) {
+            self.live.pop();
+        }
+        let epoch = checked_u64(row, "source_epoch")?;
         let mark = super::optional_file_location_id(row, "mark")?;
         if super::optional_file_location_id(row, "highest_retired")? > mark
             || checked_u64(row, "source_retired_count")? != checked_u64(row, "attributed_count")?
@@ -530,9 +578,13 @@ async fn validate_watermarks(
                 "inconsistent inventory source retirements",
             ));
         }
-        if mark.is_none() {
-            continue;
+        if epoch < self.epoch || mark < self.live.last().map(|&(id, _)| id) {
+            return Err(VoomError::database("inconsistent inventory start order"));
         }
+        self.epoch = epoch;
+        let Some(mark) = mark else {
+            return Ok(());
+        };
         ProviderRelativeLocator::parse_database(
             "inventory watermark",
             &string_column(row, "mark_locator")?,
@@ -544,15 +596,15 @@ async fn validate_watermarks(
         {
             return Err(VoomError::database("invalid inventory watermark"));
         }
-        if let Some(id) = super::optional_scan_session_id(row, "retirement")? {
+        let end = if let Some(id) = super::optional_scan_session_id(row, "retirement")? {
             let walk = super::row_to_mutation_session(row)?;
             super::validate_scan_session_integrity(&walk, checked_u64(row, "retiring_count")?)?;
             if checked_u64(row, "seen")? != 0
-                || id < ScanSessionId(checked_u64(row, "source_id")?)
+                || id < source
                 || id >= current.id
                 || walk.storage_root_id != current.storage_root_id
                 || walk.owner_node_id != current.owner_node_id
-                || walk.root_epoch < checked_u64(row, "source_epoch")?
+                || walk.root_epoch < epoch
                 || walk.root_epoch > current.root_epoch
                 || walk.scope != ScanScope::Full
                 || walk.status != super::ScanSessionStatus::Succeeded
@@ -564,9 +616,25 @@ async fn validate_watermarks(
                     "invalid inventory watermark retirement",
                 ));
             }
+            id
+        } else if retired.is_some() {
+            // A later direct start proves continued life even when the
+            // retirement itself has no scan attribution.
+            *self
+                .last_start
+                .get(&mark)
+                .ok_or_else(|| VoomError::database("missing inventory watermark witness"))?
+        } else {
+            current.id
+        };
+        // The new mark is at least as high as every surviving bound.
+        // Keep older marks only if they outlive it.
+        while self.live.last().is_some_and(|&(_, until)| until <= end) {
+            self.live.pop();
         }
+        self.live.push((mark, end));
+        Ok(())
     }
-    Ok(())
 }
 
 impl SqliteScanSessionRepo {

@@ -4180,6 +4180,155 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn an_empty_walk_cannot_lose_a_live_earlier_watermark() {
+        for damage in [
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE status='running'",
+            "UPDATE scan_sessions SET location_high_watermark_id=1 WHERE status='running'",
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "second.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(film(1), false).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_page_order_cannot_hide_a_regression_between_prior_starts() {
+        for reverse in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let page: Vec<_> = (0..256)
+                .map(|index| observation(&format!("{index:03}.mkv")))
+                .collect();
+            let first = w.start(ScanScope::Inventory).await;
+            w.record(first, page.clone(), false).await.unwrap();
+            w.finish(first).await;
+            w.legacy(film(1), false).await;
+            if reverse {
+                // Now the first page references the newer session.
+                let third = w.start(ScanScope::Inventory).await;
+                w.record(third, page, false).await.unwrap();
+                w.finish(third).await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                "UPDATE scan_sessions SET location_high_watermark_id=NULL
+                 WHERE id=(SELECT max(last_session_id) FROM inventory_entries)",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn later_retirement_cannot_explain_an_earlier_drop() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(observation("first.mkv"), false).await;
+        w.legacy(observation("second.mkv"), false).await;
+        let retire = w.start(ScanScope::Full).await;
+        w.finish(retire).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=2",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retiring_a_higher_mark_keeps_the_earlier_live_lower_bound() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(observation("first.mkv"), false).await;
+        w.tx.commit().await.unwrap();
+        seed_rooted_location(&pool, w.root, "second.mkv").await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        w.legacy(full(1), true).await;
+        let id = w.start(ScanScope::Inventory).await;
+        // The higher start mark retired. Falling back to film is valid.
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE status='running'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_starts_constrain_the_next_page_even_after_retirement() {
+        for retire in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            for index in 0..=256 {
+                let partial = w.start(ScanScope::Inventory).await;
+                w.record(
+                    partial,
+                    vec![observation(&format!("{index:03}.mkv"))],
+                    false,
+                )
+                .await
+                .unwrap();
+                w.repo
+                    .terminalize_in_tx(
+                        &mut w.tx,
+                        partial,
+                        ScanSessionStatus::Failed,
+                        ScanTerminalReason::new("interrupted").unwrap(),
+                        T0,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let damage = if retire {
+                // No retiring scan. Start 257 still proves the mark had
+                // to be live at 256. The empty inventory can start lower.
+                let location = voom_core::FileLocationId(w.location.try_into().unwrap());
+                crate::repo::media::identity::SqliteIdentityRepo::new(pool.clone().into())
+                    .retire_file_location_in_tx(&mut w.tx, location, T0, 0)
+                    .await
+                    .unwrap();
+                "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=256"
+            } else {
+                "UPDATE scan_sessions SET location_high_watermark_id=NULL WHERE id=257"
+            };
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(&pool, id, damage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn referenced_starts_cannot_reverse_root_epochs() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(observation("first.mkv"), false).await;
+        w.legacy(observation("second.mkv"), false).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_sessions SET root_epoch=0 WHERE id=2",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_start_watermark_cannot_already_have_been_retired() {
         for damage in [
             "UPDATE scan_sessions SET location_high_watermark_id=1 WHERE id=2",
