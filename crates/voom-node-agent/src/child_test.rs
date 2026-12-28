@@ -218,12 +218,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
         quality_metrics: Vec::new(),
         scorers: Vec::new(),
     };
-    fixture.write(
-        &format!("BOUND {}", serde_json::to_string(&bound).unwrap()),
-        0,
-        true,
-        false,
-    );
+    fixture.write_bound(&bound);
     let dependencies = WorkerDependencyPaths {
         mkvmerge_bin: None,
         ffmpeg_bin: Some(fixture.write_dependency("ffmpeg")),
@@ -241,6 +236,7 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
             "ffmpeg",
             credentials.clone(),
             &[],
+            OperationKind::TranscodeVideo,
             Some(descriptor.clone()),
             dependencies.clone(),
         )])
@@ -285,17 +281,13 @@ async fn accelerator_child_reaches_ready_with_explicit_dependencies_and_cleared_
         quality_metrics: Vec::new(),
         scorers: Vec::new(),
     };
-    fixture.write(
-        &format!("BOUND {}", serde_json::to_string(&bound).unwrap()),
-        0,
-        true,
-        false,
-    );
+    fixture.write_bound(&bound);
     let error = supervisor
         .start_all(vec![fixture.spec_with_accelerator_and_dependencies(
             "ffmpeg",
             credentials,
             &[],
+            OperationKind::TranscodeVideo,
             Some(descriptor),
             dependencies,
         )])
@@ -427,8 +419,14 @@ async fn a_worker_that_only_scores_and_does_not_start_is_left_out() {
         Duration::from_millis(100),
         Duration::from_secs(1),
     );
-    let mut scorer = broken.spec("scorer", credentials(5, 0, "scorer-secret"), &[]);
-    scorer.only_scores = true;
+    let scorer = broken.spec_with_accelerator_and_dependencies(
+        "scorer",
+        credentials(5, 0, "scorer-secret"),
+        &[],
+        OperationKind::ScoreQuality,
+        None,
+        WorkerDependencyPaths::default(),
+    );
 
     let children = supervisor
         .start_all(vec![scorer, valid.spec("valid", valid_credentials, &[])])
@@ -822,6 +820,11 @@ impl ChildFixture {
         }
     }
 
+    fn write_bound(&self, bound: &LocalWorkerBound) {
+        let line = format!("BOUND {}", serde_json::to_string(bound).unwrap());
+        self.write(&line, 0, true, false);
+    }
+
     fn write(&self, line: &str, delay_ms: u64, newline: bool, ignore_stdin: bool) {
         let line = serde_json::to_string(line).unwrap();
         let wait = if ignore_stdin {
@@ -868,6 +871,7 @@ sys.stdout.flush()
             name,
             credentials,
             operator_args,
+            OperationKind::HashFile,
             None,
             WorkerDependencyPaths::default(),
         )
@@ -878,6 +882,7 @@ sys.stdout.flush()
         name: &str,
         credentials: WorkerCredentials,
         operator_args: &[&str],
+        operation: OperationKind,
         accelerator: Option<VideoAcceleratorDescriptor>,
         dependencies: WorkerDependencyPaths,
     ) -> ChildSpec {
@@ -887,17 +892,12 @@ sys.stdout.flush()
             self.exited.display().to_string(),
         ];
         args.extend(operator_args.iter().map(ToString::to_string));
-        let operations = if accelerator.is_some() {
-            vec![OperationKind::TranscodeVideo]
-        } else {
-            vec![OperationKind::HashFile]
-        };
         ChildSpec::from_worker(
             &WorkerConfig {
                 name: name.to_owned(),
                 program: PathBuf::from("/usr/bin/python3"),
                 args,
-                operations,
+                operations: vec![operation],
                 artifact_access: vec![ArtifactAccessMode::SharedMount],
                 dependencies,
                 accelerator,

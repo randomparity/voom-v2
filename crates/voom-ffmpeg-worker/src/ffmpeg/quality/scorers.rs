@@ -162,7 +162,12 @@ pub(crate) async fn score_files(
     let filters = original_filters(config, &old, &new, &request.changes)?;
     let config = &config.for_length(new.duration_ms.or(old.duration_ms));
     let folder = tempfile::tempdir().map_err(file_error)?;
-    let (graph, outputs) = graph(&wanted, &filters, &new, config.scoring_threads);
+    let (graph, outputs) = graph(
+        &wanted,
+        &filters,
+        (new.width, new.height),
+        config.scoring_threads,
+    );
     let maps: Vec<_> = outputs.iter().flat_map(|name| ["-map", name]).collect();
     let (output, ()) = tokio::try_join!(
         compare(
@@ -249,13 +254,13 @@ fn original_filters(
 fn graph(
     wanted: &BTreeSet<BuiltInScorer>,
     original_filters: &str,
-    new: &InputProbe,
+    (width, height): (u32, u32),
     threads: usize,
 ) -> (String, Vec<&'static str>) {
     let same = "settb=1/25,setpts=N,format=yuv420p10le";
     let mut features = Vec::new();
     if wanted.contains(&BuiltInScorer::Vmaf) {
-        let model = vmaf_model(new.width, new.height);
+        let model = vmaf_model(width, height);
         features.push(format!("model='version={model}'"));
     }
     if wanted.contains(&BuiltInScorer::Banding) {

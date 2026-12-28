@@ -1255,7 +1255,7 @@ The check does not judge picture quality and cannot find all damage. For example
 `voom quality score "<path>"` compares the picture of a converted file with its original and stores
 the scores ([ADR 0189](../adr/0189-scorers-are-workers.md)). It changes no file. The path can be either
 file, and the original can be a held one. `--job <JOB_ID>` scores every converted file of a job. An
-episode takes a few minutes. With `--no-wait` the command ends at once.
+episode takes about five minutes. With `--no-wait` the command ends at once.
 
 The FFmpeg worker has these scorers:
 

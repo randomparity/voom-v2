@@ -68,11 +68,11 @@ fn a_video_without_a_whole_scene_is_one_scene() {
 
 #[test]
 fn added_banding_is_the_difference_of_the_two_shown_values() {
-    let (all, scenes) = banding(&[2.004, 6.004], &[1.0, 1.002], video(6));
+    let (all, scenes) = banding(&[2.004, 6.004], &[1.0, 1.012], video(6));
     let all = values(all);
     assert_eq!(
         all,
-        BTreeMap::from([("new", 400), ("original", 100), ("added", 300)])
+        BTreeMap::from([("new", 400), ("original", 101), ("added", 299)])
     );
     assert_eq!(scenes[0].measure, "added");
 
@@ -98,4 +98,22 @@ fn only_the_wanted_scores_are_read_and_banding_has_a_highest_value() {
     let one = read_logs(folder.path(), &[BuiltInScorer::Vmaf].into()).unwrap();
     assert_eq!(one.lists().count(), 1);
     assert!(read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into()).is_err());
+}
+
+/// Each filter weighs its two videos differently, and swapped videos still give plausible values.
+#[test]
+fn each_filter_gets_the_videos_in_its_own_order() {
+    let wanted = [BuiltInScorer::Vmaf, BuiltInScorer::Xpsnr].into();
+    let (graph, outputs) = graph(&wanted, "bwdif", (1920, 1080), 4);
+    assert_eq!(outputs, ["[out1]", "[out2]"]);
+    for part in [
+        "[0:v:0]settb",
+        "split=2[new1][new2];",
+        "[1:V:0]bwdif,",
+        "split=2[old1][old2];",
+        "[new1][old1]libvmaf=",
+        "[old2][new2]xpsnr=",
+    ] {
+        assert!(graph.contains(part), "{part}: {graph}");
+    }
 }

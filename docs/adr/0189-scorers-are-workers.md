@@ -43,8 +43,9 @@ they must be able to choose how a file is judged and to add a method of their ow
   version, like every worker.
 - VOOM cannot tell whether a number is right. It records which version of which scorer made it.
 - A scorer has the rights of the agent's user. VOOM does not put workers in a sandbox.
-- Scoring reads both files once more. An episode of 22 minutes takes about two minutes. `vmaf` and
-  `banding` look at every third frame.
+- Scoring reads both files once more. With all three scorers an episode of 22 minutes
+  took under five minutes alone, and 43 of them took 85 minutes with four at a time. `vmaf` and
+  `banding` look at every third frame, `xpsnr` at every frame.
 - Files are compared picture by picture, so both need the same number of pictures. HDR video is not
   scored.
 - Nothing acts on the scores yet. Limits in a policy are #1399.

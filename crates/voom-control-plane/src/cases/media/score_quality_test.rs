@@ -161,6 +161,22 @@ async fn a_check_that_nothing_can_do_is_not_stored() {
         ErrorCode::ConfigInvalid,
         "no running worker of node 9000001 has scorer `acme.faces`; it has: vmaf",
     );
+    // The files are on node 9000001, so a worker of another node does not count.
+    scoring_worker(&cp, 5, &["acme.faces"]).await;
+    run(
+        &cp,
+        "INSERT INTO nodes (id, name, kind, status, registered_at, last_seen_at, \
+             heartbeat_ttl_seconds, auth_token_hash, auth_token_hint) \
+         VALUES (2, 'other', 'remote', 'active', '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z', 60, 'h', 'h')",
+    )
+    .await;
+    run(&cp, "UPDATE workers SET node_id = 2 WHERE id = 5").await;
+    refused(
+        request(&cp, &["acme.faces"]).await,
+        ErrorCode::ConfigInvalid,
+        "it has: vmaf",
+    );
     run(
         &cp,
         "INSERT INTO original_swaps (id, file_asset_id, original_version_id, \

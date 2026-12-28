@@ -208,10 +208,12 @@ One minute of 1080p film, 16 threads, on the test machine:
 | VMAF and CAMBI, every frame | 10.7 |
 | VMAF and CAMBI, every third frame | 5.7 |
 
-`vmaf` and `banding` use every third frame; `xpsnr` has no such setting and uses every frame. Compared with every frame, over the 43 episodes, that
-changed the average by 0.19 at most and the worst scenes by 0.68 at most, by 0.01 on average. They
-compare in 10 bits: in 8 bits CAMBI gave 1.32 instead of 0.96 for the same 10-bit file. This is a
-second pass over the file, so an episode of 22 minutes takes about two minutes longer.
+`vmaf` and `banding` use every third frame; `xpsnr` has no such setting and uses every frame.
+Compared with every frame, over the 43 episodes, that changed the average by 0.19 at most and the
+worst scenes by 0.68 at most, by 0.01 on average. They compare in 10 bits: in 8 bits CAMBI gave 1.32
+instead of 0.96 for the same 10-bit file. This is a second pass over the file, and `xpsnr` adds to
+it: with all three scorers an episode of 22 minutes took 277 seconds alone. All 43 took 85 minutes
+with four at a time.
 
 ## 6. What part 1 must add for the plugin boundary
 
