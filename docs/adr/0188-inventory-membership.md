@@ -25,7 +25,14 @@ unread paths. An attributed retirement proves absence and its epoch
 must fit between surrounding starts. A later delivery alone cannot
 disprove earlier publication. Check before request counts or writes.
 
-#1395 checks location holds. #1391 publishes groups, checks overlap and
+#1395 checks a hold at the scan that could have acquired it. A first
+listing holds a conflicting live size and leaves a matching size alone.
+A changed listing, reappearance or first omission can acquire a new ID.
+An unchanged listing or unpublished full sighting can carry an old one
+through a move, retirement or later delivery. Reject contradictions
+before counts and writes. Keep ambiguous pre-index history compatible.
+
+#1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
 producer for these pages. #1354 owns authenticated delivery.
 
