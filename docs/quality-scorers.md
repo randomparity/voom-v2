@@ -1,0 +1,253 @@
+# Write a Quality Scorer
+
+A quality scorer compares a converted video with its original and returns numbers. VOOM stores them,
+shows them and checks them against limits. VOOM comes with `vmaf`, `banding` and `xpsnr`. You can add
+your own in any language, without a change in VOOM
+([ADR 0189](adr/0189-scorers-are-workers.md)).
+
+A scorer is part of a worker: a program that the node agent starts and asks over HTTP. This guide
+describes **worker protocol 19**.
+
+> A scorer has all rights of the agent's user. VOOM does not put it in a sandbox. Only install
+> programs that you trust.
+
+## Start from the example
+
+[`examples/quality-scorer`](../examples/quality-scorer) has a working scorer in Python. It needs Python
+3.9 or later and FFmpeg, and no packages:
+
+- `ssim_scorer.py` describes the scorer and compares the videos. Replace this part.
+- `voom_worker.py` talks to the node agent. Copy it next to your program. If you write in Python, you
+  need the sections *Describe the scorer*, *Request*, *Result* and *Errors* only.
+
+### Check your program
+
+Make a short video and a converted version of it, then:
+
+```bash
+cargo run -p voom-conformance --bin check-scorer -- \
+  --original old.mkv --converted new.mkv --ffmpeg-bin /usr/bin/ffmpeg \
+  /usr/bin/python3 "$PWD/examples/quality-scorer/ssim_scorer.py"
+```
+
+This starts the program as the agent does, sends good and bad requests, and prints the scores and the
+result of each check. The exit code is 0 if all checks passed, 2 if one failed, and 1 if the checks
+could not run. Use `--deinterlaced` and `--new-size 1280x720` for a video that was converted that way.
+The checks cannot tell whether a score is right.
+
+### Add it to a node agent
+
+Add a worker to the [configuration of the agent](runbooks/operator-node-agent.md) and start the agent
+again:
+
+```toml
+[[workers]]
+name = "ssim"
+program = "/usr/bin/python3"
+args = ["/usr/local/libexec/voom/ssim_scorer.py"]
+operations = ["score_quality"]
+artifact_access = ["shared_mount"]
+max_parallel = 1
+
+[workers.dependencies]
+ffmpeg_bin = "/usr/bin/ffmpeg"
+```
+
+`program` is an absolute path. Then `voom quality score "<path>" --scorer example.ssim` stores the scores,
+and `voom quality show "<path>"` shows them.
+
+## Describe the scorer
+
+The worker lists its scorers when it starts:
+
+```json
+{
+  "name": "example.ssim",
+  "version": "1",
+  "measures": [
+    {
+      "name": "average",
+      "better": "higher",
+      "min": 0,
+      "max": 100,
+      "meaning": "how alike both videos are; 100 is the same picture"
+    }
+  ]
+}
+```
+
+- `name` is made of words with dots between them, at most 64 bytes. It needs a prefix, such as your own
+  name. Only VOOM's scorers have none.
+- `version` is one line of text. Change it when the same files can get other values.
+- Each measure has a name of one word, at most 64 bytes. `better` is `higher` or `lower`. `min` and `max`
+  are the lowest and highest possible value, in whole units. `meaning` is one line for the user.
+- A word has lowercase letters, digits and `_`, and starts with a letter.
+- All scorers of a worker together have at most 8 KiB, and no other fields.
+
+Test at the start whether the scorer can work, and leave it out if it cannot. The user then learns that
+the scorer does not exist, and not that every video fails.
+
+## Start and end
+
+The agent starts the program with these variables only. There is no `PATH` and no `HOME`:
+
+| Variable | Meaning |
+|---|---|
+| `VOOM_WORKER_BIND` | the address to listen on, `127.0.0.1:0`. Port 0 means any free port |
+| `VOOM_WORKER_ID`, `VOOM_WORKER_EPOCH` | numbers that identify this start of the program |
+| `VOOM_WORKER_SECRET` | a secret that only the agent and this program know. Do not log it |
+| `VOOM_PARALLEL_JOBS` | how many jobs can run at the same time on this worker |
+| `VOOM_FFMPEG_BIN`, `VOOM_FFPROBE_BIN` | `ffmpeg_bin` and `ffprobe_bin` of the configuration, if they are there |
+| `VOOM_FFMPEG_PROFILE`, `VOOM_FFPROBE_PROFILE` | `native` or `container`, beside the above |
+
+Within 10 seconds the program listens and prints one line of at most 16 KiB to stdout. The address is
+an IPv4 one of this computer:
+
+```text
+BOUND {"addr":"127.0.0.1:40123","scorers":[…]}
+```
+
+What the program writes to stderr goes to the log of the agent.
+
+The agent closes stdin when the program has to end. End within a few seconds. The agent then stops the
+program and all tools that it started, if they still run.
+
+## Messages
+
+All requests are HTTP `POST` with a JSON object of at most 1 MiB. A refusal has the status 400, or 401 if
+the sender is wrong, and a JSON object with a `code`.
+
+### `/v1/handshake`
+
+`{"offered": 19}` gets the answer `{"agreed": 19}`. For another version answer
+`{"code": "UNSUPPORTED_PROTOCOL_VERSION", "offered": 18, "expected": 19}`.
+
+### `/v1/identity`
+
+The program proves that it is the one that the agent started. The request is
+`{"offered": 19, "challenge": "<16 bytes in hex>"}` and the answer:
+
+```json
+{"worker_id": 7, "worker_epoch": 2, "protocol_version": 19, "proof": "<32 bytes in hex>"}
+```
+
+The proof uses [BLAKE3](https://github.com/BLAKE3-team/BLAKE3). Numbers are big-endian:
+
+```text
+context = "voom-worker-identity-v1"
+key     = derive_key(context, VOOM_WORKER_SECRET)
+message = context ‖ u32(19) ‖ challenge ‖ u64(worker_id) ‖ u64(worker_epoch) ‖ u32(19)
+proof   = keyed_hash(key, message)
+```
+
+### `/v1/operations`
+
+This is the request for work. Check these headers first:
+
+| Header | Value | Otherwise refuse with |
+|---|---|---|
+| `X-Voom-Protocol-Version` | `19` | `UNSUPPORTED_PROTOCOL_VERSION` with `offered` and `expected` |
+| `X-Voom-Worker-Id` | `VOOM_WORKER_ID` | 401 `UNKNOWN_WORKER_ID` with `presented` |
+| `X-Voom-Worker-Epoch` | `VOOM_WORKER_EPOCH` | 401 `STALE_WORKER_EPOCH` with `presented` and `current` |
+| `Authorization` | `Bearer <VOOM_WORKER_SECRET>` | 401 `UNAUTHORIZED_BEARER` |
+
+`X-Voom-Idempotency-Key` names the request. If the same key comes again with the same body, send the same
+answer again and do not repeat the work. If the body is another one, or the work still runs, refuse with
+`DUPLICATE_IDEMPOTENCY_KEY`, the `key`, and the `original_status` `completed` or `active`.
+
+The body has the `operation`, a `lease_id` and the `payload`, which is described below. Refuse any
+operation but `score_quality` with `UNKNOWN_OPERATION` and its `name`, and a payload that you cannot use with
+`INVALID_PAYLOAD` and a `detail`.
+
+The answer has the status 200 and is a stream of lines. Each line is a JSON object of at most 64 KiB.
+The first comes within 30 seconds:
+
+```text
+{"lease_id":12,"accepted_at":"2026-12-27T10:00:00Z"}
+{"kind":"progress","lease_id":12,"seq":0,"emitted_at":"2026-12-27T10:00:00Z","percent":null,"message":"started","payload":null}
+{"kind":"result","lease_id":12,"seq":1,"emitted_at":"2026-12-27T10:04:10Z","payload":{…}}
+```
+
+`seq` starts at 0 and has no gaps. The last line is a `result` or an `error`, and nothing follows it.
+
+**Send a `progress` line every few seconds.** If there is none for the time
+`progress_idle_timeout_seconds` of the agent, the job fails. If the agent closes the connection, stop the
+work.
+
+## Request
+
+```json
+{
+  "converted_path": "/media/show/episode.mkv",
+  "converted_expected": {"size_bytes": 1, "content_hash": "blake3:…"},
+  "original_path": "/media/.voom-held/episode.mkv",
+  "original_expected": {"size_bytes": 2, "content_hash": "blake3:…"},
+  "scorers": ["example.ssim"],
+  "changes": {"deinterlaced": false, "new_size": {"width": 1280, "height": 720}}
+}
+```
+
+- Only read the files. The agent compares their size and hash before and after the work, and drops the
+  scores if a file changed. You do not need the `…_expected` fields.
+- `scorers` are the ones to use. Do not run the others.
+- `changes` is what the conversion did on purpose. Do the same to the original before you compare.
+  VOOM deinterlaces with FFmpeg's `bwdif=mode=send_frame:parity=auto:deint=interlaced`. `new_size` is `null`
+  if the size is the same.
+
+## Result
+
+```json
+{
+  "scores": [
+    {
+      "scorer": "example.ssim",
+      "version": "1",
+      "values": {"average": 9630},
+      "weakest_scenes": [{"measure": "average", "start_ms": 8000, "length_ms": 4000, "value": 9102}]
+    }
+  ],
+  "not_scored": [{"scorer": "example.other", "reason": "HDR video is not supported"}]
+}
+```
+
+- **Values are whole numbers in hundredths:** 9630 means 96.30. They are between `min` and `max`.
+- Every scorer of the request is in `scores` or in `not_scored`, once.
+- `values` has every measure of the scorer. `version` is the one from the start.
+- `weakest_scenes` helps the user to find bad places. It can be left out, and has at most 20 scenes for
+  each measure. A scene has a length above 0.
+- `reason` is for the user and has at most 4 KiB.
+
+VOOM refuses the whole result if one of these rules is broken, or if there are other fields.
+
+Do not return a number that means nothing. If the files cannot be compared, for example because they have
+different numbers of pictures, use `not_scored` with the reason.
+
+## Errors
+
+Use `not_scored` when one scorer cannot score the files. Use an `error` line when the whole job failed:
+
+```text
+{"kind":"error","lease_id":12,"seq":4,"emitted_at":"…","class":"external_system_unavailable","code":"EXTERNAL_SYSTEM_UNAVAILABLE","message":"FFmpeg ended with 1: …","payload":null}
+```
+
+`class` says whether VOOM can try again, and `code` is the same in capitals:
+
+| `class` | Use it when | Tried again |
+|---|---|---|
+| `artifact_unavailable` | a file cannot be opened | yes |
+| `external_system_unavailable` | a tool failed, perhaps only this time | yes |
+| `worker_crash` | a signal ended a tool | yes |
+| `malformed_media` | a file is damaged | no |
+| `malformed_worker_result` | your program has a bug | no |
+
+## New versions of the protocol
+
+A worker works with one version of the protocol. After an update of VOOM with another version, the agent
+does not use an old worker. If the worker only scores, the agent logs the reason and goes on without it.
+Compare this guide with the one of the new release, change the program and the number, and run
+`check-scorer` of the new release.
+
+## Limits
+
+- The commands of tools that your program starts are not recorded, as they are for VOOM's own workers.
+- VOOM does not install or update scorers.

@@ -1,6 +1,7 @@
 //! Black-box harness that launches a worker binary and drives it
 //! over the public `voom-worker-protocol`. Phase 1 design §4.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -10,9 +11,12 @@ use secrecy::SecretString;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::time::timeout;
-use voom_worker_protocol::WorkerCredentials;
+use voom_worker_protocol::{LocalWorkerBound, ScorerDescription, WorkerCredentials};
 
 use crate::manifest::ActiveBinary;
+
+/// How long the node agent waits for the start line.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, Clone)]
 pub struct SuiteResult {
@@ -57,6 +61,8 @@ impl SuiteResult {
 #[derive(Debug, Clone)]
 pub struct Harness {
     worker_binary: PathBuf,
+    args: Vec<OsString>,
+    clean_env: bool,
     extra_env: Vec<(String, String)>,
 }
 
@@ -64,8 +70,23 @@ impl Harness {
     pub fn new(worker_binary: impl Into<PathBuf>) -> Self {
         Self {
             worker_binary: worker_binary.into(),
+            args: Vec::new(),
+            clean_env: false,
             extra_env: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn args(mut self, args: impl IntoIterator<Item = OsString>) -> Self {
+        self.args.extend(args);
+        self
+    }
+
+    /// Hands on no variable of this process, not even `PATH`, as the node agent does.
+    #[must_use]
+    pub fn clean_env(mut self) -> Self {
+        self.clean_env = true;
+        self
     }
 
     #[must_use]
@@ -84,13 +105,18 @@ impl Harness {
         let bootstrap_bearer = "phase1-bootstrap-fixture".to_owned();
 
         let mut cmd = tokio::process::Command::new(&self.worker_binary);
-        cmd.env("VOOM_WORKER_SECRET", &bootstrap_bearer)
+        if self.clean_env {
+            cmd.env_clear();
+        }
+        cmd.args(&self.args)
+            .env("VOOM_WORKER_SECRET", &bootstrap_bearer)
             .env("VOOM_WORKER_ID", worker_id.to_string())
             .env("VOOM_WORKER_EPOCH", worker_epoch.to_string())
             .env("VOOM_WORKER_BIND", "127.0.0.1:0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -105,20 +131,14 @@ impl Harness {
             .take()
             .ok_or_else(|| std::io::Error::other("missing stdout handle"))?;
         let mut reader = BufReader::new(stdout).lines();
-        // Worker prints `BOUND addr=127.0.0.1:NNNN` once it's listening.
-        let line = match timeout(Duration::from_secs(5), reader.next_line()).await {
+        let line = match timeout(STARTUP_TIMEOUT, reader.next_line()).await {
             Ok(Ok(Some(s))) => s,
             Ok(Ok(None)) => return Err(std::io::Error::other("worker exited before BOUND line")),
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(std::io::Error::other("timed out waiting for BOUND line")),
         };
-        let addr_str = line
-            .strip_prefix("BOUND addr=")
-            .ok_or_else(|| std::io::Error::other(format!("unexpected stdout line: {line}")))?;
-        let bound: SocketAddr = addr_str
-            .trim()
-            .parse()
-            .map_err(|e| std::io::Error::other(format!("bad bound addr: {e}")))?;
+        let started = LocalWorkerBound::parse(&line)
+            .map_err(|e| std::io::Error::other(format!("unusable start line `{line}`: {e}")))?;
 
         let credentials = WorkerCredentials {
             worker_id: voom_core::WorkerId(worker_id),
@@ -128,7 +148,8 @@ impl Harness {
 
         Ok(WorkerLaunch {
             child,
-            bound,
+            bound: started.addr,
+            scorers: started.scorers,
             stdin: Some(stdin),
             credentials,
         })
@@ -164,6 +185,7 @@ impl Harness {
 pub struct WorkerLaunch {
     pub child: Child,
     pub bound: SocketAddr,
+    pub scorers: Vec<ScorerDescription>,
     pub stdin: Option<ChildStdin>,
     pub credentials: WorkerCredentials,
 }
