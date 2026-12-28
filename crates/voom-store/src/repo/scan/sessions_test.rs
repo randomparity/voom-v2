@@ -5402,4 +5402,28 @@ mod inventory {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn inventory_hold_later_start_witnesses_life_before_unattributed_retirement() {
+        for witnessed in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.selected().await;
+            if !witnessed {
+                w.retire(w.location).await;
+            }
+            w.omit(ScanScope::Inventory).await;
+            w.unpublished_full().await;
+            if witnessed {
+                // The full sighting carries the hold. Its start proves
+                // this location was still live after the first omission.
+                w.retire(w.location).await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            if witnessed {
+                w.rejects_completion(&pool, id, LOST_HOLD).await;
+            }
+        }
+    }
 }

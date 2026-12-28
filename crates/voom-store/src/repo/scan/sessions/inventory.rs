@@ -530,18 +530,13 @@ pub(super) async fn validate_completion(
     let boundary = indexed_from(tx, session.storage_root_id).await?;
     let mut history = History {
         boundary,
-        starts: BTreeMap::from([(
-            session.id,
-            Start {
-                mark: session.location_high_watermark_id,
-                minimum: session.location_high_watermark_id,
-            },
-        )]),
+        starts: BTreeMap::new(),
+        witnesses: BTreeMap::new(),
         oldest: session.id,
         batches: BTreeMap::new(),
         full: BTreeSet::new(),
         inventories: BTreeSet::new(),
-        retirements: BTreeMap::new(),
+        retirements: BTreeSet::new(),
         chronology: Watermarks::default(),
     };
     history.chronology.record(session);
@@ -621,7 +616,8 @@ struct History {
     batches: BTreeMap<(ScanSessionId, u64), super::ScanBatchOutcome>,
     full: BTreeSet<ScanSessionId>,
     inventories: BTreeSet<ScanSessionId>,
-    retirements: BTreeMap<(InventoryEntryId, ScanSessionId), Option<Delivery>>,
+    retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
+    witnesses: BTreeMap<(InventoryEntryId, ScanSessionId), Delivery>,
     chronology: Watermarks,
 }
 
@@ -649,18 +645,26 @@ impl History {
         }
         // Extend backwards. Include interrupted starts as delivery bounds,
         // but only a successful walk can have committed an omission.
-        let mut before = self.oldest;
-        while oldest < before {
+        let from = i64_from_u64(oldest.0, "oldest inventory sighting")?;
+        let mut through = i64_from_u64(self.oldest.0, "inventory walk cursor")?
+            - i64::from(!self.starts.is_empty());
+        while from <= through {
             let rows = sqlx::query(
-                "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid
+                "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid,
+                        i.id AS witnessed_entry, v.size_bytes AS witnessed_size
                  FROM scan_sessions s NOT INDEXED
                  LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
-                 WHERE s.id>=? AND s.id<? AND s.storage_root_id=?
+                 LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
+                   AND w.retired_at IS NOT NULL AND w.epoch=1
+                 LEFT JOIN inventory_entries i ON i.storage_root_id=s.storage_root_id
+                   AND i.provider_relative_locator=w.provider_relative_locator
+                 LEFT JOIN file_versions v ON v.id=w.file_version_id
+                 WHERE s.id>=? AND s.id<=? AND s.storage_root_id=?
                    AND s.started_at IS NOT NULL
                  ORDER BY s.id DESC LIMIT ?",
             )
-            .bind(i64_from_u64(oldest.0, "oldest inventory sighting")?)
-            .bind(i64_from_u64(before.0, "inventory walk cursor")?)
+            .bind(from)
+            .bind(through)
             .bind(i64_from_u64(current.storage_root_id.0, "inventory root")?)
             .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
             .fetch_all(tx.raw_conn())
@@ -674,8 +678,22 @@ impl History {
                 if walk.owner_node_id != current.owner_node_id {
                     return Err(VoomError::database("invalid inventory walk owner"));
                 }
-                before = walk.id;
+                through = i64_from_u64(walk.id.0, "inventory walk cursor")? - 1;
                 let mark = walk.location_high_watermark_id;
+                // The start proves this unmoved ID was still live even
+                // when its later retirement names no scan.
+                if let Some(entry) = super::optional_u64_column(row, "witnessed_entry")?
+                    && let Some(id) = mark
+                {
+                    self.chronology.record(&walk);
+                    self.witnesses.insert(
+                        (InventoryEntryId(entry), walk.id),
+                        Delivery {
+                            id,
+                            size: checked_u64(row, "witnessed_size")?,
+                        },
+                    );
+                }
                 let minimum = self
                     .starts
                     .first_key_value()
@@ -760,18 +778,17 @@ impl History {
                 {
                     return Err(VoomError::database("invalid inventory retirement"));
                 }
-                let unmoved = if checked_u64(row, "epoch")? == 1 {
-                    Some(Delivery {
-                        id: FileLocationId(checked_u64(row, "id")?),
-                        size: checked_u64(row, "size_bytes")?,
-                    })
-                } else {
-                    None
-                };
-                self.retirements.insert(
-                    (InventoryEntryId(checked_u64(row, "entry_id")?), scan),
-                    unmoved,
-                );
+                let key = (InventoryEntryId(checked_u64(row, "entry_id")?), scan);
+                self.retirements.insert(key);
+                if checked_u64(row, "epoch")? == 1 {
+                    self.witnesses.insert(
+                        key,
+                        Delivery {
+                            id: FileLocationId(checked_u64(row, "id")?),
+                            size: checked_u64(row, "size_bytes")?,
+                        },
+                    );
+                }
             }
         }
     }
@@ -784,11 +801,7 @@ impl History {
         let gap = (Excluded(source), Excluded(newer));
         let at_address = (Excluded((entry, source)), Excluded((entry, newer)));
         let inventory = self.inventories.range(gap).next().copied();
-        let retirement = self
-            .retirements
-            .range(at_address)
-            .next()
-            .map(|(&(_, id), _)| id);
+        let retirement = self.retirements.range(at_address).next().map(|&(_, id)| id);
         let definite = inventory.into_iter().chain(retirement).min();
         let mut full = self.full.range(gap);
         let last = definite.or_else(|| full.clone().next_back().copied());
@@ -935,7 +948,7 @@ impl Hold {
         // Retirement and reconciliation share the writer lock. The
         // retiring omission could only have acquired an empty address.
         // A nonempty hold would need an earlier possible full omission.
-        let last = if history.retirements.contains_key(&(self.entry, last)) {
+        let last = if history.retirements.contains(&(self.entry, last)) {
             if self.held.is_none() {
                 return Ok(true);
             }
@@ -961,14 +974,13 @@ impl Hold {
             .starts
             .get(&first)
             .ok_or_else(|| VoomError::database("missing inventory acquisition start"))?;
-        // A subsequent attributed retirement also witnesses the old
-        // address. Retirement in the acquiring walk happens before the
-        // missing update, so only look strictly beyond the window.
+        // A later direct start or attributed retirement can witness
+        // the previous delivery. Only look beyond the acquisition.
         let retired = history
-            .retirements
+            .witnesses
             .range((Excluded((self.entry, last)), Unbounded))
             .next()
-            .and_then(|(&(entry, _), delivery)| delivery.as_ref().filter(|_| entry == self.entry));
+            .and_then(|(&(entry, _), delivery)| (entry == self.entry).then_some(delivery));
         for delivery in self.unmoved.iter().chain(retired) {
             if Some(delivery.id) <= start.mark {
                 let expected = (first_size != Some(delivery.size)).then_some(delivery.id);
