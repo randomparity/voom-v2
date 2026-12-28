@@ -4985,7 +4985,7 @@ mod inventory {
             atomic::{AtomicUsize, Ordering},
         };
 
-        async fn work(count: usize) -> usize {
+        async fn work(count: usize, interruptions: usize) -> usize {
             let mut w = Walks::new().await;
             let paths: Vec<_> = (0..count).map(|i| format!("{i}.mkv")).collect();
             sqlx::query(
@@ -5000,12 +5000,19 @@ mod inventory {
             .await
             .unwrap();
             let first = w.start(ScanScope::Inventory).await;
-            for page in paths.chunks(512) {
+            // Isolate the cost of sharing a retired mark across starts
+            // from the cost of reading a growing index.
+            let indexed = if interruptions == 0 { count } else { 1 };
+            for page in paths[..indexed].chunks(512) {
                 w.record(first, page.iter().map(|p| observation(p)).collect(), false)
                     .await
                     .unwrap();
             }
             w.finish(first).await;
+            for _ in 0..interruptions {
+                let interrupted = w.start(ScanScope::Inventory).await;
+                w.interrupt(interrupted).await;
+            }
             let full = w.start(ScanScope::Full).await;
             w.finish(full).await;
             let id = w.start(ScanScope::Inventory).await;
@@ -5025,9 +5032,18 @@ mod inventory {
 
         // Count SQLite VM steps, independent of host speed and writer contention.
         // Four times the entries must not cause sixteen times the work.
-        let small = work(512).await;
-        let large = work(2048).await;
+        let small = work(512, 0).await;
+        let large = work(2048, 0).await;
         assert!(large < small * 7, "thousands of steps: {small} -> {large}");
+
+        // The extra work for a larger retirement should be independent
+        // of how many 256-start pages share its highest location.
+        let one_page = work(4096, 1).await - work(512, 1).await;
+        let four_pages = work(4096, 768).await - work(512, 768).await;
+        assert!(
+            four_pages < 2 * one_page,
+            "thousands of steps: {one_page} -> {four_pages}"
+        );
     }
 
     impl Walks {
@@ -5481,5 +5497,45 @@ mod inventory {
             &format!("UPDATE inventory_entries SET withheld_location_id={later}"),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_omission_must_fit_both_delivery_and_address() {
+        for retired in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(1), false).await;
+            w.retire(w.location).await;
+            w.omit(ScanScope::Full).await;
+            let empty = w.start(ScanScope::Inventory).await;
+            w.interrupt(empty).await;
+            if !retired {
+                w.alias("film.mkv").await;
+            }
+            let alias = w.alias("other.mkv").await;
+            sqlx::query(
+            "UPDATE file_locations SET provider_relative_locator='alias.mkv', epoch=1 WHERE id=?",
+        )
+        .bind(alias)
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+            if retired {
+                w.omit(ScanScope::Full).await;
+            }
+            w.omit(ScanScope::Inventory).await;
+            assert_eq!(w.proof().await, (None, None));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            // The empty start excludes the alias at the full omission. The
+            // unmoved film or retirement of the alias rules it out at all
+            // remaining omissions.
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE inventory_entries SET withheld_location_id={alias}"),
+            )
+            .await;
+        }
     }
 }

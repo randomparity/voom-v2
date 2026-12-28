@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use voom_core::{
     FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope, ScanSessionId,
@@ -624,22 +624,58 @@ struct History {
 
 struct Start {
     mark: Option<FileLocationId>,
-    // Each held ID was live through this start, from just after acquisition.
-    holds: Vec<(FileLocationId, ScanSessionId)>,
+    holds: Vec<Acquisition>,
+}
+
+// Check at the last start through which this ID is known to stay on the root.
+struct Acquisition {
+    id: FileLocationId,
+    first: ScanSessionId,
+    last: ScanSessionId,
+    conflicting: Option<FileLocationId>,
 }
 
 impl History {
-    // Sweep once, even when many holds span the same starts. The largest
-    // required ID constrains each watermark until its acquisition scan.
-    fn check_holds(&mut self) -> Result<(), VoomError> {
-        let mut live = BinaryHeap::new();
-        for (&scan, start) in self.starts.iter_mut().rev() {
-            live.extend(start.holds.drain(..));
-            while live.peek().is_some_and(|&(_, acquired)| acquired >= scan) {
-                live.pop();
+    fn check_holds(&self) -> Result<(), VoomError> {
+        // Keep the last start excluding each ID. A lower mark supersedes
+        // every higher one, so the remaining starts are in time order too.
+        let mut exclusions = BTreeMap::new();
+        for (&scan, start) in &self.starts {
+            while exclusions
+                .last_key_value()
+                .is_some_and(|(&mark, _)| mark >= start.mark)
+            {
+                exclusions.pop_last();
             }
-            if live.peek().is_some_and(|&(id, _)| Some(id) > start.mark) {
-                return Err(VoomError::database("inventory hold predates delivery"));
+            exclusions.insert(start.mark, scan);
+            for hold in &start.holds {
+                let Some((_, &excluded)) = exclusions.range(..Some(hold.id)).next_back() else {
+                    continue;
+                };
+                if excluded <= hold.first {
+                    continue;
+                }
+                if excluded > hold.last {
+                    return Err(VoomError::database("inventory hold predates delivery"));
+                }
+                // Delivery can occur during the excluding scan. Only a
+                // successful full walk can precede the final candidate.
+                let first = self
+                    .full
+                    .range(excluded..hold.last)
+                    .next()
+                    .unwrap_or(&hold.last);
+                let candidate = self
+                    .starts
+                    .get(first)
+                    .ok_or_else(|| VoomError::database("missing inventory omission start"))?;
+                if let Some(other) = hold.conflicting
+                    && Some(other) <= candidate.mark
+                {
+                    return Err(VoomError::database(
+                        "inventory hold conflicts at first possible omission",
+                    ));
+                }
             }
         }
         Ok(())
@@ -971,37 +1007,32 @@ impl Hold {
         first_size: Option<u64>,
     ) -> Result<bool, VoomError> {
         use std::ops::Bound::{Excluded, Unbounded};
-        if self.retirement.is_some_and(|end| end <= first)
-            || (first_size.is_some() && first_size == self.held_size)
-        {
+        if first_size.is_some() && first_size == self.held_size {
             return Ok(false);
         }
         // Retirement and reconciliation share the writer lock. The
         // retiring omission could only have acquired an empty address.
         // A nonempty hold would need an earlier possible full omission.
-        let last = if history.retirements.contains(&(self.entry, last)) {
-            if self.held.is_none() {
-                return Ok(true);
+        let retiring = history.retirements.contains(&(self.entry, last));
+        if retiring && self.held.is_none() {
+            return Ok(true);
+        }
+        // A moved alias can itself retire before the final candidate.
+        let last = if let Some(end) = self
+            .retirement
+            .filter(|&end| end <= last)
+            .or(retiring.then_some(last))
+        {
+            if end <= first {
+                return Ok(false);
             }
-            let Some(&earlier) = history.full.range(first..last).next_back() else {
+            let Some(&earlier) = history.full.range(first..end).next_back() else {
                 return Ok(false);
             };
             earlier
         } else {
             last
         };
-        // If an earlier origin also remains possible it must satisfy
-        // this same bound. Do not extend it beyond the last witness.
-        if let (Some(id), Some(end)) = (self.held, self.live_through)
-            && end > last
-        {
-            history
-                .starts
-                .get_mut(&end)
-                .ok_or_else(|| VoomError::database("missing held location witness"))?
-                .holds
-                .push((id, last));
-        }
         let start = history
             .starts
             .get(&first)
@@ -1013,11 +1044,33 @@ impl Hold {
             .range((Excluded((self.entry, last)), Unbounded))
             .next()
             .and_then(|(&(entry, _), delivery)| (entry == self.entry).then_some(delivery));
+        // If an intervening start rules out this first walk, the same
+        // address evidence constrains every later possible omission.
+        let mut conflicting: Option<FileLocationId> = None;
         for delivery in self.unmoved.iter().chain(retired) {
             if Some(delivery.id) <= start.mark {
                 let expected = (first_size != Some(delivery.size)).then_some(delivery.id);
-                return Ok(self.held == expected);
+                if self.held != expected {
+                    return Ok(false);
+                }
+            } else if self.held != Some(delivery.id) {
+                conflicting = Some(conflicting.map_or(delivery.id, |id| id.min(delivery.id)));
             }
+        }
+        if let (Some(id), Some(end)) = (self.held, self.live_through)
+            && end > first
+        {
+            history
+                .starts
+                .get_mut(&end)
+                .ok_or_else(|| VoomError::database("missing held location witness"))?
+                .holds
+                .push(Acquisition {
+                    id,
+                    first,
+                    last,
+                    conflicting,
+                });
         }
         Ok(true)
     }
@@ -1193,21 +1246,18 @@ const WATERMARK_PAGE: &str = "
              FROM json_each(?) ids CROSS JOIN scan_sessions s ON s.id=ids.value
              LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
          ), totals AS MATERIALIZED (
-             SELECT k.id, count(l.id) AS actual, max(l.id) AS highest
-             FROM (SELECT source_id AS id FROM marks
-                   UNION SELECT retirement FROM marks WHERE retirement IS NOT NULL) k
-             LEFT JOIN file_locations l ON l.retired_by_scan_session_id=k.id
-             GROUP BY k.id
+             SELECT m.source_id AS id, count(l.id) AS actual, max(l.id) AS highest
+             FROM marks m
+             LEFT JOIN file_locations l ON l.retired_by_scan_session_id=m.source_id
+             GROUP BY m.source_id
          )
          SELECT m.*, t.actual AS attributed_count, t.highest AS highest_retired,
-                u.actual AS retiring_count, u.highest AS retiring_highest,
                 EXISTS (SELECT 1 FROM scan_observations o
                         WHERE o.scan_session_id=m.retirement
                           AND o.provider_relative_locator=m.mark_locator) AS seen,
                 r.*, c.node_id=r.owner_node_id AS owner_incarnation_valid
          FROM marks m JOIN totals t ON t.id=m.source_id
          LEFT JOIN scan_sessions r ON r.id=m.retirement
-         LEFT JOIN totals u ON u.id=r.id
          LEFT JOIN node_incarnations c ON c.incarnation_id=r.owner_incarnation_id
          ORDER BY m.source_id";
 
@@ -1293,7 +1343,9 @@ impl Watermarks {
         }
         let end = if let Some(id) = super::optional_scan_session_id(row, "retirement")? {
             let walk = super::row_to_mutation_session(row)?;
-            super::validate_scan_session_integrity(&walk, checked_u64(row, "retiring_count")?)?;
+            // Every valid retirement is a started scan in this same
+            // interval. Its own source row checks count and maximum once,
+            // even when many pages of starts reference the same retirement.
             if checked_u64(row, "seen")? != 0
                 || id < source
                 || id >= current.id
@@ -1304,8 +1356,6 @@ impl Watermarks {
                 || walk.scope != ScanScope::Full
                 || walk.status != super::ScanSessionStatus::Succeeded
                 || walk.terminal_at != retired
-                || super::optional_file_location_id(row, "retiring_highest")?
-                    > walk.location_high_watermark_id
             {
                 return Err(VoomError::database(
                     "invalid inventory watermark retirement",
