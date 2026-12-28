@@ -417,7 +417,7 @@ impl SqliteQualityCheckRepo {
     }
 
     /// The newest check of each file version that is still in use, or only of `version`, oldest check
-    /// first.
+    /// first. `with_limits` leaves out checks without limits.
     ///
     /// # Errors
     /// Returns [`VoomError::Database`] when the rows cannot be read.
@@ -425,16 +425,23 @@ impl SqliteQualityCheckRepo {
         &self,
         tx: &mut StoreTx<'_>,
         version: Option<FileVersionId>,
+        with_limits: bool,
     ) -> Result<Vec<QualityCheckRecord>, VoomError> {
         let rows = sqlx::query(
             "SELECT * FROM quality_checks WHERE id IN (\
                  SELECT MAX(checks.id) FROM quality_checks AS checks \
                  JOIN file_versions AS versions ON versions.id = checks.file_version_id \
                  WHERE versions.retired_at IS NULL \
-                     AND (?1 IS NULL OR checks.file_version_id = ?1) GROUP BY checks.file_version_id) \
+                     AND (?1 IS NULL OR checks.file_version_id = ?1) \
+                     AND (checks.limits IS NOT NULL OR NOT ?2) GROUP BY checks.file_version_id) \
              ORDER BY id",
         )
-        .bind(version.map(|id| i64_from_u64(id.0, module_path!())).transpose()?)
+        .bind(
+            version
+                .map(|id| i64_from_u64(id.0, module_path!()))
+                .transpose()?,
+        )
+        .bind(with_limits)
         .fetch_all(tx.raw_conn())
         .await
         .map_err(|error| VoomError::database_context("quality_checks newest", error))?;

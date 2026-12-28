@@ -201,12 +201,12 @@ impl ControlPlane {
         }
         let now = self.clock().now();
         let version = self.file_version_in_tx(tx, version).await?;
-        // The file can have been converted again after an earlier check.
-        for earlier in self
-            .identity()
-            .list_file_versions_by_asset_in_tx(tx, version.file_asset_id)
-            .await?
-        {
+        // The file can have been converted again after an earlier check. A check of an earlier version
+        // says nothing about a later one.
+        let asset = version.file_asset_id;
+        let files = self.identity();
+        let versions = files.list_file_versions_by_asset_in_tx(tx, asset).await?;
+        for earlier in versions.iter().filter(|v| v.id <= version.id) {
             self.issues()
                 .resolve_low_quality_in_tx(tx, earlier.id, now)
                 .await?;
@@ -324,11 +324,14 @@ impl ControlPlane {
         &self,
         job: JobId,
     ) -> Result<Vec<QualityCheck>, VoomError> {
-        let mut low = self.list_quality_checks(Some(job), &[], None).await?;
-        low.retain(|check| {
-            let is_bad = check.verdict.is_some_and(|v| v != QualityVerdict::Passed);
-            is_bad && check.decision.is_none()
-        });
+        let mut low = Vec::new();
+        for verdict in [QualityVerdict::Low, QualityVerdict::NotScored] {
+            low.extend(
+                self.list_quality_checks(Some(job), &[], Some(verdict))
+                    .await?,
+            );
+        }
+        low.retain(|check| check.decision.is_none());
         sort_worst_first(&mut low, &[]);
         Ok(low)
     }

@@ -5,15 +5,18 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::Instant;
 
 use voom_core::quality_score::{QualityLimit, ScorerDescription};
-use voom_core::{FileVersionId, JobId, NodeId, OperationKind, TicketOperation, VoomError};
+use voom_core::{
+    FileVersionId, JobId, NodeId, OperationKind, StorageRootId, TicketOperation, VoomError,
+};
 use voom_plan::VideoScoring;
 use voom_policy::{CompiledPolicy, CompiledScoreVideoOperation};
 use voom_store::StoreTx;
 use voom_store::repo::execution::workers::WorkerStatus;
+use voom_store::repo::library::library_roots::RootAvailabilityReason;
 use voom_store::repo::media::quality_checks::{CheckLimits, QualityCheckRecord};
 use voom_store::tx::{begin_read_only, begin_read_then_write};
 
-use super::check_original::Located;
+use super::check_original::{Located, checking_node};
 use super::score_quality::{CheckRequest, POLL_INTERVAL, SCORERS, ScorerState, listed_scorers};
 use crate::ControlPlane;
 use crate::cases::commit_tx;
@@ -145,7 +148,7 @@ impl ControlPlane {
         };
         let newest = self
             .quality_checks()
-            .newest_in_tx(tx, Some(version))
+            .newest_in_tx(tx, Some(version), false)
             .await?
             .pop();
         let request = Scoring::Request(Box::new(files));
@@ -249,23 +252,30 @@ impl ControlPlane {
         }
     }
 
-    /// Ends a check whose scorer was removed since it was asked. A worker that is only away can come
-    /// back, so it is waited for.
+    /// Ends a check whose scorer was removed since it was asked. A worker or node that is only away
+    /// can come back, so it is waited for.
     async fn end_check_without_scorer(&self, check: u64) -> Result<(), VoomError> {
-        let mut tx = begin_read_then_write(&self.pool, "check without a scorer").await?;
+        let mut tx = begin_read_only(&self.pool, "check without a scorer").await?;
         let Some(record) = self.quality_checks().get_in_tx(&mut tx, check).await? else {
             return Ok(());
         };
-        let version = record.file_version_id;
-        let finished = self.current_file_in_tx(&mut tx, version).await?;
-        let node = self.owner_in_tx(&mut tx, finished.root).await?;
+        let Some(first) = record.scorers.first() else {
+            return Ok(());
+        };
+        let ticket = self.tickets().get_in_tx(&mut tx, first.ticket_id).await?;
+        let ticket = ticket.ok_or_else(|| {
+            VoomError::database(format!("ticket {} of a check vanished", first.ticket_id))
+        })?;
+        let version = self
+            .file_version_in_tx(&mut tx, record.file_version_id)
+            .await?;
+        drop(tx);
         let scorers: Vec<_> = record.scorers.into_iter().map(|s| s.scorer).collect();
         let require = record.limits.map(|limits| limits.require);
-        // It reads with a connection of its own.
-        let missing = self.scorers_of(node).await?;
-        if let Some(reason) = missing.missing(&scorers, &require.unwrap_or_default()) {
-            let asset = finished.version.file_asset_id;
-            self.end_waiting_checks_in_tx(&mut tx, asset, &reason)
+        let offered = self.scorers_of(checking_node(&ticket)?).await?;
+        if let Some(reason) = offered.missing(&scorers, &require.unwrap_or_default()) {
+            let mut tx = begin_read_then_write(&self.pool, "check without a scorer").await?;
+            self.end_waiting_checks_in_tx(&mut tx, version.file_asset_id, &reason)
                 .await?;
             commit_tx(tx).await?;
         }
@@ -274,7 +284,7 @@ impl ControlPlane {
 
     /// The check that has or gets the scores, or `None` when the file needs none. The inner error says
     /// that no running worker has a scorer now.
-    async fn check_for_run(
+    pub(super) async fn check_for_run(
         &self,
         job: JobId,
         version: FileVersionId,
@@ -286,29 +296,26 @@ impl ControlPlane {
             Scoring::Wait(check) => return Ok(Ok(Some(check))),
             Scoring::Request(files) => *files,
         };
-        let mut wanted = score.scorers();
-        let mut limits = limits(score);
-        if limits.is_none() {
-            // The newest check counts, so it must not lose what an earlier policy wants.
-            let earlier = self.limits_of_in_tx(&mut tx, version).await?;
-            limits = earlier.map(|(_, limits)| limits);
-            let required = limits.iter().flat_map(|limits| &limits.require);
-            wanted.extend(required.map(|limit| limit.scorer.clone()));
+        let root = finished.root;
+        if let Some(away) = self.away_in_tx(&mut tx, root).await? {
+            return Ok(Err(away));
         }
-        let node = self.owner_in_tx(&mut tx, finished.root).await?;
-        let request = CheckRequest {
+        let mut request = CheckRequest {
             original,
             finished,
-            wanted,
+            wanted: score.scorers(),
             job: Some(job),
-            limits,
+            limits: limits(score),
         };
+        self.add_earlier_limits_in_tx(&mut tx, &mut request).await?;
         let reason = match self.request_check_in_tx(&mut tx, &request).await {
             Ok(Ok(check)) => {
                 commit_tx(tx).await?;
                 return Ok(Ok(Some(check)));
             }
             Ok(Err(no_worker)) => {
+                let node = self.owner_in_tx(&mut tx, root).await?;
+                drop(tx);
                 let require = request.limits.as_ref().map(|limits| &limits.require[..]);
                 let scorers = self.scorers_of(node).await?;
                 match scorers.missing(&request.wanted, require.unwrap_or_default()) {
@@ -318,10 +325,12 @@ impl ControlPlane {
             }
             Err(
                 error @ (VoomError::Config(_) | VoomError::Conflict(_) | VoomError::NotFound(_)),
-            ) => error.to_string(),
+            ) => {
+                drop(tx);
+                error.to_string()
+            }
             Err(error) => return Err(error),
         };
-        drop(tx);
         let mut tx = begin_read_then_write(&self.pool, "file that cannot be scored").await?;
         let check = self
             .create_check_in_tx(&mut tx, &request, Some(reason))
@@ -331,6 +340,60 @@ impl ControlPlane {
         }
         commit_tx(tx).await?;
         Ok(Ok(Some(check)))
+    }
+
+    /// Why nothing can run on a root now, when its node is only away and can come back.
+    async fn away_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+    ) -> Result<Option<VoomError>, VoomError> {
+        let roots = self.libraries();
+        let found = roots.effective_library_root_in_tx(tx, root).await?;
+        let is_away = found.is_some_and(|root| {
+            matches!(
+                root.reason,
+                RootAvailabilityReason::OwnerRegistered | RootAvailabilityReason::OwnerStale
+            )
+        });
+        Ok(match self.owner_in_tx(tx, root).await {
+            Err(error) if is_away => Some(error),
+            _ => None,
+        })
+    }
+
+    /// Lets a request without limits keep those of an earlier policy, so that the newest check still
+    /// tells whether the file is good enough. The policy does not name the scorers for them, so when
+    /// one is not there now, nothing waits for it: the earlier check keeps its verdict.
+    async fn add_earlier_limits_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        request: &mut CheckRequest,
+    ) -> Result<(), VoomError> {
+        if request.limits.is_some() {
+            return Ok(());
+        }
+        let version = request.finished.version.id;
+        let Some((_, limits)) = self.limits_of_in_tx(tx, version).await? else {
+            return Ok(());
+        };
+        let node = match self.owner_in_tx(tx, request.finished.root).await {
+            Ok(node) => node,
+            // The request says why.
+            Err(VoomError::Config(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let offers = self.scorers_of_node_in_tx(tx, node).await?;
+        let is_there = |limit: &QualityLimit| {
+            let mut offered = offers.iter().flatten();
+            offered.any(|scorer| scorer.name == limit.scorer)
+        };
+        if limits.require.iter().all(is_there) {
+            let required = limits.require.iter().map(|limit| limit.scorer.clone());
+            request.wanted.extend(required);
+            request.limits = Some(limits);
+        }
+        Ok(())
     }
 }
 

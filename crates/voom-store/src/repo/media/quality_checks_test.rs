@@ -165,7 +165,7 @@ async fn the_newest_check_of_each_version_in_use_is_listed() {
     let newest = checks.check(&mut tx, 2, &[("banding", 3)]).await;
     let listed = async |tx: &mut StoreTx<'_>, version: Option<u64>| {
         let version = version.map(FileVersionId);
-        let found = checks.repo.newest_in_tx(tx, version).await.unwrap();
+        let found = checks.repo.newest_in_tx(tx, version, false).await.unwrap();
         found.iter().map(|check| check.id).collect::<Vec<_>>()
     };
 

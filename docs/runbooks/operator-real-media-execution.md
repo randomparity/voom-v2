@@ -800,10 +800,13 @@ phase quality {
 - Bad scores never make a run fail.
 - If no worker of the node has a scorer of the policy, the file is blocked before its first change. If
   the worker is only offline, the run waits for it. `voom job cancel` ends the wait.
-- If a scorer is removed after the run has changed the file, the run finishes the file, which then
-  counts as `not_scored`. A file from an earlier run is blocked until the scorer is there.
+- If a scorer is removed during a run, no further file is encoded. A file that the run has encoded
+  already is finished and counts as `not_scored`. A file from an earlier run is blocked until the
+  scorer is there.
 - A later policy without limits does not end a review. The limits, scores and decision of a converted
   file also count for a file that is made from it, until that one is scored.
+  The run also scores for the earlier limits, unless a scorer for them is not there: then it does not
+  wait for that one, and the earlier result stays.
 - Video with a changing frame rate keeps every frame, because frames are compared by position.
 
 Scoring reads the whole film once more. An episode takes about five minutes with all three scorers.

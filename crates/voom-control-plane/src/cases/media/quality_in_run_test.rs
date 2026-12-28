@@ -11,6 +11,7 @@ use crate::cases::media::score_quality::WAIT_FOR_WORKER;
 use crate::cases::media::score_quality::tests::{
     FILM, film, refused, scoring_worker, store, tickets, video,
 };
+use crate::cases::on_one_connection;
 
 const JOB: JobId = JobId(90);
 const OPEN_JOB: &str = "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
@@ -293,4 +294,76 @@ async fn a_run_does_not_wait_for_a_scorer_that_was_removed() {
     let ended = cp.wait_for_check(check, gone_since);
     timeout(soon, ended).await.unwrap().unwrap();
     not_scored(&cp).await;
+}
+
+#[tokio::test]
+async fn a_run_waits_for_a_node_that_is_only_away() {
+    let limit = "require vmaf.average >= 93";
+    let policy = policy(limit);
+    let score = policy.score_video().unwrap();
+    let short = Duration::from_secs(2);
+    for away in [
+        "UPDATE nodes SET status = 'stale'",
+        "UPDATE nodes SET status = 'registered'",
+    ] {
+        // Its agent ended before the file was to be scored,
+        let (cp, _tmp) = film(&["vmaf"]).await;
+        run(&cp, OPEN_JOB).await;
+        run(&cp, "UPDATE workers SET status = 'stale'").await;
+        run(&cp, away).await;
+        let scored = cp.score_in_run(JOB, CONVERTED, score);
+        assert!(timeout(short, scored).await.is_err(), "{away}");
+        assert_eq!(tickets(&cp).await.len(), 0);
+
+        // or while its check waited.
+        let (cp, _tmp) = film(&["vmaf"]).await;
+        run(&cp, OPEN_JOB).await;
+        let check = cp.check_for_run(JOB, CONVERTED, score).await;
+        let check = check.unwrap().unwrap().unwrap();
+        run(&cp, "UPDATE workers SET status = 'stale'").await;
+        run(&cp, away).await;
+        let gone_since = Instant::now().checked_sub(WAIT_FOR_WORKER);
+        let ended = cp.wait_for_check(check, gone_since);
+        assert!(timeout(short, ended).await.is_err(), "{away}");
+        assert_eq!(due(&cp, limit).await, [CONVERTED]);
+    }
+}
+
+#[tokio::test]
+async fn a_run_does_not_wait_for_a_library_that_was_disabled() {
+    let policy = policy("require vmaf.average >= 93");
+    let score = policy.score_video().unwrap();
+    let (cp, _tmp) = film(&["vmaf"]).await;
+    run(&cp, OPEN_JOB).await;
+    run(&cp, "UPDATE libraries SET enabled = 0").await;
+
+    let scored = cp.score_in_run(JOB, CONVERTED, score);
+    timeout(Duration::from_mins(1), scored)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let check = cp.newest_quality_check(FILM, None).await.unwrap();
+    assert_eq!(check.verdict, Some(QualityVerdict::NotScored));
+    assert!(check.missed[0].contains("library_disabled"), "{check:?}");
+}
+
+#[tokio::test]
+async fn a_missing_scorer_is_looked_up_without_a_second_connection() {
+    let policy = policy("require vmaf.average >= 93");
+    let score = policy.score_video().unwrap();
+    let (cp, _tmp) = film(&["vmaf"]).await;
+    run(&cp, OPEN_JOB).await;
+    let check = cp.check_for_run(JOB, CONVERTED, score).await;
+    let check = check.unwrap().unwrap().unwrap();
+    run(&cp, "UPDATE workers SET status = 'stale'").await;
+    on_one_connection(&cp, cp.end_check_without_scorer(check))
+        .await
+        .unwrap();
+
+    let (cp, _tmp) = film(&["vmaf"]).await;
+    run(&cp, OPEN_JOB).await;
+    run(&cp, "UPDATE workers SET status = 'stale'").await;
+    let check = on_one_connection(&cp, cp.check_for_run(JOB, CONVERTED, score)).await;
+    assert!(check.unwrap().is_err());
 }

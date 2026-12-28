@@ -419,7 +419,7 @@ impl ControlPlane {
         version: FileVersionId,
     ) -> Result<Option<QualityCheckRecord>, VoomError> {
         let checks = self.quality_checks();
-        match checks.newest_in_tx(tx, Some(version)).await?.pop() {
+        match checks.newest_in_tx(tx, Some(version), false).await?.pop() {
             Some(check) => Ok(Some(check)),
             None => self.check_that_counts_in_tx(tx, version, false).await,
         }
@@ -448,7 +448,10 @@ impl ControlPlane {
             None => None,
         };
         let mut found = Vec::new();
-        for record in self.quality_checks().newest_in_tx(&mut tx, None).await? {
+        // A newer check without limits says nothing about an earlier verdict.
+        let with_limits = verdict.is_some();
+        let checks = self.quality_checks();
+        for record in checks.newest_in_tx(&mut tx, None, with_limits).await? {
             if verdict.is_some() && record.verdict != verdict {
                 continue;
             }
@@ -570,7 +573,7 @@ impl ControlPlane {
     }
 
     /// The scorers of each running worker of a node.
-    async fn scorers_of_node_in_tx(
+    pub(super) async fn scorers_of_node_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         node: NodeId,
