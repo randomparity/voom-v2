@@ -405,44 +405,20 @@ fn proof_sql(projection: &str) -> String {
 // dangling observation join hide an entry that finish_in_tx will touch.
 const COMPLETION_SOURCES: &str = "
     WITH page AS (
-        SELECT id, last_session_id AS source_id, NULL AS newer_id
+        SELECT id, last_session_id AS source_id
         FROM inventory_entries
         WHERE ?5 IS NULL AND storage_root_id=?1 AND id>=?3
         ORDER BY id LIMIT ?4
     ), sources AS MATERIALIZED (
         SELECT * FROM page
         UNION ALL
-        SELECT json_extract(value,'$.entry'), json_extract(value,'$.source'),
-               json_extract(value,'$.newer') FROM json_each(?5)
-    ), absences AS MATERIALIZED (
-        -- Scan attributed locations once per page interval. A retirement
-        -- at this address proves the full walk did not skip an unread path.
-        SELECT x.id, min(l.retired_by_scan_session_id) AS recorded_absence,
-               max(CASE WHEN l.id>=0 AND l.id<=retiring.location_high_watermark_id
-                    AND l.address_state='rooted' AND l.epoch>=1
-                    AND l.retired_at=retiring.terminal_at
-                    AND retiring.storage_root_id=l.storage_root_id
-                    AND retiring.scope='full' AND retiring.status='succeeded'
-                    AND NOT EXISTS (SELECT 1 FROM scan_observations seen
-                        WHERE seen.scan_session_id=retiring.id
-                          AND seen.provider_relative_locator=l.provider_relative_locator)
-                    THEN 0 ELSE 1 END) AS invalid_retirement
-        FROM file_locations l INDEXED BY file_locations_by_retired_scan_session
-        CROSS JOIN inventory_entries i ON i.storage_root_id=l.storage_root_id
-            AND i.provider_relative_locator=l.provider_relative_locator
-        CROSS JOIN sources x ON x.id=i.id
-        LEFT JOIN scan_sessions retiring ON retiring.id=l.retired_by_scan_session_id
-        WHERE l.storage_root_id=?1
-            AND l.retired_by_scan_session_id>(SELECT min(source_id) FROM sources)
-            AND l.retired_by_scan_session_id<(SELECT max(coalesce(newer_id,?2)) FROM sources)
-            AND l.retired_by_scan_session_id>x.source_id
-            AND l.retired_by_scan_session_id<coalesce(x.newer_id,?2)
-        GROUP BY x.id
+        SELECT json_extract(value,'$.entry'), json_extract(value,'$.source')
+        FROM json_each(?5)
     )
-    SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id, gap_proof.recorded_absence,
-           coalesce(gap_proof.invalid_retirement,0) AS invalid_retirement,
+    SELECT a.*, i.id AS incoming_ordinal, i.withheld_location_id,
            i.provider_relative_locator AS entry_locator, i.missing, i.verified_at,
-           live.id AS live_id, live.epoch AS live_epoch, v.size_bytes AS live_size, v.content_hash AS live_hash,
+           live.id AS live_id, live.epoch AS live_epoch,
+           v.size_bytes AS live_size, v.content_hash AS live_hash,
            EXISTS (SELECT 1 FROM scan_observations later
                CROSS JOIN scan_sessions root ON root.id=later.scan_session_id
                WHERE later.provider_relative_locator=i.provider_relative_locator
@@ -456,7 +432,6 @@ const COMPLETION_SOURCES: &str = "
                ORDER BY o.scan_session_id DESC LIMIT 1
            ) END AS previous_id
     FROM sources x CROSS JOIN inventory_entries i ON i.id=x.id
-    LEFT JOIN absences gap_proof ON gap_proof.id=x.id
     LEFT JOIN scan_sessions s ON s.id=x.source_id
     LEFT JOIN scan_observations a ON a.scan_session_id=x.source_id
         AND a.provider_relative_locator=i.provider_relative_locator
@@ -469,11 +444,33 @@ const COMPLETION_SOURCES: &str = "
 struct Comparison {
     entry: InventoryEntryId,
     source: ScanSessionId,
+    #[serde(skip)]
     newer: ScanSessionId,
     #[serde(skip)]
     epoch: u64,
     #[serde(skip)]
     listing: super::ScanObservation,
+}
+
+impl Comparison {
+    fn matches(
+        &self,
+        entry: InventoryEntryId,
+        source: &ScanSession,
+        observed: &super::ScanObservation,
+    ) -> Result<bool, VoomError> {
+        if self.entry != entry
+            || self.source != source.id
+            || self.newer <= source.id
+            || self.epoch < source.root_epoch
+        {
+            return Err(VoomError::database("invalid inventory comparison"));
+        }
+        Ok(self.epoch == source.root_epoch
+            && self.listing.size_bytes == observed.size_bytes
+            && self.listing.modified_at == observed.modified_at
+            && self.listing.provider_object_identity == observed.provider_object_identity)
+    }
 }
 
 // Scope was added with the index. A surviving entry on this root can
@@ -487,7 +484,8 @@ async fn indexed_from(
 ) -> Result<(ScanSessionId, u64), VoomError> {
     let row = sqlx::query(
         "WITH scoped AS (
-             SELECT min(id) AS id FROM scan_sessions WHERE storage_root_id=?1 AND scope IN ('inventory','verify')
+             SELECT min(id) AS id FROM scan_sessions
+             WHERE storage_root_id=?1 AND scope IN ('inventory','verify')
          )
          SELECT id AS scan_session_id, 0 AS batch_sequence FROM scoped
          UNION ALL
@@ -526,6 +524,7 @@ pub(super) async fn validate_completion(
         batches: BTreeMap::new(),
         full: BTreeSet::new(),
         inventories: BTreeSet::new(),
+        retirements: BTreeSet::new(),
         chronology: Watermarks::default(),
     };
     history.chronology.record(session);
@@ -604,6 +603,7 @@ struct History {
     batches: BTreeMap<(ScanSessionId, u64), super::ScanBatchOutcome>,
     full: BTreeSet<ScanSessionId>,
     inventories: BTreeSet<ScanSessionId>,
+    retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
     chronology: Watermarks,
 }
 
@@ -657,37 +657,94 @@ impl History {
                 }
             }
         }
-        self.oldest = oldest;
+        if oldest < self.oldest {
+            self.include_retirements(tx, current.storage_root_id, oldest)
+                .await?;
+            self.oldest = oldest;
+        }
         Ok(())
     }
 
-    fn validate_gap(
-        &self,
-        row: &sqlx::sqlite::SqliteRow,
-        source: ScanSessionId,
-        newer: ScanSessionId,
-        missing: bool,
-        verified: bool,
-        latest: bool,
-    ) -> Result<bool, VoomError> {
-        use std::ops::Bound::Excluded;
-        let gap = (Excluded(source), Excluded(newer));
-        let inventory = self.inventories.range(gap).next().is_some();
-        let full = self.full.range(gap).next().is_some();
-        let retirement = super::optional_scan_session_id(row, "recorded_absence")?;
-        if checked_u64(row, "invalid_retirement")? != 0
-            || retirement.is_some_and(|id| !self.full.contains(&id))
-        {
-            return Err(VoomError::database("invalid inventory retirement"));
+    // Read each interval once. Rejoining all its retirements to every
+    // entry page makes an empty inventory after a large omission quadratic.
+    async fn include_retirements(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+        oldest: ScanSessionId,
+    ) -> Result<(), VoomError> {
+        let mut scan = oldest;
+        let mut location = i64::MAX;
+        loop {
+            let rows = sqlx::query(
+                "SELECT l.id, l.retired_by_scan_session_id AS retirement, l.retired_at, l.epoch,
+                        l.address_state, i.id AS entry_id, s.terminal_at,
+                        EXISTS (SELECT 1 FROM scan_observations o
+                                WHERE o.scan_session_id=s.id
+                                  AND o.provider_relative_locator=l.provider_relative_locator)
+                            AS seen
+                 FROM file_locations l INDEXED BY file_locations_by_retired_scan_session
+                 CROSS JOIN inventory_entries i ON i.storage_root_id=l.storage_root_id
+                    AND i.provider_relative_locator=l.provider_relative_locator
+                 LEFT JOIN scan_sessions s ON s.id=l.retired_by_scan_session_id
+                 WHERE (l.retired_by_scan_session_id,l.id)>(?,?)
+                    AND l.retired_by_scan_session_id<=? AND l.storage_root_id=?
+                 ORDER BY l.retired_by_scan_session_id,l.id LIMIT ?",
+            )
+            .bind(i64_from_u64(scan.0, "retirement session")?)
+            .bind(location)
+            .bind(i64_from_u64(self.oldest.0, "inventory history end")?)
+            .bind(i64_from_u64(root.0, "inventory root")?)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read inventory retirements", e))?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in &rows {
+                scan = ScanSessionId(checked_u64(row, "retirement")?);
+                location = i64_from_u64(checked_u64(row, "id")?, "retired location")?;
+                // Watermarks also checks the count and highest retired ID
+                // for each of these full walks, across all locations.
+                if !self.full.contains(&scan)
+                    || checked_u64(row, "seen")? != 0
+                    || checked_u64(row, "epoch")? == 0
+                    || string_column(row, "address_state")? != "rooted"
+                    || timestamp_column(row, "retired_at")? != timestamp_column(row, "terminal_at")?
+                {
+                    return Err(VoomError::database("invalid inventory retirement"));
+                }
+                self.retirements
+                    .insert((InventoryEntryId(checked_u64(row, "entry_id")?), scan));
+            }
         }
-        if (inventory || retirement.is_some()) && (verified || (latest && !missing)) {
-            return Err(VoomError::database("lost inventory absence"));
-        }
-        if missing && !inventory && !full {
-            return Err(VoomError::database("inventory absence has no source"));
-        }
-        Ok(inventory || full)
     }
+
+    fn gap(&self, entry: InventoryEntryId, source: ScanSessionId, newer: ScanSessionId) -> Gap {
+        use std::ops::Bound::Excluded;
+        if source == newer {
+            return Gap::None;
+        }
+        let gap = (Excluded(source), Excluded(newer));
+        let at_address = (Excluded((entry, source)), Excluded((entry, newer)));
+        if self.inventories.range(gap).next().is_some()
+            || self.retirements.range(at_address).next().is_some()
+        {
+            Gap::Definite
+        } else if self.full.range(gap).next().is_some() {
+            Gap::Possible
+        } else {
+            Gap::None
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Gap {
+    None,
+    Possible,
+    Definite,
 }
 
 // Publishing other bytes would have retired a conflicting version.
@@ -765,9 +822,17 @@ fn validate_source(
         verified_at,
     )?;
     let verified = verified_at.is_some();
-    let newer = next.map_or(session.id, |n| n.newer);
-    let gap =
-        id < newer && history.validate_gap(row, id, newer, missing, verified, next.is_none())?;
+    // Validate the ordered pair before using it as an open interval.
+    let unchanged = next
+        .map(|n| n.matches(entry, source, &observed))
+        .transpose()?;
+    let gap = history.gap(entry, id, next.map_or(session.id, |n| n.newer));
+    if gap == Gap::Definite && (verified || (next.is_none() && !missing)) {
+        return Err(VoomError::database("lost inventory absence"));
+    }
+    if missing && gap == Gap::None {
+        return Err(VoomError::database("inventory absence has no source"));
+    }
     let publication = established_publication(row, source, &observed)?;
     let selected = matches!(source.scope, ScanScope::Verify(_));
     if (verified || selected) && publication == Some(false) {
@@ -778,25 +843,14 @@ fn validate_source(
     if next.is_none() && !missing && !verified && publication == Some(true) {
         return Err(VoomError::database("missing full verification"));
     }
-    if let Some(newer) = next {
-        if newer.entry != entry
-            || newer.source != id
-            || newer.newer.0 <= id.0
-            || newer.epoch < source.root_epoch
-        {
-            return Err(VoomError::database("invalid inventory comparison"));
-        }
-        let matches = supported
-            && newer.epoch == source.root_epoch
-            && newer.listing.size_bytes == observed.size_bytes
-            && newer.listing.modified_at == observed.modified_at
-            && newer.listing.provider_object_identity == observed.provider_object_identity;
+    if let Some(unchanged) = unchanged {
+        let matches = supported && unchanged;
         if !matches && verified {
             return Err(VoomError::database(
                 "inventory verification contradicts its source",
             ));
         }
-        if !matches || (gap && !verified) {
+        if !matches || (gap != Gap::None && !verified) {
             return Ok(None);
         }
         // Selected verification must publish. A full observation may

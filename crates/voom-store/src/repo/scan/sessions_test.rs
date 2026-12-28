@@ -4567,10 +4567,12 @@ mod inventory {
     async fn completion_checks_inherited_verification_against_direct_evidence() {
         for damage in [
             "UPDATE inventory_entries SET verified_at='1970-01-01T00:00:05Z'",
-            "UPDATE scan_observation_batches SET accepted_at='1970-01-01T00:00:05Z' WHERE scan_session_id=1",
+            "UPDATE scan_observation_batches SET accepted_at='1970-01-01T00:00:05Z'
+             WHERE scan_session_id=1",
             "UPDATE scan_observations SET size_bytes=2 WHERE scan_session_id=1",
             "UPDATE scan_observations SET modified_at='invalid' WHERE scan_session_id=1",
-            "UPDATE scan_observation_batches SET cumulative_observation_count=2 WHERE scan_session_id=1",
+            "UPDATE scan_observation_batches SET cumulative_observation_count=2
+             WHERE scan_session_id=1",
         ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
@@ -4609,10 +4611,14 @@ mod inventory {
         let next = w.start(ScanScope::Inventory).await;
         w.record(next, vec![film(2)], false).await.unwrap();
         assert_eq!(w.proof().await, (None, Some(w.location)));
-        w.rejects_completion(&pool,next,
-            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.modified_at','bad')
-             WHERE scan_session_id=1"
-        ).await;
+        w.rejects_completion(
+            &pool,
+            next,
+            "UPDATE scan_observations
+             SET evidence_json=json_set(evidence_json,'$.modified_at','bad')
+             WHERE scan_session_id=1",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -4970,5 +4976,57 @@ mod inventory {
             .unwrap();
         w.legacy(film(1), false).await;
         assert_eq!(w.proof().await, proof);
+    }
+
+    #[tokio::test]
+    async fn empty_inventory_does_not_rescan_retirements_for_every_page() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn work(count: usize) -> usize {
+            let mut w = Walks::new().await;
+            let paths: Vec<_> = (0..count).map(|i| format!("{i}.mkv")).collect();
+            sqlx::query(
+                "INSERT INTO file_locations (file_version_id, address_state, storage_root_id,
+                    provider_relative_locator, observed_at, epoch)
+                 SELECT f.file_version_id, 'rooted', f.storage_root_id, p.value, f.observed_at, 0
+                 FROM file_locations f CROSS JOIN json_each(?) p WHERE f.id=?",
+            )
+            .bind(serde_json::to_string(&paths).unwrap())
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let first = w.start(ScanScope::Inventory).await;
+            for page in paths.chunks(512) {
+                w.record(first, page.iter().map(|p| observation(p)).collect(), false)
+                    .await
+                    .unwrap();
+            }
+            w.finish(first).await;
+            let full = w.start(ScanScope::Full).await;
+            w.finish(full).await;
+            let id = w.start(ScanScope::Inventory).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            w.tx.raw_conn()
+                .lock_handle()
+                .await
+                .unwrap()
+                .set_progress_handler(1000, move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            w.prepare(id).await;
+            calls.load(Ordering::Relaxed)
+        }
+
+        // Count SQLite VM steps, independent of host speed and writer contention.
+        // Four times the entries must not cause sixteen times the work.
+        let small = work(512).await;
+        let large = work(2048).await;
+        assert!(large < small * 7, "thousands of steps: {small} -> {large}");
     }
 }
