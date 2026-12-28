@@ -19,61 +19,11 @@ pub async fn run_active_worker(
         );
         return result;
     };
-    record_raw(
-        &mut result,
-        format!("{}::golden_handshake_request_round_trips", entry.name),
-        golden_handshake_request_round_trips(launch),
-    )
-    .await;
+    result.extend(run_refusals(launch, &entry.name, primary_case).await);
     record_raw(
         &mut result,
         format!("{}::golden_operation_request_round_trips", entry.name),
         golden_operation_request_round_trips(launch, primary_case),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!("{}::missing_auth_headers_rejected", entry.name),
-        missing_auth_headers_rejected(launch, primary_case),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!("{}::wrong_bearer_header_rejected", entry.name),
-        wrong_bearer_header_rejected(launch, primary_case),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!("{}::wrong_worker_epoch_header_rejected", entry.name),
-        wrong_worker_epoch_header_rejected(launch, primary_case),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!("{}::malformed_json_rejected", entry.name),
-        malformed_json_rejected(launch),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!("{}::wrong_content_length_rejected", entry.name),
-        wrong_content_length_rejected(launch, primary_case),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!("{}::unknown_route_returns_404", entry.name),
-        unknown_route_returns_404(launch),
-    )
-    .await;
-    record_raw(
-        &mut result,
-        format!(
-            "{}::handshake_version_skew_returns_structured_error",
-            entry.name
-        ),
-        handshake_version_skew_returns_structured_error(launch),
     )
     .await;
     record_raw(
@@ -92,6 +42,64 @@ pub async fn run_active_worker(
             entry.name
         ),
         idempotency_same_key_different_body_rejected(launch, primary_case),
+    )
+    .await;
+    result
+}
+
+/// The handshake and the requests that a worker must refuse. None of them starts any work.
+pub async fn run_refusals(
+    launch: &crate::WorkerLaunch,
+    name: &str,
+    case: &OperationCase,
+) -> crate::SuiteResult {
+    let mut result = crate::SuiteResult::default();
+    record_raw(
+        &mut result,
+        format!("{name}::golden_handshake_request_round_trips"),
+        golden_handshake_request_round_trips(launch),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::missing_auth_headers_rejected"),
+        missing_auth_headers_rejected(launch, case),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::wrong_bearer_header_rejected"),
+        wrong_bearer_header_rejected(launch, case),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::wrong_worker_epoch_header_rejected"),
+        wrong_worker_epoch_header_rejected(launch, case),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::malformed_json_rejected"),
+        malformed_json_rejected(launch),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::wrong_content_length_rejected"),
+        wrong_content_length_rejected(launch, case),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::unknown_route_returns_404"),
+        unknown_route_returns_404(launch),
+    )
+    .await;
+    record_raw(
+        &mut result,
+        format!("{name}::handshake_version_skew_returns_structured_error"),
+        handshake_version_skew_returns_structured_error(launch),
     )
     .await;
     result

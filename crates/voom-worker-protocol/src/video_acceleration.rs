@@ -426,6 +426,21 @@ pub struct LocalWorkerBound {
 }
 
 impl LocalWorkerBound {
+    /// The longest readiness line that the node agent reads, with its line end.
+    pub const LONGEST_AGENT_LINE: usize = 16 * 1024;
+
+    /// The node agent only talks to a worker at an address that no other computer can reach.
+    ///
+    /// # Errors
+    /// Returns what is wrong with the address.
+    pub fn check_agent_address(&self) -> Result<(), &'static str> {
+        match self.addr {
+            SocketAddr::V4(address) if address.ip().is_loopback() && address.port() != 0 => Ok(()),
+            SocketAddr::V4(_) => Err("readiness address must be IPv4 loopback with a nonzero port"),
+            SocketAddr::V6(_) => Err("readiness address must be IPv4 loopback"),
+        }
+    }
+
     /// Parse the readiness line of a worker. A worker with nothing to declare names only its
     /// address.
     ///
