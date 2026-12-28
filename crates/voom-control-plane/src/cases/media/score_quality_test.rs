@@ -277,13 +277,13 @@ async fn the_worker_is_told_what_the_conversion_changed_on_purpose() {
         &cp,
         "INSERT INTO tickets (id, kind, state, priority, payload, result, max_attempts, \
              next_eligible_at, created_at, state_changed_at) \
-         SELECT 80, kind, state, priority, replace(payload, 'auto', 'off'), result, max_attempts, \
+         SELECT 1000, kind, state, priority, replace(payload, 'auto', 'off'), result, max_attempts, \
              next_eligible_at, created_at, state_changed_at FROM tickets WHERE id = 90",
     )
     .await;
     run(
         &cp,
-        "UPDATE workflow_file_phase_summaries SET ticket_ids = '[80, 90]'",
+        "UPDATE workflow_file_phase_summaries SET ticket_ids = '[90, 1000]'",
     )
     .await;
     assert_eq!(sent().await["deinterlaced"], true);
