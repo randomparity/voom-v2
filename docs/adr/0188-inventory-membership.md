@@ -107,7 +107,10 @@ Keep compatible histories when undated visits can wait.
 
 #1433 checks the effect of choosing a primary on both addresses,
 including lookup pins, resulting allocation bounds and alternatives.
-A higher primary proves allocation of intervening replacements.
+A higher primary proves allocation of intervening replacements at
+either address even when the primary ends elsewhere. A live immobile
+occupant precludes a later rename. For a dated stay, allow a wait
+only when the address and movement budget permit it.
 Reserve the lookup and the compulsory part of each visit, including a
 shared destination outside inventory. A last rename must fit after
 release and before the next excluding start. Preserve the pair if
