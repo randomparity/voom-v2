@@ -19,6 +19,9 @@ can fix the waiting address. If that primary needs the film's lookup
 and the film needs its waiting address, each with only its final rename,
 neither can leave first. Keep an alternative on the same or another
 primary asset. Either location can break the cycle with a spare move.
+A successor at the waiting site can also force a departure before
+the next lower start. If a third address delays departure, test that
+release against the film's deadline too.
 
 **C2.** Group checked locators even outside inventory. Test a lower
 primary ID before assuming allocation of a later immobile occupant.
@@ -38,10 +41,11 @@ feasible orders where an undated retirement may go first.
 At each node keep low IDs at three distinct destinations, repeating
 after excluding each represented asset. This handles unrelated offers
 after excluding the film's asset and two addresses. For competing sites
-use sorted arrival and release thresholds with prefix minima for two
-assets. Index releases before the sweep drops higher IDs. For renames
-back to lookup keep a substitute for a primary pinned at the film's
-destination. A listed address has just one active hold. This bounds
+use sorted arrival and release thresholds with low IDs per asset.
+Retain two IDs on each of three distinct assets to survive removal
+of one asset and one pinned choice. Index releases before the sweep
+drops higher IDs. Keep substitutes for a pinned primary even when
+it finishes at a third site. A listed address has just one active hold. This bounds
 the additional exclusion to one ID. Lookups search one tree path per
 allocation and arrival alternative with logarithmic searches per node.
 
