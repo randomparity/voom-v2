@@ -724,6 +724,23 @@ async fn a_line_does_not_name_the_sound_extracted_from_a_file() {
     assert_eq!(listed_files(cp).await, []);
 }
 
+/// The scored file is gone, and the later one was converted from the original, not from it.
+#[tokio::test]
+async fn a_line_does_not_name_another_conversion_of_the_original() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9000).await;
+    library.converted_again().await;
+    for sql in [
+        "UPDATE file_versions SET produced_from_version_id = 1 WHERE id = 4",
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 2",
+    ] {
+        run(cp, sql).await;
+    }
+
+    assert_eq!(listed_files(cp).await, []);
+}
+
 /// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
 async fn a_policy_does_not_take_the_verdict_of_another_one() {

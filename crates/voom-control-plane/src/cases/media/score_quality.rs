@@ -362,23 +362,25 @@ impl ControlPlane {
         if let Some((path, _)) = self.live_path_in_tx(tx, version).await? {
             return Ok(Some(path));
         }
-        // Newest first. What this version was made from has a smaller id, and sound that was
-        // extracted from it is another asset.
-        let family = self
-            .file_history()
-            .versions_in_tx(tx, &[version], true)
-            .await?;
+        // Ids ascend, so each version comes after the one it was made from. Sound that was extracted
+        // from the file is another asset.
         let asset = self.file_version_in_tx(tx, version).await?.file_asset_id;
-        let of_asset = self
+        let mut family = BTreeSet::from([version]);
+        for made in self
             .identity()
             .list_file_versions_by_asset_in_tx(tx, asset)
-            .await?;
-        let same_asset: BTreeSet<_> = of_asset.into_iter().map(|version| version.id).collect();
-        let made_from_it = family
-            .into_iter()
-            .filter(|made| made.id > version && same_asset.contains(&made.id));
-        let mut paths = made_from_it.flat_map(|made| made.paths);
-        Ok(paths.find(|p| p.retired_at.is_none()).map(|p| p.path))
+            .await?
+        {
+            if (made.produced_from_version_id).is_some_and(|from| family.contains(&from)) {
+                family.insert(made.id);
+            }
+        }
+        for made in family.into_iter().rev() {
+            if let Some((path, _)) = self.live_path_in_tx(tx, made).await? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
     }
 
     /// How far a check is.

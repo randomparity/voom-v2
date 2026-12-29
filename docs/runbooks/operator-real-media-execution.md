@@ -1392,7 +1392,8 @@ voom quality list --verdict low
 voom quality list --verdict not_scored
 ```
 
-`--verdict` also lists a file that is gone altogether, without a path, because its issue stays open.
+`--verdict` can also list a file that is gone, without a path, for example when its original is not in the
+library any more.
 
 Each file has a `verdict`:
 
