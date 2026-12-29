@@ -957,10 +957,25 @@ impl History {
             .chain(live)
     }
 
-    fn survives(&self, entry: InventoryEntryId, scan: ScanSessionId, id: FileLocationId) -> bool {
+    fn survives(
+        &self,
+        entry: InventoryEntryId,
+        scan: ScanSessionId,
+        id: FileLocationId,
+        live: Option<FileLocationId>,
+    ) -> bool {
         Some(id) > self.marks[&scan]
             || self.sidecars.contains(&(scan, entry))
-            || self.primaries.protects(scan, id)
+            || self.primaries.protects(
+                scan,
+                entry,
+                id,
+                // A higher primary would prove this replacement had
+                // already arrived, even if the held ID later moved.
+                self.occupants(entry, scan, live)
+                    .filter(|&other| other != id)
+                    .min(),
+            )
     }
 
     fn gap(
@@ -1009,7 +1024,7 @@ impl History {
             #[cfg(test)]
             super::tests::count_omission_candidate();
             self.occupants(entry, scan, live)
-                .all(|d| self.survives(entry, scan, d))
+                .all(|d| self.survives(entry, scan, d, live))
         });
         let first_full = full.next();
         let first = first_full.into_iter().chain(inventory).min();
@@ -1064,7 +1079,7 @@ impl History {
         }
         if let Some(d) = held
             && self.full.contains(&scan)
-            && !self.survives(entry, scan, d)
+            && !self.survives(entry, scan, d, live)
         {
             return false;
         }
@@ -1080,12 +1095,68 @@ impl History {
 struct Primaries {
     scans: BTreeMap<ScanSessionId, usize>,
     assets: BTreeMap<FileLocationId, FileAssetId>,
-    counts: BTreeMap<Option<FileAssetId>, BTreeMap<usize, i64>>,
+    pinned: BTreeMap<InventoryEntryId, Pin>,
+    successors: BTreeMap<FileLocationId, FileLocationId>,
+    eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
+    impossible: BTreeSet<InventoryEntryId>,
+    occupied: BTreeMap<InventoryEntryId, Occupants>,
+    visits: Vec<[Choices; 2]>,
+}
+
+#[derive(Clone, Copy)]
+enum Restriction {
+    At(InventoryEntryId),
+    Later(InventoryEntryId),
+}
+
+#[derive(Clone, Copy)]
+struct Choice {
+    id: FileLocationId,
+    asset: FileAssetId,
+    address: Option<InventoryEntryId>,
+}
+
+// A lookup excludes one asset and one address. Keep the earliest
+// allocation that survives those exclusions. If the first choice
+// fails on asset, we need the first two different addresses among
+// other assets. If it fails on address, use the symmetric pair.
+#[derive(Default)]
+struct Choices(Vec<Choice>);
+
+impl Choices {
+    fn add(&mut self, choice: Choice) {
+        self.0.push(choice);
+        if self.0.len() <= 5 {
+            return;
+        }
+        self.0.sort_unstable_by_key(|v| v.id);
+        let first = self.0[0];
+        let other_asset = self.0.iter().copied().find(|v| v.asset != first.asset);
+        let other_address = self.0.iter().copied().find(|v| v.address != first.address);
+        let mut alternatives = [Some(first), other_asset, other_address, None, None];
+        if let Some(other) = other_asset {
+            alternatives[3] = self
+                .0
+                .iter()
+                .copied()
+                .find(|v| v.asset != first.asset && v.address != other.address);
+        }
+        if let Some(other) = other_address {
+            alternatives[4] = self
+                .0
+                .iter()
+                .copied()
+                .find(|v| v.address != first.address && v.asset != other.asset);
+        }
+        self.0.clear();
+        self.0.extend(alternatives.into_iter().flatten());
+    }
 }
 
 #[derive(Default)]
 struct Starts {
     ordered: Vec<Option<FileLocationId>>,
+    bound: BTreeMap<(FileLocationId, InventoryEntryId), (usize, bool)>,
     high: Vec<Option<FileLocationId>>,
     held: BTreeMap<FileLocationId, usize>,
     lookups: BTreeMap<FileLocationId, Vec<usize>>,
@@ -1101,6 +1172,7 @@ struct Candidate {
     allocated: usize,
     immobile: bool,
     affordable: bool,
+    pin: Option<Pin>,
     required: Option<Stay>,
     window: Option<(Endpoint, usize)>,
     visits: Vec<(std::ops::Range<usize>, VisitAddress)>,
@@ -1127,6 +1199,18 @@ impl Endpoint {
 struct Stay {
     by: Endpoint,
     through: Endpoint,
+}
+
+struct HeldVisit {
+    range: std::ops::Range<usize>,
+    fixed: Option<InventoryEntryId>,
+}
+
+struct Pin {
+    held: FileLocationId,
+    from: usize,
+    through: Endpoint,
+    available: usize,
 }
 
 enum VisitAddress {
@@ -1171,6 +1255,7 @@ impl Candidate {
             allocated,
             immobile: moves == 0,
             affordable: true,
+            pin: None,
             window: None,
             required: retirement.map(|at| {
                 let writer = Endpoint(at, Phase::Writer);
@@ -1205,11 +1290,30 @@ impl Candidate {
     fn final_stay(
         &mut self,
         range: std::ops::Range<usize>,
-        mut by: Endpoint,
-        through: Endpoint,
+        Stay { mut by, through }: Stay,
         spare: u64,
+        lookup: Option<usize>,
     ) {
-        if spare == 0 {
+        // A visit here would leave too few moves to yield the
+        // address and return by the last witness.
+        if spare < 2 && range.start < through.0 {
+            self.pin = Some(Pin {
+                held: self.id,
+                from: range.start,
+                through,
+                available: 0,
+            });
+        }
+        if spare == 1
+            && let Some(at) = lookup.filter(|at| range.contains(at))
+        {
+            self.offer(range.start..at, spare);
+            self.required = Some(Stay {
+                by: Endpoint(at, Phase::Writer),
+                through,
+            });
+            self.visits.push((at..range.end, VisitAddress::Final));
+        } else if spare == 0 {
             if self.immobile {
                 by = by.min(Endpoint(self.allocated, Phase::Start));
             }
@@ -1312,7 +1416,7 @@ impl Starts {
                     AND i.missing=0 AND i.withheld_location_id IS NOT NULL
                  GROUP BY i.id
              )
-             SELECT i.withheld_location_id, i.last_session_id AS source, old.id AS prior,
+             SELECT i.id AS entry, i.withheld_location_id, i.last_session_id AS source, old.id AS prior,
                     s.scope='inventory' AS inventory, a.modified_at,
                     CASE WHEN old.scope='inventory' AND old.root_epoch=s.root_epoch
                               AND (r.last_walk IS NULL OR r.last_walk<=old.id)
@@ -1350,11 +1454,15 @@ impl Starts {
                 .and_modify(|by| *by = (*by).min(at))
                 .or_insert(at);
             let prior = super::optional_scan_session_id(row, "prior")?;
-            if checked_u64(row, "inventory")? != 0
+            let fresh = checked_u64(row, "inventory")? != 0
                 && (inventories.range(..scan).next_back().copied() > prior
                     || optional_timestamp_column(row, "prior_time")?
-                        != Some(timestamp_column(row, "modified_at")?))
-            {
+                        != Some(timestamp_column(row, "modified_at")?));
+            self.bound.insert(
+                (id, InventoryEntryId(checked_u64(row, "entry")?)),
+                (at, fresh),
+            );
+            if fresh {
                 self.lookups.entry(id).or_default().push(at);
             }
             if let Some(high) = self.high.get_mut(at + 1) {
@@ -1386,7 +1494,13 @@ impl Starts {
     // Locations arrive in ID order. A start joins the excluding set
     // only once. A higher mark proves allocation, but only an exact
     // mark witnesses the candidate on this root.
-    fn candidate(&mut self, id: FileLocationId, moves: u64, through: Option<usize>) -> Candidate {
+    fn candidate(
+        &mut self,
+        id: FileLocationId,
+        moves: u64,
+        through: Option<usize>,
+        at_destination: Option<usize>,
+    ) -> Candidate {
         let n = self.high.len();
         while let Some(&(mark, pos)) = self.marks.first()
             && mark < Some(id)
@@ -1486,8 +1600,8 @@ impl Starts {
             }
             from = back;
         }
-        candidate.final_stay(from..until, returned.by, returned.through, spare);
-        if through.is_none() && spare > 0 {
+        candidate.final_stay(from..until, returned, spare, at_destination);
+        if through.is_none() && spare > 0 && candidate.required.is_none() {
             // A single rename must precede the first exclusion.
             // A round trip can reach the address after it.
             candidate.window = Some((returned.through, if spare == 1 { after } else { n }));
@@ -1520,12 +1634,15 @@ impl Primaries {
             return Ok(index);
         }
         let mut starts = Starts::load(tx, current, &mut index.scans, chronology).await?;
+        index
+            .visits
+            .resize_with(index.scans.len() * 2, Default::default);
         let mut addresses: HashMap<ProviderRelativeLocator, Address> = HashMap::new();
         let mut first = Some(i64::MIN);
         while let Some(cursor) = first.take() {
             let rows = sqlx::query(
                 "SELECT l.id, r.id AS root, a.id AS asset, l.provider_relative_locator, l.epoch,
-                    l.retired_at, l.retired_by_scan_session_id,
+                    l.retired_at, l.retired_by_scan_session_id, i.id AS entry, i.withheld_location_id,
                     l.address_state='rooted' AND l.legacy_kind IS NULL
                         AND l.legacy_locator IS NULL AS rooted,
                     EXISTS (SELECT 1 FROM scan_observations o
@@ -1535,11 +1652,14 @@ impl Primaries {
              LEFT JOIN library_roots r ON r.id=l.storage_root_id
              LEFT JOIN file_versions v ON v.id=l.file_version_id AND v.id>=0
              LEFT JOIN file_assets a ON a.id=v.file_asset_id
+             LEFT JOIN inventory_entries i ON i.storage_root_id=l.storage_root_id
+                AND i.storage_root_id=? AND i.provider_relative_locator=l.provider_relative_locator
              WHERE l.id>=? AND (l.storage_root_id=? OR
                 (l.address_state='rooted' AND
                    (l.storage_root_id IS NULL OR l.epoch > (l.retired_at IS NOT NULL))))
              ORDER BY l.id LIMIT ?",
             )
+            .bind(key)
             .bind(cursor)
             .bind(key)
             .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
@@ -1559,7 +1679,6 @@ impl Primaries {
             address.index(&mut index, &mut renames)?;
         }
         renames.resolve(&mut index, &starts.ordered);
-        index.finish();
         Ok(index)
     }
 
@@ -1628,55 +1747,149 @@ impl Primaries {
         } else {
             (moves, retired.is_none().then_some(self.scans.len()))
         };
-        let candidate = starts.candidate(id, budget, through);
+        let entry = super::optional_u64_column(row, "entry")?.map(InventoryEntryId);
+        let lookup = entry
+            .and_then(|entry| starts.bound.get(&(id, entry)))
+            .filter(|&&(_, fresh)| fresh || moves < 2)
+            .map(|&(at, _)| at);
+        let mut candidate = starts.candidate(id, budget, through, lookup);
         if destination == root {
-            addresses.entry(path).or_default().locations.push(candidate);
+            let address = addresses.entry(path).or_default();
+            address.entry = entry;
+            // A missing entry tests one possible moved occupant. Other
+            // occupants queried by History::gap are immobile and their
+            // forced stays are already unconditional.
+            let held = super::optional_file_location_id(row, "withheld_location_id")?;
+            if held == Some(id)
+                && let (Some(entry), Some(pin)) = (entry, candidate.pin.take())
+            {
+                self.pinned.insert(entry, pin);
+            }
+            address.locations.push(candidate);
         } else {
             // The reserved departure frees the earlier local address.
+            let mut eligible = Vec::new();
             for (range, _) in candidate.visits {
-                self.offer(range, asset);
+                self.offer(range.clone(), id, None);
+                eligible.push(HeldVisit { range, fixed: None });
             }
+            self.eligible.insert(id, eligible);
         }
         Ok(id)
     }
 
-    fn finish(&mut self) {
-        for history in self.counts.values_mut() {
-            let mut count = 0;
-            for delta in history.values_mut() {
-                count += *delta;
-                *delta = count;
-            }
-        }
-    }
-
-    fn offer(&mut self, range: std::ops::Range<usize>, asset: FileAssetId) {
+    // Store intervals in a segment tree over writers. Each visit
+    // contributes to logarithmically many nodes. A lookup walks one
+    // leaf-to-root path, without crossing locations with walks.
+    fn offer(
+        &mut self,
+        range: std::ops::Range<usize>,
+        id: FileLocationId,
+        entry: Option<Restriction>,
+    ) {
         #[cfg(test)]
         super::tests::count_primary_candidate();
-        if !range.is_empty() {
-            for owner in [None, Some(asset)] {
-                let history = self.counts.entry(owner).or_default();
-                *history.entry(range.start).or_default() += 1;
-                *history.entry(range.end).or_default() -= 1;
+        let n = self.scans.len();
+        let mut left = range.start + n;
+        let mut right = range.end + n;
+        let asset = self.assets[&id];
+        let mut offer = |at: usize| {
+            #[cfg(test)]
+            tests::count_node();
+            let (ordinary, pinned) = match entry {
+                Some(Restriction::At(e)) => (Some(e), Some(e)),
+                Some(Restriction::Later(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+            let [normal, fixed] = &mut self.visits[at];
+            normal.add(Choice {
+                id,
+                asset,
+                address: ordinary,
+            });
+            fixed.add(Choice {
+                id,
+                asset,
+                address: pinned,
+            });
+        };
+        while left < right {
+            if left % 2 == 1 {
+                offer(left);
+                left += 1;
             }
+            if right % 2 == 1 {
+                right -= 1;
+                offer(right);
+            }
+            left /= 2;
+            right /= 2;
         }
     }
 
-    fn protects(&self, scan: ScanSessionId, id: FileLocationId) -> bool {
+    fn protects(
+        &self,
+        scan: ScanSessionId,
+        entry: InventoryEntryId,
+        id: FileLocationId,
+        replacement: Option<FileLocationId>,
+    ) -> bool {
         let Some(&asset) = self.assets.get(&id) else {
             return false;
         };
         #[cfg(test)]
         super::tests::count_primary_candidate();
         let pos = self.scans[&scan];
-        let count = |owner| {
-            self.counts
-                .get(&owner)
-                .and_then(|counts| counts.range(..=pos).next_back())
-                .map_or(0, |(_, &n)| n)
-        };
-        // Subtract every alias, even one using a different version.
-        count(None) > count(Some(asset))
+        // The held film has to fit too. A moved successor may be
+        // forced here even after the film's last exact witness.
+        if self.impossible.contains(&entry) {
+            return false;
+        }
+        if let Some(occupied) = self.occupied.get(&entry)
+            && let Some((_, &(_, owner))) = occupant_at(occupied, pos)
+            && owner != id
+        {
+            return false;
+        }
+        let successor = self
+            .successors
+            .get(&id)
+            .copied()
+            .into_iter()
+            .chain(replacement)
+            .min();
+        // An infeasible destination offers no visits, even when
+        // the held address differs from the final destination.
+        if self.eligible.get(&id).is_none_or(|ranges| {
+            let i = ranges.partition_point(|v| v.range.end <= pos);
+            ranges
+                .get(i)
+                .is_none_or(|v| !v.range.contains(&pos) || v.fixed.is_some_and(|e| e != entry))
+        }) {
+            return false;
+        }
+        let pinned = self
+            .pinned
+            .get(&entry)
+            .filter(|pin| pin.held == id && pin.from <= pos && pos < pin.through.0);
+        if pinned.is_some_and(|pin| pos < pin.available) {
+            return false;
+        }
+        let mut node = pos + self.scans.len();
+        while node > 0 {
+            #[cfg(test)]
+            tests::count_node();
+            let choices = &self.visits[node][usize::from(pinned.is_some())];
+            if choices.0.iter().any(|v| {
+                v.asset != asset
+                    && v.address != Some(entry)
+                    && successor.is_none_or(|next| v.id < next)
+            }) {
+                return true;
+            }
+            node /= 2;
+        }
+        false
     }
 }
 
@@ -1688,7 +1901,7 @@ struct Renames {
     pending: BTreeMap<usize, Vec<PendingRename>>,
 }
 
-type PendingRename = (FileLocationId, std::ops::Range<usize>);
+type PendingRename = (FileLocationId, std::ops::Range<usize>, Option<Restriction>);
 
 impl Renames {
     fn resolve(mut self, index: &mut Primaries, starts: &[Option<FileLocationId>]) {
@@ -1705,7 +1918,7 @@ impl Renames {
             }
             lower.push((at, mark));
             if let Some(visits) = self.pending.remove(&at) {
-                for (id, mut range) in visits {
+                for (id, mut range, destination) in visits {
                     #[cfg(test)]
                     super::tests::count_primary_candidate();
                     let end = lower.partition_point(|&(_, high)| high < Some(id));
@@ -1714,7 +1927,7 @@ impl Renames {
                         // same walk. An earlier one would require a return.
                         range.start = range.start.max(lower[i].0);
                     }
-                    index.offer(range, index.assets[&id]);
+                    index.offer(range, id, destination);
                 }
             }
         }
@@ -1789,10 +2002,21 @@ impl VisitWindows {
 }
 
 type Occupants = BTreeMap<Endpoint, (Endpoint, FileLocationId)>;
+fn occupant_at(
+    occupied: &Occupants,
+    writer: usize,
+) -> Option<(&Endpoint, &(Endpoint, FileLocationId))> {
+    occupied
+        .range(Endpoint(writer, Phase::Writer)..)
+        .next()
+        .filter(|(_, (by, _))| by.0 <= writer)
+}
+
 type Changes = BTreeMap<usize, Vec<(bool, FileLocationId)>>;
 
 #[derive(Default)]
 struct Address {
+    entry: Option<InventoryEntryId>,
     locations: Vec<Candidate>,
 }
 
@@ -1829,12 +2053,42 @@ impl Address {
         true
     }
 
-    fn index(&self, index: &mut Primaries, renames: &mut Renames) -> Result<(), VoomError> {
+    fn limit_pin(
+        &self,
+        index: &mut Primaries,
+        occupied: &Occupants,
+        visits: &VisitWindows,
+        n: usize,
+    ) {
+        if let Some(pin) = self.entry.and_then(|entry| index.pinned.get_mut(&entry)) {
+            // The final witness may not itself force occupancy until
+            // we hypothesize the lookup. Check the extension back.
+            pin.available = visits.earliest_writer(pin.through);
+            if let Some((&through, _)) = occupied
+                .range(..=pin.through)
+                .rev()
+                .find(|(_, (_, owner))| *owner != pin.held)
+            {
+                pin.available = pin.available.max(through.release());
+            }
+            if let Some((_, &(by, _))) = occupied
+                .range((
+                    std::ops::Bound::Excluded(pin.through),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                && by <= pin.through
+            {
+                pin.available = n;
+            }
+        }
+    }
+
+    fn index(self, index: &mut Primaries, renames: &mut Renames) -> Result<(), VoomError> {
         let n = index.scans.len();
         let mut occupied = Occupants::new();
         let mut visits = VisitWindows::default();
         let mut fixed = Changes::new();
-        let mut moving = Changes::new();
         for c in &self.locations {
             visits.0.extend(c.window);
             if let Some(stay) = c.required {
@@ -1849,8 +2103,29 @@ impl Address {
 
         visits.order();
         if !self.stays_fit(&occupied, &visits, n) {
+            index.impossible.extend(self.entry);
             return Ok(());
         }
+        self.limit_pin(index, &occupied, &visits, n);
+        self.index_visits(index, &occupied, &visits, fixed, renames);
+        if let Some(entry) = self.entry
+            && !occupied.is_empty()
+        {
+            index.occupied.insert(entry, occupied);
+        }
+        Ok(())
+    }
+
+    fn index_visits(
+        &self,
+        index: &mut Primaries,
+        occupied: &Occupants,
+        visits: &VisitWindows,
+        mut fixed: Changes,
+        renames: &mut Renames,
+    ) {
+        let n = index.scans.len();
+        let mut moving = Changes::new();
         let permanent = occupied.get(&Endpoint(n, Phase::Start));
         let mut immobile = self.locations.iter().filter(|c| c.immobile).peekable();
         let mut earliest = 0;
@@ -1869,6 +2144,7 @@ impl Address {
                 start = earliest;
                 immobile.next();
                 if let Some(next) = immobile.peek() {
+                    index.successors.insert(c.id, next.id);
                     end = end.min(next.allocated);
                 }
                 if let Some(stay) = c.required {
@@ -1896,39 +2172,56 @@ impl Address {
                 }
             }
 
+            let mut eligible = Vec::new();
             for (visit, kind) in &c.visits {
                 let mut range = visit.start..visit.end.min(end);
-                if kind.blocked(c.id, &occupied, &visits, n) {
+                if kind.blocked(c.id, occupied, visits, n) {
                     continue;
+                }
+                if c.immobile || matches!(kind, VisitAddress::Final) {
+                    range.start = range.start.max(start);
+                }
+                if range.is_empty() {
+                    continue;
+                }
+                // A last-move visit to another locator cannot double
+                // as a lookup, including a destination outside inventory.
+                let at_destination = matches!(kind, VisitAddress::Final | VisitAddress::Fixed);
+                if !at_destination || self.entry.is_some() {
+                    eligible.push(HeldVisit {
+                        range: range.clone(),
+                        fixed: if at_destination { self.entry } else { None },
+                    });
                 }
                 let changes = match kind {
                     VisitAddress::Return(_) | VisitAddress::Retire(_, _) | VisitAddress::Free => {
-                        index.offer(range, index.assets[&c.id]);
+                        let conflict = self.entry.filter(|entry| {
+                            index.pinned.get(entry).is_some_and(|pin| match kind {
+                                VisitAddress::Return(stay) => stay.by <= pin.through,
+                                VisitAddress::Retire(_, after) => *after <= pin.through.0,
+                                _ => pin.through.0 == n,
+                            })
+                        });
+                        index.offer(range, c.id, conflict.map(Restriction::Later));
                         continue;
                     }
                     VisitAddress::Rename => &mut moving,
-                    VisitAddress::Fixed | VisitAddress::Final => {
-                        if c.immobile || matches!(kind, VisitAddress::Final) {
-                            range.start = range.start.max(start);
-                        }
-                        &mut fixed
-                    }
+                    VisitAddress::Fixed | VisitAddress::Final => &mut fixed,
                 };
-                if !range.is_empty() {
-                    for (at, add) in [(range.start, true), (range.end, false)] {
-                        changes.entry(at).or_default().push((add, c.id));
-                    }
+                for (at, add) in [(range.start, true), (range.end, false)] {
+                    changes.entry(at).or_default().push((add, c.id));
                 }
             }
+            index.eligible.insert(c.id, eligible);
         }
         for &at in moving.keys() {
             fixed.entry(at).or_default();
         }
-        Self::sweep(index, &occupied, fixed, moving, renames);
-        Ok(())
+        self.sweep(index, occupied, fixed, moving, renames);
     }
 
     fn sweep(
+        &self,
         index: &mut Primaries,
         occupied: &Occupants,
         fixed: Changes,
@@ -1941,24 +2234,38 @@ impl Address {
         for (at, updates) in fixed {
             #[cfg(test)]
             super::tests::count_primary_candidate();
-            let occupant = occupied
-                .range(Endpoint(from, Phase::Writer)..)
-                .next()
-                .filter(|(_, (by, _))| by.0 <= from);
-
-            // Each query excludes just one asset. Two distinct assets
-            // suffice, using their lowest IDs for delayed renames.
+            let occupant = occupant_at(occupied, from);
+            // A lower ID can use every slot a higher ID can. Keep
+            // the lowest two distinct assets since one is excluded.
+            let destination = self.entry.map(Restriction::Later);
             for &id in moving_now.lowest.iter().take(2) {
                 if let Some((&until, _)) = occupant {
                     renames
                         .pending
                         .entry(until.0)
                         .or_default()
-                        .push((id, from..at));
+                        .push((id, from..at, destination));
                 } else {
-                    index.offer(from..at, index.assets[&id]);
+                    index.offer(from..at, id, destination);
+                }
+                // A one-move visitor can also protect the held film
+                // if it can wait through the conditional stay without
+                // being forced off this root by a lower start.
+                if let Some(entry) = self.entry
+                    && let Some(pin) = index.pinned.get(&entry)
+                    && pin.from.max(pin.available) < at
+                    && from < pin.through.0
+                    && pin.through.0 < index.scans.len()
+                {
+                    let until = occupant.map_or(pin.through.0, |(&at, _)| pin.through.0.max(at.0));
+                    renames
+                        .pending
+                        .entry(until)
+                        .or_default()
+                        .push((id, from..at, None));
                 }
             }
+            let address = self.entry.map(Restriction::At);
             if let Some((_, &(_, id))) = occupant {
                 let asset = index.assets[&id];
                 if active
@@ -1966,11 +2273,11 @@ impl Address {
                     .get(&asset)
                     .is_some_and(|ids| ids.contains(&id))
                 {
-                    index.offer(from..at, asset);
+                    index.offer(from..at, id, address);
                 }
             } else {
                 for &id in active.lowest.iter().take(2) {
-                    index.offer(from..at, index.assets[&id]);
+                    index.offer(from..at, id, address);
                 }
             }
             for (add, id) in moving.remove(&at).unwrap_or_default() {
@@ -3013,3 +3320,7 @@ impl SqliteScanSessionRepo {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "inventory_test.rs"]
+mod tests;
