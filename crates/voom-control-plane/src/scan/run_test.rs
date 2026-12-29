@@ -7,7 +7,7 @@ use voom_core::{
 };
 use voom_store::repo::library::libraries::{LibraryMediaKind, NewLibrary};
 use voom_store::repo::library::library_roots::{
-    HiddenFilePolicy, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
+    HiddenFilePolicy, LibraryRootUpdate, LibraryScanMode, NewLibraryRoot, SymlinkPolicy,
 };
 
 fn new_library(slug: &str) -> NewLibrary {
@@ -180,4 +180,49 @@ async fn ticket_count(cp: &ControlPlane) -> i64 {
         .fetch_one(cp.pool_for_test())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn the_patterns_of_the_root_reach_the_scan_ticket() {
+    let (cp, _tmp) = cp().await;
+    let root = seeded_root(&cp, "patterns", "/tmp/patterns").await;
+    let update = LibraryRootUpdate {
+        include_globs: Some(vec!["movies".to_owned()]),
+        exclude_globs: Some(vec!["trash".to_owned()]),
+        ..LibraryRootUpdate::default()
+    };
+    cp.update_library_root(root, update).await.unwrap();
+
+    let ScanRunOutcome::Requested(requested) = cp.request_scan_run(root, 600).await.unwrap() else {
+        panic!("an available root must be scanned");
+    };
+
+    let ticket = cp.tickets().get(requested.ticket_id).await.unwrap();
+    let payload = &ticket.unwrap().payload;
+    let patterns = &payload["rendered_payload"]["patterns"];
+    assert_eq!(patterns["include"], serde_json::json!(["movies"]));
+    assert_eq!(patterns["exclude"], serde_json::json!(["trash"]));
+}
+
+#[tokio::test]
+async fn a_stored_pattern_that_can_match_nothing_stops_the_scan() {
+    let (cp, _tmp) = cp().await;
+    let root = seeded_root(&cp, "old-pattern", "/tmp/old-pattern").await;
+    let refused = LibraryRootUpdate {
+        exclude_globs: Some(vec!["/trash".to_owned()]),
+        ..LibraryRootUpdate::default()
+    };
+    let error = cp.update_library_root(root, refused).await.unwrap_err();
+    assert!(error.to_string().contains("\"/trash\""), "{error}");
+    // Stored before patterns were checked.
+    sqlx::query("UPDATE library_roots SET exclude_globs = '[\"/trash\"]'")
+        .execute(cp.pool_for_test())
+        .await
+        .unwrap();
+
+    let error = cp.request_scan_run(root, 600).await.unwrap_err();
+
+    assert!(error.to_string().contains("\"/trash\""), "{error}");
+    assert_eq!(session_count(&cp).await, 0);
+    assert_eq!(ticket_count(&cp).await, 0);
 }

@@ -9,7 +9,7 @@
 //! drives the session from there.
 
 use serde_json::json;
-use voom_core::{InventoryEntryId, ScanScope};
+use voom_core::{InventoryEntryId, ScanPatterns, ScanScope};
 use voom_store::repo::scan::sessions::{InventoryEntry, SqliteScanSessionRepo};
 
 use voom_core::{
@@ -17,6 +17,7 @@ use voom_core::{
     WORKFLOW_OPERATION_NAMESPACE,
 };
 use voom_store::repo::execution::tickets::NewTicket;
+use voom_store::repo::library::library_roots::LibraryRoot;
 use voom_store::repo::scan::sessions::NewScanSession;
 
 use voom_store::repo::library::library_roots::RootAvailabilityReason;
@@ -199,6 +200,7 @@ impl ControlPlane {
             idle_timeout_seconds,
             provider_locator.as_str(),
             effective.root.extension_allowlist.as_slice(),
+            &scan_patterns(&effective.root)?,
         )?;
         let ticket = self
             .create_ticket_in_tx(
@@ -278,6 +280,15 @@ impl RootBlockReason {
     }
 }
 
+fn scan_patterns(root: &LibraryRoot) -> Result<ScanPatterns, VoomError> {
+    let patterns = ScanPatterns {
+        include: root.include_globs.clone(),
+        exclude: root.exclude_globs.clone(),
+    };
+    patterns.validate()?;
+    Ok(patterns)
+}
+
 /// Encode the scan-run ticket payload: strict `WorkflowTicketPayload` with the
 /// session id in `rendered_payload`, no `source_location_id` (the declaration
 /// addresses the whole root), and the canonical read-only declaration.
@@ -288,6 +299,7 @@ fn scan_run_ticket_payload(
     idle_timeout_seconds: u32,
     provider_locator: &str,
     extension_allowlist: &[String],
+    patterns: &ScanPatterns,
 ) -> Result<serde_json::Value, VoomError> {
     let scan_session_id = session.id;
     let duration_ms = u64::from(idle_timeout_seconds) * 1_000;
@@ -310,6 +322,7 @@ fn scan_run_ticket_payload(
             "scan_session_id": scan_session_id.to_string(),
             "provider_locator": provider_locator,
             "extension_allowlist": extension_allowlist,
+            "patterns": patterns,
         }),
         timing: EffectiveTiming {
             duration_ms,

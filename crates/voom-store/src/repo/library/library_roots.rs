@@ -7,7 +7,7 @@ use sqlx::sqlite::SqliteRow;
 use time::OffsetDateTime;
 use voom_core::{
     LibraryId, NodeId, NodeStatus, ProviderLocator, ScanSessionId, StorageProviderKind,
-    StorageRootId, StorageRootState, VoomError,
+    StorageRootId, StorageRootState, VoomError, validate_scan_pattern,
 };
 
 use super::super::common::{
@@ -197,6 +197,9 @@ impl SqliteLibraryRepo {
     ) -> Result<LibraryRoot, VoomError> {
         require_owner_not_retired(tx, input.owner_node_id).await?;
         require_defaults_in_library(tx, input.library_id, &input).await?;
+        for pattern in input.include_globs.iter().chain(&input.exclude_globs) {
+            validate_scan_pattern(pattern)?;
+        }
         let timestamp = iso8601(now)?;
         let include = serialize_json(&input.include_globs, "include_globs")?;
         let exclude = serialize_json(&input.exclude_globs, "exclude_globs")?;
@@ -896,6 +899,14 @@ async fn update_root_settings(
     update: &LibraryRootUpdate,
     timestamp: &str,
 ) -> Result<(), VoomError> {
+    for pattern in update
+        .include_globs
+        .iter()
+        .chain(&update.exclude_globs)
+        .flatten()
+    {
+        validate_scan_pattern(pattern)?;
+    }
     let include_globs = update
         .include_globs
         .as_ref()

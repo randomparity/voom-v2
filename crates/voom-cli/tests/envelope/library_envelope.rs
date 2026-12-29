@@ -221,6 +221,32 @@ mod library_envelope {
         insta::assert_json_snapshot!("root_show_outputs_record", json);
     }
 
+    #[tokio::test]
+    async fn root_patterns_are_set_refused_and_removed() {
+        let fx = fixture().await;
+        let (_, _dir) = library_and_root(&fx.url);
+        let update = ["library", "root", "update", "--root-id", "1"];
+        let with = |more: &[&str]| run(&fx.url, &[&update[..], more].concat());
+
+        let (code, set) = with(&["--include-glob", "movies", "--exclude-glob", "trash"]);
+        assert_eq!(code, 0, "{set}");
+        assert_eq!(set["data"]["include_globs"], serde_json::json!(["movies"]));
+
+        let (code, refused) = with(&["--exclude-glob", "/trash"]);
+        assert_ne!(code, 0);
+        assert_eq!(refused["error"]["code"], "CONFIG_INVALID", "{refused}");
+
+        let (code, cleared) = with(&["--clear-exclude-globs"]);
+        assert_eq!(code, 0, "{cleared}");
+        assert_eq!(cleared["data"]["exclude_globs"], serde_json::json!([]));
+        assert_eq!(
+            cleared["data"]["include_globs"],
+            serde_json::json!(["movies"])
+        );
+        let (_, cleared) = with(&["--clear-include-globs"]);
+        assert_eq!(cleared["data"]["include_globs"], serde_json::json!([]));
+    }
+
     /// Root 1 may not stage to `target` until `target` has its own output default; the
     /// refusal names the command that sets one, and running it succeeds.
     fn staging_default_requires_target_output(url: &str, target: &str) {

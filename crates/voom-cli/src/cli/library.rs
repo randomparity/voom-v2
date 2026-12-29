@@ -127,8 +127,13 @@ pub struct LibraryRootAddArgs {
     pub display_locator: Option<String>,
     #[arg(long, default_value_t = LibraryScanModeArg::ManualRecursive)]
     pub scan_mode: LibraryScanModeArg,
+    /// Scan only main files that match, or that are in a folder that matches. `*` stands for any part
+    /// of a name, `?` for one character, `**` for any number of folders. A pattern without `/`
+    /// matches a name at any depth, another one the path from the root. Can be repeated.
     #[arg(long = "include-glob")]
     pub include_glob: Vec<String>,
+    /// Leave out files and folders that match, with the same pattern signs as `--include-glob`. The
+    /// next full scan marks files that VOOM knew before as absent. Can be repeated.
     #[arg(long = "exclude-glob")]
     pub exclude_glob: Vec<String>,
     /// Primary-media extension allowlist. Empty = the built-in default set.
@@ -163,10 +168,21 @@ pub struct LibraryRootAddArgs {
 pub struct LibraryRootUpdateArgs {
     #[arg(long)]
     pub root_id: u64,
+    /// Scan only main files that match, or that are in a folder that matches. `*` stands for any part
+    /// of a name, `?` for one character, `**` for any number of folders. A pattern without `/`
+    /// matches a name at any depth, another one the path from the root. Can be repeated.
     #[arg(long = "include-glob")]
     pub include_glob: Option<Vec<String>>,
+    /// Remove all include patterns.
+    #[arg(long, conflicts_with = "include_glob")]
+    pub clear_include_globs: bool,
+    /// Leave out files and folders that match, with the same pattern signs as `--include-glob`. The
+    /// next full scan marks files that VOOM knew before as absent. Can be repeated.
     #[arg(long = "exclude-glob")]
     pub exclude_glob: Option<Vec<String>>,
+    /// Remove all exclude patterns.
+    #[arg(long, conflicts_with = "exclude_glob")]
+    pub clear_exclude_globs: bool,
     #[arg(long = "extension")]
     pub extension: Option<Vec<String>>,
     #[arg(long)]

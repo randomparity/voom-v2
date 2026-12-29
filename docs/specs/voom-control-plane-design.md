@@ -1378,8 +1378,8 @@ policy input building, and the fail-closed disabled-root refusal) is ADR 0027.
 That implementation stores globally canonical paths and applies path-prefix
 scoping. ADR 0050 supersedes those identity and scoping choices; #418 replaces
 them in a pre-release flag day rather than retaining dual contracts. V1 stores
-the remaining field set but applies only `extension_allowlist` during a CLI
-scan; include/exclude globs, stability/debounce, and
+the remaining field set but applies only `extension_allowlist` and the include/exclude globs
+([ADR 0190](../adr/0190-apply-include-and-exclude-patterns.md)) during a scan; stability/debounce and
 symlink/hidden-file/max-depth policies are stored for the Sprint 18 watcher.
 The disabled-root block remains a fail-closed `BLOCKED` refusal. The library's
 default scheduling/safety policy (#281), quality-scoring profile (#285), and

@@ -25,6 +25,7 @@ fn scan_request_payload(provider_locator: &str) -> serde_json::Value {
         scope: voom_core::ScanScope::Full,
         provider_locator: provider_locator.to_owned(),
         extension_allowlist: Vec::new(),
+        patterns: voom_core::ScanPatterns::default(),
     })
     .unwrap_or(serde_json::Value::Null)
 }

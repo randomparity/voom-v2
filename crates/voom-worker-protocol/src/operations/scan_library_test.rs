@@ -25,6 +25,10 @@ fn request_round_trips_and_rejects_unknown_fields() {
         scope: voom_core::ScanScope::Full,
         provider_locator: "/media/library".to_owned(),
         extension_allowlist: vec!["mkv".to_owned()],
+        patterns: voom_core::ScanPatterns {
+            include: Vec::new(),
+            exclude: vec!["trash".to_owned()],
+        },
     };
     let encoded = serde_json::to_value(&request).unwrap();
     assert_eq!(

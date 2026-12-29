@@ -468,6 +468,20 @@ agent, so that node's config must declare `scan_library`, `hash_file`, and
 name `.voom-held`, in capital or small letters, are reserved for VOOM and are not scanned. Files in
 such a folder that VOOM knew before are marked as absent by the next successful scan.
 
+To keep other folders out, such as snapshots and trash on a network share, give the root exclude
+patterns ([ADR 0190](../adr/0190-apply-include-and-exclude-patterns.md)):
+
+```
+voom library root update --root-id <storage-root-id> --exclude-glob '@Recently-Snapshot' --exclude-glob '.Trash-*'
+```
+
+`*` stands for any part of a name, `?` for one character, and `**` for any number of folders. A pattern
+without `/` matches a name at any depth, another one the path from the root, such as
+`movies/*/extras`. `--include-glob` scans only the main files that match or that are in a folder that
+matches. Exclude patterns win. An update replaces all patterns of its kind; `--clear-include-globs` and
+`--clear-exclude-globs` remove them. The next successful full scan marks known files that the patterns
+leave out as absent, so VOOM no longer converts them. It does not change the files themselves.
+
 Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
 how to select one file. Publishing starts no work by itself.

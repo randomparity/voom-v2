@@ -195,6 +195,7 @@ pub use taxonomy::scan_evidence::{
     FileKeyFacts, HashSource, InventoryGroup, InventoryMember, MAX_EVIDENCE_BYTES,
     MAX_EVIDENCE_SIDECARS, ScanObservationEvidence, ScanSidecarEvidence,
 };
+pub use taxonomy::scan_patterns::{ScanPatterns, validate_scan_pattern};
 pub use ticket_operation::{
     NormalizedTicketOperation, TicketOperation, WORKFLOW_OPERATION_NAMESPACE,
 };

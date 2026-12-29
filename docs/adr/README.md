@@ -170,3 +170,4 @@ are append-only — supersede an ADR with a new one rather than rewriting histor
 | [0187](0187-inventory-first-scans.md) | Inventory before media verification | Proposed |
 | [0188](0188-inventory-membership.md) | Save membership after a complete inventory | Proposed |
 | [0189](0189-scorers-are-workers.md) | Scorers of picture quality are workers | Accepted |
+| [0190](0190-apply-include-and-exclude-patterns.md) | Scans apply the include and exclude patterns of a root | Accepted |
