@@ -24,7 +24,12 @@ If the primary finishes at lookup, it must be able to arrive after the
 film leaves. For a shared destination try each visit order. Retain the
 last required presence and latest possible arrival for each. For an
 immobile alias at the primary's destination, check whether selecting
-that primary proves its allocation. Reject a rename that cannot wait
+that primary proves its allocation. A lower immobile occupant must
+fit from that writer through its last required presence. Bound higher
+IDs by its earliest feasible writer before summarizing any offers.
+For marks 1, 1, 1, 2, 1 the second writer cannot select primary 3
+if occupant 2 must survive the third start. Preserve a lookup after
+that start. Reject a rename that cannot wait
 for release before an excluding start. Retain an affordable round trip.
 For a film that must leave the root and return after exclusion, keep
 both moves available through its last required visit. Preserve feasible

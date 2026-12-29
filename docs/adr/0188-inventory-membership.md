@@ -123,7 +123,8 @@ proves lower IDs were allocated. Check when those occupants release
 before relying on the primary's own arrival. #1437 handles pinned
 waiting addresses and the order of the moves between sites.
 
-- **Use only start marks to infer allocation.** verified: [#1435 review 1](https://github.com/randomparity/voom-v2/issues/1435#issuecomment-8202771894)
+- **Use only start marks to infer allocation.** verified: the
+  [allocation test](https://github.com/randomparity/voom-v2/blob/8e638beed746afcf30f7b1bd3eb9c61a0ba44b09/crates/voom-store/src/repo/scan/sessions_test.rs#L9236-L9286)
   shows primary 3 implies occupant 2 even when the mark is 1.
 
 #1422 combines eligible statements
