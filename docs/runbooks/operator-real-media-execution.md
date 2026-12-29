@@ -1333,8 +1333,9 @@ are used.
 
 `voom quality show "<path>"` shows the newest scores with the times of the weakest scenes.
 `voom quality list` shows the newest scores of every file. If you still have to decide about a file, both
-show the scores that did not pass. When a file was made from one that did not pass, `show` gives the
-scores of the earlier file, and `list` has a line for each while both are known. `--require` keeps only the files that miss a limit, the worst first. This uses the stored scores and is fast:
+show the scores that did not pass. If a file was converted once more, `list` can have a line for each
+version that was scored. A line whose own file is gone names the newest file that was made from it, and
+files that are gone altogether are left out. `--require` keeps only the files that miss a limit, the worst first. This uses the stored scores and is fast:
 
 ```bash
 voom quality list --require "vmaf.worst_scenes >= 88" --require "banding.added <= 2"
