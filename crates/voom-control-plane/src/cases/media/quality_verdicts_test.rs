@@ -583,7 +583,6 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
     assert_eq!(planned.await.unwrap(), []);
 }
 
-/// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
 async fn a_later_version_that_was_only_recorded_is_listed_beside_the_low_one() {
     let library = Library::with_limits("review").await;
@@ -621,6 +620,51 @@ async fn a_later_version_that_was_only_recorded_is_listed_beside_the_low_one() {
     assert_eq!(listed[0].check, low.check);
 }
 
+/// Each file that is there has a line with its path, also when an earlier version is gone.
+#[tokio::test]
+async fn a_retired_low_version_does_not_hide_the_current_file() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    let low = library.scored(9000).await;
+    library.converted_again().await;
+    video(cp, 4, 480, false.into()).await;
+    scoring_worker(cp, 7, &["xpsnr"]).await;
+    run(cp, "UPDATE jobs SET state = 'open' WHERE id = 91").await;
+    let policy = policy_score("record xpsnr");
+    let check = cp.check_for_run(JobId(91), FileVersionId(4), &policy).await;
+    check.unwrap().unwrap();
+    library.score("xpsnr", 4000).await;
+    for sql in [
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at) \
+         VALUES (5, 1, 'blake3:5', 5, 'staged_commit', 4, '2026-01-01T00:00:00Z')",
+        "UPDATE file_locations SET file_version_id = 5, \
+             provider_relative_locator = 'out/Film-3.mkv' WHERE id = 3",
+    ] {
+        run(cp, sql).await;
+    }
+    video(cp, 5, 480, false.into()).await;
+    let check = cp.check_for_run(JobId(91), FileVersionId(5), &policy).await;
+    check.unwrap().unwrap();
+    library.score("xpsnr", 4100).await;
+    for sql in [
+        "UPDATE file_versions SET retired_at = '2026-01-02T00:00:00Z' WHERE id = 2",
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 2",
+    ] {
+        run(cp, sql).await;
+    }
+
+    let listed = cp.list_quality_checks(None, &[], None).await.unwrap();
+
+    let current = listed.iter().find(|check| check.check == low.check);
+    let path = current.and_then(|check| check.path.as_deref()).unwrap();
+    assert!(path.ends_with("out/Film-3.mkv"), "{path}");
+    let mut versions: Vec<_> = listed.iter().map(|check| check.file_version_id).collect();
+    versions.sort_unstable();
+    assert_eq!(versions, [2, 4]);
+}
+
+/// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
 async fn a_policy_does_not_take_the_verdict_of_another_one() {
     let library = Library::with_limits("review").await;

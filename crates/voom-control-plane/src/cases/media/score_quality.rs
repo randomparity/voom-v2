@@ -486,12 +486,14 @@ impl ControlPlane {
         let mut found = Vec::new();
         for record in records {
             let version = record.file_version_id;
+            let path = self.live_path_in_tx(&mut tx, version).await?;
             let better = if verdict.is_some() {
                 None
             } else if limits.is_empty() {
                 let shown = self.shown_check_in_tx(&mut tx, version).await?;
                 shown.filter(|check| {
-                    check.file_version_id == version || listed.insert(check.file_version_id)
+                    check.file_version_id == version
+                        || (path.is_some() && listed.insert(check.file_version_id))
                 })
             } else {
                 let has = |check: &QualityCheckRecord, limit: &QualityLimit| {
@@ -503,7 +505,10 @@ impl ControlPlane {
                 earlier.find(|check| limits.iter().all(|limit| has(check, limit)))
             };
             let record = better.unwrap_or(record);
-            found.push(self.explained_check_in_tx(&mut tx, record).await?);
+            let mut check = self.explained_check_in_tx(&mut tx, record).await?;
+            // The earlier version can be gone; the row then names the file it is shown for.
+            check.path = check.path.or(path.map(|(path, _)| path));
+            found.push(check);
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));
         if !limits.is_empty() {
