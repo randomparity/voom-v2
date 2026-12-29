@@ -7,60 +7,56 @@ IDs, caller transaction ownership, schema, protocol and byte ownership.
 
 ## Decision
 
-The live join needs two different assets at different addresses when
-the full writer protects an omitted film. Extend the private inventory
-completion index of [ADR 0188](../../adr/0188-inventory-membership.md).
-Continue to use #1426’s ordered starts, writer releases and visit windows.
-Pass the lookup entry from History to Primaries. Keep the current paths
-for explicit sidecars and locations above the start mark.
+At each candidate full writer check that the held film can occupy
+the lookup address. Keep the separate distinct-asset test in
+[ADR 0188](../../adr/0188-inventory-membership.md). The split at
+[#1431](https://github.com/randomparity/voom-v2/issues/1431#issuecomment-8194787855)
+assigns the effects of selecting a primary to #1433.
 
-Check the film at that writer. A forced stay by another location blocks
-its address even when a primary is available elsewhere. A film bound to
-its final address cannot return after displacement without enough moves.
-A final visit at another address cannot also explain this lookup.
-An immobile replacement can limit the primary even if the film moved.
-Allow arrivals after the writer where the witnesses permit them.
-Use the latest allocation bound and the next immobile ID to constrain
-an immobile predecessor. A proposed primary also proves allocation of
-lower IDs by this writer.
+Use the ordered starts, writer releases and visit windows from #1426.
+Pass the lookup entry to the private primary index. Retain eligible
+visits for each film independently of which assets the sweep counts.
+A film bound to its final address cannot also visit another lookup.
+Check the actual destination of a last rename even outside inventory.
+A compulsory occupant must release it before the next excluding start.
+Use a tree of minimum start marks to check that interval in logarithmic
+work. Preserve the explicit sidecar and above-mark paths.
 
-A fresh lookup at the final address with fewer than two spare moves
-pins the final stay through its last required witness. Test a missing
-lookup conditionally. A fixed primary at the same address cannot serve.
-A primary able to visit elsewhere still needs room for a compulsory
-return or rename. Check release against its first required arrival,
-retirement and intervening lower starts. Preserve the distinction between
-a start and the writer that follows it.
-
-Replace counts by asset with a tree over writer intervals. In each node
-keep the earliest choice and enough alternatives to exclude one asset
-and one address. If the first fails on asset, the first two different
-addresses among other assets suffice. If it fails on address use the
-symmetric pair. Lower IDs meet the same or weaker allocation limit.
-Keep separate alternatives when the hypothetical lookup pins a stay.
-This bounds each offer and query to logarithmic work in the scan count.
-A scan of aliases per query would multiply visits by writers.
+When later moves exhaust the budget, extend occupancy back to the
+allocation bound. This includes a departure to another root, a final
+rename and a required round trip. An earlier paid arrival ends that
+constraint. Check ordered stays, allocation of immobile successors
+and deadlines for undated retirees. An alias may already have gone.
+Allow it to arrive later when the evidence permits. When a lookup at
+the final address leaves too few moves to yield it and return, the
+film must fit until its last witness. Check this against unconditional
+address evidence only. Index the ranges once and use ordered searches,
+without scanning aliases or history per writer.
 
 ## Success and validation
 
-Use isolated SQLite histories. Cover marks 3,1,2,2 with a forced alias
-still present or gone, delayed arrival, affordable return, lookup pins,
-replacement order and deadlines, distinct alternatives and existing
-primary controls. Compare bounded choices to exhaustive filtering on
-generated inputs and bound tree nodes visited per operation. Preserve alias, exclusion, SQLite and #1409 work bounds.
-Check database errors before count conflicts for both counts and compare
-state after the caller commits.
+Use isolated SQLite histories. Check forced displacement with the
+alias still present and gone, earlier allocation, delayed arrival,
+affordable return, a compulsory rename and its deadline, earlier
+arrival and later round trips. Check both request counts and verify
+database errors before count conflicts and no mutation survives a
+caller commit on rejection. Compare generated interval checks to
+direct scans. Preserve work bounds for aliases, deadlines, exclusions,
+SQLite scaling and #1409. Retain the primary controls from #1426.
 
 ## Failure model
 
 - **Actors and deployments** — Control-plane inventory completion on
   SQLite, including interrupted scans and upgraded catalogs.
-- **Invariants and assets** — A feasible pair at the lookup, preserved
+- **Invariants and assets** — A feasible held film at the lookup, preserved
   eligibility, corruption before count conflicts or mutation.
 - **Accepted failure classes** — Unknown intermediate addresses,
   historical roles and undated retirement times remain possible when
   consistent with the evidence. The database retains no complete trace.
-- **Covered elsewhere** — #1426 checks primary destinations, #1424 root
+- **Covered elsewhere** — #1433 owns simultaneous primary selection,
+  lookup pins affecting that selection, allocation implied only by a
+  proposed primary, both directions of conflict and bounded alternatives.
+  #1426 checks primary destinations, #1424 root
   membership, #1416 omission intervals, #1422 joint assignment, #1423
   conditional origins, #1391 publication and #1330 SMB experiments.
 
