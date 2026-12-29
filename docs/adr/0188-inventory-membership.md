@@ -59,8 +59,22 @@ metadata and the entire sidecar list of the matching observation.
 Batch acceptance keeps its existing checks. Sidecar evidence alone
 does not prove the primary was published.
 
-#1424 checks whether indirect
-protection had a viable primary. #1422 combines eligible statements
+#1424 checks indirect protection at the full walk. A distinct
+primary asset must have been possible on this root. A lower start
+can show a departure. Count enough moves to return, and check each
+attributed retirement against its actual destination root before
+considering a moved candidate. Read the same checked retirement
+totals for primary witnesses and entry history, including walks
+before the first listing. Keep hold assignment within its own interval.
+
+- **Check totals only for entry history.** verified: the early walk
+  in [#1424 review 6](https://github.com/randomparity/voom-v2/issues/1424#issuecomment-8183642367)
+  still witnesses the primary after losing its only retirement link.
+
+- **Treat a bundle as proof.** verified: #1424’s sole film has no distinct primary for the live join in `sessions.rs`. Current roles can change.
+
+#1426 checks simultaneous address occupancy and displacement.
+#1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.
 
