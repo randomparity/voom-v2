@@ -293,9 +293,6 @@ fn validate_evidence_metadata(
 ) -> Result<OffsetDateTime, VoomError> {
     let modified_at = parse_iso8601(&proof.modified_at)?;
     i64_from_u64(proof.size_bytes, "published inventory size")?;
-    for sidecar in &proof.sidecars {
-        i64_from_u64(sidecar.size_bytes, "published sidecar size")?;
-    }
     Ok(modified_at)
 }
 
@@ -835,6 +832,13 @@ impl History {
                         VoomError::database_context("scan_observations.evidence_json", e)
                     })?;
                     validate_evidence_metadata(&evidence)?;
+                    for sidecar in &evidence.sidecars {
+                        ProviderRelativeLocator::parse_database(
+                            "scan_observations.evidence_json sidecar",
+                            &sidecar.provider_relative_locator,
+                        )?;
+                        i64_from_u64(sidecar.size_bytes, "published sidecar size")?;
+                    }
                     let entries: Vec<(InventoryEntryId, String)> =
                         serde_json::from_str(&string_column(row, "entries")?).map_err(|e| {
                             VoomError::database_context("inventory sidecar entries", e)

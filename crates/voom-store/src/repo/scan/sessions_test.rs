@@ -6565,12 +6565,92 @@ mod inventory {
         reject_superseded_sidecar("'$.sidecars[0].size_bytes',json('9223372036854775808')").await;
     }
 
+    #[tokio::test]
+    async fn inventory_hold_path_checks_the_entire_matched_payload() {
+        for change in [
+            "'$.sidecars[1].provider_relative_locator','../other.srt'",
+            "'$.sidecars[1].size_bytes',json('9223372036854775808')",
+            "'$.sidecars[1].blake3_hex','bad'",
+            "'$.file_key.nlink',-1",
+            "'$.hash_source','bad'",
+            "'$.content_hash','bad'",
+            "'$.unexpected',1",
+        ] {
+            reject_superseded_sidecar(change).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_checks_matched_payload_limits() {
+        reject_superseded_payload("json_remove(evidence_json,'$.probe_snapshot')", false).await;
+        reject_superseded_payload(
+            "json_insert(evidence_json,'$.sidecars[#]',json_set(
+                 json_extract(evidence_json,'$.sidecars[1]'),
+                 '$.provider_relative_locator','extra.srt'))",
+            false,
+        )
+        .await;
+        reject_superseded_payload(
+            "json_set(evidence_json,'$.probe_snapshot',
+                 json_extract(evidence_json,'$.probe_snapshot') || 'x')",
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_batch_reuses_only_the_direct_proof() {
+        let mut w = Walks::new().await;
+        w.legacy(with_sidecars("film.mkv", &["other.srt".to_owned()]), true)
+            .await;
+        let before = w.proof().await;
+        assert!(before.0.is_some());
+        // No historical match. Relisting compares only the primary facts.
+        let changed = sqlx::query(
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,
+                '$.sidecars[0].provider_relative_locator','../other.srt',
+                '$.sidecars[0].size_bytes',json('9223372036854775808'))",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let next = w.start(ScanScope::Inventory).await;
+        w.record(next, vec![film(1)], false).await.unwrap();
+        assert_eq!(w.proof().await, before);
+    }
+
     async fn reject_superseded_sidecar(change: &str) {
+        reject_superseded_payload(&format!("json_set(evidence_json,{change})"), false).await;
+    }
+
+    async fn reject_superseded_payload(expression: &str, fill_bytes: bool) {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
         w.legacy(film(1), false).await;
         let walk = w.start(ScanScope::Full).await;
-        let main = with_sidecars("primary.mkv", &["film.mkv".to_owned()]);
+        let mut paths = vec!["film.mkv".to_owned()];
+        paths.extend((1..voom_core::MAX_EVIDENCE_SIDECARS).map(|i| format!("other-{i}.srt")));
+        let mut main = with_sidecars("primary.mkv", &paths);
+        let proof = main.evidence.as_mut().unwrap();
+        proof.sidecars[1].size_bytes = u64::try_from(i64::MAX).unwrap();
+        proof.file_key = Some(voom_core::FileKeyFacts {
+            dev: u64::MAX,
+            ino: 1,
+            nlink: 1,
+        });
+        proof.hash_source = Some(voom_core::HashSource::Reused);
+        proof.probe_snapshot = serde_json::Value::Null;
+        if fill_bytes {
+            proof.probe_snapshot = serde_json::json!("");
+            let used = serde_json::to_vec(&*proof).unwrap().len();
+            proof.probe_snapshot =
+                serde_json::json!("x".repeat(voom_core::MAX_EVIDENCE_BYTES - used));
+            assert_eq!(
+                proof.to_database_json().unwrap().len(),
+                voom_core::MAX_EVIDENCE_BYTES
+            );
+        }
         w.record(walk, vec![main], false).await.unwrap();
         w.finish(walk).await;
         assert_eq!(w.proof().await, (None, Some(w.location)));
@@ -6584,7 +6664,7 @@ mod inventory {
         let id = w.start(ScanScope::Inventory).await;
         w.prepare(id).await;
         let damage = format!(
-            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,{change})
+            "UPDATE scan_observations SET evidence_json={expression}
              WHERE provider_relative_locator='primary.mkv' AND evidence_json IS NOT NULL"
         );
         w.rejects_completion(&pool, id, &damage).await;
