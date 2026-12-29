@@ -54,7 +54,7 @@ fn inventory_hold_path_held_earlier_stays_and_deadlines_bound_departure() {
         index.scans.insert(ScanSessionId(i as u64), i);
     }
     index.index_starts(&vec![Some(film); n]);
-    index.offer(0..n, index.assets[&primary]);
+    index.offer(0..n, primary, Arrival::Fixed, None);
     index.finish();
     let mut occupied = Occupants::new();
     let mut visits = VisitWindows::default();
@@ -93,7 +93,7 @@ fn inventory_hold_path_held_earlier_stays_and_deadlines_bound_departure() {
                 .step_by(4)
                 .any(|i| (by <= i && i <= pos) || (by <= i + 1 && i + 3 <= pos));
             WINDOW_COMPARISONS.set(0);
-            let possible = index.protects(ScanSessionId(pos as u64), entry, film);
+            let possible = index.protects(ScanSessionId(pos as u64), entry, film, None);
             assert_eq!(possible, !blocked, "allocation {by}, lookup {pos}");
             assert!(WINDOW_COMPARISONS.get() <= 6);
         }
@@ -128,13 +128,140 @@ fn inventory_hold_path_held_repeated_trips_preserve_the_initial_arrival_cost() {
                     .enumerate()
                     .map(|(i, m)| (m, i)),
             );
-            let candidate = starts.candidate(film, (2 * trips + extra) as u64, Some(n));
+            let candidate = starts.candidate(film, (2 * trips + extra) as u64, Some(n), None);
             assert!(candidate.affordable);
             assert_eq!(candidate.excluded, 2);
             assert_eq!(candidate.allocated, 0);
             assert_eq!(candidate.delayed.is_some(), extra == 1);
             if extra == 1 {
                 assert!(matches!(candidate.delayed, Some(VisitAddress::Return(_))));
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_path_primary_pair_keeps_bounded_alternatives() {
+    for n in [3_usize, 16, 63, 128] {
+        let mut index = Primaries::default();
+        let film = FileLocationId(0);
+        let entry = InventoryEntryId(1);
+        for at in 0..n {
+            index.scans.insert(ScanSessionId(at as u64), at);
+        }
+        index.index_starts(&vec![Some(film); n]);
+        index.eligible.insert(
+            film,
+            vec![HeldVisit {
+                range: 0..n,
+                address: HeldAddress::Free,
+                initial: None,
+            }],
+        );
+        let mut all = Vec::new();
+        let height = (2 * n - 1).ilog2() as usize + 1;
+        for i in 1..=128 {
+            let id = FileLocationId(i);
+            let asset = FileAssetId(i % 5);
+            let at = InventoryEntryId((i / 5) % 4);
+            let start = usize::try_from((i * 11) % n as u64).unwrap();
+            let len = usize::try_from((i * 7) % (n - start) as u64).unwrap();
+            let range = start..start + len + 1;
+            index.assets.insert(id, asset);
+            index.sites.insert(id, Site::Listed(at));
+            NODES.set(0);
+            index.offer(range.clone(), id, Arrival::Fixed, None);
+            assert!((1..=2 * height).contains(&NODES.get()));
+            all.push((range, id, asset, at));
+        }
+        index.finish();
+        for (&scan, &pos) in &index.scans {
+            let asset = FileAssetId(scan.0 % 5);
+            index.assets.insert(film, asset);
+            let first = all
+                .iter()
+                .find(|(range, _, a, e)| range.contains(&pos) && *a != asset && *e != entry);
+            let bound = first.map_or(129, |(_, id, _, _)| id.0);
+            for limit in [bound, bound + 1] {
+                NODES.set(0);
+                let found = index.protects(scan, entry, film, Some(FileLocationId(limit)));
+                assert_eq!(found, first.is_some() && limit > bound);
+                assert!((1..=height).contains(&NODES.get()));
+            }
+        }
+        assert!(index.nodes.iter().all(|node| node.offers.len() <= 12));
+    }
+}
+
+#[test]
+fn inventory_hold_path_primary_pair_searches_timed_aliases_by_deadline() {
+    let film = FileLocationId(0);
+    let final_site = Site::Unlisted(film);
+    let entry = InventoryEntryId(1);
+    for count in [16_u64, 128, 1024] {
+        let n = 64;
+        let mut index = Primaries::default();
+        for pos in 0..n {
+            index.scans.insert(ScanSessionId(pos as u64), pos);
+        }
+        index.index_starts(&vec![Some(film); n]);
+        index.sites.insert(film, final_site);
+        let mut raw = Vec::new();
+        // Candidates cluster around a competing stay. Only the
+        // last IDs can release early or arrive late enough.
+        for i in 1..=count {
+            let id = FileLocationId(i);
+            let asset = FileAssetId(i % 3);
+            let release = if i == count - 1 {
+                12
+            } else {
+                32 + usize::try_from(i % 12).unwrap()
+            };
+            let by = if i == count - 1 {
+                9
+            } else if i == count {
+                52
+            } else {
+                16 + usize::try_from(i % 12).unwrap()
+            };
+            index.sites.insert(id, final_site);
+            index.assets.insert(id, asset);
+            raw.push((id, asset, release, by));
+            index.offer(
+                0..n,
+                id,
+                Arrival::By(Endpoint(by, Phase::Start)),
+                Some(Endpoint(release.max(by), Phase::Start)),
+            );
+        }
+        index.finish();
+        for (by, end) in [(13, 55), (12, 51), (10, 55), (26, 50)] {
+            index.eligible.insert(
+                film,
+                vec![HeldVisit {
+                    range: 0..n,
+                    address: HeldAddress::Later(Stay {
+                        by: Endpoint(by, Phase::Start),
+                        through: Endpoint(end, Phase::Start),
+                    }),
+                    initial: None,
+                }],
+            );
+            for held_asset in [FileAssetId(0), FileAssetId(1), FileAssetId(2)] {
+                index.assets.insert(film, held_asset);
+                for limit in [count - 1, count, count + 1] {
+                    let expected = raw.iter().any(|&(id, asset, release, arrival)| {
+                        id.0 < limit
+                            && asset != held_asset
+                            && (release.max(arrival) < by || arrival > end)
+                    });
+                    NODES.set(0);
+                    assert_eq!(
+                        index.protects(ScanSessionId(0), entry, film, Some(FileLocationId(limit))),
+                        expected
+                    );
+                    assert!(NODES.get() <= 7 + 2 * (count.ilog2() as usize + 2));
+                }
             }
         }
     }
