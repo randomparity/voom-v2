@@ -1101,6 +1101,7 @@ struct Candidate {
     allocated: usize,
     immobile: bool,
     required: Option<Stay>,
+    window: Option<(Endpoint, usize)>,
     visits: Vec<(std::ops::Range<usize>, VisitAddress)>,
 }
 
@@ -1129,9 +1130,37 @@ struct Stay {
 
 enum VisitAddress {
     Free,
+    Return(Stay),
+    Retire(Endpoint, usize),
     Rename,
     Fixed,
     Final,
+}
+
+impl VisitAddress {
+    fn blocked(
+        &self,
+        id: FileLocationId,
+        occupied: &Occupants,
+        visits: &VisitWindows,
+        n: usize,
+    ) -> bool {
+        match self {
+            // Skip only our own attributed retirement, if present.
+            Self::Return(stay) => {
+                occupied
+                    .range(stay.by..)
+                    .find(|(_, (_, owner))| *owner != id)
+                    .is_some_and(|(_, &(by, _))| by <= stay.through)
+                    || visits.deadline(stay.by, n + 1) <= stay.through.0
+            }
+            Self::Retire(last, after) => occupied
+                .range(Endpoint(*after, Phase::Start)..)
+                .next()
+                .is_some_and(|(_, &(by, _))| by <= *last),
+            _ => false,
+        }
+    }
 }
 
 impl Candidate {
@@ -1140,6 +1169,7 @@ impl Candidate {
             id,
             allocated,
             immobile: moves == 0,
+            window: None,
             required: retirement.map(|at| {
                 let writer = Endpoint(at, Phase::Writer);
                 Stay {
@@ -1148,6 +1178,25 @@ impl Candidate {
                 }
             }),
             visits: Vec::new(),
+        }
+    }
+
+    // A protection visit can require an extra trip. Charge it
+    // before deciding whether the last arrival pins the address.
+    fn offer_trip(
+        &mut self,
+        range: std::ops::Range<usize>,
+        left: u64,
+        returned: Stay,
+        deadline: Option<usize>,
+    ) {
+        if !range.is_empty() {
+            let visit = match (left, deadline) {
+                (0, _) => VisitAddress::Return(returned),
+                (1, Some(after)) => VisitAddress::Retire(returned.through, after),
+                _ => VisitAddress::Free,
+            };
+            self.visits.push((range, visit));
         }
     }
 
@@ -1318,6 +1367,20 @@ impl Starts {
         Ok(())
     }
 
+    fn return_stay(&self, id: FileLocationId, first: usize, last: usize, writer: bool) -> Stay {
+        // An exact mark requires the destination before that walk's
+        // writer. A fresh lookup or a retirement alone does not.
+        let arrival = if first == self.ordered.len() || self.ordered[first] == Some(id) {
+            Phase::Start
+        } else {
+            Phase::Writer
+        };
+        Stay {
+            by: Endpoint(first, arrival),
+            through: Endpoint(last, if writer { Phase::Writer } else { Phase::Start }),
+        }
+    }
+
     // Locations arrive in ID order. A start joins the excluding set
     // only once. A higher mark proves allocation, but only an exact
     // mark witnesses the candidate on this root.
@@ -1392,48 +1455,39 @@ impl Starts {
             return candidate;
         }
         let mut from = before.unwrap_or(0);
-        // A visit before that exclusion needs a round trip instead
-        // of the arrival, and may need its own initial arrival too.
-        if remaining >= 2 {
-            let until = match remaining {
-                2 => from.min(excluded),
-                3 => from.min(departed),
-                _ => from,
-            };
-            candidate.offer(0..until, 2);
-        }
-        let extra_trip = remaining >= arrival + 2;
-        for (away, back) in trips {
-            // Between two exclusions in the same gap the visit would
-            // require a second round trip. A walk can admit an arrival
-            // after its own start has excluded the location.
-            candidate.offer(from..if extra_trip { back } else { away }, 2);
-            from = back;
-        }
         let last = *witnesses.last().unwrap_or(&first);
         let after = next(last + 1);
         // No further departure is required. If the last arrival used
         // the final move, this whole stay must use the final locator.
         let spare = remaining - arrival;
         let until = through.unwrap_or(after);
-        let phase = if retirement == Some(last) || lookup == Some(last) {
-            Phase::Writer
-        } else {
-            Phase::Start
-        };
-        // An exact mark requires the destination before that walk's
-        // writer. A fresh lookup or a retirement alone does not.
-        let arrival_phase = if stay == n || self.ordered[stay] == Some(id) {
-            Phase::Start
-        } else {
-            Phase::Writer
-        };
-        candidate.final_stay(
-            from..until,
-            Endpoint(stay, arrival_phase),
-            Endpoint(last, phase),
-            spare,
+        let returned = self.return_stay(
+            id,
+            stay,
+            last,
+            retirement == Some(last) || lookup == Some(last),
         );
+        let deadline = through.is_none().then_some(after);
+        // Before the first exclusion, pay for departure and return.
+        // After an exclusion, also pay to reach the early visit.
+        for (start, end, cost) in [(0, excluded, 2), (excluded, departed, 3), (departed, n, 4)] {
+            if let Some(left) = remaining.checked_sub(cost) {
+                candidate.offer_trip(start..from.min(end), left, returned, deadline);
+            }
+        }
+        for (away, back) in trips {
+            candidate.offer_trip(from..away, spare, returned, deadline);
+            if let Some(left) = spare.checked_sub(2) {
+                candidate.offer_trip(away..back, left, returned, deadline);
+            }
+            from = back;
+        }
+        candidate.final_stay(from..until, returned.by, returned.through, spare);
+        if through.is_none() && spare > 0 {
+            // A single rename must precede the first exclusion.
+            // A round trip can reach the address after it.
+            candidate.window = Some((returned.through, if spare == 1 { after } else { n }));
+        }
         // An undated retirement can follow another round trip, but
         // that return may have used up the last rename.
         if through.is_none()
@@ -1688,6 +1742,48 @@ impl Visitors {
     }
 }
 
+// An undated retirement must reach this address sometime after
+// the last witness and before the deadline. Only a stay covering
+// that entire window can rule it out.
+#[derive(Default)]
+struct VisitWindows(Vec<(Endpoint, usize)>);
+
+impl VisitWindows {
+    fn order(&mut self) {
+        self.0
+            .sort_unstable_by_key(|&(last, deadline)| (last, std::cmp::Reverse(deadline)));
+        // Discard containing windows. Any stay covering one also
+        // blocks the narrower window. Both bounds now increase.
+        let mut kept = 0;
+        for i in 0..self.0.len() {
+            while kept > 0 && self.0[kept - 1].1 >= self.0[i].1 {
+                kept -= 1;
+            }
+            self.0[kept] = self.0[i];
+            kept += 1;
+        }
+        self.0.truncate(kept);
+    }
+
+    fn earliest_writer(&self, through: Endpoint) -> usize {
+        let end = self.0.partition_point(|&(_, deadline)| {
+            #[cfg(test)]
+            super::tests::count_window_comparison();
+            deadline <= through.0
+        });
+        self.0[..end].last().map_or(0, |&(last, _)| last.release())
+    }
+
+    fn deadline(&self, by: Endpoint, end: usize) -> usize {
+        let i = self.0.partition_point(|&(last, _)| {
+            #[cfg(test)]
+            super::tests::count_window_comparison();
+            last < by
+        });
+        self.0.get(i).map_or(end, |&(_, at)| end.min(at))
+    }
+}
+
 type Occupants = BTreeMap<Endpoint, (Endpoint, FileLocationId)>;
 type Changes = BTreeMap<usize, Vec<(bool, FileLocationId)>>;
 
@@ -1697,12 +1793,41 @@ struct Address {
 }
 
 impl Address {
+    fn stays_fit(&self, occupied: &Occupants, visits: &VisitWindows, n: usize) -> bool {
+        // An immobile successor must fit by its allocation,
+        // even if the protection writer preceded that deadline.
+        let mut release = 0;
+        for c in self.locations.iter().filter(|c| c.immobile) {
+            if release > c.allocated {
+                return false;
+            }
+            if let Some(stay) = c.required {
+                release = stay.through.0 + 1;
+            }
+        }
+
+        // Check every required arrival before offering any visits.
+        // A stay spanning two retirements can invalidate even the
+        // earlier visitor, whose immediate successor alone would fit.
+        let mut previous = None;
+        for (&through, &(by, _)) in occupied {
+            if previous.is_some_and(|prior| prior >= by) || visits.deadline(by, n + 1) <= through.0
+            {
+                return false;
+            }
+            previous = Some(through);
+        }
+        true
+    }
+
     fn index(&self, index: &mut Primaries, renames: &mut Renames) -> Result<(), VoomError> {
         let n = index.scans.len();
         let mut occupied = Occupants::new();
+        let mut visits = VisitWindows::default();
         let mut fixed = Changes::new();
         let mut moving = Changes::new();
         for c in &self.locations {
+            visits.0.extend(c.window);
             if let Some(stay) = c.required {
                 // SQLite only enforces uniqueness for live locations.
                 if occupied.insert(stay.through, (stay.by, c.id)).is_some() {
@@ -1713,17 +1838,10 @@ impl Address {
             }
         }
 
-        // Check every required arrival before offering any visits.
-        // A stay spanning two retirements can invalidate even the
-        // earlier visitor, whose immediate successor alone would fit.
-        let mut previous = None;
-        for (&through, &(by, _)) in &occupied {
-            if previous.is_some_and(|prior| prior >= by) {
-                return Ok(());
-            }
-            previous = Some(through);
+        visits.order();
+        if !self.stays_fit(&occupied, &visits, n) {
+            return Ok(());
         }
-
         let permanent = occupied.get(&Endpoint(n, Phase::Start));
         let mut immobile = self.locations.iter().filter(|c| c.immobile).peekable();
         let mut earliest = 0;
@@ -1746,15 +1864,19 @@ impl Address {
                 }
                 if let Some(stay) = c.required {
                     earliest = earliest.max(stay.through.release());
-                } else if let Some((_, &(by, _))) =
-                    occupied.range(Endpoint(c.allocated, Phase::Start)..).next()
-                {
-                    end = end.min(by.0);
+                } else {
+                    let by = Endpoint(c.allocated, Phase::Start);
+                    end = visits.deadline(by, end);
+                    if let Some((_, &(next, _))) = occupied.range(by..).next() {
+                        end = end.min(next.0);
+                    }
                 }
             }
 
             if let Some(stay) = c.required {
                 use std::ops::Bound::{Excluded, Unbounded};
+                start = start.max(visits.earliest_writer(stay.through));
+                end = visits.deadline(stay.by, end);
                 if let Some((&prior, _)) = occupied.range(..stay.through).next_back() {
                     start = start.max(prior.release());
                 }
@@ -1767,8 +1889,11 @@ impl Address {
 
             for (visit, kind) in &c.visits {
                 let mut range = visit.start..visit.end.min(end);
+                if kind.blocked(c.id, &occupied, &visits, n) {
+                    continue;
+                }
                 let changes = match kind {
-                    VisitAddress::Free => {
+                    VisitAddress::Return(_) | VisitAddress::Retire(_, _) | VisitAddress::Free => {
                         index.offer(range, index.assets[&c.id]);
                         continue;
                     }
