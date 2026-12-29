@@ -289,7 +289,8 @@ async fn example_is_not_silent_for_longer_than_the_agent_waits() {
 
 #[test]
 fn example_reads_all_lines_of_a_tool_that_has_ended() {
-    let text = "import time, voom_worker as w\nw.OPEN_OUTPUT_SECONDS = 1\nlines = []\n\
+    let text = "import time, voom_worker as w\nw.PROGRESS_SECONDS = 0.2\n\
+         w.OPEN_OUTPUT_SECONDS = 1\nlines = []\n\
          def slow(line):\n    time.sleep(0.01)\n    lines.append(line)\n\
          w.run_tool(['/bin/sh', '-c', 'i=0; while [ $i -lt 300 ]; do echo $i; i=$((i+1)); done'],\
          print, slow, print)\nassert len(lines) == 300, len(lines)\n";
