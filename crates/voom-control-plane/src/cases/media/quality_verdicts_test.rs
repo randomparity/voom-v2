@@ -693,6 +693,37 @@ async fn a_line_of_a_version_that_is_gone_names_the_current_file() {
     assert_eq!(listed_files(cp).await, []);
 }
 
+/// Sound that was extracted from a converted file is not a later version of that file.
+#[tokio::test]
+async fn a_line_does_not_name_the_sound_extracted_from_a_file() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9000).await;
+    library.converted_again().await;
+    for sql in [
+        "INSERT INTO file_assets (id, created_at) VALUES (77, '2026-01-01T00:00:00Z')",
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at) \
+         VALUES (6, 77, 'blake3:6', 6, 'staged_commit', 2, '2026-01-01T00:00:00Z')",
+        "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+             provider_relative_locator, observed_at) \
+         SELECT 6, address_state, storage_root_id, 'out/Film.opus', observed_at \
+         FROM file_locations WHERE file_version_id = 4",
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 2",
+    ] {
+        run(cp, sql).await;
+    }
+    assert_eq!(listed_files(cp).await, [(2, "Film-2.mkv".to_owned())]);
+
+    // Only the sound is left.
+    run(
+        cp,
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 4",
+    )
+    .await;
+    assert_eq!(listed_files(cp).await, []);
+}
+
 /// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
 async fn a_policy_does_not_take_the_verdict_of_another_one() {
