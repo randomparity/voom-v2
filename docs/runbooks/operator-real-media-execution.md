@@ -909,10 +909,16 @@ detected. Neither is an AVI over 1 GiB or a fragmented MP4 cut exactly between t
 **Recordings, discs and old files.** VOOM converts `.ts`, `.m2ts`, `.mpg`, `.mpeg` and `.avi` files
 like the others, with these differences:
 
-- The uncompressed sound of Blu-ray and DVD (`pcm_bluray`, `pcm_dvd`) does not fit into MKV. A step
-  that would copy it writes FLAC, which keeps every sample and the speaker layout.
-- FFmpeg cannot write teletext to MKV, so a video or audio step refuses the file with
+- `transcode audio` and `synthesize audio` refuse these files, because the picture times that they
+  would copy are missing or jump. Put a phase with `container mkv` or `transcode video` first.
+- `container mkv` refuses a `.mpg` or `.mpeg` file with several tracks of one kind: `mkvmerge` lists
+  them in another order than the scan, so it could keep the wrong one. Use `transcode video` first.
+- The uncompressed sound of Blu-ray and DVD (`pcm_bluray`, `pcm_dvd`) does not fit into MKV.
+  `transcode video` writes FLAC, which keeps every sample and the speaker layout.
+- FFmpeg cannot write teletext to MKV, so `transcode video` refuses the file with
   `track s:0 is teletext`. Put a phase with `container mkv` first: `mkvmerge` turns teletext into SRT.
+  VOOM has no way yet for a file whose teletext has several subtitle pages: `mkvmerge` makes a track
+  of each, so `container mkv` refuses it too.
 - `transcode video` refuses a recording with two programs: it needs exactly one video track.
 
 Ordinary `transcode audio to eac3` preserves source channels and metadata. Planning blocks

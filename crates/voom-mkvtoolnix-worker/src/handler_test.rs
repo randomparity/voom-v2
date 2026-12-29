@@ -207,6 +207,25 @@ async fn handler_rejects_a_source_of_which_mkvmerge_lists_other_tracks() {
     }
 }
 
+/// Issue #1413: mkvmerge sorts the tracks of a program stream, so index 1 can be another sound track.
+#[tokio::test]
+async fn handler_rejects_a_program_stream_with_several_tracks_of_one_kind() {
+    use RemuxTrackGroup::{Audio, Video};
+    let track = |id: u8, kind: &str| format!(r#"{{"id":{id},"type":"{kind}"}}"#);
+    let tracks = [track(0, "video"), track(1, "audio"), track(2, "audio")].join(",");
+    let body = fake_mkvmerge_body_from_input_and_output_tracks(&tracks, &tracks, "mkv")
+        .replace(r#""container_type":"MP4""#, r#""container_type":21"#);
+    let fixture = remux_fixture_with_mkvmerge(&body).await;
+    let mut request = fixture.request;
+    request.selection.source_streams = vec![Video, Audio, Audio];
+
+    let error = handle_remux(&request, &fixture.config).await.unwrap_err();
+
+    assert_eq!(error.error_code(), ErrorCode::WorkerConfigInvalid);
+    assert!(error.to_string().contains("another order"), "{error}");
+    assert!(!Path::new(&request.output.path).exists());
+}
+
 #[tokio::test]
 async fn handler_rejects_dropping_source_video_tracks_before_provider_run() {
     let fixture = remux_fixture_with_two_input_videos_and_forbidden_provider_run().await;

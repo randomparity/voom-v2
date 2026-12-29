@@ -23,10 +23,6 @@ use super::restated;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
 
-/// Before the input, whose pictures are copied: AVI states no presentation time for some of them, and
-/// Matroska needs one for each.
-const FILL_TIMES: [&str; 2] = ["-fflags", "+genpts"];
-
 pub async fn run_ffmpeg_transcode_audio(
     config: &FfmpegConfig,
     input: &Path,
@@ -37,6 +33,7 @@ pub async fn run_ffmpeg_transcode_audio(
         return run_ffmpeg_synthesize_audio(config, input, output, request).await;
     }
     let input_probe = probe_json(config, input).await?;
+    refuse_unsteady_times(&input_probe)?;
     let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
@@ -44,7 +41,7 @@ pub async fn run_ffmpeg_transcode_audio(
     validate_eac3_source_facts(request, &selected)?;
     let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
-    command.args(["-copyts"]).args(FILL_TIMES);
+    command.args(["-copyts"]);
     if pcm_precision(&request.audio.target_codec).is_some() {
         // Copied PCM with unknown layout must not acquire a channel-count guess.
         command.args(["-guess_layout_max", "0"]);
@@ -119,6 +116,21 @@ pub async fn run_ffmpeg_transcode_audio(
     Ok(probe)
 }
 
+/// These steps copy the pictures with their times. AVI and MPEG program streams state no time for some
+/// pictures, `FFmpeg` guesses wrong ones, and the times of a joined recording jump. `mkvmerge` and a
+/// new encode of the video handle all of that.
+fn refuse_unsteady_times(probe: &Value) -> Result<(), FfmpegError> {
+    let format = probe["format"]["format_name"].as_str().unwrap_or_default();
+    if matches!(format, "avi" | "mpeg" | "mpegts") {
+        return Err(FfmpegError::UnsupportedInput(format!(
+            "an audio step cannot copy the picture times of a file of the type `{format}`; a \
+             policy phase with `container mkv` or `transcode video` before this one makes an MKV \
+             file, which it can use"
+        )));
+    }
+    Ok(())
+}
+
 /// `synthesize audio` (ADR 0026, #276): copy every source stream and add a downmixed
 /// companion (`-ac <target_channels>`) per selected source, directly after the last
 /// source audio stream. Attachments stay last. Each companion is tagged with the request's (new) snapshot
@@ -138,6 +150,7 @@ async fn run_ffmpeg_synthesize_audio(
         ));
     }
     let input_probe = probe_json(config, input).await?;
+    refuse_unsteady_times(&input_probe)?;
     let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     if request.audio.compatibility.is_some() {
@@ -149,7 +162,7 @@ async fn run_ffmpeg_synthesize_audio(
     validate_ac3_source_facts(request, &selected)?;
     let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
-    command.args(["-copyts"]).args(FILL_TIMES);
+    command.args(["-copyts"]);
     if pcm_precision(&request.audio.target_codec).is_some() {
         // Copied PCM with unknown layout must not acquire a channel-count guess.
         command.args(["-guess_layout_max", "0"]);

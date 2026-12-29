@@ -3837,42 +3837,33 @@ async fn disc_sound_becomes_flac_in_matroska() {
     }
 }
 
-/// Issue #1413: AVI states no presentation time for some pictures, and Matroska needs one for each.
+/// Issue #1413: the copied pictures of these files would get wrong times.
 #[tokio::test]
-async fn avi_video_with_b_frames_is_copied() {
+async fn audio_steps_refuse_files_with_unsteady_times() {
     let preflight = preflight_from_process_env().unwrap();
     let config = ffmpeg_config(&preflight);
     let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("old.avi");
-    flac_command(
-        tokio::process::Command::new(&preflight.ffmpeg_path)
-            .args(["-v", "error", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=128x72:rate=25:duration=2")
-            .args(["-f", "lavfi", "-i", "sine=d=2:r=48000"])
-            .args(["-c:v", "mpeg4", "-bf", "2", "-c:a", "ac3", "-ac", "2"])
-            .arg(&input),
-    )
-    .await;
-    let pictures = decoded(&preflight, &input, "video").await;
-    for synthesis in [None, Some(1)] {
-        let output = dir.path().join(format!("{synthesis:?}.mkv"));
-        let request = lossless_request("opus", &input, &output, synthesis).await;
-        handle_transcode_audio(&request, &config).await.unwrap();
-        assert_eq!(decoded(&preflight, &output, "video").await, pictures);
-        let probe = flac_physical_probe(&preflight.ffprobe_path, &output).await;
-        let mut times: Vec<f64> = probe["packets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|packet| packet["codec_type"] == "video")
-            .map(|packet| packet["pts_time"].as_str().unwrap().parse().unwrap())
-            .collect();
-        times.sort_by(f64::total_cmp);
-        assert_eq!(times.len(), 50);
-        let even = times
-            .windows(2)
-            .all(|pair| (pair[1] - pair[0] - 0.04).abs() < 0.0015);
-        assert!(even, "{times:?}");
+    for file in ["old.avi", "disc.mpg", "recording.ts", "disc.m2ts"] {
+        let input = dir.path().join(file);
+        flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=128x72:rate=25:duration=2")
+                .args(["-f", "lavfi", "-i", "sine=d=2:r=48000"])
+                .args(["-c:v", "mpeg2video", "-c:a", "ac3", "-ac", "2"])
+                .arg(&input),
+        )
+        .await;
+        for synthesis in [None, Some(1)] {
+            let output = dir.path().join(format!("{file}-{synthesis:?}.mkv"));
+            let request = lossless_request("opus", &input, &output, synthesis).await;
+            let refusal = handle_transcode_audio(&request, &config)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refusal.contains("`container mkv`"), "{file}: {refusal}");
+            assert!(!output.exists(), "{file}");
+        }
     }
 }
 
