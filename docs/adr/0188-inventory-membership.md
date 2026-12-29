@@ -116,18 +116,15 @@ address.
   same lookup. The prior asset count in `Primaries::protects` at
   `8b823e87` did not exclude that address.
 
-#1435 requires a possible order for the two moves after protection.
-Check allocation, release and arrival deadlines at both destinations,
-including locators outside inventory. Keep earlier releases by higher
-IDs. A prior lookup can pin the primary to its waiting address with
-only one move left. If each needs the other to move first, require
-a spare move or a different primary. A location that yields its
-waiting address before its last required root visit has spent one
-move. Allow an ordinary arrival before exclusion with one move left.
-A later departure from the root and return costs two more moves.
+#1435 checks allocation, release and arrival deadlines at both
+destinations, including addresses outside inventory. Preserve both
+visit orders and earlier releases by higher IDs. A selected primary
+proves lower IDs were allocated. Check when those occupants release
+before relying on the primary's own arrival. #1437 handles pinned
+waiting addresses and the order of the moves between sites.
 
-- **Check the two renames independently.** verified: [#1433 review 4](https://github.com/randomparity/voom-v2/issues/1433#issuecomment-8199812285)
-  shows two live locations that could only exchange occupied addresses.
+- **Use only start marks to infer allocation.** verified: [#1435 review 1](https://github.com/randomparity/voom-v2/issues/1435#issuecomment-8202771894)
+  shows primary 3 implies occupant 2 even when the mark is 1.
 
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
