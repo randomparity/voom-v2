@@ -1085,7 +1085,7 @@ struct Primaries {
     immobile: BTreeMap<(InventoryEntryId, FileLocationId), usize>,
     eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
     impossible: BTreeSet<InventoryEntryId>,
-    addresses: BTreeMap<InventoryEntryId, (Arc<Occupants>, VisitWindows)>,
+    addresses: BTreeMap<InventoryEntryId, Arc<Occupancy>>,
     lowest: Vec<Option<FileLocationId>>,
 }
 
@@ -1155,7 +1155,7 @@ struct InitialStay {
 enum HeldAddress {
     Free,
     Fixed(Option<InventoryEntryId>, Option<Endpoint>),
-    Rename(Option<InventoryEntryId>, Option<Endpoint>, Arc<Occupants>),
+    Rename(Option<InventoryEntryId>, Option<Endpoint>, Arc<Occupancy>),
 }
 
 enum VisitAddress {
@@ -1789,21 +1789,23 @@ impl Primaries {
         let through = match address {
             HeldAddress::Free => writer,
             HeldAddress::Fixed(at, _) if *at != Some(entry) => return false,
-            HeldAddress::Rename(at, _, occupied) if *at != Some(entry) => {
-                if let Some((&until, _)) = occupant_at(occupied, pos) {
-                    if !self.can_wait(id, pos, until.0) {
-                        return false;
-                    }
-                    until
-                } else {
-                    writer
+            HeldAddress::Rename(at, last, destination) if *at != Some(entry) => {
+                let end = last.unwrap_or(writer).max(writer);
+                let until = destination
+                    .release_before(id, end)
+                    .unwrap_or(writer)
+                    .max(writer);
+                if !self.can_wait(id, pos, until.0) {
+                    return false;
                 }
+                until
             }
             HeldAddress::Fixed(_, last) | HeldAddress::Rename(_, last, _) => {
                 last.unwrap_or(writer).max(writer)
             }
         };
-        if let Some((occupied, visits)) = self.addresses.get(&entry) {
+        if let Some(address) = self.addresses.get(&entry) {
+            let Occupancy { occupied, visits } = address.as_ref();
             let from = allocation.map_or(writer, |at| Endpoint(at, Phase::Start));
             // Only the film's own retirement can be skipped.
             if occupied
@@ -1960,13 +1962,17 @@ impl VisitWindows {
         self.0.truncate(kept);
     }
 
-    fn earliest_writer(&self, through: Endpoint) -> usize {
+    fn latest_visit(&self, through: Endpoint) -> Option<Endpoint> {
         let end = self.0.partition_point(|&(_, deadline)| {
             #[cfg(test)]
             super::tests::count_window_comparison();
             deadline <= through.0
         });
-        self.0[..end].last().map_or(0, |&(last, _)| last.release())
+        self.0[..end].last().map(|&(last, _)| last)
+    }
+
+    fn earliest_writer(&self, through: Endpoint) -> usize {
+        self.latest_visit(through).map_or(0, Endpoint::release)
     }
 
     fn deadline(&self, by: Endpoint, end: usize) -> usize {
@@ -1980,14 +1986,31 @@ impl VisitWindows {
 }
 
 type Occupants = BTreeMap<Endpoint, (Endpoint, FileLocationId)>;
-fn occupant_at(
-    occupied: &Occupants,
-    writer: usize,
-) -> Option<(&Endpoint, &(Endpoint, FileLocationId))> {
-    occupied
-        .range(Endpoint(writer, Phase::Writer)..)
-        .next()
-        .filter(|(_, (by, _))| by.0 <= writer)
+
+struct Occupancy {
+    occupied: Occupants,
+    visits: VisitWindows,
+}
+
+impl Occupancy {
+    // The destination can be vacant at lookup and still be needed
+    // later. A final rename has to follow every compulsory occupant
+    // through the last witness. Skip the film's own dated retirement.
+    fn release_before(&self, id: FileLocationId, through: Endpoint) -> Option<Endpoint> {
+        let stay = self
+            .occupied
+            .range(through..)
+            .next()
+            .filter(|(_, (by, owner))| *by <= through && *owner != id)
+            .or_else(|| {
+                self.occupied
+                    .range(..through)
+                    .rev()
+                    .find(|(_, (_, owner))| *owner != id)
+            });
+        stay.map(|(&until, _)| until)
+            .max(self.visits.latest_visit(through))
+    }
 }
 
 type Changes = BTreeMap<usize, Vec<(bool, FileLocationId)>>;
@@ -2058,12 +2081,12 @@ impl Address {
             index.impossible.extend(self.entry);
             return Ok(());
         }
-        let occupied = Arc::new(occupied);
-        self.index_visits(index, &occupied, &visits, fixed, renames);
+        let address = Arc::new(Occupancy { occupied, visits });
+        self.index_visits(index, &address, fixed, renames);
         if let Some(entry) = self.entry
-            && !(occupied.is_empty() && visits.0.is_empty())
+            && !(address.occupied.is_empty() && address.visits.0.is_empty())
         {
-            index.addresses.insert(entry, (occupied, visits));
+            index.addresses.insert(entry, address);
         }
         Ok(())
     }
@@ -2071,12 +2094,12 @@ impl Address {
     fn index_visits(
         &self,
         index: &mut Primaries,
-        occupied: &Arc<Occupants>,
-        visits: &VisitWindows,
+        address: &Arc<Occupancy>,
         mut fixed: Changes,
         renames: &mut Renames,
     ) {
         let n = index.scans.len();
+        let Occupancy { occupied, visits } = address.as_ref();
         let mut moving = Changes::new();
         let permanent = occupied.get(&Endpoint(n, Phase::Start));
         let mut immobile = self.locations.iter().filter(|c| c.immobile).peekable();
@@ -2140,7 +2163,7 @@ impl Address {
                         HeldAddress::Fixed(self.entry, c.last)
                     }
                     VisitAddress::Rename => {
-                        HeldAddress::Rename(self.entry, c.last, Arc::clone(occupied))
+                        HeldAddress::Rename(self.entry, c.last, Arc::clone(address))
                     }
                     _ => HeldAddress::Free,
                 };
@@ -2187,7 +2210,11 @@ impl Address {
         for (at, updates) in fixed {
             #[cfg(test)]
             super::tests::count_primary_candidate();
-            let occupant = occupant_at(occupied, from);
+            let occupant = occupied
+                .range(Endpoint(from, Phase::Writer)..)
+                .next()
+                .filter(|(_, (by, _))| by.0 <= from);
+
             // Each query excludes just one asset. Two distinct assets
             // suffice, using their lowest IDs for delayed renames.
             for &id in moving_now.lowest.iter().take(2) {

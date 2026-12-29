@@ -64,11 +64,25 @@ fn inventory_hold_path_held_earlier_stays_and_deadlines_bound_departure() {
         visits.0.push((Endpoint(i + 1, Phase::Start), i + 3));
     }
     visits.order();
-    index.addresses.insert(entry, (Arc::new(occupied), visits));
+    index
+        .addresses
+        .insert(entry, Arc::new(Occupancy { occupied, visits }));
 
     // Compare every interval to a direct walk. A visit after
     // start i+1 can wait only until the exclusion at i+3.
     for by in 0..n {
+        let release = (0..n)
+            .step_by(4)
+            .flat_map(|i| [(i, i), (i + 1, i + 3)])
+            .filter(|&(_, deadline)| deadline <= by)
+            .map(|(last, _)| Endpoint(last, Phase::Start))
+            .max();
+        WINDOW_COMPARISONS.set(0);
+        assert!(
+            index.addresses[&entry].release_before(film, Endpoint(by, Phase::Start)) == release
+        );
+        assert!((1..=6).contains(&WINDOW_COMPARISONS.get()));
+
         index.eligible.get_mut(&film).unwrap()[0].initial = Some(InitialStay {
             allocated: by,
             until: n,

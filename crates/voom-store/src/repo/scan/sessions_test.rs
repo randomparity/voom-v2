@@ -8222,6 +8222,58 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_held_last_rename_must_follow_later_occupants() {
+        for (timely, window, moves) in [
+            (false, false, 1),
+            (false, false, 2),
+            (true, false, 1),
+            (false, true, 1),
+            (false, true, 2),
+            (true, true, 1),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(film(1), false).await;
+            w.unread_walk(&["film.mkv", "other.mkv"]).await;
+            w.move_film("away.mkv").await;
+            // Marks 2,2,4,3. Alias 4 must use final by the end,
+            // either at start 4 or afterwards before retirement.
+            // Earlier allocation of 3 forces film to yield its old
+            // address by start 4. Later allocation leaves time to move.
+            if !timely {
+                w.alias("film.mkv").await;
+            }
+            let alias = w.alias("final.mkv").await;
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            w.retire(alias).await;
+            if window {
+                sqlx::query("UPDATE file_locations SET epoch=epoch+1 WHERE id=?")
+                    .bind(alias)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            if timely {
+                w.alias("film.mkv").await;
+            }
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv',epoch=? WHERE id=?")
+                .bind(moves).bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 && !timely {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_held_must_fit_while_waiting_for_a_rename() {
         for moves in [1, 2] {
             let (pool, db) = fresh_pool().await;
