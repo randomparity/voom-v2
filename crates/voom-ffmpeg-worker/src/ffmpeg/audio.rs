@@ -131,13 +131,14 @@ fn refuse_unsteady_times(probe: &Value) -> Result<(), FfmpegError> {
     Ok(())
 }
 
-/// Options of the input that find the times of the pictures. `mkvmerge` keeps MPEG-4 video of an AVI
-/// file without them, and Matroska needs one for each. `FFmpeg` finds the right ones for this codec,
-/// but not for H.264.
+/// Options of the input that find the times of the pictures. `mkvmerge` keeps such video of an AVI
+/// file without them, and Matroska needs one for each. `FFmpeg` finds the right ones for these
+/// codecs, but not for H.264.
 fn fill_times(probe: &Value) -> &'static [&'static str] {
     let videos = probe["streams"].as_array().into_iter().flatten();
     let mut videos = videos.filter(|stream| is_primary_video(stream));
-    if videos.any(|stream| stream["codec_name"] == "mpeg4") {
+    let has_fixed_order = |codec: &str| matches!(codec, "mpeg1video" | "mpeg2video" | "mpeg4");
+    if videos.any(|stream| stream["codec_name"].as_str().is_some_and(has_fixed_order)) {
         &["-fflags", "+genpts"]
     } else {
         &[]

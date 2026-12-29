@@ -915,10 +915,11 @@ like the others, with these differences:
   them in another order than the scan, so it could keep the wrong one. Use `transcode video` first.
 - The uncompressed sound of Blu-ray and DVD (`pcm_bluray`, `pcm_dvd`) does not fit into MKV.
   `transcode video` writes FLAC, which keeps every sample and the speaker layout.
+  `container mkv` keeps the samples as plain PCM, but loses which speaker each channel is for.
 - FFmpeg cannot write teletext to MKV, so `transcode video` refuses the file with
   `track s:0 is teletext`. Put a phase with `container mkv` first: `mkvmerge` turns teletext into SRT.
   VOOM has no way yet for a file whose teletext has several subtitle pages: `mkvmerge` makes a track
-  of each, so `container mkv` refuses it too.
+  of each, so `container mkv` refuses it too. The same is true if no page holds subtitles.
 - `transcode video` refuses a recording with two programs: it needs exactly one video track.
 
 Ordinary `transcode audio to eac3` preserves source channels and metadata. Planning blocks
