@@ -31,7 +31,28 @@ it only afterwards. Reject a primary whose compulsory arrival predates
 release even at later queries. Bound earlier and later visits by the
 neighboring stays. Reject a duplicate required endpoint at the same
 address before indexing its visits. Allocation orders only two immobile
-occupants.
+occupants. A compulsory stay through the next immobile allocation
+precludes use of this address even at an earlier writer.
+
+An undated retirement with a spare move and a last local witness
+must reach its address at least once after that witness. One spare
+move requires a visit before the next exclusion. Two spare moves
+permit leaving and returning before the final state. A fixed occupant
+cannot span that whole window. This also limits how far a stay can
+extend earlier or later to cover a protection writer. For an immobile
+occupant with no witness, use its latest possible allocation for the
+later limit. Leave room between a start and its writer.
+
+Sort windows at each address and discard those containing a narrower
+one. Both endpoints now increase, so two binary searches bound each
+stay. A single free interval can fit several successive renames.
+No new query or crossing of aliases with walks is needed.
+
+Charge each proposed visit before checking the final stay. If an early
+visit forces another round trip, check the return with the reduced
+budget. With no move left the final stay must fit. With one left a
+local retirement must still fit before the next exclusion. Keep these
+extra requirements local to the visit that caused them.
 
 One spare move can rename after a competing occupant leaves. A lower
 start in between needs both departure and return. Keep affordable returns
@@ -48,6 +69,10 @@ delayed or paid movements. Check arrival before release with
 4,2,3,3,3,3 and a spare rename. Cover both displacement directions,
 renamed and immobile predecessors, dated retirement, same-walk handoff,
 later successors and bounds across aliases and exclusions. Check
+2,4,3,3 and an earlier extension across a required retirement, each
+with a two-move control. Permit a later rename at one move. Check
+3,3,1,2,4,2 with and without a final rename, immobile allocation
+at 2,2,4,2 and indexed work over nested retirement windows. Check
 database errors before either request count, then commit and compare
 state. Retain SQLite scaling and #1409 work checks.
 
