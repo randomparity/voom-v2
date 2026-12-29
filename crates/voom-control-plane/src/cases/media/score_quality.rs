@@ -464,7 +464,7 @@ impl ControlPlane {
             ),
             None => None,
         };
-        let mut found = Vec::new();
+        let mut records = Vec::new();
         // A newer check without limits says nothing about an earlier verdict.
         let with_limits = verdict.is_some();
         let checks = self.quality_checks();
@@ -479,11 +479,20 @@ impl ControlPlane {
                     continue;
                 }
             }
+            records.push(record);
+        }
+        // The check of an earlier version may be shown for a later one, but each only once.
+        let mut listed: BTreeSet<_> = records.iter().map(|check| check.file_version_id).collect();
+        let mut found = Vec::new();
+        for record in records {
             let version = record.file_version_id;
             let better = if verdict.is_some() {
                 None
             } else if limits.is_empty() {
-                self.shown_check_in_tx(&mut tx, version).await?
+                let shown = self.shown_check_in_tx(&mut tx, version).await?;
+                shown.filter(|check| {
+                    check.file_version_id == version || listed.insert(check.file_version_id)
+                })
             } else {
                 let has = |check: &QualityCheckRecord, limit: &QualityLimit| {
                     let mut scorers = check.scorers.iter();

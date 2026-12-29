@@ -585,6 +585,43 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
 
 /// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
+async fn a_later_version_that_was_only_recorded_is_listed_beside_the_low_one() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    let low = library.scored(9000).await;
+    library.converted_again().await;
+    video(cp, 4, 480, false.into()).await;
+    scoring_worker(cp, 7, &["xpsnr"]).await;
+    run(cp, "UPDATE jobs SET state = 'open' WHERE id = 91").await;
+    let later = FileVersionId(4);
+    let policy = policy_score("record xpsnr");
+    let check = cp.check_for_run(JobId(91), later, &policy).await.unwrap();
+    check.unwrap();
+    library.score("xpsnr", 4000).await;
+
+    for job in [None, Some(JobId(91))] {
+        let listed = cp.list_quality_checks(job, &[], None).await.unwrap();
+        let mut listed: Vec<_> = listed
+            .iter()
+            .map(|check| (check.file_version_id, check.verdict))
+            .collect();
+        listed.sort_by_key(|(version, _)| *version);
+        let low = (low.file_version_id, Some(QualityVerdict::Low));
+        assert_eq!(listed, [low, (later.0, None)], "{job:?}");
+    }
+
+    // Without a line of its own, the low version is listed in the place of the later one.
+    run(
+        cp,
+        "UPDATE file_versions SET retired_at = '2026-01-02T00:00:00Z' WHERE id = 2",
+    )
+    .await;
+    let listed = cp.list_quality_checks(None, &[], None).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].check, low.check);
+}
+
+#[tokio::test]
 async fn a_policy_does_not_take_the_verdict_of_another_one() {
     let library = Library::with_limits("review").await;
     let cp = &library.cp;
