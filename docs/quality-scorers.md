@@ -34,7 +34,8 @@ cargo run -p voom-conformance --bin check-scorer -- \
 This starts the program as the agent does, sends good and bad requests, and prints the scores and the
 result of each check. The exit code is 0 if all checks passed, 2 if one failed, and 1 if the checks
 could not run. Use `--deinterlaced` and `--new-size 1280x720` for a video that was converted that way.
-The checks cannot tell whether a score is right. They fail a program that sends nothing for 30 seconds
+The checks cannot tell whether a score is right. `works_once_for_one_key` sends a second request while the
+first one is worked on, so it proves nothing for a scorer that answers at once. They fail a program that sends nothing for 30 seconds
 while it works. `--longest-silence` changes this limit.
 
 ### Add it to a node agent
@@ -125,8 +126,8 @@ BOUND {"addr":"127.0.0.1:40123","scorers":[…]}
 The line is all that the agent reads from stdout. It then closes its end, so a program that writes more to
 stdout can fail. What the program writes to stderr goes to the log of the agent.
 
-The agent closes stdin when the program has to end. Stop your tools and end within a few seconds. The
-agent then stops the program and its tools if they still run, but it cannot do that if it was killed itself.
+The agent closes stdin when the program has to end. Stop your tools and end within a few seconds. A
+shell script around a tool must start it with `exec`, or only the script is stopped. The agent then stops the program and its tools if they still run, but it cannot do that if it was killed itself.
 
 ## Messages
 

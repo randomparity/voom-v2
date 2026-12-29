@@ -22,6 +22,7 @@ MOST_MESSAGE_BYTES = 64 * 1024
 KEPT_ANSWERS = 100
 PROGRESS_SECONDS = 5
 LONGEST_SILENCE_SECONDS = 600
+OPEN_OUTPUT_SECONDS = 10
 
 
 class Refused(Exception):
@@ -65,6 +66,8 @@ def run(scorers, score):
 
 _tools = set()
 _tools_lock = threading.Lock()
+# Each request is worked on in its own thread.
+_request = threading.local()
 
 
 def run_tool(command, progress, on_output, on_log):
@@ -72,6 +75,7 @@ def run_tool(command, progress, on_output, on_log):
 
     It calls `progress()` every few seconds, also while the tool writes nothing, and ends the tool
     if the agent no longer waits. A tool that writes nothing for a long time hangs and is ended too.
+    Only the tool itself is ended: a script that starts another program must do so with `exec`.
     """
     # The tool does not need to know the secret.
     env = {name: value for name, value in os.environ.items() if name != "VOOM_WORKER_SECRET"}
@@ -82,6 +86,7 @@ def run_tool(command, progress, on_output, on_log):
         )
         _tools.add(tool)
     heard = time.monotonic()
+    is_over = False
     problems = []
     tail = deque(maxlen=20)
 
@@ -90,38 +95,55 @@ def run_tool(command, progress, on_output, on_log):
         try:
             # A longer line comes in parts, so that it does not fill the memory.
             for line in iter(lambda: stream.readline(4096), b""):
+                if is_over:
+                    break
                 heard = time.monotonic()
                 use(line)
         except Exception as error:
             problems.append(error)
             tool.kill()
+        finally:
+            stream.close()
 
     def log(line):
         tail.append(line)
         on_log(line)
 
     readers = [
-        threading.Thread(target=read, args=(tool.stdout, on_output)),
-        threading.Thread(target=read, args=(tool.stderr, log)),
+        threading.Thread(target=read, args=(tool.stdout, on_output), daemon=True),
+        threading.Thread(target=read, args=(tool.stderr, log), daemon=True),
     ]
     for reader in readers:
         reader.start()
+    pause = getattr(_request, "progress_seconds", PROGRESS_SECONDS)
+    told = time.monotonic()
+    ended = None
     try:
         while True:
-            try:
-                tool.wait(PROGRESS_SECONDS)
-                break
-            except subprocess.TimeoutExpired:
+            reading = [reader for reader in readers if reader.is_alive()]
+            if tool.poll() is not None:
+                ended = ended or time.monotonic()
+                # Another program can still have the output open.
+                if not reading or time.monotonic() - ended > OPEN_OUTPUT_SECONDS:
+                    break
+            if reading:
+                reading[0].join(pause)
+            else:
+                try:
+                    tool.wait(pause)
+                except subprocess.TimeoutExpired:
+                    pass
+            if time.monotonic() - told >= pause:
                 progress()
+                told = time.monotonic()
             if time.monotonic() - heard > LONGEST_SILENCE_SECONDS:
                 raise Failed(f"the tool wrote nothing for {LONGEST_SILENCE_SECONDS} seconds")
     finally:
         tool.kill()
         tool.wait()
         for reader in readers:
-            reader.join()
-        tool.stdout.close()
-        tool.stderr.close()
+            reader.join(1)
+        is_over = True
         with _tools_lock:
             _tools.discard(tool)
     if problems:
@@ -129,6 +151,8 @@ def run_tool(command, progress, on_output, on_log):
     if tool.returncode != 0:
         text = b"".join(tail).decode(errors="replace")[-2000:]
         raise Failed(f"the tool ended with {tool.returncode}: {text}")
+    if any(reader.is_alive() for reader in readers):
+        raise Failed("the tool ended, but a program that it started still runs")
 
 
 class _Worker:
@@ -269,6 +293,10 @@ class _Handler(BaseHTTPRequestHandler):
             known = worker.answers.get(key)
             if known is None:
                 worker.answers[key] = (body, None)
+        silence = request.get("progress_idle_deadline_ms")
+        if not isinstance(silence, int) or silence <= 0:
+            silence = 1000 * LONGEST_SILENCE_SECONDS
+        _request.progress_seconds = min(PROGRESS_SECONDS, silence / 3000)
         if known is None:
             self.work(key, body, lease, request.get("payload"))
         elif known[1] is None:
