@@ -56,6 +56,8 @@ pub enum ToolRunPurpose {
     Score,
     /// `FFmpeg` reads a finished file or its original to the end (ADR 0183).
     Check,
+    /// `FFmpeg` takes pictures of a scene for a quality report (ADR 0189).
+    Pictures,
 }
 
 impl ToolRunPurpose {
@@ -75,6 +77,7 @@ impl ToolRunPurpose {
             Self::Sample => "sample",
             Self::Score => "score",
             Self::Check => "check",
+            Self::Pictures => "pictures",
         }
     }
 }

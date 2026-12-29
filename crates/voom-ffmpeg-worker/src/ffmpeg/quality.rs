@@ -1,5 +1,6 @@
 //! Finds the encoder setting for a quality target, encodes with it and checks the result (ADR 0176).
 
+mod pictures;
 mod score;
 mod scorers;
 mod search;
@@ -19,6 +20,7 @@ use super::options;
 use super::probe::other_bytes;
 use super::video::{check_options, codec_args, run_ffmpeg_transcode, sample_command};
 use super::{FfmpegConfig, FfmpegError, InputProbe, OutputProbe, VideoTranscodeInput};
+pub(crate) use pictures::take_pictures;
 use score::Scoring;
 pub(crate) use score::quality_test_graphs;
 pub use scorers::available_scorers;

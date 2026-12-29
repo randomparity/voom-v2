@@ -3314,6 +3314,7 @@ dependencies = [
 name = "voom-ffmpeg-worker"
 version = "0.1.0-dev"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "hex",
  "insta",
@@ -3510,6 +3511,7 @@ name = "voom-worker-protocol"
 version = "0.1.0-dev"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "constant_time_eq",

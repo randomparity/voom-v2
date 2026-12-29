@@ -162,6 +162,28 @@ async fn every_way_to_name_a_file_finds_its_swap_and_its_work() {
 
     let work = repo.work_on_file_in_tx(&mut tx, FileAssetId(1)).await;
     assert_eq!(work.unwrap(), None);
+    // Without a job, as a report and the user ask for them.
+    for (kind, state, expected) in [
+        ("take_pictures", "ready", None),
+        ("take_pictures", "leased", Some("record 5")),
+        ("score_quality", "ready", Some("record 5")),
+        ("score_quality", "succeeded", None),
+    ] {
+        sqlx::query(
+            "INSERT OR REPLACE INTO tickets (id, kind, state, payload, next_eligible_at, \
+             created_at, state_changed_at) \
+             VALUES (5, 'synthetic.workflow.operation.' || ?, ?, \
+             '{\"rendered_payload\":{\"source_file_version_id\":1}}', '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(kind)
+        .bind(state)
+        .execute(tx.raw_conn())
+        .await
+        .unwrap();
+        let work = repo.work_on_file_in_tx(&mut tx, FileAssetId(1)).await;
+        assert_eq!(work.unwrap().as_deref(), expected, "{kind} {state}");
+    }
     sqlx::query(
         "INSERT INTO artifact_commit_intents (id, commit_record_id, artifact_handle_id, \
          source_file_version_id, verification_id, staging_location_id, staging_location_epoch, \

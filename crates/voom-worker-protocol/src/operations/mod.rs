@@ -10,5 +10,6 @@ pub(crate) mod quality_report;
 pub(crate) mod remux;
 pub(crate) mod scan_library;
 pub(crate) mod score_quality;
+pub(crate) mod take_pictures;
 pub(crate) mod transcode_video;
 pub(crate) mod verify_artifact;

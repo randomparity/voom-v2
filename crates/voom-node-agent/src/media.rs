@@ -32,13 +32,13 @@ use voom_worker_protocol::{
     BackUpFileRequest, BackUpFileResult, CheckFinishedFileRequest, CheckFinishedFileResult,
     ClientHandle, ConversionTag, ExpectedFileFacts, ExtractAudioInput, ExtractAudioOutput,
     ExtractAudioOutputDescriptor, ExtractAudioRequest, ExtractAudioResult, MediaDispatch,
-    MediaExtractAudioDispatch, MediaPlannedOutput, MediaSourceRef, MediaTranscodeAudioDispatch,
-    MediaTranscodeVideoDispatch, ObservedFileFacts, OperationRequest, ProbeFileRequest,
-    ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult, ScoreQualityRequest,
-    ScoreQualityResult, TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest,
-    TranscodeAudioResult, TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoRequest,
-    TranscodeVideoResult, VerifyArtifactRequest, VerifyArtifactResult, WorkerCredentials,
-    decode_media_dispatch,
+    MediaExtractAudioDispatch, MediaPlannedOutput, MediaSourceRef, MediaTakePicturesDispatch,
+    MediaTranscodeAudioDispatch, MediaTranscodeVideoDispatch, ObservedFileFacts, OperationRequest,
+    ProbeFileRequest, ProbeFileResult, RemuxInput, RemuxOutput, RemuxRequest, RemuxResult,
+    ScoreQualityRequest, ScoreQualityResult, TakePicturesRequest, TakePicturesResult,
+    TranscodeAudioInput, TranscodeAudioOutput, TranscodeAudioRequest, TranscodeAudioResult,
+    TranscodeVideoInput, TranscodeVideoOutput, TranscodeVideoRequest, TranscodeVideoResult,
+    VerifyArtifactRequest, VerifyArtifactResult, WorkerCredentials, decode_media_dispatch,
 };
 use voom_worker_protocol::{
     OwnerObservedEvidence as AgentObservedEvidence, OwnerObservedOutput as AgentObservedOutput,
@@ -67,6 +67,7 @@ pub(crate) fn is_media_dispatch_operation(operation: &str) -> bool {
                 | OperationKind::VerifyArtifact
                 | OperationKind::CheckFinishedFile
                 | OperationKind::ScoreQuality
+                | OperationKind::TakePictures
         )
     )
 }
@@ -91,7 +92,7 @@ struct ResolvedPlan {
     /// Canonical containment root for `verify_artifact` requests; the worker
     /// rejects any path whose parent escapes it.
     verify_staging_root: Option<String>,
-    /// What `check_finished_file` and `score_quality` compare the source with.
+    /// What `check_finished_file`, `score_quality` and `take_pictures` compare the source with.
     original: Option<PathBuf>,
 }
 
@@ -162,6 +163,17 @@ pub(crate) async fn media_outcome(
         }
     };
 
+    if let MediaDispatch::TakePictures(pictures) = &envelope {
+        if let Err(outcome) = require_sizes(pictures, &plan).await {
+            return outcome;
+        }
+        let taken = run_child(&envelope, &plan, dispatch, child, credentials, context).await;
+        return match taken {
+            Ok(result) => settle_pictures(&envelope, pictures, &plan, result, dispatch).await,
+            Err(outcome) => outcome,
+        };
+    }
+
     // Step 3: pre-dispatch source observation against the pinned facts.
     let input_pre = match observe(&plan.source).await {
         Ok(facts) => facts,
@@ -177,37 +189,10 @@ pub(crate) async fn media_outcome(
     }
 
     // Step 5: dispatch the path-based child request over the lease's stream.
-    let (operation, payload) = match conversion_tag(&dispatch.dispatch_payload)
-        .and_then(|tag| child_request(&envelope, &plan, tag))
-    {
-        Ok(request) => request,
-        Err(error) => {
-            return malformed(
-                format!("media dispatch request build failed: {error}"),
-                json!({}),
-            );
-        }
-    };
-    let request = OperationRequest {
-        operation,
-        lease_id: dispatch.lease_id,
-        payload,
-        heartbeat_deadline_ms: duration_millis_u32(context.lease_ttl),
-        progress_idle_deadline_ms: duration_millis_u32(context.progress_timeout),
-    };
-    let stream =
-        match open_worker_stream(dispatch, child.as_ref(), credentials, context, request).await {
-            Ok(stream) => stream,
-            Err(outcome) => return outcome,
-        };
-    let tool_runs = context
-        .tool_runs
-        .clone()
-        .scope(credentials.worker_id, Some(dispatch.lease_id));
     let result_payload =
-        match consume_progress_stream(stream, context.progress_timeout, &tool_runs).await {
-            LeaseOutcome::Complete(payload) => payload,
-            other => return other,
+        match run_child(&envelope, &plan, dispatch, child, credentials, context).await {
+            Ok(payload) => payload,
+            Err(outcome) => return outcome,
         };
 
     // Step 6: parse, independently observe, verify, and attach evidence.
@@ -221,6 +206,86 @@ pub(crate) async fn media_outcome(
         registry,
     )
     .await
+}
+
+async fn run_child(
+    envelope: &MediaDispatch,
+    plan: &ResolvedPlan,
+    dispatch: &LeaseDispatch,
+    child: Arc<dyn ClientHandle>,
+    credentials: &WorkerCredentials,
+    context: &CoordinatorContext,
+) -> Result<JsonValue, LeaseOutcome> {
+    let (operation, payload) = conversion_tag(&dispatch.dispatch_payload)
+        .and_then(|tag| child_request(envelope, plan, tag))
+        .map_err(|error| {
+            malformed(
+                format!("media dispatch request build failed: {error}"),
+                json!({}),
+            )
+        })?;
+    let request = OperationRequest {
+        operation,
+        lease_id: dispatch.lease_id,
+        payload,
+        heartbeat_deadline_ms: duration_millis_u32(context.lease_ttl),
+        progress_idle_deadline_ms: duration_millis_u32(context.progress_timeout),
+    };
+    let stream =
+        open_worker_stream(dispatch, child.as_ref(), credentials, context, request).await?;
+    let tool_runs = context
+        .tool_runs
+        .clone()
+        .scope(credentials.worker_id, Some(dispatch.lease_id));
+    match consume_progress_stream(stream, context.progress_timeout, &tool_runs).await {
+        LeaseOutcome::Complete(payload) => Ok(payload),
+        other => Err(other),
+    }
+}
+
+/// Compares only the sizes of both files with their records; [`MediaTakePicturesDispatch`] says why.
+async fn require_sizes(
+    pictures: &MediaTakePicturesDispatch,
+    plan: &ResolvedPlan,
+) -> Result<(), LeaseOutcome> {
+    let source = (Some(&plan.source), pictures.source_bytes);
+    let original = (plan.original.as_ref(), pictures.original_bytes);
+    for (path, expected) in [source, original] {
+        let Some(path) = path else { continue };
+        let unavailable = |reason: String| {
+            LeaseOutcome::Failure(FailureClass::ArtifactUnavailable, reason, json!({}))
+        };
+        let file = tokio::fs::metadata(path)
+            .await
+            .map_err(|error| unavailable(format!("cannot read {}: {error}", path.display())))?;
+        if file.len() != expected {
+            return Err(unavailable(format!(
+                "{} has {} bytes, but {expected} were expected",
+                path.display(),
+                file.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn settle_pictures(
+    envelope: &MediaDispatch,
+    pictures: &MediaTakePicturesDispatch,
+    plan: &ResolvedPlan,
+    mut result: JsonValue,
+    dispatch: &LeaseDispatch,
+) -> LeaseOutcome {
+    if let Err(reason) = parse_worker_result(envelope, &result) {
+        return malformed(reason, json!({}));
+    }
+    if let Err(outcome) = require_sizes(pictures, plan).await {
+        return outcome;
+    }
+    match attach_access_echo(&mut result, dispatch) {
+        Ok(()) => LeaseOutcome::Complete(result),
+        Err(outcome) => outcome,
+    }
 }
 
 /// Refuses a file that is not the one the control plane knows.
@@ -306,6 +371,7 @@ pub(crate) async fn remove_worker_outputs(
         | MediaDispatch::VerifyArtifact(_)
         | MediaDispatch::CheckFinishedFile(_)
         | MediaDispatch::ScoreQuality(_)
+        | MediaDispatch::TakePictures(_)
         | MediaDispatch::BackUpFile(_) => return,
     };
     for output in outputs {
@@ -365,6 +431,12 @@ async fn resolve_plan(
             original: Some(resolve_source(storage_roots, &dispatch.original).await?),
         },
         MediaDispatch::ScoreQuality(dispatch) => ResolvedPlan {
+            source: resolve_source(storage_roots, &dispatch.source).await?,
+            outputs: Vec::new(),
+            verify_staging_root: None,
+            original: Some(resolve_source(storage_roots, &dispatch.original).await?),
+        },
+        MediaDispatch::TakePictures(dispatch) => ResolvedPlan {
             source: resolve_source(storage_roots, &dispatch.source).await?,
             outputs: Vec::new(),
             verify_staging_root: None,
@@ -508,7 +580,7 @@ fn expected_source_facts(envelope: &MediaDispatch) -> Option<(u64, &str)> {
             dispatch.expected.size_bytes,
             dispatch.expected.content_hash.as_str(),
         )),
-        MediaDispatch::BackUpFile(_) => None,
+        MediaDispatch::BackUpFile(_) | MediaDispatch::TakePictures(_) => None,
     }
 }
 
@@ -612,6 +684,15 @@ fn child_request(
                 original_expected: dispatch.original_expected.clone(),
                 scorers: dispatch.scorers.clone(),
                 changes: dispatch.changes,
+            }),
+        ),
+        MediaDispatch::TakePictures(dispatch) => (
+            OperationKind::TakePictures,
+            json!(TakePicturesRequest {
+                converted_path: source,
+                original_path: original_text(plan)?,
+                changes: dispatch.changes,
+                at_ms: dispatch.at_ms,
             }),
         ),
     })
@@ -809,32 +890,10 @@ async fn settle_media_result(
     }
 
     let mut result_payload = result_payload;
+    if let Err(outcome) = attach_access_echo(&mut result_payload, dispatch) {
+        return outcome;
+    }
     if let Some(object) = result_payload.as_object_mut() {
-        // The control plane only consumes a lease whose completion echoes the
-        // dispatch plan's owner-local proof (issue #479, ADR 0073). Envelope
-        // workers never see the plan, so the agent — which resolved and
-        // enforced it — attaches the evidence itself, mirroring the worker
-        // echo shape exactly: `validated` always, owner/evidence only when
-        // the ticket declared byte work.
-        let mut echo = serde_json::Map::new();
-        echo.insert("validated".to_owned(), json!(true));
-        if let Some(owner) = dispatch.artifact_access_plan.owner_node_id {
-            echo.insert("owner_node_id".to_owned(), json!(owner));
-        }
-        if let Some(access_evidence) = dispatch.artifact_access_plan.access_evidence.as_ref() {
-            match serde_json::to_value(access_evidence) {
-                Ok(value) => {
-                    echo.insert("access_evidence".to_owned(), value);
-                }
-                Err(error) => {
-                    return malformed(
-                        format!("serialize access_evidence evidence: {error}"),
-                        json!({}),
-                    );
-                }
-            }
-        }
-        object.insert("artifact_access".to_owned(), JsonValue::Object(echo));
         match serde_json::to_value(&evidence) {
             Ok(value) => {
                 object.insert("agent_observed".to_owned(), value);
@@ -850,6 +909,36 @@ async fn settle_media_result(
     LeaseOutcome::Complete(result_payload)
 }
 
+/// The control plane only consumes a lease whose completion echoes the dispatch plan's owner-local
+/// proof (issue #479, ADR 0073). Envelope workers never see the plan, so the agent — which resolved
+/// and enforced it — attaches the evidence itself, mirroring the worker echo shape exactly:
+/// `validated` always, owner/evidence only when the ticket declared byte work.
+fn attach_access_echo(
+    result: &mut JsonValue,
+    dispatch: &LeaseDispatch,
+) -> Result<(), LeaseOutcome> {
+    let Some(object) = result.as_object_mut() else {
+        return Ok(());
+    };
+    let plan = &dispatch.artifact_access_plan;
+    let mut echo = serde_json::Map::new();
+    echo.insert("validated".to_owned(), json!(true));
+    if let Some(owner) = plan.owner_node_id {
+        echo.insert("owner_node_id".to_owned(), json!(owner));
+    }
+    if let Some(access_evidence) = plan.access_evidence.as_ref() {
+        let value = serde_json::to_value(access_evidence).map_err(|error| {
+            malformed(
+                format!("serialize access_evidence evidence: {error}"),
+                json!({}),
+            )
+        })?;
+        echo.insert("access_evidence".to_owned(), value);
+    }
+    object.insert("artifact_access".to_owned(), JsonValue::Object(echo));
+    Ok(())
+}
+
 /// The wire operation an envelope decodes to; exhaustive over the envelope.
 fn envelope_operation(envelope: &MediaDispatch) -> OperationKind {
     match envelope {
@@ -862,6 +951,7 @@ fn envelope_operation(envelope: &MediaDispatch) -> OperationKind {
         MediaDispatch::VerifyArtifact(_) => OperationKind::VerifyArtifact,
         MediaDispatch::CheckFinishedFile(_) => OperationKind::CheckFinishedFile,
         MediaDispatch::ScoreQuality(_) => OperationKind::ScoreQuality,
+        MediaDispatch::TakePictures(_) => OperationKind::TakePictures,
     }
 }
 
@@ -1000,6 +1090,11 @@ fn parse_worker_result(
             // The control plane compares it with what the worker listed.
             serde_json::from_value::<ScoreQualityResult>(payload.clone())
                 .map_err(|error| format!("decode score_quality result: {error}"))?;
+            Ok(ParsedResult::Outputs(Vec::new()))
+        }
+        MediaDispatch::TakePictures(_) => {
+            serde_json::from_value::<TakePicturesResult>(payload.clone())
+                .map_err(|error| format!("decode take_pictures result: {error}"))?;
             Ok(ParsedResult::Outputs(Vec::new()))
         }
         MediaDispatch::Probe(_) => {
