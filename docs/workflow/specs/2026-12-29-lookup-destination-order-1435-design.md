@@ -37,8 +37,10 @@ role, distinguish spending one move to arrive before the next excluding
 start from spending two to leave the root and return after it. An early
 displacement costs another move. With two moves, admit the late option
 only if the location can keep its waiting address through its last
-required root visit. A fresh hold can fix that address for the primary.
-Resolve its deadline before indexing the offer. Keep the early option
+required root visit, including the selected writer. A fresh hold can
+fix that address for the primary. Charge a move to reach it if
+an occupant intervenes between allocation and the fresh hold.
+Split the writer range at displacement before indexing the offer. Keep the early option
 when affordable, even if the waiting address must be vacated. For the
 film, apply the same rule at selection using the chosen lookup and
 allocation. Preserve feasible orders with an undated retirement.
@@ -73,7 +75,8 @@ For starts 2, 2, 3, 2, 1, empty, a successor at the primary's waiting
 site displaces it before its last witness. If film 1 blocks the final
 address until mark 1, primary 2 needs three moves. Accept a third move
 or an alias at another address. Vary the ordinary deadline and the
-displacement in the direct comparisons.
+displacement in the direct comparisons. Include a predecessor at
+the first start and a selected writer after displacement.
 
 ## Failure model
 
