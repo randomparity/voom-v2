@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use time::OffsetDateTime;
 use voom_core::{
     FileAssetId, FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope,
@@ -1085,12 +1085,102 @@ struct Primaries {
 
 #[derive(Default)]
 struct Starts {
+    ordered: Vec<Option<FileLocationId>>,
     high: Vec<Option<FileLocationId>>,
     held: BTreeMap<FileLocationId, usize>,
     lookups: BTreeMap<FileLocationId, Vec<usize>>,
     witnessed: BTreeMap<FileLocationId, Vec<usize>>,
     marks: BTreeSet<(Option<FileLocationId>, usize)>,
     lower: BTreeSet<usize>,
+}
+
+// The last required arrival may use the final move. Root witnesses
+// then bind the location to its destination for that whole stay.
+struct Candidate {
+    id: FileLocationId,
+    allocated: usize,
+    immobile: bool,
+    required: Option<Stay>,
+    visits: Vec<(std::ops::Range<usize>, VisitAddress)>,
+}
+
+// A start can yield its address before the same writer. A retirement
+// or fresh lookup keeps the address through the writer itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Start,
+    Writer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Endpoint(usize, Phase);
+
+impl Endpoint {
+    fn release(self) -> usize {
+        self.0 + usize::from(self.1 == Phase::Writer)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stay {
+    by: Endpoint,
+    through: Endpoint,
+}
+
+enum VisitAddress {
+    Free,
+    Rename,
+    Fixed,
+    Final,
+}
+
+impl Candidate {
+    fn new(id: FileLocationId, allocated: usize, moves: u64, retirement: Option<usize>) -> Self {
+        Self {
+            id,
+            allocated,
+            immobile: moves == 0,
+            required: retirement.map(|at| {
+                let writer = Endpoint(at, Phase::Writer);
+                Stay {
+                    by: writer,
+                    through: writer,
+                }
+            }),
+            visits: Vec::new(),
+        }
+    }
+
+    fn final_stay(
+        &mut self,
+        range: std::ops::Range<usize>,
+        mut by: Endpoint,
+        through: Endpoint,
+        spare: u64,
+    ) {
+        if spare == 0 {
+            if self.immobile {
+                by = by.min(Endpoint(self.allocated, Phase::Start));
+            }
+            self.required = Some(Stay { by, through });
+            self.visits.push((range, VisitAddress::Final));
+        } else {
+            self.offer(range, spare);
+        }
+    }
+
+    fn offer(&mut self, range: std::ops::Range<usize>, spare: u64) {
+        if !range.is_empty() {
+            self.visits.push((
+                range,
+                match spare {
+                    0 => VisitAddress::Fixed,
+                    1 => VisitAddress::Rename,
+                    _ => VisitAddress::Free,
+                },
+            ));
+        }
+    }
 }
 
 impl Starts {
@@ -1136,6 +1226,7 @@ impl Starts {
                 let pos = scans.len();
                 scans.insert(session.id, pos);
                 let mark = session.location_high_watermark_id;
+                starts.ordered.push(mark);
                 starts.high.push(mark);
                 starts.marks.insert((mark, pos));
                 if let Some(id) = mark {
@@ -1230,14 +1321,7 @@ impl Starts {
     // Locations arrive in ID order. A start joins the excluding set
     // only once. A higher mark proves allocation, but only an exact
     // mark witnesses the candidate on this root.
-    fn include(
-        &mut self,
-        index: &mut Primaries,
-        id: FileLocationId,
-        asset: FileAssetId,
-        moves: u64,
-        through: Option<usize>,
-    ) {
+    fn candidate(&mut self, id: FileLocationId, moves: u64, through: Option<usize>) -> Candidate {
         let n = self.high.len();
         while let Some(&(mark, pos)) = self.marks.first()
             && mark < Some(id)
@@ -1250,7 +1334,9 @@ impl Starts {
         let allocated = self.high.partition_point(|&high| high < Some(id));
         let excluded = next(allocated);
         let mut witnesses = self.witnessed.remove(&id).unwrap_or_default();
+        let mut lookup = None;
         if let Some(lookups) = self.lookups.remove(&id) {
+            lookup = lookups.iter().copied().max();
             witnesses.extend(lookups);
             witnesses.sort_unstable();
             witnesses.dedup();
@@ -1259,22 +1345,26 @@ impl Starts {
         // When an active hold predates even the first exact mark,
         // a lower start after the listing proves a departure too.
         let departed = self.held.get(&id).map_or(n, |&at| next(at + 1));
+        let retirement = through.filter(|&at| at < n);
+        let mut candidate = Candidate::new(id, allocated, moves, retirement);
         let Some(&first) = witnesses.first() else {
-            // Undated retirement or departure. After a lower start
-            // excludes an allocated ID, arrival costs a move.
-            let until = match moves {
-                0 => excluded,
-                1 => departed,
-                _ => n,
-            };
-            index.offer(0..until, asset);
-            return;
+            // With no dated endpoint the location can vanish before
+            // an exclusion, or spend a move arriving after it.
+            candidate.offer(0..excluded, moves);
+            if let Some(spare) = moves.checked_sub(1) {
+                candidate.offer(excluded..departed, spare);
+            }
+            if let Some(spare) = moves.checked_sub(2) {
+                candidate.offer(departed..n, spare);
+            }
+            return candidate;
         };
 
         // Each gap between witnesses containing a lower mark needs
         // departure and return. Include marks before the oldest active
         // source, which the ledger reader may never visit.
         let mut remaining = moves;
+        let mut stay = first;
         let mut trips = Vec::new();
         for pair in witnesses.windows(2) {
             // A fresh lookup follows its own start. An excluding
@@ -1285,9 +1375,10 @@ impl Starts {
                 && let Some(back) = prior(pair[1] + 1)
             {
                 let Some(left) = remaining.checked_sub(2) else {
-                    return;
+                    return candidate;
                 };
                 remaining = left;
+                stay = pair[1];
                 trips.push((away, back));
             }
         }
@@ -1298,7 +1389,7 @@ impl Starts {
             u64::from(before.is_some_and(|at| at >= allocated))
         };
         if remaining < arrival {
-            return;
+            return candidate;
         }
         let mut from = before.unwrap_or(0);
         // A visit before that exclusion needs a round trip instead
@@ -1309,23 +1400,48 @@ impl Starts {
                 3 => from.min(departed),
                 _ => from,
             };
-            index.offer(0..until, asset);
+            candidate.offer(0..until, 2);
         }
         let extra_trip = remaining >= arrival + 2;
         for (away, back) in trips {
             // Between two exclusions in the same gap the visit would
             // require a second round trip. A walk can admit an arrival
             // after its own start has excluded the location.
-            index.offer(from..if extra_trip { back } else { away }, asset);
+            candidate.offer(from..if extra_trip { back } else { away }, 2);
             from = back;
         }
-        // An attributed retirement rules out its own writer. With no
-        // date, a later exclusion still demands a return after it.
-        let mut until = through.unwrap_or(n);
-        if !extra_trip && let Some(&last) = witnesses.last() {
-            until = until.min(next(last + 1));
+        let last = *witnesses.last().unwrap_or(&first);
+        let after = next(last + 1);
+        // No further departure is required. If the last arrival used
+        // the final move, this whole stay must use the final locator.
+        let spare = remaining - arrival;
+        let until = through.unwrap_or(after);
+        let phase = if retirement == Some(last) || lookup == Some(last) {
+            Phase::Writer
+        } else {
+            Phase::Start
+        };
+        // An exact mark requires the destination before that walk's
+        // writer. A fresh lookup or a retirement alone does not.
+        let arrival_phase = if stay == n || self.ordered[stay] == Some(id) {
+            Phase::Start
+        } else {
+            Phase::Writer
+        };
+        candidate.final_stay(
+            from..until,
+            Endpoint(stay, arrival_phase),
+            Endpoint(last, phase),
+            spare,
+        );
+        // An undated retirement can follow another round trip, but
+        // that return may have used up the last rename.
+        if through.is_none()
+            && let Some(left) = spare.checked_sub(2)
+        {
+            candidate.offer(after..n, left);
         }
-        index.offer(from..until, asset);
+        candidate
     }
 }
 
@@ -1346,6 +1462,7 @@ impl Primaries {
             return Ok(index);
         }
         let mut starts = Starts::load(tx, current, &mut index.scans, chronology).await?;
+        let mut addresses: HashMap<ProviderRelativeLocator, Address> = HashMap::new();
         let mut first = Some(i64::MIN);
         while let Some(cursor) = first.take() {
             let rows = sqlx::query(
@@ -1372,13 +1489,18 @@ impl Primaries {
             .await
             .map_err(|e| VoomError::database_context("read inventory primary locations", e))?;
             for row in &rows {
-                let id = index.add(row, root, &mut starts, chronology)?;
+                let id = index.add(row, root, &mut starts, chronology, &mut addresses)?;
                 first = i64_from_u64(id.0, "inventory primary cursor")?.checked_add(1);
             }
         }
         if !starts.witnessed.is_empty() {
             return Err(VoomError::database("missing inventory primary watermark"));
         }
+        let mut renames = Renames::default();
+        for address in addresses.into_values() {
+            address.index(&mut index, &mut renames)?;
+        }
+        renames.resolve(&mut index, &starts.ordered);
         index.finish();
         Ok(index)
     }
@@ -1389,13 +1511,14 @@ impl Primaries {
         root: StorageRootId,
         starts: &mut Starts,
         chronology: &mut Watermarks,
+        addresses: &mut HashMap<ProviderRelativeLocator, Address>,
     ) -> Result<FileLocationId, VoomError> {
         if checked_u64(row, "rooted")? != 1 {
             return Err(VoomError::database(
                 "invalid rooted inventory primary address",
             ));
         }
-        ProviderRelativeLocator::parse_database(
+        let path = ProviderRelativeLocator::parse_database(
             "inventory primary",
             &string_column(row, "provider_relative_locator")?,
         )?;
@@ -1447,7 +1570,15 @@ impl Primaries {
         } else {
             (moves, retired.is_none().then_some(self.scans.len()))
         };
-        starts.include(self, id, asset, budget, through);
+        let candidate = starts.candidate(id, budget, through);
+        if destination == root {
+            addresses.entry(path).or_default().locations.push(candidate);
+        } else {
+            // The reserved departure frees the earlier local address.
+            for (range, _) in candidate.visits {
+                self.offer(range, asset);
+            }
+        }
         Ok(id)
     }
 
@@ -1488,6 +1619,234 @@ impl Primaries {
         };
         // Subtract every alias, even one using a different version.
         count(None) > count(Some(asset))
+    }
+}
+
+// One spare move allows a rename before retiring locally, but cannot
+// pay for departure and return. Defer offers at occupied destinations
+// until we can bound all of them in one pass over the starts.
+#[derive(Default)]
+struct Renames {
+    pending: BTreeMap<usize, Vec<PendingRename>>,
+}
+
+type PendingRename = (FileLocationId, std::ops::Range<usize>);
+
+impl Renames {
+    fn resolve(mut self, index: &mut Primaries, starts: &[Option<FileLocationId>]) {
+        if self.pending.is_empty() {
+            return;
+        }
+        // A later lower start supersedes every earlier higher one.
+        let mut lower = Vec::new();
+        for (at, &mark) in starts.iter().enumerate() {
+            #[cfg(test)]
+            super::tests::count_primary_candidate();
+            while lower.last().is_some_and(|&(_, prior)| prior >= mark) {
+                lower.pop();
+            }
+            lower.push((at, mark));
+            if let Some(visits) = self.pending.remove(&at) {
+                for (id, mut range) in visits {
+                    #[cfg(test)]
+                    super::tests::count_primary_candidate();
+                    let end = lower.partition_point(|&(_, high)| high < Some(id));
+                    if let Some(i) = end.checked_sub(1) {
+                        // A visit can start after this exclusion in the
+                        // same walk. An earlier one would require a return.
+                        range.start = range.start.max(lower[i].0);
+                    }
+                    index.offer(range, index.assets[&id]);
+                }
+            }
+        }
+    }
+}
+
+// Keep the lowest ID per active asset. A lower ID can use every
+// slot available to a higher ID at this address and phase.
+#[derive(Default)]
+struct Visitors {
+    lowest: BTreeSet<FileLocationId>,
+    by_asset: HashMap<FileAssetId, BTreeSet<FileLocationId>>,
+}
+
+impl Visitors {
+    fn update(&mut self, add: bool, id: FileLocationId, asset: FileAssetId) {
+        let ids = self.by_asset.entry(asset).or_default();
+        if let Some(first) = ids.first() {
+            self.lowest.remove(first);
+        }
+        if add {
+            ids.insert(id);
+        } else {
+            ids.remove(&id);
+        }
+        if let Some(&first) = ids.first() {
+            self.lowest.insert(first);
+        }
+    }
+}
+
+type Occupants = BTreeMap<Endpoint, (Endpoint, FileLocationId)>;
+type Changes = BTreeMap<usize, Vec<(bool, FileLocationId)>>;
+
+#[derive(Default)]
+struct Address {
+    locations: Vec<Candidate>,
+}
+
+impl Address {
+    fn index(&self, index: &mut Primaries, renames: &mut Renames) -> Result<(), VoomError> {
+        let n = index.scans.len();
+        let mut occupied = Occupants::new();
+        let mut fixed = Changes::new();
+        let mut moving = Changes::new();
+        for c in &self.locations {
+            if let Some(stay) = c.required {
+                // SQLite only enforces uniqueness for live locations.
+                if occupied.insert(stay.through, (stay.by, c.id)).is_some() {
+                    return Err(VoomError::database("duplicate inventory primary occupancy"));
+                }
+                fixed.entry(stay.by.0).or_default();
+                fixed.entry(stay.through.release()).or_default();
+            }
+        }
+
+        // Check every required arrival before offering any visits.
+        // A stay spanning two retirements can invalidate even the
+        // earlier visitor, whose immediate successor alone would fit.
+        let mut previous = None;
+        for (&through, &(by, _)) in &occupied {
+            if previous.is_some_and(|prior| prior >= by) {
+                return Ok(());
+            }
+            previous = Some(through);
+        }
+
+        let permanent = occupied.get(&Endpoint(n, Phase::Start));
+        let mut immobile = self.locations.iter().filter(|c| c.immobile).peekable();
+        let mut earliest = 0;
+        for c in &self.locations {
+            #[cfg(test)]
+            super::tests::count_primary_candidate();
+            let mut end = n;
+            if let Some(&(by, owner)) = permanent
+                && owner != c.id
+            {
+                end = by.0;
+            }
+            let mut start = 0;
+            if c.immobile {
+                // Only immobile pairs occupy the address in ID order.
+                start = earliest;
+                immobile.next();
+                if let Some(next) = immobile.peek() {
+                    end = end.min(next.allocated);
+                }
+                if let Some(stay) = c.required {
+                    earliest = earliest.max(stay.through.release());
+                } else if let Some((_, &(by, _))) =
+                    occupied.range(Endpoint(c.allocated, Phase::Start)..).next()
+                {
+                    end = end.min(by.0);
+                }
+            }
+
+            if let Some(stay) = c.required {
+                use std::ops::Bound::{Excluded, Unbounded};
+                if let Some((&prior, _)) = occupied.range(..stay.through).next_back() {
+                    start = start.max(prior.release());
+                }
+                if let Some((_, &(next, _))) =
+                    occupied.range((Excluded(stay.through), Unbounded)).next()
+                {
+                    end = end.min(next.0);
+                }
+            }
+
+            for (visit, kind) in &c.visits {
+                let mut range = visit.start..visit.end.min(end);
+                let changes = match kind {
+                    VisitAddress::Free => {
+                        index.offer(range, index.assets[&c.id]);
+                        continue;
+                    }
+                    VisitAddress::Rename => &mut moving,
+                    VisitAddress::Fixed | VisitAddress::Final => {
+                        if c.immobile || matches!(kind, VisitAddress::Final) {
+                            range.start = range.start.max(start);
+                        }
+                        &mut fixed
+                    }
+                };
+                if !range.is_empty() {
+                    for (at, add) in [(range.start, true), (range.end, false)] {
+                        changes.entry(at).or_default().push((add, c.id));
+                    }
+                }
+            }
+        }
+        for &at in moving.keys() {
+            fixed.entry(at).or_default();
+        }
+        Self::sweep(index, &occupied, fixed, moving, renames);
+        Ok(())
+    }
+
+    fn sweep(
+        index: &mut Primaries,
+        occupied: &Occupants,
+        fixed: Changes,
+        mut moving: Changes,
+        renames: &mut Renames,
+    ) {
+        let mut active = Visitors::default();
+        let mut moving_now = Visitors::default();
+        let mut from = 0;
+        for (at, updates) in fixed {
+            #[cfg(test)]
+            super::tests::count_primary_candidate();
+            let occupant = occupied
+                .range(Endpoint(from, Phase::Writer)..)
+                .next()
+                .filter(|(_, (by, _))| by.0 <= from);
+
+            // Each query excludes just one asset. Two distinct assets
+            // suffice, using their lowest IDs for delayed renames.
+            for &id in moving_now.lowest.iter().take(2) {
+                if let Some((&until, _)) = occupant {
+                    renames
+                        .pending
+                        .entry(until.0)
+                        .or_default()
+                        .push((id, from..at));
+                } else {
+                    index.offer(from..at, index.assets[&id]);
+                }
+            }
+            if let Some((_, &(_, id))) = occupant {
+                let asset = index.assets[&id];
+                if active
+                    .by_asset
+                    .get(&asset)
+                    .is_some_and(|ids| ids.contains(&id))
+                {
+                    index.offer(from..at, asset);
+                }
+            } else {
+                for &id in active.lowest.iter().take(2) {
+                    index.offer(from..at, index.assets[&id]);
+                }
+            }
+            for (add, id) in moving.remove(&at).unwrap_or_default() {
+                moving_now.update(add, id, index.assets[&id]);
+            }
+            for (add, id) in updates {
+                active.update(add, id, index.assets[&id]);
+            }
+            from = at;
+        }
     }
 }
 
