@@ -58,4 +58,5 @@ fn explicit_rescan_refreshes_legacy_cover_and_remuxes() {
     assert_eq!(evidence["root_and_whole_input_video_count"], 1);
     assert_eq!(evidence["remux_committed"], true);
     assert_eq!(evidence["attachments"], 1);
+    assert_eq!(evidence["excluded_file_is_absent"], true);
 }

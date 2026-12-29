@@ -15,18 +15,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize as _;
 use serde_json::{Value as JsonValue, json};
 use tokio::time::Instant;
 use voom_core::{
     ArtifactAccessDeclaration, ArtifactAccessRight, ArtifactAccessTarget, ErrorCode, FailureClass,
     HashSource, LeaseId, MAX_EVIDENCE_BYTES, MAX_EVIDENCE_SIDECARS, NodeIncarnationId,
-    OperationKind, ScanObservationEvidence, ScanScope, ScanSessionId, ScanSidecarEvidence,
-    StorageRootId,
+    OperationKind, ScanObservationEvidence, ScanPatterns, ScanScope, ScanSessionId,
+    ScanSidecarEvidence, StorageRootId,
 };
 use voom_worker_protocol::{
     ClientHandle, HashFileRequest, HashFileResult, NdjsonOutcome, ObservedFileFacts,
     OperationRequest, ProbeFileRequest, ProbeFileResult, ProbeGuard, ProgressFrame, ScanCandidate,
-    ScanCandidateFile, ScanLibraryResult, WorkerCredentials,
+    ScanCandidateFile, ScanLibraryRequest, ScanLibraryResult, WorkerCredentials,
 };
 
 use crate::client::{ControlPlaneClient, LeaseDispatch, RetryRequest, production_request_budget};
@@ -98,7 +99,7 @@ impl PumpFailure {
 /// Decode the scan-run facts this pump needs from the ticket payload. The
 /// agent deliberately does not depend on the control-plane payload type; the
 /// fields are read strictly so a malformed ticket fails loudly.
-fn parse_scan_ticket(payload: &JsonValue) -> Result<(ScanSessionId, String, Vec<String>), String> {
+fn parse_scan_ticket(payload: &JsonValue) -> Result<(ScanSessionId, ScanLibraryRequest), String> {
     let rendered = payload
         .get("rendered_payload")
         .ok_or("ticket payload has no rendered_payload")?;
@@ -114,7 +115,7 @@ fn parse_scan_ticket(payload: &JsonValue) -> Result<(ScanSessionId, String, Vec<
         .and_then(JsonValue::as_str)
         .ok_or("scan ticket has no provider_locator")?
         .to_owned();
-    let allowlist = rendered
+    let extension_allowlist = rendered
         .get("extension_allowlist")
         .and_then(JsonValue::as_array)
         .map(|entries| {
@@ -130,7 +131,18 @@ fn parse_scan_ticket(payload: &JsonValue) -> Result<(ScanSessionId, String, Vec<
         })
         .transpose()?
         .unwrap_or_default();
-    Ok((ScanSessionId(session), provider_locator, allowlist))
+    let patterns = match rendered.get("patterns") {
+        Some(patterns) => ScanPatterns::deserialize(patterns)
+            .map_err(|error| format!("scan ticket patterns: {error}"))?,
+        None => ScanPatterns::default(),
+    };
+    let request = ScanLibraryRequest {
+        scope: ScanScope::default(),
+        provider_locator,
+        extension_allowlist,
+        patterns,
+    };
+    Ok((ScanSessionId(session), request))
 }
 
 /// Bind the selected read intent to this owner's configured directory before discovery.
@@ -303,15 +315,15 @@ async fn run_pump(
     scan_client: &ControlPlaneClient,
     context: &ScanPumpContext,
 ) -> Result<LeaseOutcome, PumpFailure> {
-    let (session, provider_locator, extension_allowlist) =
-        parse_scan_ticket(&dispatch.dispatch_payload)
-            .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
-    let provider_locator = validate_scan_access(dispatch, context, &provider_locator)
+    let (session, mut request) = parse_scan_ticket(&dispatch.dispatch_payload)
+        .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
+    request.provider_locator = validate_scan_access(dispatch, context, &request.provider_locator)
         .await
         .map_err(|message| PumpFailure::new(FailureClass::MalformedWorkerResult, message))?;
 
-    let scope = scan_scope(dispatch, session)?;
-    let root_before = root_device(&provider_locator).await;
+    request.scope = scan_scope(dispatch, session)?;
+    let provider_locator = &request.provider_locator;
+    let root_before = root_device(provider_locator).await;
     start_scan_run(scan_client, context, session).await?;
     let mut batches = BatchSubmitter::new(scan_client, context, session);
 
@@ -320,9 +332,7 @@ async fn run_pump(
         scan_child.as_ref(),
         scan_credentials,
         context,
-        &provider_locator,
-        &extension_allowlist,
-        &scope,
+        &request,
         &mut batches,
     )
     .await
@@ -352,7 +362,7 @@ async fn run_pump(
             }
             pipelines.spawn(process_candidate(
                 registry.clone(),
-                PathBuf::from(&provider_locator),
+                PathBuf::from(provider_locator),
                 candidate,
                 context.clone(),
             ));
@@ -382,7 +392,7 @@ async fn run_pump(
         );
     }
     // Files on storage that went away look the same as deleted files.
-    let root_after = root_device(&provider_locator).await;
+    let root_after = root_device(provider_locator).await;
     if root_before.as_ref().ok() != root_after.as_ref().ok() || root_after.is_err() {
         return Err(PumpFailure::for_session(
             session,
@@ -583,19 +593,16 @@ async fn dispatch_scan_library(
     scan_child: &dyn ClientHandle,
     credentials: &WorkerCredentials,
     context: &ScanPumpContext,
-    provider_locator: &str,
-    extension_allowlist: &[String],
-    scope: &ScanScope,
+    request: &ScanLibraryRequest,
     batches: &mut BatchSubmitter<'_>,
 ) -> Result<Enumeration, PumpFailure> {
-    let request = OperationRequest {
+    let payload = serde_json::to_value(request).map_err(|error| {
+        PumpFailure::new(FailureClass::MalformedWorkerResult, error.to_string())
+    })?;
+    let operation = OperationRequest {
         operation: OperationKind::ScanLibrary,
         lease_id: context.lease_id,
-        payload: json!({
-            "provider_locator": provider_locator,
-            "extension_allowlist": extension_allowlist,
-            "scope": scope,
-        }),
+        payload,
         heartbeat_deadline_ms: context.lease_ttl_ms,
         progress_idle_deadline_ms: duration_millis_u32(context.progress_timeout),
     };
@@ -607,7 +614,7 @@ async fn dispatch_scan_library(
         scan_child,
         credentials,
         &key,
-        request,
+        operation,
         context.progress_timeout,
     )
     .await?;
@@ -647,7 +654,7 @@ async fn dispatch_scan_library(
                             PumpFailure::new(FailureClass::MalformedWorkerResult, error.to_string())
                         })?;
                 enumeration
-                    .accept_candidates(scope, candidates, batches, &mut flushed)
+                    .accept_candidates(&request.scope, candidates, batches, &mut flushed)
                     .await?;
             }
             Ok(Ok(NdjsonOutcome::Frame(_))) => {
@@ -671,7 +678,7 @@ async fn dispatch_scan_library(
                         format!("decode scan_library result: {error}"),
                     )
                 })?;
-                enumeration.validate_result(scope, batches).await?;
+                enumeration.validate_result(&request.scope, batches).await?;
                 return Ok(enumeration);
             }
             Ok(Ok(NdjsonOutcome::Terminated(ProgressFrame::Error { class, message, .. }))) => {

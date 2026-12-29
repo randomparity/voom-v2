@@ -430,6 +430,7 @@ fn depth_overflow_degrades_to_a_counted_skip() {
     let incomplete = walk_root(
         dir.path(),
         &[],
+        &ScanPatterns::default(),
         &AtomicU64::new(0),
         &voom_core::ScanScope::Inventory,
         Some(sender),
@@ -566,14 +567,20 @@ fn a_file_that_cannot_be_looked_at_is_named() {
 
 fn walker(root: &Path) -> Walker<'_> {
     static PROGRESS: AtomicU64 = AtomicU64::new(0);
+    static NO_PATTERNS: ScanPatterns = ScanPatterns {
+        include: Vec::new(),
+        exclude: Vec::new(),
+    };
     Walker {
         inventory: None,
         coverage_errors: 0,
         canonical_root: root.canonicalize().unwrap(),
         extension_allowlist: &[],
+        patterns: &NO_PATTERNS,
         progress: &PROGRESS,
         outcome: WalkOutcome::default(),
         primary_locators: Vec::new(),
+        left_out_primaries: Vec::new(),
         pending_sidecars: Vec::new(),
     }
 }
@@ -725,4 +732,130 @@ fn a_library_of_sound_files_keeps_ogg_files_as_main_files() {
         let count: usize = found.iter().map(|film| film.sidecars.len()).sum();
         assert_eq!(count, sidecars);
     }
+}
+
+fn scan_with(
+    dir: &Path,
+    include: &[&str],
+    exclude: &[&str],
+    scope: &voom_core::ScanScope,
+) -> Result<WalkOutcome, RootUnavailable> {
+    let owned = |patterns: &[&str]| patterns.iter().map(ToString::to_string).collect();
+    let patterns = ScanPatterns {
+        include: owned(include),
+        exclude: owned(exclude),
+    };
+    walk_root(dir, &[], &patterns, &AtomicU64::new(0), scope, None)
+}
+
+#[test]
+fn an_excluded_folder_is_not_opened() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "a.mkv", b"x");
+    write_file(dir.path(), "@Recently-Snapshot/a.mkv", b"x");
+    let locked = dir.path().join("@Recently-Snapshot");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let exclude = ["@Recently-Snapshot"];
+    let left_out = scan_with(dir.path(), &[], &exclude, &voom_core::ScanScope::Full);
+    let read = scan_with(dir.path(), &[], &[], &voom_core::ScanScope::Full);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let left_out = left_out.unwrap();
+    assert_eq!(primary_locators(&left_out), ["a.mkv"]);
+    assert_eq!(left_out.unread, []);
+    assert_eq!(left_out.skipped_count, 1);
+    // Shows that opening it would have been noticed.
+    if !runs_as_root() {
+        assert_eq!(read.unwrap().unread.len(), 1);
+    }
+}
+
+fn runs_as_root() -> bool {
+    fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
+}
+
+#[test]
+fn an_include_pattern_selects_main_files_with_their_sidecars() {
+    let dir = TempDir::new().unwrap();
+    for file in [
+        "movies/a.mkv",
+        "movies/a.srt",
+        "movies/b.mp4",
+        "movies/b.srt",
+        "other/c.mkv",
+    ] {
+        write_file(dir.path(), file, b"x");
+    }
+
+    let outcome = scan_with(
+        dir.path(),
+        &["movies/*.mkv"],
+        &[],
+        &voom_core::ScanScope::Full,
+    )
+    .unwrap();
+
+    assert_eq!(primary_locators(&outcome), ["movies/a.mkv"]);
+    let sidecars = &outcome.candidates[0].sidecars;
+    assert_eq!(sidecars.len(), 1);
+    assert_eq!(sidecars[0].locator.as_str(), "movies/a.srt");
+}
+
+#[test]
+fn a_sidecar_of_a_file_that_is_left_out_does_not_go_to_another_file() {
+    let dir = TempDir::new().unwrap();
+    for file in ["film.mkv", "film.srt", "film-long.mkv", "film-long.srt"] {
+        write_file(dir.path(), file, b"x");
+    }
+
+    for exclude in ["film-long.mkv", "film-long.*"] {
+        let outcome = scan_with(dir.path(), &[], &[exclude], &voom_core::ScanScope::Full).unwrap();
+        assert_eq!(primary_locators(&outcome), ["film.mkv"], "{exclude}");
+        let sidecars = &outcome.candidates[0].sidecars;
+        assert_eq!(sidecars.len(), 1, "{exclude}");
+        assert_eq!(sidecars[0].locator.as_str(), "film.srt", "{exclude}");
+    }
+}
+
+#[test]
+fn an_inventory_leaves_out_the_same_files() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "a.mkv", b"x");
+    write_file(dir.path(), "trash/b.mkv", b"x");
+    write_file(dir.path(), "c.sample.mkv", b"x");
+    let patterns = ScanPatterns {
+        include: Vec::new(),
+        exclude: vec!["trash".to_owned(), "*.sample.mkv".to_owned()],
+    };
+    let (sender, mut files) = tokio::sync::mpsc::channel(8);
+
+    walk_root(
+        dir.path(),
+        &[],
+        &patterns,
+        &AtomicU64::new(0),
+        &voom_core::ScanScope::Inventory,
+        Some(sender),
+    )
+    .unwrap();
+
+    let mut found = Vec::new();
+    while let Some(file) = files.blocking_recv() {
+        found.push(file.locator.as_str().to_owned());
+    }
+    assert_eq!(found, ["a.mkv"]);
+}
+
+#[test]
+fn a_file_that_is_left_out_cannot_be_verified() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "trash/b.mkv", b"x");
+    let target = ProviderRelativeLocator::new("trash/b.mkv".to_owned()).unwrap();
+    let scope = voom_core::ScanScope::Verify(target);
+
+    let error = scan_with(dir.path(), &[], &["trash"], &scope).unwrap_err();
+
+    assert!(error.message.contains("leave this file out"), "{error}");
+    assert!(scan_with(dir.path(), &[], &["other"], &scope).is_ok());
 }

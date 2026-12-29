@@ -200,9 +200,17 @@ async fn run_scan(
 ) -> Result<WalkOutcome, ScanWorkerError> {
     let root = PathBuf::from(&request.provider_locator);
     let extension_allowlist = request.extension_allowlist.clone();
+    let patterns = request.patterns.clone();
     let scope = request.scope.clone();
     let walked = tokio::task::spawn_blocking(move || {
-        walk_root(&root, &extension_allowlist, &progress, &scope, inventory)
+        walk_root(
+            &root,
+            &extension_allowlist,
+            &patterns,
+            &progress,
+            &scope,
+            inventory,
+        )
     })
     .await
     .map_err(|err| ScanWorkerError::RootUnavailable {

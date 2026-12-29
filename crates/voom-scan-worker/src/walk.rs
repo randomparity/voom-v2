@@ -13,7 +13,7 @@ use std::time::UNIX_EPOCH;
 use std::{fs, io};
 
 use time::OffsetDateTime;
-use voom_core::{ProviderRelativeLocator, format_iso8601};
+use voom_core::{ProviderRelativeLocator, ScanPatterns, format_iso8601};
 use voom_worker_protocol::MAX_PROGRESS_PAYLOAD_BYTES;
 
 use crate::discover::{
@@ -92,6 +92,7 @@ pub fn scan_root(
     walk_root(
         root,
         extension_allowlist,
+        &ScanPatterns::default(),
         progress,
         &voom_core::ScanScope::Full,
         None,
@@ -101,10 +102,18 @@ pub fn scan_root(
 pub(crate) fn walk_root(
     root: &Path,
     extension_allowlist: &[String],
+    patterns: &ScanPatterns,
     progress: &AtomicU64,
     scope: &voom_core::ScanScope,
     inventory: Option<tokio::sync::mpsc::Sender<WalkFile>>,
 ) -> Result<WalkOutcome, RootUnavailable> {
+    if let voom_core::ScanScope::Verify(locator) = scope
+        && !patterns.selects(locator.as_str())
+    {
+        return Err(root_unavailable(
+            "the include and exclude patterns of the root leave this file out".to_owned(),
+        ));
+    }
     // Reject a symlinked root before canonicalization: canonicalize would
     // silently resolve the link and re-point the entire scan.
     let root_metadata = fs::symlink_metadata(root).map_err(|err| {
@@ -133,9 +142,11 @@ pub(crate) fn walk_root(
         coverage_errors: 0,
         canonical_root,
         extension_allowlist,
+        patterns,
         progress,
         outcome: WalkOutcome::default(),
         primary_locators: Vec::new(),
+        left_out_primaries: Vec::new(),
         pending_sidecars: Vec::new(),
     };
     let root_dir = walker.canonical_root.clone();
@@ -186,11 +197,15 @@ struct Walker<'a> {
     coverage_errors: u64,
     canonical_root: PathBuf,
     extension_allowlist: &'a [String],
+    patterns: &'a ScanPatterns,
     progress: &'a AtomicU64,
     outcome: WalkOutcome,
     /// Locator of every accepted primary, parallel to
     /// `outcome.candidates`; drives longest-stem sidecar matching.
     primary_locators: Vec<String>,
+    /// Main files that the patterns leave out. Their sidecars belong to them, and not to the next
+    /// best main file.
+    left_out_primaries: Vec<String>,
     /// Sidecars found before their primary could exist (sorted `read_dir`
     /// order is not stem order); attached in one post-walk pass, mirroring
     /// the control-plane discovery this logic replaces.
@@ -290,11 +305,34 @@ impl Walker<'_> {
             if name.eq_ignore_ascii_case(HOLDING_FOLDER) {
                 return Ok(());
             }
+            if child_relative
+                .to_str()
+                .is_some_and(|path| self.patterns.excludes(path))
+            {
+                self.skip();
+                return Ok(());
+            }
             return self.walk_directory(&entry.path(), &child_relative, depth + 1);
         }
         if !file_type.is_file() {
             // FIFOs, sockets, and devices are not scan candidates.
             self.skip();
+            return Ok(());
+        }
+        let Some(relative) = child_relative.to_str() else {
+            self.incomplete();
+            return Ok(());
+        };
+        let is_media = matches_media_extension(Path::new(relative), self.extension_allowlist);
+        // A library of sound files can allow `ogg` for its main files.
+        let sidecar = classify_sidecar(Path::new(relative))
+            .filter(|kind| *kind != SidecarKind::Audio || !is_media);
+        let is_primary = is_media && sidecar.is_none();
+        if self.patterns.excludes(relative) || (is_primary && !self.patterns.selects(relative)) {
+            self.skip();
+            if is_primary {
+                self.left_out_primaries.push(relative.to_owned());
+            }
             return Ok(());
         }
         // Defense-in-depth: re-resolve the file and require it to still sit
@@ -306,10 +344,6 @@ impl Walker<'_> {
             return Ok(());
         }
         let metadata = entry.metadata()?;
-        let Some(relative) = child_relative.to_str() else {
-            self.incomplete();
-            return Ok(());
-        };
         let Ok(locator) = build_relative_locator(relative) else {
             self.incomplete();
             return Ok(());
@@ -319,10 +353,6 @@ impl Walker<'_> {
         let provider_object_identity = object_identity(&metadata)
             .ok_or_else(|| io::Error::other("the file has no inode number"))?;
         let size_bytes = metadata.len();
-        let is_media = matches_media_extension(Path::new(relative), self.extension_allowlist);
-        // A library of sound files can allow `ogg` for its main files.
-        let sidecar = classify_sidecar(Path::new(relative))
-            .filter(|kind| *kind != SidecarKind::Audio || !is_media);
         if let Some(kind) = sidecar {
             // Associations need the complete primary set. Resolve them during verification.
             if self.inventory.is_some() {
@@ -367,11 +397,15 @@ impl Walker<'_> {
     /// then impose deterministic ordering: candidates and their sidecars are
     /// sorted by locator, as the control-plane discovery sorted them.
     fn finish(&mut self) {
+        let mut primaries = std::mem::take(&mut self.primary_locators);
+        primaries.append(&mut self.left_out_primaries);
         for (relative, sidecar) in std::mem::take(&mut self.pending_sidecars) {
             self.progress.fetch_add(1, Ordering::Relaxed);
-            match best_sidecar_candidate(&self.primary_locators, &relative) {
-                Some(index) => self.outcome.candidates[index].sidecars.push(sidecar),
-                // A sidecar with no primary media to attach to is a leftover.
+            match best_sidecar_candidate(&primaries, &relative)
+                .and_then(|index| self.outcome.candidates.get_mut(index))
+            {
+                Some(candidate) => candidate.sidecars.push(sidecar),
+                // A sidecar with no main file in this scan to attach to is a leftover.
                 None => self.skip(),
             }
         }

@@ -170,8 +170,12 @@ async fn add(cp: &ControlPlane, local: Local, args: LibraryRootAddArgs) -> io::R
 
 async fn update(cp: &ControlPlane, local: Local, args: LibraryRootUpdateArgs) -> io::Result<i32> {
     let update = LibraryRootUpdate {
-        include_globs: args.include_glob,
-        exclude_globs: args.exclude_glob,
+        include_globs: args
+            .include_glob
+            .or(args.clear_include_globs.then(Vec::new)),
+        exclude_globs: args
+            .exclude_glob
+            .or(args.clear_exclude_globs.then(Vec::new)),
         extension_allowlist: args.extension,
         scan_mode: args.scan_mode.map(LibraryScanModeArg::to_store),
         symlink_policy: args.symlink_policy.map(SymlinkPolicyArg::to_store),

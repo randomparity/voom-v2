@@ -132,12 +132,19 @@ def main():
                 (file_version,),
             ).fetchone() == original_version
             assert db.execute("SELECT payload FROM media_snapshots WHERE id = ?", (snapshot_id,)).fetchone()[0] == old_payload
+            # A pattern that leaves the known file out makes the next scan mark it as absent.
+            stack.voom("library", "root", "update", "--root-id", root["root_id"],
+                       "--exclude-glob", "cover.*")
+            excluded = stack.voom("scan", "--root", root["root_id"])["data"]
+            assert excluded["status"] == "succeeded", excluded
+            assert excluded["observation_count"] == 0, excluded
+            assert excluded["retired_location_count"] == 1, excluded
     assert (source.stat().st_size, source.stat().st_mtime_ns,
             hashlib.sha256(source.read_bytes()).hexdigest()) == source_identity, "source media changed"
     print(json.dumps({"rescans": 2, "source_version_preserved": True, "history_preserved": True,
                       "input_pin_preserved": True, "new_plan_uses_refresh": True,
                       "root_and_whole_input_video_count": 1, "remux_committed": True,
-                      "attachments": 1}), flush=True)
+                      "attachments": 1, "excluded_file_is_absent": True}), flush=True)
 
 
 if __name__ == "__main__":

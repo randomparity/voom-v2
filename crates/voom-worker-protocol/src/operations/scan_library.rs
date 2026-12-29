@@ -28,6 +28,9 @@ pub struct ScanLibraryRequest {
     /// Primary-media extension allowlist; empty means the built-in defaults.
     #[serde(default)]
     pub extension_allowlist: Vec<String>,
+    /// Paths below the root that are scanned (ADR 0190).
+    #[serde(default, skip_serializing_if = "voom_core::ScanPatterns::is_empty")]
+    pub patterns: voom_core::ScanPatterns,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
