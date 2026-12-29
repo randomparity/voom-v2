@@ -273,6 +273,67 @@ async fn checks_find_long_silence() {
 }
 
 #[tokio::test]
+async fn example_is_not_silent_for_longer_than_the_agent_waits() {
+    let mut bench = Bench::new();
+    bench.1 = Duration::from_millis(1500);
+    let sleep = tool("sleep");
+    let tool = format!(
+        "voom_worker.run_tool(['{}', '2.5'], lambda: progress('on'), print, print)",
+        sleep.display()
+    );
+
+    let failed = bench.broken(&format!("{tool}; return result(1)")).await;
+
+    assert_eq!(failed, [""; 0]);
+}
+
+#[test]
+fn example_reads_all_lines_of_a_tool_that_has_ended() {
+    let text = "import time, voom_worker as w\nw.PROGRESS_SECONDS = 0.2\n\
+         w.OPEN_OUTPUT_SECONDS = 1\nlines = []\n\
+         def slow(line):\n    time.sleep(0.01)\n    lines.append(line)\n\
+         w.run_tool(['/bin/sh', '-c', 'i=0; while [ $i -lt 300 ]; do echo $i; i=$((i+1)); done'],\
+         print, slow, print)\nassert len(lines) == 300, len(lines)\n";
+    let output = Command::new(tool("python3"))
+        .args(["-B", "-c", text])
+        .env("PYTHONPATH", example_folder())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// A script that starts its tool without `exec` leaves it behind, with the output open.
+#[cfg(unix)]
+#[test]
+fn example_does_not_wait_for_a_program_that_its_tool_left_behind() {
+    let sleep = tool("sleep").display().to_string();
+    for (script, progress, expected) in [
+        (format!("{sleep} 50; true"), "stop", "Stopped"),
+        (
+            format!("{sleep} 50 & exit 0"),
+            "print",
+            "Failed: the tool ended, but",
+        ),
+    ] {
+        let text = format!(
+            "import voom_worker as w\nw.PROGRESS_SECONDS = 0.2\nw.OPEN_OUTPUT_SECONDS = 1\n\
+             def stop():\n    raise w.Stopped\n\
+             w.run_tool(['/bin/sh', '-c', {}], {progress}, print, print)\n",
+            json!(script)
+        );
+        let begin = Instant::now();
+        let output = Command::new(tool("python3"))
+            .args(["-B", "-c", &text])
+            .env("PYTHONPATH", example_folder())
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert!(begin.elapsed() < Duration::from_secs(40), "{script}");
+    }
+}
+
+#[tokio::test]
 async fn checks_find_work_that_is_done_twice() {
     let bench = Bench::new();
     let part = std::fs::read_to_string(example_folder().join("voom_worker.py")).unwrap();

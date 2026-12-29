@@ -89,18 +89,19 @@ fn only_the_wanted_scores_are_read_and_banding_has_a_highest_value() {
     std::fs::write(folder.path().join(LIBVMAF_LOG), log).unwrap();
 
     let both = [BuiltInScorer::Banding, BuiltInScorer::Vmaf].into();
-    let frames = read_logs(folder.path(), &both, 1920).unwrap();
+    let frames = read_logs(folder.path(), &both, (1920, 576)).unwrap();
     assert_eq!(frames.new_banding, [24.0, 1.5]);
     assert_eq!(frames.old_banding, [2.5, 0.5]);
     assert_eq!(frames.vmaf, [91.0, 92.0]);
     assert_eq!(frames.lists().count(), 3);
 
-    let one = read_logs(folder.path(), &[BuiltInScorer::Vmaf].into(), 1920).unwrap();
+    let one = read_logs(folder.path(), &[BuiltInScorer::Vmaf].into(), (1920, 576)).unwrap();
     assert_eq!(one.lists().count(), 1);
-    assert!(read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into(), 1920).is_err());
+    assert!(read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into(), (1920, 1080)).is_err());
     std::fs::write(folder.path().join(XPSNR_LOG), "n: 1 XPSNR y: 40.0 \n").unwrap();
     for (width, expected) in [(1920, 4000), (720, 3965)] {
-        let frames = read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into(), width).unwrap();
+        let frames =
+            read_logs(folder.path(), &[BuiltInScorer::Xpsnr].into(), (width, 576)).unwrap();
         assert_eq!(mean(&frames.xpsnr), Hundredths(expected), "{width}");
     }
 }

@@ -11,6 +11,7 @@ use voom_core::QualityMetric;
 use voom_worker_protocol::{MediaTool, QualityScores, Score, ToolRunPurpose};
 
 use super::super::args::KEEP_FILTERS;
+use super::super::probe::probe_input;
 use super::super::process::{classify_process_failure, recorded_output, run_ffmpeg_command};
 use super::super::{FfmpegConfig, FfmpegError};
 
@@ -19,8 +20,12 @@ const HIGHEST_XPSNR: f64 = 60.0;
 /// With more than 8 bits, the `xpsnr` filter reads wrong pixels when the rows of a picture have
 /// unused bytes at their end, and good videos get about 0. After this they have none: the new
 /// memory of `copy` is needed because `pad` can work in the old one, whose rows a decoder laid out.
-const WHOLE_ROWS: &str = "pad=ceil(iw/64)*64:ih,copy";
+const PADDED_ROWS: &str = "pad=ceil(iw/64)*64:ih,copy";
+const CROPPED_ROWS: &str = "crop=floor(iw/64)*64:ih:0:0,copy";
 const ROW_PIXELS: u32 = 64;
+/// In a picture with more pixels, the `xpsnr` filter measures the detail in another way, which
+/// changes a score by more than 2 dB.
+const MOST_HD_PIXELS: u64 = 2048 * 1152;
 pub(super) const SCENE_MS: u64 = 4000;
 
 /// How the frames of one job are compared.
@@ -30,7 +35,6 @@ pub(super) struct Scoring {
     /// What the job does to the picture before it encodes it.
     pub(super) source_filters: Option<String>,
     pub(super) pixel_format: String,
-    pub(super) width: u32,
     pub(super) threads: usize,
     pub(super) model: &'static str,
 }
@@ -49,21 +53,40 @@ fn has_more_than_8_bits(pixel_format: &str) -> bool {
 }
 
 /// It weighs the errors by its first video, which must be the source.
-pub(super) fn xpsnr_filter(old: &str, new: &str, pixel_format: &str, log_name: &str) -> String {
+pub(super) fn xpsnr_filter(
+    old: &str,
+    new: &str,
+    pixel_format: &str,
+    size: (u32, u32),
+    log_name: &str,
+) -> String {
     if !has_more_than_8_bits(pixel_format) {
         return format!("{old}{new}xpsnr=stats_file={log_name}");
     }
+    let rows = if must_crop(size) {
+        CROPPED_ROWS
+    } else {
+        PADDED_ROWS
+    };
     format!(
-        "{old}{WHOLE_ROWS}[whole_old];{new}{WHOLE_ROWS}[whole_new];\
+        "{old}{rows}[whole_old];{new}{rows}[whole_new];\
          [whole_old][whole_new]xpsnr=stats_file={log_name}"
     )
+}
+
+/// Whether added pixels would make a picture count as a large one. Without its last pixels, fewer
+/// than 64 in each row, it scores within 0.03 of the whole picture.
+fn must_crop((width, height): (u32, u32)) -> bool {
+    let pixels = |width: u32| u64::from(width) * u64::from(height);
+    pixels(width) <= MOST_HD_PIXELS && pixels(width.next_multiple_of(ROW_PIXELS)) > MOST_HD_PIXELS
 }
 
 /// How much the pixels that [`xpsnr_filter`] adds raise a score. They have no errors, and in a
 /// larger picture the filter gives errors less weight. Within 0.05 of what was measured from 350
 /// pixels on.
-pub(super) fn xpsnr_gain(width: u32, pixel_format: &str) -> f64 {
-    if !has_more_than_8_bits(pixel_format) || width == 0 {
+pub(super) fn xpsnr_gain(size: (u32, u32), pixel_format: &str) -> f64 {
+    let width = size.0;
+    if !has_more_than_8_bits(pixel_format) || width == 0 || must_crop(size) {
         return 0.0;
     }
     let whole = f64::from(width.div_ceil(ROW_PIXELS)) * f64::from(ROW_PIXELS);
@@ -85,10 +108,18 @@ impl Scoring {
         let stem = encoded.file_stem().ok_or_else(unusable)?;
         let log_name = format!("{}.scores", stem.to_string_lossy());
         let log = folder.join(&log_name);
-        let graph = self.graph(&log_name);
+        // A rotated source has another width in its file than on the screen, and the encode has the
+        // latter.
+        let size = if self.metric == QualityMetric::Xpsnr {
+            let encode = probe_input(config, encoded).await?;
+            (encode.width, encode.height)
+        } else {
+            (0, 0)
+        };
+        let graph = self.graph(size, &log_name);
         let output = compare(config, folder, (encoded, source), sample, &graph, &[]).await?;
         let metric = self.metric;
-        let gain = xpsnr_gain(self.width, &self.pixel_format);
+        let gain = xpsnr_gain(size, &self.pixel_format);
         let scores = tokio::task::spawn_blocking(move || {
             let scores = read_scores(metric, &log, gain);
             let removed = std::fs::remove_file(&log);
@@ -104,7 +135,7 @@ impl Scoring {
 
     /// Frames are paired by their position: the times of an encode can differ slightly from those
     /// of its source.
-    fn graph(&self, log_name: &str) -> String {
+    fn graph(&self, size: (u32, u32), log_name: &str) -> String {
         let same = format!("settb=1/25,setpts=N,format={}", self.pixel_format);
         let filters = self
             .source_filters
@@ -116,7 +147,9 @@ impl Scoring {
                 "[new][old]libvmaf=log_fmt=csv:log_path={log_name}:model=version={}:n_threads={}",
                 self.model, self.threads
             ),
-            QualityMetric::Xpsnr => xpsnr_filter("[old]", "[new]", &self.pixel_format, log_name),
+            QualityMetric::Xpsnr => {
+                xpsnr_filter("[old]", "[new]", &self.pixel_format, size, log_name)
+            }
         };
         format!("[0:v:0]{same}[new];[1:V:0]{filters}{same}[old];{compare}")
     }
