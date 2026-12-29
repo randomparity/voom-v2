@@ -231,6 +231,14 @@ impl ControlPlane {
         if verdict == QualityVerdict::Passed {
             return Ok(());
         }
+        // A decision about the file, which is that about its newest version, must close the issue.
+        let counts = match self.converted_in_tx(tx, asset).await? {
+            Some((current, _)) => self.check_that_counts_in_tx(tx, current, true).await?,
+            None => None,
+        };
+        if counts.is_none_or(|counts| counts.id != check.check) {
+            return Ok(());
+        }
         self.open_quality_issue_in_tx(tx, &version, &check, &found.text, now)
             .await
     }

@@ -1,6 +1,8 @@
 use time::Duration;
 use voom_core::ErrorCode;
 use voom_core::ids::OriginalSwapId;
+use voom_core::quality_score::QualityLimit;
+use voom_policy::CompiledScoreVideoOperation;
 use voom_store::repo::issues::IssueFilter;
 
 use super::*;
@@ -522,6 +524,11 @@ async fn an_older_check_that_ends_late_leaves_the_issue_alone() {
     assert_eq!(library.open_issues().await, [""; 0]);
 }
 
+fn policy_score(statement: &str) -> CompiledScoreVideoOperation {
+    let policy = voom_policy::compile_policy(&scoring(statement)).unwrap();
+    policy.policy.score_video().unwrap().clone()
+}
+
 #[tokio::test]
 async fn a_policy_without_limits_does_not_hide_a_low_file() {
     let library = Library::with_limits("review").await;
@@ -542,8 +549,6 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         library.score("xpsnr", 4000).await;
-        library.score("vmaf", 9000).await;
-        library.score("banding", 0).await;
     };
 
     let (scored, ()) = tokio::join!(cp.score_in_run(JobId(91), CONVERTED, score), agent);
@@ -553,14 +558,93 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
         .list_quality_checks(None, &[], Some(QualityVerdict::Low))
         .await;
     let low = low.unwrap();
-    assert_eq!((low.len(), low[0].job), (1, Some(91)));
+    assert_eq!(low.len(), 1);
     assert_eq!(cp.low_quality_of_job(JobId(90)).await.unwrap(), low);
+    let path = library.converted().await;
+    let shown = cp.newest_quality_check(&path, None).await.unwrap();
+    assert_eq!(shown, low[0]);
+    let list = async |limits: &[QualityLimit]| {
+        let listed = cp.list_quality_checks(None, limits, None).await;
+        listed.unwrap()
+    };
+    assert_eq!(list(&[]).await, low);
+    let limit = policy_score("require vmaf.average >= 93").require;
+    let missed = list(&limit).await;
+    assert_eq!(missed[0].check, low[0].check);
+
+    // The user has decided, so now the newest scores are shown.
+    cp.accept_quality(&path, None).await.unwrap();
+    let shown = cp.newest_quality_check(&path, None).await.unwrap();
+    assert_eq!((shown.scorers.len(), shown.verdict), (1, None));
+    library.replaceable().await;
+    // The first policy asks for nothing again.
+    let policy = voom_policy::compile_policy(&scoring("require vmaf.average >= 93")).unwrap();
+    let planned = cp.video_scoring_for_planning(&policy.policy, &[CONVERTED]);
+    assert_eq!(planned.await.unwrap(), []);
+}
+
+/// The newest check with limits decides about a file, so the first policy needs its own again.
+#[tokio::test]
+async fn a_later_version_that_was_only_recorded_is_listed_beside_the_low_one() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    let low = library.scored(9000).await;
+    library.converted_again().await;
+    video(cp, 4, 480, false.into()).await;
+    scoring_worker(cp, 7, &["xpsnr"]).await;
+    run(cp, "UPDATE jobs SET state = 'open' WHERE id = 91").await;
+    let later = FileVersionId(4);
+    let policy = policy_score("record xpsnr");
+    let check = cp.check_for_run(JobId(91), later, &policy).await.unwrap();
+    check.unwrap();
+    library.score("xpsnr", 4000).await;
+
+    for job in [None, Some(JobId(91))] {
+        let listed = cp.list_quality_checks(job, &[], None).await.unwrap();
+        let mut listed: Vec<_> = listed
+            .iter()
+            .map(|check| (check.file_version_id, check.verdict))
+            .collect();
+        listed.sort_by_key(|(version, _)| *version);
+        let low = (low.file_version_id, Some(QualityVerdict::Low));
+        assert_eq!(listed, [low, (later.0, None)], "{job:?}");
+    }
+
+    // Without a line of its own, the low version is listed in the place of the later one.
+    run(
+        cp,
+        "UPDATE file_versions SET retired_at = '2026-01-02T00:00:00Z' WHERE id = 2",
+    )
+    .await;
+    let listed = cp.list_quality_checks(None, &[], None).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].check, low.check);
+}
+
+#[tokio::test]
+async fn a_policy_does_not_take_the_verdict_of_another_one() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9000).await;
+    scoring_worker(cp, 7, &["xpsnr"]).await;
+    run(cp, OPEN_JOB_91).await;
+    let second = policy_score("require xpsnr.average >= 30");
+    let check = cp.check_for_run(JobId(91), CONVERTED, &second).await;
+    check.unwrap().unwrap().unwrap();
+    library.score("xpsnr", 4000).await;
+
+    let first = policy_score("require vmaf.average >= 93");
+    let again = cp.check_for_run(JobId(91), CONVERTED, &first).await;
+
+    assert!(again.unwrap().unwrap().is_some());
+    assert_refused(library.request().await, ErrorCode::Conflict, "");
 }
 
 #[tokio::test]
 async fn a_scorer_that_a_policy_does_not_name_changes_no_verdict() {
-    // The scorer of the earlier policy was removed, or is only away.
+    // The scorers of the earlier policy are there, one was removed, or is only away.
     for gone in [
+        "SELECT 1",
         "DELETE FROM worker_capabilities WHERE worker_id = 6",
         "UPDATE workers SET status = 'stale' WHERE id = 6",
     ] {
@@ -580,7 +664,7 @@ async fn a_scorer_that_a_policy_does_not_name_changes_no_verdict() {
             let check = check.unwrap().unwrap().unwrap();
             library.score("xpsnr", 4000).await;
             let check = cp.quality_check(check).await.unwrap();
-            assert_eq!((check.scorers.len(), check.verdict), (1, None));
+            assert_eq!((check.scorers.len(), check.verdict), (1, None), "{gone}");
             let listed = cp.list_quality_checks(None, &[], Some(verdict)).await;
             assert_eq!(listed.unwrap().len(), 1, "{verdict:?}");
             let low = cp.low_quality_of_job(JobId(90)).await.unwrap();
@@ -617,4 +701,44 @@ async fn a_late_check_of_an_earlier_version_leaves_the_issue_alone() {
     cp.settle_quality_check(banding).await;
 
     assert_eq!(library.open_issues().await, issues);
+}
+
+#[tokio::test]
+async fn a_policy_whose_own_scorer_was_removed_changes_no_verdict() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9500).await;
+    run(cp, OPEN_JOB_91).await;
+    let policy = voom_policy::compile_policy(&scoring("record acme.faces")).unwrap();
+    let score = policy.policy.score_video().unwrap();
+
+    let check = cp.check_for_run(JobId(91), CONVERTED, score).await;
+
+    let check = check.unwrap().unwrap().unwrap();
+    let check = cp.quality_check(check).await.unwrap();
+    assert_eq!(check.verdict, None);
+    assert!(library.open_issues().await.is_empty());
+    library.replaceable().await;
+}
+
+#[tokio::test]
+async fn a_late_low_check_of_an_earlier_version_opens_no_issue() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.requested().await;
+    let (vmaf, banding) = (
+        library.ticket("vmaf").await,
+        library.ticket("banding").await,
+    );
+    library.converted_again().await;
+    video(cp, 4, 480, false.into()).await;
+    cp.request_quality_check(FILM, None, &[]).await.unwrap();
+    library.score("vmaf", 9500).await;
+    library.score("banding", 0).await;
+
+    store(cp, vmaf, "vmaf", 9000).await;
+    store(cp, banding, "banding", 0).await;
+    cp.settle_quality_check(banding).await;
+
+    assert!(library.open_issues().await.is_empty());
 }

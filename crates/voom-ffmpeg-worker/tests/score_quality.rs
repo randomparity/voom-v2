@@ -207,6 +207,29 @@ async fn xpsnr_is_right_for_every_width() {
     assert!(least > 3000 && most - least < 200, "{found:?}");
 }
 
+/// The filter measures pictures above 2048x1152 pixels in another way. This one is just below, and
+/// would be above if pixels were added to its rows.
+#[tokio::test]
+async fn xpsnr_does_not_drop_just_below_its_limit_for_large_pictures() {
+    let Some(bench) = bench(&["xpsnr"]) else {
+        return;
+    };
+    let mut found = Vec::new();
+    for width in [1984, 2000] {
+        let source = format!(
+            "testsrc2=size=2000x1160:rate=25:duration=0.4,noise=alls=12:allf=t,\
+             format=yuv420p10le,crop={width}:1160:0:0"
+        );
+        bench.ffmpeg(&["-f", "lavfi", "-i", &source], "old.mkv");
+        let noise = "noise=alls=8:allf=t:all_seed=1";
+        bench.ffmpeg(&["-i", "old.mkv", "-vf", noise], "new.mkv");
+        let scores = bench.score(&["xpsnr"], PLAIN).await.unwrap();
+        found.push(value(&scores, "xpsnr", "average"));
+    }
+    assert!((3000..5900).contains(&found[0]), "{found:?}");
+    assert!((found[0] - found[1]).abs() < 20, "{found:?}");
+}
+
 /// CAMBI refuses pictures as small as this.
 #[tokio::test]
 async fn a_scorer_that_fails_does_not_take_the_others_with_it() {

@@ -42,6 +42,7 @@ enum Scoring {
 /// The scorers that the workers of a node listed when its agent was last ready.
 struct NodeScorers {
     node: NodeId,
+    is_retired: bool,
     has_workers: bool,
     listed: Vec<ScorerDescription>,
     /// A worker that was not ready yet can have more.
@@ -129,8 +130,11 @@ impl ControlPlane {
         let can_have_more = silent
             .iter()
             .any(|silent| workers[&silent.worker_id].status != WorkerStatus::Retired);
+        let mut tx = begin_read_only(&self.pool, "node with scorers").await?;
+        let is_retired = self.nodes().is_retired_in_tx(&mut tx, node).await?;
         Ok(NodeScorers {
             node,
+            is_retired,
             has_workers,
             listed,
             can_have_more,
@@ -146,17 +150,12 @@ impl ControlPlane {
         let Some(files) = self.with_original_in_tx(tx, version).await? else {
             return Ok(Scoring::Nothing);
         };
-        let newest = self
-            .quality_checks()
-            .newest_in_tx(tx, Some(version), false)
-            .await?
-            .pop();
-        let request = Scoring::Request(Box::new(files));
-        let Some(newest) = newest.filter(|check| answers(check, score)) else {
-            return Ok(request);
+        let checks = self.quality_checks().of_version_in_tx(tx, version).await?;
+        let Some(check) = answer(checks, score) else {
+            return Ok(Scoring::Request(Box::new(files)));
         };
-        let id = newest.id;
-        let check = self.explained_check_in_tx(tx, newest).await?;
+        let id = check.id;
+        let check = self.explained_check_in_tx(tx, check).await?;
         let mut states = check.scorers.iter().map(|scorer| &scorer.state);
         Ok(if states.any(|state| *state == ScorerState::Waiting) {
             Scoring::Wait(id)
@@ -300,14 +299,13 @@ impl ControlPlane {
         if let Some(away) = self.away_in_tx(&mut tx, root).await? {
             return Ok(Err(away));
         }
-        let mut request = CheckRequest {
+        let request = CheckRequest {
             original,
             finished,
             wanted: score.scorers(),
             job: Some(job),
             limits: limits(score),
         };
-        self.add_earlier_limits_in_tx(&mut tx, &mut request).await?;
         let reason = match self.request_check_in_tx(&mut tx, &request).await {
             Ok(Ok(check)) => {
                 commit_tx(tx).await?;
@@ -361,54 +359,35 @@ impl ControlPlane {
             _ => None,
         })
     }
-
-    /// Lets a request without limits keep those of an earlier policy, so that the newest check still
-    /// tells whether the file is good enough. The policy does not name the scorers for them, so when
-    /// one is not there now, nothing waits for it: the earlier check keeps its verdict.
-    async fn add_earlier_limits_in_tx(
-        &self,
-        tx: &mut StoreTx<'_>,
-        request: &mut CheckRequest,
-    ) -> Result<(), VoomError> {
-        if request.limits.is_some() {
-            return Ok(());
-        }
-        let version = request.finished.version.id;
-        let Some((_, limits)) = self.limits_of_in_tx(tx, version).await? else {
-            return Ok(());
-        };
-        let node = match self.owner_in_tx(tx, request.finished.root).await {
-            Ok(node) => node,
-            // The request says why.
-            Err(VoomError::Config(_)) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let offers = self.scorers_of_node_in_tx(tx, node).await?;
-        let is_there = |limit: &QualityLimit| {
-            let mut offered = offers.iter().flatten();
-            offered.any(|scorer| scorer.name == limit.scorer)
-        };
-        if limits.require.iter().all(is_there) {
-            let required = limits.require.iter().map(|limit| limit.scorer.clone());
-            request.wanted.extend(required);
-            request.limits = Some(limits);
-        }
-        Ok(())
-    }
 }
 
-/// Whether a check has or will have what the statement asks for. The limits may be others: a changed
-/// limit alone does not score a file again.
-fn answers(check: &QualityCheckRecord, score: &CompiledScoreVideoOperation) -> bool {
-    let has_limits = check.limits.is_some() || score.require.is_empty();
-    let has = |wanted: &String| check.scorers.iter().any(|scorer| scorer.scorer == *wanted);
-    has_limits && (check.failed.is_some() || score.scorers().iter().all(has))
+/// The one of `checks`, the newest first, that has or will have what the statement asks for. The limits
+/// may be others: a changed limit alone does not score a file again.
+fn answer(
+    checks: Vec<QualityCheckRecord>,
+    score: &CompiledScoreVideoOperation,
+) -> Option<QualityCheckRecord> {
+    let newest = checks.first()?.id;
+    let wanted = score.scorers();
+    let answers = |check: &QualityCheckRecord| {
+        let has = |wanted: &String| check.scorers.iter().any(|scorer| scorer.scorer == *wanted);
+        (check.failed.is_some() && check.id == newest) || wanted.iter().all(has)
+    };
+    let mut checks = checks.into_iter();
+    if score.require.is_empty() {
+        return checks.find(answers);
+    }
+    // The newest check with limits decides about the file, so an older one does not count.
+    checks.find(|check| check.limits.is_some()).filter(answers)
 }
 
 impl NodeScorers {
     /// Why no worker of the node can score a file with all these scorers and limits.
     fn missing(&self, wanted: &[String], require: &[QualityLimit]) -> Option<String> {
         let node = self.node;
+        if self.is_retired {
+            return Some(format!("node {node}, which has the files, was retired"));
+        }
         if !self.has_workers {
             return Some(format!(
                 "node {node} has no worker that scores quality, so the video cannot be scored after \

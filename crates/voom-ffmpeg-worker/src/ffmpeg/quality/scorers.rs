@@ -144,7 +144,7 @@ async fn score_together(
         ),
         check_rotation(config, &pair.old_path),
     )?;
-    let frames = read_frames(folder, wanted, pair.size.0).await?;
+    let frames = read_frames(folder, wanted, pair.size).await?;
     check_picture(&output)?;
     let mut total = 0;
     for (scores, every) in frames.lists() {
@@ -214,13 +214,13 @@ pub(super) fn original_filters(
 fn graph(
     wanted: &BTreeSet<BuiltInScorer>,
     original_filters: &str,
-    (width, height): (u32, u32),
+    size: (u32, u32),
     threads: usize,
 ) -> (String, Vec<&'static str>) {
     let same = format!("settb=1/25,setpts=N,format={COMPARED_AS}");
     let mut features = Vec::new();
     if wanted.contains(&BuiltInScorer::Vmaf) {
-        let model = vmaf_model(width, height);
+        let model = vmaf_model(size.0, size.1);
         features.push(format!("model='version={model}'"));
     }
     if wanted.contains(&BuiltInScorer::Banding) {
@@ -241,7 +241,7 @@ fn graph(
     }
     if wanted.contains(&BuiltInScorer::Xpsnr) {
         // This filter also looks at the change from the frame before, so it needs every frame.
-        let filter = xpsnr_filter("[old2]", "[new2]", COMPARED_AS, XPSNR_LOG);
+        let filter = xpsnr_filter("[old2]", "[new2]", COMPARED_AS, size, XPSNR_LOG);
         compared.push(("[new2]", "[old2]", format!("{filter}[out2]"), "[out2]"));
     }
     let count = compared.len();
@@ -268,10 +268,10 @@ struct Frames {
 async fn read_frames(
     folder: tempfile::TempDir,
     wanted: &BTreeSet<BuiltInScorer>,
-    width: u32,
+    size: (u32, u32),
 ) -> Result<Frames, FfmpegError> {
     let wanted = wanted.clone();
-    let read = move || read_logs(folder.path(), &wanted, width);
+    let read = move || read_logs(folder.path(), &wanted, size);
     tokio::task::spawn_blocking(read)
         .await
         .map_err(|error| failed(&error))?
@@ -281,7 +281,7 @@ async fn read_frames(
 fn read_logs(
     folder: &Path,
     wanted: &BTreeSet<BuiltInScorer>,
-    width: u32,
+    size: (u32, u32),
 ) -> Result<Frames, String> {
     let mut frames = Frames::default();
     let mut columns: Vec<(&str, &mut Vec<f64>)> = Vec::new();
@@ -296,7 +296,7 @@ fn read_logs(
         libvmaf_columns(read_log(&folder.join(LIBVMAF_LOG))?, &mut columns)?;
     }
     if wanted.contains(&BuiltInScorer::Xpsnr) {
-        let gain = xpsnr_gain(width, COMPARED_AS);
+        let gain = xpsnr_gain(size, COMPARED_AS);
         frames.xpsnr = xpsnr_scores(read_log(&folder.join(XPSNR_LOG))?, gain)?;
     }
     for score in frames.new_banding.iter_mut().chain(&mut frames.old_banding) {

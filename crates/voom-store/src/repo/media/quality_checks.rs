@@ -360,6 +360,28 @@ impl SqliteQualityCheckRepo {
         }
     }
 
+    /// All checks of a file version, newest first.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::Database`] when the rows cannot be read.
+    pub async fn of_version_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+    ) -> Result<Vec<QualityCheckRecord>, VoomError> {
+        let rows =
+            sqlx::query("SELECT * FROM quality_checks WHERE file_version_id = ? ORDER BY id DESC")
+                .bind(i64_from_u64(version.0, module_path!())?)
+                .fetch_all(tx.raw_conn())
+                .await
+                .map_err(|error| VoomError::database_context("quality_checks of a file", error))?;
+        let mut checks = Vec::with_capacity(rows.len());
+        for row in &rows {
+            checks.push(with_scorers(tx, row).await?);
+        }
+        Ok(checks)
+    }
+
     /// The tickets of checks of a file that wait for a worker, and can be leased by now.
     ///
     /// # Errors

@@ -219,7 +219,8 @@ async fn state(cp: &ControlPlane, ticket: TicketId) -> String {
 #[tokio::test]
 async fn a_ticket_that_cannot_start_any_more_is_ended() {
     let retire = "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 1";
-    let stop = "UPDATE workers SET status = 'stale'";
+    let retire_node = "UPDATE nodes SET status = 'retired', retired_at = '2026-01-01T00:00:00Z' \
+         WHERE id = 9000001";
     // The files belong to another node, whose worker takes pictures too.
     let move_owner = "UPDATE library_roots SET owner_node_id = 1";
     for (change, again, waiting) in [
@@ -228,7 +229,7 @@ async fn a_ticket_that_cannot_start_any_more_is_ended() {
             "original is no longer there",
             "invalid state: retired",
         ),
-        (stop, "no running worker", "no running worker"),
+        (retire_node, "is not available", "was retired"),
         (
             move_owner,
             "node 1 has no running",
@@ -255,14 +256,40 @@ async fn a_ticket_that_cannot_start_any_more_is_ended() {
 
         // One that a report waits for already.
         assert_eq!(state(&cp, second).await, "ready");
-        let long_ago = Instant::now().checked_sub(WAIT_FOR_WORKER).unwrap();
-        let mut gone_since = BTreeMap::from([(NodeId(9_000_001), long_ago)]);
+        let mut gone_since = BTreeMap::new();
         let taken = on_one_connection(&cp, cp.taken_pictures(second, &mut gone_since));
         let reason = taken.await.unwrap().unwrap_err();
         assert!(reason.contains(waiting), "{reason}");
         assert_eq!(state(&cp, second).await, "failed");
         let mut tx = begin_read_only(&cp.pool, "test").await.unwrap();
         assert_eq!(cp.why_failed_in_tx(&mut tx, second).await.unwrap(), reason);
+    }
+}
+
+/// Another report can wait for it. The worker comes back when its agent was only started again.
+#[tokio::test]
+async fn a_ticket_whose_worker_is_only_away_is_kept() {
+    let node = NodeId(9_000_001);
+    for away in [
+        "UPDATE workers SET status = 'stale'",
+        "UPDATE node_incarnations SET status = 'failed', ended_at = '2026-01-01T00:00:00Z'",
+    ] {
+        let (cp, _tmp) = job().await;
+        let ticket = requested(&cp, 4000).await.unwrap();
+        run(&cp, "UPDATE workers SET status = 'stale'").await;
+        run(&cp, away).await;
+
+        assert_eq!(requested(&cp, 4000).await, Ok(ticket), "{away}");
+        assert_eq!(state(&cp, ticket).await, "ready");
+
+        let long_ago = Instant::now().checked_sub(WAIT_FOR_WORKER).unwrap();
+        let mut gone_since = BTreeMap::from([(node, long_ago)]);
+        let taken = on_one_connection(&cp, cp.taken_pictures(ticket, &mut gone_since));
+        let reason = taken.await.unwrap().unwrap_err();
+        assert!(reason.contains("no running worker"), "{reason}");
+        assert_eq!(state(&cp, ticket).await, "failed");
+        let again = requested(&cp, 4000).await.unwrap_err();
+        assert!(!again.is_empty());
     }
 }
 

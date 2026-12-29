@@ -82,7 +82,8 @@ impl Harness {
         self
     }
 
-    /// Hands on no variable of this process, not even `PATH`, as the node agent does.
+    /// Hands on no variable of this process, not even `PATH`, as the node agent does. The exception is
+    /// `LLVM_PROFILE_FILE`, which says where a program built for test coverage writes its counts.
     #[must_use]
     pub fn clean_env(mut self) -> Self {
         self.clean_env = true;
