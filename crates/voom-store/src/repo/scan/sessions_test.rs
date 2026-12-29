@@ -3081,7 +3081,7 @@ async fn batch_observations_read_only_the_checked_batch() {
 // SQLite's progress handler cannot count work in the Rust assignment.
 // These tests use Tokio's current-thread runtime.
 thread_local! {
-    static WINDOW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static WINDOW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PRIMARY_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OMISSION_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -8208,7 +8208,15 @@ mod inventory {
             Retired,
         }
         use Arrival::{Delayed, Forced, Retired};
-        for (arrival, moves) in [(Forced, 0), (Delayed, 0), (Retired, 0), (Retired, 2)] {
+        for (arrival, moves, renamed) in [
+            (Forced, 0, false),
+            (Delayed, 0, false),
+            (Retired, 0, false),
+            (Retired, 2, false),
+            (Retired, 1, true),
+            (Retired, 2, true),
+            (Delayed, 1, true),
+        ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             let alias = w.alias("away.mkv").await;
@@ -8247,9 +8255,12 @@ mod inventory {
             // At the film address even an independent primary cannot
             // restore the displaced occupant. Without an exact start
             // the replacement could wait until after the writer.
+            if renamed {
+                w.move_film("final.mkv").await;
+            }
             w.retire(w.location).await;
             sqlx::query("UPDATE file_locations SET epoch=epoch+? WHERE id=?")
-                .bind(moves)
+                .bind(moves - i32::from(renamed))
                 .bind(w.location)
                 .execute(w.tx.raw_conn())
                 .await
@@ -8264,7 +8275,8 @@ mod inventory {
                 .unwrap();
             if matches!(arrival, Retired) {
                 // Even if the alias leaves again before the writer,
-                // the immobile film cannot return to its old address.
+                // the film needs a move to get back. Its final rename
+                // cannot also have paid for that return.
                 let seen = w.start(ScanScope::Inventory).await;
                 w.interrupt(seen).await;
                 w.retire(alias).await;
@@ -8277,7 +8289,51 @@ mod inventory {
             // The exact mark followed by live state pins the address.
             // A later delivery or an affordable return leaves room for the film.
             w.skip_both(full).await;
-            if !matches!(arrival, Delayed) && moves == 0 {
+            if !matches!(arrival, Delayed) && moves < 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_departure_must_leave_room_for_a_retiree() {
+        for (can_wait, moves) in [(false, 1), (false, 2), (true, 1)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let alias = w.alias("alias.mkv").await;
+            w.legacy(film(1), false).await;
+            w.retire(alias).await;
+            if can_wait {
+                w.alias("high.mkv").await;
+            }
+            // Marks 2,1 force a rename and retirement between the
+            // starts. With marks 2,3 the alias can wait until after
+            // the writer to occupy the film's address.
+            w.skip_film().await;
+            w.move_film("final.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv',
+                          epoch=epoch+1 WHERE id=?",
+            )
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if !can_wait && moves == 1 {
                 w.reject_forged_hold(&pool).await;
             } else {
                 w.accept_possible_hold().await;

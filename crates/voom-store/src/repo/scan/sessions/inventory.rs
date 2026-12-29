@@ -1098,10 +1098,10 @@ struct Primaries {
     assets: BTreeMap<FileLocationId, FileAssetId>,
     pinned: BTreeMap<InventoryEntryId, Pin>,
     immobile: BTreeMap<(InventoryEntryId, FileLocationId), usize>,
-    one_move: BTreeMap<FileLocationId, Option<InventoryEntryId>>,
+    one_move: BTreeMap<FileLocationId, (Option<InventoryEntryId>, usize)>,
     eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
     impossible: BTreeSet<InventoryEntryId>,
-    occupied: BTreeMap<InventoryEntryId, Arc<Occupants>>,
+    addresses: BTreeMap<InventoryEntryId, (Arc<Occupants>, VisitWindows)>,
     visits: Vec<WriterNode>,
 }
 
@@ -1760,14 +1760,14 @@ impl Primaries {
             (moves, retired.is_none().then_some(self.scans.len()))
         };
         let entry = super::optional_u64_column(row, "entry")?.map(InventoryEntryId);
-        if moves == 1 {
-            self.one_move.insert(id, entry);
-        }
         let lookup = entry
             .and_then(|entry| starts.bound.get(&(id, entry)))
             .filter(|&&(_, fresh)| fresh || moves < 2)
             .map(|&(at, _)| at);
         let mut candidate = starts.candidate(id, budget, through, lookup);
+        if moves == 1 {
+            self.one_move.insert(id, (entry, candidate.allocated));
+        }
         if destination == root {
             let address = addresses.entry(path).or_default();
             address.entry = entry;
@@ -1908,18 +1908,28 @@ impl Primaries {
         if self.impossible.contains(&entry) {
             return false;
         }
-        if let Some(occupied) = self.occupied.get(&entry)
-            && let Some((_, &(_, owner))) = occupant_at(occupied, pos)
-            && owner != id
-        {
-            return false;
+        // If the only move is reserved for departure, the film
+        // cannot arrive later. Extend the lookup back to allocation,
+        // even when a competing alias has since left.
+        let departure = self
+            .one_move
+            .get(&id)
+            .and_then(|&(to, by)| (to != Some(entry)).then_some(Endpoint(by, Phase::Start)));
+        if let Some((occupied, visits)) = self.addresses.get(&entry) {
+            let from = departure.unwrap_or(Endpoint(pos, Phase::Writer));
+            if occupied
+                .range(from..)
+                .next()
+                .is_some_and(|(_, &(by, owner))| by.0 <= pos && owner != id)
+                || visits.deadline(from, pos + 1) <= pos
+            {
+                return false;
+            }
         }
-        // No moves, or just enough to leave this address. The
-        // film must have been here since allocation. Even an
-        // undated retiree then displaces it in allocation order.
+        // Even an undated immobile retiree can displace a film
+        // that occupied this address since allocation.
         let mut successor = replacement;
-        if (self.immobile.contains_key(&(entry, id))
-            || self.one_move.get(&id).is_some_and(|to| *to != Some(entry)))
+        if (self.immobile.contains_key(&(entry, id)) || departure.is_some())
             && let Some((&(owner, next), &allocated)) = self
                 .immobile
                 .range((
@@ -2186,9 +2196,9 @@ impl Address {
         let occupied = Arc::new(occupied);
         self.index_visits(index, &occupied, &visits, fixed, renames);
         if let Some(entry) = self.entry
-            && !occupied.is_empty()
+            && !(occupied.is_empty() && visits.0.is_empty())
         {
-            index.occupied.insert(entry, occupied);
+            index.addresses.insert(entry, (occupied, visits));
         }
         Ok(())
     }

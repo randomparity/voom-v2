@@ -115,3 +115,52 @@ fn inventory_hold_path_primary_pair_rename_checks_only_starts_after_the_writer()
         }
     }
 }
+
+#[test]
+fn inventory_hold_path_primary_pair_earlier_stays_and_deadlines_bound_departure() {
+    use super::super::tests::WINDOW_COMPARISONS;
+
+    let n = 128;
+    let mut index = Primaries::default();
+    let entry = InventoryEntryId(1);
+    let film = FileLocationId(1);
+    let primary = FileLocationId(2);
+    index.assets.insert(film, FileAssetId(1));
+    index.assets.insert(primary, FileAssetId(2));
+    index.eligible.insert(
+        film,
+        vec![HeldVisit {
+            range: 0..n,
+            address: HeldAddress::Free,
+        }],
+    );
+    for i in 0..n {
+        index.scans.insert(ScanSessionId(i as u64), i);
+    }
+    index.index_starts(&vec![Some(film); n]);
+    index.offer(0..n, primary, None);
+    let mut occupied = Occupants::new();
+    let mut visits = VisitWindows::default();
+    for i in (0..n).step_by(4) {
+        let at = Endpoint(i, Phase::Start);
+        occupied.insert(at, (at, FileLocationId(i as u64 + 3)));
+        visits.0.push((Endpoint(i + 1, Phase::Start), i + 3));
+    }
+    visits.order();
+    index.addresses.insert(entry, (Arc::new(occupied), visits));
+
+    // Compare every interval to a direct walk. A visit after
+    // start i+1 can wait only until the exclusion at i+3.
+    for by in 0..n {
+        index.one_move.insert(film, (None, by));
+        for pos in by..n {
+            let blocked = (0..n)
+                .step_by(4)
+                .any(|i| (by <= i && i <= pos) || (by <= i + 1 && i + 3 <= pos));
+            WINDOW_COMPARISONS.set(0);
+            let possible = index.protects(ScanSessionId(pos as u64), entry, film, None);
+            assert_eq!(possible, !blocked, "allocation {by}, lookup {pos}");
+            assert!(WINDOW_COMPARISONS.get() <= 6);
+        }
+    }
+}
