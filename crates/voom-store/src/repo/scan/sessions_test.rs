@@ -6533,6 +6533,21 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_path_invalid_stored_sidecar_role_is_corruption() {
+        reject_superseded_sidecar("'$.sidecars[0].role','bogus'").await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_invalid_stored_sidecar_time_is_corruption() {
+        reject_superseded_sidecar("'$.modified_at','bad-time'").await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_oversized_stored_sidecar_proof_is_corruption() {
+        // Keep an integer in the JSON, beyond SQLite's signed range but valid as u64.
+        reject_superseded_sidecar("'$.size_bytes',json('9223372036854775808')").await;
+    }
+
+    async fn reject_superseded_sidecar(change: &str) {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
         w.legacy(film(1), false).await;
@@ -6542,7 +6557,7 @@ mod inventory {
         w.finish(walk).await;
         assert_eq!(w.proof().await, (None, Some(w.location)));
         // Supersede the source, so only the historical sidecar check
-        // can diagnose the invalid role on the earlier observation.
+        // can diagnose the damaged evidence on the earlier observation.
         let later = w.start(ScanScope::Full).await;
         w.record(later, vec![observation("primary.mkv")], false)
             .await
@@ -6550,9 +6565,11 @@ mod inventory {
         w.finish_skipping_film(later).await;
         let id = w.start(ScanScope::Inventory).await;
         w.prepare(id).await;
-        let damage = "UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.sidecars[0].role','bogus')
-                    WHERE provider_relative_locator='primary.mkv' AND evidence_json IS NOT NULL";
-        w.rejects_completion(&pool, id, damage).await;
+        let damage = format!(
+            "UPDATE scan_observations SET evidence_json=json_set(evidence_json,{change})
+             WHERE provider_relative_locator='primary.mkv' AND evidence_json IS NOT NULL"
+        );
+        w.rejects_completion(&pool, id, &damage).await;
     }
 
     #[tokio::test]

@@ -284,9 +284,16 @@ fn supports_discovery(
     };
     // Discovery can precede a replacement. Even a processed full batch
     // can leave a protected location unpublished.
+    let modified_at = validate_evidence_metadata(proof)?;
+    Ok(modified_at == prior.modified_at && proof.size_bytes == prior.size_bytes)
+}
+
+fn validate_evidence_metadata(
+    proof: &voom_core::ScanObservationEvidence,
+) -> Result<OffsetDateTime, VoomError> {
     let modified_at = parse_iso8601(&proof.modified_at)?;
     i64_from_u64(proof.size_bytes, "published inventory size")?;
-    Ok(modified_at == prior.modified_at && proof.size_bytes == prior.size_bytes)
+    Ok(modified_at)
 }
 
 fn held_location(
@@ -824,6 +831,7 @@ impl History {
                     .map_err(|e| {
                         VoomError::database_context("scan_observations.evidence_json", e)
                     })?;
+                    validate_evidence_metadata(&evidence)?;
                     let entries: Vec<(InventoryEntryId, String)> =
                         serde_json::from_str(&string_column(row, "entries")?).map_err(|e| {
                             VoomError::database_context("inventory sidecar entries", e)
