@@ -1098,33 +1098,33 @@ impl Starts {
         tx: &mut StoreTx<'_>,
         current: &ScanSession,
         scans: &mut BTreeMap<ScanSessionId, usize>,
+        chronology: &mut Watermarks,
     ) -> Result<Self, VoomError> {
         let mut starts = Starts::default();
         let mut inventories = BTreeSet::new();
         let root = i64_from_u64(current.storage_root_id.0, "inventory primary root")?;
-        let sql = format!(
-            "SELECT {} FROM scan_sessions session NOT INDEXED
-             LEFT JOIN node_incarnations incarnation
-                ON incarnation.incarnation_id=session.owner_incarnation_id
-             WHERE session.storage_root_id=? AND session.id>=? AND session.id<=?
-             ORDER BY session.id LIMIT ?",
-            super::MUTATION_SCAN_SESSION_COLS
-        );
         let mut first = Some(i64::MIN);
         while let Some(cursor) = first.take() {
-            let rows = sqlx::query(&sql)
-                .bind(root)
-                .bind(cursor)
-                .bind(i64_from_u64(current.id.0, "inventory primary session")?)
-                .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
-                .fetch_all(tx.raw_conn())
-                .await
-                .map_err(|e| VoomError::database_context("read inventory primary starts", e))?;
-            for row in &rows {
-                // Validate before discarding a cancellation without a
-                // start. A missing timestamp cannot erase a watermark.
-                let session = super::row_to_mutation_session(row)?;
+            let rows = sqlx::query(
+                "SELECT id FROM scan_sessions NOT INDEXED
+                 WHERE storage_root_id=? AND id>=? AND id<=? ORDER BY id LIMIT ?",
+            )
+            .bind(root)
+            .bind(cursor)
+            .bind(i64_from_u64(current.id.0, "inventory primary session")?)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read inventory primary starts", e))?;
+            let ids = rows
+                .iter()
+                .map(|row| checked_u64(row, "id").map(ScanSessionId))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Validate before using a witness or skipping an unstarted
+            // session, even before the earliest inventory listing.
+            for (session, start) in chronology.read_page(tx, current, &ids).await? {
                 first = i64_from_u64(session.id.0, "inventory start cursor")?.checked_add(1);
+                chronology.primary.insert(session.id, start);
                 if session.started_at.is_none() {
                     continue;
                 }
@@ -1345,7 +1345,7 @@ impl Primaries {
         {
             return Ok(index);
         }
-        let mut starts = Starts::load(tx, current, &mut index.scans).await?;
+        let mut starts = Starts::load(tx, current, &mut index.scans, chronology).await?;
         let mut first = Some(i64::MIN);
         while let Some(cursor) = first.take() {
             let rows = sqlx::query(
@@ -2090,7 +2090,8 @@ const WATERMARK_PAGE: &str = "
         GROUP BY k.value
     )
     SELECT s.*, t.actual AS attributed_count, t.highest AS highest_retired, t.wrong_root,
-           c.node_id=s.owner_node_id AS owner_incarnation_valid,
+           CASE WHEN s.owner_incarnation_id IS NULL OR c.node_id=s.owner_node_id
+                THEN 1 ELSE 0 END AS owner_incarnation_valid,
            r.owner_node_id AS root_owner, r.root_epoch AS current_epoch,
            w.storage_root_id AS mark_root, w.provider_relative_locator AS mark_locator,
            w.epoch AS mark_epoch, w.retired_at AS retired,
@@ -2123,23 +2124,22 @@ async fn validate_watermarks(
     // Keep a single set of scheduled IDs. A mark can refer to a walk
     // already on this page, on an earlier page or not yet scheduled.
     chronology.starts.extend(chronology.retiring.keys());
-    let mut pending: Vec<_> = chronology.starts.iter().copied().collect();
+    // Primary evidence can predate the first entry. Reuse its checked
+    // starts without expanding the interval for movement assignment.
+    let mut pending = Vec::new();
+    for &id in &chronology.starts {
+        if let Some(start) = chronology.primary.remove(&id) {
+            roots
+                .entry(current.storage_root_id)
+                .or_default()
+                .insert(id, start);
+        } else {
+            pending.push(id);
+        }
+    }
     while !pending.is_empty() {
         let page = pending.split_off(pending.len().saturating_sub(256));
-        let rows = sqlx::query(WATERMARK_PAGE)
-            .bind(super::serialize_json(&page, "inventory starts")?)
-            .fetch_all(tx.raw_conn())
-            .await
-            .map_err(|e| VoomError::database_context("read inventory watermarks", e))?;
-        if rows.len() != page.len() {
-            return Err(VoomError::database("missing inventory session"));
-        }
-        for row in &rows {
-            let walk = super::row_to_mutation_session(row)?;
-            if walk.storage_root_id == current.storage_root_id && walk.id > current.id {
-                return Err(VoomError::database("inventory start after active session"));
-            }
-            let start = chronology.read_start(row, &walk)?;
+        for (walk, start) in chronology.read_page(tx, current, &page).await? {
             let starts = roots.entry(walk.storage_root_id).or_default();
             if let Some(id) = start.retirement
                 && chronology.starts.insert(id)
@@ -2160,6 +2160,13 @@ async fn validate_watermarks(
             ));
         }
     }
+    for starts in roots.values() {
+        for (&id, start) in starts {
+            if let Some(mark) = start.mark {
+                chronology.last_start.insert(mark, id);
+            }
+        }
+    }
     chronology.include_witnesses(current.id);
     for (root, starts) in roots {
         chronology.check_root(&starts, root == current.storage_root_id)?;
@@ -2172,6 +2179,7 @@ async fn validate_watermarks(
 
 #[derive(Default)]
 struct Watermarks {
+    primary: BTreeMap<ScanSessionId, Start>,
     starts: BTreeSet<ScanSessionId>,
     retiring: BTreeMap<ScanSessionId, (StorageRootId, OffsetDateTime)>,
     movements: BTreeMap<FileLocationId, Movement>,
@@ -2204,6 +2212,35 @@ impl Watermarks {
         Ok(())
     }
 
+    async fn read_page(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        current: &ScanSession,
+        page: &[ScanSessionId],
+    ) -> Result<Vec<(ScanSession, Start)>, VoomError> {
+        if page.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(WATERMARK_PAGE)
+            .bind(super::serialize_json(page, "inventory starts")?)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read inventory watermarks", e))?;
+        if rows.len() != page.len() {
+            return Err(VoomError::database("missing inventory session"));
+        }
+        let mut checked = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let walk = super::row_to_mutation_session(row)?;
+            if walk.storage_root_id == current.storage_root_id && walk.id > current.id {
+                return Err(VoomError::database("inventory start after active session"));
+            }
+            let start = self.read_start(row, &walk)?;
+            checked.push((walk, start));
+        }
+        Ok(checked)
+    }
+
     fn read_start(
         &mut self,
         row: &sqlx::sqlite::SqliteRow,
@@ -2223,7 +2260,7 @@ impl Watermarks {
         }
         let retired = optional_timestamp_column(row, "retired")?;
         let retirement = super::optional_scan_session_id(row, "retirement")?;
-        if let Some(mark) = mark {
+        if mark.is_some() {
             ProviderRelativeLocator::parse_database(
                 "inventory watermark",
                 &string_column(row, "mark_locator")?,
@@ -2234,8 +2271,6 @@ impl Watermarks {
             {
                 return Err(VoomError::database("invalid inventory watermark"));
             }
-            let last = self.last_start.entry(mark).or_insert(walk.id);
-            *last = (*last).max(walk.id);
         }
         if let Some(scan) = retirement {
             // A walk may retire its own mark. An earlier walk on this
