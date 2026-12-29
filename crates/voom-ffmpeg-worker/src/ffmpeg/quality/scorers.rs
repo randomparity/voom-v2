@@ -174,7 +174,7 @@ fn wanted(config: &FfmpegConfig, names: &[String]) -> Result<BTreeSet<BuiltInSco
 }
 
 /// Does to the original what the conversion did on purpose.
-fn original_filters(
+pub(super) fn original_filters(
     config: &FfmpegConfig,
     old: &InputProbe,
     new: &InputProbe,

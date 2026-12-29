@@ -1347,6 +1347,33 @@ A worker of the node that owns the files needs `score_quality` in its `operation
 FFmpeg worker and start the agent again. When it starts, the worker tests what its FFmpeg can do and
 leaves out scorers that do not work. `banding` needs a libvmaf with CAMBI.
 
+### Write a report with pictures
+
+`voom quality report --job <JOB_ID> --output <FILE>` writes one HTML page about the converted files of a
+job, which any browser shows:
+
+```bash
+voom quality report --job 12 --output report.html
+```
+
+The page lists every file with its result, its size before and after, and its scores beside the limits.
+Files that need a look come first. Below the list, each file has pictures of up to three of its weakest
+scenes. Switch between the original and the converted file to see the difference. The page has no
+scripts and loads nothing, so you can send it to someone else. It contains the paths of the files.
+Each file adds up to 180 kB, so the page of a job with 1,000 files can have 180 MB.
+
+The pictures are smaller and more compressed than the videos, both in the same way. Judge fine detail
+and motion in the video itself.
+
+The command changes no video and does not score. Files without scores are listed under `not_scored`;
+`voom quality score --job <JOB_ID>` scores them. `without_pictures` lists the scenes without pictures and
+the reason, for example when the original was deleted. The exit code is 2 if one of the two lists has
+entries; the page is written all the same. An existing file is never replaced.
+
+The FFmpeg worker of the node that owns the files needs `take_pictures` in its `operations`. Add it and
+start the agent again. The pictures of a scene are taken once and kept in the database, up to 60 kB for
+each scene, so later reports have them also after the original was deleted.
+
 ### Decide about a file with low quality
 
 `voom compliance execute` lists the converted files that did not pass under `low_quality`, the worst
@@ -1366,7 +1393,8 @@ Each file has a `verdict`:
 | `not_scored` | a scorer with a limit gave no result. `missed` has the reason |
 
 There is also an open issue of the kind `low_quality` for each file that did not pass. Look at the
-weakest scenes with `voom quality show "<path>"`, compare them in a player, then decide:
+weakest scenes in a [report](#write-a-report-with-pictures), or find their times with
+`voom quality show "<path>"` and compare them in a player, then decide:
 
 - `voom quality accept "<path>"` keeps the converted file. It can replace its original now.
 - `voom quality reject "<path>"` keeps the original. Later runs leave it alone unless they get

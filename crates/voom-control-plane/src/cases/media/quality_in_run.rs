@@ -166,7 +166,7 @@ impl ControlPlane {
     }
 
     /// A converted file and its original, when both are there. The original can be a held one.
-    async fn with_original_in_tx(
+    pub(super) async fn with_original_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,

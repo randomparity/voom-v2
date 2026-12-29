@@ -1,4 +1,5 @@
 use clap::{Args, Subcommand};
+use std::path::PathBuf;
 use voom_core::quality_score::{QualityLimit, QualityVerdict};
 
 use super::vocab::{
@@ -298,6 +299,16 @@ pub enum QualityCommand {
     /// Keep the original of a converted file instead. Later runs leave the original alone, unless
     /// they get `--retest`. The converted file is no longer known, and stays where it is.
     Reject(QualityFileArgs),
+    /// Write one HTML page with the scores and sizes of all files a job converted, and pictures of
+    /// their weakest scenes. Changes no video file.
+    Report {
+        /// Every converted file this job worked on.
+        #[arg(long)]
+        job: u64,
+        /// The page to write. A file that is already there is not replaced.
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
 }
 
 #[derive(clap::Args, Debug, Clone)]

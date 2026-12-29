@@ -163,6 +163,20 @@ pub struct MediaScoreQualityDispatch {
     pub changes: PictureChanges,
 }
 
+/// `source` is the converted file. The agent compares only the sizes of the files: reading them whole
+/// for their hashes would take far longer than the pictures, and no decision depends on a picture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaTakePicturesDispatch {
+    pub schema: u32,
+    pub source: MediaSourceRef,
+    pub source_bytes: u64,
+    pub original: MediaSourceRef,
+    pub original_bytes: u64,
+    pub changes: PictureChanges,
+    pub at_ms: u64,
+}
+
 /// Handle-shaped dispatch envelope for one byte-touching media operation.
 ///
 /// Tagged enum over annotated content structs per the durable-payload rule:
@@ -180,6 +194,7 @@ pub enum MediaDispatch {
     VerifyArtifact(MediaVerifyArtifactDispatch),
     CheckFinishedFile(MediaCheckFinishedFileDispatch),
     ScoreQuality(MediaScoreQualityDispatch),
+    TakePictures(MediaTakePicturesDispatch),
 }
 
 impl MediaDispatch {
@@ -196,6 +211,7 @@ impl MediaDispatch {
             Self::VerifyArtifact(dispatch) => dispatch.schema,
             Self::CheckFinishedFile(dispatch) => dispatch.schema,
             Self::ScoreQuality(dispatch) => dispatch.schema,
+            Self::TakePictures(dispatch) => dispatch.schema,
         }
     }
 }

@@ -58,6 +58,7 @@ pub fn render_default_payload_with_fan_out(
         | OperationKind::VerifyArtifact
         | OperationKind::CheckFinishedFile
         | OperationKind::ScoreQuality
+        | OperationKind::TakePictures
         | OperationKind::ExtractAudio
         | OperationKind::TranscodeAudio
         | OperationKind::DeleteArtifact => json!({ "path": branch.path }),

@@ -509,7 +509,8 @@ fn runs_a_tool(operation: &TicketOperation) -> bool {
                 | OperationKind::TranscodeAudio
                 | OperationKind::ExtractAudio
                 | OperationKind::CheckFinishedFile
-                | OperationKind::ScoreQuality,
+                | OperationKind::ScoreQuality
+                | OperationKind::TakePictures,
             ..
         }
     )

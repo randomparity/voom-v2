@@ -3,6 +3,7 @@ mod binding;
 mod check;
 mod contract;
 mod copy_checks;
+mod pictures;
 mod score;
 mod stream;
 mod verify;
@@ -25,6 +26,7 @@ use voom_worker_protocol::{
 
 pub use audio::{handle_extract_audio, handle_transcode_audio};
 pub use check::handle_check_finished_file;
+pub use pictures::handle_take_pictures;
 pub use score::handle_score_quality;
 use stream::{decode_payload, error_dispatch, stream_operation};
 pub use video::handle_transcode_video;
@@ -154,6 +156,7 @@ const fn is_supported(operation: OperationKind) -> bool {
             | OperationKind::ExtractAudio
             | OperationKind::CheckFinishedFile
             | OperationKind::ScoreQuality
+            | OperationKind::TakePictures
     )
 }
 
@@ -254,6 +257,7 @@ fn handle_operation_with_config(
             }
             OperationKind::CheckFinishedFile => check::run(req, accepted_at, config, tool_runs),
             OperationKind::ScoreQuality => score::run(req, accepted_at, config, tool_runs),
+            OperationKind::TakePictures => pictures::run(req, accepted_at, config, tool_runs),
             _ => unreachable!("unsupported operation returned before config validation"),
         }
     })

@@ -34,11 +34,13 @@ pub enum OriginalSwapState {
 }
 
 /// What still works on a version of a file, as a table for a `WITH`. A ticket that waits is never
-/// leased once its job has ended, so it is no work.
+/// leased once its job has ended, so it is no work. Pictures for a report are none either until a worker
+/// takes them: they can be left out, and must not keep the user from a decision about the file.
 const WORK: &str = "live(id, payload) AS ( \
      SELECT tickets.id, payload FROM tickets LEFT JOIN jobs ON jobs.id = job_id \
      WHERE tickets.state = 'leased' \
-        OR (tickets.state IN ('pending', 'ready') AND (job_id IS NULL OR jobs.state = 'open'))), \
+        OR (tickets.state IN ('pending', 'ready') AND (jobs.state = 'open' OR (job_id IS NULL \
+            AND tickets.kind <> 'synthetic.workflow.operation.take_pictures')))), \
      work(what, version_id) AS MATERIALIZED ( \
      SELECT 'record ' || id, \
             json_extract(payload, '$.rendered_payload.source_file_version_id') FROM live \

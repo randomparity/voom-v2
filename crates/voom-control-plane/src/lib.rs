@@ -155,11 +155,14 @@ pub mod file {
     pub use crate::cases::media::original_swaps::{
         OriginalSwapInfo, ReplacementRequested, RootedPath,
     };
+    pub use crate::cases::media::quality_report::{QualityReport, ReportedFile, ReportedScene};
     pub use crate::cases::media::score_quality::{
-        Decision, FileNotScored, QualityCheck, ScorerOutcome, ScorerState,
+        Decision, FileNotScored, QualityCheck, ScoredMeasure, ScoredScene, ScorerOutcome,
+        ScorerState,
     };
     pub use voom_worker_protocol::{
         CheckFinishedFileResult, OriginalSwapReport, OriginalSwapsOpenRequest, ScorerDescription,
+        TakePicturesResult,
     };
 }
 

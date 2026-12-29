@@ -345,7 +345,8 @@ impl WorkerConfig {
         let uses_ffmpeg = self.operations.contains(&OperationKind::TranscodeVideo)
             || self.operations.contains(&OperationKind::TranscodeAudio)
             || self.operations.contains(&OperationKind::ExtractAudio)
-            || self.operations.contains(&OperationKind::CheckFinishedFile);
+            || self.operations.contains(&OperationKind::CheckFinishedFile)
+            || self.operations.contains(&OperationKind::TakePictures);
         let uses_ffprobe = uses_ffmpeg || self.operations.contains(&OperationKind::ProbeFile);
         // A scorer can come from any program, so only the worker knows whether it needs them.
         let may_use = |required: bool| {
@@ -367,8 +368,8 @@ impl WorkerConfig {
             "ffmpeg_bin",
             self.dependencies.ffmpeg_bin.as_deref(),
             may_use(uses_ffmpeg),
-            "transcode_video, transcode_audio, extract_audio, check_finished_file, or \
-             score_quality",
+            "transcode_video, transcode_audio, extract_audio, check_finished_file, \
+             take_pictures, or score_quality",
         )?;
         validate_dependency_path(
             &self.name,
