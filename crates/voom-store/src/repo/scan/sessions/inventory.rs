@@ -1154,12 +1154,14 @@ struct InitialStay {
 
 enum HeldAddress {
     Free,
+    Stay(Endpoint),
     Fixed(Option<InventoryEntryId>, Option<Endpoint>),
     Rename(Option<InventoryEntryId>, Option<Endpoint>, Arc<Occupancy>),
 }
 
 enum VisitAddress {
     Free,
+    TwoMoves,
     Return(Stay),
     Retire(Endpoint, usize),
     Rename,
@@ -1235,6 +1237,35 @@ impl Candidate {
         }
     }
 
+    fn held_address(
+        &self,
+        kind: &VisitAddress,
+        visit: &std::ops::Range<usize>,
+        entry: Option<InventoryEntryId>,
+        address: &Arc<Occupancy>,
+        n: usize,
+    ) -> HeldAddress {
+        match kind {
+            VisitAddress::Final | VisitAddress::Fixed => HeldAddress::Fixed(entry, self.last),
+            VisitAddress::Rename => HeldAddress::Rename(entry, self.last, Arc::clone(address)),
+            // An undated retiree can wait past an excluding
+            // start only by leaving and returning. If both
+            // moves are reserved, it must stay at the lookup
+            // through its last witness on this root.
+            VisitAddress::TwoMoves
+                if visit.end < n
+                    && let Some((last, _)) = self.window
+                    && visit.start < last.0
+                    && address
+                        .release_before(self.id, last)
+                        .is_some_and(|until| until.0 >= visit.end) =>
+            {
+                HeldAddress::Stay(last)
+            }
+            _ => HeldAddress::Free,
+        }
+    }
+
     fn initial_stay(&self, start: usize, delayed: Option<HeldAddress>) -> Option<InitialStay> {
         (start < self.excluded).then_some(InitialStay {
             allocated: self.allocated,
@@ -1281,6 +1312,7 @@ impl Candidate {
         self.visit(range, spare, |moves| match moves {
             0 => VisitAddress::Fixed,
             1 => VisitAddress::Rename,
+            2 => VisitAddress::TwoMoves,
             _ => VisitAddress::Free,
         });
     }
@@ -1788,6 +1820,7 @@ impl Primaries {
         // the final address, yielding and returning costs two.
         let through = match address {
             HeldAddress::Free => writer,
+            HeldAddress::Stay(until) => writer.max(*until),
             HeldAddress::Fixed(at, _) if *at != Some(entry) => return false,
             HeldAddress::Rename(at, last, destination) if *at != Some(entry) => {
                 let end = last.unwrap_or(writer).max(writer);
@@ -2158,27 +2191,23 @@ impl Address {
                 if range.is_empty() {
                     continue;
                 }
-                let address = |kind: &VisitAddress| match kind {
-                    VisitAddress::Final | VisitAddress::Fixed => {
-                        HeldAddress::Fixed(self.entry, c.last)
-                    }
-                    VisitAddress::Rename => {
-                        HeldAddress::Rename(self.entry, c.last, Arc::clone(address))
-                    }
-                    _ => HeldAddress::Free,
-                };
+                let held =
+                    |kind: &VisitAddress| c.held_address(kind, visit, self.entry, address, n);
                 let delayed = c
                     .delayed
                     .as_ref()
                     .filter(|paid| !paid.blocked(c.id, occupied, visits, n))
-                    .map(address);
+                    .map(held);
                 eligible.push(HeldVisit {
                     range: range.clone(),
-                    address: address(kind),
+                    address: held(kind),
                     initial: c.initial_stay(range.start, delayed),
                 });
                 let changes = match kind {
-                    VisitAddress::Return(_) | VisitAddress::Retire(_, _) | VisitAddress::Free => {
+                    VisitAddress::Return(_)
+                    | VisitAddress::Retire(_, _)
+                    | VisitAddress::TwoMoves
+                    | VisitAddress::Free => {
                         index.offer(range, index.assets[&c.id]);
                         continue;
                     }

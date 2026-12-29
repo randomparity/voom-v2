@@ -8222,6 +8222,50 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_held_reserves_a_round_trip_for_late_retirement() {
+        for (timely, epoch) in [(false, 3), (false, 4), (true, 3)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let occupant = w.alias("final.mkv").await;
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(film(1), false).await;
+            w.unread_walk(&["film.mkv", "other.mkv", "final.mkv"]).await;
+            w.move_film("away.mkv").await;
+            let alias = w.alias("film.mkv").await;
+            let high = w.start(ScanScope::Inventory).await;
+            w.interrupt(high).await;
+            w.retire(alias).await;
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            w.retire(w.location).await;
+            // Marks 3,3,4,3,2,1. Film 3 must yield to 4 yet be
+            // local again at mark 3. If 2 still holds final at the
+            // lower start, departure and return cost two more moves.
+            if !timely {
+                let low = w.start(ScanScope::Inventory).await;
+                w.interrupt(low).await;
+            }
+            w.retire(occupant).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv',epoch=? WHERE id=?")
+                .bind(epoch).bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            w.add_bundle(None).await;
+            if !timely && epoch == 3 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_held_last_rename_must_follow_later_occupants() {
         for (timely, window, moves) in [
             (false, false, 1),
