@@ -9277,6 +9277,45 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_must_leave_the_rename_destination_available() {
+        for alias_first in [true, false] {
+            for releases in [false, true] {
+                let (pool, db) = fresh_pool().await;
+                let mut w = Walks::from_database(pool.clone(), db).await;
+                w.legacy(film(1), false).await;
+                w.skip_film().await;
+                w.move_film("final.mkv").await;
+                w.retire(w.location).await;
+                if alias_first {
+                    w.alias("final.mkv").await;
+                }
+                w.tx.commit().await.unwrap();
+                seed_rooted_location(&pool, w.root, "other.mkv").await;
+                w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap();
+                if !alias_first {
+                    w.alias("final.mkv").await;
+                }
+                if releases {
+                    // Retire the alias and the sole primary together.
+                    // Only the first writer can explain the hold.
+                    w.unread_walk(&["film.mkv"]).await;
+                }
+                w.add_bundle(None).await;
+                // Primary 3 proves alias 2 already owned final even
+                // though neither was in the original walk's mark.
+                // Reversing the IDs lets the film rename first.
+                if alias_first && !releases {
+                    w.reject_forged_hold(&pool).await;
+                } else {
+                    w.accept_possible_hold().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_must_precede_immobile_displacement() {
         for (moves, gone) in [(0, true), (1, false), (1, true), (2, true)] {
             for displaced in [true, false] {

@@ -1098,7 +1098,8 @@ struct Primaries {
     assets: BTreeMap<FileLocationId, FileAssetId>,
     nodes: Vec<WriterNode>,
     sites: BTreeMap<FileLocationId, Site>,
-    immobile: BTreeMap<(InventoryEntryId, FileLocationId), usize>,
+    immobile: BTreeMap<(Site, FileLocationId), usize>,
+    stationary: BTreeMap<(Site, Endpoint), FileLocationId>,
     eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
     impossible: BTreeSet<InventoryEntryId>,
     addresses: BTreeMap<Site, Arc<Occupancy>>,
@@ -1233,6 +1234,10 @@ struct PrimaryLookup {
 }
 
 impl PrimaryLookup {
+    fn exclude(&mut self, id: FileLocationId) {
+        self.replacement = Some(self.replacement.map_or(id, |next| next.min(id)));
+    }
+
     fn allows(self, choice: Choice) -> bool {
         self.asset != choice.asset && self.replacement.is_none_or(|next| choice.id < next)
     }
@@ -1954,6 +1959,11 @@ impl Primaries {
             asset: self.assets[&id],
             site,
         };
+        // At a shared destination this primary would itself prove
+        // a lower stationary ID already present. Its release must
+        // precede the primary's own return deadline.
+        let blocked = matches!((site, arrival), (Some(site), Arrival::By(by))
+            if self.stationary_at(site, by).is_some_and(|(_, owner)| owner < id));
         self.for_writers(range, |node| {
             node.offers.push(choice);
             if let Some(site) = site {
@@ -1962,6 +1972,7 @@ impl Primaries {
                     Arrival::Fixed => {}
                     Arrival::Occupant => group.occupant = Some(choice),
                     Arrival::Rename => keep_two(&mut group.rename, choice),
+                    Arrival::By(_) if blocked => {}
                     Arrival::By(by) => {
                         group.early.0.push((
                             last.unwrap_or(Endpoint(0, Phase::Start)),
@@ -2069,16 +2080,16 @@ impl Primaries {
 
     // An undated successor also displaces a film that has been
     // here since allocation, if the primary proves its arrival.
-    fn successor(&self, q: &mut PrimaryLookup) -> Option<usize> {
+    fn successor(&self, q: &mut PrimaryLookup, site: Site, id: FileLocationId) -> Option<usize> {
         use std::ops::Bound::{Excluded, Unbounded};
-        let (&(owner, next), &allocated) = self
-            .immobile
-            .range((Excluded((q.entry, q.id)), Unbounded))
-            .next()?;
-        if owner != q.entry {
+        let mut successors = self.immobile.range((Excluded((site, id)), Unbounded));
+        #[cfg(test)]
+        let mut successors = successors.by_ref().inspect(|_| tests::count_allocation());
+        let (&(owner, next), &allocated) = successors.next()?;
+        if owner != site {
             return None;
         }
-        q.replacement = q.replacement.into_iter().chain([next]).min();
+        q.exclude(next);
         Some(allocated)
     }
 
@@ -2087,33 +2098,103 @@ impl Primaries {
         q: PrimaryLookup,
         site: Site,
         visits: &Competition,
+        forced: Option<(Endpoint, FileLocationId)>,
         early: impl Fn(Endpoint) -> bool,
     ) -> bool {
         if visits.early.allows(&early, |v| q.allows(v)) {
             return true;
         }
         let writer = Endpoint(q.pos, Phase::Writer);
-        let occupant = self
-            .addresses
-            .get(&site)
-            .and_then(|address| address.occupied.range(writer..).next())
-            .filter(|(_, (by, _))| *by <= writer);
+        let occupant = forced.map(|(end, _)| end).or_else(|| {
+            self.addresses
+                .get(&site)?
+                .occupied
+                .range(writer..)
+                .next()
+                .filter(|(_, (by, _))| *by <= writer)
+                .map(|(&end, _)| end)
+        });
         if visits.moving.allows(&early, |v| {
-            q.allows(v) && occupant.is_none_or(|(&end, _)| self.can_wait(v.id, q.pos, end.0))
+            q.allows(v) && occupant.is_none_or(|end| self.can_wait(v.id, q.pos, end.0))
         }) {
             return true;
         }
         if site == Site::Listed(q.entry) {
             return false;
         }
-        if let Some((&end, _)) = occupant {
+        if let Some((end, id)) = forced {
+            // An immobile primary is itself proof of its allocation.
+            let ranges = &self.eligible[&id];
+            let next = ranges.partition_point(|v| v.range.end <= q.pos);
+            return early(end)
+                && ranges.get(next).is_some_and(|v| v.range.contains(&q.pos))
+                && q.allows(Choice {
+                    id,
+                    asset: self.assets[&id],
+                    site: Some(site),
+                });
+        }
+        if let Some(end) = occupant {
             // Only the sweep can admit the compulsory occupant.
             return early(end) && visits.occupant.is_some_and(|v| q.allows(v));
         }
         visits.vacant.allows(early, |v| q.allows(v))
     }
 
+    fn stationary_at(&self, site: Site, writer: Endpoint) -> Option<(Endpoint, FileLocationId)> {
+        let mut stays = self.stationary.range((site, writer)..);
+        #[cfg(test)]
+        let mut stays = stays.by_ref().inspect(|_| tests::count_allocation());
+        let (&(owner, through), &id) = stays.next()?;
+        (owner == site).then_some((through, id))
+    }
+
     fn fits(&self, mut q: PrimaryLookup, address: &HeldAddress, allocation: Option<usize>) -> bool {
+        let writer = Endpoint(q.pos, Phase::Writer);
+        let lookup = Site::Listed(q.entry);
+        if let Some((_, owner)) = self.stationary_at(lookup, writer)
+            && owner != q.id
+        {
+            q.exclude(owner);
+        }
+        let Some(&site) = self.sites.get(&q.id).filter(|&&site| site != lookup) else {
+            return self.search(q, address, allocation, None);
+        };
+        let Some((end, id)) = self.stationary_at(site, writer) else {
+            return self.search(q, address, allocation, None);
+        };
+
+        // A primary below this ID can let the film retire first.
+        // A higher one proves the occupant was here by lookup.
+        if self.immobile[&(site, id)] > q.pos {
+            let mut before = q;
+            before.exclude(id);
+            if self.search(before, address, allocation, None) {
+                return true;
+            }
+        }
+        // A live occupant never releases. A dated one must be able
+        // to stay from lookup through its last required visit.
+        if end.0 == self.scans.len()
+            || !self.can_wait(id, q.pos, end.0)
+            || self.addresses[&site]
+                .release_before(id, end)
+                .is_some_and(|release| release >= writer)
+        {
+            return false;
+        }
+        // No successor can already be allocated at the same address.
+        self.successor(&mut q, site, id);
+        self.search(q, address, allocation, Some((end, id)))
+    }
+
+    fn search(
+        &self,
+        mut q: PrimaryLookup,
+        address: &HeldAddress,
+        allocation: Option<usize>,
+        forced: Option<(Endpoint, FileLocationId)>,
+    ) -> bool {
         let PrimaryLookup { entry, id, pos, .. } = q;
         let writer = Endpoint(pos, Phase::Writer);
         let lookup = Site::Listed(entry);
@@ -2136,14 +2217,14 @@ impl Primaries {
                 occupied
                     .release_before(id, last)
                     .unwrap_or(writer)
-                    .max(writer)
+                    .max(forced.map_or(writer, |(end, _)| end))
             }
             HeldAddress::Fixed(_, until) | HeldAddress::Rename(_, until, _) => {
                 until.unwrap_or(writer).max(writer)
             }
         };
         let from = allocation.map_or(writer, |at| Endpoint(at, Phase::Start));
-        let by = allocation.and_then(|_| self.successor(&mut q));
+        let by = allocation.and_then(|_| self.successor(&mut q, lookup, id));
         let fits = |until: Endpoint| {
             if by.is_some_and(|at| at <= until.0)
                 || (destination.is_some() && arrival.is_none() && !self.can_wait(id, pos, until.0))
@@ -2170,6 +2251,12 @@ impl Primaries {
         } else {
             arrival
         };
+        if let Some((end, _)) = forced {
+            if arrival.is_some_and(|by| end >= by) {
+                return false;
+            }
+            last = last.max(end);
+        }
         let mut node = pos + self.scans.len();
         while node > 0 {
             #[cfg(test)]
@@ -2200,7 +2287,7 @@ impl Primaries {
                             let early = |end: Endpoint| {
                                 arrival.map_or_else(|| fits(through.max(end)), |by| end < by)
                             };
-                            self.primary_first(q, site, visits, early)
+                            self.primary_first(q, site, visits, forced, early)
                         })
                 })
             {
@@ -2440,11 +2527,6 @@ impl Address {
         let mut visits = VisitWindows::default();
         let mut fixed = Changes::new();
         for c in &self.locations {
-            if c.immobile
-                && let Some(entry) = self.entry
-            {
-                index.immobile.insert((entry, c.id), c.allocated);
-            }
             visits.0.extend(c.window);
             if let Some(stay) = c.required {
                 // SQLite only enforces uniqueness for live locations.
@@ -2465,6 +2547,12 @@ impl Address {
             let site = self.entry.map_or(Site::Unlisted(first.id), Site::Listed);
             for c in &self.locations {
                 index.sites.insert(c.id, site);
+                if c.immobile {
+                    index.immobile.insert((site, c.id), c.allocated);
+                    if let Some(stay) = c.required {
+                        index.stationary.insert((site, stay.through), c.id);
+                    }
+                }
             }
         }
         let address = Arc::new(Occupancy { occupied, visits });
