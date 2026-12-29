@@ -8530,6 +8530,49 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_held_rename_must_beat_the_lower_start() {
+        for moves in [1, 2] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let primary = w.location;
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.alias("high.mkv").await;
+            w.legacy(film(1), false).await;
+            let walk = w.start(ScanScope::Full).await;
+            w.skip_both(walk).await;
+            // Marks 3,3,1,NULL. The film must leave this root by
+            // the next start, while its destination is still taken.
+            w.retire(w.location).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            w.retire(primary).await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='other.mkv',
+                 epoch=epoch+? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_must_reach_the_lookup_before_a_rename() {
         for (returning, moves) in [(false, 1), (false, 2), (true, 1), (true, 2), (true, 3)] {
             let (pool, db) = fresh_pool().await;

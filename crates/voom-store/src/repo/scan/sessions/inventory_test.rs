@@ -72,7 +72,7 @@ fn inventory_hold_path_primary_pair_bounds_indexed_work_under_both_exclusions() 
             held,
             vec![HeldVisit {
                 range: 0..n,
-                fixed: None,
+                address: HeldAddress::Free,
             }],
         );
         for (&scan, &at) in &index.scans {
@@ -88,6 +88,29 @@ fn inventory_hold_path_primary_pair_bounds_indexed_work_under_both_exclusions() 
                 let found = index.protects(scan, entry, held, Some(FileLocationId(limit)));
                 assert_eq!(found, first.is_some() && limit > bound);
                 assert!((1..=height).contains(&NODES.get()));
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_path_primary_pair_rename_checks_only_starts_after_the_writer() {
+    let mut index = Primaries::default();
+    let marks: Vec<_> = (0..63)
+        .map(|i| (i % 13 != 0).then_some(FileLocationId(i % 7)))
+        .collect();
+    index.index_starts(&marks);
+    for i in 0..marks.len() {
+        let at = ScanSessionId(i as u64);
+        index.scans.insert(at, i);
+    }
+    for start in 0..marks.len() {
+        for end in start..marks.len() {
+            for id in [FileLocationId(1), FileLocationId(5)] {
+                NODES.set(0);
+                let expected = marks[start + 1..=end].iter().all(|&mark| mark >= Some(id));
+                assert_eq!(index.can_wait(id, start, end), expected);
+                assert!(NODES.get() <= 2 * (2 * marks.len()).ilog2() as usize);
             }
         }
     }
