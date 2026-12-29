@@ -59,8 +59,16 @@ metadata and the entire sidecar list of the matching observation.
 Batch acceptance keeps its existing checks. Sidecar evidence alone
 does not prove the primary was published.
 
-#1424 checks whether indirect
-protection had a viable primary. #1422 combines eligible statements
+#1424 checks indirect protection at the full walk. A distinct
+primary asset must have been possible on this root. A lower start
+can show a departure. Count enough moves to return, and check each
+attributed retirement against its actual destination root before
+considering a moved candidate.
+
+- **Treat a bundle as proof.** verified: #1424’s sole film has no distinct primary for the live join in `sessions.rs`. Current roles can change.
+
+#1426 checks simultaneous address occupancy and displacement.
+#1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.
 
