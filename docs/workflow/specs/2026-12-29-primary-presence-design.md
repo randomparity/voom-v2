@@ -27,11 +27,24 @@ existing watermark checks. A local retirement excludes its writer
 and later scans. A foreign final root requires a move out. Its scan
 IDs cannot date a local departure.
 
-Validate local sessions before excluding those without a start.
-Include interrupted scans and earlier exact marks. A higher mark proves allocation. An exact mark witnesses
+Load local scan IDs in order through the active session, in pages
+of 256. Use the same watermark reader for primary and entry evidence.
+Before a scan supplies any witness, check its shape, owner, start
+binding and retirement aggregate, including the maximum and agreement
+of each retiring location’s root with the writer. Check even scans
+before the first listing. Validate cancellations before skipping them.
+A cancellation before start has no incarnation to bind.
+Reuse the checked starts for final attribution and hold assignment,
+keeping the existing entry interval and last marks for that assignment.
+Read other required pages and retirement links on demand.
+
+Include interrupted scans and earlier exact marks. A higher mark proves
+allocation. An exact mark witnesses
 presence, as do live local state and local attributed retirement.
 An active hold proves presence by its listing and allocation at later
-starts. A missing entry could acquire its hold after the listing.
+starts. A proven fresh lookup occurs after its scan starts. With a
+possible inherited hold, keep only the listing deadline. A missing
+entry could acquire its hold after the listing.
 A lower mark excludes the location at the start. It can arrive before
 completion, spending a move if already allocated by the exclusion.
 Between witnesses, charge two moves for each departure and return.
@@ -43,7 +56,10 @@ another round trip. With no further witness, allow undated retirement.
 Use generated SQLite histories for a sole film, aliases, legitimate
 sidecars, later arrivals, prior witnesses, affordable returns, invalid
 stored locators and local and foreign retirements. Damage an early start and a retirement
-link hidden below a higher watermark. Cover two versions of one asset
+link hidden below a higher watermark. Change just the root of the
+only location retired before the first listing, or remove that root.
+Keep an independent primary and confirm the intact walk is accepted.
+Cover two versions of one asset
 and a primary first held after its listing scan started. Require database errors before
 count conflicts with either request count and unchanged state after
 caller commit. Count indexed work across aliases and scans and retain
