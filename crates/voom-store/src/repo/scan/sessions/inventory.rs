@@ -12,8 +12,8 @@ use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use voom_core::{
-    FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope, ScanSessionId,
-    StorageRootId, VoomError,
+    FileAssetId, FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope,
+    ScanSessionId, StorageRootId, VoomError,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -578,6 +578,7 @@ pub(super) async fn validate_completion(
     session: &ScanSession,
 ) -> Result<(), VoomError> {
     let boundary = indexed_from(tx, session.storage_root_id).await?;
+    let mut chronology = Watermarks::default();
     let mut history = History {
         boundary,
         oldest: session.id,
@@ -588,13 +589,8 @@ pub(super) async fn validate_completion(
         witnesses: BTreeMap::new(),
         marks: BTreeMap::new(),
         sidecars: BTreeSet::new(),
-        // Historical roles are mutable. Leave indirect protection
-        // possible in catalogs with bundles until #1424 checks the primary.
-        has_bundles: sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM asset_bundles)")
-            .fetch_one(tx.raw_conn())
-            .await
-            .map_err(|e| VoomError::database_context("check inventory bundles", e))?,
-        chronology: Watermarks::default(),
+        primaries: Primaries::load(tx, session, &mut chronology).await?,
+        chronology,
         acquisitions: Acquisitions::default(),
     };
     history.chronology.starts.insert(session.id);
@@ -684,7 +680,7 @@ struct History {
     witnesses: BTreeMap<(InventoryEntryId, ScanSessionId), FileLocationId>,
     marks: BTreeMap<ScanSessionId, Option<FileLocationId>>,
     sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
-    has_bundles: bool,
+    primaries: Primaries,
     chronology: Watermarks,
     acquisitions: Acquisitions,
 }
@@ -962,7 +958,9 @@ impl History {
     }
 
     fn survives(&self, entry: InventoryEntryId, scan: ScanSessionId, id: FileLocationId) -> bool {
-        Some(id) > self.marks[&scan] || self.sidecars.contains(&(scan, entry)) || self.has_bundles
+        Some(id) > self.marks[&scan]
+            || self.sidecars.contains(&(scan, entry))
+            || self.primaries.protects(scan, id)
     }
 
     fn gap(
@@ -1073,6 +1071,355 @@ impl History {
         let allocated = self.marks[&scan].max(held);
         self.occupants(entry, scan, live)
             .all(|d| Some(d) == held || Some(d) > allocated)
+    }
+}
+
+// A rooted location may have been a primary even if its role has since
+// changed. Index ranges of possible completions by ordinal on this root.
+#[derive(Default)]
+struct Primaries {
+    scans: BTreeMap<ScanSessionId, usize>,
+    assets: BTreeMap<FileLocationId, FileAssetId>,
+    counts: BTreeMap<Option<FileAssetId>, BTreeMap<usize, i64>>,
+}
+
+#[derive(Default)]
+struct Starts {
+    high: Vec<Option<FileLocationId>>,
+    held: BTreeMap<FileLocationId, usize>,
+    witnessed: BTreeMap<FileLocationId, Vec<usize>>,
+    marks: BTreeSet<(Option<FileLocationId>, usize)>,
+    lower: BTreeSet<usize>,
+}
+
+impl Starts {
+    async fn load(
+        tx: &mut StoreTx<'_>,
+        current: &ScanSession,
+        scans: &mut BTreeMap<ScanSessionId, usize>,
+    ) -> Result<Self, VoomError> {
+        let mut starts = Starts::default();
+        let root = i64_from_u64(current.storage_root_id.0, "inventory primary root")?;
+        let sql = format!(
+            "SELECT {} FROM scan_sessions session NOT INDEXED
+             LEFT JOIN node_incarnations incarnation
+                ON incarnation.incarnation_id=session.owner_incarnation_id
+             WHERE session.storage_root_id=? AND session.id>=? AND session.id<=?
+             ORDER BY session.id LIMIT ?",
+            super::MUTATION_SCAN_SESSION_COLS
+        );
+        let mut first = Some(i64::MIN);
+        while let Some(cursor) = first.take() {
+            let rows = sqlx::query(&sql)
+                .bind(root)
+                .bind(cursor)
+                .bind(i64_from_u64(current.id.0, "inventory primary session")?)
+                .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+                .fetch_all(tx.raw_conn())
+                .await
+                .map_err(|e| VoomError::database_context("read inventory primary starts", e))?;
+            for row in &rows {
+                // Validate before discarding a cancellation without a
+                // start. A missing timestamp cannot erase a watermark.
+                let session = super::row_to_mutation_session(row)?;
+                first = i64_from_u64(session.id.0, "inventory start cursor")?.checked_add(1);
+                if session.started_at.is_none() {
+                    continue;
+                }
+                let pos = scans.len();
+                scans.insert(session.id, pos);
+                let mark = session.location_high_watermark_id;
+                starts.high.push(mark);
+                starts.marks.insert((mark, pos));
+                if let Some(id) = mark {
+                    starts.witnessed.entry(id).or_default().push(pos);
+                }
+            }
+        }
+        // An active hold proves a lookup by its listing, possibly an
+        // earlier one. It constrains allocation at subsequent starts.
+        // A missing entry can instead acquire its hold after the listing.
+        for row in sqlx::query(
+            "SELECT withheld_location_id, min(last_session_id) AS source
+             FROM inventory_entries WHERE storage_root_id=? AND missing=0
+             AND withheld_location_id IS NOT NULL GROUP BY withheld_location_id",
+        )
+        .bind(root)
+        .fetch_all(tx.raw_conn())
+        .await
+        .map_err(|e| VoomError::database_context("read active inventory holds", e))?
+        {
+            let id = FileLocationId(checked_u64(&row, "withheld_location_id")?);
+            let scan = ScanSessionId(checked_u64(&row, "source")?);
+            let &at = scans
+                .get(&scan)
+                .ok_or_else(|| VoomError::database("missing inventory hold source"))?;
+            starts.held.insert(id, at);
+            if let Some(high) = starts.high.get_mut(at + 1) {
+                *high = (*high).max(Some(id));
+            }
+        }
+        let mut highest = None;
+        for high in &mut starts.high {
+            highest = highest.max(*high);
+            *high = highest;
+        }
+        Ok(starts)
+    }
+
+    // Locations arrive in ID order. A start joins the excluding set
+    // only once. A higher mark proves allocation, but only an exact
+    // mark witnesses the candidate on this root.
+    fn include(
+        &mut self,
+        index: &mut Primaries,
+        id: FileLocationId,
+        asset: FileAssetId,
+        moves: u64,
+        through: Option<usize>,
+    ) {
+        let n = self.high.len();
+        while let Some(&(mark, pos)) = self.marks.first()
+            && mark < Some(id)
+        {
+            self.marks.pop_first();
+            self.lower.insert(pos);
+        }
+        let next = |from| self.lower.range(from..).next().copied().unwrap_or(n);
+        let prior = |until| self.lower.range(..until).next_back().copied();
+        let allocated = self.high.partition_point(|&high| high < Some(id));
+        let excluded = next(allocated);
+        let mut witnesses = self.witnessed.remove(&id).unwrap_or_default();
+        witnesses.extend(through);
+        // When an active hold predates even the first exact mark,
+        // a lower start after the listing proves a departure too.
+        let departed = self.held.get(&id).map_or(n, |&at| next(at + 1));
+        let Some(&first) = witnesses.first() else {
+            // Undated retirement or departure. After a lower start
+            // excludes an allocated ID, arrival costs a move.
+            let until = match moves {
+                0 => excluded,
+                1 => departed,
+                _ => n,
+            };
+            index.offer(0..until, asset);
+            return;
+        };
+
+        // Each gap between witnesses containing a lower mark needs
+        // departure and return. Include marks before the oldest active
+        // source, which the ledger reader may never visit.
+        let mut remaining = moves;
+        let mut trips = Vec::new();
+        for pair in witnesses.windows(2) {
+            let away = next(pair[0]);
+            if away < pair[1]
+                && let Some(back) = prior(pair[1])
+            {
+                let Some(left) = remaining.checked_sub(2) else {
+                    return;
+                };
+                remaining = left;
+                trips.push((away, back));
+            }
+        }
+        let before = prior(first);
+        let arrival = if departed < first {
+            2
+        } else {
+            u64::from(before.is_some_and(|at| at >= allocated))
+        };
+        if remaining < arrival {
+            return;
+        }
+        let mut from = before.unwrap_or(0);
+        // A visit before that exclusion needs a round trip instead
+        // of the arrival, and may need its own initial arrival too.
+        if remaining >= 2 {
+            let until = match remaining {
+                2 => from.min(excluded),
+                3 => from.min(departed),
+                _ => from,
+            };
+            index.offer(0..until, asset);
+        }
+        let extra_trip = remaining >= arrival + 2;
+        for (away, back) in trips {
+            // Between two exclusions in the same gap the visit would
+            // require a second round trip. A walk can admit an arrival
+            // after its own start has excluded the location.
+            index.offer(from..if extra_trip { back } else { away }, asset);
+            from = back;
+        }
+        // An attributed retirement rules out its own writer. With no
+        // date, a later exclusion still demands a return after it.
+        let mut until = through.unwrap_or(n);
+        if !extra_trip && let Some(&last) = witnesses.last() {
+            until = until.min(next(last));
+        }
+        index.offer(from..until, asset);
+    }
+}
+
+impl Primaries {
+    async fn load(
+        tx: &mut StoreTx<'_>,
+        current: &ScanSession,
+        chronology: &mut Watermarks,
+    ) -> Result<Self, VoomError> {
+        let mut index = Self::default();
+        let root = current.storage_root_id;
+        let key = i64_from_u64(root.0, "inventory primary root")?;
+        if !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM asset_bundles)")
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("check inventory bundles", e))?
+        {
+            return Ok(index);
+        }
+        let mut starts = Starts::load(tx, current, &mut index.scans).await?;
+        let mut first = Some(i64::MIN);
+        while let Some(cursor) = first.take() {
+            let rows = sqlx::query(
+                "SELECT l.id, r.id AS root, a.id AS asset, l.provider_relative_locator, l.epoch,
+                    l.retired_at, l.retired_by_scan_session_id,
+                    l.address_state='rooted' AND l.legacy_kind IS NULL
+                        AND l.legacy_locator IS NULL AS rooted,
+                    EXISTS (SELECT 1 FROM scan_observations o
+                            WHERE o.scan_session_id=l.retired_by_scan_session_id
+                              AND o.provider_relative_locator=l.provider_relative_locator) AS seen
+             FROM file_locations l NOT INDEXED
+             LEFT JOIN library_roots r ON r.id=l.storage_root_id
+             LEFT JOIN file_versions v ON v.id=l.file_version_id AND v.id>=0
+             LEFT JOIN file_assets a ON a.id=v.file_asset_id
+             WHERE l.id>=? AND (l.storage_root_id=? OR
+                (l.address_state='rooted' AND
+                   (l.storage_root_id IS NULL OR l.epoch > (l.retired_at IS NOT NULL))))
+             ORDER BY l.id LIMIT ?",
+            )
+            .bind(cursor)
+            .bind(key)
+            .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+            .fetch_all(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("read inventory primary locations", e))?;
+            for row in &rows {
+                let id = index.add(row, root, &mut starts, chronology)?;
+                first = i64_from_u64(id.0, "inventory primary cursor")?.checked_add(1);
+            }
+        }
+        if !starts.witnessed.is_empty() {
+            return Err(VoomError::database("missing inventory primary watermark"));
+        }
+        index.finish();
+        Ok(index)
+    }
+
+    fn add(
+        &mut self,
+        row: &sqlx::sqlite::SqliteRow,
+        root: StorageRootId,
+        starts: &mut Starts,
+        chronology: &mut Watermarks,
+    ) -> Result<FileLocationId, VoomError> {
+        if checked_u64(row, "rooted")? != 1 {
+            return Err(VoomError::database(
+                "invalid rooted inventory primary address",
+            ));
+        }
+        ProviderRelativeLocator::parse_database(
+            "inventory primary",
+            &string_column(row, "provider_relative_locator")?,
+        )?;
+        let id = FileLocationId(checked_u64(row, "id")?);
+        let mandatory = |column| {
+            super::optional_u64_column(row, column)?
+                .ok_or_else(|| VoomError::database("missing inventory primary link"))
+        };
+        let asset = FileAssetId(mandatory("asset")?);
+        self.assets.insert(id, asset);
+        let retired = optional_timestamp_column(row, "retired_at")?;
+        let moves = checked_u64(row, "epoch")?
+            .checked_sub(u64::from(retired.is_some()))
+            .ok_or_else(|| VoomError::database("invalid inventory primary epoch"))?;
+        let end = super::optional_scan_session_id(row, "retired_by_scan_session_id")?;
+        let destination = StorageRootId(mandatory("root")?);
+        if let Some(scan) = end {
+            // Check the binding even when this root's scan order
+            // cannot date a departure to the destination.
+            chronology.attribute(scan, destination, retired, checked_u64(row, "seen")?)?;
+        }
+        let (budget, through) = if destination != root {
+            let budget = moves
+                .checked_sub(1)
+                .ok_or_else(|| VoomError::database("missing inventory primary departure"))?;
+            if starts.witnessed.contains_key(&id) {
+                return Err(VoomError::database(
+                    "invalid inventory primary watermark root",
+                ));
+            }
+            (budget, None)
+        } else if let Some(scan) = end {
+            let at = self
+                .scans
+                .get(&scan)
+                .copied()
+                .ok_or_else(|| VoomError::database("invalid inventory primary retirement"))?;
+            if starts
+                .witnessed
+                .get(&id)
+                .and_then(|seen| seen.last())
+                .is_some_and(|&last| last > at)
+            {
+                return Err(VoomError::database(
+                    "inventory primary witnessed after retirement",
+                ));
+            }
+            (moves, Some(at))
+        } else {
+            (moves, retired.is_none().then_some(self.scans.len()))
+        };
+        starts.include(self, id, asset, budget, through);
+        Ok(id)
+    }
+
+    fn finish(&mut self) {
+        for history in self.counts.values_mut() {
+            let mut count = 0;
+            for delta in history.values_mut() {
+                count += *delta;
+                *delta = count;
+            }
+        }
+    }
+
+    fn offer(&mut self, range: std::ops::Range<usize>, asset: FileAssetId) {
+        #[cfg(test)]
+        super::tests::count_primary_candidate();
+        if !range.is_empty() {
+            for owner in [None, Some(asset)] {
+                let history = self.counts.entry(owner).or_default();
+                *history.entry(range.start).or_default() += 1;
+                *history.entry(range.end).or_default() -= 1;
+            }
+        }
+    }
+
+    fn protects(&self, scan: ScanSessionId, id: FileLocationId) -> bool {
+        let Some(&asset) = self.assets.get(&id) else {
+            return false;
+        };
+        #[cfg(test)]
+        super::tests::count_primary_candidate();
+        let pos = self.scans[&scan];
+        let count = |owner| {
+            self.counts
+                .get(&owner)
+                .and_then(|counts| counts.range(..=pos).next_back())
+                .map_or(0, |(_, &n)| n)
+        };
+        // Subtract every alias, even one using a different version.
+        count(None) > count(Some(asset))
     }
 }
 
