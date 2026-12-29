@@ -2082,12 +2082,14 @@ fn validate_source(
 // a hold or through another walk's watermark.
 const WATERMARK_PAGE: &str = "
     WITH totals AS MATERIALIZED (
-        SELECT k.value AS id, count(l.id) AS actual, max(l.id) AS highest
+        SELECT k.value AS id, count(l.id) AS actual, max(l.id) AS highest,
+               count(l.id) FILTER (WHERE l.storage_root_id IS NOT walk.storage_root_id) AS wrong_root
         FROM json_each(?) k
+        CROSS JOIN scan_sessions walk ON walk.id=k.value
         LEFT JOIN file_locations l ON l.retired_by_scan_session_id=k.value
         GROUP BY k.value
     )
-    SELECT s.*, t.actual AS attributed_count, t.highest AS highest_retired,
+    SELECT s.*, t.actual AS attributed_count, t.highest AS highest_retired, t.wrong_root,
            c.node_id=s.owner_node_id AS owner_incarnation_valid,
            r.owner_node_id AS root_owner, r.root_epoch AS current_epoch,
            w.storage_root_id AS mark_root, w.provider_relative_locator AS mark_locator,
@@ -2214,6 +2216,7 @@ impl Watermarks {
         let owner = super::optional_u64_column(row, "root_owner")?.map(voom_core::NodeId);
         if owner != Some(walk.owner_node_id)
             || walk.root_epoch > checked_u64(row, "current_epoch")?
+            || checked_u64(row, "wrong_root")? != 0
             || super::optional_file_location_id(row, "highest_retired")? > mark
         {
             return Err(VoomError::database("invalid inventory start binding"));

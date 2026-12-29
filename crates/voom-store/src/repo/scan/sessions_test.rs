@@ -7227,6 +7227,53 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_checks_every_retirement_counted_for_the_walk() {
+        for missing_root in [false, true] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.tx.commit().await.unwrap();
+            let other = seed_second_root(&pool).await;
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            let lower = seed_rooted_location(&pool, w.root, "lower.mkv").await;
+            seed_rooted_location(&pool, w.root, "high.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            // A real primary protects the trailer. Both unrelated
+            // retirements contribute to the count, even below the mark.
+            w.add_bundle(Some(primary)).await;
+            w.legacy(film(1), false).await;
+            let walk = w.start(ScanScope::Full).await;
+            w.record(walk, vec![observation("other.mkv")], false)
+                .await
+                .unwrap();
+            w.finish(walk).await;
+            assert_eq!(w.proof().await, (None, Some(w.location)));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            let change = if missing_root {
+                "storage_root_id=NULL, address_state='unassigned_legacy',
+                 provider_relative_locator=NULL, legacy_kind='historical', legacy_locator='lower'"
+                    .to_owned()
+            } else {
+                format!("storage_root_id={}", other.0)
+            };
+            // No spare move. Changing the root leaves both the count
+            // and maximum intact and removes the row from candidates.
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!(
+                    "UPDATE file_locations SET {change}
+                     WHERE id={lower} AND epoch=1 AND retired_by_scan_session_id={}",
+                    walk.0
+                ),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_cannot_return_after_an_excluding_start() {
         for rename in [false, true] {
             let (pool, db) = fresh_pool().await;
