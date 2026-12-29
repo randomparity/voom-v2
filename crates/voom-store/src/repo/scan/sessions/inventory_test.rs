@@ -504,7 +504,8 @@ fn inventory_hold_path_primary_pair_keeps_an_unpinned_rename() {
             index.sites.insert(id, Site::Listed(entry));
             index.assets.insert(id, FileAssetId(i % 2));
             if i == pinned {
-                index.pin(PinnedRename {
+                index.pin(PinnedVisit {
+                    round_trip: false,
                     id,
                     range: 0..8,
                     entry: other,

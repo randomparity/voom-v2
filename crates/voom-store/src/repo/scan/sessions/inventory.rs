@@ -1083,7 +1083,7 @@ struct Primaries {
     assets: BTreeMap<FileLocationId, FileAssetId>,
     nodes: Vec<WriterNode>,
     fresh: BTreeMap<FileLocationId, Vec<(usize, InventoryEntryId)>>,
-    waiting: BTreeMap<Site, (FileLocationId, Endpoint)>,
+    waiting: BTreeMap<Site, Waiting>,
     pinned: BTreeSet<FileLocationId>,
     sites: BTreeMap<FileLocationId, Site>,
     immobile: BTreeMap<(Site, FileLocationId), usize>,
@@ -2184,25 +2184,33 @@ impl Primaries {
     fn waiting_site(
         &self,
         candidate: &Candidate,
-        range: &std::ops::Range<usize>,
+        visit: &HeldVisit,
         destination: Option<InventoryEntryId>,
-    ) -> Option<PinnedRename> {
+    ) -> Option<PinnedVisit> {
+        // Either role must keep the fresh address when leaving
+        // and returning after a late release costs both moves.
+        let round_trip = match visit.address {
+            HeldAddress::Stay(_) => true,
+            HeldAddress::Rename(..) => false,
+            _ => return None,
+        };
+        let range = &visit.range;
         let lookups = self.fresh.get(&candidate.id)?;
         let i = lookups.partition_point(|&(at, _)| at < range.start);
         let &(seen, entry) = lookups.get(i)?;
-        (seen < range.end && Some(entry) != destination).then(|| PinnedRename {
+        (seen < range.end && Some(entry) != destination).then(|| PinnedVisit {
             id: candidate.id,
             range: range.clone(),
             entry,
             seen,
             last: candidate.last,
+            round_trip,
         })
     }
 
-    // The only remaining move must go straight from the fresh
-    // lookup to the destination. A successor at the former can
-    // force an earlier departure than the next lower root mark.
-    fn pin(&mut self, pin: PinnedRename) {
+    // A successor at the waiting site can force an earlier
+    // departure than the next lower root mark.
+    fn pin(&mut self, pin: PinnedVisit) {
         let from = Site::Listed(pin.entry);
         let seen = Endpoint(pin.seen, Phase::Writer);
         let by = self
@@ -2210,21 +2218,36 @@ impl Primaries {
             .get(&from)
             .map_or(pin.range.end, |a| a.until_conflict(seen, pin.range.end));
         let last = pin.last.unwrap_or(seen).max(seen);
-        let release = self
-            .addresses
-            .get(&self.sites[&pin.id])
-            .and_then(|a| a.release_before(pin.id, last))
-            .unwrap_or(seen)
-            .max(seen);
+        let (release, arrival) = if pin.round_trip {
+            // Leave only after the last witness and return to the
+            // destination after the exclusion, before retiring.
+            (last, self.scans.len())
+        } else {
+            let release = self
+                .addresses
+                .get(&self.sites[&pin.id])
+                .and_then(|a| a.release_before(pin.id, last))
+                .unwrap_or(seen)
+                .max(seen);
+            (release, by)
+        };
         if release.0 >= by {
             return;
         }
         self.pinned.insert(pin.id);
-        self.waiting.insert(from, (pin.id, release));
+        self.waiting.insert(
+            from,
+            Waiting {
+                id: pin.id,
+                range: pin.range.clone(),
+                release,
+                round_trip: pin.round_trip,
+            },
+        );
         self.offer(
             pin.range,
             pin.id,
-            Arrival::By(Endpoint(by, Phase::Start)),
+            Arrival::By(Endpoint(arrival, Phase::Start)),
             Some(last),
         );
     }
@@ -2412,10 +2435,12 @@ impl Primaries {
         // At most one selected primary must wait at this
         // destination. Even a third address can delay its move.
         let blocked = destination.and_then(|site| {
-            let &(primary, release) = self.waiting.get(&site)?;
-            let reciprocal = self.sites[&primary] == lookup && arrival.is_none();
-            let can_leave = arrival.map_or_else(|| fits(through.max(release)), |by| release < by);
-            (reciprocal || !can_leave).then_some(primary)
+            let wait = self.waiting.get(&site).filter(|w| w.range.contains(&pos))?;
+            let reciprocal =
+                !wait.round_trip && self.sites[&wait.id] == lookup && arrival.is_none();
+            let can_leave =
+                arrival.map_or_else(|| fits(through.max(wait.release)), |by| wait.release < by);
+            (reciprocal || !can_leave).then_some(wait.id)
         });
         let mut node = pos + self.scans.len();
         while node > 0 {
@@ -2490,22 +2515,30 @@ impl Primaries {
 #[derive(Default)]
 struct Renames {
     pending: BTreeMap<usize, Vec<PendingRename>>,
-    pinned: Vec<PinnedRename>,
+    pinned: Vec<PinnedVisit>,
 }
 
-struct PinnedRename {
+struct PinnedVisit {
     id: FileLocationId,
     range: std::ops::Range<usize>,
     entry: InventoryEntryId,
     seen: usize,
     last: Option<Endpoint>,
+    round_trip: bool,
+}
+
+struct Waiting {
+    id: FileLocationId,
+    range: std::ops::Range<usize>,
+    release: Endpoint,
+    round_trip: bool,
 }
 
 type PendingRename = (FileLocationId, std::ops::Range<usize>);
 
 impl Renames {
     fn resolve(mut self, index: &mut Primaries, starts: &[Option<FileLocationId>]) {
-        // Both ends of a pinned rename must have been indexed.
+        // Both ends of a pinned visit must have been indexed.
         for pin in self.pinned {
             index.pin(pin);
         }
@@ -2806,7 +2839,13 @@ impl Address {
                 if range.is_empty() {
                     continue;
                 }
-                eligible.push(c.held_visit(kind, visit, range.clone(), self.entry, address, n));
+                let held = c.held_visit(kind, visit, range.clone(), self.entry, address, n);
+                let pin = index.waiting_site(c, &held, self.entry);
+                eligible.push(held);
+                if let Some(pin) = pin {
+                    renames.pinned.push(pin);
+                    continue;
+                }
                 let changes = match kind {
                     VisitAddress::Return(_)
                     | VisitAddress::Retire(_, _)
@@ -2816,13 +2855,7 @@ impl Address {
                         index.offer(range, c.id, Arrival::By(by), Some(through));
                         continue;
                     }
-                    VisitAddress::Rename => {
-                        if let Some(pin) = index.waiting_site(c, &range, self.entry) {
-                            renames.pinned.push(pin);
-                            continue;
-                        }
-                        &mut moving
-                    }
+                    VisitAddress::Rename => &mut moving,
                     VisitAddress::Fixed | VisitAddress::Final => &mut fixed,
                 };
                 index.release(range.clone(), c, matches!(kind, VisitAddress::Rename));

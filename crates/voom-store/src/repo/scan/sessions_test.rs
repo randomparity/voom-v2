@@ -9440,6 +9440,63 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_must_reserve_the_primary_round_trip() {
+        for (film_moves, primary_moves) in [(2, 2), (1, 3), (1, 2)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let alias = w.location;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.location = w.alias("film.mkv").await;
+            let first = w.start(ScanScope::Inventory).await;
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.record(first, vec![film(1), other], false).await.unwrap();
+            w.finish(first).await;
+            w.unread_walk(&["film.mkv", "other.mkv", "final.mkv"]).await;
+            w.retire(w.location).await;
+            let middle = w.start(ScanScope::Inventory).await;
+            w.interrupt(middle).await;
+            w.retire(primary).await;
+            let last = w.start(ScanScope::Inventory).await;
+            w.interrupt(last).await;
+            w.retire(alias).await;
+            // Marks 3, 3, 2, 1, empty. Primary 2 must leave after
+            // mark 2 and return after alias 1 releases final. With
+            // both moves reserved it cannot free other before mark 2.
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='final.mkv', epoch=? WHERE id=?",
+            )
+            .bind(primary_moves + 1)
+            .bind(primary)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='other.mkv', epoch=? WHERE id=?",
+            )
+            .bind(film_moves + 1)
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if film_moves == 1 && primary_moves == 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_needs_a_different_live_address() {
         for alias in [true, false] {
             let (pool, db) = fresh_pool().await;
