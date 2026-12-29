@@ -3081,7 +3081,13 @@ async fn batch_observations_read_only_the_checked_batch() {
 // SQLite's progress handler cannot count work in the Rust assignment.
 // These tests use Tokio's current-thread runtime.
 thread_local! {
+    static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn count_sidecar_page(rows: usize) {
+    let (total, largest) = SIDECAR_PAGES.get();
+    SIDECAR_PAGES.set((total + rows, largest.max(rows)));
 }
 
 pub(super) fn count_assignment_step() {
@@ -5724,6 +5730,10 @@ mod inventory {
     impl Walks {
         async fn skip_film(&mut self) {
             let full = self.start(ScanScope::Full).await;
+            self.finish_skipping_film(full).await;
+        }
+
+        async fn finish_skipping_film(&mut self, full: ScanSessionId) {
             let mut input = self.completion_input(full).await;
             input.unread.push(film(1).provider_relative_locator);
             let prepared = self
@@ -6349,5 +6359,250 @@ mod inventory {
             )
             .await;
         }
+    }
+
+    impl Walks {
+        async fn add_bundle(&mut self, id: i64) {
+            sqlx::raw_sql(
+                "INSERT INTO media_works(id,kind,display_title,created_at)
+                    VALUES(1,'movie','Film','1970-01-01T00:00:00Z');
+                 INSERT INTO media_variants(id,media_work_id,label,created_at)
+                    VALUES(1,1,'Film','1970-01-01T00:00:00Z');
+                 INSERT INTO asset_bundles(id,media_variant_id,display_name,created_at)
+                    VALUES(1,1,'Film','1970-01-01T00:00:00Z');",
+            )
+            .execute(self.tx.raw_conn())
+            .await
+            .unwrap();
+            for (location, role) in [(self.location, "trailer"), (id, "primary_video")] {
+                sqlx::query(
+                    "INSERT INTO asset_bundle_members(bundle_id,file_asset_id,role)
+                         SELECT 1,v.file_asset_id,? FROM file_locations l
+                         JOIN file_versions v ON v.id=l.file_version_id WHERE l.id=?",
+                )
+                .bind(role)
+                .bind(location)
+                .execute(self.tx.raw_conn())
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_requires_the_same_locator_and_walk() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        let first = w.start(ScanScope::Full).await;
+        let named = with_sidecars("first.mkv", &["film.mkv".to_owned()]);
+        w.record(first, vec![named], false).await.unwrap();
+        w.finish(first).await;
+        w.legacy(film(1), false).await;
+        let walk = w.start(ScanScope::Full).await;
+        let other = with_sidecars("other.mkv", &["other.srt".to_owned()]);
+        w.record(walk, vec![other], false).await.unwrap();
+        w.finish_skipping_film(walk).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.record(id, vec![film(1)], false).await.unwrap();
+        assert_eq!(w.proof().await, (None, None));
+        w.prepare(id).await;
+        // Neither an earlier mention nor another sidecar can protect
+        // this location in the only walk between these listings.
+        let original = w.location;
+        w.rejects_completion(&pool, id, &format!(
+            "UPDATE inventory_entries SET withheld_location_id={original} WHERE provider_relative_locator='film.mkv'"
+        )).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_can_be_a_protected_sidecar() {
+        for explicit in [true, false] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(1), false).await;
+            if !explicit {
+                w.tx.commit().await.unwrap();
+                let primary = seed_rooted_location(&pool, w.root, "primary.mkv").await;
+                w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap();
+                w.add_bundle(primary).await;
+            }
+            let walk = w.start(ScanScope::Full).await;
+            let other = if explicit {
+                with_sidecars("primary.mkv", &["film.mkv".to_owned()])
+            } else {
+                observation("primary.mkv")
+            };
+            w.record(walk, vec![other], false).await.unwrap();
+            w.finish(walk).await;
+            assert_eq!(w.proof().await, (None, Some(w.location)));
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.record(id, vec![film(1)], false).await.unwrap();
+            w.prepare(id).await;
+        }
+    }
+
+    fn with_sidecars(name: &str, paths: &[String]) -> ScanObservation {
+        let mut main = observation(name);
+        let mut evidence = full(1).evidence.unwrap();
+        evidence.sidecars = paths
+            .iter()
+            .map(|path| voom_core::ScanSidecarEvidence {
+                provider_relative_locator: path.clone(),
+                role: "trailer".to_owned(),
+                blake3_hex: "a".repeat(64),
+                size_bytes: 1,
+            })
+            .collect();
+        main.evidence = Some(evidence);
+        main
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_invalid_stored_sidecar_role_is_corruption() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        let walk = w.start(ScanScope::Full).await;
+        let main = with_sidecars("primary.mkv", &["film.mkv".to_owned()]);
+        w.record(walk, vec![main], false).await.unwrap();
+        w.finish(walk).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        // Supersede the source, so only the historical sidecar check
+        // can diagnose the invalid role on the earlier observation.
+        let later = w.start(ScanScope::Full).await;
+        w.record(later, vec![observation("primary.mkv")], false)
+            .await
+            .unwrap();
+        w.finish_skipping_film(later).await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        let damage = "UPDATE scan_observations SET evidence_json=json_set(evidence_json,'$.sidecars[0].role','bogus')
+                    WHERE provider_relative_locator='primary.mkv' AND evidence_json IS NOT NULL";
+        w.rejects_completion(&pool, id, damage).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_reads_one_payload_per_matched_observation() {
+        let mut w = Walks::new().await;
+        let page = usize::try_from(super::super::COMPLETION_LEDGER_PAGE_SIZE).unwrap();
+        let many = voom_core::MAX_EVIDENCE_SIDECARS;
+        let paths: Vec<_> = (0..many + page - 1)
+            .map(|i| format!("part-{i}.mkv"))
+            .collect();
+        let mut listings: Vec<_> = paths.iter().map(|p| observation(p)).collect();
+        listings.push(film(1));
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, listings, false).await.unwrap();
+        w.finish(first).await;
+
+        let full = w.start(ScanScope::Full).await;
+        let mut matches = vec![with_sidecars("many.mkv", &paths[..many])];
+        for (i, path) in paths[many..].iter().enumerate() {
+            matches.push(with_sidecars(
+                &format!("main-{i}.mkv"),
+                std::slice::from_ref(path),
+            ));
+        }
+        // The only protection for the location arrives on the next
+        // observation page, still within the same scan and batch.
+        matches.push(with_sidecars("last.mkv", &["film.mkv".to_owned()]));
+        w.record(full, matches, false).await.unwrap();
+        w.finish(full).await;
+        assert_eq!(w.proof().await, (None, Some(w.location)));
+        let id = w.start(ScanScope::Inventory).await;
+        SIDECAR_PAGES.set((0, 0));
+        w.prepare(id).await;
+        let (total, largest) = SIDECAR_PAGES.get();
+        assert_eq!(total, page + 1, "return the large payload only once");
+        assert!(
+            largest <= page,
+            "limit observations per page, got {largest}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_must_survive_before_moving() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        w.skip_film().await;
+        w.move_film("away.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // The only possible lookup would first have retired this ID.
+        let location = w.location;
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET missing=1, withheld_location_id={location}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_retiring_omission_cannot_pick_up_a_replacement() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.selected().await;
+        w.omit(ScanScope::Full).await;
+        let later = w.alias("film.mkv").await;
+        assert_eq!(w.proof().await, (None, None));
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // Retirement and missing reconciliation held one writer lock.
+        // No other delivery could slip between them.
+        w.rejects_completion(
+            &pool,
+            id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={later}"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_interval_reject_a_replacement_as_the_retiring_mark() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        let retiring = w.start(ScanScope::Full).await;
+        w.finish(retiring).await;
+        w.omit(ScanScope::Inventory).await;
+        let replacement = w.alias("film.mkv").await;
+        assert_eq!(w.proof().await, (None, None));
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // The first readable absence would now be later than the
+        // retirement. Reject corruption before constructing that range.
+        sqlx::query("UPDATE scan_sessions SET location_high_watermark_id=? WHERE id=?")
+            .bind(replacement)
+            .bind(i64::try_from(retiring.0).unwrap())
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        w.tx.commit().await.unwrap();
+        let before = references(&pool).await;
+        w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+            .await
+            .unwrap();
+        // A later watermark check also fails. Require the earlier
+        // interval diagnosis so that it cannot mask an invalid range.
+        let input = w.completion_input(id).await;
+        let error = w
+            .repo
+            .prepare_completion_in_tx(&mut w.tx, input)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("reversed inventory omission window"),
+            "{error}"
+        );
+        w.assert_rejection(&pool, id, "reversed omission", before)
+            .await;
     }
 }
