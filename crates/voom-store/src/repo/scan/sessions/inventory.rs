@@ -1087,6 +1087,7 @@ struct Primaries {
 struct Starts {
     high: Vec<Option<FileLocationId>>,
     held: BTreeMap<FileLocationId, usize>,
+    lookups: BTreeMap<FileLocationId, Vec<usize>>,
     witnessed: BTreeMap<FileLocationId, Vec<usize>>,
     marks: BTreeSet<(Option<FileLocationId>, usize)>,
     lower: BTreeSet<usize>,
@@ -1099,6 +1100,7 @@ impl Starts {
         scans: &mut BTreeMap<ScanSessionId, usize>,
     ) -> Result<Self, VoomError> {
         let mut starts = Starts::default();
+        let mut inventories = BTreeSet::new();
         let root = i64_from_u64(current.storage_root_id.0, "inventory primary root")?;
         let sql = format!(
             "SELECT {} FROM scan_sessions session NOT INDEXED
@@ -1126,6 +1128,11 @@ impl Starts {
                 if session.started_at.is_none() {
                     continue;
                 }
+                if session.status == super::ScanSessionStatus::Succeeded
+                    && session.scope == ScanScope::Inventory
+                {
+                    inventories.insert(session.id);
+                }
                 let pos = scans.len();
                 scans.insert(session.id, pos);
                 let mark = session.location_high_watermark_id;
@@ -1136,35 +1143,88 @@ impl Starts {
                 }
             }
         }
-        // An active hold proves a lookup by its listing, possibly an
-        // earlier one. It constrains allocation at subsequent starts.
-        // A missing entry can instead acquire its hold after the listing.
-        for row in sqlx::query(
-            "SELECT withheld_location_id, min(last_session_id) AS source
-             FROM inventory_entries WHERE storage_root_id=? AND missing=0
-             AND withheld_location_id IS NOT NULL GROUP BY withheld_location_id",
+        starts.active_holds(tx, root, scans, &inventories).await?;
+        Ok(starts)
+    }
+
+    async fn active_holds(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        root: i64,
+        scans: &BTreeMap<ScanSessionId, usize>,
+        inventories: &BTreeSet<ScanSessionId>,
+    ) -> Result<(), VoomError> {
+        // A missing entry may acquire its hold after the listing.
+        // Active holds prove presence by the listing at the latest.
+        // Only an unchanged inventory can inherit an active hold at
+        // inventory acceptance (see unchanged_inventory_paths).
+        // As in History::gap, a successful inventory or a retirement
+        // in the open interval proves that the prior entry went missing.
+        let rows = sqlx::query(
+            "WITH retired AS MATERIALIZED (
+                 SELECT i.id, max(l.retired_by_scan_session_id) AS last_walk
+                 FROM file_locations l CROSS JOIN inventory_entries i
+                    ON i.storage_root_id=l.storage_root_id
+                       AND i.provider_relative_locator=l.provider_relative_locator
+                 WHERE l.storage_root_id=?1 AND l.retired_by_scan_session_id<i.last_session_id
+                    AND i.missing=0 AND i.withheld_location_id IS NOT NULL
+                 GROUP BY i.id
+             )
+             SELECT i.withheld_location_id, i.last_session_id AS source, old.id AS prior,
+                    s.scope='inventory' AS inventory, a.modified_at,
+                    CASE WHEN old.scope='inventory' AND old.root_epoch=s.root_epoch
+                              AND (r.last_walk IS NULL OR r.last_walk<=old.id)
+                              AND p.size_bytes=a.size_bytes
+                              AND p.provider_object_identity=a.provider_object_identity
+                         THEN p.modified_at END AS prior_time
+             FROM inventory_entries i
+             CROSS JOIN scan_sessions s ON s.id=i.last_session_id
+             CROSS JOIN scan_observations a ON a.scan_session_id=s.id
+                AND a.provider_relative_locator=i.provider_relative_locator
+             LEFT JOIN scan_observations p ON p.provider_relative_locator=i.provider_relative_locator
+                AND p.scan_session_id=(
+                    SELECT o.scan_session_id FROM scan_observations o
+                    CROSS JOIN scan_sessions earlier ON earlier.id=o.scan_session_id
+                    WHERE o.provider_relative_locator=i.provider_relative_locator
+                      AND o.scan_session_id<i.last_session_id AND earlier.storage_root_id=?1
+                    ORDER BY o.scan_session_id DESC LIMIT 1)
+             LEFT JOIN scan_sessions old ON old.id=p.scan_session_id
+             LEFT JOIN retired r ON r.id=i.id
+             WHERE i.storage_root_id=?1 AND i.missing=0 AND i.withheld_location_id IS NOT NULL
+             ORDER BY i.id",
         )
         .bind(root)
         .fetch_all(tx.raw_conn())
         .await
-        .map_err(|e| VoomError::database_context("read active inventory holds", e))?
-        {
-            let id = FileLocationId(checked_u64(&row, "withheld_location_id")?);
-            let scan = ScanSessionId(checked_u64(&row, "source")?);
+        .map_err(|e| VoomError::database_context("read active inventory holds", e))?;
+        for row in &rows {
+            let id = FileLocationId(checked_u64(row, "withheld_location_id")?);
+            let scan = ScanSessionId(checked_u64(row, "source")?);
             let &at = scans
                 .get(&scan)
                 .ok_or_else(|| VoomError::database("missing inventory hold source"))?;
-            starts.held.insert(id, at);
-            if let Some(high) = starts.high.get_mut(at + 1) {
+            self.held
+                .entry(id)
+                .and_modify(|by| *by = (*by).min(at))
+                .or_insert(at);
+            let prior = super::optional_scan_session_id(row, "prior")?;
+            if checked_u64(row, "inventory")? != 0
+                && (inventories.range(..scan).next_back().copied() > prior
+                    || optional_timestamp_column(row, "prior_time")?
+                        != Some(timestamp_column(row, "modified_at")?))
+            {
+                self.lookups.entry(id).or_default().push(at);
+            }
+            if let Some(high) = self.high.get_mut(at + 1) {
                 *high = (*high).max(Some(id));
             }
         }
         let mut highest = None;
-        for high in &mut starts.high {
+        for high in &mut self.high {
             highest = highest.max(*high);
             *high = highest;
         }
-        Ok(starts)
+        Ok(())
     }
 
     // Locations arrive in ID order. A start joins the excluding set
@@ -1190,6 +1250,11 @@ impl Starts {
         let allocated = self.high.partition_point(|&high| high < Some(id));
         let excluded = next(allocated);
         let mut witnesses = self.witnessed.remove(&id).unwrap_or_default();
+        if let Some(lookups) = self.lookups.remove(&id) {
+            witnesses.extend(lookups);
+            witnesses.sort_unstable();
+            witnesses.dedup();
+        }
         witnesses.extend(through);
         // When an active hold predates even the first exact mark,
         // a lower start after the listing proves a departure too.
@@ -1212,9 +1277,12 @@ impl Starts {
         let mut remaining = moves;
         let mut trips = Vec::new();
         for pair in witnesses.windows(2) {
-            let away = next(pair[0]);
-            if away < pair[1]
-                && let Some(back) = prior(pair[1])
+            // A fresh lookup follows its own start. An excluding
+            // mark there affects arrival, never a later departure.
+            let away = next(pair[0] + 1);
+            if away < n
+                && away <= pair[1]
+                && let Some(back) = prior(pair[1] + 1)
             {
                 let Some(left) = remaining.checked_sub(2) else {
                     return;
@@ -1223,8 +1291,8 @@ impl Starts {
                 trips.push((away, back));
             }
         }
-        let before = prior(first);
-        let arrival = if departed < first {
+        let before = prior(first + 1);
+        let arrival = if departed < n && departed <= first {
             2
         } else {
             u64::from(before.is_some_and(|at| at >= allocated))
@@ -1255,7 +1323,7 @@ impl Starts {
         // date, a later exclusion still demands a return after it.
         let mut until = through.unwrap_or(n);
         if !extra_trip && let Some(&last) = witnesses.last() {
-            until = until.min(next(last));
+            until = until.min(next(last + 1));
         }
         index.offer(from..until, asset);
     }
