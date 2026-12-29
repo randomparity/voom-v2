@@ -293,6 +293,9 @@ fn validate_evidence_metadata(
 ) -> Result<OffsetDateTime, VoomError> {
     let modified_at = parse_iso8601(&proof.modified_at)?;
     i64_from_u64(proof.size_bytes, "published inventory size")?;
+    for sidecar in &proof.sidecars {
+        i64_from_u64(sidecar.size_bytes, "published sidecar size")?;
+    }
     Ok(modified_at)
 }
 

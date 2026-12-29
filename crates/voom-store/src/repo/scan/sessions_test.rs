@@ -6547,6 +6547,11 @@ mod inventory {
         reject_superseded_sidecar("'$.size_bytes',json('9223372036854775808')").await;
     }
 
+    #[tokio::test]
+    async fn inventory_hold_path_oversized_named_member_is_corruption() {
+        reject_superseded_sidecar("'$.sidecars[0].size_bytes',json('9223372036854775808')").await;
+    }
+
     async fn reject_superseded_sidecar(change: &str) {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
