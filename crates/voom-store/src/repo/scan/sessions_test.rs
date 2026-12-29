@@ -8630,37 +8630,85 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_path_primary_pair_must_precede_immobile_displacement() {
-        for (displaced, moved) in [(true, false), (false, false), (true, true), (false, true)] {
+        for (moves, gone) in [(0, true), (1, false), (1, true), (2, true)] {
+            for displaced in [true, false] {
+                let (pool, db) = fresh_pool().await;
+                let mut w = Walks::from_database(pool.clone(), db).await;
+                w.legacy(film(1), false).await;
+                w.skip_film().await;
+                if moves == 0 {
+                    w.retire(w.location).await;
+                } else {
+                    if moves == 2 {
+                        w.move_film("temporary.mkv").await;
+                    }
+                    w.move_film("away.mkv").await;
+                }
+                // Marks 1,1,3. If primary 3 proves allocation of 2,
+                // a film that left the lookup address must have paid
+                // for arrival after 2 as well as its final rename.
+                if displaced {
+                    let successor = w.alias("film.mkv").await;
+                    if gone {
+                        w.retire(successor).await;
+                    }
+                }
+                w.tx.commit().await.unwrap();
+                seed_rooted_location(&pool, w.root, "other.mkv").await;
+                w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap();
+                if !displaced {
+                    let successor = w.alias("film.mkv").await;
+                    if gone {
+                        w.retire(successor).await;
+                    }
+                }
+                w.add_bundle(None).await;
+                if displaced && moves < 2 {
+                    w.reject_forged_hold(&pool).await;
+                } else {
+                    w.accept_possible_hold().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_pair_start_proves_earlier_displacement() {
+        for moves in [1, 2] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             w.legacy(film(1), false).await;
-            w.skip_film().await;
-            if moved {
-                w.move_film("away.mkv").await;
-            } else {
-                w.retire(w.location).await;
-            }
-            // No walk saw the successor. Its allocation nevertheless
-            // rules out any later primary coexisting with the film.
-            if displaced {
-                let successor = w.alias("film.mkv").await;
-                if !moved {
-                    w.retire(successor).await;
-                }
-            }
             w.tx.commit().await.unwrap();
             seed_rooted_location(&pool, w.root, "other.mkv").await;
             w.tx = crate::test_support::begin_test_immediate_tx(&pool)
                 .await
                 .unwrap();
-            if !displaced {
-                let successor = w.alias("film.mkv").await;
-                if !moved {
-                    w.retire(successor).await;
-                }
-            }
+            w.move_film("away.mkv").await;
+            let successor = w.alias("film.mkv").await;
+            w.retire(successor).await;
+            w.alias("high.mkv").await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv',epoch=1 WHERE id=?",
+            )
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            // Primary 2 is earlier than alias 3, but mark 4 proves
+            // the displacement before the writer independently.
+            let full = w.start(ScanScope::Full).await;
+            w.skip_both(full).await;
+            w.move_film("away.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
             w.add_bundle(None).await;
-            if displaced {
+            if moves == 1 {
                 w.reject_forged_hold(&pool).await;
             } else {
                 w.accept_possible_hold().await;

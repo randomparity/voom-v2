@@ -1097,7 +1097,8 @@ struct Primaries {
     scans: BTreeMap<ScanSessionId, usize>,
     assets: BTreeMap<FileLocationId, FileAssetId>,
     pinned: BTreeMap<InventoryEntryId, Pin>,
-    successors: BTreeMap<FileLocationId, FileLocationId>,
+    immobile: BTreeMap<(InventoryEntryId, FileLocationId), usize>,
+    one_move: BTreeMap<FileLocationId, Option<InventoryEntryId>>,
     eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
     impossible: BTreeSet<InventoryEntryId>,
     occupied: BTreeMap<InventoryEntryId, Arc<Occupants>>,
@@ -1759,6 +1760,9 @@ impl Primaries {
             (moves, retired.is_none().then_some(self.scans.len()))
         };
         let entry = super::optional_u64_column(row, "entry")?.map(InventoryEntryId);
+        if moves == 1 {
+            self.one_move.insert(id, entry);
+        }
         let lookup = entry
             .and_then(|entry| starts.bound.get(&(id, entry)))
             .filter(|&&(_, fresh)| fresh || moves < 2)
@@ -1910,13 +1914,26 @@ impl Primaries {
         {
             return false;
         }
-        let successor = self
-            .successors
-            .get(&id)
-            .copied()
-            .into_iter()
-            .chain(replacement)
-            .min();
+        // No moves, or just enough to leave this address. The
+        // film must have been here since allocation. Even an
+        // undated retiree then displaces it in allocation order.
+        let mut successor = replacement;
+        if (self.immobile.contains_key(&(entry, id))
+            || self.one_move.get(&id).is_some_and(|to| *to != Some(entry)))
+            && let Some((&(owner, next), &allocated)) = self
+                .immobile
+                .range((
+                    std::ops::Bound::Excluded((entry, id)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+            && owner == entry
+        {
+            if allocated <= pos {
+                return false;
+            }
+            successor = successor.into_iter().chain([next]).min();
+        }
         // An infeasible destination offers no visits, even when
         // the held address differs from the final destination.
         if !self.can_visit(id, entry, pos) {
@@ -2144,6 +2161,11 @@ impl Address {
         let mut visits = VisitWindows::default();
         let mut fixed = Changes::new();
         for c in &self.locations {
+            if c.immobile
+                && let Some(entry) = self.entry
+            {
+                index.immobile.insert((entry, c.id), c.allocated);
+            }
             visits.0.extend(c.window);
             if let Some(stay) = c.required {
                 // SQLite only enforces uniqueness for live locations.
@@ -2199,7 +2221,6 @@ impl Address {
                 start = earliest;
                 immobile.next();
                 if let Some(next) = immobile.peek() {
-                    index.successors.insert(c.id, next.id);
                     end = end.min(next.allocated);
                 }
                 if let Some(stay) = c.required {
