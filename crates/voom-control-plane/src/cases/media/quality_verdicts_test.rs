@@ -1,6 +1,8 @@
 use time::Duration;
 use voom_core::ErrorCode;
 use voom_core::ids::OriginalSwapId;
+use voom_core::quality_score::QualityLimit;
+use voom_policy::CompiledScoreVideoOperation;
 use voom_store::repo::issues::IssueFilter;
 
 use super::*;
@@ -522,6 +524,11 @@ async fn an_older_check_that_ends_late_leaves_the_issue_alone() {
     assert_eq!(library.open_issues().await, [""; 0]);
 }
 
+fn policy_score(statement: &str) -> CompiledScoreVideoOperation {
+    let policy = voom_policy::compile_policy(&scoring(statement)).unwrap();
+    policy.policy.score_video().unwrap().clone()
+}
+
 #[tokio::test]
 async fn a_policy_without_limits_does_not_hide_a_low_file() {
     let library = Library::with_limits("review").await;
@@ -556,6 +563,14 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
     let path = library.converted().await;
     let shown = cp.newest_quality_check(&path, None).await.unwrap();
     assert_eq!(shown, low[0]);
+    let list = async |limits: &[QualityLimit]| {
+        let listed = cp.list_quality_checks(None, limits, None).await;
+        listed.unwrap()
+    };
+    assert_eq!(list(&[]).await, low);
+    let limit = policy_score("require vmaf.average >= 93").require;
+    let missed = list(&limit).await;
+    assert_eq!(missed[0].check, low[0].check);
 
     // The user has decided, so now the newest scores are shown.
     cp.accept_quality(&path, None).await.unwrap();
@@ -566,6 +581,26 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
     let policy = voom_policy::compile_policy(&scoring("require vmaf.average >= 93")).unwrap();
     let planned = cp.video_scoring_for_planning(&policy.policy, &[CONVERTED]);
     assert_eq!(planned.await.unwrap(), []);
+}
+
+/// The newest check with limits decides about a file, so the first policy needs its own again.
+#[tokio::test]
+async fn a_policy_does_not_take_the_verdict_of_another_one() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9000).await;
+    scoring_worker(cp, 7, &["xpsnr"]).await;
+    run(cp, OPEN_JOB_91).await;
+    let second = policy_score("require xpsnr.average >= 30");
+    let check = cp.check_for_run(JobId(91), CONVERTED, &second).await;
+    check.unwrap().unwrap().unwrap();
+    library.score("xpsnr", 4000).await;
+
+    let first = policy_score("require vmaf.average >= 93");
+    let again = cp.check_for_run(JobId(91), CONVERTED, &first).await;
+
+    assert!(again.unwrap().unwrap().is_some());
+    assert_refused(library.request().await, ErrorCode::Conflict, "");
 }
 
 #[tokio::test]

@@ -442,9 +442,9 @@ impl ControlPlane {
         })
     }
 
-    /// The newest check of each file that has one, by path. With `limits`, only those that miss one
-    /// of them or have no value for it, and with `verdict` only those that have it; both the worst
-    /// first.
+    /// The check of each file that has one, by path: the one that is shown for it, or with `limits` the
+    /// newest one with all their scorers. With `limits`, only those that miss one of them or have no
+    /// value for it, and with `verdict` only those that have it; both the worst first.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] for an unknown job, and database errors.
@@ -479,6 +479,21 @@ impl ControlPlane {
                     continue;
                 }
             }
+            let version = record.file_version_id;
+            let better = if verdict.is_some() {
+                None
+            } else if limits.is_empty() {
+                self.shown_check_in_tx(&mut tx, version).await?
+            } else {
+                let has = |check: &QualityCheckRecord, limit: &QualityLimit| {
+                    let mut scorers = check.scorers.iter();
+                    scorers.any(|scorer| scorer.scorer == limit.scorer)
+                };
+                let earlier = checks.of_version_in_tx(&mut tx, version).await?;
+                let mut earlier = earlier.into_iter();
+                earlier.find(|check| limits.iter().all(|limit| has(check, limit)))
+            };
+            let record = better.unwrap_or(record);
             found.push(self.explained_check_in_tx(&mut tx, record).await?);
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));

@@ -150,9 +150,8 @@ impl ControlPlane {
         let Some(files) = self.with_original_in_tx(tx, version).await? else {
             return Ok(Scoring::Nothing);
         };
-        // The newest one can be of another policy, which asked for something else.
         let checks = self.quality_checks().of_version_in_tx(tx, version).await?;
-        let Some(check) = checks.into_iter().find(|check| answers(check, score)) else {
+        let Some(check) = answer(checks, score) else {
             return Ok(Scoring::Request(Box::new(files)));
         };
         let id = check.id;
@@ -362,12 +361,24 @@ impl ControlPlane {
     }
 }
 
-/// Whether a check has or will have what the statement asks for. The limits may be others: a changed
-/// limit alone does not score a file again.
-fn answers(check: &QualityCheckRecord, score: &CompiledScoreVideoOperation) -> bool {
-    let has_limits = check.limits.is_some() || score.require.is_empty();
-    let has = |wanted: &String| check.scorers.iter().any(|scorer| scorer.scorer == *wanted);
-    has_limits && (check.failed.is_some() || score.scorers().iter().all(has))
+/// The one of `checks`, the newest first, that has or will have what the statement asks for. The limits
+/// may be others: a changed limit alone does not score a file again.
+fn answer(
+    checks: Vec<QualityCheckRecord>,
+    score: &CompiledScoreVideoOperation,
+) -> Option<QualityCheckRecord> {
+    let newest = checks.first()?.id;
+    let wanted = score.scorers();
+    let answers = |check: &QualityCheckRecord| {
+        let has = |wanted: &String| check.scorers.iter().any(|scorer| scorer.scorer == *wanted);
+        (check.failed.is_some() && check.id == newest) || wanted.iter().all(has)
+    };
+    let mut checks = checks.into_iter();
+    if score.require.is_empty() {
+        return checks.find(answers);
+    }
+    // The newest check with limits decides about the file, so an older one does not count.
+    checks.find(|check| check.limits.is_some()).filter(answers)
 }
 
 impl NodeScorers {

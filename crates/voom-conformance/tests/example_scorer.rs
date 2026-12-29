@@ -287,6 +287,20 @@ async fn example_is_not_silent_for_longer_than_the_agent_waits() {
     assert_eq!(failed, [""; 0]);
 }
 
+#[test]
+fn example_reads_all_lines_of_a_tool_that_has_ended() {
+    let text = "import time, voom_worker as w\nw.OPEN_OUTPUT_SECONDS = 1\nlines = []\n\
+         def slow(line):\n    time.sleep(0.01)\n    lines.append(line)\n\
+         w.run_tool(['/bin/sh', '-c', 'i=0; while [ $i -lt 300 ]; do echo $i; i=$((i+1)); done'],\
+         print, slow, print)\nassert len(lines) == 300, len(lines)\n";
+    let output = Command::new(tool("python3"))
+        .args(["-B", "-c", text])
+        .env("PYTHONPATH", example_folder())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// A script that starts its tool without `exec` leaves it behind, with the output open.
 #[cfg(unix)]
 #[test]

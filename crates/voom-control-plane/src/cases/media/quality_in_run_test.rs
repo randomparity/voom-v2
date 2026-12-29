@@ -78,6 +78,14 @@ async fn only_a_converted_file_without_these_scores_is_due() {
     // A failure is a result too.
     assert_eq!(due(&cp, "record vmaf").await, []);
 
+    // But an old one says nothing about scorers that it does not name.
+    run(
+        &cp,
+        "UPDATE quality_checks SET failed = 'no snapshot' WHERE id = 1",
+    )
+    .await;
+    assert_eq!(due(&cp, "record banding").await, [CONVERTED]);
+
     run(&cp, "DELETE FROM quality_check_scorers").await;
     run(&cp, "DELETE FROM quality_checks").await;
     assert_eq!(due(&cp, "record vmaf").await, [CONVERTED]);

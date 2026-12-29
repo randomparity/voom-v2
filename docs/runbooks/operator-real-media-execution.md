@@ -803,10 +803,9 @@ phase quality {
 - If a scorer is removed during a run, no further file is encoded. A file that the run has encoded
   already is finished and counts as `not_scored`. A file from an earlier run is blocked until the
   scorer is there.
-- A later policy without limits does not end a review. The limits, scores and decision of a converted
-  file also count for a file that is made from it, until that one is scored.
-  The run also scores for the earlier limits, unless a scorer for them is not there: then it does not
-  wait for that one, and the earlier result stays.
+- The newest check with limits decides about a file. A later policy without limits only records its
+  scores, and does not end a review. The limits, scores and decision of a converted file also count for
+  a file that is made from it, until that one is scored with limits.
 - Video with a changing frame rate keeps every frame, because frames are compared by position.
 
 Scoring reads the whole film once more. An episode takes about five minutes with all three scorers.
@@ -1316,8 +1315,8 @@ VMAF does not see banding, so look at both. Without `--scorer <NAME>` all scorer
 are used.
 
 `voom quality show "<path>"` shows the newest scores with the times of the weakest scenes.
-`voom quality list` shows the newest scores of every file, and `--require` keeps only the files that
-miss a limit, the worst first. This uses the stored scores and is fast:
+`voom quality list` shows the newest scores of every file. If you still have to decide about a file, both
+show the scores that did not pass. `--require` keeps only the files that miss a limit, the worst first. This uses the stored scores and is fast:
 
 ```bash
 voom quality list --require "vmaf.worst_scenes >= 88" --require "banding.added <= 2"

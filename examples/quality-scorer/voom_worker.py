@@ -122,9 +122,11 @@ def run_tool(command, progress, on_output, on_log):
         while True:
             reading = [reader for reader in readers if reader.is_alive()]
             if tool.poll() is not None:
-                ended = ended or time.monotonic()
-                # Another program can still have the output open.
-                if not reading or time.monotonic() - ended > OPEN_OUTPUT_SECONDS:
+                now = time.monotonic()
+                ended = ended or now
+                # Another program can still have the output open, and even write to it.
+                silent = now - max(ended, heard) > OPEN_OUTPUT_SECONDS
+                if not reading or silent or now - ended > LONGEST_SILENCE_SECONDS:
                     break
             if reading:
                 reading[0].join(pause)
