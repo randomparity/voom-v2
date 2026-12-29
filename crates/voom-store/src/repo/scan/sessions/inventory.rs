@@ -806,7 +806,11 @@ impl History {
                         GROUP BY o.batch_sequence,o.ordinal
                         ORDER BY o.batch_sequence,o.ordinal LIMIT ?5
                      )
-                     SELECT m.*,o.evidence_json
+                     SELECT m.*,o.evidence_json,
+                            EXISTS (SELECT 1 FROM json_each(o.evidence_json,'$.sidecars') s
+                                    WHERE s.type <> 'object' OR
+                                          json_type(s.value,'$.provider_relative_locator') IS NOT 'text')
+                            AS invalid_members
                      FROM matches m CROSS JOIN scan_observations o
                        ON o.scan_session_id=?1 AND o.batch_sequence=m.batch_sequence AND o.ordinal=m.ordinal
                      ORDER BY m.batch_sequence,m.ordinal",
@@ -825,6 +829,11 @@ impl History {
                         i64_from_u64(checked_u64(row, "batch_sequence")?, "sidecar batch")?,
                         i64_from_u64(checked_u64(row, "ordinal")?, "sidecar ordinal")?,
                     );
+                    // Serde also accepts positional structs. SQLite needs a named
+                    // locator on every sibling for its retirement exclusion.
+                    if checked_u64(row, "invalid_members")? != 0 {
+                        return Err(VoomError::database("invalid inventory sidecar object"));
+                    }
                     let evidence = voom_core::ScanObservationEvidence::parse_database(
                         &string_column(row, "evidence_json")?,
                     )

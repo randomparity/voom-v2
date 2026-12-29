@@ -6440,6 +6440,20 @@ mod inventory {
                 observation("primary.mkv")
             };
             w.record(walk, vec![other], false).await.unwrap();
+            if explicit {
+                // Key and value escapes must resolve to the same locator
+                // for SQLite's retirement query and the historical reader.
+                let changed = sqlx::query(
+                    r#"UPDATE scan_observations SET evidence_json=replace(evidence_json,
+                        '"provider_relative_locator":"film.mkv"',
+                        '"\u0070rovider_relative_locator":"\u0066ilm.mkv"')
+                        WHERE evidence_json LIKE '%"provider_relative_locator":"film.mkv"%'"#,
+                )
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            }
             w.finish(walk).await;
             assert_eq!(w.proof().await, (None, Some(w.location)));
             let id = w.start(ScanScope::Inventory).await;
@@ -6578,6 +6592,17 @@ mod inventory {
         ] {
             reject_superseded_sidecar(change).await;
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_requires_named_sidecar_locators() {
+        // Serde can read these four values positionally. SQLite would
+        // see a NULL beside film and prevent unrelated retirements.
+        reject_superseded_sidecar(
+            "'$.sidecars[1]',json_array('other.srt','trailer',lower(hex(zeroblob(32))),1)",
+        )
+        .await;
+        reject_superseded_sidecar("'$.sidecars[1].provider_relative_locator',42").await;
     }
 
     #[tokio::test]
