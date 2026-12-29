@@ -18,7 +18,8 @@ folders could therefore not be one library root: the copies in these folders bec
    any number of folders, also none. Every other character stands for itself. A pattern without `/`
    matches a name at any depth, another one the path from the root. Case counts.
 3. Include patterns select main files. Their sidecars come with them. A sidecar of a file that is left
-   out is left out too, and does not go to another file. Exclude patterns win.
+   out is left out too, and does not go to another file. An excluded folder is not opened, so its
+   files are not known: a sidecar outside it is matched as if they did not exist. Exclude patterns win.
 4. A file that the patterns leave out counts as not seen. The next successful full scan marks it as
    absent if VOOM knew it. Files on disk do not change.
 5. A pattern that can match nothing, such as `/trash`, is refused when it is set. If one was stored
@@ -32,6 +33,9 @@ The other settings that ADR 0027 stored stay without effect: depth, hidden files
 
 - Roots that already have patterns are scanned with them from now on. Their next full scan can mark
   files as absent.
+- The patterns also apply to files that VOOM made. If they leave out a converted file in the same root,
+  the next full scan marks it as absent, and a later run converts the original again. The extension
+  list of a root has the same effect. The help and the runbook say so.
 - The scan ticket and the worker request have a new field. It is left out of the worker request when
   there are no patterns. A node agent from before this change ignores it, so update the agents too.
 
@@ -42,5 +46,7 @@ The other settings that ADR 0027 stored stay without effect: depth, hidden files
   can be many times larger than the library.
 - **Keep known files that a pattern now leaves out.** judgment: they would stay selectable for
   conversions, though the user has just excluded them.
+- **Keep files that VOOM made, whatever the patterns say.** judgment: a user who excludes a folder with
+  converted files would still see them, and no scan would check that they are there.
 - **Apply the setting for hidden files as well.** judgment: its default is `ignore`, so it would remove
   files from existing libraries without a choice by the user.

@@ -482,6 +482,11 @@ matches. Exclude patterns win. An update replaces all patterns of its kind; `--c
 `--clear-exclude-globs` remove them. The next successful full scan marks known files that the patterns
 leave out as absent, so VOOM no longer converts them. It does not change the files themselves.
 
+The patterns must also match the files that VOOM makes in this root. With only `--include-glob '*.avi'`,
+a converted `.mkv` file is not seen, and a later run converts its original again. The same is true of
+`--extension`. Update the node agents before you use patterns: an older agent ignores them and scans
+everything.
+
 Files become usable while the scan runs: each accepted batch publishes its files
 at once ([ADR 0144](../adr/0144-batch-time-scan-publication.md)). Section 5 shows
 how to select one file. Publishing starts no work by itself.
