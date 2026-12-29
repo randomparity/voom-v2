@@ -17,6 +17,8 @@ for explicit sidecars and locations above the start mark.
 Check the film at that writer. A forced stay by another location blocks
 its address even when a primary is available elsewhere. A film bound to
 its final address cannot return after displacement without enough moves.
+A final visit at another address cannot also explain this lookup.
+An immobile replacement can limit the primary even if the film moved.
 Allow arrivals after the writer where the witnesses permit them.
 Use the latest allocation bound and the next immobile ID to constrain
 an immobile predecessor. A proposed primary also proves allocation of
@@ -45,7 +47,7 @@ Use isolated SQLite histories. Cover marks 3,1,2,2 with a forced alias
 still present or gone, delayed arrival, affordable return, lookup pins,
 replacement order and deadlines, distinct alternatives and existing
 primary controls. Compare bounded choices to exhaustive filtering on
-generated inputs. Preserve alias, exclusion, SQLite and #1409 work bounds.
+generated inputs and bound tree nodes visited per operation. Preserve alias, exclusion, SQLite and #1409 work bounds.
 Check database errors before count conflicts for both counts and compare
 state after the caller commits.
 
