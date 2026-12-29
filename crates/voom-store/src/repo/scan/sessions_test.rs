@@ -8797,13 +8797,23 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_path_primary_pair_needs_time_at_a_shared_destination() {
-        for (primary_epoch, film_epoch, alternate) in
-            [(2, 3, false), (3, 3, false), (2, 4, false), (2, 3, true)]
-        {
+        for (primary_epoch, film_epoch, alternate, aliases) in [
+            (2, 3, false, 0),
+            (3, 3, false, 0),
+            (2, 4, false, 0),
+            (2, 3, true, 0),
+            (2, 3, false, 1),
+            (2, 3, false, 64),
+        ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             let primary = w.location;
             w.move_film("other.mkv").await;
+            // The lower ID will still be on this root at mark 1,
+            // whereas an alias may release the destination earlier.
+            for i in 0..aliases {
+                w.alias(&format!("alias-{i}.mkv")).await;
+            }
             w.tx.commit().await.unwrap();
             w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
             w.tx = crate::test_support::begin_test_immediate_tx(&pool)
@@ -8822,6 +8832,16 @@ mod inventory {
                 .execute(w.tx.raw_conn())
                 .await
                 .unwrap();
+            if aliases > 0 {
+                sqlx::query(
+                    "UPDATE file_locations SET retired_at=observed_at, epoch=2 WHERE id>? AND id<?",
+                )
+                .bind(primary)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            }
             w.unread_walk(&["film.mkv", "other.mkv"]).await;
             w.retire(w.location).await;
             let seen = w.start(ScanScope::Inventory).await;
@@ -8832,9 +8852,9 @@ mod inventory {
             // 1, by which point the film must have renamed and retired.
             sqlx::query(
                 "UPDATE file_locations SET provider_relative_locator='final.mkv',
-                 epoch=CASE WHEN id=? THEN ? ELSE ? END WHERE id<=?",
+                 epoch=CASE WHEN id<? THEN ? ELSE ? END WHERE id<=?",
             )
-            .bind(primary)
+            .bind(w.location)
             .bind(primary_epoch)
             .bind(film_epoch)
             .bind(w.location)
@@ -8850,7 +8870,7 @@ mod inventory {
                 w.retire(other).await;
             }
             w.add_bundle(None).await;
-            if primary_epoch == 2 && film_epoch == 3 && !alternate {
+            if primary_epoch == 2 && film_epoch == 3 && !alternate && aliases == 0 {
                 w.reject_forged_hold(&pool).await;
             } else {
                 w.accept_possible_hold().await;
