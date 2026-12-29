@@ -8685,6 +8685,73 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_reserves_future_round_trips_before_arrival() {
+        for (earlier, moves) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "away.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let alias = w.alias("film.mkv").await;
+            w.legacy(film(1), false).await;
+            // Marks 3,3,1,2 force film 2 to arrive after alias 3
+            // vacates the address, then leave and return. An earlier
+            // lower start pays for the arrival independently.
+            if earlier {
+                w.retire(alias).await;
+                w.retire(w.location).await;
+                let low = w.start(ScanScope::Inventory).await;
+                w.interrupt(low).await;
+                sqlx::query("UPDATE file_locations SET retired_at=NULL WHERE id=?")
+                    .bind(w.location)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            if earlier {
+                w.alias("high.mkv").await;
+            }
+            let full = w.start(ScanScope::Full).await;
+            let mut input = w.completion_input(full).await;
+            for path in ["other.mkv", "away.mkv", "film.mkv"] {
+                input
+                    .unread
+                    .push(observation(path).provider_relative_locator);
+            }
+            let prepared = w
+                .repo
+                .prepare_completion_in_tx(&mut w.tx, input)
+                .await
+                .unwrap();
+            w.repo.complete_in_tx(&mut w.tx, prepared).await.unwrap();
+            if !earlier {
+                w.retire(alias).await;
+            }
+            w.retire(w.location).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            sqlx::query("UPDATE file_locations SET retired_at=NULL,epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if moves == 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_must_precede_immobile_displacement() {
         for (moves, gone) in [(0, true), (1, false), (1, true), (2, true)] {
             for displaced in [true, false] {

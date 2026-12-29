@@ -152,7 +152,14 @@ fn inventory_hold_path_primary_pair_earlier_stays_and_deadlines_bound_departure(
     // Compare every interval to a direct walk. A visit after
     // start i+1 can wait only until the exclusion at i+3.
     for by in 0..n {
-        index.one_move.insert(film, (None, by));
+        index.initial.insert(
+            film,
+            InitialStay {
+                allocated: by,
+                until: n,
+                except: None,
+            },
+        );
         for pos in by..n {
             let blocked = (0..n)
                 .step_by(4)
@@ -161,6 +168,45 @@ fn inventory_hold_path_primary_pair_earlier_stays_and_deadlines_bound_departure(
             let possible = index.protects(ScanSessionId(pos as u64), entry, film, None);
             assert_eq!(possible, !blocked, "allocation {by}, lookup {pos}");
             assert!(WINDOW_COMPARISONS.get() <= 6);
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_path_primary_pair_repeated_trips_preserve_the_initial_arrival_cost() {
+    let film = FileLocationId(2);
+    let high = Some(FileLocationId(3));
+    let low = Some(FileLocationId(1));
+    for trips in 1..=32 {
+        for extra in 0..=1 {
+            let mut starts = Starts::default();
+            // Each intermediate return is witnessed by a fresh lookup.
+            // An exact live mark before another lower start would
+            // already contradict the independent watermark checks.
+            starts.ordered.extend([high, high]);
+            for i in 1..trips {
+                starts.ordered.extend([low, high]);
+                starts.lookups.entry(film).or_default().push(2 * i + 1);
+            }
+            starts.ordered.extend([low, Some(film)]);
+            let n = starts.ordered.len();
+            starts.witnessed.insert(film, vec![n - 1]);
+            starts.high = vec![high; n];
+            starts.marks.extend(
+                starts
+                    .ordered
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, m)| (m, i)),
+            );
+            let candidate = starts.candidate(film, (2 * trips + extra) as u64, Some(n), None);
+            assert!(candidate.affordable);
+            let stay = candidate.initial_stay(true, None);
+            assert_eq!(
+                stay.map(|s| (s.allocated, s.until)),
+                (extra == 0).then_some((0, 2))
+            );
         }
     }
 }

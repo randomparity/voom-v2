@@ -1098,7 +1098,7 @@ struct Primaries {
     assets: BTreeMap<FileLocationId, FileAssetId>,
     pinned: BTreeMap<InventoryEntryId, Pin>,
     immobile: BTreeMap<(InventoryEntryId, FileLocationId), usize>,
-    one_move: BTreeMap<FileLocationId, (Option<InventoryEntryId>, usize)>,
+    initial: BTreeMap<FileLocationId, InitialStay>,
     eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
     impossible: BTreeSet<InventoryEntryId>,
     addresses: BTreeMap<InventoryEntryId, (Arc<Occupants>, VisitWindows)>,
@@ -1178,6 +1178,7 @@ struct Starts {
 struct Candidate {
     id: FileLocationId,
     allocated: usize,
+    excluded: usize,
     immobile: bool,
     affordable: bool,
     pin: Option<Pin>,
@@ -1207,6 +1208,15 @@ impl Endpoint {
 struct Stay {
     by: Endpoint,
     through: Endpoint,
+}
+
+// Before the first exclusion a lookup may have to use the
+// allocation address. A spare rename can also pay for a late
+// arrival if the lookup itself is at the final destination.
+struct InitialStay {
+    allocated: usize,
+    until: usize,
+    except: Option<InventoryEntryId>,
 }
 
 struct HeldVisit {
@@ -1263,10 +1273,17 @@ impl VisitAddress {
 }
 
 impl Candidate {
-    fn new(id: FileLocationId, allocated: usize, moves: u64, retirement: Option<usize>) -> Self {
+    fn new(
+        id: FileLocationId,
+        allocated: usize,
+        excluded: usize,
+        moves: u64,
+        retirement: Option<usize>,
+    ) -> Self {
         Self {
             id,
             allocated,
+            excluded,
             immobile: moves == 0,
             affordable: true,
             pin: None,
@@ -1280,6 +1297,29 @@ impl Candidate {
             }),
             visits: Vec::new(),
         }
+    }
+
+    fn initial_stay(&self, local: bool, entry: Option<InventoryEntryId>) -> Option<InitialStay> {
+        // Only the first visit can precede all paid arrivals. A
+        // return with no spare moves reserves the whole budget for
+        // subsequent trips. For other roots the final departure
+        // was already deducted before offering visits.
+        let (range, kind) = self.visits.first()?;
+        let until = range.end.min(self.excluded);
+        if range.start >= until {
+            return None;
+        }
+        let except = match kind {
+            VisitAddress::Return(_) => None,
+            VisitAddress::Fixed | VisitAddress::Final if !local => None,
+            VisitAddress::Rename if local => entry,
+            _ => return None,
+        };
+        Some(InitialStay {
+            allocated: self.allocated,
+            until,
+            except,
+        })
     }
 
     // A protection visit can require an extra trip. Charge it
@@ -1539,7 +1579,7 @@ impl Starts {
         // a lower start after the listing proves a departure too.
         let departed = self.held.get(&id).map_or(n, |&at| next(at + 1));
         let retirement = through.filter(|&at| at < n);
-        let mut candidate = Candidate::new(id, allocated, moves, retirement);
+        let mut candidate = Candidate::new(id, allocated, excluded, moves, retirement);
         let Some(&first) = witnesses.first() else {
             // With no dated endpoint the location can vanish before
             // an exclusion, or spend a move arriving after it.
@@ -1765,8 +1805,8 @@ impl Primaries {
             .filter(|&&(_, fresh)| fresh || moves < 2)
             .map(|&(at, _)| at);
         let mut candidate = starts.candidate(id, budget, through, lookup);
-        if moves == 1 {
-            self.one_move.insert(id, (entry, candidate.allocated));
+        if let Some(stay) = candidate.initial_stay(destination == root, entry) {
+            self.initial.insert(id, stay);
         }
         if destination == root {
             let address = addresses.entry(path).or_default();
@@ -1908,15 +1948,16 @@ impl Primaries {
         if self.impossible.contains(&entry) {
             return false;
         }
-        // If the only move is reserved for departure, the film
-        // cannot arrive later. Extend the lookup back to allocation,
-        // even when a competing alias has since left.
-        let departure = self
-            .one_move
+        // If later departures exhaust the budget, extend the lookup
+        // back to allocation, even when a competing alias has left.
+        let initial = self
+            .initial
             .get(&id)
-            .and_then(|&(to, by)| (to != Some(entry)).then_some(Endpoint(by, Phase::Start)));
+            .filter(|stay| pos < stay.until && stay.except != Some(entry));
         if let Some((occupied, visits)) = self.addresses.get(&entry) {
-            let from = departure.unwrap_or(Endpoint(pos, Phase::Writer));
+            let from = initial.map_or(Endpoint(pos, Phase::Writer), |stay| {
+                Endpoint(stay.allocated, Phase::Start)
+            });
             if occupied
                 .range(from..)
                 .next()
@@ -1929,7 +1970,7 @@ impl Primaries {
         // Even an undated immobile retiree can displace a film
         // that occupied this address since allocation.
         let mut successor = replacement;
-        if (self.immobile.contains_key(&(entry, id)) || departure.is_some())
+        if (self.immobile.contains_key(&(entry, id)) || initial.is_some())
             && let Some((&(owner, next), &allocated)) = self
                 .immobile
                 .range((
