@@ -32,12 +32,23 @@ before the writer in that walk. A retirement holds through its writer.
 
 If the primary finishes at lookup, it must be able to arrive after the
 film leaves. For a shared destination try each visit order. Retain the
-last required presence and latest possible arrival for each. If the
-film needs both moves to leave the root and return after a late release,
-check that it can keep the lookup until its last witness. Preserve
-feasible orders where an undated retirement may go first.
+last required presence and latest possible arrival for each. For either
+role, distinguish spending one move to arrive before the next excluding
+start from spending two to leave the root and return after it. An early
+displacement costs another move. With two moves, admit the late option
+only if the location can keep its waiting address through its last
+required root visit. A fresh hold can fix that address for the primary.
+Resolve its deadline before indexing the offer. Keep the early option
+when affordable, even if the waiting address must be vacated. For the
+film, apply the same rule at selection using the chosen lookup and
+allocation. Preserve feasible orders with an undated retirement.
 
-**C4.** An interval contributes to logarithmically many writer nodes.
+**C4.** Store one latest feasible arrival per offer. For the same
+release, a later deadline covers earlier slots. A forced return still
+requires the waiting site until the last witness. A two-move ordinary
+arrival can yield before that witness and still arrive before exclusion.
+
+An interval contributes to logarithmically many writer nodes.
 At each node keep low IDs at three distinct destinations, repeating
 after excluding each represented asset. This handles unrelated offers
 after excluding the film's asset and two addresses. For competing sites
@@ -58,6 +69,11 @@ as corruption before either request count can cause a conflict or
 mutation. Commit after rejection and compare stored references and
 session status. Compare generated indexed choices to direct filtering,
 count work with growing alias sets and retain SQLite and #1409 checks.
+For starts 2, 2, 3, 2, 1, empty, a successor at the primary's waiting
+site displaces it before its last witness. If film 1 blocks the final
+address until mark 1, primary 2 needs three moves. Accept a third move
+or an alias at another address. Vary the ordinary deadline and the
+displacement in the direct comparisons.
 
 ## Failure model
 

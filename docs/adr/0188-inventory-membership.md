@@ -121,7 +121,10 @@ Check allocation, release and arrival deadlines at both destinations,
 including locators outside inventory. Keep earlier releases by higher
 IDs. A prior lookup can pin the primary to its waiting address with
 only one move left. If each needs the other to move first, require
-a spare move or a different primary.
+a spare move or a different primary. A location that yields its
+waiting address before its last required root visit has spent one
+move. Allow an ordinary arrival before exclusion with one move left.
+A later departure from the root and return costs two more moves.
 
 - **Check the two renames independently.** verified: [#1433 review 4](https://github.com/randomparity/voom-v2/issues/1433#issuecomment-8199812285)
   shows two live locations that could only exchange occupied addresses.
