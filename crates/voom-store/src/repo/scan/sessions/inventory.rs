@@ -1100,6 +1100,7 @@ struct Candidate {
     id: FileLocationId,
     allocated: usize,
     immobile: bool,
+    affordable: bool,
     required: Option<Stay>,
     window: Option<(Endpoint, usize)>,
     visits: Vec<(std::ops::Range<usize>, VisitAddress)>,
@@ -1169,6 +1170,7 @@ impl Candidate {
             id,
             allocated,
             immobile: moves == 0,
+            affordable: true,
             window: None,
             required: retirement.map(|at| {
                 let writer = Endpoint(at, Phase::Writer);
@@ -1438,6 +1440,7 @@ impl Starts {
                 && let Some(back) = prior(pair[1] + 1)
             {
                 let Some(left) = remaining.checked_sub(2) else {
+                    candidate.affordable = false;
                     return candidate;
                 };
                 remaining = left;
@@ -1452,6 +1455,7 @@ impl Starts {
             u64::from(before.is_some_and(|at| at >= allocated))
         };
         if remaining < arrival {
+            candidate.affordable = false;
             return candidate;
         }
         let mut from = before.unwrap_or(0);
@@ -1794,6 +1798,11 @@ struct Address {
 
 impl Address {
     fn stays_fit(&self, occupied: &Occupants, visits: &VisitWindows, n: usize) -> bool {
+        // Missing the budget for a compulsory move invalidates the
+        // destination, even if another location could offer a visit.
+        if self.locations.iter().any(|c| !c.affordable) {
+            return false;
+        }
         // An immobile successor must fit by its allocation,
         // even if the protection writer preceded that deadline.
         let mut release = 0;

@@ -7608,22 +7608,46 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_path_primary_forced_arrival_reserves_the_destination() {
-        for (witnessed, spare) in [(true, false), (true, true), (false, false)] {
+        check_primary_arrival(false).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_primary_forced_return_reserves_the_destination() {
+        check_primary_arrival(true).await;
+    }
+
+    async fn check_primary_arrival(returning: bool) {
+        let cost = if returning { 2 } else { 1 };
+        for (witnessed, moves) in [
+            (true, cost - 1),
+            (true, cost),
+            (true, cost + 1),
+            (false, cost),
+        ] {
             let (pool, db) = fresh_pool().await;
             let mut w = Walks::from_database(pool.clone(), db).await;
             let alias = w.alias("away.mkv").await;
+            if returning {
+                // Before the listing this exact mark proves the alias
+                // was local. Model its temporary absence with retirement
+                // since the mark's foreign key pins its final root.
+                let early = w.start(ScanScope::Inventory).await;
+                w.interrupt(early).await;
+                w.retire(alias).await;
+            } else {
+                w.tx.commit().await.unwrap();
+                let other = seed_second_root(&pool).await;
+                w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE file_locations SET storage_root_id=? WHERE id=?")
+                    .bind(i64::try_from(other.0).unwrap())
+                    .bind(alias)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
             let high = w.alias("high.mkv").await;
-            w.tx.commit().await.unwrap();
-            let other = seed_second_root(&pool).await;
-            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE file_locations SET storage_root_id=? WHERE id=?")
-                .bind(i64::try_from(other.0).unwrap())
-                .bind(alias)
-                .execute(w.tx.raw_conn())
-                .await
-                .unwrap();
             w.add_bundle(None).await;
             w.legacy(film(1), false).await;
             w.retire(high).await;
@@ -7638,7 +7662,7 @@ mod inventory {
                 .await
                 .unwrap();
             w.retire(primary).await;
-            let arrive = "UPDATE file_locations SET storage_root_id=?,
+            let arrive = "UPDATE file_locations SET storage_root_id=?, retired_at=NULL,
                 provider_relative_locator='other.mkv', epoch=? WHERE id=?";
             let mut walk = None;
             if !witnessed {
@@ -7646,7 +7670,7 @@ mod inventory {
             }
             sqlx::query(arrive)
                 .bind(i64::try_from(w.root.0).unwrap())
-                .bind(1 + i64::from(spare))
+                .bind(moves)
                 .bind(alias)
                 .execute(w.tx.raw_conn())
                 .await
@@ -7658,7 +7682,8 @@ mod inventory {
             // The exact mark followed by live state pins the address.
             // A later delivery or a spare rename leaves room for the primary.
             w.skip_both(full).await;
-            if witnessed && !spare {
+            // Fewer moves cannot make this destination available again.
+            if witnessed && moves <= cost {
                 w.reject_forged_hold(&pool).await;
             } else {
                 w.accept_possible_hold().await;
