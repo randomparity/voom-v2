@@ -10,6 +10,7 @@ use voom_core::{
 use voom_events::payload::TicketFailedTerminalPayload;
 use voom_events::{Event, SubjectType};
 use voom_store::StoreTx;
+use voom_store::repo::execution::tickets::Ticket;
 use voom_store::repo::issues::LowQualityIssueDraft;
 use voom_store::repo::media::identity::FileVersion;
 use voom_store::repo::media::quality_checks::{CheckLimits, QualityCheckRecord, QualityDecision};
@@ -103,32 +104,48 @@ impl ControlPlane {
         let now = self.clock().now();
         let checks = self.quality_checks();
         for id in checks.waiting_tickets_in_tx(tx, asset, now).await? {
-            let tickets = self.tickets();
-            let ticket = tickets.get_in_tx(tx, id).await?;
+            let ticket = self.tickets().get_in_tx(tx, id).await?;
             let ticket =
                 ticket.ok_or_else(|| VoomError::database(format!("ticket {id} vanished")))?;
-            let attempt = ticket.attempt;
-            let failed = tickets
-                .fail_ready_before_lease_in_tx(tx, id, attempt, attempt + 1, now)
+            let class = FailureClass::UserCancellation;
+            self.end_waiting_ticket_in_tx(tx, &ticket, class, reason)
                 .await?;
-            append_event(
-                &self.events(),
-                tx,
-                SubjectType::Ticket,
-                Some(id.0),
-                now,
-                Event::TicketFailedTerminal(TicketFailedTerminalPayload {
-                    ticket_id: id,
-                    attempt: failed.attempt,
-                    max_attempts: failed.max_attempts,
-                    reason: reason.to_owned(),
-                    class: FailureClass::UserCancellation,
-                    issue_id: None,
-                }),
-            )
-            .await?;
             self.fail_quality_check_in_tx(tx, id, reason).await?;
         }
+        Ok(())
+    }
+
+    /// Ends a ticket that no worker has started. That needs no issue: it only fails to tell the user
+    /// something about a file.
+    pub(super) async fn end_waiting_ticket_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: &Ticket,
+        class: FailureClass,
+        reason: &str,
+    ) -> Result<(), VoomError> {
+        let now = self.clock().now();
+        let attempt = ticket.attempt;
+        let failed = self
+            .tickets()
+            .fail_ready_before_lease_in_tx(tx, ticket.id, attempt, attempt + 1, now)
+            .await?;
+        append_event(
+            &self.events(),
+            tx,
+            SubjectType::Ticket,
+            Some(ticket.id.0),
+            now,
+            Event::TicketFailedTerminal(TicketFailedTerminalPayload {
+                ticket_id: ticket.id,
+                attempt: failed.attempt,
+                max_attempts: failed.max_attempts,
+                reason: reason.to_owned(),
+                class,
+                issue_id: None,
+            }),
+        )
+        .await?;
         Ok(())
     }
 

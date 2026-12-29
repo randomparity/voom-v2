@@ -871,7 +871,9 @@ impl SqliteTicketRepo {
         at_ms: u64,
     ) -> Result<Option<TicketId>, VoomError> {
         let version = i64_from_u64(version.0, concat!(module_path!(), ": version"))?;
-        let at_ms = i64_from_u64(at_ms, concat!(module_path!(), ": at_ms"))?;
+        let Ok(at_ms) = i64::try_from(at_ms) else {
+            return Ok(None);
+        };
         sqlx::query_scalar::<_, i64>(
             "SELECT id FROM tickets WHERE kind = ? AND state <> 'failed' \
                  AND json_extract(payload, '$.rendered_payload.source_file_version_id') = ? \

@@ -1350,6 +1350,7 @@ The page lists every file with its result, its size before and after, and its sc
 Files that need a look come first. Below the list, each file has pictures of up to three of its weakest
 scenes. Switch between the original and the converted file to see the difference. The page has no
 scripts and loads nothing, so you can send it to someone else. It contains the paths of the files.
+Each file adds up to 180 kB, so the page of a job with 1,000 files can have 180 MB.
 
 The pictures are smaller and more compressed than the videos, both in the same way. Judge fine detail
 and motion in the video itself.

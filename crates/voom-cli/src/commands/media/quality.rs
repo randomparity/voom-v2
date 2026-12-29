@@ -124,10 +124,22 @@ async fn write_report(
     }
     let report = cp.quality_report(job).await?;
     // Never replaces a file: the name can be that of a video by mistake.
-    let written = std::fs::File::create_new(output)
-        .and_then(|mut file| file.write_all(page(job, &report).as_bytes()));
-    written.map_err(|error| cannot(error.to_string()))?;
+    let page = page(job, &report);
+    create(output, |file| file.write_all(page.as_bytes()))
+        .map_err(|error| cannot(error.to_string()))?;
     Ok(report_data(output, report))
+}
+
+/// A new file, or none if it could not be written completely.
+fn create(
+    output: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = std::fs::File::create_new(output)?;
+    write(&mut file).inspect_err(|_| {
+        // The first error is the one to report.
+        let _ = std::fs::remove_file(output);
+    })
 }
 
 fn report_data(output: &Path, report: QualityReport) -> ReportData {
@@ -241,3 +253,7 @@ fn has_failed(check: &QualityCheck) -> bool {
     let mut states = check.scorers.iter().map(|scorer| &scorer.state);
     states.any(|state| matches!(state, ScorerState::Failed { .. }))
 }
+
+#[cfg(test)]
+#[path = "quality_test.rs"]
+mod tests;

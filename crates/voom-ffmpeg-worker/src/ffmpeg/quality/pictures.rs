@@ -26,6 +26,9 @@ const ATTEMPTS: [(u32, u32); 7] = [
     (320, 22),
 ];
 const LARGEST: u32 = 960;
+/// Reading begins this long before the wanted picture: more than the usual distance of key frames,
+/// since a transport stream is only shown from the next one on.
+const READ_BEFORE_US: i64 = 15_000_000;
 
 /// Takes the picture at the same time out of both files.
 ///
@@ -44,55 +47,135 @@ pub(crate) async fn take_pictures(
         probe_input(config, &old_path)
     )?;
     let old_filters = original_filters(config, &old, &new, &request.changes)?;
-    let start = seek_before(request.at_ms, new.frame_rate.or(old.frame_rate));
     let folder = tempfile::tempdir().map_err(file_error)?;
+    let paths = [("new", new_path.as_path()), ("old", old_path.as_path())];
+    let offset = offset_us(request.at_ms, new.frame_rate.or(old.frame_rate));
+    let first = first_pictures(config, folder.path(), &paths).await?;
+    let wanted = first.map(|time| time + offset);
+    let old_filters = format!("{old_filters},");
+    let filters = ["", old_filters.as_str()];
+    // A seek in a transport stream can end up behind the picture. Reading all of the file takes long,
+    // but finds it.
+    for seeks in [true, false] {
+        let mut command = ffmpeg_in(config, folder.path());
+        let mut graph = Vec::new();
+        for (index, (file, path)) in paths.iter().enumerate() {
+            let start =
+                Some(wanted[index] - READ_BEFORE_US).filter(|start| seeks && *start > first[index]);
+            if let Some(start) = start {
+                command.args(["-seek_timestamp", "1", "-ss", &seconds(start)]);
+            }
+            command.arg("-i").arg(path);
+            graph.push(chains(
+                &format!("[{index}:V:0]{}", filters[index]),
+                &seconds(wanted[index]),
+                start.is_some(),
+                file,
+            ));
+        }
+        command.args(["-filter_complex", &graph.join(";")]);
+        for (attempt, (_, quality)) in ATTEMPTS.iter().enumerate() {
+            for (file, _) in paths {
+                command
+                    .args(["-map", &format!("[{file}{attempt}]")])
+                    .args(["-frames:v", "1", "-fps_mode", "passthrough"])
+                    .args(["-q:v", &quality.to_string(), "-f", "mjpeg"])
+                    .arg(jpeg_name(file, attempt));
+            }
+        }
+        run_ffmpeg_command(config, command, ToolRunPurpose::Pictures).await?;
+        let found = |file| {
+            let picture = std::fs::metadata(folder.path().join(jpeg_name(file, 0)));
+            picture.is_ok_and(|picture| picture.len() > 0)
+        };
+        if found("new") && found("old") {
+            break;
+        }
+    }
+    best_pair(folder.path(), request.at_ms).await
+}
+
+/// Its times are those in the files, which do not have to begin at 0.
+fn ffmpeg_in(config: &FfmpegConfig, folder: &Path) -> Command {
     let mut command = Command::new(&config.ffmpeg_path);
-    command.current_dir(folder.path()).args([
+    command.current_dir(folder).kill_on_drop(true).args([
         "-hide_banner",
         "-nostdin",
         "-nostats",
         "-v",
         "warning",
+        "-y",
+        "-copyts",
     ]);
-    for path in [&new_path, &old_path] {
-        command.args(["-ss", &start]).arg("-i").arg(path);
-    }
-    let graph = [
-        chains("[0:v:0]", "new"),
-        chains(&format!("[1:V:0]{old_filters},"), "old"),
-    ];
-    command.args(["-filter_complex", &graph.join(";")]);
-    for (attempt, (_, quality)) in ATTEMPTS.iter().enumerate() {
-        for file in ["new", "old"] {
-            command
-                .args(["-map", &format!("[{file}{attempt}]")])
-                .args(["-frames:v", "1", "-fps_mode", "passthrough"])
-                .args(["-q:v", &quality.to_string(), "-f", "mjpeg"])
-                .arg(jpeg_name(file, attempt));
-        }
-    }
-    command.kill_on_drop(true);
-    run_ffmpeg_command(config, command, ToolRunPurpose::Pictures).await?;
-    best_pair(folder.path(), request.at_ms).await
+    command
 }
 
-/// Where to start reading, in seconds, so that the second picture is the wanted one. That is between
-/// two pictures: files round their times differently. The first picture is skipped because a
-/// deinterlacer has nothing before it to compare with.
-fn seek_before(at_ms: u64, frame_rate: Option<(u64, u64)>) -> String {
+/// The time of the first picture of each file, in microseconds. The scorers count from there. It can
+/// be later than what the file says: a recording can begin in the middle of a group of pictures.
+async fn first_pictures(
+    config: &FfmpegConfig,
+    folder: &Path,
+    paths: &[(&str, &Path); 2],
+) -> Result<[i64; 2], FfmpegError> {
+    let mut command = ffmpeg_in(config, folder);
+    for (_, path) in paths {
+        command.arg("-i").arg(path);
+    }
+    for (index, (file, _)) in paths.iter().enumerate() {
+        // `metadata` only prints pictures that have some, and `signalstats` gives it some.
+        let filters = format!("settb=1/1000000,signalstats,metadata=print:file={file}.txt");
+        command
+            .args(["-map", &format!("{index}:V:0"), "-vf", &filters])
+            .args(["-frames:v", "1", "-fps_mode", "passthrough"])
+            .args(["-f", "null", "-"]);
+    }
+    run_ffmpeg_command(config, command, ToolRunPurpose::Pictures).await?;
+    let mut times = [0; 2];
+    for (time, (file, path)) in times.iter_mut().zip(paths) {
+        let text = tokio::fs::read_to_string(folder.join(format!("{file}.txt"))).await;
+        *time = first_time(&text.unwrap_or_default()).ok_or_else(|| {
+            FfmpegError::FfmpegFailed(format!("no picture of {} can be read", path.display()))
+        })?;
+    }
+    Ok(times)
+}
+
+/// Out of `frame:0    pts:21      pts_time:0.021`. That last number has only six digits.
+fn first_time(printed: &str) -> Option<i64> {
+    let words = printed.lines().next()?.split_whitespace();
+    let mut times = words.filter_map(|word| word.strip_prefix("pts:"));
+    times.next()?.parse().ok()
+}
+
+/// How long after the first picture of a video to look for the wanted one, in microseconds. That is
+/// between two pictures, because files round their times differently.
+fn offset_us(at_ms: u64, frame_rate: Option<(u64, u64)>) -> i64 {
     let known = frame_rate.filter(|(frames, seconds)| *frames > 0 && *seconds > 0);
     let (frames, seconds) = known.unwrap_or((25, 1));
-    let [at_ms, frames, seconds] = [at_ms, frames, seconds].map(u128::from);
-    let wanted = (at_ms * frames / (seconds * 1000)).max(2);
-    let micros = (2 * wanted - 3) * seconds * 1_000_000 / (2 * frames);
-    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+    let [at_ms, frames, seconds] = [at_ms, frames, seconds].map(i128::from);
+    let wanted = at_ms * frames / (seconds * 1000);
+    let micros = (2 * wanted - 1) * seconds * 1_000_000 / (2 * frames);
+    // Far behind the end of each video, and small enough to add another time.
+    i64::try_from(micros).unwrap_or(i64::MAX).min(i64::MAX / 4)
 }
 
-/// The filters that make one output for each attempt, with square pixels.
-fn chains(input: &str, file: &str) -> String {
+fn seconds(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    format!("{sign}{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
+/// The filters that make one output for each attempt, with square pixels, out of the first picture
+/// from `wanted` on. After a seek there must be an earlier one, or the wanted one can be missing.
+fn chains(input: &str, wanted: &str, after_seek: bool, file: &str) -> String {
     let count = ATTEMPTS.len();
+    let complete = if after_seek {
+        format!("*lte(start_t\\,{wanted})")
+    } else {
+        String::new()
+    };
     let mut graph = format!(
-        "{input}select=eq(n\\,1),\
+        "{input}select=gte(t\\,{wanted}){complete},\
          scale=w='trunc(min(min(iw*sar,{LARGEST}),{LARGEST}*dar)/2)*2':h='trunc(ow/dar/2)*2':\
          out_range=full:out_color_matrix=bt601,format=yuvj420p,setsar=1,split={count}"
     );

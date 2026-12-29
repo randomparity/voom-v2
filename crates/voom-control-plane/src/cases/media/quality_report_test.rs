@@ -19,6 +19,8 @@ async fn job() -> (ControlPlane, voom_test_support::TempDatabase) {
         "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
          VALUES (70, 'k', 'succeeded', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         "INSERT INTO workflow_file_run_starts VALUES (70, 'film', 1, 0), (70, 'audio', 3, 0)",
+        "INSERT INTO node_incarnations VALUES ('owner', 9000001, 'active', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL, NULL)",
         "INSERT INTO worker_capabilities (worker_id, operation, codecs, hardware, \
              artifact_access) VALUES (4, 'take_pictures', '[]', '[]', '[]')",
         "UPDATE worker_grants SET can_execute = '[\"score_quality\",\"take_pictures\"]', \
@@ -191,6 +193,7 @@ async fn a_scene_says_why_it_has_no_pictures() {
     let mut gone_since = BTreeMap::from([(NodeId(9_000_001), long_ago)]);
     let found = cp.taken_pictures(ticket, &mut gone_since).await.unwrap();
     assert!(found.unwrap_err().contains(missing));
+    assert_eq!(state(&cp, ticket).await, "failed");
 
     run(
         &cp,
@@ -202,6 +205,74 @@ async fn a_scene_says_why_it_has_no_pictures() {
         reason.contains("the original is no longer there"),
         "{reason}"
     );
+}
+
+async fn state(cp: &ControlPlane, ticket: TicketId) -> String {
+    sqlx::query_scalar("SELECT state FROM tickets WHERE id = ?")
+        .bind(i64::try_from(ticket.0).unwrap())
+        .fetch_one(cp.pool_for_test())
+        .await
+        .unwrap()
+}
+
+/// Otherwise the next report would find and wait for it again.
+#[tokio::test]
+async fn a_ticket_that_cannot_start_any_more_is_ended() {
+    let retire = "UPDATE file_locations SET retired_at = '2026-01-01T00:00:00Z' WHERE id = 1";
+    let stop = "UPDATE workers SET status = 'stale'";
+    // The files belong to another node, whose worker takes pictures too.
+    let move_owner = "UPDATE library_roots SET owner_node_id = 1";
+    for (change, again, waiting) in [
+        (
+            retire,
+            "original is no longer there",
+            "invalid state: retired",
+        ),
+        (stop, "no running worker", "no running worker"),
+        (
+            move_owner,
+            "node 1 has no running",
+            "belong to node 9000001",
+        ),
+    ] {
+        let (cp, _tmp) = job().await;
+        for sql in [
+            "INSERT INTO nodes SELECT 1, 'other', kind, status, registered_at, last_seen_at, \
+                 retired_at, heartbeat_ttl_seconds, auth_token_hash, auth_token_hint, metadata, \
+                 epoch, NULL FROM nodes WHERE id = 9000001",
+            "INSERT INTO node_incarnations VALUES ('other', 1, 'active', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', NULL, NULL)",
+        ] {
+            run(&cp, sql).await;
+        }
+        let first = requested(&cp, 4000).await.unwrap();
+        let second = requested(&cp, 8000).await.unwrap();
+        run(&cp, change).await;
+
+        let reason = requested(&cp, 4000).await.unwrap_err();
+        assert!(reason.contains(again), "{reason}");
+        assert_eq!(state(&cp, first).await, "failed");
+
+        // One that a report waits for already.
+        assert_eq!(state(&cp, second).await, "ready");
+        let long_ago = Instant::now().checked_sub(WAIT_FOR_WORKER).unwrap();
+        let mut gone_since = BTreeMap::from([(NodeId(9_000_001), long_ago)]);
+        let taken = on_one_connection(&cp, cp.taken_pictures(second, &mut gone_since));
+        let reason = taken.await.unwrap().unwrap_err();
+        assert!(reason.contains(waiting), "{reason}");
+        assert_eq!(state(&cp, second).await, "failed");
+        let mut tx = begin_read_only(&cp.pool, "test").await.unwrap();
+        assert_eq!(cp.why_failed_in_tx(&mut tx, second).await.unwrap(), reason);
+    }
+}
+
+#[tokio::test]
+async fn a_scene_at_an_impossible_time_does_not_stop_the_report() {
+    let (cp, _tmp) = job().await;
+    let mut scenes = wanted(1 << 63);
+    scenes.extend(wanted(4000));
+    let answers = cp.request_pictures(CONVERTED, &scenes).await.unwrap();
+    assert!(answers[1].is_ok());
 }
 
 #[tokio::test]

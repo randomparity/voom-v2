@@ -9,10 +9,11 @@ use std::time::Instant;
 
 use voom_core::quality_score::QualityVerdict;
 use voom_core::{
-    FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION, TicketId, VoomError,
+    FailureClass, FileAssetId, FileVersionId, JobId, NodeId, OperationKind, PROTOCOL_VERSION,
+    TicketId, VoomError,
 };
 use voom_store::StoreTx;
-use voom_store::repo::execution::tickets::TicketState;
+use voom_store::repo::execution::tickets::{Ticket, TicketState};
 use voom_store::tx::{begin_read_only, begin_read_then_write};
 use voom_worker_protocol::{MediaDispatch, MediaTakePicturesDispatch, TakePicturesResult};
 
@@ -22,6 +23,10 @@ use super::score_quality::{
 };
 use crate::ControlPlane;
 use crate::cases::commit_tx;
+use crate::workflow::plan::artifact_access_resolution::{
+    AccessResolutionError, resolve_artifact_access,
+};
+use crate::workflow::plan::ticket_payload::WorkflowTicketPayload;
 
 const OPERATION: OperationKind = OperationKind::TakePictures;
 /// Each has two pictures of at most 30 kB in the page.
@@ -142,7 +147,12 @@ impl ControlPlane {
             let at_ms = scene.middle_ms();
             let tickets = self.tickets();
             let found = tickets.at_moment_in_tx(&mut tx, &kind, version, at_ms);
-            let found = found.await?;
+            let mut found = found.await?;
+            if let Some(ticket) = found
+                && self.end_dead_ticket_in_tx(&mut tx, ticket).await?.is_some()
+            {
+                found = None;
+            }
             if found.is_none() {
                 missing.push(at_ms);
             }
@@ -155,10 +165,7 @@ impl ControlPlane {
                 .request_pictures_in_tx(&mut tx, version, &missing)
                 .await
             {
-                Ok(tickets) => {
-                    commit_tx(tx).await?;
-                    tickets.into_iter().map(Ok).collect()
-                }
+                Ok(tickets) => tickets.into_iter().map(Ok).collect(),
                 Err(
                     error
                     @ (VoomError::Config(_) | VoomError::Conflict(_) | VoomError::NotFound(_)),
@@ -166,6 +173,7 @@ impl ControlPlane {
                 Err(error) => return Err(error),
             }
         };
+        commit_tx(tx).await?;
         let mut requested = requested.into_iter();
         let answers = earlier.into_iter();
         Ok(answers
@@ -209,8 +217,59 @@ impl ControlPlane {
         Ok(tickets)
     }
 
+    /// Why no worker can start a waiting ticket now: none is there, or a file is no longer where it was
+    /// when the ticket was made.
+    async fn why_dead_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: &Ticket,
+    ) -> Result<Option<String>, VoomError> {
+        let node = checking_node(ticket)?;
+        match self.require_worker_in_tx(tx, node, OPERATION).await {
+            Ok(()) => {}
+            Err(VoomError::Config(reason)) => return Ok(Some(reason)),
+            Err(error) => return Err(error),
+        }
+        let payload =
+            WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
+                .map_err(|error| VoomError::database_context("ticket for pictures", error))?;
+        let files = payload.declared_artifact_access.ok_or_else(|| {
+            VoomError::database(format!("ticket {} for pictures names no files", ticket.id))
+        })?;
+        match resolve_artifact_access(&mut tx.conn(), &files).await {
+            Ok(found) if u64::try_from(found.owner_node_id) == Ok(node.0) => Ok(None),
+            Ok(_) => Ok(Some(format!("the files no longer belong to node {node}"))),
+            Err(failure) => match failure.error {
+                error @ AccessResolutionError::DatabaseError(_) => {
+                    Err(VoomError::database_context("files of a ticket", error))
+                }
+                error => Ok(Some(format!("the files cannot be read any more: {error}"))),
+            },
+        }
+    }
+
+    /// Ends a waiting ticket that cannot start, and says why. Otherwise it would be found, and waited
+    /// for, by each later report.
+    async fn end_dead_ticket_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        ticket: TicketId,
+    ) -> Result<Option<String>, VoomError> {
+        let found = self.tickets().get_in_tx(tx, ticket).await?;
+        let Some(found) = found.filter(|ticket| ticket.state == TicketState::Ready) else {
+            return Ok(None);
+        };
+        let Some(reason) = self.why_dead_in_tx(tx, &found).await? else {
+            return Ok(None);
+        };
+        let class = FailureClass::ArtifactUnavailable;
+        self.end_waiting_ticket_in_tx(tx, &found, class, &reason)
+            .await?;
+        Ok(Some(reason))
+    }
+
     /// Waits for the pictures of one scene. The inner error says why there are none. A worker that
-    /// starts again is missing for a while, so each node is waited for once.
+    /// starts again is missing for a while, so each node is waited for once. Then the ticket is ended.
     async fn taken_pictures(
         &self,
         ticket: TicketId,
@@ -232,17 +291,22 @@ impl ControlPlane {
                 }
                 TicketState::Ready => {
                     let node = checking_node(&found)?;
-                    match self.require_worker_in_tx(&mut tx, node, OPERATION).await {
-                        Ok(()) => {
-                            gone_since.remove(&node);
+                    if self.why_dead_in_tx(&mut tx, &found).await?.is_none() {
+                        gone_since.remove(&node);
+                    } else if gone_since
+                        .entry(node)
+                        .or_insert_with(Instant::now)
+                        .elapsed()
+                        >= WAIT_FOR_WORKER
+                    {
+                        drop(tx);
+                        let mut tx = begin_read_then_write(&self.pool, "end pictures").await?;
+                        let ended = self.end_dead_ticket_in_tx(&mut tx, ticket).await?;
+                        commit_tx(tx).await?;
+                        if let Some(reason) = ended {
+                            return Ok(Err(reason));
                         }
-                        Err(VoomError::Config(reason)) => {
-                            let since = gone_since.entry(node).or_insert_with(Instant::now);
-                            if since.elapsed() >= WAIT_FOR_WORKER {
-                                return Ok(Err(reason));
-                            }
-                        }
-                        Err(error) => return Err(error),
+                        continue;
                     }
                 }
                 TicketState::Pending | TicketState::Leased => {}

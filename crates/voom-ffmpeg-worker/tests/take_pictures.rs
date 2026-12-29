@@ -134,6 +134,54 @@ async fn both_pictures_are_the_wanted_one() {
     }
 }
 
+/// A seek in a transport or program stream ends at another place than in the converted file.
+#[tokio::test]
+async fn recordings_give_the_same_picture_as_their_converted_file() {
+    // Without noise a program stream has several pictures in a packet, and times only for some.
+    let source = "color=gray:size=320x180:rate=25:duration=32,format=yuv420p,\
+         geq=lum='20+mod(N*9\\,200)':cb=128:cr=128,noise=alls=8:allf=t";
+    let h264 = "libx264 -preset ultrafast -crf 6 -sc_threshold 0";
+    let mpeg2 = "mpeg2video -q:v 2 -bf 2 -sc_threshold 1000000000";
+    // The video begins after the audio.
+    for (file, codec, key_frame_every, first_picture) in [
+        ("old.ts", h264, "250", 0),
+        ("old.m2ts", h264, "25", 0),
+        ("old.mpg", mpeg2, "15", 0),
+        // Reading must begin before the usual distance.
+        ("old.ts", h264, "500", 0),
+        // It begins with pictures that cannot be shown, since they need earlier ones.
+        ("old.ts", mpeg2, "75", 150),
+    ] {
+        let bench = bench();
+        let mut args = vec!["-f", "lavfi", "-i", "sine=duration=32", "-itsoffset", "0.5"];
+        args.extend(["-f", "lavfi", "-i", source, "-map", "1:v", "-map", "0:a"]);
+        args.push("-c:v");
+        args.extend(codec.split(' '));
+        args.extend(["-g", key_frame_every, "-keyint_min", key_frame_every]);
+        args.extend(["-fps_mode", "passthrough", "-c:a", "mp2", file]);
+        bench.ffmpeg(&args);
+        let path = |name| bench.folder.path().join(name);
+        if first_picture > 0 {
+            bench.ffmpeg(&["-ss", "4", "-i", file, "-map", "0", "-c", "copy", "cut.ts"]);
+            std::fs::rename(path("cut.ts"), path(file)).unwrap();
+        }
+        std::fs::rename(path(file), path("old.mkv")).unwrap();
+        bench.encode(&["-i", "old.mkv", "-map", "0"], "null", "new.mkv");
+        for at_ms in [10, 6010, 19_010, 23_010] {
+            let pictures = bench.take(at_ms, PLAIN).await.unwrap();
+            let number = first_picture + at_ms / 40;
+            let expected = f64::from(20 + u32::try_from(number * 9 % 200).unwrap());
+            for picture in [&pictures.original, &pictures.converted] {
+                let found = bench.brightness(picture);
+                assert!(
+                    (found - expected).abs() < 3.0,
+                    "{file} {key_frame_every} {at_ms}: {found} {expected}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_original_gets_the_changes_that_were_made_on_purpose() {
     let bench = bench();
