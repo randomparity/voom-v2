@@ -961,7 +961,7 @@ impl History {
         missing: bool,
         held: Option<FileLocationId>,
     ) -> Result<Gap, VoomError> {
-        use std::ops::Bound::Excluded;
+        use std::ops::Bound::{Excluded, Included};
         let (source, newer) = sightings;
         if source == newer {
             return Ok(Gap::None);
@@ -991,7 +991,10 @@ impl History {
         // A readable omission would retire a surviving pre-start
         // occupant unless it was protected. An unread path cannot
         // explain reappearance at the next matching inventory.
-        let mut full = self.full.range(gap).copied().filter(|&scan| {
+        // The deadline lies in the open gap. The retiring walk itself
+        // can explain an empty hold, but no later walk can be first.
+        let window = (Excluded(source), deadline.map_or(Excluded(newer), Included));
+        let mut full = self.full.range(window).copied().filter(|&scan| {
             #[cfg(test)]
             super::tests::count_omission_candidate();
             self.occupants(entry, scan, live)
@@ -1018,7 +1021,6 @@ impl History {
             let mut candidates = first_full
                 .into_iter()
                 .chain(full)
-                .take_while(|&id| deadline.is_none_or(|last| id <= last))
                 .chain(inventory.filter(|&id| Some(id) == deadline));
             if !candidates.any(|scan| {
                 end.is_none_or(|last| scan < last) && self.can_acquire(entry, scan, live, held)

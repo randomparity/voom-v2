@@ -6467,6 +6467,15 @@ mod inventory {
 
     #[tokio::test]
     async fn inventory_hold_path_avoids_searching_unread_walks_for_every_active_entry() {
+        check_unread_searches(false).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_avoids_unread_walks_after_the_first_inventory_omission() {
+        check_unread_searches(true).await;
+    }
+
+    async fn check_unread_searches(missing: bool) {
         let mut w = Walks::new().await;
         let mut files = Vec::new();
         for n in 0..64 {
@@ -6477,6 +6486,10 @@ mod inventory {
         let first = w.start(ScanScope::Inventory).await;
         w.record(first, files, false).await.unwrap();
         w.finish(first).await;
+        if missing {
+            // Once omitted, none of the later walks can explain the first hold.
+            w.omit(ScanScope::Inventory).await;
+        }
         let walks = 10;
         for _ in 0..walks {
             let walk = w.start(ScanScope::Full).await;
@@ -6503,7 +6516,7 @@ mod inventory {
             .unwrap();
         OMISSION_CANDIDATES.set(0);
         w.prepare(id).await;
-        assert_eq!(OMISSION_CANDIDATES.get(), walks);
+        assert_eq!(OMISSION_CANDIDATES.get(), if missing { 0 } else { walks });
     }
 
     #[tokio::test]
@@ -6644,7 +6657,9 @@ mod inventory {
         let later = w.alias("film.mkv").await;
         assert_eq!(w.proof().await, (None, None));
         let id = w.start(ScanScope::Inventory).await;
+        OMISSION_CANDIDATES.set(0);
         w.prepare(id).await;
+        assert_eq!(OMISSION_CANDIDATES.get(), 1, "include the retiring walk");
         // Retirement and missing reconciliation held one writer lock.
         // No other delivery could slip between them.
         w.rejects_completion(
