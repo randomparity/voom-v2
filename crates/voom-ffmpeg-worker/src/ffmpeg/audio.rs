@@ -17,9 +17,9 @@ use super::audio_verify::{
 };
 use super::copied_audio;
 use super::cover_art::AudioStepCovers;
-use super::mp4_text;
-use super::probe::{file_duration_ms, probe_json};
+use super::probe::{file_duration_ms, is_primary_video, probe_json};
 use super::process::run_ffmpeg_command;
+use super::restated;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
 
@@ -33,6 +33,7 @@ pub async fn run_ffmpeg_transcode_audio(
         return run_ffmpeg_synthesize_audio(config, input, output, request).await;
     }
     let input_probe = probe_json(config, input).await?;
+    refuse_unsteady_times(&input_probe)?;
     let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     let selected = selected_source_streams(&source_streams, &request.selection.selected_streams)?;
@@ -40,7 +41,7 @@ pub async fn run_ffmpeg_transcode_audio(
     validate_eac3_source_facts(request, &selected)?;
     let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
-    command.args(["-copyts"]);
+    command.args(["-copyts"]).args(fill_times(&input_probe));
     if pcm_precision(&request.audio.target_codec).is_some() {
         // Copied PCM with unknown layout must not acquire a channel-count guess.
         command.args(["-guess_layout_max", "0"]);
@@ -52,10 +53,10 @@ pub async fn run_ffmpeg_transcode_audio(
         // chapters themselves.
         .args(["-map", "0", "-map", "-0:d?"]);
     covers.append_exclusions(&mut command);
-    command.arg("-c").arg("copy").args(mp4_text::track_args(
-        &mp4_text::tracks(&input_probe),
+    command.arg("-c").arg("copy").args(restated::track_args(
+        &restated::tracks(&input_probe),
         &request.output.container,
-    ));
+    )?);
 
     for source in &selected {
         command
@@ -115,6 +116,35 @@ pub async fn run_ffmpeg_transcode_audio(
     Ok(probe)
 }
 
+/// These steps copy the pictures with their times. AVI and MPEG program streams state no time for some
+/// pictures, `FFmpeg` guesses wrong ones, and the times of a joined recording jump. `mkvmerge` and a
+/// new encode of the video handle all of that.
+fn refuse_unsteady_times(probe: &Value) -> Result<(), FfmpegError> {
+    let format = probe["format"]["format_name"].as_str().unwrap_or_default();
+    if matches!(format, "avi" | "mpeg" | "mpegts") {
+        return Err(FfmpegError::UnsupportedInput(format!(
+            "an audio step cannot copy the picture times of a file of the type `{format}`; a \
+             policy phase with `container mkv` or `transcode video` before this one makes an MKV \
+             file, which it can use"
+        )));
+    }
+    Ok(())
+}
+
+/// Options of the input that find the times of the pictures. `mkvmerge` keeps such video of an AVI
+/// file without them, and Matroska needs one for each. `FFmpeg` finds the right ones for these
+/// codecs, but not for H.264.
+fn fill_times(probe: &Value) -> &'static [&'static str] {
+    let videos = probe["streams"].as_array().into_iter().flatten();
+    let mut videos = videos.filter(|stream| is_primary_video(stream));
+    let has_fixed_order = |codec: &str| matches!(codec, "mpeg1video" | "mpeg2video" | "mpeg4");
+    if videos.any(|stream| stream["codec_name"].as_str().is_some_and(has_fixed_order)) {
+        &["-fflags", "+genpts"]
+    } else {
+        &[]
+    }
+}
+
 /// `synthesize audio` (ADR 0026, #276): copy every source stream and add a downmixed
 /// companion (`-ac <target_channels>`) per selected source, directly after the last
 /// source audio stream. Attachments stay last. Each companion is tagged with the request's (new) snapshot
@@ -134,6 +164,7 @@ async fn run_ffmpeg_synthesize_audio(
         ));
     }
     let input_probe = probe_json(config, input).await?;
+    refuse_unsteady_times(&input_probe)?;
     let config = &config.for_length(file_duration_ms(&input_probe));
     let source_streams = audio_facts_from_probe(&input_probe)?;
     if request.audio.compatibility.is_some() {
@@ -145,7 +176,7 @@ async fn run_ffmpeg_synthesize_audio(
     validate_ac3_source_facts(request, &selected)?;
     let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
-    command.args(["-copyts"]);
+    command.args(["-copyts"]).args(fill_times(&input_probe));
     if pcm_precision(&request.audio.target_codec).is_some() {
         // Copied PCM with unknown layout must not acquire a channel-count guess.
         command.args(["-guess_layout_max", "0"]);
@@ -154,10 +185,10 @@ async fn run_ffmpeg_synthesize_audio(
         .args(["-hide_banner", "-nostdin", "-n", "-i"])
         .arg(input)
         .args(["-c", "copy"])
-        .args(mp4_text::track_args(
-            &mp4_text::tracks(&input_probe),
+        .args(restated::track_args(
+            &restated::tracks(&input_probe),
             &request.output.container,
-        ));
+        )?);
     let (through_audio, after_audio) = split_after_last_audio(&input_probe, &covers)?;
     map_source_streams(&mut command, &through_audio);
     append_synthesis_tracks(
@@ -563,7 +594,7 @@ fn verify_compatibility_identities(
         return Err(invalid());
     }
     for (source, identity) in retained {
-        let source = &mp4_text::in_matroska(source);
+        let source = &restated::in_matroska(source);
         let matches = streams
             .iter()
             .filter(|stream| {

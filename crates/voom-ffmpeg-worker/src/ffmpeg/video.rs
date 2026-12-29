@@ -11,9 +11,9 @@ use super::args::{
     keyframe_args, video_codec_args,
 };
 use super::cover_art;
-use super::mp4_text;
 use super::options;
 use super::probe::probe_output;
+use super::restated;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
 use super::webvtt::PreparedSubtitles;
 use super::{FfmpegConfig, FfmpegError, OutputProbe, VAAPI_HEVC_ENCODER, VideoTranscodeInput};
@@ -81,7 +81,7 @@ pub async fn run_ffmpeg_transcode(
         "-map_metadata",
         "0",
     ]);
-    command.args(mp4_text::track_args(source.mp4_tracks, container));
+    command.args(restated::track_args(source.restated_tracks, container)?);
     command.args(conversion_tag_args(request, source.tags, &codec_args));
     if !request.copy_video {
         for tag in source.statistics_tags {

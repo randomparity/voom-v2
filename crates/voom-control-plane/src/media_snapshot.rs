@@ -94,16 +94,15 @@ fn canonical_container(payload: &Value) -> Option<String> {
     let container = container
         .as_str()
         .or_else(|| container.get("format_name").and_then(Value::as_str))?;
-    let canonical = if container == "mkv" || container == "matroska" || container == "matroska,webm"
-    {
-        "mkv"
-    } else if container == "mp4" || container == "mov,mp4" || container == "mov,mp4,m4a,3gp,3g2,mj2"
-    {
-        "mp4"
-    } else if container == "ogg" {
-        "ogg"
-    } else {
-        return None;
+    // The names of FFmpeg, and those of policies.
+    let canonical = match container {
+        "mkv" | "matroska" | "matroska,webm" => "mkv",
+        "mp4" | "mov,mp4" | "mov,mp4,m4a,3gp,3g2,mj2" => "mp4",
+        "ogg" => "ogg",
+        "avi" => "avi",
+        "mpegts" => "ts",
+        "mpeg" => "mpg",
+        _ => return None,
     };
     Some(canonical.to_owned())
 }

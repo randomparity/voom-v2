@@ -933,3 +933,27 @@ fn non_option_like_remux_paths_preserve_arguments() {
         assert_eq!(args[1], output);
     }
 }
+
+/// Issue #1413: the indexes of the scan could mean another track of the same kind.
+#[test]
+fn only_a_program_stream_with_tracks_of_one_kind_has_an_uncertain_order() {
+    let uncertain = |container: u64, kinds: &[&str]| {
+        let tracks: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(id, kind)| serde_json::json!({"id": id, "type": kind}))
+            .collect();
+        let identify = serde_json::json!({
+            "container": {"properties": {"container_type": container}},
+            "tracks": tracks,
+        });
+        track_mapping_from_identify(&identify)
+            .unwrap()
+            .has_uncertain_order()
+    };
+    let two = ["video", "audio", "subtitles", "audio"];
+    assert!(uncertain(21, &two));
+    assert!(!uncertain(21, &two[..3]));
+    let transport_stream = 22;
+    assert!(!uncertain(transport_stream, &two));
+}

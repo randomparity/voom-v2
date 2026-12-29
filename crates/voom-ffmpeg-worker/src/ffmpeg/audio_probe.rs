@@ -3,8 +3,8 @@ use std::path::Path;
 use voom_worker_protocol::{AudioDispositionFact, AudioOutputStreamFact, AudioStreamRef};
 
 use super::audio_args::audio_probe_container;
-use super::mp4_text;
 use super::probe::probe_json;
+use super::restated;
 use super::{AudioOutputProbe, FfmpegConfig, FfmpegError, SourceAudioFact};
 
 #[cfg(test)]
@@ -37,7 +37,7 @@ pub(super) fn audio_facts_from_probe(json: &Value) -> Result<Vec<SourceAudioFact
                             .unwrap_or_default()
                             .to_owned(),
                         language: stream_tag(stream, "language"),
-                        title: mp4_text::title(stream),
+                        title: restated::title(stream),
                         default: disposition_bool(stream, "default"),
                         disposition: Some(AudioDispositionFact {
                             default: disposition_bool(stream, "default"),
@@ -216,7 +216,7 @@ pub(super) fn audio_output_stream_fact(
             .unwrap_or_default(),
         codec,
         language: stream_tag(stream, "language"),
-        title: mp4_text::title(stream),
+        title: restated::title(stream),
         default: disposition_bool(stream, "default"),
         disposition: Some(AudioDispositionFact {
             default: disposition_bool(stream, "default"),

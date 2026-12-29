@@ -906,6 +906,22 @@ Nothing is delivered for that file, and retrying it cannot help. Replace the sou
 complete copy and scan again. MPEG-TS files record no total length, so a cut one is not
 detected. Neither is an AVI over 1 GiB or a fragmented MP4 cut exactly between two chunks.
 
+**Recordings, discs and old files.** VOOM converts `.ts`, `.m2ts`, `.mpg`, `.mpeg` and `.avi` files
+like the others, with these differences:
+
+- `transcode audio` and `synthesize audio` refuse these files, because the picture times that they
+  would copy are missing or jump. Put a phase with `container mkv` or `transcode video` first.
+- `container mkv` refuses a `.mpg` or `.mpeg` file with several tracks of one kind: `mkvmerge` lists
+  them in another order than the scan, so it could keep the wrong one. Use `transcode video` first.
+- The uncompressed sound of Blu-ray and DVD (`pcm_bluray`, `pcm_dvd`) does not fit into MKV.
+  `transcode video` writes FLAC, which keeps every sample and the speaker layout.
+  `container mkv` keeps the samples as plain PCM, but loses which speaker each channel is for.
+- FFmpeg cannot write teletext to MKV, so `transcode video` refuses the file with
+  `track s:0 is teletext`. Put a phase with `container mkv` first: `mkvmerge` turns teletext into SRT.
+  VOOM has no way yet for a file whose teletext has several subtitle pages: `mkvmerge` makes a track
+  of each, so `container mkv` refuses it too. The same is true if no page holds subtitles.
+- `transcode video` refuses a recording with two programs: it needs exactly one video track.
+
 Ordinary `transcode audio to eac3` preserves source channels and metadata. Planning blocks
 selected unsupported layouts, including 7.1/8 and 6.0/6, because FFmpeg would otherwise reduce
 their channel counts. Missing channel/layout facts also block an encode; refresh the media
@@ -961,9 +977,10 @@ listed under `file_location.rooted_aliased` or `file_location.rooted_recorded_by
 the second list, take the newest `media_snapshot_id` with that `file_version_id`. Both lists show the
 newest events first; pass `next_cursor` to `--after-id` for older ones.
 
-Give the container as VOOM names it, `mkv` or `mp4`, not as the longer format name that `ffprobe`
-prints; the planner compares this value as text. Give the video codec as `ffprobe` names it, for
-example `h264`. Planning reads all other facts, such as the picture size, from the scanned file.
+Give the container as VOOM names it, not as the longer format name that `ffprobe` prints: `mkv`,
+`mp4`, `avi`, `ts` (also for `.m2ts`) or `mpg` (also for `.mpeg`). The planner compares this value
+as text. Give the video codec as `ffprobe` names it, for example `h264`. Planning reads all other
+facts, such as the picture size, from the scanned file.
 
 Policy-input creation accepts at most 10,000 aggregate members and 32 MiB of
 serialized draft data. An ordinary whole-scan input uses one member for its

@@ -29,6 +29,9 @@ const LARGEST: u32 = 960;
 /// Reading begins this long before the wanted picture: more than the usual distance of key frames,
 /// since a transport stream is only shown from the next one on.
 const READ_BEFORE_US: i64 = 15_000_000;
+/// With a larger difference in length the time in the original jumps. `FFmpeg` removes jumps of 10
+/// seconds and more. Tracks other than the video make a smaller difference.
+const MOST_LENGTH_DIFFERENCE_MS: u64 = 5000;
 
 /// Takes the picture at the same time out of both files.
 ///
@@ -50,14 +53,15 @@ pub(crate) async fn take_pictures(
     let folder = tempfile::tempdir().map_err(file_error)?;
     let paths = [("new", new_path.as_path()), ("old", old_path.as_path())];
     let offset = offset_us(request.at_ms, new.frame_rate.or(old.frame_rate));
-    let first = first_pictures(config, folder.path(), &paths).await?;
+    let jumps = time_jumps(new.duration_ms, old.duration_ms);
+    let first = first_pictures(config, folder.path(), &paths, jumps).await?;
     let wanted = first.map(|time| time + offset);
     let old_filters = format!("{old_filters},");
     let filters = ["", old_filters.as_str()];
     // A seek in a transport stream can end up behind the picture. Reading all of the file takes long,
-    // but finds it.
-    for seeks in [true, false] {
-        let mut command = ffmpeg_in(config, folder.path());
+    // but finds it. With jumps no seek is possible.
+    for seeks in [true, false].into_iter().filter(|seeks| !(*seeks && jumps)) {
+        let mut command = ffmpeg_in(config, folder.path(), jumps);
         let mut graph = Vec::new();
         for (index, (file, path)) in paths.iter().enumerate() {
             let start =
@@ -95,8 +99,16 @@ pub(crate) async fn take_pictures(
     best_pair(folder.path(), request.at_ms).await
 }
 
-/// Its times are those in the files, which do not have to begin at 0.
-fn ffmpeg_in(config: &FfmpegConfig, folder: &Path) -> Command {
+/// Whether the time in the original jumps, as in a recording that was joined from two. The converted
+/// file has no jumps.
+fn time_jumps(new_ms: Option<u64>, old_ms: Option<u64>) -> bool {
+    let difference = new_ms.zip(old_ms).map(|(new, old)| new.abs_diff(old));
+    difference.is_some_and(|difference| difference > MOST_LENGTH_DIFFERENCE_MS)
+}
+
+/// Its times are those in the files, which do not have to begin at 0, or `without_jumps`, as in a
+/// conversion.
+fn ffmpeg_in(config: &FfmpegConfig, folder: &Path, without_jumps: bool) -> Command {
     let mut command = Command::new(&config.ffmpeg_path);
     command.current_dir(folder).kill_on_drop(true).args([
         "-hide_banner",
@@ -105,8 +117,10 @@ fn ffmpeg_in(config: &FfmpegConfig, folder: &Path) -> Command {
         "-v",
         "warning",
         "-y",
-        "-copyts",
     ]);
+    if !without_jumps {
+        command.arg("-copyts");
+    }
     command
 }
 
@@ -116,8 +130,9 @@ async fn first_pictures(
     config: &FfmpegConfig,
     folder: &Path,
     paths: &[(&str, &Path); 2],
+    without_jumps: bool,
 ) -> Result<[i64; 2], FfmpegError> {
-    let mut command = ffmpeg_in(config, folder);
+    let mut command = ffmpeg_in(config, folder, without_jumps);
     for (_, path) in paths {
         command.arg("-i").arg(path);
     }

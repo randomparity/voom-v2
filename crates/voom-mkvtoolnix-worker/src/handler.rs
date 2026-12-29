@@ -396,6 +396,16 @@ fn validate_source_streams(
     expected: &[RemuxTrackGroup],
     input_mapping: &crate::mkvmerge::MkvmergeTrackMapping,
 ) -> Result<(), MkvtoolnixWorkerError> {
+    if input_mapping.has_uncertain_order() {
+        return Err(config_invalid(
+            "selection",
+            "unsupported media shape: this MPEG program stream has several tracks of one kind, and \
+             mkvmerge lists them in another order than the scan, so a track could be taken for \
+             another one; a policy phase with `transcode video` before this one makes an MKV file, \
+             which it can use"
+                .to_owned(),
+        ));
+    }
     let listed = input_mapping.kinds_without_attachments();
     let same = expected.len() >= listed.len()
         && listed

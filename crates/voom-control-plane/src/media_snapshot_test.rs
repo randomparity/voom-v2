@@ -133,6 +133,9 @@ fn planning_input_canonicalizes_supported_container_names() {
         ("mov,mp4", "mp4"),
         ("mov,mp4,m4a,3gp,3g2,mj2", "mp4"),
         ("ogg", "ogg"),
+        ("avi", "avi"),
+        ("mpegts", "ts"),
+        ("mpeg", "mpg"),
     ];
 
     for (durable, canonical) in cases {
@@ -173,6 +176,9 @@ fn planning_input_rejects_unknown_or_malformed_container_names() {
         json!("matroska,webm,webm"),
         json!("mov,mp4,m4a,3gp,3g2"),
         json!("mov,mp4,m4a,3gp,3g2,mj2,unknown"),
+        json!("asf"),
+        json!("mpegvideo"),
+        json!("mpegtsraw"),
     ];
 
     assert_eq!(

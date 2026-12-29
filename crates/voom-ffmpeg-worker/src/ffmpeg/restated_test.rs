@@ -45,7 +45,7 @@ fn names_count_per_kind_and_leave_covers_out() {
         stream("video", Some("Second angle"), 0),
     ]});
     assert_eq!(
-        track_args(&tracks(&probe), "mkv"),
+        track_args(&tracks(&probe), "mkv").unwrap(),
         [
             "-metadata:s:v:0",
             "title=Film",
@@ -76,4 +76,29 @@ fn a_cover_gets_the_title_that_is_expected_of_it() {
 fn the_name_of_an_attachment_is_no_title() {
     let font = json!({"codec_type": "attachment", "tags": {"name": "Font"}});
     assert_eq!(in_matroska(&font), font);
+}
+
+#[test]
+fn only_matroska_gets_disc_sound_as_flac() {
+    let sound = |codec: &str| json!({"codec_type": "audio", "codec_name": codec});
+    let streams = ["ac3", "pcm_bluray", "pcm_s16le", "pcm_dvd"].map(sound);
+    let found = tracks(&json!({"streams": streams}));
+    assert_eq!(
+        track_args(&found, "mkv").unwrap(),
+        ["-c:a:1", "flac", "-c:a:3", "flac"]
+    );
+    assert!(track_args(&found, "mp4").unwrap().is_empty());
+    let expected = streams.map(|stream| in_matroska(&stream)["codec_name"].clone());
+    assert_eq!(expected, ["ac3", "flac", "pcm_s16le", "flac"]);
+}
+
+#[test]
+fn teletext_is_refused_where_it_cannot_be_written() {
+    let found = tracks(&json!({"streams": [
+        {"codec_type": "subtitle", "codec_name": "dvb_subtitle"},
+        {"codec_type": "subtitle", "codec_name": "dvb_teletext"},
+    ]}));
+    let refusal = track_args(&found, "mkv").unwrap_err().to_string();
+    assert!(refusal.contains("track s:1 is teletext"), "{refusal}");
+    assert!(track_args(&found, "mp4").unwrap().is_empty());
 }

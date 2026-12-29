@@ -96,6 +96,9 @@ pub(crate) struct MkvmergeTrack {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MkvmergeTrackMapping {
+    /// `mkvmerge` sorts the tracks of an MPEG program stream by their numbers in the file. The scan
+    /// lists them in the order in which they first appear.
+    sorted_by_number: bool,
     tracks_by_provider_index: BTreeMap<u32, MkvmergeTrack>,
 }
 
@@ -103,6 +106,7 @@ impl MkvmergeTrackMapping {
     #[must_use]
     pub fn from_pairs(pairs: impl IntoIterator<Item = (u32, u64)>) -> Self {
         Self {
+            sorted_by_number: false,
             tracks_by_provider_index: pairs
                 .into_iter()
                 .map(|(provider_index, id)| {
@@ -155,6 +159,15 @@ impl MkvmergeTrackMapping {
             .iter()
             .filter_map(|(provider_index, track)| (track.kind == kind).then_some(*provider_index))
             .collect()
+    }
+
+    /// Whether an index of the scan can mean another track of the same kind here.
+    pub(crate) fn has_uncertain_order(&self) -> bool {
+        let mut kinds = self.kinds_without_attachments();
+        let count = kinds.len();
+        kinds.sort_unstable();
+        kinds.dedup();
+        self.sorted_by_number && kinds.len() < count
     }
 
     pub(crate) fn kinds_without_attachments(&self) -> Vec<MkvmergeTrackKind> {
@@ -258,6 +271,10 @@ pub fn track_mapping_from_identify(
         );
     }
     Ok(MkvmergeTrackMapping {
+        sorted_by_number: identify
+            .pointer("/container/properties/container_type")
+            .and_then(Value::as_u64)
+            == Some(PROGRAM_STREAM),
         tracks_by_provider_index: mapped,
     })
 }
@@ -283,6 +300,9 @@ fn required_attachment_string<'a>(
             MkvtoolnixError::IdentifyFailed(format!("identify attachment missing {field}"))
         })
 }
+
+/// The number of the container type in the output of `mkvmerge`, whose names are translated.
+const PROGRAM_STREAM: u64 = 21;
 
 const TRACK_FINGERPRINT_FIELDS: &[&str] = &["type"];
 
