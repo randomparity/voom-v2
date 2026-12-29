@@ -93,7 +93,20 @@ whether a rename is still possible on return.
 - **Check only fixed stays.** verified: [#1426 review 5, finding 5.1](https://github.com/randomparity/voom-v2/issues/1426#issuecomment-8189217180)
   shows a one-move retirement blocked by a proposed primary.
 
-#1431 checks the held film’s address and competing alternatives.
+#1431 checks the held film at the lookup address independently of
+the distinct-asset primary count. A forced stay can preclude lookup
+even after the alias has gone. Reserve moves for later departures and
+returns before allowing a delayed arrival. Check the film’s last
+rename against the destination’s release and the next excluding start.
+A rename must also fit at the lookup address until release. Charge
+a late arrival before testing any subsequent rename or round trip.
+Keep compatible histories when undated visits can wait.
+
+- **Count distinct assets alone.** verified: [#1426 review 3, finding 3.1](https://github.com/randomparity/voom-v2/issues/1426#issuecomment-8188042782)
+  shows a forced alias at the film’s address despite a primary elsewhere.
+
+#1433 checks the effect of choosing a primary on both addresses,
+including lookup pins, resulting allocation bounds and alternatives.
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.

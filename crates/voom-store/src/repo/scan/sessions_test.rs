@@ -3081,7 +3081,7 @@ async fn batch_observations_read_only_the_checked_batch() {
 // SQLite's progress handler cannot count work in the Rust assignment.
 // These tests use Tokio's current-thread runtime.
 thread_local! {
-    static WINDOW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static WINDOW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PRIMARY_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OMISSION_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -8196,6 +8196,601 @@ mod inventory {
                 } else {
                     w.accept_possible_hold().await;
                 }
+            }
+        }
+    }
+
+    impl Walks {
+        async fn unread_walk(&mut self, paths: &[&str]) {
+            let full = self.start(ScanScope::Full).await;
+            let mut input = self.completion_input(full).await;
+            for path in paths {
+                input
+                    .unread
+                    .push(observation(path).provider_relative_locator);
+            }
+            let prepared = self
+                .repo
+                .prepare_completion_in_tx(&mut self.tx, input)
+                .await
+                .unwrap();
+            self.repo
+                .complete_in_tx(&mut self.tx, prepared)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_reserves_a_round_trip_for_late_retirement() {
+        for (timely, epoch) in [(false, 3), (false, 4), (true, 3)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let occupant = w.alias("final.mkv").await;
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(film(1), false).await;
+            w.unread_walk(&["film.mkv", "other.mkv", "final.mkv"]).await;
+            w.move_film("away.mkv").await;
+            let alias = w.alias("film.mkv").await;
+            let high = w.start(ScanScope::Inventory).await;
+            w.interrupt(high).await;
+            w.retire(alias).await;
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            w.retire(w.location).await;
+            // Marks 3,3,4,3,2,1. Film 3 must yield to 4 yet be
+            // local again at mark 3. If 2 still holds final at the
+            // lower start, departure and return cost two more moves.
+            if !timely {
+                let low = w.start(ScanScope::Inventory).await;
+                w.interrupt(low).await;
+            }
+            w.retire(occupant).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv',epoch=? WHERE id=?")
+                .bind(epoch).bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            w.add_bundle(None).await;
+            if !timely && epoch == 3 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_last_rename_must_follow_later_occupants() {
+        for (timely, window, moves) in [
+            (false, false, 1),
+            (false, false, 2),
+            (true, false, 1),
+            (false, true, 1),
+            (false, true, 2),
+            (true, true, 1),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.legacy(film(1), false).await;
+            w.unread_walk(&["film.mkv", "other.mkv"]).await;
+            w.move_film("away.mkv").await;
+            // Marks 2,2,4,3. Alias 4 must use final by the end,
+            // either at start 4 or afterwards before retirement.
+            // Earlier allocation of 3 forces film to yield its old
+            // address by start 4. Later allocation leaves time to move.
+            if !timely {
+                w.alias("film.mkv").await;
+            }
+            let alias = w.alias("final.mkv").await;
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            w.retire(alias).await;
+            if window {
+                sqlx::query("UPDATE file_locations SET epoch=epoch+1 WHERE id=?")
+                    .bind(alias)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            if timely {
+                w.alias("film.mkv").await;
+            }
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv',epoch=? WHERE id=?")
+                .bind(moves).bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 && !timely {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_must_fit_while_waiting_for_a_rename() {
+        for moves in [1, 2] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.location = w.alias("film.mkv").await;
+            w.legacy(film(1), false).await;
+            w.unread_walk(&["film.mkv", "other.mkv", "final.mkv"]).await;
+            // Marks 3,3,4,4. The replacement needs film at the
+            // second full start. The final address stays occupied
+            // through its writer. Only two moves can bridge the gap.
+            w.retire(w.location).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv', epoch=epoch+? WHERE id=?")
+                .bind(moves).bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            w.alias("film.mkv").await;
+            w.unread_walk(&["other.mkv", "film.mkv"]).await;
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_arrival_cannot_pay_for_a_later_rename() {
+        for moves in [3, 4] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let successor = w.alias("alias.mkv").await;
+            w.location = w.alias("away.mkv").await;
+            let prior = w.alias("film.mkv").await;
+            w.legacy(film(1), false).await;
+            w.retire(prior).await;
+            let high = w.alias("high.mkv").await;
+            w.unread_walk(&[
+                "film.mkv",
+                "other.mkv",
+                "final.mkv",
+                "away.mkv",
+                "alias.mkv",
+                "high.mkv",
+            ])
+            .await;
+            w.retire(high).await;
+            w.retire(successor).await;
+            w.retire(w.location).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            // Marks 5,6,2,4,4. Film 4 must arrive after 5 and
+            // return after mark 2. At start 4 it cannot yet use
+            // final, which the second full writer retires.
+            sqlx::query("UPDATE file_locations SET retired_at=NULL WHERE id IN (?,?)")
+                .bind(successor)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv' WHERE id=?",
+            )
+            .bind(successor)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.unread_walk(&["other.mkv", "away.mkv"]).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='final.mkv',epoch=? WHERE id=?")
+                .bind(moves).bind(w.location).execute(w.tx.raw_conn()).await.unwrap();
+            w.add_bundle(None).await;
+            if moves == 3 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_must_afford_arrival_and_return() {
+        for (earlier, moves) in [(true, 2), (true, 3), (false, 2)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "away.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let successor = w.alias("alias.mkv").await;
+            let prior = w.alias(if earlier { "film.mkv" } else { "high.mkv" }).await;
+            w.legacy(film(1), false).await;
+            w.retire(prior).await;
+            w.retire(successor).await;
+            w.unread_walk(&["film.mkv", "other.mkv", "away.mkv"]).await;
+            // Marks 4,2,3,2. The lookup lies between two stays at
+            // film. Arriving after 4 costs an additional move before
+            // yielding to 3 and returning to the live address.
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='film.mkv',retired_at=NULL WHERE id=?")
+                .bind(successor).execute(w.tx.raw_conn()).await.unwrap();
+            let high = w.start(ScanScope::Inventory).await;
+            w.interrupt(high).await;
+            w.retire(successor).await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv',epoch=? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if earlier && moves == 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_forced_arrival_reserves_the_destination() {
+        enum Arrival {
+            Forced,
+            Delayed,
+            Retired,
+        }
+        use Arrival::{Delayed, Forced, Retired};
+        for (arrival, moves, renamed) in [
+            (Forced, 0, false),
+            (Delayed, 0, false),
+            (Retired, 0, false),
+            (Retired, 2, false),
+            (Retired, 1, true),
+            (Retired, 2, true),
+            (Delayed, 1, true),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let alias = w.alias("away.mkv").await;
+            let high = w.alias("high.mkv").await;
+            w.tx.commit().await.unwrap();
+            let other = seed_second_root(&pool).await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE file_locations SET storage_root_id=? WHERE id=?")
+                .bind(i64::try_from(other.0).unwrap())
+                .bind(alias)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            w.legacy(film(1), false).await;
+            w.retire(high).await;
+            // Marks 3, 1 prove allocation and exclusion of alias 2.
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            // Neither retirement is dated by a walk. The later IDs
+            // might first have arrived after the full start.
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.retire(primary).await;
+            let arrive = "UPDATE file_locations SET storage_root_id=?,
+                provider_relative_locator=?, epoch=? WHERE id=?";
+            let mut walk = None;
+            if matches!(arrival, Delayed) {
+                walk = Some(w.start(ScanScope::Full).await);
+            }
+            // At the film address even an independent primary cannot
+            // restore the displaced occupant. Without an exact start
+            // the replacement could wait until after the writer.
+            if renamed {
+                w.move_film("final.mkv").await;
+            }
+            w.retire(w.location).await;
+            sqlx::query("UPDATE file_locations SET epoch=epoch+? WHERE id=?")
+                .bind(moves - i32::from(renamed))
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            sqlx::query(arrive)
+                .bind(i64::try_from(w.root.0).unwrap())
+                .bind("film.mkv")
+                .bind(1)
+                .bind(alias)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            if matches!(arrival, Retired) {
+                // Even if the alias leaves again before the writer,
+                // the film needs a move to get back. Its final rename
+                // cannot also have paid for that return.
+                let seen = w.start(ScanScope::Inventory).await;
+                w.interrupt(seen).await;
+                w.retire(alias).await;
+                w.alias("high.mkv").await;
+            }
+            let full = match walk {
+                Some(id) => id,
+                None => w.start(ScanScope::Full).await,
+            };
+            // The exact mark followed by live state pins the address.
+            // A later delivery or an affordable return leaves room for the film.
+            w.skip_both(full).await;
+            if !matches!(arrival, Delayed) && moves < 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_departure_must_leave_room_for_a_retiree() {
+        for (can_wait, moves) in [(false, 1), (false, 2), (true, 1)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let alias = w.alias("alias.mkv").await;
+            w.legacy(film(1), false).await;
+            w.retire(alias).await;
+            if can_wait {
+                w.alias("high.mkv").await;
+            }
+            // Marks 2,1 force a rename and retirement between the
+            // starts. With marks 2,3 the alias can wait until after
+            // the writer to occupy the film's address.
+            w.skip_film().await;
+            w.move_film("final.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv',
+                          epoch=epoch+1 WHERE id=?",
+            )
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if !can_wait && moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_rename_must_beat_the_lower_start() {
+        for moves in [1, 2] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let primary = w.location;
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.alias("high.mkv").await;
+            w.legacy(film(1), false).await;
+            let walk = w.start(ScanScope::Full).await;
+            w.skip_both(walk).await;
+            // Marks 3,3,1,NULL. The film must leave this root by
+            // the next start, while its destination is still taken.
+            w.retire(w.location).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            w.retire(primary).await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='other.mkv',
+                 epoch=epoch+? WHERE id=?",
+            )
+            .bind(moves)
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_must_reach_the_lookup_before_a_rename() {
+        for (returning, moves) in [(false, 1), (false, 2), (true, 1), (true, 2), (true, 3)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.move_film("other.mkv").await;
+            w.tx.commit().await.unwrap();
+            let other = seed_second_root(&pool).await;
+            let held = seed_rooted_location(&pool, other, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            if returning {
+                // An earlier exact start also requires a departure.
+                sqlx::query("UPDATE file_locations SET storage_root_id=? WHERE id=?")
+                    .bind(i64::try_from(w.root.0).unwrap())
+                    .bind(held)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+                let prior = w.start(ScanScope::Inventory).await;
+                w.interrupt(prior).await;
+                w.retire(held).await;
+            }
+            let high = w.alias("high.mkv").await;
+            w.legacy(film(1), false).await;
+            w.retire(high).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            // Marks 3,1,2 prove that 2 had to spend a move arriving.
+            // The held ID must still be able to rename after the writer.
+            sqlx::query("UPDATE file_locations SET storage_root_id=?, retired_at=NULL WHERE id=?")
+                .bind(i64::try_from(w.root.0).unwrap())
+                .bind(held)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.location = held;
+            let walk = w.start(ScanScope::Full).await;
+            w.skip_both(walk).await;
+            w.move_film("away.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(held)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if moves < 2 + i32::from(returning) {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_reserves_future_round_trips_before_arrival() {
+        for (earlier, moves) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            sqlx::query("UPDATE file_locations SET provider_relative_locator='other.mkv'")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "away.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let alias = w.alias("film.mkv").await;
+            w.legacy(film(1), false).await;
+            // Marks 3,3,1,2 force film 2 to arrive after alias 3
+            // vacates the address, then leave and return. An earlier
+            // lower start pays for the arrival independently.
+            if earlier {
+                w.retire(alias).await;
+                w.retire(w.location).await;
+                let low = w.start(ScanScope::Inventory).await;
+                w.interrupt(low).await;
+                sqlx::query("UPDATE file_locations SET retired_at=NULL WHERE id=?")
+                    .bind(w.location)
+                    .execute(w.tx.raw_conn())
+                    .await
+                    .unwrap();
+            }
+            if earlier {
+                w.alias("high.mkv").await;
+            }
+            w.unread_walk(&["other.mkv", "away.mkv", "film.mkv"]).await;
+            if !earlier {
+                w.retire(alias).await;
+            }
+            w.retire(w.location).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            sqlx::query("UPDATE file_locations SET retired_at=NULL,epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if moves == 2 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_held_start_proves_earlier_displacement() {
+        for moves in [1, 2] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(1), false).await;
+            w.tx.commit().await.unwrap();
+            seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            w.move_film("away.mkv").await;
+            let successor = w.alias("film.mkv").await;
+            w.retire(successor).await;
+            w.alias("high.mkv").await;
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='film.mkv',epoch=1 WHERE id=?",
+            )
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            // Primary 2 is earlier than alias 3, but mark 4 proves
+            // the displacement before the writer independently.
+            let full = w.start(ScanScope::Full).await;
+            w.skip_both(full).await;
+            w.move_film("away.mkv").await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
             }
         }
     }

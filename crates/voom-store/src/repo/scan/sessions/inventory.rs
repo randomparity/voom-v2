@@ -10,6 +10,7 @@ use crate::{
 use serde::Serialize;
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use time::OffsetDateTime;
 use voom_core::{
     FileAssetId, FileLocationId, InventoryEntryId, ProviderRelativeLocator, ScanScope,
@@ -960,7 +961,7 @@ impl History {
     fn survives(&self, entry: InventoryEntryId, scan: ScanSessionId, id: FileLocationId) -> bool {
         Some(id) > self.marks[&scan]
             || self.sidecars.contains(&(scan, entry))
-            || self.primaries.protects(scan, id)
+            || self.primaries.protects(scan, entry, id)
     }
 
     fn gap(
@@ -1081,6 +1082,11 @@ struct Primaries {
     scans: BTreeMap<ScanSessionId, usize>,
     assets: BTreeMap<FileLocationId, FileAssetId>,
     counts: BTreeMap<Option<FileAssetId>, BTreeMap<usize, i64>>,
+    immobile: BTreeMap<(InventoryEntryId, FileLocationId), usize>,
+    eligible: BTreeMap<FileLocationId, Vec<HeldVisit>>,
+    impossible: BTreeSet<InventoryEntryId>,
+    addresses: BTreeMap<InventoryEntryId, Arc<Occupancy>>,
+    lowest: Vec<Option<FileLocationId>>,
 }
 
 #[derive(Default)]
@@ -1099,8 +1105,11 @@ struct Starts {
 struct Candidate {
     id: FileLocationId,
     allocated: usize,
+    excluded: usize,
     immobile: bool,
     affordable: bool,
+    delayed: Option<VisitAddress>,
+    last: Option<Endpoint>,
     required: Option<Stay>,
     window: Option<(Endpoint, usize)>,
     visits: Vec<(std::ops::Range<usize>, VisitAddress)>,
@@ -1129,8 +1138,30 @@ struct Stay {
     through: Endpoint,
 }
 
+struct HeldVisit {
+    range: std::ops::Range<usize>,
+    address: HeldAddress,
+    initial: Option<InitialStay>,
+}
+
+// Before the first exclusion the film can start here or pay
+// for a later arrival. That move changes what it can do next.
+struct InitialStay {
+    allocated: usize,
+    until: usize,
+    delayed: Option<HeldAddress>,
+}
+
+enum HeldAddress {
+    Free,
+    Stay(Endpoint),
+    Fixed(Option<InventoryEntryId>, Option<Endpoint>),
+    Rename(Option<InventoryEntryId>, Option<Endpoint>, Arc<Occupancy>),
+}
+
 enum VisitAddress {
     Free,
+    TwoMoves,
     Return(Stay),
     Retire(Endpoint, usize),
     Rename,
@@ -1165,12 +1196,21 @@ impl VisitAddress {
 }
 
 impl Candidate {
-    fn new(id: FileLocationId, allocated: usize, moves: u64, retirement: Option<usize>) -> Self {
+    fn new(
+        id: FileLocationId,
+        allocated: usize,
+        excluded: usize,
+        moves: u64,
+        retirement: Option<usize>,
+    ) -> Self {
         Self {
             id,
             allocated,
+            excluded,
             immobile: moves == 0,
             affordable: true,
+            delayed: None,
+            last: None,
             window: None,
             required: retirement.map(|at| {
                 let writer = Endpoint(at, Phase::Writer);
@@ -1183,6 +1223,57 @@ impl Candidate {
         }
     }
 
+    fn visit(
+        &mut self,
+        range: std::ops::Range<usize>,
+        spare: u64,
+        kind: impl Fn(u64) -> VisitAddress,
+    ) {
+        if !range.is_empty() {
+            if range.end > self.allocated && range.start < self.excluded {
+                self.delayed = spare.checked_sub(1).map(&kind);
+            }
+            self.visits.push((range, kind(spare)));
+        }
+    }
+
+    fn held_address(
+        &self,
+        kind: &VisitAddress,
+        visit: &std::ops::Range<usize>,
+        entry: Option<InventoryEntryId>,
+        address: &Arc<Occupancy>,
+        n: usize,
+    ) -> HeldAddress {
+        match kind {
+            VisitAddress::Final | VisitAddress::Fixed => HeldAddress::Fixed(entry, self.last),
+            VisitAddress::Rename => HeldAddress::Rename(entry, self.last, Arc::clone(address)),
+            // An undated retiree can wait past an excluding
+            // start only by leaving and returning. If both
+            // moves are reserved, it must stay at the lookup
+            // through its last witness on this root.
+            VisitAddress::TwoMoves
+                if visit.end < n
+                    && let Some((last, _)) = self.window
+                    && visit.start < last.0
+                    && address
+                        .release_before(self.id, last)
+                        .is_some_and(|until| until.0 >= visit.end) =>
+            {
+                HeldAddress::Stay(last)
+            }
+            _ => HeldAddress::Free,
+        }
+    }
+
+    fn initial_stay(&self, start: usize, delayed: Option<HeldAddress>) -> Option<InitialStay> {
+        (start < self.excluded).then_some(InitialStay {
+            allocated: self.allocated,
+            until: self.excluded,
+            delayed,
+        })
+    }
+
     // A protection visit can require an extra trip. Charge it
     // before deciding whether the last arrival pins the address.
     fn offer_trip(
@@ -1192,23 +1283,20 @@ impl Candidate {
         returned: Stay,
         deadline: Option<usize>,
     ) {
-        if !range.is_empty() {
-            let visit = match (left, deadline) {
-                (0, _) => VisitAddress::Return(returned),
-                (1, Some(after)) => VisitAddress::Retire(returned.through, after),
-                _ => VisitAddress::Free,
-            };
-            self.visits.push((range, visit));
-        }
+        self.visit(range, left, |spare| match (spare, deadline) {
+            (0, _) => VisitAddress::Return(returned),
+            (1, Some(after)) => VisitAddress::Retire(returned.through, after),
+            _ => VisitAddress::Free,
+        });
     }
 
     fn final_stay(
         &mut self,
         range: std::ops::Range<usize>,
-        mut by: Endpoint,
-        through: Endpoint,
+        Stay { mut by, through }: Stay,
         spare: u64,
     ) {
+        self.last = Some(through);
         if spare == 0 {
             if self.immobile {
                 by = by.min(Endpoint(self.allocated, Phase::Start));
@@ -1221,16 +1309,12 @@ impl Candidate {
     }
 
     fn offer(&mut self, range: std::ops::Range<usize>, spare: u64) {
-        if !range.is_empty() {
-            self.visits.push((
-                range,
-                match spare {
-                    0 => VisitAddress::Fixed,
-                    1 => VisitAddress::Rename,
-                    _ => VisitAddress::Free,
-                },
-            ));
-        }
+        self.visit(range, spare, |moves| match moves {
+            0 => VisitAddress::Fixed,
+            1 => VisitAddress::Rename,
+            2 => VisitAddress::TwoMoves,
+            _ => VisitAddress::Free,
+        });
     }
 }
 
@@ -1411,7 +1495,7 @@ impl Starts {
         // a lower start after the listing proves a departure too.
         let departed = self.held.get(&id).map_or(n, |&at| next(at + 1));
         let retirement = through.filter(|&at| at < n);
-        let mut candidate = Candidate::new(id, allocated, moves, retirement);
+        let mut candidate = Candidate::new(id, allocated, excluded, moves, retirement);
         let Some(&first) = witnesses.first() else {
             // With no dated endpoint the location can vanish before
             // an exclusion, or spend a move arriving after it.
@@ -1486,7 +1570,7 @@ impl Starts {
             }
             from = back;
         }
-        candidate.final_stay(from..until, returned.by, returned.through, spare);
+        candidate.final_stay(from..until, returned, spare);
         if through.is_none() && spare > 0 {
             // A single rename must precede the first exclusion.
             // A round trip can reach the address after it.
@@ -1520,12 +1604,13 @@ impl Primaries {
             return Ok(index);
         }
         let mut starts = Starts::load(tx, current, &mut index.scans, chronology).await?;
+        index.index_starts(&starts.ordered);
         let mut addresses: HashMap<ProviderRelativeLocator, Address> = HashMap::new();
         let mut first = Some(i64::MIN);
         while let Some(cursor) = first.take() {
             let rows = sqlx::query(
                 "SELECT l.id, r.id AS root, a.id AS asset, l.provider_relative_locator, l.epoch,
-                    l.retired_at, l.retired_by_scan_session_id,
+                    l.retired_at, l.retired_by_scan_session_id, i.id AS entry,
                     l.address_state='rooted' AND l.legacy_kind IS NULL
                         AND l.legacy_locator IS NULL AS rooted,
                     EXISTS (SELECT 1 FROM scan_observations o
@@ -1535,11 +1620,14 @@ impl Primaries {
              LEFT JOIN library_roots r ON r.id=l.storage_root_id
              LEFT JOIN file_versions v ON v.id=l.file_version_id AND v.id>=0
              LEFT JOIN file_assets a ON a.id=v.file_asset_id
+             LEFT JOIN inventory_entries i ON i.storage_root_id=l.storage_root_id
+                AND i.storage_root_id=? AND i.provider_relative_locator=l.provider_relative_locator
              WHERE l.id>=? AND (l.storage_root_id=? OR
                 (l.address_state='rooted' AND
                    (l.storage_root_id IS NULL OR l.epoch > (l.retired_at IS NOT NULL))))
              ORDER BY l.id LIMIT ?",
             )
+            .bind(key)
             .bind(cursor)
             .bind(key)
             .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
@@ -1628,14 +1716,27 @@ impl Primaries {
         } else {
             (moves, retired.is_none().then_some(self.scans.len()))
         };
+        let entry = super::optional_u64_column(row, "entry")?.map(InventoryEntryId);
         let candidate = starts.candidate(id, budget, through);
         if destination == root {
-            addresses.entry(path).or_default().locations.push(candidate);
+            let address = addresses.entry(path).or_default();
+            address.entry = entry;
+            address.locations.push(candidate);
         } else {
             // The reserved departure frees the earlier local address.
-            for (range, _) in candidate.visits {
-                self.offer(range, asset);
+            let mut eligible = Vec::new();
+            for (range, _) in &candidate.visits {
+                self.offer(range.clone(), asset);
+                eligible.push(HeldVisit {
+                    range: range.clone(),
+                    address: HeldAddress::Free,
+                    initial: candidate.initial_stay(
+                        range.start,
+                        candidate.delayed.as_ref().map(|_| HeldAddress::Free),
+                    ),
+                });
             }
+            self.eligible.insert(id, eligible);
         }
         Ok(id)
     }
@@ -1662,13 +1763,138 @@ impl Primaries {
         }
     }
 
-    fn protects(&self, scan: ScanSessionId, id: FileLocationId) -> bool {
+    fn index_starts(&mut self, marks: &[Option<FileLocationId>]) {
+        let n = marks.len();
+        self.lowest.resize(n * 2, None);
+        self.lowest[n..].copy_from_slice(marks);
+        for i in (1..n).rev() {
+            self.lowest[i] = self.lowest[i * 2].min(self.lowest[i * 2 + 1]);
+        }
+    }
+
+    // A held film may be absent from the primary sweep's two
+    // alternatives. Check its own rename against the lower starts
+    // after lookup through release, at most two nodes per level.
+    fn can_wait(&self, id: FileLocationId, pos: usize, through: usize) -> bool {
+        let n = self.scans.len();
+        if through >= n {
+            return false;
+        }
+        let mut left = pos + 1 + n;
+        let mut right = through + 1 + n;
+        let allows = |at: usize| {
+            #[cfg(test)]
+            tests::count_node();
+            self.lowest[at] >= Some(id)
+        };
+        while left < right {
+            if left % 2 == 1 {
+                if !allows(left) {
+                    return false;
+                }
+                left += 1;
+            }
+            if right % 2 == 1 {
+                right -= 1;
+                if !allows(right) {
+                    return false;
+                }
+            }
+            left /= 2;
+            right /= 2;
+        }
+        true
+    }
+
+    fn fits(
+        &self,
+        entry: InventoryEntryId,
+        id: FileLocationId,
+        pos: usize,
+        address: &HeldAddress,
+        allocation: Option<usize>,
+    ) -> bool {
+        let writer = Endpoint(pos, Phase::Writer);
+        // A compulsory rename may have to wait at the lookup
+        // address until its destination is free. If already at
+        // the final address, yielding and returning costs two.
+        let through = match address {
+            HeldAddress::Free => writer,
+            HeldAddress::Stay(until) => writer.max(*until),
+            HeldAddress::Fixed(at, _) if *at != Some(entry) => return false,
+            HeldAddress::Rename(at, last, destination) if *at != Some(entry) => {
+                let end = last.unwrap_or(writer).max(writer);
+                let until = destination
+                    .release_before(id, end)
+                    .unwrap_or(writer)
+                    .max(writer);
+                if !self.can_wait(id, pos, until.0) {
+                    return false;
+                }
+                until
+            }
+            HeldAddress::Fixed(_, last) | HeldAddress::Rename(_, last, _) => {
+                last.unwrap_or(writer).max(writer)
+            }
+        };
+        if let Some(address) = self.addresses.get(&entry) {
+            let Occupancy { occupied, visits } = address.as_ref();
+            let from = allocation.map_or(writer, |at| Endpoint(at, Phase::Start));
+            // Only the film's own retirement can be skipped.
+            if occupied
+                .range(from..)
+                .find(|(_, (_, owner))| *owner != id)
+                .is_some_and(|(_, &(by, _))| by <= through)
+                || visits.deadline(from, through.0 + 1) <= through.0
+            {
+                return false;
+            }
+        }
+        if allocation.is_some()
+            && let Some((&(owner, _), &allocated)) = self
+                .immobile
+                .range((
+                    std::ops::Bound::Excluded((entry, id)),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+            && owner == entry
+            && allocated <= through.0
+        {
+            return false;
+        }
+        true
+    }
+
+    fn can_visit(&self, id: FileLocationId, entry: InventoryEntryId, pos: usize) -> bool {
+        let Some(ranges) = self.eligible.get(&id) else {
+            return false;
+        };
+        let i = ranges.partition_point(|v| v.range.end <= pos);
+        let Some(visit) = ranges.get(i).filter(|v| v.range.contains(&pos)) else {
+            return false;
+        };
+        if let Some(stay) = visit.initial.as_ref().filter(|stay| pos < stay.until) {
+            self.fits(entry, id, pos, &visit.address, Some(stay.allocated))
+                || stay
+                    .delayed
+                    .as_ref()
+                    .is_some_and(|paid| self.fits(entry, id, pos, paid, None))
+        } else {
+            self.fits(entry, id, pos, &visit.address, None)
+        }
+    }
+
+    fn protects(&self, scan: ScanSessionId, entry: InventoryEntryId, id: FileLocationId) -> bool {
         let Some(&asset) = self.assets.get(&id) else {
             return false;
         };
         #[cfg(test)]
         super::tests::count_primary_candidate();
         let pos = self.scans[&scan];
+        if self.impossible.contains(&entry) || !self.can_visit(id, entry, pos) {
+            return false;
+        }
         let count = |owner| {
             self.counts
                 .get(&owner)
@@ -1769,13 +1995,17 @@ impl VisitWindows {
         self.0.truncate(kept);
     }
 
-    fn earliest_writer(&self, through: Endpoint) -> usize {
+    fn latest_visit(&self, through: Endpoint) -> Option<Endpoint> {
         let end = self.0.partition_point(|&(_, deadline)| {
             #[cfg(test)]
             super::tests::count_window_comparison();
             deadline <= through.0
         });
-        self.0[..end].last().map_or(0, |&(last, _)| last.release())
+        self.0[..end].last().map(|&(last, _)| last)
+    }
+
+    fn earliest_writer(&self, through: Endpoint) -> usize {
+        self.latest_visit(through).map_or(0, Endpoint::release)
     }
 
     fn deadline(&self, by: Endpoint, end: usize) -> usize {
@@ -1789,10 +2019,38 @@ impl VisitWindows {
 }
 
 type Occupants = BTreeMap<Endpoint, (Endpoint, FileLocationId)>;
+
+struct Occupancy {
+    occupied: Occupants,
+    visits: VisitWindows,
+}
+
+impl Occupancy {
+    // The destination can be vacant at lookup and still be needed
+    // later. A final rename has to follow every compulsory occupant
+    // through the last witness. Skip the film's own dated retirement.
+    fn release_before(&self, id: FileLocationId, through: Endpoint) -> Option<Endpoint> {
+        let stay = self
+            .occupied
+            .range(through..)
+            .next()
+            .filter(|(_, (by, owner))| *by <= through && *owner != id)
+            .or_else(|| {
+                self.occupied
+                    .range(..through)
+                    .rev()
+                    .find(|(_, (_, owner))| *owner != id)
+            });
+        stay.map(|(&until, _)| until)
+            .max(self.visits.latest_visit(through))
+    }
+}
+
 type Changes = BTreeMap<usize, Vec<(bool, FileLocationId)>>;
 
 #[derive(Default)]
 struct Address {
+    entry: Option<InventoryEntryId>,
     locations: Vec<Candidate>,
 }
 
@@ -1829,13 +2087,17 @@ impl Address {
         true
     }
 
-    fn index(&self, index: &mut Primaries, renames: &mut Renames) -> Result<(), VoomError> {
+    fn index(self, index: &mut Primaries, renames: &mut Renames) -> Result<(), VoomError> {
         let n = index.scans.len();
         let mut occupied = Occupants::new();
         let mut visits = VisitWindows::default();
         let mut fixed = Changes::new();
-        let mut moving = Changes::new();
         for c in &self.locations {
+            if c.immobile
+                && let Some(entry) = self.entry
+            {
+                index.immobile.insert((entry, c.id), c.allocated);
+            }
             visits.0.extend(c.window);
             if let Some(stay) = c.required {
                 // SQLite only enforces uniqueness for live locations.
@@ -1849,8 +2111,29 @@ impl Address {
 
         visits.order();
         if !self.stays_fit(&occupied, &visits, n) {
+            index.impossible.extend(self.entry);
             return Ok(());
         }
+        let address = Arc::new(Occupancy { occupied, visits });
+        self.index_visits(index, &address, fixed, renames);
+        if let Some(entry) = self.entry
+            && !(address.occupied.is_empty() && address.visits.0.is_empty())
+        {
+            index.addresses.insert(entry, address);
+        }
+        Ok(())
+    }
+
+    fn index_visits(
+        &self,
+        index: &mut Primaries,
+        address: &Arc<Occupancy>,
+        mut fixed: Changes,
+        renames: &mut Renames,
+    ) {
+        let n = index.scans.len();
+        let Occupancy { occupied, visits } = address.as_ref();
+        let mut moving = Changes::new();
         let permanent = occupied.get(&Endpoint(n, Phase::Start));
         let mut immobile = self.locations.iter().filter(|c| c.immobile).peekable();
         let mut earliest = 0;
@@ -1896,36 +2179,51 @@ impl Address {
                 }
             }
 
+            let mut eligible = Vec::new();
             for (visit, kind) in &c.visits {
                 let mut range = visit.start..visit.end.min(end);
-                if kind.blocked(c.id, &occupied, &visits, n) {
+                if kind.blocked(c.id, occupied, visits, n) {
                     continue;
                 }
+                if c.immobile || matches!(kind, VisitAddress::Final) {
+                    range.start = range.start.max(start);
+                }
+                if range.is_empty() {
+                    continue;
+                }
+                let held =
+                    |kind: &VisitAddress| c.held_address(kind, visit, self.entry, address, n);
+                let delayed = c
+                    .delayed
+                    .as_ref()
+                    .filter(|paid| !paid.blocked(c.id, occupied, visits, n))
+                    .map(held);
+                eligible.push(HeldVisit {
+                    range: range.clone(),
+                    address: held(kind),
+                    initial: c.initial_stay(range.start, delayed),
+                });
                 let changes = match kind {
-                    VisitAddress::Return(_) | VisitAddress::Retire(_, _) | VisitAddress::Free => {
+                    VisitAddress::Return(_)
+                    | VisitAddress::Retire(_, _)
+                    | VisitAddress::TwoMoves
+                    | VisitAddress::Free => {
                         index.offer(range, index.assets[&c.id]);
                         continue;
                     }
                     VisitAddress::Rename => &mut moving,
-                    VisitAddress::Fixed | VisitAddress::Final => {
-                        if c.immobile || matches!(kind, VisitAddress::Final) {
-                            range.start = range.start.max(start);
-                        }
-                        &mut fixed
-                    }
+                    VisitAddress::Fixed | VisitAddress::Final => &mut fixed,
                 };
-                if !range.is_empty() {
-                    for (at, add) in [(range.start, true), (range.end, false)] {
-                        changes.entry(at).or_default().push((add, c.id));
-                    }
+                for (at, add) in [(range.start, true), (range.end, false)] {
+                    changes.entry(at).or_default().push((add, c.id));
                 }
             }
+            index.eligible.insert(c.id, eligible);
         }
         for &at in moving.keys() {
             fixed.entry(at).or_default();
         }
-        Self::sweep(index, &occupied, fixed, moving, renames);
-        Ok(())
+        Self::sweep(index, occupied, fixed, moving, renames);
     }
 
     fn sweep(
@@ -3013,3 +3311,7 @@ impl SqliteScanSessionRepo {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "inventory_test.rs"]
+mod tests;
