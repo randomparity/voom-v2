@@ -6461,6 +6461,31 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_cannot_retire_its_named_sidecar() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        let walk = w.start(ScanScope::Full).await;
+        let main = with_sidecars("primary.mkv", &["other.srt".to_owned()]);
+        w.record(walk, vec![main], false).await.unwrap();
+        w.finish(walk).await;
+        assert_eq!(w.proof().await, (None, None));
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+
+        // The role and locator are valid, but naming film would
+        // have excluded it from retirement by this very walk.
+        w.rejects_completion(
+            &pool,
+            id,
+            "UPDATE scan_observations SET evidence_json=json_set(
+                evidence_json,'$.sidecars[0].provider_relative_locator','film.mkv')
+             WHERE provider_relative_locator='primary.mkv'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_invalid_stored_sidecar_role_is_corruption() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;

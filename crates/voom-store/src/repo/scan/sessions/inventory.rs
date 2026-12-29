@@ -904,7 +904,13 @@ impl History {
                     optional_timestamp_column(row, "retired_at")?,
                     checked_u64(row, "seen")?,
                 )?;
-                let key = (InventoryEntryId(checked_u64(row, "entry_id")?), scan);
+                let entry = InventoryEntryId(checked_u64(row, "entry_id")?);
+                if self.sidecars.contains(&(scan, entry)) {
+                    return Err(VoomError::database(
+                        "inventory walk retired a named sidecar",
+                    ));
+                }
+                let key = (entry, scan);
                 self.retirements.insert(key);
                 if checked_u64(row, "epoch")? == 1 {
                     self.witnesses
