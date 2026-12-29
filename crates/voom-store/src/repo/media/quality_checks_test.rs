@@ -181,6 +181,25 @@ async fn the_newest_check_of_each_version_in_use_is_listed() {
 }
 
 #[tokio::test]
+async fn all_checks_of_a_version_are_listed_newest_first() {
+    let checks = Checks::new().await;
+    let mut tx = checks.tx().await;
+    let first = checks.check(&mut tx, 2, &[("vmaf", 1)]).await;
+    checks.check(&mut tx, 3, &[("vmaf", 2)]).await;
+    let second = checks.check(&mut tx, 2, &[("vmaf", 1), ("xpsnr", 2)]).await;
+
+    let found = checks
+        .repo
+        .of_version_in_tx(&mut tx, FileVersionId(2))
+        .await
+        .unwrap();
+
+    let ids: Vec<_> = found.iter().map(|check| check.id).collect();
+    assert_eq!(ids, [second, first]);
+    assert_eq!(found[0].scorers.len(), 2);
+}
+
+#[tokio::test]
 async fn a_check_needs_its_original_until_it_is_done_or_was_not_started_for_a_week() {
     let checks = Checks::new().await;
     let mut tx = checks.tx().await;

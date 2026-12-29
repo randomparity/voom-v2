@@ -147,6 +147,24 @@ impl SqliteNodeRepo {
         })
     }
 
+    /// Whether a node was retired, so that it never comes back.
+    ///
+    /// # Errors
+    /// Returns [`VoomError::NotFound`] for an unknown node and [`VoomError::Database`] when the row
+    /// cannot be read.
+    pub async fn is_retired_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        id: NodeId,
+    ) -> Result<bool, VoomError> {
+        sqlx::query_scalar("SELECT status = 'retired' FROM nodes WHERE id = ?")
+            .bind(i64_from_u64(id.0, module_path!())?)
+            .fetch_optional(tx.raw_conn())
+            .await
+            .map_err(|error| VoomError::database_context("nodes is retired", error))?
+            .ok_or_else(|| VoomError::NotFound(format!("node {id}")))
+    }
+
     /// Look up a node by id.
     ///
     /// # Errors

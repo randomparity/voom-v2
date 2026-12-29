@@ -62,6 +62,13 @@ pub struct ReportedScene {
 /// What was asked for one scene: a ticket, or why there is none.
 type Requested = Result<TicketId, String>;
 
+/// Why no worker can start a waiting ticket now.
+enum Stopped {
+    /// Its node or worker is not running, but can come back.
+    Away(String),
+    Gone(String),
+}
+
 impl ControlPlane {
     /// The scores of all converted files of a job, with pictures of their weakest scenes. Waits until
     /// the pictures are taken; other work of the node can be first. A picture that cannot be taken is
@@ -149,7 +156,10 @@ impl ControlPlane {
             let found = tickets.at_moment_in_tx(&mut tx, &kind, version, at_ms);
             let mut found = found.await?;
             if let Some(ticket) = found
-                && self.end_dead_ticket_in_tx(&mut tx, ticket).await?.is_some()
+                && self
+                    .end_dead_ticket_in_tx(&mut tx, ticket, false)
+                    .await?
+                    .is_some()
             {
                 found = None;
             }
@@ -217,18 +227,15 @@ impl ControlPlane {
         Ok(tickets)
     }
 
-    /// Why no worker can start a waiting ticket now: none is there, or a file is no longer where it was
-    /// when the ticket was made.
-    async fn why_dead_in_tx(
+    async fn why_stopped_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         ticket: &Ticket,
-    ) -> Result<Option<String>, VoomError> {
+    ) -> Result<Option<Stopped>, VoomError> {
         let node = checking_node(ticket)?;
-        match self.require_worker_in_tx(tx, node, OPERATION).await {
-            Ok(()) => {}
-            Err(VoomError::Config(reason)) => return Ok(Some(reason)),
-            Err(error) => return Err(error),
+        if self.nodes().is_retired_in_tx(tx, node).await? {
+            let reason = format!("node {node}, which had the files, was retired");
+            return Ok(Some(Stopped::Gone(reason)));
         }
         let payload =
             WorkflowTicketPayload::parse_ticket(ticket.kind.as_str(), ticket.payload.clone())
@@ -237,30 +244,47 @@ impl ControlPlane {
             VoomError::database(format!("ticket {} for pictures names no files", ticket.id))
         })?;
         match resolve_artifact_access(&mut tx.conn(), &files).await {
-            Ok(found) if u64::try_from(found.owner_node_id) == Ok(node.0) => Ok(None),
-            Ok(_) => Ok(Some(format!("the files no longer belong to node {node}"))),
+            Ok(found) if u64::try_from(found.owner_node_id) == Ok(node.0) => {}
+            Ok(_) => {
+                let reason = format!("the files no longer belong to node {node}");
+                return Ok(Some(Stopped::Gone(reason)));
+            }
             Err(failure) => match failure.error {
                 error @ AccessResolutionError::DatabaseError(_) => {
-                    Err(VoomError::database_context("files of a ticket", error))
+                    return Err(VoomError::database_context("files of a ticket", error));
                 }
-                error => Ok(Some(format!("the files cannot be read any more: {error}"))),
+                // No agent of the node runs. Below is what to do about it.
+                AccessResolutionError::NoActiveIncarnation { owner_node_id }
+                    if u64::try_from(owner_node_id) == Ok(node.0) => {}
+                error => {
+                    let reason = format!("the files cannot be read any more: {error}");
+                    return Ok(Some(Stopped::Gone(reason)));
+                }
             },
+        }
+        match self.require_worker_in_tx(tx, node, OPERATION).await {
+            Ok(()) => Ok(None),
+            Err(VoomError::Config(reason)) => Ok(Some(Stopped::Away(reason))),
+            Err(error) => Err(error),
         }
     }
 
     /// Ends a waiting ticket that cannot start, and says why. Otherwise it would be found, and waited
-    /// for, by each later report.
+    /// for, by each later report. With `is_overdue`, also one whose worker can come back.
     async fn end_dead_ticket_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         ticket: TicketId,
+        is_overdue: bool,
     ) -> Result<Option<String>, VoomError> {
         let found = self.tickets().get_in_tx(tx, ticket).await?;
         let Some(found) = found.filter(|ticket| ticket.state == TicketState::Ready) else {
             return Ok(None);
         };
-        let Some(reason) = self.why_dead_in_tx(tx, &found).await? else {
-            return Ok(None);
+        let reason = match self.why_stopped_in_tx(tx, &found).await? {
+            Some(Stopped::Gone(reason)) => reason,
+            Some(Stopped::Away(reason)) if is_overdue => reason,
+            _ => return Ok(None),
         };
         let class = FailureClass::ArtifactUnavailable;
         self.end_waiting_ticket_in_tx(tx, &found, class, &reason)
@@ -291,17 +315,26 @@ impl ControlPlane {
                 }
                 TicketState::Ready => {
                     let node = checking_node(&found)?;
-                    if self.why_dead_in_tx(&mut tx, &found).await?.is_none() {
-                        gone_since.remove(&node);
-                    } else if gone_since
-                        .entry(node)
-                        .or_insert_with(Instant::now)
-                        .elapsed()
-                        >= WAIT_FOR_WORKER
-                    {
+                    let can_end = match self.why_stopped_in_tx(&mut tx, &found).await? {
+                        None => {
+                            gone_since.remove(&node);
+                            false
+                        }
+                        Some(Stopped::Away(_)) => {
+                            let since = gone_since.entry(node).or_insert_with(Instant::now);
+                            since.elapsed() >= WAIT_FOR_WORKER
+                        }
+                        Some(Stopped::Gone(_)) => true,
+                    };
+                    if can_end {
                         drop(tx);
                         let mut tx = begin_read_then_write(&self.pool, "end pictures").await?;
-                        let ended = self.end_dead_ticket_in_tx(&mut tx, ticket).await?;
+                        let is_overdue = gone_since
+                            .get(&node)
+                            .is_some_and(|since| since.elapsed() >= WAIT_FOR_WORKER);
+                        let ended = self
+                            .end_dead_ticket_in_tx(&mut tx, ticket, is_overdue)
+                            .await?;
                         commit_tx(tx).await?;
                         if let Some(reason) = ended {
                             return Ok(Err(reason));

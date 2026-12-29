@@ -420,17 +420,26 @@ impl ControlPlane {
         self.explained_check_in_tx(&mut tx, check).await
     }
 
-    /// The newest check of a file, or the one that counts for it when it was not scored itself.
+    /// The newest check of a file, or the one that counts for it when it was not scored itself. One that
+    /// only recorded scores does not hide that the user still has to decide about the file.
     pub(super) async fn shown_check_in_tx(
         &self,
         tx: &mut StoreTx<'_>,
         version: FileVersionId,
     ) -> Result<Option<QualityCheckRecord>, VoomError> {
         let checks = self.quality_checks();
-        match checks.newest_in_tx(tx, Some(version), false).await?.pop() {
-            Some(check) => Ok(Some(check)),
-            None => self.check_that_counts_in_tx(tx, version, false).await,
+        let newest = checks.newest_in_tx(tx, Some(version), false).await?.pop();
+        if newest.as_ref().is_some_and(|check| check.limits.is_some()) {
+            return Ok(newest);
         }
+        let counts = self.check_that_counts_in_tx(tx, version, false).await?;
+        let is_open = |check: &QualityCheckRecord| {
+            check.decision.is_none() && check.verdict != Some(QualityVerdict::Passed)
+        };
+        Ok(match newest {
+            Some(newest) => Some(counts.filter(is_open).unwrap_or(newest)),
+            None => counts,
+        })
     }
 
     /// The newest check of each file that has one, by path. With `limits`, only those that miss one

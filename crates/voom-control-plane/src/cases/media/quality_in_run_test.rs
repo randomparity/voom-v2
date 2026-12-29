@@ -297,6 +297,33 @@ async fn a_run_does_not_wait_for_a_scorer_that_was_removed() {
 }
 
 #[tokio::test]
+async fn a_run_does_not_wait_for_a_node_that_was_retired() {
+    let policy = policy("require vmaf.average >= 93");
+    let score = policy.score_video().unwrap();
+    let (cp, _tmp) = film(&["vmaf"]).await;
+    run(&cp, OPEN_JOB).await;
+    let check = cp.check_for_run(JOB, CONVERTED, score).await;
+    let check = check.unwrap().unwrap().unwrap();
+    run(&cp, "UPDATE workers SET status = 'stale'").await;
+    run(
+        &cp,
+        "UPDATE nodes SET status = 'retired', retired_at = '2026-01-01T00:00:00Z'",
+    )
+    .await;
+
+    let gone_since = Instant::now().checked_sub(WAIT_FOR_WORKER);
+    let ended = cp.wait_for_check(check, gone_since);
+    timeout(Duration::from_mins(1), ended)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let check = cp.newest_quality_check(FILM, None).await.unwrap();
+    assert_eq!(check.verdict, Some(QualityVerdict::NotScored));
+    assert!(check.missed[0].contains("was retired"), "{check:?}");
+}
+
+#[tokio::test]
 async fn a_run_waits_for_a_node_that_is_only_away() {
     let limit = "require vmaf.average >= 93";
     let policy = policy(limit);

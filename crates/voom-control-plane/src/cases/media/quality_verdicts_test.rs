@@ -542,8 +542,6 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         library.score("xpsnr", 4000).await;
-        library.score("vmaf", 9000).await;
-        library.score("banding", 0).await;
     };
 
     let (scored, ()) = tokio::join!(cp.score_in_run(JobId(91), CONVERTED, score), agent);
@@ -553,14 +551,28 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
         .list_quality_checks(None, &[], Some(QualityVerdict::Low))
         .await;
     let low = low.unwrap();
-    assert_eq!((low.len(), low[0].job), (1, Some(91)));
+    assert_eq!(low.len(), 1);
     assert_eq!(cp.low_quality_of_job(JobId(90)).await.unwrap(), low);
+    let path = library.converted().await;
+    let shown = cp.newest_quality_check(&path, None).await.unwrap();
+    assert_eq!(shown, low[0]);
+
+    // The user has decided, so now the newest scores are shown.
+    cp.accept_quality(&path, None).await.unwrap();
+    let shown = cp.newest_quality_check(&path, None).await.unwrap();
+    assert_eq!((shown.scorers.len(), shown.verdict), (1, None));
+    library.replaceable().await;
+    // The first policy asks for nothing again.
+    let policy = voom_policy::compile_policy(&scoring("require vmaf.average >= 93")).unwrap();
+    let planned = cp.video_scoring_for_planning(&policy.policy, &[CONVERTED]);
+    assert_eq!(planned.await.unwrap(), []);
 }
 
 #[tokio::test]
 async fn a_scorer_that_a_policy_does_not_name_changes_no_verdict() {
-    // The scorer of the earlier policy was removed, or is only away.
+    // The scorers of the earlier policy are there, one was removed, or is only away.
     for gone in [
+        "SELECT 1",
         "DELETE FROM worker_capabilities WHERE worker_id = 6",
         "UPDATE workers SET status = 'stale' WHERE id = 6",
     ] {
@@ -580,7 +592,7 @@ async fn a_scorer_that_a_policy_does_not_name_changes_no_verdict() {
             let check = check.unwrap().unwrap().unwrap();
             library.score("xpsnr", 4000).await;
             let check = cp.quality_check(check).await.unwrap();
-            assert_eq!((check.scorers.len(), check.verdict), (1, None));
+            assert_eq!((check.scorers.len(), check.verdict), (1, None), "{gone}");
             let listed = cp.list_quality_checks(None, &[], Some(verdict)).await;
             assert_eq!(listed.unwrap().len(), 1, "{verdict:?}");
             let low = cp.low_quality_of_job(JobId(90)).await.unwrap();
@@ -617,4 +629,44 @@ async fn a_late_check_of_an_earlier_version_leaves_the_issue_alone() {
     cp.settle_quality_check(banding).await;
 
     assert_eq!(library.open_issues().await, issues);
+}
+
+#[tokio::test]
+async fn a_policy_whose_own_scorer_was_removed_changes_no_verdict() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9500).await;
+    run(cp, OPEN_JOB_91).await;
+    let policy = voom_policy::compile_policy(&scoring("record acme.faces")).unwrap();
+    let score = policy.policy.score_video().unwrap();
+
+    let check = cp.check_for_run(JobId(91), CONVERTED, score).await;
+
+    let check = check.unwrap().unwrap().unwrap();
+    let check = cp.quality_check(check).await.unwrap();
+    assert_eq!(check.verdict, None);
+    assert!(library.open_issues().await.is_empty());
+    library.replaceable().await;
+}
+
+#[tokio::test]
+async fn a_late_low_check_of_an_earlier_version_opens_no_issue() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.requested().await;
+    let (vmaf, banding) = (
+        library.ticket("vmaf").await,
+        library.ticket("banding").await,
+    );
+    library.converted_again().await;
+    video(cp, 4, 480, false.into()).await;
+    cp.request_quality_check(FILM, None, &[]).await.unwrap();
+    library.score("vmaf", 9500).await;
+    library.score("banding", 0).await;
+
+    store(cp, vmaf, "vmaf", 9000).await;
+    store(cp, banding, "banding", 0).await;
+    cp.settle_quality_check(banding).await;
+
+    assert!(library.open_issues().await.is_empty());
 }
