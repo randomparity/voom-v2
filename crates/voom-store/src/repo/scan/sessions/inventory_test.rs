@@ -505,7 +505,8 @@ fn inventory_hold_path_primary_pair_keeps_an_unpinned_rename() {
             index.assets.insert(id, FileAssetId(i % 2));
             if i == pinned {
                 index.pin(PinnedVisit {
-                    round_trip: false,
+                    movement: WaitingMove::Rename,
+                    paid: None,
                     id,
                     range: 0..8,
                     entry: other,
@@ -530,6 +531,84 @@ fn inventory_hold_path_primary_pair_keeps_an_unpinned_rename() {
                 NODES.set(0);
                 assert_eq!(index.fits(q, &address, None), expected);
                 assert!(NODES.get() <= 16);
+            }
+        }
+    }
+}
+
+#[test]
+fn inventory_hold_path_primary_pair_prices_late_returns_before_indexing() {
+    let n = 16;
+    let film = FileLocationId(0);
+    let entry = InventoryEntryId(0);
+    for count in [1_u64, 64, 1024] {
+        for (spare, at_start) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut index = Primaries::default();
+            for pos in 0..n {
+                index.scans.insert(ScanSessionId(pos as u64), pos);
+            }
+            index.index_starts(&vec![Some(FileLocationId(count)); n]);
+            let mut destination = Address {
+                entry: Some(entry),
+                ..Address::default()
+            };
+            let mut raw = Vec::new();
+            for i in 1..=count {
+                let id = FileLocationId(i);
+                let site = InventoryEntryId(i);
+                let moves = 2 + u64::from(spare && i == count);
+                let exclusion = 10 + (i % 3) as usize;
+                let last = Endpoint(4, Phase::Start);
+                let displacement = if i == count && count > 1 && !spare {
+                    9
+                } else if at_start {
+                    0
+                } else {
+                    6
+                };
+                let at = Endpoint(displacement, Phase::Start);
+                index.addresses.insert(
+                    Site::Listed(site),
+                    Arc::new(Occupancy {
+                        occupied: BTreeMap::from([(at, (at, FileLocationId(count + i)))]),
+                        visits: VisitWindows::default(),
+                    }),
+                );
+                index.assets.insert(id, FileAssetId(i));
+                index.fresh.insert(id, vec![(0, site)]);
+                let mut c = Candidate::new(id, 0, exclusion, moves, None);
+                c.last = Some(last);
+                c.window = Some((last, n));
+                c.offer(0..exclusion, moves);
+                destination.locations.push(c);
+                raw.push((id, moves, exclusion, displacement));
+            }
+            let mut renames = Renames::default();
+            destination.index(&mut index, &mut renames).unwrap();
+            renames.resolve(&mut index, &vec![Some(FileLocationId(count)); n]);
+            index.finish();
+            for pos in [1, 7] {
+                for released in 9..=13 {
+                    for limit in [count, count + 1] {
+                        let direct = raw.iter().any(|&(id, moves, exclusion, displacement)| {
+                            let trip = released >= exclusion;
+                            let cost = 1 + u64::from(trip) + u64::from(displacement <= 4.max(pos));
+                            id.0 < limit && cost <= moves
+                        });
+                        let q = PrimaryLookup {
+                            entry,
+                            id: film,
+                            asset: FileAssetId(0),
+                            pos,
+                            replacement: Some(FileLocationId(limit)),
+                        };
+                        let held =
+                            HeldAddress::Fixed(Some(entry), Some(Endpoint(released, Phase::Start)));
+                        NODES.set(0);
+                        assert_eq!(index.fits(q, &held, None), direct);
+                        assert!(NODES.get() <= 6 + 5 * (count.ilog2() as usize + 2));
+                    }
+                }
             }
         }
     }

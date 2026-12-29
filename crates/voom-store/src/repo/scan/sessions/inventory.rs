@@ -1342,6 +1342,18 @@ struct Stay {
     through: Endpoint,
 }
 
+impl Stay {
+    // An ordinary arrival costs one move. A late round trip costs
+    // two and cannot also pay to yield before the last witness.
+    fn latest_with_two_moves(self, n: usize, can_keep: impl FnOnce(Endpoint) -> bool) -> Endpoint {
+        if can_keep(self.through) {
+            Endpoint(n, Phase::Start)
+        } else {
+            self.by
+        }
+    }
+}
+
 struct HeldVisit {
     range: std::ops::Range<usize>,
     address: HeldAddress,
@@ -1484,7 +1496,7 @@ impl Candidate {
             VisitAddress::TwoMoves
                 if visit.end < n
                     && let Some((last, _)) = self.window
-                    && visit.start < last.0 =>
+                    && visit.start <= last.0 =>
             {
                 let by = Endpoint(visit.end, Phase::Start);
                 if address
@@ -2187,49 +2199,98 @@ impl Primaries {
         visit: &HeldVisit,
         destination: Option<InventoryEntryId>,
     ) -> Option<PinnedVisit> {
-        // Either role must keep the fresh address when leaving
-        // and returning after a late release costs both moves.
-        let round_trip = match visit.address {
-            HeldAddress::Stay(_) => true,
-            HeldAddress::Rename(..) => false,
-            _ => return None,
-        };
+        let movement = WaitingMove::from_address(&visit.address)?;
         let range = &visit.range;
         let lookups = self.fresh.get(&candidate.id)?;
         let i = lookups.partition_point(|&(at, _)| at < range.start);
         let &(seen, entry) = lookups.get(i)?;
-        (seen < range.end && Some(entry) != destination).then(|| PinnedVisit {
+        if seen >= range.end || Some(entry) == destination {
+            return None;
+        }
+        let paid = visit
+            .initial
+            .as_ref()
+            .filter(|v| v.allocated <= seen && seen < v.until)
+            .map(|v| {
+                (
+                    v.allocated,
+                    v.delayed.as_ref().and_then(WaitingMove::from_address),
+                )
+            });
+        Some(PinnedVisit {
             id: candidate.id,
             range: range.clone(),
             entry,
             seen,
             last: candidate.last,
-            round_trip,
+            movement,
+            paid,
         })
     }
 
-    // A successor at the waiting site can force an earlier
-    // departure than the next lower root mark.
-    fn pin(&mut self, pin: PinnedVisit) {
+    // Price ordinary arrival separately from a late return. A
+    // successor can force displacement before the chosen writer
+    // even when the last recorded witness came before it.
+    fn optional_return(&mut self, pin: &PinnedVisit, stay: Stay, by: usize) {
+        let divide = by.min(pin.range.end);
+        let latest = stay.latest_with_two_moves(self.scans.len(), |end| end.0 < by);
+        self.offer(
+            pin.range.start..divide,
+            pin.id,
+            Arrival::By(latest),
+            Some(stay.through),
+        );
+        if divide < pin.range.end {
+            self.offer(
+                divide..pin.range.end,
+                pin.id,
+                Arrival::By(stay.by),
+                Some(stay.through),
+            );
+        }
+    }
+
+    fn pin(&mut self, mut pin: PinnedVisit) {
         let from = Site::Listed(pin.entry);
         let seen = Endpoint(pin.seen, Phase::Writer);
-        let by = self
-            .addresses
-            .get(&from)
-            .map_or(pin.range.end, |a| a.until_conflict(seen, pin.range.end));
+        let mut by = pin.range.end;
+        if let Some(address) = self.addresses.get(&from) {
+            by = address.until_conflict(seen, by);
+            if by <= pin.seen {
+                return;
+            }
+            // A predecessor between allocation and the fresh visit
+            // forces the same paid arrival as for the film.
+            if let Some((at, paid)) = pin.paid
+                && address.until_conflict(Endpoint(at, Phase::Start), pin.seen + 1) <= pin.seen
+            {
+                let Some(movement) = paid else {
+                    return;
+                };
+                pin.movement = movement;
+            }
+        }
         let last = pin.last.unwrap_or(seen).max(seen);
-        let (release, arrival) = if pin.round_trip {
-            // Leave only after the last witness and return to the
-            // destination after the exclusion, before retiring.
-            (last, self.scans.len())
-        } else {
-            let release = self
-                .addresses
-                .get(&self.sites[&pin.id])
-                .and_then(|a| a.release_before(pin.id, last))
-                .unwrap_or(seen)
-                .max(seen);
-            (release, by)
+        let round_trip = matches!(pin.movement, WaitingMove::Return);
+        let (release, arrival) = match pin.movement {
+            WaitingMove::Either(stay) => return self.optional_return(&pin, stay, by),
+            WaitingMove::Free(stay) => {
+                self.offer(pin.range, pin.id, Arrival::By(stay.by), Some(stay.through));
+                return;
+            }
+            WaitingMove::Return => {
+                pin.range.end = by;
+                (last, self.scans.len())
+            }
+            WaitingMove::Rename => {
+                let release = self
+                    .addresses
+                    .get(&self.sites[&pin.id])
+                    .and_then(|a| a.release_before(pin.id, last))
+                    .unwrap_or(seen)
+                    .max(seen);
+                (release, by)
+            }
         };
         if release.0 >= by {
             return;
@@ -2241,7 +2302,7 @@ impl Primaries {
                 id: pin.id,
                 range: pin.range.clone(),
                 release,
-                round_trip: pin.round_trip,
+                round_trip,
             },
         );
         self.offer(
@@ -2421,8 +2482,8 @@ impl Primaries {
         // The chosen primary may delay release beyond the first
         // exclusion. Only a film that can stay through its last
         // witness still has both moves for that round trip.
-        let arrival = if matches!(address, HeldAddress::TwoMoves(_)) && fits(last) {
-            Some(Endpoint(self.scans.len(), Phase::Start))
+        let arrival = if let HeldAddress::TwoMoves(stay) = address {
+            Some(stay.latest_with_two_moves(self.scans.len(), fits))
         } else {
             arrival
         };
@@ -2518,13 +2579,34 @@ struct Renames {
     pinned: Vec<PinnedVisit>,
 }
 
+#[derive(Clone, Copy)]
+enum WaitingMove {
+    Rename,
+    Return,
+    Either(Stay),
+    Free(Stay),
+}
+
+impl WaitingMove {
+    fn from_address(address: &HeldAddress) -> Option<Self> {
+        match *address {
+            HeldAddress::Stay(_) => Some(Self::Return),
+            HeldAddress::TwoMoves(stay) => Some(Self::Either(stay)),
+            HeldAddress::Rename(..) => Some(Self::Rename),
+            HeldAddress::Later(stay) => Some(Self::Free(stay)),
+            HeldAddress::Free | HeldAddress::Fixed(..) => None,
+        }
+    }
+}
+
 struct PinnedVisit {
     id: FileLocationId,
     range: std::ops::Range<usize>,
     entry: InventoryEntryId,
     seen: usize,
     last: Option<Endpoint>,
-    round_trip: bool,
+    movement: WaitingMove,
+    paid: Option<(usize, Option<WaitingMove>)>,
 }
 
 struct Waiting {

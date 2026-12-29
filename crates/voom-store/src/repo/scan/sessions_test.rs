@@ -9497,6 +9497,106 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_charges_for_displacement_before_a_late_return() {
+        // The competing alias can precede the fresh hold, displace
+        // it before lookup or displace it before a later witness.
+        for (before_hold, before_lookup) in [(true, true), (false, true), (false, false)] {
+            for (moves, displaced) in [(3, true), (2, false), (2, true)] {
+                let (pool, db) = fresh_pool().await;
+                let mut w = Walks::from_database(pool.clone(), db).await;
+                w.tx.commit().await.unwrap();
+                let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+                w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                    .await
+                    .unwrap();
+                let path = if displaced { "other.mkv" } else { "alias.mkv" };
+                let place = "UPDATE file_locations SET provider_relative_locator=? WHERE id=?";
+                let predecessor = if before_hold {
+                    sqlx::query(place)
+                        .bind("temporary.mkv")
+                        .bind(primary)
+                        .execute(w.tx.raw_conn())
+                        .await
+                        .unwrap();
+                    Some(w.alias(path).await)
+                } else {
+                    None
+                };
+                let first = w.start(ScanScope::Inventory).await;
+                if let Some(id) = predecessor {
+                    w.retire(id).await;
+                    sqlx::query(place)
+                        .bind("other.mkv")
+                        .bind(primary)
+                        .execute(w.tx.raw_conn())
+                        .await
+                        .unwrap();
+                }
+                let mut other = observation("other.mkv");
+                other.size_bytes = 2;
+                w.record(first, vec![film(1), other], false).await.unwrap();
+                w.finish(first).await;
+                let successor = if before_hold {
+                    None
+                } else {
+                    if before_lookup {
+                        let middle = w.start(ScanScope::Inventory).await;
+                        w.interrupt(middle).await;
+                    } else {
+                        let full = w.start(ScanScope::Full).await;
+                        w.skip_both(full).await;
+                    }
+                    sqlx::query(place)
+                        .bind("temporary.mkv")
+                        .bind(primary)
+                        .execute(w.tx.raw_conn())
+                        .await
+                        .unwrap();
+                    let alias = w.alias(path).await;
+                    let middle = w.start(ScanScope::Inventory).await;
+                    w.interrupt(middle).await;
+                    Some(alias)
+                };
+                if before_lookup {
+                    w.unread_walk(&["film.mkv", "other.mkv", "temporary.mkv", "alias.mkv"])
+                        .await;
+                }
+                if let Some(id) = successor {
+                    w.retire(id).await;
+                }
+                if !before_lookup {
+                    let seen = w.start(ScanScope::Inventory).await;
+                    w.interrupt(seen).await;
+                }
+                w.retire(primary).await;
+                let last = w.start(ScanScope::Inventory).await;
+                w.interrupt(last).await;
+                w.retire(w.location).await;
+                // Marks 3,2,1 or 2,2,3,3,1 or 2,2,3,2,1 then empty.
+                // Primary 2 needs two moves to leave the root and
+                // come back to film after mark 1, plus one to yield
+                // to or arrive after alias 3 if it occupied other.
+                sqlx::query(
+                    "UPDATE file_locations SET provider_relative_locator='film.mkv',
+                        epoch=CASE WHEN id=? THEN ? ELSE 2 END WHERE id<=?",
+                )
+                .bind(primary)
+                .bind(moves + 1)
+                .bind(primary)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+                w.add_bundle(None).await;
+                if displaced && moves == 2 {
+                    w.reject_forged_hold(&pool).await;
+                } else {
+                    w.accept_possible_hold().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_needs_a_different_live_address() {
         for alias in [true, false] {
             let (pool, db) = fresh_pool().await;
