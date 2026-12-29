@@ -17,7 +17,7 @@ use super::audio_verify::{
 };
 use super::copied_audio;
 use super::cover_art::AudioStepCovers;
-use super::probe::{file_duration_ms, probe_json};
+use super::probe::{file_duration_ms, is_primary_video, probe_json};
 use super::process::run_ffmpeg_command;
 use super::restated;
 use super::tag::{SourceTags, VideoOrigin, tag_args};
@@ -41,7 +41,7 @@ pub async fn run_ffmpeg_transcode_audio(
     validate_eac3_source_facts(request, &selected)?;
     let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
-    command.args(["-copyts"]);
+    command.args(["-copyts"]).args(fill_times(&input_probe));
     if pcm_precision(&request.audio.target_codec).is_some() {
         // Copied PCM with unknown layout must not acquire a channel-count guess.
         command.args(["-guess_layout_max", "0"]);
@@ -131,6 +131,19 @@ fn refuse_unsteady_times(probe: &Value) -> Result<(), FfmpegError> {
     Ok(())
 }
 
+/// Options of the input that find the times of the pictures. `mkvmerge` keeps MPEG-4 video of an AVI
+/// file without them, and Matroska needs one for each. `FFmpeg` finds the right ones for this codec,
+/// but not for H.264.
+fn fill_times(probe: &Value) -> &'static [&'static str] {
+    let videos = probe["streams"].as_array().into_iter().flatten();
+    let mut videos = videos.filter(|stream| is_primary_video(stream));
+    if videos.any(|stream| stream["codec_name"] == "mpeg4") {
+        &["-fflags", "+genpts"]
+    } else {
+        &[]
+    }
+}
+
 /// `synthesize audio` (ADR 0026, #276): copy every source stream and add a downmixed
 /// companion (`-ac <target_channels>`) per selected source, directly after the last
 /// source audio stream. Attachments stay last. Each companion is tagged with the request's (new) snapshot
@@ -162,7 +175,7 @@ async fn run_ffmpeg_synthesize_audio(
     validate_ac3_source_facts(request, &selected)?;
     let covers = AudioStepCovers::prepare(config, input, &input_probe, &request.output).await?;
     let mut command = Command::new(&config.ffmpeg_path);
-    command.args(["-copyts"]);
+    command.args(["-copyts"]).args(fill_times(&input_probe));
     if pcm_precision(&request.audio.target_codec).is_some() {
         // Copied PCM with unknown layout must not acquire a channel-count guess.
         command.args(["-guess_layout_max", "0"]);

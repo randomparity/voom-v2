@@ -3867,6 +3867,56 @@ async fn audio_steps_refuse_files_with_unsteady_times() {
     }
 }
 
+/// Issue #1413: `mkvmerge` keeps this video without the times of some pictures.
+#[tokio::test]
+async fn repacked_avi_video_with_b_frames_is_copied() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let avi = dir.path().join("old.avi");
+    let input = dir.path().join("repacked.mkv");
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=128x72:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i", "sine=d=2:r=48000"])
+            .args(["-c:v", "mpeg4", "-bf", "2", "-c:a", "ac3", "-ac", "2"])
+            .arg(&avi),
+    )
+    .await;
+    flac_command(
+        tokio::process::Command::new("mkvmerge")
+            .args(["-q", "-o"])
+            .args([&input, &avi]),
+    )
+    .await;
+    let pictures = decoded(&preflight, &avi, "video").await;
+    for synthesis in [None, Some(1)] {
+        let output = dir.path().join(format!("{synthesis:?}.mkv"));
+        let request = lossless_request("opus", &input, &output, synthesis).await;
+        handle_transcode_audio(&request, &config).await.unwrap();
+        assert_eq!(decoded(&preflight, &output, "video").await, pictures);
+        let shown = flac_command(
+            tokio::process::Command::new(&preflight.ffprobe_path)
+                .args(["-v", "error", "-select_streams", "v"])
+                .args(["-show_entries", "frame=pts_time", "-of", "csv=p=0"])
+                .arg(&output),
+        )
+        .await;
+        // In the order in which they are shown.
+        let times: Vec<f64> = String::from_utf8(shown.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim_end_matches(',').parse().unwrap())
+            .collect();
+        assert_eq!(times.len(), 50);
+        let even = times
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0] - 0.04).abs() < 0.0015);
+        assert!(even, "{times:?}");
+    }
+}
+
 /// Frames of `path` whose picture looks interlaced, and all frames, whatever the file's mark says.
 fn interlaced_frames(ffmpeg: &Path, path: &Path) -> (u32, u32) {
     let output = Command::new(ffmpeg)
