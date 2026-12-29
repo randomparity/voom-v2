@@ -21,8 +21,36 @@ any interval. Failed, interrupted and selected walks cannot omit entries.
 
 For explicit protection require a matching sidecar locator in the same
 successful full walk. Decode each matching observation once, paging by
-its batch and ordinal. Validate the complete matched payload. A role
-error in storage is a database error.
+its batch and ordinal. Reject a walk that retired its own named
+sidecar. End the full-walk search at the first definite absence,
+including that walk. A latest active entry with no definite absence
+needs no search.
+
+### Matched evidence
+
+The unit of validation is the stored evidence JSON selected by a
+matching sidecar, including siblings without an inventory entry.
+Use the existing typed decoder and its count and encoded-size limits.
+It rejects unknown fields on typed objects, malformed digests and
+unknown sidecar roles. Map those errors to database errors.
+
+- Check the primary content hash and optional hash source through the
+  decoder. Parse the modification timestamp and check the primary
+  size against SQLite's signed range, as direct discovery does.
+  Evidence can describe a replacement with different discovery facts.
+- For each sidecar check the role and digest through the decoder.
+  Require a provider-relative locator and a size in SQLite's signed
+  range. Check the decoded membership before recording protection.
+- Decode the optional file key as unsigned device, inode and link
+  count and require the probe snapshot as a JSON value. A protected
+  primary can skip publication before writing inode facts or a media
+  snapshot. Only those writers convert the key to signed columns
+  and interpret the snapshot. Evidence cannot authorize publication.
+
+Keep the existing batch acceptance rules. A relisted primary uses
+its direct proof before the batch replaces the reference. Only the
+historical check during completion adds the member syntax and range
+checks above.
 
 A surviving pre-start occupant rules out a readable omission without
 protection. Evidence can come from an unmoved live location, an attributed
@@ -44,7 +72,12 @@ and #1423 owns conditional indexing and carried history.
 Use generated histories with matching and unrelated sidecars, unread
 paths, moved holds, empty holds, replacements and damaged evidence.
 Check both requested counts and preserved state after caller commit.
-Measure returned payloads across pages and retain SQLite scaling tests.
+Corrupt a superseded observation with one matching member and a
+damaged sibling. Check malformed primary fields, typed evidence
+errors and size boundaries. Verify a separate batch can relist a
+primary without consulting historical member ranges or path syntax.
+Measure returned payloads across pages, visits after a deadline and
+the retiring walk at that deadline. Retain SQLite scaling tests.
 
 ## Failure model
 
@@ -57,6 +90,7 @@ Measure returned payloads across pages and retain SQLite scaling tests.
   explanation pending #1424.
 - **Covered elsewhere** — #1424, #1422, #1423, #1391 for grouped
   publication, #1354 for authenticated delivery and #1330 for SMB trials.
+  Scan publication owns inode persistence and snapshot interpretation.
 
 ## Threat model
 
