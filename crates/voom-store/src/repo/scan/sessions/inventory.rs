@@ -876,6 +876,45 @@ enum Visit {
     Witness,
 }
 
+// For one ID, later listings cannot have earlier deadlines. The first
+// inventory ends a window and local retirement is common to every path.
+// Out-of-order ordinary assignments can therefore exchange walks without
+// changing eligibility or cost. Only the final address has a special cost.
+type Window = (ScanSessionId, ScanSessionId);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Presence {
+    #[default]
+    Unseen,
+    Here,
+    Away,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Destination {
+    #[default]
+    Pending,
+    Visited,
+    Departed,
+}
+
+// At the same point in the walk, equal states permit exactly the same
+// continuations. Keep the greatest budget for each of at most 9(N+1)
+// states, regardless of the number of walks offering those N addresses.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Progress {
+    ordinary: usize,
+    presence: Presence,
+    destination: Destination,
+}
+
+impl Progress {
+    fn keep(self, states: &mut BTreeMap<Self, u64>, left: u64) {
+        let best = states.entry(self).or_default();
+        *best = (*best).max(left);
+    }
+}
+
 struct Movement {
     remaining: u64,
     here: bool,
@@ -883,6 +922,10 @@ struct Movement {
     retirement: Option<ScanSessionId>,
     by: ScanSessionId,
     destination: Option<(ScanSessionId, Visit)>,
+    ordinary: Vec<Window>,
+    final_window: Option<Window>,
+    previous: Option<ScanSessionId>,
+    states: BTreeMap<Progress, u64>,
 }
 
 impl Movement {
@@ -895,10 +938,8 @@ impl Movement {
 
     fn visit(
         &mut self,
-        id: FileLocationId,
         at: (ScanSessionId, Visit),
-        latest: ScanSessionId,
-        starts: &[(ScanSessionId, Option<FileLocationId>)],
+        excluded: Option<ScanSessionId>,
     ) -> Result<(), VoomError> {
         let lookup = at.1 != Visit::Witness;
         if lookup && self.retirement.is_some_and(|scan| scan <= at.0) {
@@ -907,29 +948,71 @@ impl Movement {
             ));
         }
 
-        // Between visits a lower mark requires leaving this root and
-        // returning. Count one extra move over a direct address change.
-        // Repeated exclusions without another visit prove only one trip.
-        let excluded = starts.partition_point(|&(_, mark)| mark < Some(id));
-        let away = excluded.checked_sub(1).map(|i| starts[i].0);
-        if away.is_some_and(|scan| scan > self.by) {
-            self.spend()?;
-            self.by = latest;
-        } else if lookup {
-            // A later lookup inside an uncertain omission window can
-            // tighten the next departure bound.
-            self.by = self.by.min(latest);
-        }
-        // If the final address was visited before another lookup or an
-        // absence, we also had to leave it. Count that departure once.
-        if self
+        // A fixed destination may be inherited. Only a lookup beyond its
+        // bound or an excluding start after it proves a departure.
+        let left_fixed = self
             .destination
-            .is_some_and(|by| (lookup && by < at) || away.is_some_and(|scan| scan > by.0))
-        {
-            self.spend()?;
-            self.destination = None;
+            .is_some_and(|by| (lookup && by < at) || excluded.is_some_and(|scan| scan > by.0));
+        let eligible = |&(first, last): &Window| first <= at.0 && at.0 <= last;
+        let previous = self.previous.replace(at.0);
+        for (mut step, left) in std::mem::take(&mut self.states) {
+            #[cfg(test)]
+            super::tests::count_assignment_step();
+
+            // A lower start forces one extra move over a direct change.
+            // Passing up a walk must remember the trip but not charge it
+            // until another visit or witness actually requires a return.
+            if excluded > previous && (step.presence == Presence::Here || excluded > Some(self.by))
+            {
+                step.presence = Presence::Away;
+            }
+            if at.1 == Visit::Omission {
+                step.keep(&mut self.states, left);
+            }
+
+            let trip = step.presence == Presence::Away;
+            let departure = match step.destination {
+                Destination::Pending => left_fixed,
+                Destination::Visited => lookup || trip,
+                Destination::Departed => false,
+            };
+            let Some(left) = left.checked_sub(u64::from(trip) + u64::from(departure)) else {
+                continue;
+            };
+            if departure {
+                step.destination = Destination::Departed;
+            }
+            if lookup || trip {
+                step.presence = Presence::Here;
+            }
+            if at.1 != Visit::Omission {
+                step.keep(&mut self.states, left);
+                continue;
+            }
+            // The writer looks up every omitted address in one statement.
+            // Both alternatives start from the same unadvanced state.
+            if self.ordinary.get(step.ordinary).is_some_and(eligible) {
+                Progress {
+                    ordinary: step.ordinary + 1,
+                    ..step
+                }
+                .keep(&mut self.states, left);
+            }
+            if step.destination == Destination::Pending
+                && self.final_window.as_ref().is_some_and(eligible)
+            {
+                step.destination = Destination::Visited;
+                step.keep(&mut self.states, left);
+            }
         }
         Ok(())
+    }
+
+    fn possible(&self) -> bool {
+        self.states.keys().any(|step| {
+            step.ordinary == self.ordinary.len()
+                && (self.final_window.is_none() || step.destination != Destination::Pending)
+        })
     }
 }
 
@@ -967,17 +1050,18 @@ impl History {
         // Scans on different roots can overlap. B may start before A's
         // lookup, then retire the location after it has moved from A to B.
         let retirement = retirement.filter(|_| here);
-        let by = if missing {
+        let window = if missing {
             let (first, last) = self.omission_bounds(at.0, retirement)?;
             self.chronology
-                .visits
-                .entry((first, Visit::Omission))
+                .openings
+                .entry(first)
                 .or_default()
                 .push((id, last));
-            (last, Visit::Omission)
+            Some((first, last))
         } else {
-            (at.0, Visit::Lookup(at.1))
+            None
         };
+        let by = window.map_or(at.0, |(_, last)| last);
         let moves = self.chronology.movements.entry(id).or_insert(Movement {
             remaining: epoch
                 .checked_sub(u64::from(retired.is_some()))
@@ -985,14 +1069,25 @@ impl History {
             here,
             live: retired.is_none(),
             retirement,
-            by: by.0,
+            by,
             destination: None,
+            ordinary: Vec::new(),
+            final_window: None,
+            previous: None,
+            states: BTreeMap::new(),
         });
-        moves.by = moves.by.min(by.0);
+        moves.by = moves.by.min(by);
         if here && &address == path {
-            moves.destination = Some(by);
+            if missing {
+                moves.final_window = window;
+            } else {
+                moves.destination = Some((at.0, Visit::Lookup(at.1)));
+            }
         } else {
             moves.spend()?;
+            if let Some(window) = window {
+                moves.ordinary.push(window);
+            }
         }
         Ok(size)
     }
@@ -1177,7 +1272,7 @@ impl Acquisitions {
                     .visits
                     .entry((at.0, Visit::Lookup(at.1)))
                     .or_default()
-                    .push((id, at.0));
+                    .push(id);
             }
             known = known.max(batch.known);
             for (live, exception) in batch.conflicts {
@@ -1347,6 +1442,7 @@ struct Start {
     retired: bool,
     retirement: Option<ScanSessionId>,
     full_completion: Option<OffsetDateTime>,
+    can_omit: bool,
 }
 
 async fn validate_watermarks(
@@ -1399,6 +1495,9 @@ async fn validate_watermarks(
     for (root, starts) in roots {
         chronology.check_root(&starts, root == current.storage_root_id)?;
     }
+    if !chronology.movements.values().all(Movement::possible) {
+        return Err(VoomError::database("impossible inventory hold movements"));
+    }
     Ok(())
 }
 
@@ -1407,7 +1506,9 @@ struct Watermarks {
     starts: BTreeSet<ScanSessionId>,
     retiring: BTreeMap<ScanSessionId, (StorageRootId, OffsetDateTime)>,
     movements: BTreeMap<FileLocationId, Movement>,
-    visits: BTreeMap<(ScanSessionId, Visit), Vec<(FileLocationId, ScanSessionId)>>,
+    visits: BTreeMap<(ScanSessionId, Visit), Vec<FileLocationId>>,
+    openings: BTreeMap<ScanSessionId, Vec<(FileLocationId, ScanSessionId)>>,
+    active: BTreeMap<FileLocationId, ScanSessionId>,
     lower: Vec<(ScanSessionId, Option<FileLocationId>)>,
     last_start: BTreeMap<FileLocationId, ScanSessionId>,
 }
@@ -1486,6 +1587,8 @@ impl Watermarks {
             mark,
             retired: retired.is_some(),
             retirement,
+            can_omit: walk.status == super::ScanSessionStatus::Succeeded
+                && matches!(walk.scope, ScanScope::Full | ScanScope::Inventory),
             full_completion: walk.terminal_at.filter(|_| {
                 walk.scope == ScanScope::Full && walk.status == super::ScanSessionStatus::Succeeded
             }),
@@ -1493,7 +1596,9 @@ impl Watermarks {
     }
 
     fn include_witnesses(&mut self, current: ScanSessionId) {
-        for (&id, moves) in &self.movements {
+        for (&id, moves) in &mut self.movements {
+            moves.ordinary.sort_unstable();
+            moves.states.insert(Progress::default(), moves.remaining);
             if !moves.here {
                 continue;
             }
@@ -1508,7 +1613,7 @@ impl Watermarks {
                 self.visits
                     .entry((scan, Visit::Witness))
                     .or_default()
-                    .push((id, scan));
+                    .push(id);
             }
         }
     }
@@ -1533,7 +1638,7 @@ impl Watermarks {
             }
             epoch = start.epoch;
             if local {
-                self.check_visits(source, start.mark)?;
+                self.check_visits(source, start)?;
             }
             let Some(mark) = start.mark else {
                 continue;
@@ -1558,27 +1663,50 @@ impl Watermarks {
         Ok(())
     }
 
-    fn check_visits(
-        &mut self,
-        source: ScanSessionId,
-        mark: Option<FileLocationId>,
-    ) -> Result<(), VoomError> {
+    fn check_visits(&mut self, source: ScanSessionId, start: &Start) -> Result<(), VoomError> {
         // Keep the most recent excluding start for every held ID.
         // A lower or equal start supersedes all higher, older marks.
-        while self.lower.last().is_some_and(|&(_, prior)| prior >= mark) {
+        while self
+            .lower
+            .last()
+            .is_some_and(|&(_, prior)| prior >= start.mark)
+        {
             self.lower.pop();
         }
-        self.lower.push((source, mark));
-        for (&at, ids) in self
+        self.lower.push((source, start.mark));
+        let mut apply = |id, visit| {
+            let end = self.lower.partition_point(|&(_, mark)| mark < Some(id));
+            let excluded = end.checked_sub(1).map(|i| self.lower[i].0);
+            self.movements
+                .get_mut(&id)
+                .ok_or_else(|| VoomError::database("missing inventory hold history"))?
+                .visit((source, visit), excluded)
+        };
+        for (&(_, visit), ids) in self
             .visits
-            .range((source, Visit::Lookup(0))..=(source, Visit::Witness))
+            .range((source, Visit::Lookup(0))..(source, Visit::Omission))
         {
-            for (id, latest) in ids {
-                let moves = self
-                    .movements
-                    .get_mut(id)
-                    .ok_or_else(|| VoomError::database("missing inventory hold history"))?;
-                moves.visit(*id, at, *latest, &self.lower)?;
+            for &id in ids {
+                apply(id, visit)?;
+            }
+        }
+        // Overlapping windows for one ID still offer just one slot.
+        // A failed or selected scan constrains trips but offers no slot.
+        if start.can_omit {
+            if let Some(openings) = self.openings.remove(&source) {
+                for (id, last) in openings {
+                    let end = self.active.entry(id).or_insert(last);
+                    *end = (*end).max(last);
+                }
+            }
+            for &id in self.active.keys() {
+                apply(id, Visit::Omission)?;
+            }
+            self.active.retain(|_, end| source < *end);
+        }
+        if let Some(ids) = self.visits.get(&(source, Visit::Witness)) {
+            for &id in ids {
+                apply(id, Visit::Witness)?;
             }
         }
         Ok(())
