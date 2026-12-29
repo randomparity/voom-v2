@@ -1443,7 +1443,8 @@ impl Watermarks {
         let mark = walk.location_high_watermark_id;
         // Incarnation membership alone cannot bind a walk to a root.
         // Its owner is fixed after activation, but its epoch can advance.
-        if walk.owner_node_id != voom_core::NodeId(checked_u64(row, "root_owner")?)
+        let owner = super::optional_u64_column(row, "root_owner")?.map(voom_core::NodeId);
+        if owner != Some(walk.owner_node_id)
             || walk.root_epoch > checked_u64(row, "current_epoch")?
             || super::optional_file_location_id(row, "highest_retired")? > mark
         {
@@ -1456,7 +1457,8 @@ impl Watermarks {
                 "inventory watermark",
                 &string_column(row, "mark_locator")?,
             )?;
-            if StorageRootId(checked_u64(row, "mark_root")?) != walk.storage_root_id
+            let root = super::optional_u64_column(row, "mark_root")?.map(StorageRootId);
+            if root != Some(walk.storage_root_id)
                 || checked_u64(row, "mark_epoch")? < u64::from(retired.is_some())
             {
                 return Err(VoomError::database("invalid inventory watermark"));

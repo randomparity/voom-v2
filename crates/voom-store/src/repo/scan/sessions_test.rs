@@ -496,22 +496,29 @@ async fn seed_incarnation(pool: &sqlx::SqlitePool, incarnation: &str) {
 }
 
 async fn seed_other_node_incarnation(pool: &sqlx::SqlitePool, incarnation: &str) {
+    seed_scan_owner(pool, NodeId(9_000_002), incarnation).await;
+}
+
+async fn seed_scan_owner(pool: &sqlx::SqlitePool, owner: NodeId, incarnation: &str) {
+    let owner = i64::try_from(owner.0).unwrap();
     sqlx::query(
         "INSERT INTO nodes (id, name, kind, status, registered_at, last_seen_at, retired_at, \
          heartbeat_ttl_seconds, auth_token_hash, auth_token_hint, metadata, epoch) \
-         VALUES (9000002, 'other-scan-owner', 'local', 'active', '1970-01-01T00:00:00Z', \
+         VALUES (?, 'other-scan-owner', 'local', 'active', '1970-01-01T00:00:00Z', \
          '1970-01-01T00:00:00Z', NULL, 60, 'other-hash', 'other-hint', '{}', 0)",
     )
+    .bind(owner)
     .execute(pool)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO node_incarnations \
          (incarnation_id, node_id, status, started_at, last_seen_at) \
-         VALUES (?, 9000002, 'active', '1970-01-01T00:00:00Z', \
+         VALUES (?, ?, 'active', '1970-01-01T00:00:00Z', \
          '1970-01-01T00:00:00Z')",
     )
     .bind(incarnation)
+    .bind(owner)
     .execute(pool)
     .await
     .unwrap();
@@ -5933,12 +5940,11 @@ mod inventory {
     }
 
     const OTHER_INC: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-    const OTHER_OWNER: NodeId = NodeId(9_000_002);
 
     impl Walks {
-        async fn start_other_full(&mut self) -> ScanSessionId {
+        async fn start_other_full(&mut self, owner: NodeId) -> ScanSessionId {
             let mut request = new_session(self.root);
-            request.owner_node_id = OTHER_OWNER;
+            request.owner_node_id = owner;
             let id = self
                 .repo
                 .insert_scoped_in_tx(&mut self.tx, request, &ScanScope::Full)
@@ -5958,9 +5964,15 @@ mod inventory {
             id
         }
 
-        async fn finish_other_full(&mut self, id: ScanSessionId, keep_high: bool, retired: i64) {
+        async fn finish_other_full(
+            &mut self,
+            owner: NodeId,
+            id: ScanSessionId,
+            keep_high: bool,
+            retired: i64,
+        ) {
             let mut input = self.completion_input(id).await;
-            input.expected_owner_node_id = OTHER_OWNER;
+            input.expected_owner_node_id = owner;
             input.expected_owner_incarnation_id = OTHER_INC.parse().unwrap();
             if keep_high {
                 input
@@ -5990,6 +6002,7 @@ mod inventory {
         RetiredMark,
         Owner,
         LaterOwner,
+        Unassigned,
         LaterCount,
     }
 
@@ -5998,9 +6011,16 @@ mod inventory {
         let mut w = Walks::from_database(pool.clone(), db).await;
         w.tx.commit().await.unwrap();
         let other = seed_second_root(&pool).await;
-        seed_other_node_incarnation(&pool, OTHER_INC).await;
+        // SQLite can decode a NULL integer as zero. Prove node zero
+        // itself works before removing that assignment from the root.
+        let owner = if matches!(damage, ForeignDamage::Unassigned) {
+            NodeId(0)
+        } else {
+            NodeId(9_000_002)
+        };
+        seed_scan_owner(&pool, owner, OTHER_INC).await;
         sqlx::query("UPDATE library_roots SET owner_node_id=? WHERE id=?")
-            .bind(i64::try_from(OTHER_OWNER.0).unwrap())
+            .bind(i64::try_from(owner.0).unwrap())
             .bind(i64::try_from(other.0).unwrap())
             .execute(&pool)
             .await
@@ -6014,9 +6034,9 @@ mod inventory {
         assert!(w.alias("high-a.mkv").await > w.location);
         assert!(high > old && old > w.location);
         w.root = other;
-        let prior = w.start_other_full().await;
-        w.finish_other_full(prior, true, old).await;
-        let foreign = w.start_other_full().await;
+        let prior = w.start_other_full(owner).await;
+        w.finish_other_full(owner, prior, true, old).await;
+        let foreign = w.start_other_full(owner).await;
         w.root = original;
         w.legacy(film(2), false).await;
         sqlx::query("UPDATE file_locations SET storage_root_id=?, epoch=epoch+1 WHERE id=?")
@@ -6029,15 +6049,15 @@ mod inventory {
         w.record(foreign, vec![observation("seen.mkv")], false)
             .await
             .unwrap();
-        w.finish_other_full(foreign, true, w.location).await;
+        w.finish_other_full(owner, foreign, true, w.location).await;
         w.root = original;
         let id = w.start(ScanScope::Inventory).await;
         // B's first retirement predates A's acquisition. B's last one
         // follows the currently running A start. Both orders are valid.
         w.prepare(id).await;
         w.root = other;
-        let later = w.start_other_full().await;
-        w.finish_other_full(later, false, high).await;
+        let later = w.start_other_full(owner).await;
+        w.finish_other_full(owner, later, false, high).await;
         w.root = original;
         w.prepare(id).await;
         assert_eq!(w.proof().await, (None, Some(w.location)));
@@ -6060,6 +6080,10 @@ mod inventory {
                     "UPDATE scan_sessions SET owner_node_id=9000001, owner_incarnation_id='{INC}' WHERE id={scan}"
                 )
             }
+            ForeignDamage::Unassigned => format!(
+                "UPDATE library_roots SET state='unassigned', owner_node_id=NULL,
+                 activation_identity=NULL WHERE id={other}"
+            ),
             ForeignDamage::LaterCount => {
                 format!("UPDATE scan_sessions SET retired_location_count=0 WHERE id={later}")
             }
@@ -6085,6 +6109,11 @@ mod inventory {
     #[tokio::test]
     async fn inventory_hold_foreign_mark_retirement_requires_the_destination_owner() {
         overlapping_roots(ForeignDamage::LaterOwner).await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_foreign_owner_zero_is_distinct_from_no_owner() {
+        overlapping_roots(ForeignDamage::Unassigned).await;
     }
 
     #[tokio::test]
