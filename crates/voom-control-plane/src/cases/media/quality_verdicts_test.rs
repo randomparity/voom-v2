@@ -583,7 +583,6 @@ async fn a_policy_without_limits_does_not_hide_a_low_file() {
     assert_eq!(planned.await.unwrap(), []);
 }
 
-/// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
 async fn a_later_version_that_was_only_recorded_is_listed_beside_the_low_one() {
     let library = Library::with_limits("review").await;
@@ -621,6 +620,128 @@ async fn a_later_version_that_was_only_recorded_is_listed_beside_the_low_one() {
     assert_eq!(listed[0].check, low.check);
 }
 
+/// `(version, name of the file)` of each line.
+async fn listed_files(cp: &ControlPlane) -> Vec<(u64, String)> {
+    let listed = cp.list_quality_checks(None, &[], None).await.unwrap();
+    let mut listed: Vec<_> = listed
+        .into_iter()
+        .map(|check| {
+            let path = check.path.unwrap();
+            (
+                check.file_version_id,
+                path.rsplit('/').next().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    listed.sort();
+    listed
+}
+
+/// Every line names a file that is there: the scored one, or the newest one made from it.
+#[tokio::test]
+async fn a_line_of_a_version_that_is_gone_names_the_current_file() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    let low = library.scored(9000).await;
+    library.converted_again().await;
+    run(
+        cp,
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 2",
+    )
+    .await;
+    // The later version was never scored.
+    let second = "Film-2.mkv".to_owned();
+    assert_eq!(listed_files(cp).await, [(2, second.clone())]);
+    let verdict = Some(QualityVerdict::Low);
+    let bad = cp.list_quality_checks(None, &[], verdict).await.unwrap();
+    assert!(bad[0].path.as_deref().unwrap().ends_with("out/Film-2.mkv"));
+
+    video(cp, 4, 480, false.into()).await;
+    scoring_worker(cp, 7, &["xpsnr"]).await;
+    run(cp, "UPDATE jobs SET state = 'open' WHERE id = 91").await;
+    let policy = policy_score("record xpsnr");
+    let check = cp.check_for_run(JobId(91), FileVersionId(4), &policy).await;
+    check.unwrap().unwrap();
+    library.score("xpsnr", 4000).await;
+    assert_eq!(
+        listed_files(cp).await,
+        [(2, second.clone()), (4, second.clone())]
+    );
+
+    // The low version is retired, and the later one was converted once more.
+    for sql in [
+        "UPDATE file_versions SET retired_at = '2026-01-02T00:00:00Z' WHERE id = 2",
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at) \
+         VALUES (5, 1, 'blake3:5', 5, 'staged_commit', 4, '2026-01-01T00:00:00Z')",
+        "UPDATE file_locations SET file_version_id = 5, \
+             provider_relative_locator = 'out/Film-3.mkv' WHERE file_version_id = 4",
+    ] {
+        run(cp, sql).await;
+    }
+    let listed = cp.list_quality_checks(None, &[], None).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].check, low.check);
+    assert_eq!(listed_files(cp).await, [(2, "Film-3.mkv".to_owned())]);
+
+    // Nothing is left.
+    run(
+        cp,
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 5",
+    )
+    .await;
+    assert_eq!(listed_files(cp).await, []);
+}
+
+/// Sound that was extracted from a converted file is not a later version of that file.
+#[tokio::test]
+async fn a_line_does_not_name_the_sound_extracted_from_a_file() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9000).await;
+    library.converted_again().await;
+    for sql in [
+        "INSERT INTO file_assets (id, created_at) VALUES (77, '2026-01-01T00:00:00Z')",
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at) \
+         VALUES (6, 77, 'blake3:6', 6, 'staged_commit', 2, '2026-01-01T00:00:00Z')",
+        "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+             provider_relative_locator, observed_at) \
+         SELECT 6, address_state, storage_root_id, 'out/Film.opus', observed_at \
+         FROM file_locations WHERE file_version_id = 4",
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 2",
+    ] {
+        run(cp, sql).await;
+    }
+    assert_eq!(listed_files(cp).await, [(2, "Film-2.mkv".to_owned())]);
+
+    // Only the sound is left.
+    run(
+        cp,
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 4",
+    )
+    .await;
+    assert_eq!(listed_files(cp).await, []);
+}
+
+/// The scored file is gone, and the later one was converted from the original, not from it.
+#[tokio::test]
+async fn a_line_does_not_name_another_conversion_of_the_original() {
+    let library = Library::with_limits("review").await;
+    let cp = &library.cp;
+    library.scored(9000).await;
+    library.converted_again().await;
+    for sql in [
+        "UPDATE file_versions SET produced_from_version_id = 1 WHERE id = 4",
+        "UPDATE file_locations SET retired_at = '2026-01-02T00:00:00Z' WHERE file_version_id = 2",
+    ] {
+        run(cp, sql).await;
+    }
+
+    assert_eq!(listed_files(cp).await, []);
+}
+
+/// The newest check with limits decides about a file, so the first policy needs its own again.
 #[tokio::test]
 async fn a_policy_does_not_take_the_verdict_of_another_one() {
     let library = Library::with_limits("review").await;
