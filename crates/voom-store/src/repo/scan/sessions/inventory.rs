@@ -2060,11 +2060,15 @@ impl Primaries {
             site,
             pinned: self.pinned.contains(&id),
         };
-        // At a shared destination this primary would itself prove
-        // a lower stationary ID already present. Its release must
-        // precede the primary's own return deadline.
-        let blocked = matches!((site, arrival), (Some(site), Arrival::By(by))
-            if self.stationary_at(site, by).is_some_and(|(_, owner)| owner < id));
+        // Even at a third destination the primary proves a lower
+        // stationary ID was allocated. It must release by arrival.
+        if let (Some(site), Arrival::By(by)) = (site, arrival)
+            && self
+                .stationary_at(site, by)
+                .is_some_and(|(_, owner)| owner < id)
+        {
+            return;
+        }
         self.for_writers(range, |node| {
             node.offers.push(choice);
             if let Some(site) = site {
@@ -2073,7 +2077,6 @@ impl Primaries {
                     Arrival::Fixed => {}
                     Arrival::Occupant => group.occupant = Some(choice),
                     Arrival::Rename => keep_two(&mut group.rename, choice),
-                    Arrival::By(_) if blocked => {}
                     Arrival::By(by) => {
                         group
                             .early
@@ -2856,7 +2859,13 @@ impl Address {
             // Each query excludes just one asset. Two distinct assets
             // suffice, using their lowest IDs for delayed renames.
             for &id in moving_now.lowest.iter().take(2) {
-                if let Some((&until, _)) = occupant {
+                // An alias implied by this primary may own the
+                // destination even before its first recorded start.
+                let implied = index
+                    .stationary_at(index.sites[&id], Endpoint(from, Phase::Writer))
+                    .filter(|&(_, owner)| owner < id)
+                    .map(|(until, _)| until);
+                if let Some(until) = implied.max(occupant.map(|(&end, _)| end)) {
                     renames
                         .pending
                         .entry(until.0)

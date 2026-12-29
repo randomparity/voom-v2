@@ -9233,6 +9233,60 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_checks_allocation_at_the_primary_destination() {
+        for (alias_first, moves, permanent) in [
+            (false, 1, false),
+            (true, 2, false),
+            (true, 2, true),
+            (true, 1, false),
+        ] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.legacy(film(1), false).await;
+            w.skip_film().await;
+            let first = if alias_first {
+                Some(w.alias("final.mkv").await)
+            } else {
+                None
+            };
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let alias = if let Some(id) = first {
+                id
+            } else {
+                w.alias("final.mkv").await
+            };
+            w.retire(primary).await;
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            if !permanent {
+                w.retire(alias).await;
+            }
+            // With marks 1, 1, 2, 1 selecting primary 3 proves alias
+            // 2 owned final before the walk. The primary must leave
+            // before mark 2 and return after the alias retires. A
+            // permanent alias precludes even that return.
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='final.mkv', epoch=? WHERE id=?",
+            )
+            .bind(moves + 1)
+            .bind(primary)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if alias_first && (moves == 1 || permanent) {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_needs_a_first_move() {
         for (film_moves, primary_moves, alternative) in
             [(1, 1, false), (2, 1, false), (1, 2, false), (1, 1, true)]
