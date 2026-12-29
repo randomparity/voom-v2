@@ -3078,6 +3078,20 @@ async fn batch_observations_read_only_the_checked_batch() {
     assert!(error.to_string().contains("accepted count"));
 }
 
+// SQLite's progress handler cannot count work in the Rust assignment.
+// These tests use Tokio's current-thread runtime.
+thread_local! {
+    static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn count_assignment_step() {
+    if let Some(left) = ASSIGNMENT_BUDGET.get() {
+        ASSIGNMENT_BUDGET.set(Some(
+            left.checked_sub(1).expect("excessive assignment work"),
+        ));
+    }
+}
+
 mod inventory {
     use super::*;
     use voom_core::{InventoryGroup, InventoryMember, ScanObservationEvidence, ScanScope};
@@ -6172,5 +6186,168 @@ mod inventory {
         w.prepare(id).await;
         w.rejects_completion(&pool, id, "UPDATE file_locations SET epoch=1")
             .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_assignment_cannot_acquire_one_id_twice_across_pages() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.alias("z.mkv").await;
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, separated_listings(1), false).await.unwrap();
+        w.finish(first).await;
+        w.omit(ScanScope::Inventory).await;
+        sqlx::query(
+            "UPDATE file_locations SET epoch=epoch+4,
+            provider_relative_locator='away-' || provider_relative_locator",
+        )
+        .execute(w.tx.raw_conn())
+        .await
+        .unwrap();
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        let location = w.location;
+        w.rejects_completion(&pool, id,
+            &format!("UPDATE inventory_entries SET withheld_location_id={location} WHERE provider_relative_locator='z.mkv'")
+        ).await;
+    }
+
+    // Use a later location as the common ID. All of these starts are
+    // empty, so returning after each intervening start costs one more
+    // move than changing addresses directly.
+    async fn shared_omissions(w: &mut Walks, destination: &str, moves: i64) -> i64 {
+        let location = w.alias(destination).await;
+        sqlx::query("UPDATE inventory_entries SET withheld_location_id=?")
+            .bind(location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+            .bind(moves)
+            .bind(location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+        location
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_assignment_counts_work_with_surplus_walks() {
+        for (paths, scans) in [(20, 40), (14, 14)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let first = w.start(ScanScope::Inventory).await;
+            let files = (0..paths)
+                .map(|n| observation(&format!("path-{n}.mkv")))
+                .collect();
+            w.record(first, files, false).await.unwrap();
+            w.finish(first).await;
+            for _ in 0..scans {
+                w.omit(ScanScope::Full).await;
+            }
+            let minimum = i64::try_from(2 * paths - 1).unwrap();
+            let location = shared_omissions(&mut w, "away.mkv", minimum).await;
+            let id = w.start(ScanScope::Inventory).await;
+            // Include the terminal witness. Rejection tries two counts.
+            let limit = 9 * (paths + 1) * (scans + 1);
+            ASSIGNMENT_BUDGET.set(Some(limit));
+            w.prepare(id).await;
+            let accepted = limit - ASSIGNMENT_BUDGET.replace(Some(2 * limit)).unwrap();
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE file_locations SET epoch=epoch-1 WHERE id={location}"),
+            )
+            .await;
+            let rejected = 2 * limit - ASSIGNMENT_BUDGET.replace(None).unwrap();
+            assert!((1..=limit).contains(&accepted), "{accepted}");
+            assert!((2..=2 * limit).contains(&rejected), "{rejected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_assignment_respects_later_sources_and_destination_order() {
+        for (destination, minimum) in [("film.mkv", 3), ("z.mkv", 2)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            w.legacy(film(1), false).await;
+            w.omit(ScanScope::Full).await;
+            let later = w.start(ScanScope::Inventory).await;
+            w.record(later, vec![observation("z.mkv")], false)
+                .await
+                .unwrap();
+            w.interrupt(later).await;
+            w.omit(ScanScope::Full).await;
+            // Only film can use the first walk. The interruption excludes
+            // the location but cannot provide another omission. Leaving
+            // and returning to film costs one more than ending at z.
+            let location = shared_omissions(&mut w, destination, minimum).await;
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE file_locations SET epoch=epoch-1 WHERE id={location}"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_assignment_lookup_precedes_omission_in_the_same_inventory() {
+        let (pool, db) = fresh_pool().await;
+        let mut w = Walks::from_database(pool.clone(), db).await;
+        w.legacy(film(1), false).await;
+        w.move_film("z.mkv").await;
+        let both = w.start(ScanScope::Inventory).await;
+        let mut z = observation("z.mkv");
+        z.size_bytes = 2;
+        w.record(both, vec![z], false).await.unwrap();
+        w.move_film("film.mkv").await;
+        w.finish(both).await;
+        w.move_film("z.mkv").await;
+        let id = w.start(ScanScope::Inventory).await;
+        w.prepare(id).await;
+        // The final z address was already visited at batch acceptance.
+        // The omission found X at film later in that same inventory.
+        w.rejects_completion(&pool, id, "UPDATE file_locations SET epoch=1")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_assignment_keeps_earlier_and_later_affordable_pairs() {
+        for together in [2, 3] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            w.retire(w.location).await;
+            let first = w.start(ScanScope::Inventory).await;
+            w.record(first, vec![film(1), observation("z.mkv")], false)
+                .await
+                .unwrap();
+            w.finish(first).await;
+            w.omit(ScanScope::Full).await;
+            let location = shared_omissions(&mut w, "away.mkv", 2).await;
+            w.retire(location).await;
+
+            // There are three slots for two addresses. Only one adjacent
+            // pair can share a trip. The higher mark retires in its own
+            // scan. No later witness dates the held ID's retirement.
+            for slot in 2..=3 {
+                if slot == together {
+                    w.alias("high.mkv").await;
+                }
+                w.omit(ScanScope::Full).await;
+            }
+            let id = w.start(ScanScope::Inventory).await;
+            w.prepare(id).await;
+            w.rejects_completion(
+                &pool,
+                id,
+                &format!("UPDATE file_locations SET epoch=epoch-1 WHERE id={location}"),
+            )
+            .await;
+        }
     }
 }
