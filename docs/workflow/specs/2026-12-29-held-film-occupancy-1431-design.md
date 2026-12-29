@@ -24,8 +24,12 @@ work. Preserve the explicit sidecar and above-mark paths.
 
 When later moves exhaust the budget, extend occupancy back to the
 allocation bound. This includes a departure to another root, a final
-rename and a required round trip. An earlier paid arrival ends that
-constraint. Check ordered stays, allocation of immobile successors
+rename and a required round trip. An earlier paid arrival ends that constraint.
+Where the film could either start at the address or move to it,
+check both budgets. Charge an arrival before testing a later rename
+or return. A film that must wait to rename has to fit at its current
+address until release, respecting start and writer order.
+Check ordered stays, allocation of immobile successors
 and deadlines for undated retirees. An alias may already have gone.
 Allow it to arrive later when the evidence permits. When a lookup at
 the final address leaves too few moves to yield it and return, the
