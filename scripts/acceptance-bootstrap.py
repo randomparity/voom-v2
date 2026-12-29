@@ -307,6 +307,7 @@ class Bootstrap:
                     "extract_audio",
                     "check_finished_file",
                     "score_quality",
+                    "take_pictures",
                 ],
                 ["ffmpeg", "ffprobe"],
             ),

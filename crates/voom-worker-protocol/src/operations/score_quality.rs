@@ -157,12 +157,14 @@ fn check_result(listed: &ScorerDescription, scores: &ScorerResult) -> Result<(),
         let measure = measure(&scene.measure)
             .ok_or_else(|| format!("a scene has the unknown measure `{name}.{}`", scene.measure))?;
         measure.check_value(name, scene.value)?;
-        if scene.length_ms == 0 || scene.start_ms.checked_add(scene.length_ms).is_none() {
-            return Err(format!(
-                "`{name}.{}` has a scene without length",
-                measure.name
-            ));
-        }
+        let problem = if scene.length_ms == 0 {
+            "without length"
+        } else if i64::try_from(scene.start_ms.saturating_add(scene.length_ms)).is_err() {
+            "at an impossible time"
+        } else {
+            continue;
+        };
+        return Err(format!("`{name}.{}` has a scene {problem}", measure.name));
     }
     Ok(())
 }

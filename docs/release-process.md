@@ -186,6 +186,13 @@ until then the agent goes on without them. Migration 0062 adds columns to `quali
 Existing checks have no verdict. An older binary refuses the migrated database with
 `DB_SCHEMA_TOO_NEW`, so rolling back needs the pre-upgrade database snapshot.
 
+**Quality report / protocol 21 (ADR 0189).** Persisted `media_dispatch.schema` advances from 20 to 21
+with the worker protocol, so let running jobs finish, then drain or operator-disposition unfinished
+media work of older schemas exactly as for protocol 5 above. Upgrade the control plane, every node
+agent and every bundled worker together. Quality scorers that you added must use protocol 21 as well;
+until then the agent goes on without them. There is no migration. The pictures of a report need
+`take_pictures` in the operations of the FFmpeg worker; an older agent refuses that configuration.
+
 `tickets.payload` carries a breaking change under this contract (ADR 0069): a
 byte-touching workflow ticket now requires a `declared_artifact_access` declaration, and a
 row written before that binary no longer decodes. No backfill is possible — the
@@ -202,7 +209,7 @@ rendered between the drain and the swap undecodable. A ticket rendered against
 node-owned roots (ADR 0055) references a live rooted location and dispatches normally
 today, so skipping the step loses completable work rather than delaying it.
 
-**Which kinds.** Twelve operations are byte-touching (`OperationKind::is_byte_touching`).
+**Which kinds.** Fifteen operations are byte-touching (`OperationKind::is_byte_touching`).
 The drain predicate is every one of them under the workflow namespace:
 
 ```sql
@@ -220,6 +227,7 @@ WHERE state NOT IN ('succeeded', 'failed', 'cancelled')
     'synthetic.workflow.operation.verify_artifact',
     'synthetic.workflow.operation.check_finished_file',
     'synthetic.workflow.operation.score_quality',
+    'synthetic.workflow.operation.take_pictures',
     'synthetic.workflow.operation.commit_artifact',
     'synthetic.workflow.operation.delete_artifact'
   )

@@ -447,6 +447,7 @@ async fn settle_ticket(
             return Err(unsupported_envelope("check_finished_file"));
         }
         MediaDispatch::ScoreQuality(_) => return Err(unsupported_envelope("score_quality")),
+        MediaDispatch::TakePictures(_) => return Err(unsupported_envelope("take_pictures")),
     };
 
     release_succeeded(pool, ticket_id, &result).await

@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::io;
+use std::io::Write as _;
+use std::path::Path;
 
 use serde::Serialize;
 use voom_control_plane::ControlPlane;
-use voom_control_plane::file::{FileNotScored, QualityCheck, ScorerState};
+use voom_control_plane::file::{FileNotScored, QualityCheck, QualityReport, ScorerState};
 use voom_core::{JobId, StorageRootId, VoomError};
 
 use super::original::absolute;
+use super::quality_page::page;
 use crate::cli::{QualityCommand, QualityScoreArgs};
 use crate::commands::common::{emit_voom_error, open_control_plane};
 use crate::envelope::{Local, emit_err_with_data_and_warnings, emit_ok};
@@ -28,6 +31,26 @@ struct JobData {
 #[derive(Debug, Serialize)]
 struct ListData {
     files: Vec<QualityCheck>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportData {
+    output: String,
+    files: usize,
+    /// Scenes with a picture of each file.
+    scenes: usize,
+    /// Files of the job that have no converted file that is still there.
+    not_converted: usize,
+    /// Converted files without any score.
+    not_scored: Vec<String>,
+    without_pictures: Vec<SceneWithoutPictures>,
+}
+
+#[derive(Debug, Serialize)]
+struct SceneWithoutPictures {
+    path: String,
+    start_ms: u64,
+    reason: String,
 }
 
 pub async fn run(database_url: &str, local: Local, command: QualityCommand) -> io::Result<i32> {
@@ -62,6 +85,16 @@ pub async fn run(database_url: &str, local: Local, command: QualityCommand) -> i
             let (path, root) = (absolute(file.path)?, file.root.map(StorageRootId));
             emit(local, cp.reject_quality(&path, root).await)
         }
+        QualityCommand::Report { job, output } => {
+            match write_report(&cp, JobId(job), &output).await {
+                Ok(data) => {
+                    let all = data.not_scored.is_empty() && data.without_pictures.is_empty();
+                    emit_ok(COMMAND, data, Some(local), Vec::new())
+                        .map(|()| if all { 0 } else { 2 })
+                }
+                Err(err) => emit_voom_error(COMMAND, &err, local),
+            }
+        }
     }
 }
 
@@ -70,6 +103,72 @@ fn emit(local: Local, data: Result<impl Serialize, VoomError>) -> io::Result<i32
         Ok(data) => emit_ok(COMMAND, data, Some(local), Vec::new()).map(|()| 0),
         Err(err) => emit_voom_error(COMMAND, &err, local),
     }
+}
+
+async fn write_report(
+    cp: &ControlPlane,
+    job: JobId,
+    output: &Path,
+) -> Result<ReportData, VoomError> {
+    let cannot =
+        |why: String| VoomError::Config(format!("cannot write {}: {why}", output.display()));
+    // Both before the pictures are taken, which can take a while.
+    if output.symlink_metadata().is_ok() {
+        return Err(cannot("it is already there; name another file".to_owned()));
+    }
+    let folder = output
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
+    if !folder.unwrap_or(Path::new(".")).is_dir() {
+        return Err(cannot("its folder is not there".to_owned()));
+    }
+    let report = cp.quality_report(job).await?;
+    // Never replaces a file: the name can be that of a video by mistake.
+    let page = page(job, &report);
+    create(output, |file| file.write_all(page.as_bytes()))
+        .map_err(|error| cannot(error.to_string()))?;
+    Ok(report_data(output, report))
+}
+
+/// A new file, or none if it could not be written completely.
+fn create(
+    output: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = std::fs::File::create_new(output)?;
+    write(&mut file).inspect_err(|_| {
+        // The first error is the one to report.
+        let _ = std::fs::remove_file(output);
+    })
+}
+
+fn report_data(output: &Path, report: QualityReport) -> ReportData {
+    let mut data = ReportData {
+        output: output.to_string_lossy().into_owned(),
+        files: report.files.len(),
+        scenes: 0,
+        not_converted: report.not_converted,
+        not_scored: Vec::new(),
+        without_pictures: Vec::new(),
+    };
+    for file in report.files {
+        for scene in file.scenes {
+            match scene.pictures {
+                Ok(_) => data.scenes += 1,
+                Err(reason) => data.without_pictures.push(SceneWithoutPictures {
+                    path: file.path.clone(),
+                    start_ms: scene.scene.start_ms,
+                    reason,
+                }),
+            }
+        }
+        let scorers = file.check.iter().flat_map(|check| &check.scorers);
+        let mut states = scorers.map(|scorer| &scorer.state);
+        if !states.any(|state| matches!(state, ScorerState::Scored { .. })) {
+            data.not_scored.push(file.path);
+        }
+    }
+    data
 }
 
 async fn score_file(cp: &ControlPlane, local: Local, args: QualityScoreArgs) -> io::Result<i32> {
@@ -154,3 +253,7 @@ fn has_failed(check: &QualityCheck) -> bool {
     let mut states = check.scorers.iter().map(|scorer| &scorer.state);
     states.any(|state| matches!(state, ScorerState::Failed { .. }))
 }
+
+#[cfg(test)]
+#[path = "quality_test.rs"]
+mod tests;

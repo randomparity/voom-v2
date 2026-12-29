@@ -148,6 +148,7 @@ async fn files_without_scores_or_an_original_are_named() {
         &["show", "/synthetic-1.mkv"],
         &["accept", "/synthetic-1.mkv"],
         &["reject", "/synthetic-1.mkv"],
+        &["report", "--job", "7", "--output", "/never-written.html"],
     ] {
         let (exit, json) = command(&url, &["quality"], args);
         assert_eq!(exit, Some(2), "{args:?}: {json}");
@@ -168,6 +169,8 @@ fn a_score_needs_one_selection_and_a_limit_a_measure() {
         &["list", "--require", "vmaf >= 93"],
         &["list", "--verdict", "bad"],
         &["accept"],
+        &["report", "--job", "7"],
+        &["report", "--output", "a.html"],
     ] {
         let (exit, json) = command("sqlite:///unused", &["quality"], args);
         assert_eq!(exit, Some(1), "{json}");
@@ -233,4 +236,85 @@ async fn a_failed_scorer_is_shown_with_the_scores_of_the_others() {
         assert_eq!(json["data"]["limits"][0], "banding.added <= 2");
         assert_eq!(json["data"]["decision"]["accepted"], accepted);
     }
+}
+
+#[tokio::test]
+async fn a_report_is_written_once() {
+    let (_tmp, url) = database().await;
+    let pool = voom_store::connect(&url).await.unwrap();
+    for sql in [
+        "INSERT INTO file_versions (id, file_asset_id, content_hash, size_bytes, produced_by, \
+             produced_from_version_id, created_at, epoch) \
+         VALUES (2, 1, 'b', 1, 'transcode', 1, '2026-01-01T00:00:00Z', 0)",
+        "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+             provider_relative_locator, observed_at, epoch) \
+         VALUES (2, 'rooted', 9000001, 'new.mkv', '2026-01-01T00:00:00Z', 0)",
+        "INSERT INTO jobs (id, kind, state, created_at, updated_at) \
+         VALUES (70, 'k', 'succeeded', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO workflow_file_run_starts VALUES (70, 'film', 1, 0)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name).to_string_lossy().into_owned();
+    let output = path("report.html");
+    let report = ["quality", "report", "--job", "70", "--output"];
+
+    let (exit, json) = command(&url, &report, &[&output]);
+
+    assert_eq!(exit, Some(2), "{json}");
+    assert_eq!(json["status"], "ok");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({"output": output, "files": 1, "scenes": 0, "not_converted": 0,
+            "not_scored": ["/new.mkv"], "without_pictures": []})
+    );
+    let page = std::fs::read_to_string(&output).unwrap();
+    assert!(page.contains("Quality report for job 70"), "{page}");
+    assert!(page.contains("new.mkv"), "{page}");
+
+    std::os::unix::fs::symlink(path("nowhere"), path("link.html")).unwrap();
+    for (name, reason) in [
+        ("report.html", "it is already there"),
+        ("link.html", "it is already there"),
+        ("none/report.html", "its folder is not there"),
+    ] {
+        let (exit, json) = command(&url, &report, &[&path(name)]);
+        assert_eq!(exit, Some(2), "{json}");
+        assert_eq!(json["error"]["code"], "CONFIG_INVALID", "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+    }
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), page);
+
+    // With scores of everything the exit code is 0.
+    for sql in [
+        "INSERT INTO tickets (id, kind, state, priority, payload, max_attempts, \
+             next_eligible_at, created_at, state_changed_at) \
+         VALUES (5, 'k', 'succeeded', 0, '{}', 1, '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_checks (id, file_version_id, original_version_id, requested_at) \
+         VALUES (3, 2, 1, '2026-01-01T00:00:00Z')",
+        "INSERT INTO quality_check_scorers (check_id, scorer, ticket_id, failed, \
+             scorer_version, measures, scenes, scored_at) VALUES (3, 'vmaf', 5, NULL, '1', \
+             '[{\"name\": \"average\", \"better\": \"higher\", \"min\": 0, \"max\": 100, \
+                \"meaning\": \"m\", \"value\": 9457}]', '[]', '2026-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let (exit, json) = command(&url, &report, &[&path("scored.html")]);
+    assert_eq!(exit, Some(0), "{json}");
+    sqlx::query(
+        "UPDATE quality_check_scorers SET scenes = \
+         '[{\"measure\": \"average\", \"start_ms\": 4000, \"length_ms\": 4000, \"value\": 9000}]'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (exit, json) = command(&url, &report, &[&path("scenes.html")]);
+    assert_eq!(exit, Some(2), "{json}");
+    let scene = &json["data"]["without_pictures"][0];
+    assert_eq!(scene["path"], "/new.mkv");
+    assert_eq!(scene["start_ms"], 4000);
+    assert!(scene["reason"].is_string(), "{json}");
 }

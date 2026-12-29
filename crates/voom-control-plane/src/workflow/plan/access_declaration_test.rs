@@ -35,8 +35,8 @@ fn location_entry(rights: &[ArtifactAccessRight]) -> ArtifactAccessEntry {
 /// The expected declaration for one operation, per source variant.
 ///
 /// `None` means the operation is not byte-touching.
-/// `check_finished_file` is missing because it needs two files; see
-/// `the_check_of_a_finished_file_reads_two_locations`.
+/// `check_finished_file` and `take_pictures` are missing because they need two files; see
+/// `a_comparison_with_the_original_reads_two_locations`.
 type ExpectedCell = Option<(Vec<ArtifactAccessEntry>, Vec<ArtifactAccessEntry>)>;
 
 /// Every cell of the mapping table, transcribed literally.
@@ -80,16 +80,21 @@ fn mapping() -> Vec<(OperationKind, ExpectedCell)> {
     ]
 }
 
+const NEED_TWO_FILES: [OperationKind; 2] = [
+    OperationKind::CheckFinishedFile,
+    OperationKind::TakePictures,
+];
+
 fn one_source_operations() -> impl Iterator<Item = &'static OperationKind> {
     OperationKind::ALL
         .iter()
-        .filter(|operation| **operation != OperationKind::CheckFinishedFile)
+        .filter(|operation| !NEED_TWO_FILES.contains(operation))
 }
 
 #[test]
 fn the_mapping_table_covers_every_operation_exactly_once() {
     let table = mapping();
-    assert_eq!(table.len(), OperationKind::ALL.len() - 1);
+    assert_eq!(table.len(), OperationKind::ALL.len() - NEED_TWO_FILES.len());
     for operation in one_source_operations() {
         assert_eq!(
             table
@@ -331,6 +336,7 @@ fn a_comparison_with_the_original_reads_two_locations() {
     for operation in [
         OperationKind::CheckFinishedFile,
         OperationKind::ScoreQuality,
+        OperationKind::TakePictures,
     ] {
         let declared = declaration_for(operation, Some(&pair), None);
         let declared = declared.unwrap().unwrap();
@@ -341,12 +347,16 @@ fn a_comparison_with_the_original_reads_two_locations() {
         finished: (ROOT, LOCATION),
         original: (ROOT, None),
     };
-    let declared = declaration_for(OperationKind::ScoreQuality, Some(&held), None);
-    let declared = declared.unwrap().unwrap();
-    let whole_root = entry(root_target(ROOT), &[Read]);
-    assert_eq!(declared.entries(), [whole_root, location_entry(&[Read])]);
+    for operation in [OperationKind::ScoreQuality, OperationKind::TakePictures] {
+        let declared = declaration_for(operation, Some(&held), None);
+        let declared = declared.unwrap().unwrap();
+        let whole_root = entry(root_target(ROOT), &[Read]);
+        assert_eq!(declared.entries(), [whole_root, location_entry(&[Read])]);
+    }
     assert!(declaration_for(OperationKind::CheckFinishedFile, Some(&held), None).is_err());
     for source in [location_source(), root_source()] {
-        assert!(declaration_for(OperationKind::CheckFinishedFile, Some(&source), None).is_err());
+        for operation in NEED_TWO_FILES {
+            assert!(declaration_for(operation, Some(&source), None).is_err());
+        }
     }
 }

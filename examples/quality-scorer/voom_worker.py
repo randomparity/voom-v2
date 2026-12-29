@@ -16,7 +16,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PROTOCOL_VERSION = 20
+PROTOCOL_VERSION = 21
 MOST_REQUEST_BYTES = 1024 * 1024
 MOST_MESSAGE_BYTES = 64 * 1024
 KEPT_ANSWERS = 100

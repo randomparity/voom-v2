@@ -33,7 +33,10 @@ const PROBER_SECONDARY: &[OperationKind] = &[OperationKind::HashFile];
 const TRANSCODER_SECONDARY: &[OperationKind] =
     &[OperationKind::TranscodeAudio, OperationKind::ExtractAudio];
 const BACKUP_SECONDARY: &[OperationKind] = &[OperationKind::DeleteArtifact];
-const HEALTH_SECONDARY: &[OperationKind] = &[OperationKind::CheckFinishedFile];
+const HEALTH_SECONDARY: &[OperationKind] = &[
+    OperationKind::CheckFinishedFile,
+    OperationKind::TakePictures,
+];
 
 const PROVIDERS: &[ProviderCatalogEntry] = &[
     ProviderCatalogEntry {

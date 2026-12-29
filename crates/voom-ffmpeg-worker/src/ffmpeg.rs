@@ -25,7 +25,9 @@ pub(crate) use audio_args::{audio_encoder, pcm_precision};
 pub use cover_art::CoverArt;
 pub use mp4_text::Mp4Track;
 pub use probe::probe_input;
-pub(crate) use quality::{BANDING_TEST_GRAPH, convert_to_target, quality_test_graphs, score_files};
+pub(crate) use quality::{
+    BANDING_TEST_GRAPH, convert_to_target, quality_test_graphs, score_files, take_pictures,
+};
 pub use quality::{BuiltInScorer, available_scorers};
 pub use tag::SourceTags;
 pub use video::run_ffmpeg_transcode;

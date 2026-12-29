@@ -52,7 +52,7 @@ fn accepts_values_at_the_ends_of_their_range() {
 #[test]
 fn refuses_a_result_that_differs_from_the_list() {
     type Damage = fn(&mut ScorerResult);
-    let cases: [(Damage, &str); 10] = [
+    let cases: [(Damage, &str); 12] = [
         (|s| s.scorer = "vmaf".to_owned(), "returned `vmaf`"),
         (|s| s.version = "2".to_owned(), "its result has version `2`"),
         (
@@ -89,8 +89,17 @@ fn refuses_a_result_that_differs_from_the_list() {
         ),
         (|s| s.weakest_scenes[0].value = Hundredths(-1), "is -0.01"),
         (
+            |s| s.weakest_scenes[0].length_ms = 0,
+            "a scene without length",
+        ),
+        (
             |s| s.weakest_scenes[0].start_ms = u64::MAX,
-            "scene without length",
+            "impossible time",
+        ),
+        // A database has no larger numbers.
+        (
+            |s| s.weakest_scenes[0].start_ms = i64::MAX.cast_unsigned(),
+            "impossible time",
         ),
     ];
     for (damage, expected) in cases {

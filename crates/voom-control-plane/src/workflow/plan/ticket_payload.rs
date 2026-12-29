@@ -276,13 +276,19 @@ impl WorkflowTicketPayload {
         let storage_root_id = self.rendered_root("source_storage_root_id")?;
         let location = self.rendered_location("source_location_id")?;
         // A score without a dispatch is from the default plan, which names one file.
-        let is_pair = self.operation == OperationKind::CheckFinishedFile
-            || self.operation == OperationKind::ScoreQuality
-                && (self
-                    .rendered_payload
-                    .get("original_storage_root_id")
-                    .is_some()
-                    || self.rendered_payload.get("media_dispatch").is_some());
+        let reads_held = matches!(
+            self.operation,
+            OperationKind::ScoreQuality | OperationKind::TakePictures
+        );
+        let is_pair = matches!(
+            self.operation,
+            OperationKind::CheckFinishedFile | OperationKind::TakePictures
+        ) || self.operation == OperationKind::ScoreQuality
+            && (self
+                .rendered_payload
+                .get("original_storage_root_id")
+                .is_some()
+                || self.rendered_payload.get("media_dispatch").is_some());
         if is_pair {
             let original_root = self.rendered_root("original_storage_root_id")?;
             let original = self.rendered_location("original_location_id")?;
@@ -293,8 +299,8 @@ impl WorkflowTicketPayload {
                 ))
             };
             let location = location.ok_or_else(|| missing("source_location_id"))?;
-            // Only a score can read a held original, which has no location.
-            if original.is_none() && self.operation != OperationKind::ScoreQuality {
+            // A held original has no location.
+            if original.is_none() && !reads_held {
                 return Err(missing("original_location_id"));
             }
             return Ok(TicketStorageSource::Pair {

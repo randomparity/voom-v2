@@ -2,17 +2,17 @@ use super::*;
 use crate::ProtocolError;
 
 #[test]
-fn protocol_version_is_twenty_for_keeping_every_frame() {
-    assert_eq!(voom_core::PROTOCOL_VERSION, 20);
+fn protocol_version_is_twenty_one_for_pictures() {
+    assert_eq!(voom_core::PROTOCOL_VERSION, 21);
 }
 
 #[test]
-fn previous_worker_cannot_negotiate_without_keeping_every_frame() {
+fn previous_worker_cannot_negotiate_without_pictures() {
     assert!(matches!(
-        negotiate(19),
+        negotiate(20),
         Err(ProtocolError::UnsupportedProtocolVersion {
-            offered: 19,
-            expected: 20
+            offered: 20,
+            expected: 21
         })
     ));
 }
