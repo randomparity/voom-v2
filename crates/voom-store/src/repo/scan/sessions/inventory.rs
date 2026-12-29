@@ -284,9 +284,16 @@ fn supports_discovery(
     };
     // Discovery can precede a replacement. Even a processed full batch
     // can leave a protected location unpublished.
+    let modified_at = validate_evidence_metadata(proof)?;
+    Ok(modified_at == prior.modified_at && proof.size_bytes == prior.size_bytes)
+}
+
+fn validate_evidence_metadata(
+    proof: &voom_core::ScanObservationEvidence,
+) -> Result<OffsetDateTime, VoomError> {
     let modified_at = parse_iso8601(&proof.modified_at)?;
     i64_from_u64(proof.size_bytes, "published inventory size")?;
-    Ok(modified_at == prior.modified_at && proof.size_bytes == prior.size_bytes)
+    Ok(modified_at)
 }
 
 fn held_location(
@@ -578,6 +585,15 @@ pub(super) async fn validate_completion(
         full: BTreeSet::new(),
         inventories: BTreeSet::new(),
         retirements: BTreeSet::new(),
+        witnesses: BTreeMap::new(),
+        marks: BTreeMap::new(),
+        sidecars: BTreeSet::new(),
+        // Historical roles are mutable. Leave indirect protection
+        // possible in catalogs with bundles until #1424 checks the primary.
+        has_bundles: sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM asset_bundles)")
+            .fetch_one(tx.raw_conn())
+            .await
+            .map_err(|e| VoomError::database_context("check inventory bundles", e))?,
         chronology: Watermarks::default(),
         acquisitions: Acquisitions::default(),
     };
@@ -665,6 +681,10 @@ struct History {
     full: BTreeSet<ScanSessionId>,
     inventories: BTreeSet<ScanSessionId>,
     retirements: BTreeSet<(InventoryEntryId, ScanSessionId)>,
+    witnesses: BTreeMap<(InventoryEntryId, ScanSessionId), FileLocationId>,
+    marks: BTreeMap<ScanSessionId, Option<FileLocationId>>,
+    sidecars: BTreeSet<(ScanSessionId, InventoryEntryId)>,
+    has_bundles: bool,
     chronology: Watermarks,
     acquisitions: Acquisitions,
 }
@@ -697,9 +717,14 @@ impl History {
         let mut after = oldest;
         while after < self.oldest {
             let rows = sqlx::query(
-                "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid
+                "SELECT s.*, c.node_id=s.owner_node_id AS owner_incarnation_valid,
+                        i.id AS witnessed_entry
                  FROM scan_sessions s NOT INDEXED
                  LEFT JOIN node_incarnations c ON c.incarnation_id=s.owner_incarnation_id
+                 LEFT JOIN file_locations w ON w.id=s.location_high_watermark_id
+                     AND w.retired_at IS NOT NULL AND w.epoch=1
+                 LEFT JOIN inventory_entries i ON i.storage_root_id=s.storage_root_id
+                     AND i.provider_relative_locator=w.provider_relative_locator
                  WHERE s.id>? AND s.id<=? AND s.storage_root_id=?
                    AND (s.started_at IS NOT NULL OR s.status='succeeded')
                  ORDER BY s.id LIMIT ?",
@@ -721,6 +746,16 @@ impl History {
                 }
                 after = walk.id;
                 self.chronology.starts.insert(walk.id);
+                let mark = walk.location_high_watermark_id;
+                self.marks.insert(walk.id, mark);
+                // A later start can witness the old occupant even when
+                // its eventual retirement does not identify a scan.
+                if let Some(entry) = super::optional_u64_column(row, "witnessed_entry")?
+                    && let Some(id) = mark
+                {
+                    self.witnesses
+                        .insert((InventoryEntryId(entry), walk.id), id);
+                }
                 // A failed walk still witnessed a start. Only successful
                 // inventory and full completions could omit a location.
                 if walk.status != super::ScanSessionStatus::Succeeded
@@ -736,9 +771,102 @@ impl History {
             }
         }
         if oldest < self.oldest {
+            self.include_sidecars(tx, current.storage_root_id, oldest)
+                .await?;
             self.include_retirements(tx, current.storage_root_id, oldest)
                 .await?;
             self.oldest = oldest;
+        }
+        Ok(())
+    }
+
+    // Page by observation. A single payload can protect many paths,
+    // but should cross the SQLite boundary and be decoded only once.
+    async fn include_sidecars(
+        &mut self,
+        tx: &mut StoreTx<'_>,
+        root: StorageRootId,
+        oldest: ScanSessionId,
+    ) -> Result<(), VoomError> {
+        for &scan in self.full.range((
+            std::ops::Bound::Excluded(oldest),
+            std::ops::Bound::Included(self.oldest),
+        )) {
+            let mut cursor = (i64::MIN, i64::MIN);
+            loop {
+                let rows = sqlx::query(
+                    "WITH matches AS MATERIALIZED (
+                        SELECT o.batch_sequence, o.ordinal,
+                               json_group_array(json_array(i.id,i.provider_relative_locator)) AS entries
+                        FROM scan_observations o
+                        CROSS JOIN json_each(o.evidence_json,'$.sidecars') member
+                        CROSS JOIN inventory_entries i ON i.storage_root_id=?2
+                          AND i.provider_relative_locator=json_extract(member.value,'$.provider_relative_locator')
+                        WHERE o.scan_session_id=?1 AND (o.batch_sequence,o.ordinal)>(?3,?4)
+                        GROUP BY o.batch_sequence,o.ordinal
+                        ORDER BY o.batch_sequence,o.ordinal LIMIT ?5
+                     )
+                     SELECT m.*,o.evidence_json,
+                            EXISTS (SELECT 1 FROM json_each(o.evidence_json,'$.sidecars') s
+                                    WHERE s.type <> 'object' OR
+                                          json_type(s.value,'$.provider_relative_locator') IS NOT 'text')
+                            AS invalid_members
+                     FROM matches m CROSS JOIN scan_observations o
+                       ON o.scan_session_id=?1 AND o.batch_sequence=m.batch_sequence AND o.ordinal=m.ordinal
+                     ORDER BY m.batch_sequence,m.ordinal",
+                )
+                .bind(i64_from_u64(scan.0, "inventory sidecar walk")?)
+                .bind(i64_from_u64(root.0, "inventory sidecar root")?)
+                .bind(cursor.0)
+                .bind(cursor.1)
+                .bind(super::COMPLETION_LEDGER_PAGE_SIZE)
+                .fetch_all(tx.raw_conn()).await
+                .map_err(|e| VoomError::database_context("read inventory sidecars", e))?;
+                #[cfg(test)]
+                super::tests::count_sidecar_page(rows.len());
+                for row in &rows {
+                    cursor = (
+                        i64_from_u64(checked_u64(row, "batch_sequence")?, "sidecar batch")?,
+                        i64_from_u64(checked_u64(row, "ordinal")?, "sidecar ordinal")?,
+                    );
+                    // Serde also accepts positional structs. SQLite needs a named
+                    // locator on every sibling for its retirement exclusion.
+                    if checked_u64(row, "invalid_members")? != 0 {
+                        return Err(VoomError::database("invalid inventory sidecar object"));
+                    }
+                    let evidence = voom_core::ScanObservationEvidence::parse_database(
+                        &string_column(row, "evidence_json")?,
+                    )
+                    .map_err(|e| {
+                        VoomError::database_context("scan_observations.evidence_json", e)
+                    })?;
+                    validate_evidence_metadata(&evidence)?;
+                    for sidecar in &evidence.sidecars {
+                        ProviderRelativeLocator::parse_database(
+                            "scan_observations.evidence_json sidecar",
+                            &sidecar.provider_relative_locator,
+                        )?;
+                        i64_from_u64(sidecar.size_bytes, "published sidecar size")?;
+                    }
+                    let entries: Vec<(InventoryEntryId, String)> =
+                        serde_json::from_str(&string_column(row, "entries")?).map_err(|e| {
+                            VoomError::database_context("inventory sidecar entries", e)
+                        })?;
+                    for (entry, path) in entries {
+                        if !evidence
+                            .sidecars
+                            .iter()
+                            .any(|s| s.provider_relative_locator == path)
+                        {
+                            return Err(VoomError::database("invalid inventory sidecar evidence"));
+                        }
+                        self.sidecars.insert((scan, entry));
+                    }
+                }
+                if i64::try_from(rows.len()).is_ok_and(|n| n < super::COMPLETION_LEDGER_PAGE_SIZE) {
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -800,28 +928,151 @@ impl History {
                     optional_timestamp_column(row, "retired_at")?,
                     checked_u64(row, "seen")?,
                 )?;
-                self.retirements
-                    .insert((InventoryEntryId(checked_u64(row, "entry_id")?), scan));
+                let entry = InventoryEntryId(checked_u64(row, "entry_id")?);
+                if self.sidecars.contains(&(scan, entry)) {
+                    return Err(VoomError::database(
+                        "inventory walk retired a named sidecar",
+                    ));
+                }
+                let key = (entry, scan);
+                self.retirements.insert(key);
+                if checked_u64(row, "epoch")? == 1 {
+                    self.witnesses
+                        .insert(key, FileLocationId(checked_u64(row, "id")?));
+                }
             }
         }
     }
 
-    fn gap(&self, entry: InventoryEntryId, source: ScanSessionId, newer: ScanSessionId) -> Gap {
-        use std::ops::Bound::Excluded;
+    fn occupants(
+        &self,
+        entry: InventoryEntryId,
+        scan: ScanSessionId,
+        live: Option<FileLocationId>,
+    ) -> impl Iterator<Item = FileLocationId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        // A retired occupant witnessed inside the interval matters even
+        // if a replacement is live by the time we read the entry.
+        self.witnesses
+            .range((Excluded((entry, scan)), Unbounded))
+            .next()
+            .and_then(|(&(owner, _), d)| (entry == owner).then_some(*d))
+            .into_iter()
+            .chain(live)
+    }
+
+    fn survives(&self, entry: InventoryEntryId, scan: ScanSessionId, id: FileLocationId) -> bool {
+        Some(id) > self.marks[&scan] || self.sidecars.contains(&(scan, entry)) || self.has_bundles
+    }
+
+    fn gap(
+        &self,
+        row: &sqlx::sqlite::SqliteRow,
+        entry: InventoryEntryId,
+        sightings: (ScanSessionId, ScanSessionId),
+        active: bool,
+        missing: bool,
+        held: Option<FileLocationId>,
+    ) -> Result<Gap, VoomError> {
+        use std::ops::Bound::{Excluded, Included};
+        let (source, newer) = sightings;
         if source == newer {
-            return Gap::None;
+            return Ok(Gap::None);
+        }
+        if source > newer {
+            return Err(VoomError::database("reversed inventory sighting interval"));
         }
         let gap = (Excluded(source), Excluded(newer));
         let at_address = (Excluded((entry, source)), Excluded((entry, newer)));
-        if self.inventories.range(gap).next().is_some()
-            || self.retirements.range(at_address).next().is_some()
+        let inventory = self.inventories.range(gap).next().copied();
+        let retirement = self.retirements.range(at_address).next().map(|&(_, id)| id);
+        let deadline = inventory.into_iter().chain(retirement).min();
+        let live = if let Some(id) = super::optional_file_location_id(row, "live_id")?
+            && checked_u64(row, "live_epoch")? == 0
         {
+            Some(id)
+        } else {
+            None
+        };
+
+        // Only definite absence contradicts a latest active entry.
+        // A possible omission matters when comparing two sightings.
+        if active && deadline.is_none() {
+            return Ok(Gap::None);
+        }
+
+        // A readable omission would retire a surviving pre-start
+        // occupant unless it was protected. An unread path cannot
+        // explain reappearance at the next matching inventory.
+        // The deadline lies in the open gap. The retiring walk itself
+        // can explain an empty hold, but no later walk can be first.
+        let window = (Excluded(source), deadline.map_or(Excluded(newer), Included));
+        let mut full = self.full.range(window).copied().filter(|&scan| {
+            #[cfg(test)]
+            super::tests::count_omission_candidate();
+            self.occupants(entry, scan, live)
+                .all(|d| self.survives(entry, scan, d))
+        });
+        let first_full = full.next();
+        let first = first_full.into_iter().chain(inventory).min();
+        if let Some(last) = deadline
+            && first.is_none_or(|id| last < id)
+        {
+            return Err(VoomError::database("reversed inventory omission window"));
+        }
+
+        if missing {
+            let end = if held.is_some()
+                && checked_u64(row, "held_root")? == checked_u64(row, "storage_root_id")?
+            {
+                super::optional_scan_session_id(row, "held_retirement")?
+            } else {
+                None
+            };
+            // Individual evidence only. Keep the shared assignment and
+            // its movement budget independent of page and entry order.
+            let mut candidates = first_full
+                .into_iter()
+                .chain(full)
+                .chain(inventory.filter(|&id| Some(id) == deadline));
+            if !candidates.any(|scan| {
+                end.is_none_or(|last| scan < last) && self.can_acquire(entry, scan, live, held)
+            }) {
+                return Err(VoomError::database(
+                    "inventory absence has no eligible lookup",
+                ));
+            }
+        }
+        Ok(if deadline.is_some() {
             Gap::Definite
-        } else if self.full.range(gap).next().is_some() {
+        } else if first_full.is_some() {
             Gap::Possible
         } else {
             Gap::None
+        })
+    }
+
+    fn can_acquire(
+        &self,
+        entry: InventoryEntryId,
+        scan: ScanSessionId,
+        live: Option<FileLocationId>,
+        held: Option<FileLocationId>,
+    ) -> bool {
+        // Retirement and lookup share one writer. No replacement can
+        // arrive between them. A moved hold must itself have survived.
+        if self.retirements.contains(&(entry, scan)) {
+            return held.is_none();
         }
+        if let Some(d) = held
+            && self.full.contains(&scan)
+            && !self.survives(entry, scan, d)
+        {
+            return false;
+        }
+        let allocated = self.marks[&scan].max(held);
+        self.occupants(entry, scan, live)
+            .all(|d| Some(d) == held || Some(d) > allocated)
     }
 }
 
@@ -1339,12 +1590,13 @@ fn validate_source(
     let unchanged = next
         .map(|n| n.matches(entry, source, &observed))
         .transpose()?;
-    let gap = history.gap(entry, id, next.map_or(session.id, |n| n.newer));
+    let newer = next.map_or(session.id, |n| n.newer);
+    let active = unchanged.is_none() && !missing;
+    let gap = history.gap(row, entry, (id, newer), active, missing, held)?;
     let verified = verified_at.is_some();
     // An indexed source may be valid but supply no matching verification.
     // Only failures specific to the indexed explanation allow a fallback.
     let indexed = || -> Result<bool, VoomError> {
-        let active = unchanged.is_none() && !missing;
         let supported = supports_discovery(row, &observed, &source.scope, active, verified_at)?;
         if gap == Gap::Definite && (verified || active) {
             return Err(VoomError::database("lost inventory absence"));

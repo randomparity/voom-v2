@@ -50,8 +50,19 @@ that mark. Compute retirement totals once per referenced walk.
 #1409 assigns missing holds on a location to distinct omission
 statements within its move budget. Process successful walks in order,
 retaining only the best remaining budget per assignment state.
-#1416 checks path-specific omission choices and conditional indexing
-across entries.
+
+#1416 checks ordered omission bounds and whether a location could
+survive the full walk that supposedly acquired its hold. An unread
+path preserves its entry. Explicit protection requires a sidecar
+named at that path in that walk. At completion, validate the primary
+metadata and the entire sidecar list of the matching observation.
+Batch acceptance keeps its existing checks. Sidecar evidence alone
+does not prove the primary was published.
+
+#1424 checks whether indirect
+protection had a viable primary. #1422 combines eligible statements
+with the shared movement budget. #1423 reconciles conditional
+indexing and carried holds across earlier batches.
 
 #1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
