@@ -945,12 +945,13 @@ impl History {
         &self,
         row: &sqlx::sqlite::SqliteRow,
         entry: InventoryEntryId,
-        source: ScanSessionId,
-        newer: ScanSessionId,
+        sightings: (ScanSessionId, ScanSessionId),
+        active: bool,
         missing: bool,
         held: Option<FileLocationId>,
     ) -> Result<Gap, VoomError> {
         use std::ops::Bound::Excluded;
+        let (source, newer) = sightings;
         if source == newer {
             return Ok(Gap::None);
         }
@@ -970,10 +971,18 @@ impl History {
             None
         };
 
+        // Only definite absence contradicts a latest active entry.
+        // A possible omission matters when comparing two sightings.
+        if active && deadline.is_none() {
+            return Ok(Gap::None);
+        }
+
         // A readable omission would retire a surviving pre-start
         // occupant unless it was protected. An unread path cannot
         // explain reappearance at the next matching inventory.
         let mut full = self.full.range(gap).copied().filter(|&scan| {
+            #[cfg(test)]
+            super::tests::count_omission_candidate();
             self.occupants(entry, scan, live)
                 .all(|d| self.survives(entry, scan, d))
         });
@@ -1556,12 +1565,12 @@ fn validate_source(
         .map(|n| n.matches(entry, source, &observed))
         .transpose()?;
     let newer = next.map_or(session.id, |n| n.newer);
-    let gap = history.gap(row, entry, id, newer, missing, held)?;
+    let active = unchanged.is_none() && !missing;
+    let gap = history.gap(row, entry, (id, newer), active, missing, held)?;
     let verified = verified_at.is_some();
     // An indexed source may be valid but supply no matching verification.
     // Only failures specific to the indexed explanation allow a fallback.
     let indexed = || -> Result<bool, VoomError> {
-        let active = unchanged.is_none() && !missing;
         let supported = supports_discovery(row, &observed, &source.scope, active, verified_at)?;
         if gap == Gap::Definite && (verified || active) {
             return Err(VoomError::database("lost inventory absence"));

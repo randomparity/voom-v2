@@ -3081,8 +3081,13 @@ async fn batch_observations_read_only_the_checked_batch() {
 // SQLite's progress handler cannot count work in the Rust assignment.
 // These tests use Tokio's current-thread runtime.
 thread_local! {
+    static OMISSION_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SIDECAR_PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static ASSIGNMENT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn count_omission_candidate() {
+    OMISSION_CANDIDATES.set(OMISSION_CANDIDATES.get() + 1);
 }
 
 pub(super) fn count_sidecar_page(rows: usize) {
@@ -6458,6 +6463,47 @@ mod inventory {
             .collect();
         main.evidence = Some(evidence);
         main
+    }
+
+    #[tokio::test]
+    async fn inventory_hold_path_avoids_searching_unread_walks_for_every_active_entry() {
+        let mut w = Walks::new().await;
+        let mut files = Vec::new();
+        for n in 0..64 {
+            let path = format!("unread/{n}.mkv");
+            w.alias(&path).await;
+            files.push(observation(&path));
+        }
+        let first = w.start(ScanScope::Inventory).await;
+        w.record(first, files, false).await.unwrap();
+        w.finish(first).await;
+        let walks = 10;
+        for _ in 0..walks {
+            let walk = w.start(ScanScope::Full).await;
+            let mut input = w.completion_input(walk).await;
+            input
+                .unread
+                .push(observation("unread").provider_relative_locator);
+            let prepared = w
+                .repo
+                .prepare_completion_in_tx(&mut w.tx, input)
+                .await
+                .unwrap();
+            w.repo.complete_in_tx(&mut w.tx, prepared).await.unwrap();
+        }
+
+        // The SQLite step counter cannot observe these Rust searches.
+        // Possible omissions matter only once a path is listed again.
+        let id = w.start(ScanScope::Inventory).await;
+        OMISSION_CANDIDATES.set(0);
+        w.prepare(id).await;
+        assert_eq!(OMISSION_CANDIDATES.get(), 0);
+        w.record(id, vec![observation("unread/0.mkv")], false)
+            .await
+            .unwrap();
+        OMISSION_CANDIDATES.set(0);
+        w.prepare(id).await;
+        assert_eq!(OMISSION_CANDIDATES.get(), walks);
     }
 
     #[tokio::test]
