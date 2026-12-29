@@ -482,13 +482,18 @@ matches. Exclude patterns win. An update replaces all patterns of its kind; `--c
 `--clear-exclude-globs` remove them. The next successful full scan marks known files that the patterns
 leave out as absent, so VOOM no longer converts them. It does not change the files themselves.
 
-Patterns apply to the files that VOOM makes too, so do not leave out converted files. With only
-`--include-glob '*.avi'`, or with `--exclude-glob '*.mkv'`, a converted `.mkv` file is not seen. A later
-run then converts its original again. If the converted file replaced its original, the film is no longer
-in the library: the held original is not scanned either. Both files stay on disk. When the patterns let
-the converted file in again, the next scan adds it as a new file; `voom original undo` then says what to
-do before it can put the original back. `--extension` has the same effect as a pattern if its list lacks
-the extension of the converted files.
+Patterns apply also to the files that VOOM makes in this root, so do not leave out converted files. With
+only `--include-glob '*.avi'`, or with `--exclude-glob '*.mkv'`, a converted `.mkv` file is not seen:
+
+- If its original is still there, a later run converts the original again.
+- If it replaced its original, the film is no longer in the library. The converted file stays on disk,
+  but the held original is still deleted when its holding time is over.
+
+`--extension` has the same effect if its list lacks the extension of the converted files.
+
+To get a replaced original back, run `voom original undo` before you change the patterns. It works while
+the converted file is left out. If the patterns let the converted file in again, the next scan adds it as
+a new file. `voom original undo` is then refused until you move that file away and scan again.
 
 Update the node agents before you use patterns: an older agent ignores them and scans everything.
 

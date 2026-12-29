@@ -130,8 +130,8 @@ pub struct LibraryRootAddArgs {
     /// Scan only main files that match, or that are in a folder that matches. `*` stands for any part
     /// of a name, `?` for one character, `**` for any number of folders. A pattern without `/`
     /// matches a name at any depth, another one the path from the root. Can be repeated. Match the
-    /// names of converted files too: without them their originals are converted again, and films
-    /// whose original was replaced leave the library.
+    /// names of converted files too. If one is left out, its original is converted again; if it
+    /// replaced its original, the film leaves the library.
     #[arg(long = "include-glob")]
     pub include_glob: Vec<String>,
     /// Leave out files and folders that match, with the same pattern signs as `--include-glob`. The
@@ -175,8 +175,8 @@ pub struct LibraryRootUpdateArgs {
     /// Scan only main files that match, or that are in a folder that matches. `*` stands for any part
     /// of a name, `?` for one character, `**` for any number of folders. A pattern without `/`
     /// matches a name at any depth, another one the path from the root. Can be repeated. Match the
-    /// names of converted files too: without them their originals are converted again, and films
-    /// whose original was replaced leave the library.
+    /// names of converted files too. If one is left out, its original is converted again; if it
+    /// replaced its original, the film leaves the library.
     #[arg(long = "include-glob")]
     pub include_glob: Option<Vec<String>>,
     /// Remove all include patterns.
