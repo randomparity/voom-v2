@@ -46,7 +46,12 @@ only on the same root. Another root can start first and retire the
 location after a move. Check each retiring walk against its own root,
 owner, incarnation and start watermark, including the retirement of
 that mark. Compute retirement totals once per referenced walk.
-#1409 checks omission choices and conditional indexing across entries.
+
+#1409 assigns missing holds on a location to distinct omission
+statements within its move budget. Process successful walks in order,
+retaining only the best remaining budget per assignment state.
+#1416 checks path-specific omission choices and conditional indexing
+across entries.
 
 #1391 publishes groups, checks overlap and
 preserves revision history and eligibility. The current protocol has no
