@@ -1126,6 +1126,7 @@ struct Candidate {
     immobile: bool,
     affordable: bool,
     delayed: Option<VisitAddress>,
+    conditional: Option<usize>,
     last: Option<Endpoint>,
     required: Option<Stay>,
     window: Option<(Endpoint, usize)>,
@@ -1227,6 +1228,7 @@ impl Candidate {
             immobile: moves == 0,
             affordable: true,
             delayed: None,
+            conditional: None,
             last: None,
             window: None,
             required: retirement.map(|at| {
@@ -1340,12 +1342,17 @@ impl Candidate {
     }
 
     fn offer(&mut self, range: std::ops::Range<usize>, spare: u64) {
-        self.visit(range, spare, |moves| match moves {
+        let end = self.conditional.map_or(range.end, |at| range.end.min(at));
+        self.visit(range.start..end, spare, |moves| match moves {
             0 => VisitAddress::Fixed,
             1 => VisitAddress::Rename,
             2 => VisitAddress::TwoMoves,
             _ => VisitAddress::Free,
         });
+        if end < range.end && !range.is_empty() {
+            self.visits
+                .push((range.start.max(end)..range.end, VisitAddress::Final));
+        }
     }
 }
 
@@ -1537,6 +1544,14 @@ impl Starts {
         let departed = self.held.get(&id).map_or(n, |&at| next(at + 1));
         let retirement = through.filter(|&at| at < n);
         let mut candidate = Candidate::new(id, allocated, excluded, moves, retirement);
+        // An inherited hold is compatible with earlier retirement.
+        // Only selecting this location at a later writer requires it
+        // to survive there. One move cannot leave and return.
+        if moves == 1 && through.is_none() {
+            candidate.conditional = bound.filter(|&at| {
+                lookup != Some(at) && witnesses.last().is_none_or(|&last| last <= at)
+            });
+        }
         let Some(&first) = witnesses.first() else {
             // With no dated endpoint the location can vanish before
             // an exclusion, or spend a move arriving after it.
@@ -2128,6 +2143,14 @@ struct Occupancy {
 }
 
 impl Occupancy {
+    fn until_conflict(&self, from: Endpoint, end: usize) -> usize {
+        let until = self.visits.deadline(from, end);
+        self.occupied
+            .range(from..)
+            .next()
+            .map_or(until, |(_, (by, _))| until.min(by.0))
+    }
+
     // The destination can be vacant at lookup and still be needed
     // later. A final rename has to follow every compulsory occupant
     // through the last witness. Skip the film's own dated retirement.
@@ -2266,10 +2289,7 @@ impl Address {
                     earliest = earliest.max(stay.through.release());
                 } else {
                     let by = Endpoint(c.allocated, Phase::Start);
-                    end = visits.deadline(by, end);
-                    if let Some((_, &(next, _))) = occupied.range(by..).next() {
-                        end = end.min(next.0);
-                    }
+                    end = address.until_conflict(by, end);
                 }
             }
 
@@ -2287,6 +2307,12 @@ impl Address {
                 }
             }
 
+            if let Some(at) = c.conditional {
+                let by = Endpoint(at, Phase::Writer);
+                // A conflict during the stay rules out a later
+                // selection even after the other occupant left.
+                end = end.min(address.until_conflict(by, end).max(at));
+            }
             let mut eligible = Vec::new();
             for (visit, kind) in &c.visits {
                 let mut range = visit.start..visit.end.min(end);

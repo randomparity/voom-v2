@@ -9005,6 +9005,62 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_selected_after_relisting_must_have_survived() {
+        for (moves, earlier) in [(1, false), (2, false), (1, true), (2, true)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let first = w.start(ScanScope::Inventory).await;
+            w.tx.commit().await.unwrap();
+            let primary = seed_rooted_location(&pool, w.root, "other.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let mut other = observation("other.mkv");
+            other.size_bytes = 2;
+            w.record(first, vec![film(1), other.clone()], false)
+                .await
+                .unwrap();
+            w.finish(first).await;
+            sqlx::query("UPDATE file_locations SET epoch=? WHERE id=?")
+                .bind(moves)
+                .bind(primary)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.retire(primary).await;
+            let alias = w.alias("other.mkv").await;
+            let second = w.start(ScanScope::Inventory).await;
+            w.record(second, vec![film(1), other], false).await.unwrap();
+            w.finish(second).await;
+            if earlier {
+                // The interference ends before lookup, but 2 must
+                // also have survived the interval leading up to it.
+                let seen = w.start(ScanScope::Inventory).await;
+                w.interrupt(seen).await;
+                w.retire(alias).await;
+                w.alias("high.mkv").await;
+                let full = w.start(ScanScope::Full).await;
+                w.skip_both(full).await;
+            } else {
+                let full = w.start(ScanScope::Full).await;
+                w.skip_both(full).await;
+                let seen = w.start(ScanScope::Inventory).await;
+                w.interrupt(seen).await;
+                w.retire(alias).await;
+            }
+            // Neither sequence witnesses 2 directly. Choosing 2
+            // requires it to survive from the inherited visit through
+            // the full writer. Yielding to 3 and returning costs two.
+            w.add_bundle(None).await;
+            if moves == 1 {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_indexes_aliases_once_across_walks() {
         let (pool, db) = fresh_pool().await;
         let mut w = Walks::from_database(pool.clone(), db).await;
