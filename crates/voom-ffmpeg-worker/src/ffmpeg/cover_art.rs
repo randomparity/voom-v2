@@ -5,9 +5,9 @@ use tokio::process::Command;
 use voom_worker_protocol::{ToolRunPurpose, TranscodeAudioOutput};
 
 use super::audio_probe::{disposition_bool, stream_tag};
-use super::mp4_text;
 use super::probe::probe_json;
 use super::process::run_ffmpeg_command;
+use super::restated;
 use super::{FfmpegConfig, FfmpegError};
 use crate::observe::observe_file_facts;
 
@@ -54,7 +54,7 @@ pub(super) fn from_probe(probe: &Value) -> Result<Vec<CoverArt>, FfmpegError> {
             codec,
             filename: stream_tag(stream, "filename"),
             mime_type: stream_tag(stream, "mimetype"),
-            title: mp4_text::title(stream),
+            title: restated::title(stream),
             language: stream_tag(stream, "language"),
         });
     }

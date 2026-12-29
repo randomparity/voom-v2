@@ -3770,6 +3770,112 @@ async fn mp4_text_subtitles_become_srt_in_matroska() {
     }
 }
 
+/// The first track of `kind`: its codec, its speaker layout and a hash of what it decodes to.
+async fn decoded(
+    preflight: &voom_ffmpeg_worker::FfmpegPreflight,
+    path: &Path,
+    kind: &str,
+) -> (String, String, String) {
+    let probe = flac_physical_probe(&preflight.ffprobe_path, path).await;
+    let streams = probe["streams"].as_array().unwrap();
+    let stream = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == kind)
+        .unwrap();
+    let hash = flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", &format!("0:{}", &kind[..1])])
+            .args(["-fps_mode", "passthrough", "-c:a", "pcm_s32le"])
+            .args(["-f", "md5", "-"]),
+    )
+    .await
+    .stdout;
+    (
+        stream["codec_name"].as_str().unwrap().to_owned(),
+        stream["channel_layout"].to_string(),
+        String::from_utf8(hash).unwrap(),
+    )
+}
+
+/// Issue #1413: Matroska cannot hold the uncompressed sound of discs, so it becomes FLAC.
+#[tokio::test]
+async fn disc_sound_becomes_flac_in_matroska() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    for (codec, file, layout, format) in [
+        ("pcm_bluray", "disc.m2ts", "5.1(side)", "s32"),
+        ("pcm_dvd", "disc.mpg", "stereo", "s16"),
+    ] {
+        let input = dir.path().join(file);
+        flac_command(
+            tokio::process::Command::new(&preflight.ffmpeg_path)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=128x72:rate=25:duration=2")
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!(
+                    "anoisesrc=d=2:r=48000:seed=7,aformat=channel_layouts={layout}:sample_fmts={format}"
+                ))
+                .args(["-c:v", "mpeg2video", "-c:a", codec])
+                .arg(&input),
+        )
+        .await;
+        let source = decoded(&preflight, &input, "audio").await;
+        assert_eq!(source.0, codec);
+        let output = dir.path().join(format!("{codec}.mkv"));
+        let profile = TranscodeVideoProfile::default_hevc();
+        let request = with_real_expected(
+            basic_request(&input, &output, dir.path(), "mkv", "hevc", profile),
+            &input,
+        )
+        .await;
+        handle_transcode_video(&request, &config).await.unwrap();
+        let result = decoded(&preflight, &output, "audio").await;
+        assert_eq!(result, ("flac".to_owned(), source.1, source.2));
+    }
+}
+
+/// Issue #1413: AVI states no presentation time for some pictures, and Matroska needs one for each.
+#[tokio::test]
+async fn avi_video_with_b_frames_is_copied() {
+    let preflight = preflight_from_process_env().unwrap();
+    let config = ffmpeg_config(&preflight);
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("old.avi");
+    flac_command(
+        tokio::process::Command::new(&preflight.ffmpeg_path)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=128x72:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i", "sine=d=2:r=48000"])
+            .args(["-c:v", "mpeg4", "-bf", "2", "-c:a", "ac3", "-ac", "2"])
+            .arg(&input),
+    )
+    .await;
+    let pictures = decoded(&preflight, &input, "video").await;
+    for synthesis in [None, Some(1)] {
+        let output = dir.path().join(format!("{synthesis:?}.mkv"));
+        let request = lossless_request("opus", &input, &output, synthesis).await;
+        handle_transcode_audio(&request, &config).await.unwrap();
+        assert_eq!(decoded(&preflight, &output, "video").await, pictures);
+        let probe = flac_physical_probe(&preflight.ffprobe_path, &output).await;
+        let mut times: Vec<f64> = probe["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|packet| packet["codec_type"] == "video")
+            .map(|packet| packet["pts_time"].as_str().unwrap().parse().unwrap())
+            .collect();
+        times.sort_by(f64::total_cmp);
+        assert_eq!(times.len(), 50);
+        let even = times
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0] - 0.04).abs() < 0.0015);
+        assert!(even, "{times:?}");
+    }
+}
+
 /// Frames of `path` whose picture looks interlaced, and all frames, whatever the file's mark says.
 fn interlaced_frames(ffmpeg: &Path, path: &Path) -> (u32, u32) {
     let output = Command::new(ffmpeg)
