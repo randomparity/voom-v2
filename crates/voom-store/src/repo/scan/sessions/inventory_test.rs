@@ -330,5 +330,36 @@ fn inventory_hold_path_primary_pair_sweeps_aliases_without_losing_early_release(
             );
             assert!(NODES.get() <= 6 + aliases.ilog2() as usize + 3);
         }
+
+        // With only the lower primary eligible, a release at 16 is
+        // too late for exclusion at 16 unless both moves remain.
+        let q = PrimaryLookup {
+            entry,
+            id: film,
+            asset: FileAssetId(0),
+            pos: 0,
+            replacement: Some(FileLocationId(aliases + 1)),
+        };
+        for occupied in [false, true] {
+            if occupied {
+                let at = Endpoint(8, Phase::Start);
+                index.addresses.insert(
+                    Site::Listed(entry),
+                    Arc::new(Occupancy {
+                        occupied: BTreeMap::from([(at, (at, FileLocationId(aliases + 2)))]),
+                        visits: VisitWindows::default(),
+                    }),
+                );
+            }
+            for exclusion in [16, 17] {
+                let held = HeldAddress::TwoMoves(Stay {
+                    by: Endpoint(exclusion, Phase::Start),
+                    through: Endpoint(9, Phase::Start),
+                });
+                NODES.set(0);
+                assert_eq!(index.fits(q, &held, None), !occupied || exclusion > 16);
+                assert!(NODES.get() <= 6 + aliases.ilog2() as usize + 3);
+            }
+        }
     }
 }

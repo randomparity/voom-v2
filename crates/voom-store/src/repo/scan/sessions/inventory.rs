@@ -1304,6 +1304,7 @@ struct InitialStay {
 
 enum HeldAddress {
     Later(Stay),
+    TwoMoves(Stay),
     Free,
     Stay(Endpoint),
     Fixed(Option<InventoryEntryId>, Option<Endpoint>),
@@ -1406,12 +1407,17 @@ impl Candidate {
             VisitAddress::TwoMoves
                 if visit.end < n
                     && let Some((last, _)) = self.window
-                    && visit.start < last.0
-                    && address
-                        .release_before(self.id, last)
-                        .is_some_and(|until| until.0 >= visit.end) =>
+                    && visit.start < last.0 =>
             {
-                HeldAddress::Stay(last)
+                let by = Endpoint(visit.end, Phase::Start);
+                if address
+                    .release_before(self.id, last)
+                    .is_some_and(|until| until >= by)
+                {
+                    HeldAddress::Stay(last)
+                } else {
+                    HeldAddress::TwoMoves(Stay { by, through: last })
+                }
             }
             VisitAddress::Return(stay) => HeldAddress::Later(*stay),
             VisitAddress::Retire(through, after) => HeldAddress::Later(Stay {
@@ -2116,7 +2122,7 @@ impl Primaries {
         let mut arrival = None;
         let through = match address {
             HeldAddress::Free => writer,
-            HeldAddress::Later(stay) => {
+            HeldAddress::Later(stay) | HeldAddress::TwoMoves(stay) => {
                 destination = Some(self.sites[&id]);
                 last = stay.through.max(writer);
                 arrival = Some(stay.by);
@@ -2156,6 +2162,14 @@ impl Primaries {
         if !fits(through) {
             return false;
         }
+        // The chosen primary may delay release beyond the first
+        // exclusion. Only a film that can stay through its last
+        // witness still has both moves for that round trip.
+        let arrival = if matches!(address, HeldAddress::TwoMoves(_)) && fits(last) {
+            Some(Endpoint(self.scans.len(), Phase::Start))
+        } else {
+            arrival
+        };
         let mut node = pos + self.scans.len();
         while node > 0 {
             #[cfg(test)]

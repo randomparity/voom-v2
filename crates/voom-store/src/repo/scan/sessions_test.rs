@@ -8879,6 +8879,77 @@ mod inventory {
     }
 
     #[tokio::test]
+    async fn inventory_hold_path_primary_pair_must_pay_for_yielding_before_a_round_trip() {
+        for (epoch, interference) in [(4, true), (5, true), (4, false)] {
+            let (pool, db) = fresh_pool().await;
+            let mut w = Walks::from_database(pool.clone(), db).await;
+            let primary = w.location;
+            w.move_film("other.mkv").await;
+            w.tx.commit().await.unwrap();
+            w.location = seed_rooted_location(&pool, w.root, "film.mkv").await;
+            w.tx = crate::test_support::begin_test_immediate_tx(&pool)
+                .await
+                .unwrap();
+            let alias = w.alias("alias.mkv").await;
+            w.alias("high.mkv").await;
+            w.legacy(film(1), false).await;
+            sqlx::query("UPDATE file_locations SET retired_at=observed_at,epoch=1")
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            let empty = w.start(ScanScope::Inventory).await;
+            w.interrupt(empty).await;
+            sqlx::query("UPDATE file_locations SET retired_at=NULL WHERE id<=?")
+                .bind(w.location)
+                .execute(w.tx.raw_conn())
+                .await
+                .unwrap();
+            w.unread_walk(&["film.mkv", "other.mkv"]).await;
+            w.move_film("away.mkv").await;
+            sqlx::query(
+                "UPDATE file_locations SET retired_at=NULL,provider_relative_locator=? WHERE id=?",
+            )
+            .bind(if interference {
+                "film.mkv"
+            } else {
+                "alias.mkv"
+            })
+            .bind(alias)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            let high = w.start(ScanScope::Inventory).await;
+            w.interrupt(high).await;
+            w.retire(alias).await;
+            let seen = w.start(ScanScope::Inventory).await;
+            w.interrupt(seen).await;
+            w.retire(w.location).await;
+            let low = w.start(ScanScope::Inventory).await;
+            w.interrupt(low).await;
+            w.retire(primary).await;
+            // Marks 4, empty, 2, 3, 2, 1, empty. Choosing 1 pins final
+            // from the full writer until mark 1. Film 2 pays to arrive,
+            // yield to 3 if necessary, then leave and return to final.
+            sqlx::query(
+                "UPDATE file_locations SET provider_relative_locator='final.mkv',
+                 epoch=CASE WHEN id=? THEN ? ELSE 2 END WHERE id<=?",
+            )
+            .bind(w.location)
+            .bind(epoch)
+            .bind(w.location)
+            .execute(w.tx.raw_conn())
+            .await
+            .unwrap();
+            w.add_bundle(None).await;
+            if epoch == 4 && interference {
+                w.reject_forged_hold(&pool).await;
+            } else {
+                w.accept_possible_hold().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_hold_path_primary_pair_must_leave_a_final_visit_for_a_mobile_film() {
         for delayed in [false, true] {
             let (pool, db) = fresh_pool().await;
