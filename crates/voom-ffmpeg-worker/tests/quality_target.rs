@@ -290,6 +290,38 @@ async fn the_new_file_has_the_wanted_score() {
     }
 }
 
+/// `FFmpeg` turns the pictures of a file that states a rotation, so the encode is as wide as the file is
+/// high.
+#[tokio::test]
+async fn a_turned_video_gets_the_scores_of_an_upright_one() {
+    let Some(bench) = bench(QualityMetric::Xpsnr) else {
+        return;
+    };
+    let wanted = target(QualityMetric::Xpsnr, 36, OnConflict::KeepOriginal);
+    let clip = "testsrc2=size=200x640:rate=25:duration=2,noise=alls=12:allf=t,format=yuv420p10le";
+    let source = bench.source(&["-f", "lavfi", "-i", clip, "-c:v", "ffv1"]);
+    let upright = bench.converted(&source, wanted, None).await;
+    let [first, second] = ["upright.mkv", "lying.mkv"].map(|name| bench.folder.path().join(name));
+    std::fs::rename(&source, &first).unwrap();
+    let input = ["-i", first.to_str().unwrap()];
+    let source = bench.source(&[&input[..], &["-vf", "transpose=clock", "-c:v", "ffv1"]].concat());
+    std::fs::rename(&source, &second).unwrap();
+    let input = ["-display_rotation", "90", "-i", second.to_str().unwrap()];
+    let source = bench.source(&[&input[..], &["-c", "copy"]].concat());
+
+    let turned = bench.converted(&source, wanted, None).await;
+
+    assert_eq!(bench.difference(&first, &source), 0);
+    // Its pictures stand upright and differ only by the loss of the encode.
+    assert!(bench.difference(&first, &bench.result()) < 40);
+    let scores = |video: &TranscodedVideo| {
+        let quality = video.quality.as_ref().unwrap();
+        let used = quality.encodes.last().unwrap();
+        (used.setting, used.scores.unwrap().average)
+    };
+    assert_eq!(scores(&turned), scores(&upright));
+}
+
 #[tokio::test]
 async fn a_long_video_is_searched_with_samples() {
     let Some(bench) = bench(QualityMetric::Vmaf) else {

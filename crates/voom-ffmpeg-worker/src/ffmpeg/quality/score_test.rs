@@ -167,12 +167,11 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
         metric: QualityMetric::Vmaf,
         source_filters: Some("bwdif=mode=send_frame".to_owned()),
         pixel_format: "yuv420p10le".to_owned(),
-        width: 3840,
         threads: 6,
         model: vmaf_model(3840, 1600),
     };
     assert_eq!(
-        scoring.graph("x.scores"),
+        scoring.graph((3840, 1600), "x.scores"),
         "[0:v:0]settb=1/25,setpts=N,format=yuv420p10le[new];\
          [1:V:0]bwdif=mode=send_frame,settb=1/25,setpts=N,format=yuv420p10le[old];\
          [new][old]libvmaf=log_fmt=csv:log_path=x.scores:model=version=vmaf_4k_v0.6.1:n_threads=6"
@@ -184,13 +183,13 @@ fn the_source_gets_the_filters_of_the_encode_and_both_the_same_format() {
         ..scoring
     };
     assert_eq!(
-        scoring.graph("x.scores"),
+        scoring.graph((3840, 1600), "x.scores"),
         "[0:v:0]settb=1/25,setpts=N,format=yuv420p10le[new];\
          [1:V:0]settb=1/25,setpts=N,format=yuv420p10le[old];\
          [old]pad=ceil(iw/64)*64:ih,copy[whole_old];[new]pad=ceil(iw/64)*64:ih,copy[whole_new];\
          [whole_old][whole_new]xpsnr=stats_file=x.scores"
     );
-    let filter = xpsnr_filter("[a]", "[b]", "yuv420p", "x");
+    let filter = xpsnr_filter("[a]", "[b]", "yuv420p", (720, 576), "x");
     assert_eq!(filter, "[a][b]xpsnr=stats_file=x");
     for (width, height, model) in [
         (1920, 1080, "vmaf_v0.6.1"),
@@ -232,7 +231,6 @@ async fn scores_with_stub(
         metric: QualityMetric::Vmaf,
         source_filters: None,
         pixel_format: "yuv420p".to_owned(),
-        width: 640,
         threads: 4,
         model: vmaf_model(640, 480),
     };
@@ -273,7 +271,7 @@ async fn a_score_that_fails_in_another_way_is_not_repeated() {
 
 #[test]
 fn the_pixels_added_for_xpsnr_do_not_raise_its_scores() {
-    let gain = |width, format| (xpsnr_gain(width, format) * 100.0).round();
+    let gain = |width, format| (xpsnr_gain((width, 576), format) * 100.0).round();
     for (width, format, expected) in [
         (720, "yuv420p10le", 35.0),
         (720, "p010", 35.0),
@@ -286,6 +284,17 @@ fn the_pixels_added_for_xpsnr_do_not_raise_its_scores() {
             (gain(width, format) - expected).abs() < 0.5,
             "{width} {format}"
         );
+    }
+    // The added pixels would make the first of these a large picture.
+    for (size, rows, expected) in [
+        ((2000, 1160), "crop=floor(iw/64)*64:ih:0:0,copy", 0.0),
+        ((2000, 1152), "pad=ceil(iw/64)*64:ih,copy", 13.0),
+        ((2100, 1160), "pad=ceil(iw/64)*64:ih,copy", 3.0),
+    ] {
+        let filter = xpsnr_filter("[a]", "[b]", "yuv420p10le", size, "x");
+        assert!(filter.starts_with(&format!("[a]{rows}[whole_old];[b]{rows}[")));
+        let gain = xpsnr_gain(size, "yuv420p10le") * 100.0;
+        assert!((gain - expected).abs() < 0.5, "{size:?} {gain}");
     }
     let log = "n: 1 XPSNR y: 42.5 \nn: 2 XPSNR y: inf \n";
     assert_eq!(xpsnr_scores(lines(log), 0.5).unwrap(), [42.0, 60.0]);
