@@ -29,7 +29,9 @@ An exact mark can require the address by the start. A witness at the
 start can release the address before that writer. A retirement releases
 it only afterwards. Reject a primary whose compulsory arrival predates
 release even at later queries. Bound earlier and later visits by the
-neighboring stays. Allocation orders only two immobile occupants.
+neighboring stays. Reject a duplicate required endpoint at the same
+address before indexing its visits. Allocation orders only two immobile
+occupants.
 
 One spare move can rename after a competing occupant leaves. A lower
 start in between needs both departure and return. Keep affordable returns
