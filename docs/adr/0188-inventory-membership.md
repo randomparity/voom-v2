@@ -73,7 +73,20 @@ before the first listing. Keep hold assignment within its own interval.
 
 - **Treat a bundle as proof.** verified: #1424’s sole film has no distinct primary for the live join in `sessions.rs`. Current roles can change.
 
-#1426 checks simultaneous address occupancy and displacement.
+#1426 checks the primary destination, including aliases outside inventory.
+After the last affordable arrival, a root witness can fix that address.
+Keep the first required start distinct from a retirement in its writer.
+The previous occupant must have left before that first arrival, even
+when protection is tested later. A dated retirement requires the final
+address through its writer. Use allocation order only between immobile
+occupants and reserve moves for departures and returns.
+
+- **Check only immobile occupants.** verified: [#1424 review 3, finding 3.1](https://github.com/randomparity/voom-v2/issues/1424#issuecomment-8182253778)
+  shows an alias spending its only move to enter the root.
+- **Clip only later visits.** verified: [#1426 review 4, finding 4.1](https://github.com/randomparity/voom-v2/issues/1426#issuecomment-8188372023)
+  shows why the required arrival itself must fit.
+
+#1431 checks the held film’s address and competing alternatives.
 #1422 combines eligible statements
 with the shared movement budget. #1423 reconciles conditional
 indexing and carried holds across earlier batches.
