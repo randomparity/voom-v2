@@ -20,3 +20,11 @@ fn times_are_read_and_written_exactly() {
     assert_eq!(seconds(95_443_717_689), "95443.717689");
     assert_eq!(seconds(-20_000), "-0.020000");
 }
+
+#[test]
+fn only_a_large_difference_in_length_is_a_jump() {
+    assert!(time_jumps(Some(40_000), Some(1_020_000)));
+    assert!(time_jumps(Some(40_000), Some(20_000)));
+    assert!(!time_jumps(Some(40_000), Some(45_000)));
+    assert!(!time_jumps(Some(40_000), None));
+}

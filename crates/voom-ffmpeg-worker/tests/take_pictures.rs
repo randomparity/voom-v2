@@ -182,6 +182,45 @@ async fn recordings_give_the_same_picture_as_their_converted_file() {
     }
 }
 
+/// The time in a recording that was joined from two jumps. In its converted file it does not.
+#[tokio::test]
+async fn a_joined_recording_gives_the_same_picture_as_its_converted_file() {
+    // Forwards; and back to a time that the first part had already.
+    for second_part_begins in ["1000", "0"] {
+        let bench = bench();
+        let path = |name| bench.folder.path().join(name);
+        let mut joined = Vec::new();
+        for (part, seconds, begins) in [(0, 12, "0"), (1, 24, second_part_begins)] {
+            let source = format!(
+                "color=gray:size=320x180:rate=25:duration={seconds},format=yuv420p,\
+                 geq=lum='20+{part}*100+mod(N*9\\,90)':cb=128:cr=128"
+            );
+            let mut args = vec!["-f", "lavfi", "-i", &source, "-c:v", "libx264"];
+            args.extend(["-preset", "ultrafast", "-crf", "6"]);
+            args.extend(["-output_ts_offset", begins, "part.ts"]);
+            bench.ffmpeg(&args);
+            joined.extend(std::fs::read(path("part.ts")).unwrap());
+        }
+        std::fs::write(path("old.mkv"), joined).unwrap();
+        bench.encode(&["-i", "old.mkv"], "null", "new.mkv");
+        for at_ms in [2010, 14_010, 20_010, 34_010] {
+            let pictures = bench.take(at_ms, PLAIN).await.unwrap();
+            let number = u32::try_from(at_ms / 40).unwrap();
+            let expected = match number.checked_sub(300) {
+                Some(in_second) => 120 + in_second * 9 % 90,
+                None => 20 + number * 9 % 90,
+            };
+            for picture in [&pictures.original, &pictures.converted] {
+                let found = bench.brightness(picture);
+                assert!(
+                    (found - f64::from(expected)).abs() < 3.0,
+                    "{second_part_begins} {at_ms}: {found} {expected}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_original_gets_the_changes_that_were_made_on_purpose() {
     let bench = bench();
