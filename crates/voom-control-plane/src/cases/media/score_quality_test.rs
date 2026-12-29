@@ -407,6 +407,16 @@ async fn files_that_miss_a_limit_are_listed_with_the_worst_first() {
              (12, 1, 'c', 1, 'transcode', 1, '2026-01-01T00:00:00Z', 0)",
     )
     .await;
+    run(
+        &cp,
+        "INSERT INTO file_locations (file_version_id, address_state, storage_root_id, \
+             provider_relative_locator, observed_at, epoch) \
+         SELECT version.id, place.address_state, place.storage_root_id, \
+             'file-' || version.id || '.mkv', place.observed_at, 0 \
+         FROM file_versions AS version JOIN file_locations AS place ON place.file_version_id = 2 \
+         WHERE version.id IN (11, 12)",
+    )
+    .await;
     // Checks of three files: good, a bit banded, and very banded.
     for (version, vmaf, banding) in [(2, 9600, 100), (11, 9500, 250), (12, 9000, 900)] {
         let check = request(&cp, &[]).await.unwrap();

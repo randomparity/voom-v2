@@ -79,7 +79,10 @@ def main():
                     raise RuntimeError("scan ticket did not settle after publication")
                 time.sleep(0.05)
         result = {"scan": scanned, "completion": completion}
-    result["probe_invocations"] = [json.loads(line) for line in trace.read_text().splitlines()]
+    # The worker reads the packet sizes of a file that states no video bitrate. That is not a probe;
+    # leave out only this call, so that any other extra one is still counted.
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    result["probe_invocations"] = [call for call in calls if "packet=size" not in call["args"]]
     print(json.dumps(result), flush=True)
 
 

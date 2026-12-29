@@ -353,6 +353,36 @@ impl ControlPlane {
             .map(|path| (path.path, path.storage_root_id)))
     }
 
+    /// The path of this version, or of the newest file that was made from it when it is gone.
+    async fn current_path_in_tx(
+        &self,
+        tx: &mut StoreTx<'_>,
+        version: FileVersionId,
+    ) -> Result<Option<String>, VoomError> {
+        if let Some((path, _)) = self.live_path_in_tx(tx, version).await? {
+            return Ok(Some(path));
+        }
+        // Ids ascend, so each version comes after the one it was made from. Sound that was extracted
+        // from the file is another asset.
+        let asset = self.file_version_in_tx(tx, version).await?.file_asset_id;
+        let mut family = BTreeSet::from([version]);
+        for made in self
+            .identity()
+            .list_file_versions_by_asset_in_tx(tx, asset)
+            .await?
+        {
+            if (made.produced_from_version_id).is_some_and(|from| family.contains(&from)) {
+                family.insert(made.id);
+            }
+        }
+        for made in family.into_iter().rev() {
+            if let Some((path, _)) = self.live_path_in_tx(tx, made).await? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
     /// How far a check is.
     ///
     /// # Errors
@@ -444,7 +474,8 @@ impl ControlPlane {
 
     /// The check of each file that has one, by path: the one that is shown for it, or with `limits` the
     /// newest one with all their scorers. With `limits`, only those that miss one of them or have no
-    /// value for it, and with `verdict` only those that have it; both the worst first.
+    /// value for it, and with `verdict` only those that have it; both the worst first. Without
+    /// `verdict`, files that are gone are left out.
     ///
     /// # Errors
     /// Returns [`VoomError::NotFound`] for an unknown job, and database errors.
@@ -505,6 +536,10 @@ impl ControlPlane {
             let record = better.unwrap_or(record);
             found.push(self.explained_check_in_tx(&mut tx, record).await?);
         }
+        if verdict.is_none() {
+            // Neither the file nor one that was made from it is there any more.
+            found.retain(|check| check.path.is_some());
+        }
         found.sort_by(|a, b| a.path.cmp(&b.path));
         if !limits.is_empty() {
             for check in &mut found {
@@ -554,7 +589,7 @@ impl ControlPlane {
         tx: &mut StoreTx<'_>,
         record: QualityCheckRecord,
     ) -> Result<QualityCheck, VoomError> {
-        let path = self.live_path_in_tx(tx, record.file_version_id).await?;
+        let path = self.current_path_in_tx(tx, record.file_version_id).await?;
         let mut scorers = Vec::with_capacity(record.scorers.len());
         for scorer in record.scorers {
             scorers.push(ScorerOutcome {
@@ -569,7 +604,7 @@ impl ControlPlane {
             check: record.id,
             file_version_id: record.file_version_id.0,
             original_version_id: record.original_version_id.0,
-            path: path.map(|(path, _)| path),
+            path,
             requested_at: format_iso8601(record.requested_at),
             job: record.job_id.map(|job| job.0),
             limits,
